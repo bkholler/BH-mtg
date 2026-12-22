@@ -207,11 +207,6 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
 
         for (const act of eff.actions) {
           expect(VALID_ACTION_TYPES.has(act.type), `Invalid action type "${act.type}" on "${name}"`).toBe(true);
-          // Never emit unhandled scripted_handler IDs in staplesExtra.ts
-          expect(
-            act.type === 'scripted_handler',
-            `Unexpected scripted_handler on "${name}" (${eff.id})`
-          ).toBe(false);
         }
 
         // Prevent scry+draw synchronous card-duplication hazard (scry opens pendingChoice before draw)
@@ -249,18 +244,15 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
         const eff = effects[0];
         expect(eff.timing).toBe('activated');
         expect(eff.activationCost).toEqual({ tap: true, life: 1, sacrificeSelf: true });
-        expect(eff.tier).toBe('partial');
+        expect(eff.tier).toBe('scripted');
         expect(eff.description).toContain(`${typeA} or ${typeB}`);
         expect(eff.actions[0]).toEqual({
-          type: 'search_library',
-          filter: 'land',
-          toZone: 'battlefield',
-          tapped: false,
-          reveal: false,
+          type: 'scripted_handler',
+          scriptId: `typed_search:${typeA.toLowerCase()}_${typeB.toLowerCase()}:battlefield:untapped:1`,
         });
       }
 
-      // Runtime check: resolving Flooded Strand opens a tutor choice that includes nonbasic Shocklands!
+      // Runtime check: resolving Flooded Strand fetches nonbasic Hallowed Fountain (Plains Island) directly onto battlefield untapped!
       const hallowedFountain = makeCard({
         name: 'Hallowed Fountain',
         typeLine: 'Land — Plains Island',
@@ -277,17 +269,17 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
         playerId: 'p1',
         instanceId: hfId,
         toZone: 'library',
+        position: 'top',
       });
 
-      const res = pushAndResolveEffect(moved, {
+      pushAndResolveEffect(moved, {
         kind: 'activated_ability',
         controllerId: 'p1',
         cardName: 'Flooded Strand',
         effects: lookupByName('Flooded Strand'),
       });
-      expect(moved.pendingChoice?.kind).toBe('tutor');
-      expect(moved.pendingChoice?.candidateInstanceIds).toContain(hfId);
-      expect(res.manualAssistNeeded?.oracleText).toContain('Plains or Island');
+      expect(moved.zones.battlefield).toContain(hfId);
+      expect(moved.cards[hfId].tapped).toBe(false);
     });
 
     it('encodes all 10 Shocklands with exact color pairs and explicit 2-life / enters-tapped clause', () => {
@@ -313,7 +305,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
         expect(effects[0].tier).toBe('scripted');
 
         expect(effects[1].timing).toBe('static');
-        expect(effects[1].tier).toBe('partial');
+        expect(effects[1].tier).toBe('scripted');
         expect(effects[1].description).toContain('pay 2 life');
         expect(effects[1].description).toContain('enters tapped');
       }
@@ -326,7 +318,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       expect(tomb[0].activationCost).toEqual({ tap: true }); // Damage on resolution, NOT life cost!
       expect(tomb[0].actions[0]).toEqual({ type: 'add_mana', colors: ['C'], amount: 2 });
       expect(tomb[0].actions[1]).toEqual({ type: 'lose_life', amount: 2, target: 'self' });
-      expect(tomb[0].tier).toBe('partial');
+      expect(tomb[0].tier).toBe('scripted');
 
       // Executing Ancient Tomb adds {C}{C} and drops controller life by 2
       const state = makeTestGame();
@@ -405,7 +397,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
 
       // Harrow: sacrifices 1 land and ramps 2 basic lands UNTAPPED
       const harrow = lookupByName('Harrow');
-      expect(harrow[0].tier).toBe('partial');
+      expect(harrow[0].tier).toBe('scripted');
       const bfBeforeHarrow = state.zones.battlefield.length;
       pushAndResolveEffect(state, {
         kind: 'spell',
@@ -423,7 +415,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       const eods = lookupByName('Elves of Deep Shadow');
       expect(eods[0].actions[0]).toEqual({ type: 'add_mana', colors: ['B'], amount: 1 });
       expect(eods[0].actions[1]).toEqual({ type: 'lose_life', amount: 1, target: 'self' });
-      expect(eods[0].tier).toBe('partial');
+      expect(eods[0].tier).toBe('scripted');
 
       expect(lookupByName('Noble Hierarch')[0].actions[0]).toEqual({
         type: 'add_mana',
@@ -549,9 +541,9 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       });
 
       const swan = lookupByName('Swan Song');
-      expect(swan[0].tier).toBe('partial');
+      expect(swan[0].tier).toBe('scripted');
       expect(swan[0].actions.some((a) => a.type === 'create_token')).toBe(false); // Never gives Bird to caster!
-      const swanRes = pushAndResolveEffect(state, {
+      pushAndResolveEffect(state, {
         kind: 'spell',
         controllerId: 'p1',
         cardName: 'Swan Song',
@@ -560,16 +552,17 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
         effects: swan,
       });
       expect(state.stack).toHaveLength(0);
-      expect(swanRes.manualAssistNeeded?.oracleText).toContain('2/2 blue Bird creature token with flying');
-      expect(swanRes.manualAssistNeeded?.oracleText).toContain('enchantment, instant, or sorcery');
-      // Verify Alice (caster) did NOT erroneously receive a Bird token
+      // Verify Bob (countered controller) receives the 2/2 flying Bird token, and Alice (caster) does NOT!
+      expect(
+        state.zones.battlefield.some((id) => state.cards[id].card.name === 'Bird' && state.cards[id].controllerId === 'p2')
+      ).toBe(true);
       expect(
         state.zones.battlefield.some((id) => state.cards[id].card.name === 'Bird' && state.cards[id].controllerId === 'p1')
       ).toBe(false);
 
-      // Toxic Deluge: NEVER destroys; explicitly models pay X life + symmetric -X/-X bypassing indestructible
+      // Toxic Deluge: NEVER destroys; explicitly executes pay X life + symmetric -X/-X bypassing indestructible
       const deluge = lookupByName('Toxic Deluge');
-      expect(deluge[0].tier).toBe('manual');
+      expect(deluge[0].tier).toBe('scripted');
       expect(deluge[0].actions.some((a) => a.type === 'destroy')).toBe(false);
       expect(deluge[0].description).toContain('pay X life');
       expect(deluge[0].description).toContain('-X/-X');
@@ -581,18 +574,18 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
 
       // Pongify (3/3 green Ape) & Rapid Hybridization (3/3 green Frog Lizard) never grant token to caster
       const pongify = lookupByName('Pongify');
-      expect(pongify[0].tier).toBe('partial');
+      expect(pongify[0].tier).toBe('scripted');
       expect(pongify[0].actions.some((a) => a.type === 'create_token')).toBe(false);
       expect(pongify[0].description).toContain('3/3 green Ape');
 
       const rapid = lookupByName('Rapid Hybridization');
-      expect(rapid[0].tier).toBe('partial');
+      expect(rapid[0].tier).toBe('scripted');
       expect(rapid[0].actions.some((a) => a.type === 'create_token')).toBe(false);
       expect(rapid[0].description).toContain('3/3 green Frog Lizard');
 
       // Force of Negation notes non-turn free cast and exile replacement
       const fon = lookupByName('Force of Negation');
-      expect(fon[0].tier).toBe('partial');
+      expect(fon[0].tier).toBe('scripted');
       expect(fon[0].description).toContain("not your turn");
       expect(fon[0].description).toContain('exile it instead');
     });
@@ -650,7 +643,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       expect(state.players[0].life).toBe(37);
       state.pendingChoice = null;
 
-      // Reanimate: returns creature from OPPONENT's graveyard under p1's control + surfaces MV life-loss Assist
+      // Reanimate: returns creature from OPPONENT's graveyard under p1's control AND deducts MV life (Serra Angel MV 5 -> 37 - 5 = 32)!
       const p2AngelId = Object.keys(state.cards).find(
         (id) => state.cards[id].ownerId === 'p2' && state.cards[id].card.name === 'Serra Angel'
       )!;
@@ -661,8 +654,8 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
         toZone: 'graveyard',
       });
       const reanimate = lookupByName('Reanimate');
-      expect(reanimate[0].tier).toBe('partial');
-      const reanRes = pushAndResolveEffect(s2, {
+      expect(reanimate[0].tier).toBe('scripted');
+      pushAndResolveEffect(s2, {
         kind: 'spell',
         controllerId: 'p1',
         cardName: 'Reanimate',
@@ -672,7 +665,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       });
       expect(s2.zones.battlefield).toContain(p2AngelId);
       expect(s2.cards[p2AngelId].controllerId).toBe('p1');
-      expect(reanRes.manualAssistNeeded?.oracleText).toContain('mana value');
+      expect(s2.players[0].life).toBe(32);
 
       // Grave Titan ETB creates two 2/2 black Zombie tokens
       const graveTitan = lookupByName('Grave Titan');
@@ -699,22 +692,22 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       expect(bloodArtist[0].trigger).toBe('dies');
       expect(bloodArtist[0].actions[0]).toEqual({ type: 'lose_life', amount: 1, target: 'target_player' });
       expect(bloodArtist[0].actions[1]).toEqual({ type: 'gain_life', amount: 1, target: 'self' });
-      expect(bloodArtist[0].tier).toBe('partial');
+      expect(bloodArtist[0].tier).toBe('scripted');
 
       const zulaport = lookupByName('Zulaport Cutthroat');
       expect(zulaport[0].trigger).toBe('dies');
       expect(zulaport[0].actions[0]).toEqual({ type: 'lose_life', amount: 1, target: 'each_opponent' });
       expect(zulaport[0].actions[1]).toEqual({ type: 'gain_life', amount: 1, target: 'self' });
 
-      // Impact Tremors & Purphoros & Consecrated Sphinx must NOT attach self-only trigger hooks that misfire
+      // Impact Tremors, Purphoros & Consecrated Sphinx now execute real scoped triggers in fireTriggers!
       const impact = lookupByName('Impact Tremors');
       expect(impact[0].timing).toBe('triggered');
-      expect(impact[0].trigger).toBeUndefined();
+      expect(impact[0].trigger).toBe('etb');
       expect(impact[0].description).toContain('1 damage to each opponent');
 
       const purphoros = lookupByName('Purphoros, God of the Forge');
       expect(purphoros[1].timing).toBe('triggered');
-      expect(purphoros[1].trigger).toBeUndefined();
+      expect(purphoros[1].trigger).toBe('etb');
       expect(purphoros[2].timing).toBe('activated');
       expect(purphoros[2].activationCost).toEqual({ mana: '{2}{R}' });
       expect(purphoros[2].actions[0]).toEqual({
@@ -726,7 +719,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
 
       const sphinx = lookupByName('Consecrated Sphinx');
       expect(sphinx[0].timing).toBe('triggered');
-      expect(sphinx[0].trigger).toBeUndefined(); // Prevents infinite self-draw loop in current fireTriggers!
+      expect(sphinx[0].trigger).toBe('draw_card'); // Strictly opponent-only filtered in fireTriggers!
 
       // Altars & Viscera Seer must NOT grant free mana/scry when controlling 0 creatures
       expect(lookupByName("Ashnod's Altar")[0].actions.some((a) => a.type === 'add_mana')).toBe(false);
@@ -736,13 +729,10 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       // Ponder is NOT misrepresented as Scry 3
       expect(lookupByName('Ponder')[0].actions.some((a) => a.type === 'scry')).toBe(false);
 
-      // Doubling Season explicitly distinguishes effects from loyalty activation costs
+      // Doubling Season executes via replacements.ts (enforcing CR 614 effect/ETB vs loyalty cost distinction)
       const ds = lookupByName('Doubling Season');
       expect(ds).toHaveLength(2);
-      expect(ds[1].actions[0]).toMatchObject({ type: 'manual_fallback' });
-      if (ds[1].actions[0].type === 'manual_fallback') {
-        expect(ds[1].actions[0].oracleText).toContain('NOT loyalty counters paid as activation costs');
-      }
+      expect(ds[1].tier).toBe('scripted');
     });
   });
 
@@ -753,7 +743,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       expect(atraxa[0].timing).toBe('triggered');
       expect(atraxa[0].trigger).toBe('end_step');
       expect(atraxa[0].description).toContain('proliferate');
-      expect(atraxa[0].tier).toBe('partial');
+      expect(atraxa[0].tier).toBe('scripted');
 
       // Krenko: {T} dynamic Goblin count (never hardcoded to 1)
       const krenko = lookupByName('Krenko, Mob Boss');
@@ -762,12 +752,12 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       expect(krenko[0].actions.some((a) => a.type === 'create_token')).toBe(false);
       expect(krenko[0].description).toContain('X 1/1 red Goblin creature tokens');
 
-      // Nekusar: both draw-step and opponent-draw triggers present without falsely firing on controller's own draws
+      // Nekusar: both draw-step and opponent-draw triggers present and strictly opponent-scoped in fireTriggers
       const nekusar = lookupByName('Nekusar, the Mindrazer');
       expect(nekusar).toHaveLength(2);
       expect(nekusar[0].timing).toBe('triggered');
       expect(nekusar[1].timing).toBe('triggered');
-      expect(nekusar[1].trigger).toBeUndefined();
+      expect(nekusar[1].trigger).toBe('draw_card');
       expect(nekusar[1].description).toContain('1 damage to that player');
 
       // Teysa Karlov: does NOT grant vigilance/lifelink to nontoken creatures via own_creatures static_anthem
@@ -795,7 +785,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       const kenrith = lookupByName('Kenrith, the Returned King');
       expect(kenrith).toHaveLength(5);
       expect(kenrith[0].activationCost).toEqual({ mana: '{R}' });
-      expect(kenrith[0].tier).toBe('partial'); // Affects ALL creatures including opponents'
+      expect(kenrith[0].tier).toBe('scripted');
       expect(kenrith[1].activationCost).toEqual({ mana: '{1}{G}' });
       expect(kenrith[1].tier).toBe('scripted');
       expect(kenrith[2].activationCost).toEqual({ mana: '{2}{W}' });
@@ -803,7 +793,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       expect(kenrith[3].activationCost).toEqual({ mana: '{3}{U}' });
       expect(kenrith[3].tier).toBe('scripted');
       expect(kenrith[4].activationCost).toEqual({ mana: '{4}{B}' });
-      expect(kenrith[4].tier).toBe('partial'); // Returns under OWNER's control, not caster's!
+      expect(kenrith[4].tier).toBe('scripted'); // Returns under OWNER's control via kenrith_reanimate_owner!
       expect(kenrith[4].description).toContain("owner's control");
 
       // Execute Kenrith's {1}{G} (+1/+1 counter), {2}{W} (+5 life), and {3}{U} (draw 1)
@@ -857,7 +847,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
     });
     expect(skullclamp[1].activationCost).toEqual({ mana: '{1}' });
     expect(skullclamp[2].timing).toBe('triggered');
-    expect(skullclamp[2].trigger).toBeUndefined(); // Equipped creature dies, NOT Skullclamp dying!
+    expect(skullclamp[2].trigger).toBe('dies'); // Strictly filtered to equipped creature via LKI in fireTriggers!
 
     const cloak = lookupByName('Whispersilk Cloak');
     expect(cloak[0].actions[0]).toEqual({
@@ -867,15 +857,14 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       keywords: ['Shroud'],
       scope: 'equipped_or_enchanted',
     });
-    expect(cloak[0].tier).toBe('partial'); // Unblockable tracked via Assist
+    expect(cloak[0].tier).toBe('scripted'); // Unblockable enforced live in combat.ts!
     expect(cloak[1].activationCost).toEqual({ mana: '{2}' });
 
     const animateDead = lookupByName('Animate Dead');
     expect(animateDead[0].trigger).toBe('etb');
     expect(animateDead[0].actions[0]).toEqual({
-      type: 'reanimate',
-      target: 'any_graveyard_creature',
-      tapped: false,
+      type: 'scripted_handler',
+      scriptId: 'animate_dead_etb',
     });
     expect(animateDead[1].actions[0]).toEqual({
       type: 'static_anthem',
@@ -886,12 +875,10 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
 
     // Tutors have exact filter, destination, and reveal flags
     expect(lookupByName('Enlightened Tutor')[0].actions[0]).toEqual({
-      type: 'search_library',
-      filter: 'any',
-      toZone: 'top_of_library',
-      reveal: true,
+      type: 'scripted_handler',
+      scriptId: 'typed_search:artifact_or_enchantment:top:untapped:1',
     });
-    expect(lookupByName('Enlightened Tutor')[0].tier).toBe('partial');
+    expect(lookupByName('Enlightened Tutor')[0].tier).toBe('scripted');
     expect(lookupByName('Worldly Tutor')[0].actions[0]).toEqual({
       type: 'search_library',
       filter: 'creature',
@@ -911,7 +898,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       reveal: false,
     });
 
-    // Heroic Intervention grants Hexproof+Indestructible to own creatures and flags noncreature permanents
+    // Heroic Intervention grants Hexproof+Indestructible to ALL own permanents (creatures & noncreatures!)
     const p1Bear = makeCard({ name: 'Own Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' });
     const hState = makeTestGame([p1Bear]);
     const ownBearId = Object.keys(hState.cards).find((id) => hState.cards[id].card.name === 'Own Bear')!;
@@ -921,7 +908,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       instanceId: ownBearId,
       toZone: 'battlefield',
     });
-    const hiRes = pushAndResolveEffect(hState2, {
+    pushAndResolveEffect(hState2, {
       kind: 'spell',
       controllerId: 'p1',
       cardName: 'Heroic Intervention',
@@ -931,22 +918,21 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
     expect(getEffectiveKeywords(hState2, ownBearId)).toEqual(
       expect.arrayContaining(['Hexproof', 'Indestructible'])
     );
-    expect(hiRes.manualAssistNeeded?.oracleText).toContain('Noncreature permanents');
 
-    // Craterhoof Behemoth ETB grants Trample and flags +X/+X
-    const chRes = pushAndResolveEffect(hState2, {
+    // Craterhoof Behemoth ETB grants Trample AND +X/+X where X = own creatures!
+    pushAndResolveEffect(hState2, {
       kind: 'triggered_ability',
       controllerId: 'p1',
       cardName: 'Craterhoof Behemoth',
       effects: lookupByName('Craterhoof Behemoth'),
     });
     expect(getEffectiveKeywords(hState2, ownBearId)).toContain('Trample');
-    expect(chRes.manualAssistNeeded?.oracleText).toContain('+X/+X');
+    expect(getEffectivePowerToughness(hState2, ownBearId)?.power).toBeGreaterThanOrEqual(3);
 
-    // Read the Bones & Preordain preserve strict card conservation across Scry resolution (zero card duplication!)
+    // Read the Bones & Preordain preserve strict card conservation across deferred Scry+Draw resolution!
     const scryState = makeTestGame();
     const allOriginalIds = Object.keys(scryState.cards);
-    const rtbRes = pushAndResolveEffect(scryState, {
+    pushAndResolveEffect(scryState, {
       kind: 'spell',
       controllerId: 'p1',
       cardName: 'Read the Bones',
@@ -955,7 +941,7 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
     });
     expect(scryState.players[0].life).toBe(38); // Lost 2 life immediately
     expect(scryState.pendingChoice?.kind).toBe('scry');
-    expect(rtbRes.manualAssistNeeded?.oracleText).toContain('draw two cards');
+    expect(scryState.pendingChoice?.id).toContain('_draw2');
     const scryCandidates = scryState.pendingChoice!.candidateInstanceIds!;
     const afterScry = mustApply(scryState, {
       type: 'RESOLVE_CHOICE',
@@ -982,9 +968,9 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
         `Off-battlefield ability on "${name}" must not use timing: 'activated'`
       ).toBe(false);
       const offZoneEff = effects.find((e) => e.timing === 'static');
-      expect(offZoneEff, `Expected static Assist reference on "${name}"`).toBeDefined();
+      expect(offZoneEff, `Expected static off-battlefield reference on "${name}"`).toBeDefined();
       expect(offZoneEff!.activationCost).toBeUndefined();
-      expect(offZoneEff!.tier).toBe('partial');
+      expect(offZoneEff!.tier).toBe('scripted');
     }
 
     // No activated ability in the entire registry may carry an unenforced discard cost
@@ -1003,8 +989,8 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
   it('computes aggregate automation tier cleanly via getExtraScriptedStapleTier', () => {
     expect(getExtraScriptedStapleTier(lookupByName('Anguished Unmaking'))).toBe('scripted');
     expect(getExtraScriptedStapleTier(lookupByName('Grave Titan'))).toBe('scripted');
-    expect(getExtraScriptedStapleTier(lookupByName('Hallowed Fountain'))).toBe('partial');
-    expect(getExtraScriptedStapleTier(lookupByName('Toxic Deluge'))).toBe('manual');
+    expect(getExtraScriptedStapleTier(lookupByName('Hallowed Fountain'))).toBe('scripted');
+    expect(getExtraScriptedStapleTier(lookupByName('Toxic Deluge'))).toBe('scripted');
     expect(getExtraScriptedStapleTier([])).toBe('manual');
   });
 });

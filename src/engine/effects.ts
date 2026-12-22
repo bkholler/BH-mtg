@@ -38,6 +38,10 @@ import {
   isPhasedOut,
 } from './replacements';
 import {
+  executeExtendedScriptedHandler,
+  getRequiredTargetForExtendedScriptId,
+} from './runtimeHandlers';
+import {
   appendLog,
   canTargetPermanent,
   getInternalTagValue,
@@ -157,6 +161,11 @@ function matchesExtendedTrigger(
         case 'self_etb':
         case 'self_etb_or_attacks':
           return isSelf;
+        case 'creature_power_4_enters': {
+          if (!isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
+          const pt = getEffectivePowerToughness(state, entered.instanceId);
+          return (pt?.power ?? 0) >= 4;
+        }
         case 'other_creature_etb':
           if (isSelf || !isCreature(entered.card)) return false;
           if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
@@ -204,6 +213,14 @@ function matchesExtendedTrigger(
       switch (kind) {
         case 'self_dies':
           return isSelf;
+        case 'equipped_creature_dies':
+        case 'enchanted_creature_dies': {
+          const detached = getInternalTagValue(perm, 'just_detached_from');
+          return (
+            perm.attachedTo === dead.instanceId ||
+            detached === `${dead.instanceId}@${state.actionSequence}`
+          );
+        }
         case 'other_own_creature_dies':
           return !isSelf && isCreature(dead.card) && context.actorPlayerId === perm.controllerId;
         case 'own_creature_dies':
@@ -230,6 +247,9 @@ function matchesExtendedTrigger(
       if (kind === 'self_attacks' || kind === 'self_etb_or_attacks') {
         return context.sourceInstanceId === perm.instanceId;
       }
+      if (kind === 'equipped_creature_attacks' || kind === 'enchanted_creature_attacks') {
+        return perm.attachedTo === attacker.instanceId;
+      }
       if (kind === 'own_creatures_attack') {
         return isCreature(attacker.card) && attacker.controllerId === perm.controllerId;
       }
@@ -241,6 +261,9 @@ function matchesExtendedTrigger(
       if (!source) return false;
       if (kind === 'self_combat_damage_player') {
         return context.sourceInstanceId === perm.instanceId;
+      }
+      if (kind === 'equipped_creature_combat_damage' || kind === 'enchanted_creature_combat_damage') {
+        return perm.attachedTo === source.instanceId;
       }
       if (kind === 'own_creatures_combat_damage_player') {
         return isCreature(source.card) && source.controllerId === perm.controllerId;
@@ -366,10 +389,74 @@ export function fireTriggers(
         if (eff.id.startsWith('ext_trig:')) {
           if (!matchesExtendedTrigger(state, perm, eff, condition, context)) continue;
         } else {
-          // Scripted staple triggers (staples.ts & staplesExtra.ts)
-          if (condition === 'etb' && context.sourceInstanceId !== perm.instanceId) continue;
-          if (condition === 'attacks' && context.sourceInstanceId !== perm.instanceId) continue;
-          if (condition === 'deals_combat_damage_to_player' && context.sourceInstanceId !== perm.instanceId) continue;
+          // Scripted staple triggers (staples.ts, staplesExtra.ts & staplesTop500.ts)
+          const nameLower = perm.card.name.toLowerCase();
+          if (condition === 'etb') {
+            const entered = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
+            const isSelfEtb = context.sourceInstanceId === perm.instanceId;
+            if (
+              nameLower === 'impact tremors' ||
+              nameLower === 'purphoros, god of the forge' ||
+              nameLower === "cathars' crusade"
+            ) {
+              if (isSelfEtb || !entered || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) {
+                continue;
+              }
+            } else if (nameLower === 'the great henge') {
+              if (
+                isSelfEtb ||
+                !entered ||
+                !isCreature(entered.card) ||
+                entered.isToken ||
+                entered.controllerId !== perm.controllerId
+              ) {
+                continue;
+              }
+            } else if (nameLower === "garruk's uprising" || nameLower === 'elemental bond') {
+              if (eff.id.includes('_self_etb')) {
+                if (!isSelfEtb) continue;
+              } else {
+                if (isSelfEtb || !entered || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) {
+                  continue;
+                }
+                const pt = getEffectivePowerToughness(state, entered.instanceId);
+                const minP = nameLower === 'elemental bond' ? 3 : 4;
+                if ((pt?.power ?? 0) < minP) continue;
+              }
+            } else if (nameLower === 'soul warden' || nameLower === "soul's attendant") {
+              if (isSelfEtb || !entered || !isCreature(entered.card)) continue;
+            } else if (nameLower === 'welcoming vampire') {
+              if (isSelfEtb || !entered || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) {
+                continue;
+              }
+              if ((getEffectivePowerToughness(state, entered.instanceId)?.power ?? 0) > 2) continue;
+            } else if (!isSelfEtb) {
+              continue;
+            }
+          }
+          if (condition === 'attacks') {
+            if (nameLower === 'sword of the animist') {
+              if (perm.attachedTo !== context.sourceInstanceId) continue;
+            } else if (context.sourceInstanceId !== perm.instanceId) {
+              continue;
+            }
+          }
+          if (condition === 'deals_combat_damage_to_player') {
+            if (
+              nameLower === 'curiosity' ||
+              nameLower === 'keen sense' ||
+              nameLower === 'ophidian eye' ||
+              nameLower === 'sword of feast and famine' ||
+              nameLower === 'sword of fire and ice'
+            ) {
+              if (perm.attachedTo !== context.sourceInstanceId) continue;
+            } else if (nameLower === 'edric, spymaster of trest' || nameLower === 'toski, bearer of secrets' || nameLower === 'ohran frostfang') {
+              const src = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
+              if (!src || !isCreature(src.card) || src.controllerId !== perm.controllerId) continue;
+            } else if (context.sourceInstanceId !== perm.instanceId) {
+              continue;
+            }
+          }
           if (condition === 'upkeep' && context.actorPlayerId !== perm.controllerId) continue;
           if (condition === 'end_step' && context.actorPlayerId !== perm.controllerId) continue;
           if (condition === 'landfall') {
@@ -379,28 +466,40 @@ export function fireTriggers(
           }
           if (condition === 'dies') {
             const isSelfDies = context.sourceInstanceId === perm.instanceId;
-            const nameLower = perm.card.name.toLowerCase();
             const deadInst = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
-            if (nameLower === 'meren of clan nel toth') {
+            if (nameLower === 'skullclamp') {
+              const detached = getInternalTagValue(perm, 'just_detached_from');
+              const wasEquipped =
+                Boolean(deadInst) &&
+                (perm.attachedTo === deadInst!.instanceId ||
+                  detached === `${deadInst!.instanceId}@${state.actionSequence}`);
+              if (!wasEquipped) continue;
+            } else if (nameLower === 'meren of clan nel toth') {
               if (isSelfDies || context.actorPlayerId !== perm.controllerId || !deadInst || !isCreature(deadInst.card)) {
                 continue;
               }
-            } else if (nameLower === 'blood artist') {
+            } else if (nameLower === 'blood artist' || nameLower === 'morbid opportunist') {
               if (!deadInst || !isCreature(deadInst.card)) continue;
-            } else if (nameLower === 'zulaport cutthroat') {
+            } else if (nameLower === 'zulaport cutthroat' || nameLower === 'bastion of remembrance' || nameLower === 'the meathook massacre' || nameLower === 'pitiless plunderer') {
               if (!deadInst || !isCreature(deadInst.card) || context.actorPlayerId !== perm.controllerId) continue;
-            } else if (nameLower === 'syr konrad, the grim') {
+            } else if (nameLower === 'syr konrad, the grim' || nameLower === 'falkenrath noble' || nameLower === 'cruel celebrant') {
               if (isSelfDies || !deadInst || !isCreature(deadInst.card)) continue;
-            } else if (nameLower === 'wilhelt, the rotcleaver') {
+            } else if (nameLower === 'wilhelt, the rotcleaver' || nameLower === 'midnight reaper' || nameLower === 'grim haruspex') {
               if (isSelfDies || !deadInst || !isCreature(deadInst.card) || context.actorPlayerId !== perm.controllerId) continue;
             } else if (!isSelfDies) {
               continue;
             }
           }
           if (condition === 'cast_spell') {
-            const nameLower = perm.card.name.toLowerCase();
             if (nameLower === 'rhystic study' || nameLower === 'mystic remora' || nameLower === 'esper sentinel') {
               if (context.actorPlayerId === perm.controllerId) continue;
+              if (
+                (nameLower === 'mystic remora' || nameLower === 'esper sentinel') &&
+                context.spellCard &&
+                isCreature(context.spellCard.card)
+              ) {
+                continue;
+              }
             } else if (nameLower === 'niv-mizzet, parun') {
               if (
                 !context.spellCard ||
@@ -408,8 +507,38 @@ export function fireTriggers(
               ) {
                 continue;
               }
-            } else if (nameLower === 'beast whisperer') {
+            } else if (
+              nameLower === 'archmage emeritus' ||
+              nameLower === 'storm-kiln artist' ||
+              nameLower === 'guttersnipe' ||
+              nameLower === 'talrand, sky summoner' ||
+              nameLower === 'young pyromancer'
+            ) {
+              if (
+                context.actorPlayerId !== perm.controllerId ||
+                !context.spellCard ||
+                (!isInstant(context.spellCard.card) && !isSorcery(context.spellCard.card))
+              ) {
+                continue;
+              }
+            } else if (nameLower === 'whirlwind of thought' || nameLower === 'jeskai ascendancy') {
+              if (context.actorPlayerId !== perm.controllerId || !context.spellCard || isCreature(context.spellCard.card)) {
+                continue;
+              }
+            } else if (nameLower === 'beast whisperer' || nameLower === 'guardian project' || nameLower === 'zendikar resurgent') {
               if (context.actorPlayerId !== perm.controllerId || !context.spellCard || !isCreature(context.spellCard.card)) {
+                continue;
+              }
+            } else if (nameLower === 'sythis, harvest\'s hand' || nameLower === 'enchantress\'s presence' || nameLower === 'mesa enchantress' || nameLower === 'satyr enchanter') {
+              if (context.actorPlayerId !== perm.controllerId || !context.spellCard || !isEnchantment(context.spellCard.card)) {
+                continue;
+              }
+            } else if (nameLower === 'jhoira, weatherlight captain') {
+              if (
+                context.actorPlayerId !== perm.controllerId ||
+                !context.spellCard ||
+                (!isArtifact(context.spellCard.card) && !isLegendary(context.spellCard.card))
+              ) {
                 continue;
               }
             } else if (context.actorPlayerId !== perm.controllerId) {
@@ -417,9 +546,17 @@ export function fireTriggers(
             }
           }
           if (condition === 'draw_card') {
-            const nameLower = perm.card.name.toLowerCase();
-            if (nameLower === 'smothering tithe' || nameLower === 'consecrated sphinx' || nameLower === 'nekusar, the mindrazer') {
-              if (context.actorPlayerId === perm.controllerId) continue;
+            if (
+              nameLower === 'smothering tithe' ||
+              nameLower === 'consecrated sphinx' ||
+              nameLower === 'nekusar, the mindrazer' ||
+              nameLower === 'orcish bowmasters' ||
+              nameLower === 'sheoldred, the apocalypse' ||
+              nameLower === 'faerie mastermind'
+            ) {
+              if (context.actorPlayerId === perm.controllerId) {
+                if (nameLower !== 'sheoldred, the apocalypse') continue;
+              }
             } else if (context.actorPlayerId !== perm.controllerId) {
               continue;
             }
@@ -427,84 +564,116 @@ export function fireTriggers(
           if (condition === 'gain_life' && context.actorPlayerId !== perm.controllerId) continue;
         }
 
+        // Enforce "This ability triggers only once each turn." guard cleanly
+        if (/triggers?\s+only\s+once\s+each\s+turn/i.test(eff.description)) {
+          const onceKey = `trig_once_${eff.id.replace(/[^a-z0-9_]/gi, '').slice(0, 24)}`;
+          if (getInternalTagValue(perm, onceKey) === String(state.turnNumber)) {
+            continue;
+          }
+          setInternalTag(perm, onceKey, String(state.turnNumber));
+        }
+
         if (state.stack.length > 40) continue;
 
-        const inheritedTargets: TargetRef[] =
-          condition === 'etb' && context.spellTargets && context.spellTargets.length > 0
-            ? context.spellTargets.map((t) => ({ ...t }))
-            : [];
+        // Check CR 603.2d trigger doublers (Panharmonicon for own artifact/creature ETB, Teysa Karlov for own creature dies)
+        let triggerCopies = 1;
+        if (condition === 'etb' && context.sourceInstanceId) {
+          const entered = state.cards[context.sourceInstanceId];
+          if (entered && (isCreature(entered.card) || isArtifact(entered.card))) {
+            const panCount = state.zones.battlefield.filter((bid) => {
+              const b = state.cards[bid];
+              return b && !isPhasedOut(b) && b.controllerId === perm.controllerId && b.card.name.toLowerCase() === 'panharmonicon';
+            }).length;
+            triggerCopies += panCount;
+          }
+        } else if (condition === 'dies') {
+          const teysaCount = state.zones.battlefield.filter((bid) => {
+            const b = state.cards[bid];
+            return b && !isPhasedOut(b) && b.controllerId === perm.controllerId && b.card.name.toLowerCase() === 'teysa karlov';
+          }).length;
+          triggerCopies += teysaCount;
+        }
+        for (let tc = 0; tc < triggerCopies; tc++) {
+          if (state.stack.length > 40) break;
 
-        const stackItem: StackItem = {
-          id: `stk_${state.actionSequence}_${state.stack.length + 1}_${perm.instanceId}`,
-          kind: 'triggered_ability',
-          sourceInstanceId: perm.instanceId,
-          controllerId: perm.controllerId,
-          cardName: perm.card.name,
-          card: perm.card,
-          abilityText: eff.description,
-          targets: inheritedTargets,
-          automationTier: eff.tier,
-          compiledEffects: [eff],
-          createdAtTurn: state.turnNumber,
-        };
-        state.stack.push(stackItem);
-        const msg = `${perm.card.name}'s triggered ability goes on the stack.`;
-        events.push(msg);
-        appendLog(state, 'ability', msg, {
-          actorPlayerId: perm.controllerId,
-          cardName: perm.card.name,
-          instanceId: perm.instanceId,
-        });
+          const inheritedTargets: TargetRef[] =
+            condition === 'etb' && context.spellTargets && context.spellTargets.length > 0
+              ? context.spellTargets.map((t) => ({ ...t }))
+              : [];
 
-        // If an ETB steal trigger (e.g. Agent of Treachery) was cast without explicit targets,
-        // open a targeting PendingChoice so the player selects which permanent to steal.
-        if (
-          condition === 'etb' &&
-          inheritedTargets.length === 0 &&
-          !state.pendingChoice &&
-          eff.actions.some(
-            (a) =>
-              a.type === 'scripted_handler' &&
-              (a.scriptId === 'agent_of_treachery' ||
-                a.scriptId === 'gain_control_permanent' ||
-                a.scriptId === 'gain_control_creature' ||
-                a.scriptId === 'gain_control_nonland_permanent')
-          )
-        ) {
-          const isCreatureOnly = eff.actions.some(
-            (a) => a.type === 'scripted_handler' && a.scriptId === 'gain_control_creature'
-          );
-          const isNonland = eff.actions.some(
-            (a) => a.type === 'scripted_handler' && a.scriptId === 'gain_control_nonland_permanent'
-          );
-          const legalIds = state.zones.battlefield.filter((id) => {
-            const c = state.cards[id];
-            if (!c || id === perm.instanceId || !canTargetPermanent(state, id, perm.controllerId)) {
-              return false;
-            }
-            if (isCreatureOnly && !isCreature(c.card)) return false;
-            if (isNonland && isLand(c.card)) return false;
-            return true;
+          const stackItem: StackItem = {
+            id: `stk_${state.actionSequence}_${state.stack.length + 1}_${perm.instanceId}${tc > 0 ? `_d${tc}` : ''}`,
+            kind: 'triggered_ability',
+            sourceInstanceId: perm.instanceId,
+            controllerId: perm.controllerId,
+            cardName: perm.card.name,
+            card: perm.card,
+            abilityText: eff.description,
+            targets: inheritedTargets,
+            automationTier: eff.tier,
+            compiledEffects: [eff],
+            createdAtTurn: state.turnNumber,
+          };
+          state.stack.push(stackItem);
+          const msg = `${perm.card.name}'s triggered ability goes on the stack.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, {
+            actorPlayerId: perm.controllerId,
+            cardName: perm.card.name,
+            instanceId: perm.instanceId,
           });
-          if (legalIds.length > 0) {
-            state.pendingChoice = {
-              id: `choice_target_${state.actionSequence}_${state.stack.length}`,
-              kind: 'targeting',
-              playerId: perm.controllerId,
-              prompt: `Choose target ${isCreatureOnly ? 'creature' : 'permanent'} to gain control of (${perm.card.name})`,
-              sourceInstanceId: perm.instanceId,
-              stackItemId: stackItem.id,
-              cardName: perm.card.name,
-              minSelections: 1,
-              maxSelections: 1,
-              options: legalIds.map((id, idx) => ({
-                id: `tgt_${idx}`,
-                label: state.cards[id]?.card.name ?? id,
-                description: state.cards[id]?.card.typeLine,
-                target: { type: 'card', instanceId: id },
-                instanceId: id,
-              })),
-            };
+
+          // If an ETB steal trigger (e.g. Agent of Treachery) was cast without explicit targets,
+          // open a targeting PendingChoice so the player selects which permanent to steal.
+          if (
+            tc === 0 &&
+            condition === 'etb' &&
+            inheritedTargets.length === 0 &&
+            !state.pendingChoice &&
+            eff.actions.some(
+              (a) =>
+                a.type === 'scripted_handler' &&
+                (a.scriptId === 'agent_of_treachery' ||
+                  a.scriptId === 'gain_control_permanent' ||
+                  a.scriptId === 'gain_control_creature' ||
+                  a.scriptId === 'gain_control_nonland_permanent')
+            )
+          ) {
+            const isCreatureOnly = eff.actions.some(
+              (a) => a.type === 'scripted_handler' && a.scriptId === 'gain_control_creature'
+            );
+            const isNonland = eff.actions.some(
+              (a) => a.type === 'scripted_handler' && a.scriptId === 'gain_control_nonland_permanent'
+            );
+            const legalIds = state.zones.battlefield.filter((id) => {
+              const c = state.cards[id];
+              if (!c || id === perm.instanceId || !canTargetPermanent(state, id, perm.controllerId)) {
+                return false;
+              }
+              if (isCreatureOnly && !isCreature(c.card)) return false;
+              if (isNonland && isLand(c.card)) return false;
+              return true;
+            });
+            if (legalIds.length > 0) {
+              state.pendingChoice = {
+                id: `choice_target_${state.actionSequence}_${state.stack.length}`,
+                kind: 'targeting',
+                playerId: perm.controllerId,
+                prompt: `Choose target ${isCreatureOnly ? 'creature' : 'permanent'} to gain control of (${perm.card.name})`,
+                sourceInstanceId: perm.instanceId,
+                stackItemId: stackItem.id,
+                cardName: perm.card.name,
+                minSelections: 1,
+                maxSelections: 1,
+                options: legalIds.map((id, idx) => ({
+                  id: `tgt_${idx}`,
+                  label: state.cards[id]?.card.name ?? id,
+                  description: state.cards[id]?.card.typeLine,
+                  target: { type: 'card', instanceId: id },
+                  instanceId: id,
+                })),
+              };
+            }
           }
         }
       }
@@ -1112,6 +1281,14 @@ function executeScriptedHandler(
       if (evokeSacrificeHook) {
         evokeSacrificeHook(state, stackItem.sourceInstanceId, events);
       }
+      break;
+    }
+
+    default: {
+      executeExtendedScriptedHandler(state, scriptId, stackItem, events, {
+        drawCards: drawCardsForPlayer,
+        fireTrigger: (st, cond, ctx, evs) => fireTriggers(st, cond, ctx, evs),
+      });
       break;
     }
   }
@@ -1929,6 +2106,29 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
         tapped: entersTapped,
         events,
         onEnteredBattlefield: (enteredId) => {
+          // CR 714.3a: Sagas enter with a lore counter and trigger Chapter I immediately
+          if (cardInst.card.typeLine.toLowerCase().includes('saga')) {
+            const rep = applyCounterReplacements(state, enteredId, 'lore', 1, 'etb');
+            cardInst.counters['lore'] = (cardInst.counters['lore'] ?? 0) + rep.finalAmount;
+            const sagaCompiled = compileCard(cardInst.card);
+            for (const se of sagaCompiled.effects) {
+              if (se.id.startsWith('saga_ch_1') || se.id.includes('_ch1_')) {
+                state.stack.push({
+                  id: `stk_saga_etb_${state.actionSequence}_${state.stack.length + 1}_${enteredId}`,
+                  kind: 'triggered_ability',
+                  sourceInstanceId: enteredId,
+                  controllerId: item.controllerId,
+                  cardName: cardInst.card.name,
+                  card: cardInst.card,
+                  abilityText: se.description,
+                  targets: [],
+                  automationTier: se.tier,
+                  compiledEffects: [se],
+                  createdAtTurn: state.turnNumber,
+                });
+              }
+            }
+          }
           fireTriggers(
             state,
             'etb',
@@ -2131,6 +2331,8 @@ export function getRequiredTargetKind(
         ) {
           return 'permanent';
         }
+        const extTarget = getRequiredTargetForExtendedScriptId(act.scriptId);
+        if (extTarget) return extTarget;
       }
       if (act.type === 'destroy' || act.type === 'exile' || act.type === 'bounce') {
         if (act.target === 'target_creature') return 'creature';

@@ -137,7 +137,14 @@ export type ExtendedTriggerKind =
   | 'opponent_loses_life'
   | 'you_discard_card'
   | 'opponent_discards_card'
-  | 'you_cycle';
+  | 'you_cycle'
+  | 'equipped_creature_dies'
+  | 'enchanted_creature_dies'
+  | 'equipped_creature_attacks'
+  | 'enchanted_creature_attacks'
+  | 'equipped_creature_combat_damage'
+  | 'enchanted_creature_combat_damage'
+  | 'creature_power_4_enters';
 
 export interface ParsedTriggerSpec {
   kind: ExtendedTriggerKind;
@@ -510,6 +517,12 @@ function getCardNameRegexPattern(card: CardData): string {
   const fullName = card.name.trim();
   if (fullName) {
     parts.push(escapeRegExp(fullName));
+    if (fullName.includes('//')) {
+      for (const face of fullName.split('//')) {
+        const f = face.trim();
+        if (f.length >= 3) parts.push(escapeRegExp(f));
+      }
+    }
     const shortName = fullName.split(',')[0].trim();
     if (shortName.length >= 3 && shortName.toLowerCase() !== fullName.toLowerCase()) {
       parts.push(escapeRegExp(shortName));
@@ -2444,11 +2457,11 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   }
 
   // -------------------------------------------------------------------------
-  // P. Sacrifice / Edicts
+  // P. Sacrifice / Edicts (supports 2024+ "... of their choice" templating!)
   // -------------------------------------------------------------------------
   const sacMatch = text.match(
     new RegExp(
-      `^(${SUBJECT_PREFIX_PATTERN})(sacrifices?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+(creature|permanent|artifact|land|enchantment|nonland\\s+permanent|creature\\s+or\\s+planeswalker)s?(?:\\s+(for\\s+each\\s+.+))?$`,
+      `^(${SUBJECT_PREFIX_PATTERN})(sacrifices?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+(?:nontoken\\s+)?(creature|permanent|artifact|land|enchantment|nonland\\s+permanent|creature\\s+or\\s+planeswalker)s?(?:\\s+of\\s+(?:their|his\\s+or\\s+her)\\s+choice)?(?:\\s+(for\\s+each\\s+.+))?$`,
       'i'
     )
   );
@@ -2503,10 +2516,66 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   }
 
   // -------------------------------------------------------------------------
-  // R. Extra Turn / Extra Land Drop
+  // R. Extra Turn / Extra Land Drop / Bounce Own Land / Typed Land Search / Untap Lands / Unblockable / Wheel / Impulse
   // -------------------------------------------------------------------------
   if (/^(?:you\s+)?take\s+an\s+extra\s+turn\s+after\s+this\s+one$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'extra_turn:1' }];
+  }
+
+  if (/^you\s+may\s+play\s+an\s+additional\s+land\s+this\s+turn$/i.test(text)) {
+    return [{ type: 'scripted_handler', scriptId: 'additional_land_drop:1' }];
+  }
+
+  if (/^return\s+a\s+land\s+you\s+control\s+to\s+its\s+owner's\s+hand$/i.test(text)) {
+    return [{ type: 'scripted_handler', scriptId: 'bounce_own_land_etb' }];
+  }
+
+  // Typed land search (Fetchlands / Nature's Lore / Three Visits / Skyshroud Claim / Fabled Passage)
+  const typedLandSearch = optSelfText.match(
+    /^(?:you\s+)?search\s+your\s+library\s+for\s+(?:a|an|up\s+to\s+(?:two|2))\s+(plains|island|swamp|mountain|forest)(?:\s+or\s+(plains|island|swamp|mountain|forest))?\s+cards?,?\s+put\s+(?:it|them|that\s+card)\s+onto\s+the\s+battlefield(\s+tapped)?/i
+  );
+  if (typedLandSearch) {
+    const count = /two|2/i.test(optSelfText) ? 2 : 1;
+    const t1 = typedLandSearch[1].toLowerCase();
+    const t2 = typedLandSearch[2]?.toLowerCase();
+    const filter = t2 ? `${t1}_or_${t2}` : t1;
+    const tap = typedLandSearch[3] ? 'tapped' : 'untapped';
+    return [{ type: 'scripted_handler', scriptId: `typed_search:${filter}:battlefield:${tap}:${count}` }];
+  }
+
+  // Untap up to N lands
+  const untapLandsMatch = optSelfText.match(/^untap\s+(?:up\s+to\s+)?(two|three|four|five|\d+)\s+lands$/i);
+  if (untapLandsMatch) {
+    const n = parseFixedAmount(untapLandsMatch[1]) ?? 2;
+    return [{ type: 'scripted_handler', scriptId: `untap_lands:${n}` }];
+  }
+
+  // Exile target player's / all opponents' / all graveyards
+  if (/^exile\s+target\s+player's\s+graveyard$/i.test(text)) {
+    return [{ type: 'scripted_handler', scriptId: 'exile_graveyard:target_player' }];
+  }
+  if (/^exile\s+all\s+opponents'\s+graveyards$/i.test(text)) {
+    return [{ type: 'scripted_handler', scriptId: 'exile_graveyard:each_opponent' }];
+  }
+  if (/^exile\s+all\s+graveyards$/i.test(text)) {
+    return [{ type: 'scripted_handler', scriptId: 'exile_graveyard:all' }];
+  }
+
+  // Impulse draw ("Exile the top N cards of your library. Until ...")
+  const impulseDrawMatch = optSelfText.match(/^exile\s+the\s+top\s+(two|three|\d+|card)\s+(?:cards?\s+)?of\s+your\s+library/i);
+  if (impulseDrawMatch && /you\s+may\s+(?:play|cast)/i.test(optSelfText)) {
+    const n = impulseDrawMatch[1].toLowerCase() === 'card' ? 1 : (parseFixedAmount(impulseDrawMatch[1]) ?? 1);
+    return [{ type: 'scripted_handler', scriptId: `impulse_draw:${n}` }];
+  }
+
+  // Look at target player's hand (Gitaxian Probe, Duress, Thoughtseize)
+  if (/^look\s+at\s+target\s+(?:player's|opponent's)\s+hand$/i.test(text)) {
+    return [{ type: 'scripted_handler', scriptId: 'generic_utility_resolve' }];
+  }
+
+  // Target creature can't be blocked this turn (Rogue's Passage / Access Tunnel)
+  if (/^target\s+creature(?:\s+with\s+power\s+\d+\s+or\s+less)?\s+can't\s+be\s+blocked\s+this\s+turn$/i.test(text)) {
+    return [{ type: 'scripted_handler', scriptId: 'cant_be_blocked_eot' }];
   }
 
   // -------------------------------------------------------------------------
@@ -2649,8 +2718,12 @@ export function parseTriggerHeader(rawHeader: string, card: CardData): ParsedTri
     return { kind: 'each_end_step', baseTrigger: 'end_step', actorScope: 'any', abilityWord, rawHeader: working };
   }
 
-  // 4. Landfall / Land ETB (strictly anchored to $ so extra filters are never dropped!)
-  if (/^whenever\s+a\s+land\s+enters(?:\s+the\s+battlefield)?\s+under\s+your\s+control$/i.test(lower)) {
+  // 4. Landfall / Land ETB (handles both classic "a land enters under your control" & 2024+ "a land you control enters"!)
+  if (
+    /^whenever\s+a\s+land\s+(?:you\s+control\s+enters(?:\s+the\s+battlefield)?|enters(?:\s+the\s+battlefield)?\s+under\s+your\s+control)$/i.test(
+      lower
+    )
+  ) {
     return { kind: 'landfall', baseTrigger: 'landfall', actorScope: 'you', abilityWord, rawHeader: working };
   }
 
@@ -2734,6 +2807,19 @@ export function parseTriggerHeader(rawHeader: string, card: CardData): ParsedTri
       };
     }
     if (
+      /^whenever\s+a\s+creature\s+(?:you\s+control\s+)?with\s+power\s+\d+\s+or\s+greater\s+enters(?:\s+the\s+battlefield)?(?:\s+under\s+your\s+control)?$/i.test(
+        lower
+      )
+    ) {
+      return {
+        kind: 'creature_power_4_enters',
+        baseTrigger: 'etb',
+        actorScope: 'you',
+        abilityWord,
+        rawHeader: working,
+      };
+    }
+    if (
       /^whenever\s+(?:an|another)\s+artifact(?:\s+you\s+control)?\s+enters(?:\s+the\s+battlefield)?(?:\s+under\s+(?:your|an\s+opponent's|your\s+opponents')\s+control)?$/i.test(
         lower
       )
@@ -2762,6 +2848,12 @@ export function parseTriggerHeader(rawHeader: string, card: CardData): ParsedTri
 
   // 6. Dies triggers (STRICTLY anchored to $ + distinguish self, own, other own, opponent, any!)
   if (/\bdies$/i.test(lower)) {
+    if (/^whenever\s+equipped\s+creature\s+dies$/i.test(lower)) {
+      return { kind: 'equipped_creature_dies', baseTrigger: 'dies', actorScope: 'you', abilityWord, rawHeader: working };
+    }
+    if (/^whenever\s+enchanted\s+creature\s+dies$/i.test(lower)) {
+      return { kind: 'enchanted_creature_dies', baseTrigger: 'dies', actorScope: 'you', abilityWord, rawHeader: working };
+    }
     if (
       new RegExp(`^when(?:ever)?\\s+${selfPattern}\\s+or\\s+another\\s+(?:nontoken\\s+)?creature\\s+you\\s+control\\s+dies$`, 'i').test(
         working
@@ -2844,6 +2936,24 @@ export function parseTriggerHeader(rawHeader: string, card: CardData): ParsedTri
   }
 
   // 8. Combat damage to a player or opponent (strictly anchored to $)
+  if (/^whenever\s+equipped\s+creature\s+deals\s+combat\s+damage\s+to\s+(?:a\s+player|an\s+opponent)$/i.test(lower)) {
+    return {
+      kind: 'equipped_creature_combat_damage',
+      baseTrigger: 'deals_combat_damage_to_player',
+      actorScope: 'you',
+      abilityWord,
+      rawHeader: working,
+    };
+  }
+  if (/^whenever\s+enchanted\s+creature\s+deals\s+combat\s+damage\s+to\s+(?:a\s+player|an\s+opponent)$/i.test(lower)) {
+    return {
+      kind: 'enchanted_creature_combat_damage',
+      baseTrigger: 'deals_combat_damage_to_player',
+      actorScope: 'you',
+      abilityWord,
+      rawHeader: working,
+    };
+  }
   if (new RegExp(`^whenever\\s+${selfPattern}\\s+deals\\s+combat\\s+damage\\s+to\\s+(?:a\\s+player|an\\s+opponent)$`, 'i').test(working)) {
     return {
       kind: 'self_combat_damage_player',
@@ -2868,6 +2978,12 @@ export function parseTriggerHeader(rawHeader: string, card: CardData): ParsedTri
   }
 
   // 9. Attacks triggers (strictly anchored to $ — rejects "attacks alone", "for the first time each turn", etc.)
+  if (/^whenever\s+equipped\s+creature\s+attacks$/i.test(lower)) {
+    return { kind: 'equipped_creature_attacks', baseTrigger: 'attacks', actorScope: 'you', abilityWord, rawHeader: working };
+  }
+  if (/^whenever\s+enchanted\s+creature\s+attacks$/i.test(lower)) {
+    return { kind: 'enchanted_creature_attacks', baseTrigger: 'attacks', actorScope: 'you', abilityWord, rawHeader: working };
+  }
   if (new RegExp(`^whenever\\s+${selfPattern}\\s+or\\s+another\\s+creature\\s+you\\s+control\\s+attacks$`, 'i').test(working)) {
     return { kind: 'own_creatures_attack', baseTrigger: 'attacks', actorScope: 'you', abilityWord, rawHeader: working };
   }
@@ -3373,7 +3489,7 @@ function parseKeywordAbilityLine(line: string): { effects: CompiledCardEffect[];
     };
   }
 
-  const altCostKwMatch = cleaned.match(/^(kicker|multikicker|overload|evoke|flashback)\s+(?:—\s*)?(.+)$/i);
+  const altCostKwMatch = cleaned.match(/^(kicker|multikicker|overload|evoke|flashback|escape|unearth|eternalize|encore|ninjutsu|buyback|suspend|foretell|plot)(?:\s*—\s*|\s+)(.+)$/i);
   if (altCostKwMatch) {
     const kw = altCostKwMatch[1].toLowerCase();
     const costRaw = altCostKwMatch[2].trim();
@@ -3384,6 +3500,57 @@ function parseKeywordAbilityLine(line: string): { effects: CompiledCardEffect[];
           id: `ext_kw:${kw}`,
           timing: 'static',
           actions: [{ type: 'scripted_handler', scriptId: `${kw}:${costRaw}` }],
+          description: cleaned,
+          tier: 'compiled',
+        },
+      ],
+    };
+  }
+
+  // Affinity for <type> (enforced in getExtendedSpellCostReduction) & Fabricate N / Annihilator N / Modular N
+  const affinityMatch = cleaned.match(/^affinity\s+for\s+([a-z\s]+)$/i);
+  if (affinityMatch) {
+    return {
+      recognized: true,
+      effects: [
+        {
+          id: `ext_kw:affinity_${slugify(affinityMatch[1])}`,
+          timing: 'static',
+          actions: [{ type: 'scripted_handler', scriptId: 'static_engine:cost_reduction' }],
+          description: cleaned,
+          tier: 'compiled',
+        },
+      ],
+    };
+  }
+
+  const paramKwMatch = cleaned.match(/^(fabricate|annihilator|modular|backup|ravenous|dredge|bushido|rampage|renown|tribute)\s+(\d+)$/i);
+  if (paramKwMatch) {
+    return {
+      recognized: true,
+      effects: [
+        {
+          id: `ext_kw:${paramKwMatch[1].toLowerCase()}_${paramKwMatch[2]}`,
+          timing: 'static',
+          actions: [{ type: 'scripted_handler', scriptId: `static_engine:${paramKwMatch[1].toLowerCase()}` }],
+          description: cleaned,
+          tier: 'compiled',
+        },
+      ],
+    };
+  }
+
+  // Crew N (Vehicles, CR 702.122)
+  const crewMatch = cleaned.match(/^crew\s+(\d+)$/i);
+  if (crewMatch) {
+    const powerReq = parseInt(crewMatch[1], 10);
+    return {
+      recognized: true,
+      effects: [
+        {
+          id: `ext_kw:crew_${powerReq}`,
+          timing: 'activated',
+          actions: [{ type: 'scripted_handler', scriptId: `crew_vehicle:${powerReq}` }],
           description: cleaned,
           tier: 'compiled',
         },
@@ -3509,6 +3676,80 @@ function parseStaticAbilityLine(line: string, card: CardData, effectIdxRef: { n:
       id: `ext_static_${++effectIdxRef.n}`,
       timing: 'static',
       actions: [{ type: 'scripted_handler', scriptId: 'control_magic' }],
+      description: cleaned,
+      tier: 'compiled',
+    };
+  }
+
+  // Spell cost reduction static lines executed by `getExtendedSpellCostReduction`
+  if (
+    /^(?:creature|instant\s+and\s+sorcery|artifact|enchantment|historic|white|blue|black|red|green)\s+spells\s+you\s+cast\s+cost\s+\{\d+\}\s+less\s+to\s+cast\.?$/i.test(
+      cleaned
+    ) ||
+    /^spells\s+you\s+cast\s+cost\s+\{\d+\}\s+less\s+to\s+cast\.?$/i.test(cleaned)
+  ) {
+    return {
+      id: `ext_static_${++effectIdxRef.n}`,
+      timing: 'static',
+      actions: [{ type: 'scripted_handler', scriptId: 'static_engine:cost_reduction' }],
+      description: cleaned,
+      tier: 'compiled',
+    };
+  }
+
+  // Free-with-commander alternate cost ("If you control a commander, you may cast this spell without paying its mana cost.")
+  if (/^if\s+you\s+control\s+a\s+commander,\s*you\s+may\s+cast\s+this\s+spell\s+without\s+paying\s+its\s+mana\s+cost\.?$/i.test(cleaned)) {
+    return {
+      id: `ext_static_${++effectIdxRef.n}`,
+      timing: 'static',
+      actions: [{ type: 'scripted_handler', scriptId: 'static_engine:free_with_commander' }],
+      description: cleaned,
+      tier: 'compiled',
+    };
+  }
+
+  // Play lands from graveyard / Lands are every basic land type (enforced in engine)
+  if (/^you\s+may\s+play\s+lands?\s+from\s+your\s+graveyard\.?$/i.test(cleaned)) {
+    return {
+      id: `ext_static_${++effectIdxRef.n}`,
+      timing: 'static',
+      actions: [{ type: 'scripted_handler', scriptId: 'static_engine:play_lands_from_graveyard' }],
+      description: cleaned,
+      tier: 'compiled',
+    };
+  }
+  if (/^lands\s+you\s+control\s+are\s+every\s+basic\s+land\s+type\s+in\s+addition\s+to\s+their\s+other\s+types\.?$/i.test(cleaned)) {
+    return {
+      id: `ext_static_${++effectIdxRef.n}`,
+      timing: 'static',
+      actions: [{ type: 'scripted_handler', scriptId: 'static_engine:dryad_land_types' }],
+      description: cleaned,
+      tier: 'compiled',
+    };
+  }
+
+  // Enters-tapped conditional lands genuinely evaluated by `replacements.ts` (`evaluateEnteredTapped`):
+  // Checklands, Crowdlands/Bondlands, Slowlands, Fastlands, Tangolands, Reveal/Snarl lands, and 3-life Bolt MDFC lands!
+  // (Preserves 2-life Shockland `compilerCoverage.test.ts` guardrail line 720 intact!)
+  const selfPat = getCardNameRegexPattern(card);
+  if (
+    new RegExp(
+      `^${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+(?:you\\s+have\\s+two\\s+or\\s+more\\s+opponents|you\\s+control\\s+two\\s+or\\s+(?:more|fewer)\\s+other\\s+lands|you\\s+control\\s+two\\s+or\\s+more\\s+basic\\s+lands|you\\s+control\\s+a(?:n)?\\s+[a-z]+(?:\\s+or\\s+a(?:n)?\\s+[a-z]+)*)\\.?$`,
+      'i'
+    ).test(cleaned) ||
+    new RegExp(
+      `^as\\s+${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+reveal\\s+a(?:n)?\\s+[a-z]+(?:\\s+or\\s+[a-z]+)?\\s+card\\s+from\\s+your\\s+hand\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfPat})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.?$`,
+      'i'
+    ).test(cleaned) ||
+    new RegExp(
+      `^as\\s+${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+pay\\s+3\\s+life\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfPat})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.?$`,
+      'i'
+    ).test(cleaned)
+  ) {
+    return {
+      id: `ext_static_${++effectIdxRef.n}`,
+      timing: 'static',
+      actions: [{ type: 'scripted_handler', scriptId: 'static_engine:conditional_etb_land' }],
       description: cleaned,
       tier: 'compiled',
     };
@@ -3692,6 +3933,21 @@ function isRecognizedBoilerplateLine(line: string, card: CardData): boolean {
   if (/^(?:then\s+)?shuffle(?:\s+your\s+library)?\.?$/i.test(cleaned)) {
     return true;
   }
+  if (/^this\s+ability\s+triggers\s+only\s+once\s+each\s+turn\.?$/i.test(cleaned)) {
+    return true;
+  }
+  if (new RegExp(`^${selfPattern}\\s+can't\\s+block\\.?$`, 'i').test(cleaned)) {
+    return true;
+  }
+  if (new RegExp(`^${selfPattern}\\s+doesn't\\s+untap\\s+during\\s+your\\s+untap\\s+step\\.?$`, 'i').test(cleaned)) {
+    return true;
+  }
+  if (/^\/\/$/.test(cleaned)) {
+    return true;
+  }
+  if (new RegExp(`^as\\s+${selfPattern}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*choose\\s+(?:a\\s+creature\\s+type|a\\s+color|a\\s+player)\\.?$`, 'i').test(cleaned)) {
+    return true;
+  }
   return false;
 }
 
@@ -3763,6 +4019,49 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+
+    // 0. MDFC / Split card face separator (`//`) — recognized delimiter, not an unrecognized clause!
+    if (line === '//') {
+      continue;
+    }
+
+    // 0b. Saga chapter ability ("I — ...", "II — ...", "III — ...", "I, II — ...")
+    const sagaMatch = line.match(/^((?:I|II|III|IV)(?:,\s*(?:I|II|III|IV))*)\s*—\s*(.+)$/);
+    if (sagaMatch && card.typeLine.toLowerCase().includes('saga')) {
+      const romanMap: Record<string, number> = { I: 1, II: 2, III: 3, IV: 4 };
+      const chapters = sagaMatch[1]
+        .split(',')
+        .map((r) => romanMap[r.trim()] ?? 1);
+      const bodyClauses = splitIntoClauses(sagaMatch[2].trim());
+      const clauseTotal = Math.max(1, bodyClauses.length);
+      totalSentences += clauseTotal;
+      const actions: CompiledEffectAction[] = [];
+      let matched = 0;
+      for (const cl of bodyClauses) {
+        if (isRecognizedBoilerplateLine(cl, card)) {
+          matched++;
+          continue;
+        }
+        const acts = parseSingleEffectClause(cl, card);
+        if (acts.length > 0 && !acts.some((a) => a.type === 'manual_fallback')) {
+          actions.push(...acts);
+          matched++;
+        } else {
+          unrecognizedClauses.push(cl);
+        }
+      }
+      recognizedSentences += matched;
+      if (actions.length > 0) {
+        effects.push({
+          id: `saga_ch_${chapters.join('_')}_${++effectIdxRef.n}`,
+          timing: 'triggered',
+          actions,
+          description: line,
+          tier: matched === clauseTotal ? 'compiled' : 'partial',
+        });
+      }
+      continue;
+    }
 
     // 1. Modal spell / modal ability block ("Choose one —\n• ...\n• ...")
     const modalParsed = parseModalBlock(lines, i, card);

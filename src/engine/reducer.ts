@@ -88,6 +88,10 @@ import {
 } from './mana';
 import { hashStringToSeed, shuffleArray } from './rng';
 import {
+  getExtendedSpellCostReduction,
+  isFreeWithCommander,
+} from './runtimeHandlers';
+import {
   appendLog,
   canTargetPermanent,
   checkWinCondition,
@@ -288,32 +292,25 @@ function emptyAllManaPools(state: GameState): void {
   }
 }
 
-function getSpellCostReduction(state: GameState, cardInst: CardInstance): number {
-  if (cardInst.card.name.toLowerCase() === 'blasphemous act') {
-    let creatureCount = 0;
-    for (const id of state.zones.battlefield) {
-      const c = state.cards[id];
-      if (c && !isPhasedOut(c) && (isCreature(c.card) || c.faceDown)) creatureCount++;
-    }
-    return creatureCount;
-  }
-  return 0;
-}
-
 function computeEffectiveSpellCost(
   state: GameState,
   player: PlayerState,
   cardInst: CardInstance
 ): { cost: ReturnType<typeof parseManaCost>; additionalGeneric: number } {
-  const baseCost = parseManaCost(cardInst.card.manaCost);
-  const reduction = getSpellCostReduction(state, cardInst);
-  if (reduction > 0) {
-    baseCost.generic = Math.max(0, baseCost.generic - reduction);
-  }
   const tax =
     cardInst.zone === 'command' && cardInst.isCommander
       ? (player.commanderTax[cardInst.instanceId] ?? 0)
       : 0;
+
+  if (isFreeWithCommander(state, player, cardInst)) {
+    return { cost: parseManaCost(''), additionalGeneric: tax };
+  }
+
+  const baseCost = parseManaCost(cardInst.card.manaCost);
+  const reduction = getExtendedSpellCostReduction(state, player, cardInst);
+  if (reduction > 0) {
+    baseCost.generic = Math.max(0, baseCost.generic - reduction);
+  }
   return { cost: baseCost, additionalGeneric: tax };
 }
 
@@ -924,6 +921,7 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     inst.tempToughnessMod = 0;
     inst.tempGrantedKeywords = [];
     removeInternalTag(inst, 'deathtouch_damaged');
+    removeInternalTag(inst, 'unblockable_eot');
 
     const prevCtrl = getInternalTagValue(inst, 'return_control_eot');
     if (prevCtrl !== null) {
@@ -996,6 +994,55 @@ function advanceToNextStep(state: GameState, events: string[]): void {
     case 'draw': {
       setStep(state, 'precombat_main');
       state.priorityPlayerIndex = state.activePlayerIndex;
+      // CR 714.3b: At the beginning of active player's precombat main phase, put a lore counter on each Saga they control and trigger matching chapter
+      if (active && !active.eliminated) {
+        for (const bfId of [...state.zones.battlefield]) {
+          const saga = state.cards[bfId];
+          if (!saga || isPhasedOut(saga) || saga.controllerId !== active.id) continue;
+          if (!saga.card.typeLine.toLowerCase().includes('saga')) continue;
+          const nextLore = (saga.counters['lore'] ?? 0) + 1;
+          saga.counters['lore'] = nextLore;
+          const compiled = compileCard(saga.card);
+          const chapterEffs = compiled.effects.filter(
+            (e) =>
+              e.id.startsWith(`saga_ch_${nextLore}`) ||
+              e.id.includes(`_ch${nextLore}_`) ||
+              (nextLore === 1 && e.id.includes('_ch1_2_')) ||
+              (nextLore === 2 && e.id.includes('_ch1_2_')) ||
+              (nextLore === 2 && e.id.includes('_ch2_3_')) ||
+              (nextLore === 3 && e.id.includes('_ch2_3_'))
+          );
+          for (const eff of chapterEffs) {
+            state.stack.push({
+              id: `stk_saga_${state.actionSequence}_${state.stack.length + 1}_${bfId}`,
+              kind: 'triggered_ability',
+              sourceInstanceId: bfId,
+              controllerId: active.id,
+              cardName: saga.card.name,
+              card: saga.card,
+              abilityText: eff.description,
+              targets: [],
+              automationTier: eff.tier,
+              compiledEffects: [eff],
+              createdAtTurn: state.turnNumber,
+            });
+            events.push(`${saga.card.name} advances to Chapter ${nextLore}.`);
+          }
+          // CR 714.4: Sacrifice Saga after final chapter (default 3)
+          const maxChapter = Math.max(
+            3,
+            ...compiled.effects
+              .map((e) => {
+                const m = e.id.match(/(?:saga_ch_|_ch)(\d+)/);
+                return m ? parseInt(m[1], 10) : 0;
+              })
+          );
+          if (nextLore >= maxChapter) {
+            moveCardToZone(state, bfId, 'graveyard', { events });
+            events.push(`${saga.card.name} is sacrificed after its final chapter.`);
+          }
+        }
+      }
       break;
     }
 

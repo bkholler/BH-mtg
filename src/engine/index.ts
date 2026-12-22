@@ -83,4 +83,5 @@ export {
 } from './mechanics';
 
 export { EXTRA_SCRIPTED_STAPLE_NAMES } from './staplesExtra';
+export { TOP500_STAPLE_NAMES } from './staplesTop500';
 export { classifyCardCoverage } from './compilerPatterns';

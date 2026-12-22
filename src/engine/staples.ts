@@ -1,5 +1,6 @@
 import type { CardData, CompiledCardEffect, ManaColor } from '@/types';
 import { getExtraScriptedStapleEffects } from './staplesExtra';
+import { getTop500StapleEffects } from './staplesTop500';
 
 /**
  * Hand-scripted exact Commander staples registry.
@@ -653,8 +654,8 @@ export function getScriptedStapleEffects(card: CardData): CompiledCardEffect[] |
     ];
   }
 
-  // Fallback to expanded 176-card EDHREC Commander staples & iconic commanders registry
-  return getExtraScriptedStapleEffects(card);
+  // Fallback to expanded 176-card EDHREC staples & Top-500 staples registries
+  return getExtraScriptedStapleEffects(card) ?? getTop500StapleEffects(card);
 }
 
 /** List all explicitly scripted staple card names. */

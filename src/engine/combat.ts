@@ -17,7 +17,7 @@ import {
   applyLifeChangeReplacements,
   isPhasedOut,
 } from './replacements';
-import { appendLog, runStateBasedActions, setInternalTag } from './sba';
+import { appendLog, hasInternalTag, runStateBasedActions, setInternalTag } from './sba';
 
 /**
  * Check whether `defenderId` has already submitted a `DECLARE_BLOCKERS` declaration
@@ -116,6 +116,30 @@ export function canCreatureBlockAttacker(
   if (hasKeyword(atkKws, 'flying')) {
     if (!hasKeyword(blkKws, 'flying') && !hasKeyword(blkKws, 'reach')) {
       return false;
+    }
+  }
+
+  // Unblockable checks: Rogue's Passage / temp EOT unblockable, Whispersilk Cloak / attached unblockable, intrinsic unblockable
+  if (hasInternalTag(attacker, 'unblockable_eot')) {
+    return false;
+  }
+  const atkOracle = (attacker.card.oracleText ?? '').toLowerCase();
+  if (
+    new RegExp(`(?:^|\\n)(?:${attacker.card.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}|this creature) can't be blocked\\.?$`, 'm').test(atkOracle)
+  ) {
+    return false;
+  }
+  for (const bfId of state.zones.battlefield) {
+    const att = state.cards[bfId];
+    if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
+      const attName = att.card.name.toLowerCase();
+      const attOracle = (att.card.oracleText ?? '').toLowerCase();
+      if (
+        attName === 'whispersilk cloak' ||
+        /(?:equipped|enchanted) creature can't be blocked\b/.test(attOracle)
+      ) {
+        return false;
+      }
     }
   }
 

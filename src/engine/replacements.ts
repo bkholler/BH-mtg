@@ -1057,7 +1057,7 @@ export function evaluateEnteredTapped(
     const selfSubject = `(?:~|this\\s+(?:land|permanent|creature|artifact|enchantment|planeswalker|card)|${nameAlts.join('|')})`;
 
     const shockRegex = new RegExp(
-      `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+pay\\s+2\\s+life\\.\\s*if\\s+you\\s+don't,\\s*it\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
+      `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+pay\\s+(?:2|3)\\s+life\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfSubject})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
       'i'
     );
     const checklandRegex = new RegExp(
@@ -1074,6 +1074,18 @@ export function evaluateEnteredTapped(
     );
     const slowlandRegex = new RegExp(
       `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands`,
+      'i'
+    );
+    const tangolandRegex = new RegExp(
+      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+more\\s+basic\\s+lands`,
+      'i'
+    );
+    const reveallandRegex = new RegExp(
+      `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+reveal\\s+an?\\s+([a-z]+)\\s+or\\s+([a-z]+)\\s+card\\s+from\\s+your\\s+hand\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfSubject})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
+      'i'
+    );
+    const singleTypeCheckRegex = new RegExp(
+      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+(plains|island|swamp|mountain|forest|gate|desert|artifact|enchantment|creature|legendary\\s+creature)`,
       'i'
     );
     const unconditionalTapRegex = new RegExp(
@@ -1164,6 +1176,67 @@ export function evaluateEnteredTapped(
           );
         }).length;
         if (otherLands < 2) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+
+      if (tangolandRegex.test(line)) {
+        const basicLands = state.zones.battlefield.filter((bfId) => {
+          if (bfId === instanceId) return false;
+          const other = state.cards[bfId];
+          const otherComp = computed[bfId];
+          return Boolean(
+            other &&
+              otherComp &&
+              !isPhasedOut(other) &&
+              other.controllerId === inst.controllerId &&
+              otherComp.isBasicLand
+          );
+        }).length;
+        if (basicLands < 2) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+
+      const revealMatch = line.match(reveallandRegex);
+      if (revealMatch) {
+        const subA = revealMatch[1].toLowerCase();
+        const subB = revealMatch[2].toLowerCase();
+        const hand = state.zones.hands[inst.controllerId] ?? [];
+        const hasRevealable = hand.some((hid) => {
+          if (hid === instanceId) return false;
+          const hc = state.cards[hid];
+          if (!hc) return false;
+          const tl = hc.card.typeLine.toLowerCase();
+          return tl.includes(subA) || tl.includes(subB);
+        });
+        if (!hasRevealable) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+
+      const singleCheckMatch = line.match(singleTypeCheckRegex);
+      if (singleCheckMatch) {
+        const wanted = singleCheckMatch[1].toLowerCase();
+        const controlsWanted = state.zones.battlefield.some((bfId) => {
+          if (bfId === instanceId) return false;
+          const other = state.cards[bfId];
+          const otherComp = computed[bfId];
+          if (!other || !otherComp || isPhasedOut(other) || other.controllerId !== inst.controllerId) {
+            return false;
+          }
+          if (wanted === 'legendary creature') {
+            return otherComp.isCreature && other.card.typeLine.toLowerCase().includes('legendary');
+          }
+          return (
+            other.card.typeLine.toLowerCase().includes(wanted) ||
+            otherComp.subtypes.some((s) => s.toLowerCase() === wanted)
+          );
+        });
+        if (!controlsWanted) {
           appliedSources.push(inst.card.name);
         }
         break;

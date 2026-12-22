@@ -360,4 +360,101 @@ describe('Deck Service Local Dev Storage & Scryfall Offline Fallback', () => {
     });
     expect(elbrus.canBeCommander).toBe(false);
   });
+
+  it('recovers missing batch imports via fuzzy, Universes Beyond flavor_name, single-slash DFC, and non-Scryfall MTG API fallback', async () => {
+    clearScryfallCaches();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('/cards/collection')) {
+        // Simulate Scryfall batch missing all 3 exotic/flavor/non-scryfall entries
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      if (url.includes('/cards/named?exact=Lim-Dul')) {
+        return new Response(JSON.stringify({ status: 404 }), { status: 404 });
+      }
+      if (url.includes('/cards/named?fuzzy=Lim-Dul')) {
+        return new Response(
+          JSON.stringify({
+            id: 'scry-lim-dul',
+            oracle_id: 'oracle-lim-dul',
+            name: "Lim-Dûl's Vault",
+            mana_cost: '{U}{B}',
+            cmc: 2,
+            type_line: 'Instant',
+            oracle_text: 'Look at the top five cards of your library.',
+            colors: ['U', 'B'],
+            color_identity: ['U', 'B'],
+            set: 'c13',
+            collector_number: '197',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/cards/search?q=flavor') && url.includes('Spacegodzilla')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'scry-void-beckoner',
+                oracle_id: 'oracle-void-beckoner',
+                name: 'Void Beckoner',
+                flavor_name: 'Spacegodzilla, Death Corona',
+                mana_cost: '{6}{B}{B}',
+                cmc: 8,
+                type_line: 'Creature — Nightmare Horror',
+                oracle_text: 'Deathtouch\nCycling {2}{B}',
+                colors: ['B'],
+                color_identity: ['B'],
+                power: '8',
+                toughness: '8',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('api.magicthegathering.io/v1/cards')) {
+        return new Response(
+          JSON.stringify({
+            cards: [
+              {
+                id: 'mtgio-custom-fallback',
+                name: 'Fallback Dragon',
+                manaCost: '{4}{R}{R}',
+                cmc: 6,
+                type: 'Creature — Dragon',
+                text: 'Flying',
+                colors: ['R'],
+                colorIdentity: ['R'],
+                power: '5',
+                toughness: '5',
+                set: 'M21',
+                number: '999',
+                imageUrl: 'http://gatherer.wizards.com/Handlers/Image.ashx?multiverseid=1&type=card',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ status: 404 }), { status: 404 });
+    });
+
+    const imported = await archidektService.importFromArchidektText(`
+1x Wear / Tear [Removal]
+1x Lim-Dul’s Vault (c13) 197 [Tutors]
+1x Spacegodzilla, Death Corona [Creatures]
+1x Fallback Dragon [Creatures]
+`);
+
+    expect(imported.unresolvedCards).toEqual([]);
+    const names = imported.cards.map((c) => c.cardName);
+    expect(names).toContain('Wear // Tear');
+    expect(names).toContain("Lim-Dûl's Vault");
+    expect(names).toContain('Void Beckoner');
+    expect(names).toContain('Fallback Dragon');
+    const fallbackCard = imported.cards.find((c) => c.cardName === 'Fallback Dragon')?.card;
+    expect(fallbackCard?.imageUris?.normal).toContain('https://gatherer.wizards.com/');
+    expect(fetchMock).toHaveBeenCalled();
+  });
 });

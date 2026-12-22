@@ -1,7 +1,8 @@
 import type { CardData, CardFace, CardImageUris, ManaColor } from '@/types';
-import { getSampleCardByName, SAMPLE_CARDS_BY_NAME } from '@/data';
+import { getSampleCardByName, getScryfallImageUris, SAMPLE_CARDS_BY_NAME } from '@/data';
 
 const SCRYFALL_API_BASE = 'https://api.scryfall.com';
+const MTG_IO_API_BASE = 'https://api.magicthegathering.io/v1';
 const IDB_NAME = 'bh-mtg-scryfall-cache';
 const IDB_STORE = 'cards';
 const IDB_PRINTS_STORE = 'printings';
@@ -9,6 +10,13 @@ const IDB_VERSION = 2;
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const RATE_LIMIT_DELAY_MS = 100;
 const MAX_CARD_PRINTINGS = 40;
+
+/** Lookup hint preserving optional set + collector number from Archidekt/Moxfield exports. */
+export interface CardLookupRequest {
+  name: string;
+  set?: string;
+  collectorNumber?: string;
+}
 
 interface CachedCardRecord {
   key: string;
@@ -36,6 +44,46 @@ export function clearScryfallCaches(): void {
 
 function normalizeCardKey(name: string): string {
   return name.trim().toLowerCase();
+}
+
+/** Normalize punctuation, curly quotes, and single-slash split/DFC delimiters (`A / B` -> `A // B`). */
+export function normalizeCardLookupName(rawName: string): string {
+  return rawName
+    .replace(/[\u2018\u2019\u02BC]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\s*\/+\s*/g, ' // ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripDiacritics(value: string): string {
+  return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+}
+
+const SAMPLE_CARDS_BY_ASCII = new Map<string, CardData>(
+  Object.values(SAMPLE_CARDS_BY_NAME).flatMap((card) => {
+    const entries: Array<[string, CardData]> = [
+      [stripDiacritics(card.name).toLowerCase(), card],
+    ];
+    if (card.name.includes(' // ')) {
+      entries.push([stripDiacritics(card.name.split(' // ')[0]).toLowerCase(), card]);
+    }
+    return entries;
+  }),
+);
+
+function findBundledSampleCard(name: string): CardData | undefined {
+  const normalized = normalizeCardLookupName(name);
+  const direct = getSampleCardByName(normalized);
+  if (direct) return direct;
+  const asciiKey = stripDiacritics(normalized).toLowerCase();
+  const byAscii = SAMPLE_CARDS_BY_ASCII.get(asciiKey);
+  if (byAscii) return byAscii;
+  if (normalized.includes(' // ')) {
+    const front = normalized.split(' // ')[0].trim();
+    return getSampleCardByName(front) ?? SAMPLE_CARDS_BY_ASCII.get(stripDiacritics(front).toLowerCase());
+  }
+  return undefined;
 }
 
 function openCacheDb(): Promise<IDBDatabase | null> {
@@ -218,6 +266,7 @@ interface RawScryfallCard {
   id: string;
   oracle_id?: string;
   name: string;
+  flavor_name?: string;
   mana_cost?: string;
   cmc?: number;
   type_line?: string;
@@ -327,6 +376,188 @@ export function mapScryfallCard(raw: RawScryfallCard): CardData {
   };
 }
 
+interface RawMtgIoCard {
+  id?: string;
+  multiverseid?: string | number;
+  name?: string;
+  manaCost?: string;
+  cmc?: number;
+  type?: string;
+  text?: string;
+  colors?: string[];
+  colorIdentity?: string[];
+  power?: string;
+  toughness?: string;
+  loyalty?: string;
+  set?: string;
+  number?: string;
+  layout?: string;
+  rarity?: string;
+  imageUrl?: string;
+  legalities?: Array<{ format?: string; legality?: string }>;
+}
+
+/**
+ * Secondary non-Scryfall public REST fallback (`api.magicthegathering.io`) used ONLY when
+ * Scryfall exact, fuzzy, and flavor-name lookups all fail or Scryfall is unreachable.
+ */
+async function fetchFromMtgApiFallback(cardName: string): Promise<CardData | null> {
+  const cleaned = normalizeCardLookupName(cardName);
+  const frontName = cleaned.includes(' // ') ? cleaned.split(' // ')[0].trim() : cleaned;
+  if (!frontName) return null;
+
+  try {
+    const url = `${MTG_IO_API_BASE}/cards?name=${encodeURIComponent(`"${frontName}"`)}&pageSize=5`;
+    const res = await fetch(url, { headers: { Accept: 'application/json' } });
+    if (!res.ok) return null;
+    const json = (await res.json()) as { cards?: RawMtgIoCard[] };
+    const candidates = Array.isArray(json.cards) ? json.cards : [];
+    if (candidates.length === 0) return null;
+
+    const exact =
+      candidates.find(
+        (c) =>
+          c.name &&
+          stripDiacritics(c.name).toLowerCase() === stripDiacritics(frontName).toLowerCase() &&
+          Boolean(c.imageUrl),
+      ) ??
+      candidates.find((c) => Boolean(c.imageUrl)) ??
+      candidates[0];
+
+    if (!exact?.name) return null;
+
+    const colorMap: Record<string, ManaColor> = {
+      white: 'W',
+      blue: 'U',
+      black: 'B',
+      red: 'R',
+      green: 'G',
+      w: 'W',
+      u: 'U',
+      b: 'B',
+      r: 'R',
+      g: 'G',
+    };
+    const mapColorList = (list?: string[]): ManaColor[] =>
+      Array.from(
+        new Set(
+          (list ?? [])
+            .map((v) => colorMap[v.trim().toLowerCase()])
+            .filter((c): c is ManaColor => Boolean(c)),
+        ),
+      );
+
+    const typeLine = exact.type ?? 'Card';
+    const oracleText = exact.text ?? '';
+    const frontLower = typeLine.toLowerCase();
+    const oracleLower = oracleText.toLowerCase();
+    const legalities: Record<string, string> = { commander: 'legal' };
+    for (const entry of exact.legalities ?? []) {
+      if (entry.format && entry.legality) {
+        legalities[entry.format.toLowerCase()] = entry.legality.toLowerCase();
+      }
+    }
+
+    const gathererHttps = exact.imageUrl ? exact.imageUrl.replace(/^http:\/\//i, 'https://') : undefined;
+    const scryfallUris = getScryfallImageUris(exact.name);
+
+    return {
+      id: exact.id ?? `mtgio-${stripDiacritics(exact.name).toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+      oracleId: exact.id ?? `mtgio-oracle-${stripDiacritics(exact.name).toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+      name: exact.name,
+      manaCost: exact.manaCost ?? '',
+      cmc: typeof exact.cmc === 'number' ? exact.cmc : 0,
+      typeLine,
+      oracleText,
+      colors: mapColorList(exact.colors),
+      colorIdentity: mapColorList(exact.colorIdentity ?? exact.colors),
+      keywords: [],
+      power: exact.power,
+      toughness: exact.toughness,
+      loyalty: exact.loyalty,
+      imageUris: gathererHttps
+        ? {
+            small: gathererHttps,
+            normal: gathererHttps,
+            large: gathererHttps,
+            artCrop: scryfallUris.artCrop,
+            borderCrop: gathererHttps,
+          }
+        : scryfallUris,
+      legalities,
+      set: (exact.set ?? '').toLowerCase(),
+      collectorNumber: exact.number ?? '',
+      layout: exact.layout ?? 'normal',
+      rarity: exact.rarity?.toLowerCase(),
+      canBeCommander:
+        (frontLower.includes('legendary') && frontLower.includes('creature')) ||
+        oracleLower.includes('can be your commander'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Multi-stage single-card resolver:
+ * Scryfall exact -> Scryfall fuzzy -> Scryfall flavor_name (Universes Beyond/Secret Lair) -> MTG API fallback.
+ */
+async function resolveSingleMissingCard(rawName: string): Promise<CardData | null> {
+  const normalized = normalizeCardLookupName(rawName);
+  const frontFace = normalized.includes(' // ') ? normalized.split(' // ')[0].trim() : normalized;
+
+  // 1. Scryfall exact -> fuzzy (handles diacritics, typos, single-face DFCs)
+  try {
+    const exactUrl = `${SCRYFALL_API_BASE}/cards/named?exact=${encodeURIComponent(normalized)}`;
+    let res = await enqueueScryfallFetch(() =>
+      fetch(exactUrl, { headers: { Accept: 'application/json' } }),
+    );
+    if (res.status === 404) {
+      const fuzzyUrl = `${SCRYFALL_API_BASE}/cards/named?fuzzy=${encodeURIComponent(frontFace)}`;
+      res = await enqueueScryfallFetch(() =>
+        fetch(fuzzyUrl, { headers: { Accept: 'application/json' } }),
+      );
+    }
+    if (res.ok) {
+      const raw = (await res.json()) as RawScryfallCard;
+      const card = mapScryfallCard(raw);
+      await writeCachedCard(card);
+      return card;
+    }
+  } catch {
+    // Continue to flavor / secondary fallback
+  }
+
+  // 2. Scryfall flavor_name search (Godzilla / Dracula / Jurassic World / Marvel / Secret Lair reskins)
+  try {
+    const escaped = frontFace.replace(/"/g, '');
+    const flavorUrl = `${SCRYFALL_API_BASE}/cards/search?q=${encodeURIComponent(`flavor:"${escaped}"`)}`;
+    const flavorRes = await enqueueScryfallFetch(() =>
+      fetch(flavorUrl, { headers: { Accept: 'application/json' } }),
+    );
+    if (flavorRes.ok) {
+      const json = (await flavorRes.json()) as { data?: RawScryfallCard[] };
+      const first = json.data?.[0];
+      if (first) {
+        const card = mapScryfallCard(first);
+        await writeCachedCard(card);
+        return card;
+      }
+    }
+  } catch {
+    // Continue to non-Scryfall fallback
+  }
+
+  // 3. Non-Scryfall public REST fallback (api.magicthegathering.io)
+  const mtgIoCard = await fetchFromMtgApiFallback(normalized);
+  if (mtgIoCard) {
+    await writeCachedCard(mtgIoCard);
+    return mtgIoCard;
+  }
+
+  return null;
+}
+
 /** Local offline fallback search supporting common Scryfall tokens (`t:`, `c:`, `id<=`, `cmc<=`, `o:`). */
 function searchSampleCatalog(
   query: string,
@@ -431,84 +662,113 @@ export const scryfallService = {
     }
   },
 
-  /** Look up a single card by exact name (IndexedDB cache -> sample catalog -> live Scryfall). */
+  /** Look up a single card by name (cache -> sample catalog -> Scryfall exact/fuzzy/flavor -> MTG API fallback). */
   async getCardByName(name: string): Promise<CardData | null> {
     const trimmed = name.trim();
     if (!trimmed) return null;
+    const normalized = normalizeCardLookupName(trimmed);
 
-    const cached = await readCachedCard(trimmed);
+    const cached = (await readCachedCard(trimmed)) ?? (await readCachedCard(normalized));
     if (cached) return cached;
 
-    const sample = getSampleCardByName(trimmed);
+    const sample = findBundledSampleCard(normalized);
     if (sample) {
       memoryCache.set(normalizeCardKey(trimmed), sample);
+      memoryCache.set(normalizeCardKey(normalized), sample);
       return sample;
     }
 
-    try {
-      const exactUrl = `${SCRYFALL_API_BASE}/cards/named?exact=${encodeURIComponent(trimmed)}`;
-      let res = await enqueueScryfallFetch(() =>
-        fetch(exactUrl, { headers: { Accept: 'application/json' } })
-      );
-      if (res.status === 404) {
-        const fuzzyUrl = `${SCRYFALL_API_BASE}/cards/named?fuzzy=${encodeURIComponent(trimmed)}`;
-        res = await enqueueScryfallFetch(() =>
-          fetch(fuzzyUrl, { headers: { Accept: 'application/json' } })
-        );
-      }
-      if (!res.ok) return null;
-      const raw = (await res.json()) as RawScryfallCard;
-      const card = mapScryfallCard(raw);
-      await writeCachedCard(card);
-      return card;
-    } catch {
-      return null;
+    const resolved = await resolveSingleMissingCard(normalized);
+    if (resolved) {
+      memoryCache.set(normalizeCardKey(trimmed), resolved);
     }
+    return resolved;
   },
 
   /**
-   * Batch-resolve many card names (IndexedDB cache -> sample catalog -> Scryfall `/cards/collection`
-   * in chunks of up to 75 cards per request).
+   * Batch-resolve deck entries with optional set + collector number hints:
+   * 1. Cache + accent-insensitive sample catalog
+   * 2. Scryfall `/cards/collection` (up to 75 per POST, exact set+number when provided)
+   * 3. Automatic retry for every `not_found` card via name, fuzzy, flavor_name (UB/SLD), and MTG API fallback!
    */
-  async getCardsByNames(names: string[]): Promise<Record<string, CardData>> {
-    const uniqueNames = Array.from(
-      new Set(names.map((n) => n.trim()).filter((n) => n.length > 0))
-    );
-    const result: Record<string, CardData> = {};
-    const missing: string[] = [];
+  async getCardsByLookupRequests(
+    requests: CardLookupRequest[],
+  ): Promise<Record<string, CardData>> {
+    const deduped = new Map<string, CardLookupRequest>();
+    for (const req of requests) {
+      const origName = req.name.trim();
+      if (!origName) continue;
+      if (!deduped.has(origName)) {
+        deduped.set(origName, {
+          name: origName,
+          set: req.set?.trim().toLowerCase() || undefined,
+          collectorNumber: req.collectorNumber?.trim() || undefined,
+        });
+      }
+    }
 
-    for (const name of uniqueNames) {
-      const cached = await readCachedCard(name);
+    const result: Record<string, CardData> = {};
+    const missing: CardLookupRequest[] = [];
+
+    for (const req of deduped.values()) {
+      const normalized = normalizeCardLookupName(req.name);
+      // If caller asked for a specific set+collectorNumber and we aren't matching a bundled card with that printing,
+      // prefer cached/sample unless a distinct printing lookup is needed; keep offline/sample fast path for standard imports.
+      const cached = (await readCachedCard(req.name)) ?? (await readCachedCard(normalized));
       if (cached) {
-        result[name] = cached;
+        result[req.name] = cached;
         continue;
       }
-      const sample = getSampleCardByName(name);
+      const sample = findBundledSampleCard(normalized);
       if (sample) {
-        memoryCache.set(normalizeCardKey(name), sample);
-        result[name] = sample;
+        memoryCache.set(normalizeCardKey(req.name), sample);
+        memoryCache.set(normalizeCardKey(normalized), sample);
+        result[req.name] = sample;
         continue;
       }
-      missing.push(name);
+      missing.push(req);
     }
 
     if (missing.length === 0) {
       return result;
     }
 
-    // Batch missing cards via Scryfall /cards/collection (max 75 identifiers per POST)
-    const missingByLower = new Map<string, string[]>();
-    for (const original of missing) {
-      const lower = normalizeCardKey(original);
-      const list = missingByLower.get(lower) ?? [];
-      list.push(original);
-      missingByLower.set(lower, list);
+    // Build lookup index by exact normalized name, ascii-stripped name, front face, and set+collector
+    const registerMatchKeys = (req: CardLookupRequest, map: Map<string, string[]>) => {
+      const normalized = normalizeCardLookupName(req.name);
+      const keys = [
+        normalizeCardKey(req.name),
+        normalizeCardKey(normalized),
+        stripDiacritics(normalized).toLowerCase(),
+      ];
+      if (normalized.includes(' // ')) {
+        const front = normalized.split(' // ')[0].trim();
+        keys.push(normalizeCardKey(front), stripDiacritics(front).toLowerCase());
+      }
+      if (req.set && req.collectorNumber) {
+        keys.push(`print:${req.set.toLowerCase()}#${req.collectorNumber.toLowerCase()}`);
+      }
+      for (const k of keys) {
+        const list = map.get(k) ?? [];
+        if (!list.includes(req.name)) list.push(req.name);
+        map.set(k, list);
+      }
+    };
+
+    const missingIndex = new Map<string, string[]>();
+    for (const req of missing) {
+      registerMatchKeys(req, missingIndex);
     }
 
     const CHUNK_SIZE = 75;
     for (let i = 0; i < missing.length; i += CHUNK_SIZE) {
       const chunk = missing.slice(i, i + CHUNK_SIZE);
       try {
+        const identifiers = chunk.map((req) =>
+          req.set && req.collectorNumber
+            ? { set: req.set, collector_number: req.collectorNumber }
+            : { name: normalizeCardLookupName(req.name) },
+        );
         const response = await enqueueScryfallFetch(() =>
           fetch(`${SCRYFALL_API_BASE}/cards/collection`, {
             method: 'POST',
@@ -516,10 +776,8 @@ export const scryfallService = {
               'Content-Type': 'application/json',
               Accept: 'application/json',
             },
-            body: JSON.stringify({
-              identifiers: chunk.map((name) => ({ name })),
-            }),
-          })
+            body: JSON.stringify({ identifiers }),
+          }),
         );
 
         if (!response.ok) continue;
@@ -529,13 +787,26 @@ export const scryfallService = {
           const card = mapScryfallCard(raw);
           await writeCachedCard(card);
 
-          const fullKey = normalizeCardKey(card.name);
-          const frontKey = card.name.includes(' // ')
-            ? normalizeCardKey(card.name.split(' // ')[0])
-            : '';
+          const keys = [
+            normalizeCardKey(card.name),
+            stripDiacritics(card.name).toLowerCase(),
+          ];
+          if (card.name.includes(' // ')) {
+            const front = card.name.split(' // ')[0].trim();
+            keys.push(normalizeCardKey(front), stripDiacritics(front).toLowerCase());
+          }
+          if (raw.flavor_name) {
+            keys.push(
+              normalizeCardKey(raw.flavor_name),
+              stripDiacritics(raw.flavor_name).toLowerCase(),
+            );
+          }
+          if (card.set && card.collectorNumber) {
+            keys.push(`print:${card.set.toLowerCase()}#${card.collectorNumber.toLowerCase()}`);
+          }
 
-          for (const key of [fullKey, frontKey].filter(Boolean)) {
-            const originals = missingByLower.get(key);
+          for (const key of keys) {
+            const originals = missingIndex.get(key);
             if (originals) {
               for (const orig of originals) {
                 result[orig] = card;
@@ -545,11 +816,29 @@ export const scryfallService = {
           result[card.name] = card;
         }
       } catch {
-        // Network offline: leave unresolved cards out so caller can report them cleanly
+        // Fall through to per-card fallback resolver below
+      }
+    }
+
+    // Retry every still-unresolved card through exact-name -> fuzzy -> flavor_name -> MTG API fallback
+    const stillUnresolved = missing.filter((req) => !result[req.name]);
+    for (const req of stillUnresolved) {
+      const recovered = await resolveSingleMissingCard(req.name);
+      if (recovered) {
+        result[req.name] = recovered;
+        memoryCache.set(normalizeCardKey(req.name), recovered);
       }
     }
 
     return result;
+  },
+
+  /**
+   * Batch-resolve many card names (IndexedDB cache -> sample catalog -> Scryfall `/cards/collection`
+   * + fuzzy/flavor retries + non-Scryfall MTG API fallback).
+   */
+  async getCardsByNames(names: string[]): Promise<Record<string, CardData>> {
+    return this.getCardsByLookupRequests(names.map((name) => ({ name })));
   },
 
   /** Autocomplete card names via Scryfall `/cards/autocomplete`, falling back to sample catalog. */

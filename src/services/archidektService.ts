@@ -1,7 +1,7 @@
 import type { CardData, Deck, DeckCardEntry, DeckImportResult, ManaColor } from '@/types';
 import { getScryfallImageUris } from '@/data';
 import { getArchidektProxyBase } from './firebaseClient';
-import { scryfallService } from './scryfallService';
+import { normalizeCardLookupName, scryfallService } from './scryfallService';
 
 const PURE_DECK_ID_REGEX = /^\d{1,12}$/;
 const STRICT_ARCHIDEKT_URL_REGEX =
@@ -212,6 +212,8 @@ function parseCategoryBracketList(bracketContents: string[]): {
 interface ParsedLine {
   quantity: number;
   cardName: string;
+  setCode?: string;
+  collectorNumber?: string;
   categories: string[];
   isCommander: boolean;
   isExcluded: boolean;
@@ -297,12 +299,17 @@ function parseDeckTextLines(text: string): {
     const hasCmdrMarker = /\*CMDR\*/i.test(remainder);
     remainder = remainder.replace(/\*[A-Za-z]+\*/g, '').trim();
 
-    // Remove trailing set code & collector number: `(cmm) 410`, `(CMR) 332a`, `(PLST) C19-123`
-    remainder = remainder
-      .replace(/\s+\([A-Za-z0-9_-]{2,8}\)(?:\s+[A-Za-z0-9★†-]+)?\s*$/, '')
-      .trim();
+    // Extract optional trailing set code & collector number before stripping: `(cmm) 410`, `(CMR) 332a`, `(PLST) C19-123`
+    let setCode: string | undefined;
+    let collectorNumber: string | undefined;
+    const printMatch = remainder.match(/\s+\(([A-Za-z0-9_-]{2,8})\)(?:\s+([A-Za-z0-9★†-]+))?\s*$/);
+    if (printMatch) {
+      setCode = printMatch[1].toLowerCase();
+      collectorNumber = printMatch[2] || undefined;
+      remainder = remainder.slice(0, printMatch.index).trim();
+    }
 
-    const cardName = sanitizeImportText(remainder, 120);
+    const cardName = normalizeCardLookupName(sanitizeImportText(remainder, 120));
     if (!cardName) {
       unparsedLines.push(sanitizeImportText(line, 60));
       continue;
@@ -327,6 +334,8 @@ function parseDeckTextLines(text: string): {
     parsedLines.push({
       quantity,
       cardName,
+      setCode,
+      collectorNumber,
       categories,
       isCommander,
       isExcluded: false,
@@ -491,6 +500,8 @@ export const archidektService = {
       parsedLines.push({
         quantity,
         cardName,
+        setCode: item.card?.edition?.editioncode?.toLowerCase(),
+        collectorNumber: item.card?.collectorNumber,
         categories,
         isCommander,
         isExcluded: false,
@@ -504,8 +515,12 @@ export const archidektService = {
       );
     }
 
-    const resolvedMap = await scryfallService.getCardsByNames(
-      parsedLines.map((l) => l.cardName)
+    const resolvedMap = await scryfallService.getCardsByLookupRequests(
+      parsedLines.map((l) => ({
+        name: l.cardName,
+        set: l.setCode,
+        collectorNumber: l.collectorNumber,
+      }))
     );
 
     return mergeEntriesAndBuildResult({
@@ -542,8 +557,12 @@ export const archidektService = {
       );
     }
 
-    const resolvedMap = await scryfallService.getCardsByNames(
-      parsedLines.map((l) => l.cardName)
+    const resolvedMap = await scryfallService.getCardsByLookupRequests(
+      parsedLines.map((l) => ({
+        name: l.cardName,
+        set: l.setCode,
+        collectorNumber: l.collectorNumber,
+      }))
     );
 
     const inferredName =

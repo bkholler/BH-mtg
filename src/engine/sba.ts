@@ -260,11 +260,14 @@ export function moveCardToZone(
     removeInternalTag(card, 'phased_out');
     removeInternalTag(card, 'evoke_pending');
     removeInternalTag(card, 'flashback_cast');
+    removeInternalTag(card, 'unblockable_eot');
+    removeInternalTag(card, 'just_detached_from');
 
-    // Detach any attachments pointing to this permanent
+    // Detach any attachments pointing to this permanent (preserve LKI tag for "equipped/enchanted creature dies" triggers!)
     for (const bfId of state.zones.battlefield) {
       const other = state.cards[bfId];
       if (other && other.attachedTo === instanceId) {
+        setInternalTag(other, 'just_detached_from', `${instanceId}@${state.actionSequence}`);
         other.attachedTo = undefined;
       }
     }

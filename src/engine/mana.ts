@@ -445,9 +445,7 @@ function getPrintedManaSourceInfo(
   if (
     nameLower === 'chromatic lantern' ||
     nameLower === 'birds of paradise' ||
-    nameLower === 'exotic orchard' ||
-    nameLower === 'fellwar stone' ||
-    nameLower === 'reflecting pool'
+    nameLower === 'fellwar stone'
   ) {
     return {
       instanceId: instance.instanceId,
@@ -456,6 +454,255 @@ function getPrintedManaSourceInfo(
       anyColor: true,
       requiresGenericInput: 0,
       priority: isLandCard ? 22 : 38,
+    };
+  }
+
+  if (
+    nameLower === 'path of ancestry' ||
+    nameLower === 'cavern of souls' ||
+    nameLower === 'secluded courtyard' ||
+    nameLower === 'unclaimed territory'
+  ) {
+    const identity = getPlayerCommanderColorIdentity(state, playerId);
+    const colors: ManaColor[] = identity.length > 0 ? identity : ['W', 'U', 'B', 'R', 'G'];
+    return {
+      instanceId: instance.instanceId,
+      colors: Array.from(new Set([...colors, 'C'] as ManaColor[])),
+      amount: 1,
+      anyColor: colors.length >= 5,
+      requiresGenericInput: 0,
+      priority: 21,
+    };
+  }
+
+  if (nameLower === 'exotic orchard') {
+    const oppColors = new Set<ManaColor>();
+    for (const id of state.zones.battlefield) {
+      const other = state.cards[id];
+      if (!other || other.controllerId === playerId || isPhasedOut(other)) continue;
+      const otl = other.card.typeLine.toLowerCase();
+      if (!otl.includes('land')) continue;
+      if (otl.includes('plains')) oppColors.add('W');
+      if (otl.includes('island')) oppColors.add('U');
+      if (otl.includes('swamp')) oppColors.add('B');
+      if (otl.includes('mountain')) oppColors.add('R');
+      if (otl.includes('forest')) oppColors.add('G');
+      for (const c of other.card.producedMana ?? []) {
+        if (c !== 'C') oppColors.add(c);
+      }
+      if (/add one mana of any color/i.test(other.card.oracleText ?? '')) {
+        for (const c of WUBRG_COLORS) oppColors.add(c);
+      }
+    }
+    const list = Array.from(oppColors);
+    // In multiplayer/2P games use exact opponent land colors; in 1P Solo Goldfish fall back to commander identity
+    const finalColors =
+      list.length > 0
+        ? list
+        : state.players.length <= 1
+        ? getPlayerCommanderColorIdentity(state, playerId)
+        : [];
+    if (finalColors.length === 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: finalColors,
+      amount: 1,
+      anyColor: finalColors.length >= 5,
+      requiresGenericInput: 0,
+      priority: 22,
+    };
+  }
+
+  if (nameLower === 'reflecting pool') {
+    const ownColors = new Set<ManaColor>();
+    for (const id of state.zones.battlefield) {
+      if (id === instance.instanceId) continue;
+      const other = state.cards[id];
+      if (!other || other.controllerId !== playerId || isPhasedOut(other)) continue;
+      const otl = other.card.typeLine.toLowerCase();
+      if (!otl.includes('land')) continue;
+      if (otl.includes('plains')) ownColors.add('W');
+      if (otl.includes('island')) ownColors.add('U');
+      if (otl.includes('swamp')) ownColors.add('B');
+      if (otl.includes('mountain')) ownColors.add('R');
+      if (otl.includes('forest')) ownColors.add('G');
+      for (const c of other.card.producedMana ?? []) {
+        ownColors.add(c);
+      }
+      if (/add one mana of any color/i.test(other.card.oracleText ?? '')) {
+        for (const c of WUBRG_COLORS) ownColors.add(c);
+      }
+    }
+    const list = Array.from(ownColors);
+    if (list.length === 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: list,
+      amount: 1,
+      anyColor: list.filter((c) => c !== 'C').length >= 5,
+      requiresGenericInput: 0,
+      priority: 23,
+    };
+  }
+
+  if (nameLower === 'temple of the false god') {
+    let landCount = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (c && !isPhasedOut(c) && c.controllerId === playerId && c.card.typeLine.toLowerCase().includes('land')) {
+        landCount++;
+      }
+    }
+    if (landCount < 5) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['C'],
+      amount: 2,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: 16,
+    };
+  }
+
+  if (nameLower === 'mox opal') {
+    let artCount = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (c && !isPhasedOut(c) && c.controllerId === playerId && c.card.typeLine.toLowerCase().includes('artifact')) {
+        artCount++;
+      }
+    }
+    if (artCount < 3) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      amount: 1,
+      anyColor: true,
+      requiresGenericInput: 0,
+      priority: 32,
+    };
+  }
+
+  if (nameLower === 'mox amber') {
+    const legColors = new Set<ManaColor>();
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      const tl = c.card.typeLine.toLowerCase();
+      if (tl.includes('legendary') && (tl.includes('creature') || tl.includes('planeswalker'))) {
+        for (const col of c.card.colors) {
+          if (col !== 'C') legColors.add(col);
+        }
+      }
+    }
+    const list = Array.from(legColors);
+    if (list.length === 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: list,
+      amount: 1,
+      anyColor: list.length >= 5,
+      requiresGenericInput: 0,
+      priority: 32,
+    };
+  }
+
+  if (nameLower === "gaea's cradle" || nameLower === 'circle of dreams druid') {
+    let creatureCount = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (c && !isPhasedOut(c) && c.controllerId === playerId && c.card.typeLine.toLowerCase().includes('creature')) {
+        creatureCount++;
+      }
+    }
+    if (creatureCount === 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['G'],
+      amount: creatureCount,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: isLandCard ? 19 : 34,
+    };
+  }
+
+  if (nameLower === 'priest of titania' || nameLower === 'elvish archdruid') {
+    let elfCount = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c)) continue;
+      if (nameLower === 'elvish archdruid' && c.controllerId !== playerId) continue;
+      if (c.card.typeLine.toLowerCase().includes('elf')) elfCount++;
+    }
+    if (elfCount === 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['G'],
+      amount: elfCount,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: 34,
+    };
+  }
+
+  if (nameLower === 'sanctum weaver') {
+    let enchCount = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (c && !isPhasedOut(c) && c.controllerId === playerId && c.card.typeLine.toLowerCase().includes('enchantment')) {
+        enchCount++;
+      }
+    }
+    if (enchCount === 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      amount: enchCount,
+      anyColor: true,
+      requiresGenericInput: 0,
+      priority: 34,
+    };
+  }
+
+  if (nameLower === 'bloom tender' || nameLower === 'faeburrow elder') {
+    const colorsPresent = new Set<ManaColor>();
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      for (const col of c.card.colors) {
+        if (col !== 'C') colorsPresent.add(col);
+      }
+    }
+    const bundle = Array.from(colorsPresent);
+    if (bundle.length === 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: bundle,
+      amount: bundle.length,
+      anyColor: bundle.length >= 5,
+      requiresGenericInput: 0,
+      producesMultiBundle: bundle.length > 1 ? bundle : undefined,
+      priority: 35,
+    };
+  }
+
+  if (nameLower === 'cabal coffers') {
+    let swamps = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      const chars = hasActiveLayerEffects(state, id) ? evaluateCardCharacteristics(state, id) : null;
+      const tl = (chars?.typeLine ?? c.card.typeLine).toLowerCase();
+      if (tl.includes('swamp')) swamps++;
+    }
+    if (swamps < 3) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['B'],
+      amount: swamps,
+      anyColor: false,
+      requiresGenericInput: 2,
+      priority: 46,
     };
   }
 

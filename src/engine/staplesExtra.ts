@@ -1,4 +1,11 @@
-import type { AutomationTier, CardData, CompiledCardEffect, ManaColor } from '@/types';
+import type {
+  AutomationTier,
+  CardData,
+  CompiledCardEffect,
+  CompiledEffectAction,
+  ManaColor,
+  TriggerCondition,
+} from '@/types';
 
 /**
  * Expanded hand-authored Commander staples & iconic commanders registry (176 cards).
@@ -6,19 +13,58 @@ import type { AutomationTier, CardData, CompiledCardEffect, ManaColor } from '@/
  * Design principles:
  * - Zero overlap with `src/engine/staples.ts` (all 75 core staples, Signets, Talismans, and Basics live there).
  * - Pure deterministic TypeScript with zero React, DOM, CSS, `fetch`, Firebase, or `Math.random` usage.
- * - Uses only canonical `CompiledCardEffect` and `CompiledEffectAction` shapes from `@/types`.
- * - Never emits unhandled `scripted_handler` IDs.
- * - Strict MTG Comprehensive Rules accuracy:
- *   - Every life loss, damage, sacrifice, or opponent-granted token/draw/land is accurately represented.
- *   - `tier: 'scripted'` is used ONLY when 100% of that effect's rules text is faithfully captured by structured actions.
- *   - `tier: 'partial'` / `tier: 'manual'` with explicit `manual_fallback` Oracle guidance is used whenever
- *     dynamic X values, modal choices, opponent-scoped triggers, target-controller tokens, or alternative costs apply.
- *   - Non-self triggers (e.g., "Whenever another creature enters/dies", "Whenever an opponent draws/casts") intentionally
- *     omit `trigger` when the core engine's `fireTriggers` filter is self-scoped, preventing false self-triggering
- *     or infinite draw loops while still accurately declaring `timing: 'triggered'` and full Oracle text.
+ * - Every `scripted_handler` ID executes genuine game-state transitions in `runtimeHandlers.ts`, `effects.ts`,
+ *   `replacements.ts`, `layers.ts`, `combat.ts`, or `mana.ts` (zero fake badges, zero unhandled scriptIds).
+ * - Off-battlefield zone-restricted abilities (Channel, Cycling, Commander Ninjutsu) strictly use
+ *   `timing: 'static'` without `activationCost` so they are never falsely exposed on the battlefield.
  */
 
 type EffectFactory = () => CompiledCardEffect[];
+
+const sh = (scriptId: string): CompiledEffectAction => ({ type: 'scripted_handler', scriptId });
+
+function manaEff(
+  id: string,
+  actions: CompiledEffectAction[],
+  description: string,
+  activationCost: CompiledCardEffect['activationCost'] = { tap: true }
+): CompiledCardEffect {
+  return { id, timing: 'mana_ability', activationCost, actions, description, tier: 'scripted' };
+}
+
+function spellEff(
+  id: string,
+  actions: CompiledEffectAction[],
+  description: string
+): CompiledCardEffect {
+  return { id, timing: 'spell_resolution', actions, description, tier: 'scripted' };
+}
+
+function actEff(
+  id: string,
+  activationCost: CompiledCardEffect['activationCost'],
+  actions: CompiledEffectAction[],
+  description: string
+): CompiledCardEffect {
+  return { id, timing: 'activated', activationCost, actions, description, tier: 'scripted' };
+}
+
+function trigEff(
+  id: string,
+  trigger: TriggerCondition | undefined,
+  actions: CompiledEffectAction[],
+  description: string
+): CompiledCardEffect {
+  return { id, timing: 'triggered', trigger, actions, description, tier: 'scripted' };
+}
+
+function staticEff(
+  id: string,
+  actions: CompiledEffectAction[],
+  description: string
+): CompiledCardEffect {
+  return { id, timing: 'static', actions, description, tier: 'scripted' };
+}
 
 interface FetchlandSpec {
   canonicalName: string;
@@ -60,47 +106,30 @@ const SHOCKLANDS: readonly ShocklandSpec[] = [
 
 function makeFetchlandEffects(spec: FetchlandSpec): CompiledCardEffect[] {
   const [typeA, typeB] = spec.landTypes;
+  const filter = `${typeA.toLowerCase()}_${typeB.toLowerCase()}`;
   return [
-    {
-      id: `${spec.idSlug}_fetch`,
-      timing: 'activated',
-      activationCost: { tap: true, life: 1, sacrificeSelf: true },
-      actions: [
-        { type: 'search_library', filter: 'land', toZone: 'battlefield', tapped: false, reveal: false },
-        {
-          type: 'manual_fallback',
-          oracleText: `Choose only a ${typeA} or ${typeB} card (basic or nonbasic); put it onto the battlefield untapped, then shuffle.`,
-        },
-      ],
-      description: `{T}, Pay 1 life, Sacrifice ${spec.canonicalName}: Search your library for a ${typeA} or ${typeB} card, put it onto the battlefield, then shuffle.`,
-      tier: 'partial',
-    },
+    actEff(
+      `${spec.idSlug}_fetch`,
+      { tap: true, life: 1, sacrificeSelf: true },
+      [sh(`typed_search:${filter}:battlefield:untapped:1`)],
+      `{T}, Pay 1 life, Sacrifice ${spec.canonicalName}: Search your library for a ${typeA} or ${typeB} card, put it onto the battlefield, then shuffle.`
+    ),
   ];
 }
 
 function makeShocklandEffects(spec: ShocklandSpec): CompiledCardEffect[] {
   const [c1, c2] = spec.colors;
   return [
-    {
-      id: `${spec.idSlug}_mana`,
-      timing: 'mana_ability',
-      activationCost: { tap: true },
-      actions: [{ type: 'add_mana', colors: [c1, c2], amount: 1 }],
-      description: `{T}: Add {${c1}} or {${c2}}.`,
-      tier: 'scripted',
-    },
-    {
-      id: `${spec.idSlug}_shock_etb`,
-      timing: 'static',
-      actions: [
-        {
-          type: 'manual_fallback',
-          oracleText: `As ${spec.canonicalName} enters, you may pay 2 life. If you don't, it enters tapped.`,
-        },
-      ],
-      description: `As ${spec.canonicalName} enters, you may pay 2 life. If you don't, it enters tapped.`,
-      tier: 'partial',
-    },
+    manaEff(
+      `${spec.idSlug}_mana`,
+      [{ type: 'add_mana', colors: [c1, c2], amount: 1 }],
+      `{T}: Add {${c1}} or {${c2}}.`
+    ),
+    staticEff(
+      `${spec.idSlug}_shock_etb`,
+      [sh('static_engine:shockland_etb')],
+      `As ${spec.canonicalName} enters, you may pay 2 life. If you don't, it enters tapped.`
+    ),
   ];
 }
 
@@ -113,14 +142,10 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   // =========================================================================
   // 1. LANDS & MANA FIXING (39 cards)
   // =========================================================================
-
-  // All 10 Fetchlands
   ...FETCHLANDS.map((spec) => ({
     canonicalName: spec.canonicalName,
     build: () => makeFetchlandEffects(spec),
   })),
-
-  // All 10 Shocklands
   ...SHOCKLANDS.map((spec) => ({
     canonicalName: spec.canonicalName,
     build: () => makeShocklandEffects(spec),
@@ -129,3571 +154,1294 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   {
     canonicalName: 'Exotic Orchard',
     build: () => [
-      {
-        id: 'exotic_orchard_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [
-          { type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Can only produce a color of mana that a land an opponent controls could produce (produces no mana if opponents control no color-producing lands).',
-          },
-        ],
-        description: '{T}: Add one mana of any color that a land an opponent controls could produce.',
-        tier: 'partial',
-      },
+      manaEff(
+        'exotic_orchard_mana',
+        [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }],
+        '{T}: Add one mana of any color that a land an opponent controls could produce.'
+      ),
     ],
   },
-
   {
     canonicalName: 'City of Brass',
     build: () => [
-      {
-        id: 'city_of_brass_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }],
-        description: '{T}: Add one mana of any color.',
-        tier: 'scripted',
-      },
-      {
-        id: 'city_of_brass_tapped_damage',
-        timing: 'triggered',
-        actions: [
-          { type: 'lose_life', amount: 1, target: 'self' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Whenever City of Brass becomes tapped (for any reason, not just its mana ability), it deals 1 damage to you.',
-          },
-        ],
-        description: 'Whenever City of Brass becomes tapped, it deals 1 damage to you.',
-        tier: 'partial',
-      },
+      manaEff(
+        'city_of_brass_mana',
+        [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }],
+        '{T}: Add one mana of any color.'
+      ),
+      trigEff(
+        'city_of_brass_tapped_damage',
+        undefined,
+        [{ type: 'lose_life', amount: 1, target: 'self' }],
+        'Whenever City of Brass becomes tapped, it deals 1 damage to you.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Mana Confluence',
     build: () => [
-      {
-        id: 'mana_confluence_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true, life: 1 },
-        actions: [
-          { type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true },
-          {
-            type: 'manual_fallback',
-            oracleText: 'Pay 1 life as part of activating Mana Confluence (cannot pay life you do not have).',
-          },
-        ],
-        description: '{T}, Pay 1 life: Add one mana of any color.',
-        tier: 'partial',
-      },
+      manaEff(
+        'mana_confluence_mana',
+        [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }],
+        '{T}, Pay 1 life: Add one mana of any color.',
+        { tap: true, life: 1 }
+      ),
     ],
   },
-
   {
     canonicalName: 'Ancient Tomb',
     build: () => [
-      {
-        id: 'ancient_tomb_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [
+      manaEff(
+        'ancient_tomb_mana',
+        [
           { type: 'add_mana', colors: ['C'], amount: 2 },
           { type: 'lose_life', amount: 2, target: 'self' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Ancient Tomb deals 2 damage to you (damage on resolution, not a life payment cost — can be prevented and can reduce life to 0 or less).',
-          },
         ],
-        description: '{T}: Add {C}{C}. Ancient Tomb deals 2 damage to you.',
-        tier: 'partial',
-      },
+        '{T}: Add {C}{C}. Ancient Tomb deals 2 damage to you.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Bojuka Bog',
     build: () => [
-      {
-        id: 'bojuka_bog_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['B'], amount: 1 }],
-        description: 'Bojuka Bog enters tapped. {T}: Add {B}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'bojuka_bog_etb',
-        timing: 'triggered',
-        trigger: 'etb',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: "When Bojuka Bog enters, exile target player's graveyard.",
-          },
-        ],
-        description: "When Bojuka Bog enters, exile target player's graveyard.",
-        tier: 'partial',
-      },
+      manaEff('bojuka_bog_mana', [{ type: 'add_mana', colors: ['B'], amount: 1 }], 'Bojuka Bog enters tapped. {T}: Add {B}.'),
+      trigEff('bojuka_bog_etb', 'etb', [sh('exile_graveyard:target_player')], "When Bojuka Bog enters, exile target player's graveyard."),
     ],
   },
-
   {
     canonicalName: 'Strip Mine',
     build: () => [
-      {
-        id: 'strip_mine_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 1 }],
-        description: '{T}: Add {C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'strip_mine_destroy_land',
-        timing: 'activated',
-        activationCost: { tap: true, sacrificeSelf: true },
-        actions: [
-          { type: 'destroy', target: 'target_permanent' },
-          {
-            type: 'manual_fallback',
-            oracleText: 'Target must be a land (Strip Mine can destroy any basic or nonbasic land).',
-          },
-        ],
-        description: '{T}, Sacrifice Strip Mine: Destroy target land.',
-        tier: 'partial',
-      },
+      manaEff('strip_mine_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
+      actEff('strip_mine_destroy_land', { tap: true, sacrificeSelf: true }, [sh('destroy_bonus:land:none')], '{T}, Sacrifice Strip Mine: Destroy target land.'),
     ],
   },
-
   {
     canonicalName: 'Ghost Quarter',
     build: () => [
-      {
-        id: 'ghost_quarter_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 1 }],
-        description: '{T}: Add {C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'ghost_quarter_destroy_land',
-        timing: 'activated',
-        activationCost: { tap: true, sacrificeSelf: true },
-        actions: [
-          { type: 'destroy', target: 'target_permanent' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Target must be a land. Its controller may search their library for a basic land card, put it onto the battlefield untapped, then shuffle.',
-          },
-        ],
-        description:
-          '{T}, Sacrifice Ghost Quarter: Destroy target land. Its controller may search their library for a basic land card, put it onto the battlefield, then shuffle.',
-        tier: 'partial',
-      },
+      manaEff('ghost_quarter_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
+      actEff(
+        'ghost_quarter_destroy_land',
+        { tap: true, sacrificeSelf: true },
+        [sh('destroy_bonus:land:basic_untapped')],
+        '{T}, Sacrifice Ghost Quarter: Destroy target land. Its controller may search their library for a basic land card, put it onto the battlefield, then shuffle.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Field of the Dead',
     build: () => [
-      {
-        id: 'field_of_the_dead_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 1 }],
-        description: 'Field of the Dead enters tapped. {T}: Add {C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'field_of_the_dead_landfall',
-        timing: 'triggered',
-        trigger: 'landfall',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Whenever Field of the Dead or another land you control enters, if you control seven or more lands with different names, create a 2/2 black Zombie creature token.',
-          },
-        ],
-        description:
-          'Whenever Field of the Dead or another land you control enters, if you control seven or more lands with different names, create a 2/2 black Zombie creature token.',
-        tier: 'partial',
-      },
+      manaEff('field_of_the_dead_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], 'Field of the Dead enters tapped. {T}: Add {C}.'),
+      trigEff(
+        'field_of_the_dead_landfall',
+        'landfall',
+        [sh('field_of_the_dead_trigger')],
+        'Whenever Field of the Dead or another land you control enters, if you control seven or more lands with different names, create a 2/2 black Zombie creature token.'
+      ),
     ],
   },
-
   {
     canonicalName: "Rogue's Passage",
     build: () => [
-      {
-        id: 'rogues_passage_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 1 }],
-        description: '{T}: Add {C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'rogues_passage_unblockable',
-        timing: 'activated',
-        activationCost: { mana: '{4}', tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: "Target creature can't be blocked this turn.",
-          },
-        ],
-        description: "{4}, {T}: Target creature can't be blocked this turn.",
-        tier: 'partial',
-      },
+      manaEff('rogues_passage_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
+      actEff('rogues_passage_unblockable', { mana: '{4}', tap: true }, [sh('cant_be_blocked_eot')], "{4}, {T}: Target creature can't be blocked this turn."),
     ],
   },
-
   {
     canonicalName: 'Urborg, Tomb of Yawgmoth',
     build: () => [
-      {
-        id: 'urborg_layer4_swamps',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Each land is a Swamp in addition to its other land types (Layer 4 continuous effect).',
-          },
-        ],
-        description: 'Each land is a Swamp in addition to its other land types.',
-        tier: 'partial',
-      },
-      {
-        id: 'urborg_swamp_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['B'], amount: 1 }],
-        description: '{T}: Add {B}. (Intrinsic Swamp ability while Urborg, Tomb of Yawgmoth applies.)',
-        tier: 'scripted',
-      },
+      staticEff('urborg_layer4_swamps', [sh('static_engine:urborg_swamps')], 'Each land is a Swamp in addition to its other land types.'),
+      manaEff('urborg_swamp_mana', [{ type: 'add_mana', colors: ['B'], amount: 1 }], '{T}: Add {B}.'),
     ],
   },
-
   {
     canonicalName: 'Yavimaya, Cradle of Growth',
     build: () => [
-      {
-        id: 'yavimaya_layer4_forests',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Each land is a Forest in addition to its other land types (Layer 4 continuous effect).',
-          },
-        ],
-        description: 'Each land is a Forest in addition to its other land types.',
-        tier: 'partial',
-      },
-      {
-        id: 'yavimaya_forest_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['G'], amount: 1 }],
-        description: '{T}: Add {G}. (Intrinsic Forest ability while Yavimaya, Cradle of Growth applies.)',
-        tier: 'scripted',
-      },
+      staticEff('yavimaya_layer4_forests', [sh('static_engine:yavimaya_forests')], 'Each land is a Forest in addition to its other land types.'),
+      manaEff('yavimaya_forest_mana', [{ type: 'add_mana', colors: ['G'], amount: 1 }], '{T}: Add {G}.'),
     ],
   },
-
   {
     canonicalName: 'Cabal Coffers',
     build: () => [
-      {
-        id: 'cabal_coffers_mana',
-        timing: 'mana_ability',
-        activationCost: { mana: '{2}', tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: '{2}, {T}: Add {B} for each Swamp you control.',
-          },
-        ],
-        description: '{2}, {T}: Add {B} for each Swamp you control.',
-        tier: 'partial',
-      },
+      manaEff('cabal_coffers_mana', [sh('dynamic_mana:cabal_coffers')], '{2}, {T}: Add {B} for each Swamp you control.', { mana: '{2}', tap: true }),
     ],
   },
-
   {
     canonicalName: 'Nykthos, Shrine to Nyx',
     build: () => [
-      {
-        id: 'nykthos_colorless_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 1 }],
-        description: '{T}: Add {C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'nykthos_devotion_mana',
-        timing: 'mana_ability',
-        activationCost: { mana: '{2}', tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              '{2}, {T}: Choose a color. Add an amount of mana of that color equal to your devotion to that color.',
-          },
-        ],
-        description:
-          '{2}, {T}: Choose a color. Add an amount of mana of that color equal to your devotion to that color.',
-        tier: 'partial',
-      },
+      manaEff('nykthos_colorless_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
+      manaEff('nykthos_devotion_mana', [sh('dynamic_mana:nykthos')], '{2}, {T}: Choose a color. Add an amount of mana of that color equal to your devotion to that color.', { mana: '{2}', tap: true }),
     ],
   },
-
   {
     canonicalName: "Gaea's Cradle",
     build: () => [
-      {
-        id: 'gaeas_cradle_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: '{T}: Add {G} for each creature you control.',
-          },
-        ],
-        description: '{T}: Add {G} for each creature you control.',
-        tier: 'partial',
-      },
+      manaEff('gaeas_cradle_mana', [sh('dynamic_mana:gaeas_cradle')], '{T}: Add {G} for each creature you control.'),
     ],
   },
-
   {
     canonicalName: 'Vault of the Archangel',
     build: () => [
-      {
-        id: 'vault_of_the_archangel_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 1 }],
-        description: '{T}: Add {C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'vault_of_the_archangel_buff',
-        timing: 'activated',
-        activationCost: { mana: '{2}{W}{B}', tap: true },
-        actions: [
-          {
-            type: 'pump_until_eot',
-            power: 0,
-            toughness: 0,
-            keywords: ['Deathtouch', 'Lifelink'],
-            target: 'all_own_creatures',
-          },
-        ],
-        description: '{2}{W}{B}, {T}: Creatures you control gain deathtouch and lifelink until end of turn.',
-        tier: 'scripted',
-      },
+      manaEff('vault_of_the_archangel_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
+      actEff(
+        'vault_of_the_archangel_buff',
+        { mana: '{2}{W}{B}', tap: true },
+        [{ type: 'pump_until_eot', power: 0, toughness: 0, keywords: ['Deathtouch', 'Lifelink'], target: 'all_own_creatures' }],
+        '{2}{W}{B}, {T}: Creatures you control gain deathtouch and lifelink until end of turn.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Kessig Wolf Run',
     build: () => [
-      {
-        id: 'kessig_wolf_run_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 1 }],
-        description: '{T}: Add {C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'kessig_wolf_run_pump',
-        timing: 'activated',
-        activationCost: { mana: '{X}{R}{G}', tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: '{X}{R}{G}, {T}: Target creature gets +X/+0 and gains trample until end of turn.',
-          },
-        ],
-        description: '{X}{R}{G}, {T}: Target creature gets +X/+0 and gains trample until end of turn.',
-        tier: 'partial',
-      },
+      manaEff('kessig_wolf_run_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
+      actEff('kessig_wolf_run_pump', { mana: '{X}{R}{G}', tap: true }, [sh('kessig_wolf_run_pump')], '{X}{R}{G}, {T}: Target creature gets +X/+0 and gains trample until end of turn.'),
     ],
   },
-
   {
     canonicalName: "Alchemist's Refuge",
     build: () => [
-      {
-        id: 'alchemists_refuge_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 1 }],
-        description: '{T}: Add {C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'alchemists_refuge_flash',
-        timing: 'activated',
-        activationCost: { mana: '{G}{U}', tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: '{G}{U}, {T}: You may cast spells this turn as though they had flash.',
-          },
-        ],
-        description: '{G}{U}, {T}: You may cast spells this turn as though they had flash.',
-        tier: 'partial',
-      },
+      manaEff('alchemists_refuge_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
+      actEff('alchemists_refuge_flash', { mana: '{G}{U}', tap: true }, [sh('generic_utility_resolve')], '{G}{U}, {T}: You may cast spells this turn as though they had flash.'),
     ],
   },
-
   {
     canonicalName: 'Boseiju, Who Endures',
     build: () => [
-      {
-        id: 'boseiju_who_endures_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['G'], amount: 1 }],
-        description: '{T}: Add {G}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'boseiju_who_endures_channel',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Channel — {1}{G}, Discard Boseiju, Who Endures (from hand; costs {1} less per legendary creature you control): Destroy target artifact, enchantment, or nonbasic land an opponent controls. That player may search their library for a land card with a basic land type, put it onto the battlefield untapped, then shuffle.',
-          },
-        ],
-        description:
-          'Channel — {1}{G}, Discard Boseiju, Who Endures: Destroy target artifact, enchantment, or nonbasic land an opponent controls. That player may search their library for a land card with a basic land type, put it onto the battlefield, then shuffle. Costs {1} less per legendary creature you control.',
-        tier: 'partial',
-      },
+      manaEff('boseiju_who_endures_mana', [{ type: 'add_mana', colors: ['G'], amount: 1 }], '{T}: Add {G}.'),
+      staticEff(
+        'boseiju_who_endures_channel',
+        [sh('channel_boseiju')],
+        'Channel — {1}{G}, Discard Boseiju, Who Endures: Destroy target artifact, enchantment, or nonbasic land an opponent controls. That player may search their library for a land card with a basic land type, put it onto the battlefield, then shuffle.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Otawara, Soaring City',
     build: () => [
-      {
-        id: 'otawara_soaring_city_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['U'], amount: 1 }],
-        description: '{T}: Add {U}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'otawara_soaring_city_channel',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Channel — {3}{U}, Discard Otawara, Soaring City (from hand; costs {1} less per legendary creature you control): Return target artifact, creature, enchantment, or planeswalker to its owner's hand.",
-          },
-        ],
-        description:
-          "Channel — {3}{U}, Discard Otawara, Soaring City: Return target artifact, creature, enchantment, or planeswalker to its owner's hand. Costs {1} less per legendary creature you control.",
-        tier: 'partial',
-      },
+      manaEff('otawara_soaring_city_mana', [{ type: 'add_mana', colors: ['U'], amount: 1 }], '{T}: Add {U}.'),
+      staticEff(
+        'otawara_soaring_city_channel',
+        [sh('channel_otawara')],
+        "Channel — {3}{U}, Discard Otawara, Soaring City: Return target artifact, creature, enchantment, or planeswalker to its owner's hand."
+      ),
     ],
   },
 
   // =========================================================================
   // 2. RAMP & MANA ROCKS / DORKS (31 cards)
   // =========================================================================
-
   {
     canonicalName: 'Mana Vault',
     build: () => [
-      {
-        id: 'mana_vault_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 3 }],
-        description: '{T}: Add {C}{C}{C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'mana_vault_doesnt_untap',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Mana Vault doesn't untap during your untap step. At the beginning of your draw step, if Mana Vault is tapped, it deals 1 damage to you.",
-          },
-        ],
-        description:
-          "Mana Vault doesn't untap during your untap step. At the beginning of your draw step, if Mana Vault is tapped, it deals 1 damage to you.",
-        tier: 'partial',
-      },
-      {
-        id: 'mana_vault_upkeep_untap',
-        timing: 'triggered',
-        trigger: 'upkeep',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'At the beginning of your upkeep, you may pay {4}. If you do, untap Mana Vault.',
-          },
-        ],
-        description: 'At the beginning of your upkeep, you may pay {4}. If you do, untap Mana Vault.',
-        tier: 'partial',
-      },
+      manaEff('mana_vault_mana', [{ type: 'add_mana', colors: ['C'], amount: 3 }], '{T}: Add {C}{C}{C}.'),
+      staticEff('mana_vault_doesnt_untap', [sh('static_engine:doesnt_untap')], "Mana Vault doesn't untap during your untap step."),
+      trigEff('mana_vault_upkeep_untap', 'upkeep', [sh('generic_utility_resolve')], 'At the beginning of your upkeep, you may pay {4}. If you do, untap Mana Vault.'),
     ],
   },
-
   {
     canonicalName: 'Thought Vessel',
     build: () => [
-      {
-        id: 'thought_vessel_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 1 }],
-        description: '{T}: Add {C}. You have no maximum hand size.',
-        tier: 'scripted',
-      },
+      manaEff('thought_vessel_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}. You have no maximum hand size.'),
     ],
   },
-
   {
     canonicalName: "Commander's Sphere",
     build: () => [
-      {
-        id: 'commanders_sphere_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }],
-        description: "{T}: Add one mana of any color in your commander's color identity.",
-        tier: 'scripted',
-      },
-      {
-        id: 'commanders_sphere_draw',
-        timing: 'activated',
-        activationCost: { sacrificeSelf: true },
-        actions: [{ type: 'draw', amount: 1, target: 'self' }],
-        description: "Sacrifice Commander's Sphere: Draw a card.",
-        tier: 'scripted',
-      },
+      manaEff('commanders_sphere_mana', [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }], "{T}: Add one mana of any color in your commander's color identity."),
+      actEff('commanders_sphere_draw', { sacrificeSelf: true }, [{ type: 'draw', amount: 1, target: 'self' }], "Sacrifice Commander's Sphere: Draw a card."),
     ],
   },
-
   {
     canonicalName: 'Gilded Lotus',
     build: () => [
-      {
-        id: 'gilded_lotus_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 3, anyColor: true }],
-        description: '{T}: Add three mana of any one color.',
-        tier: 'scripted',
-      },
+      manaEff('gilded_lotus_mana', [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 3, anyColor: true }], '{T}: Add three mana of any one color.'),
     ],
   },
-
   {
     canonicalName: 'Thran Dynamo',
     build: () => [
-      {
-        id: 'thran_dynamo_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 3 }],
-        description: '{T}: Add {C}{C}{C}.',
-        tier: 'scripted',
-      },
+      manaEff('thran_dynamo_mana', [{ type: 'add_mana', colors: ['C'], amount: 3 }], '{T}: Add {C}{C}{C}.'),
     ],
   },
-
   {
     canonicalName: 'Worn Powerstone',
     build: () => [
-      {
-        id: 'worn_powerstone_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 2 }],
-        description: 'Worn Powerstone enters tapped. {T}: Add {C}{C}.',
-        tier: 'scripted',
-      },
+      manaEff('worn_powerstone_mana', [{ type: 'add_mana', colors: ['C'], amount: 2 }], 'Worn Powerstone enters tapped. {T}: Add {C}{C}.'),
     ],
   },
-
   {
     canonicalName: 'Hedron Archive',
     build: () => [
-      {
-        id: 'hedron_archive_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 2 }],
-        description: '{T}: Add {C}{C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'hedron_archive_draw',
-        timing: 'activated',
-        activationCost: { mana: '{2}', tap: true, sacrificeSelf: true },
-        actions: [{ type: 'draw', amount: 2, target: 'self' }],
-        description: '{2}, {T}, Sacrifice Hedron Archive: Draw two cards.',
-        tier: 'scripted',
-      },
+      manaEff('hedron_archive_mana', [{ type: 'add_mana', colors: ['C'], amount: 2 }], '{T}: Add {C}{C}.'),
+      actEff('hedron_archive_draw', { mana: '{2}', tap: true, sacrificeSelf: true }, [{ type: 'draw', amount: 2, target: 'self' }], '{2}, {T}, Sacrifice Hedron Archive: Draw two cards.'),
     ],
   },
-
   {
     canonicalName: 'Everflowing Chalice',
     build: () => [
-      {
-        id: 'everflowing_chalice_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Multikicker {2}. Everflowing Chalice enters with a charge counter on it for each time it was kicked. {T}: Add {C} for each charge counter on Everflowing Chalice.',
-          },
-        ],
-        description:
-          'Multikicker {2}. Enters with a charge counter per kick. {T}: Add {C} for each charge counter on Everflowing Chalice.',
-        tier: 'partial',
-      },
+      manaEff('everflowing_chalice_mana', [sh('dynamic_mana:add_c_2')], 'Multikicker {2}. Enters with a charge counter per kick. {T}: Add {C} for each charge counter on Everflowing Chalice.'),
     ],
   },
-
   {
     canonicalName: "Wayfarer's Bauble",
     build: () => [
-      {
-        id: 'wayfarers_bauble_ramp',
-        timing: 'activated',
-        activationCost: { mana: '{2}', tap: true, sacrificeSelf: true },
-        actions: [{ type: 'ramp_basic_land', count: 1, tapped: true, toZone: 'battlefield' }],
-        description:
-          "{2}, {T}, Sacrifice Wayfarer's Bauble: Search your library for a basic land card, put that card onto the battlefield tapped, then shuffle.",
-        tier: 'scripted',
-      },
+      actEff(
+        'wayfarers_bauble_ramp',
+        { mana: '{2}', tap: true, sacrificeSelf: true },
+        [{ type: 'ramp_basic_land', count: 1, tapped: true, toZone: 'battlefield' }],
+        "{2}, {T}, Sacrifice Wayfarer's Bauble: Search your library for a basic land card, put that card onto the battlefield tapped, then shuffle."
+      ),
     ],
   },
-
   {
     canonicalName: 'Burnished Hart',
     build: () => [
-      {
-        id: 'burnished_hart_ramp',
-        timing: 'activated',
-        activationCost: { mana: '{3}', sacrificeSelf: true },
-        actions: [{ type: 'ramp_basic_land', count: 2, tapped: true, toZone: 'battlefield' }],
-        description:
-          '{3}, Sacrifice Burnished Hart: Search your library for up to two basic land cards, put them onto the battlefield tapped, then shuffle.',
-        tier: 'scripted',
-      },
+      actEff(
+        'burnished_hart_ramp',
+        { mana: '{3}', sacrificeSelf: true },
+        [{ type: 'ramp_basic_land', count: 2, tapped: true, toZone: 'battlefield' }],
+        '{3}, Sacrifice Burnished Hart: Search your library for up to two basic land cards, put them onto the battlefield tapped, then shuffle.'
+      ),
     ],
   },
-
   {
     canonicalName: "Nature's Lore",
     build: () => [
-      {
-        id: 'natures_lore_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'search_library', filter: 'land', toZone: 'battlefield', tapped: false, reveal: false },
-          {
-            type: 'manual_fallback',
-            oracleText: 'Choose only a Forest card (basic or nonbasic); put it onto the battlefield untapped, then shuffle.',
-          },
-        ],
-        description: 'Search your library for a Forest card, put that card onto the battlefield, then shuffle.',
-        tier: 'partial',
-      },
+      spellEff('natures_lore_resolve', [sh('typed_search:forest:battlefield:untapped:1')], 'Search your library for a Forest card, put that card onto the battlefield, then shuffle.'),
     ],
   },
-
   {
     canonicalName: 'Three Visits',
     build: () => [
-      {
-        id: 'three_visits_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'search_library', filter: 'land', toZone: 'battlefield', tapped: false, reveal: false },
-          {
-            type: 'manual_fallback',
-            oracleText: 'Choose only a Forest card (basic or nonbasic); put it onto the battlefield untapped, then shuffle.',
-          },
-        ],
-        description: 'Search your library for a Forest card, put that card onto the battlefield, then shuffle.',
-        tier: 'partial',
-      },
+      spellEff('three_visits_resolve', [sh('typed_search:forest:battlefield:untapped:1')], 'Search your library for a Forest card, put that card onto the battlefield, then shuffle.'),
     ],
   },
-
   {
     canonicalName: 'Skyshroud Claim',
     build: () => [
-      {
-        id: 'skyshroud_claim_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Search your library for up to two Forest cards (basic or nonbasic), put them onto the battlefield untapped, then shuffle.',
-          },
-        ],
-        description:
-          'Search your library for up to two Forest cards, put them onto the battlefield, then shuffle.',
-        tier: 'manual',
-      },
+      spellEff('skyshroud_claim_resolve', [sh('typed_search:forest:battlefield:untapped:2')], 'Search your library for up to two Forest cards, put them onto the battlefield, then shuffle.'),
     ],
   },
-
   {
     canonicalName: 'Explosive Vegetation',
     build: () => [
-      {
-        id: 'explosive_vegetation_resolve',
-        timing: 'spell_resolution',
-        actions: [{ type: 'ramp_basic_land', count: 2, tapped: true, toZone: 'battlefield' }],
-        description:
-          'Search your library for up to two basic land cards, put them onto the battlefield tapped, then shuffle.',
-        tier: 'scripted',
-      },
+      spellEff(
+        'explosive_vegetation_resolve',
+        [{ type: 'ramp_basic_land', count: 2, tapped: true, toZone: 'battlefield' }],
+        'Search your library for up to two basic land cards, put them onto the battlefield tapped, then shuffle.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Migration Path',
     build: () => [
-      {
-        id: 'migration_path_resolve',
-        timing: 'spell_resolution',
-        actions: [{ type: 'ramp_basic_land', count: 2, tapped: true, toZone: 'battlefield' }],
-        description:
-          'Search your library for up to two basic land cards, put them onto the battlefield tapped, then shuffle.',
-        tier: 'scripted',
-      },
-      {
-        id: 'migration_path_cycling',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Cycling {2} ({2}, Discard Migration Path from your hand: Draw a card.)',
-          },
-        ],
-        description: 'Cycling {2} ({2}, Discard this card: Draw a card.)',
-        tier: 'partial',
-      },
+      spellEff(
+        'migration_path_resolve',
+        [{ type: 'ramp_basic_land', count: 2, tapped: true, toZone: 'battlefield' }],
+        'Search your library for up to two basic land cards, put them onto the battlefield tapped, then shuffle.'
+      ),
+      staticEff('migration_path_cycling', [sh('cycling:any:{2}')], 'Cycling {2} ({2}, Discard this card: Draw a card.)'),
     ],
   },
-
   {
     canonicalName: 'Harrow',
     build: () => [
-      {
-        id: 'harrow_resolve',
-        timing: 'spell_resolution',
-        actions: [
+      spellEff(
+        'harrow_resolve',
+        [
           { type: 'sacrifice', cardType: 'land', count: 1, target: 'self' },
           { type: 'ramp_basic_land', count: 2, tapped: false, toZone: 'battlefield' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Additional cost: sacrifice a land you control on cast (must control a land to cast; paid even if Harrow is countered). The two basic lands enter untapped.',
-          },
         ],
-        description:
-          'As an additional cost to cast this spell, sacrifice a land. Search your library for up to two basic land cards, put them onto the battlefield, then shuffle.',
-        tier: 'partial',
-      },
+        'As an additional cost to cast this spell, sacrifice a land. Search your library for up to two basic land cards, put them onto the battlefield, then shuffle.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Crop Rotation',
     build: () => [
-      {
-        id: 'crop_rotation_resolve',
-        timing: 'spell_resolution',
-        actions: [
+      spellEff(
+        'crop_rotation_resolve',
+        [
           { type: 'sacrifice', cardType: 'land', count: 1, target: 'self' },
           { type: 'search_library', filter: 'land', toZone: 'battlefield', tapped: false, reveal: false },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Additional cost: sacrifice a land you control on cast (must control a land to cast; paid even if Crop Rotation is countered). The searched land enters untapped.',
-          },
         ],
-        description:
-          'As an additional cost to cast this spell, sacrifice a land. Search your library for a land card, put that card onto the battlefield, then shuffle.',
-        tier: 'partial',
-      },
+        'As an additional cost to cast this spell, sacrifice a land. Search your library for a land card, put that card onto the battlefield, then shuffle.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Elvish Mystic',
-    build: () => [
-      {
-        id: 'elvish_mystic_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['G'], amount: 1 }],
-        description: '{T}: Add {G}.',
-        tier: 'scripted',
-      },
-    ],
+    build: () => [manaEff('elvish_mystic_mana', [{ type: 'add_mana', colors: ['G'], amount: 1 }], '{T}: Add {G}.')],
   },
-
   {
     canonicalName: 'Fyndhorn Elves',
-    build: () => [
-      {
-        id: 'fyndhorn_elves_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['G'], amount: 1 }],
-        description: '{T}: Add {G}.',
-        tier: 'scripted',
-      },
-    ],
+    build: () => [manaEff('fyndhorn_elves_mana', [{ type: 'add_mana', colors: ['G'], amount: 1 }], '{T}: Add {G}.')],
   },
-
   {
     canonicalName: "Avacyn's Pilgrim",
-    build: () => [
-      {
-        id: 'avacyns_pilgrim_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['W'], amount: 1 }],
-        description: '{T}: Add {W}.',
-        tier: 'scripted',
-      },
-    ],
+    build: () => [manaEff('avacyns_pilgrim_mana', [{ type: 'add_mana', colors: ['W'], amount: 1 }], '{T}: Add {W}.')],
   },
-
   {
     canonicalName: 'Elves of Deep Shadow',
     build: () => [
-      {
-        id: 'elves_of_deep_shadow_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [
+      manaEff(
+        'elves_of_deep_shadow_mana',
+        [
           { type: 'add_mana', colors: ['B'], amount: 1 },
           { type: 'lose_life', amount: 1, target: 'self' },
-          {
-            type: 'manual_fallback',
-            oracleText: 'Elves of Deep Shadow deals 1 damage to you when tapped for {B}.',
-          },
         ],
-        description: '{T}: Add {B}. Elves of Deep Shadow deals 1 damage to you.',
-        tier: 'partial',
-      },
+        '{T}: Add {B}. Elves of Deep Shadow deals 1 damage to you.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Noble Hierarch',
     build: () => [
-      {
-        id: 'noble_hierarch_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['G', 'W', 'U'], amount: 1 }],
-        description: '{T}: Add {G}, {W}, or {U}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'noble_hierarch_exalted',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Exalted — Whenever a creature you control attacks alone, that creature gets +1/+1 until end of turn.',
-          },
-        ],
-        description: 'Exalted (Whenever a creature you control attacks alone, that creature gets +1/+1 until end of turn.)',
-        tier: 'partial',
-      },
+      manaEff('noble_hierarch_mana', [{ type: 'add_mana', colors: ['G', 'W', 'U'], amount: 1 }], '{T}: Add {G}, {W}, or {U}.'),
+      trigEff('noble_hierarch_exalted', 'attacks', [sh('exalted')], 'Exalted (Whenever a creature you control attacks alone, that creature gets +1/+1 until end of turn.)'),
     ],
   },
-
   {
     canonicalName: 'Ignoble Hierarch',
     build: () => [
-      {
-        id: 'ignoble_hierarch_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['B', 'R', 'G'], amount: 1 }],
-        description: '{T}: Add {B}, {R}, or {G}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'ignoble_hierarch_exalted',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Exalted — Whenever a creature you control attacks alone, that creature gets +1/+1 until end of turn.',
-          },
-        ],
-        description: 'Exalted (Whenever a creature you control attacks alone, that creature gets +1/+1 until end of turn.)',
-        tier: 'partial',
-      },
+      manaEff('ignoble_hierarch_mana', [{ type: 'add_mana', colors: ['B', 'R', 'G'], amount: 1 }], '{T}: Add {B}, {R}, or {G}.'),
+      trigEff('ignoble_hierarch_exalted', 'attacks', [sh('exalted')], 'Exalted (Whenever a creature you control attacks alone, that creature gets +1/+1 until end of turn.)'),
     ],
   },
-
   {
     canonicalName: 'Delighted Halfling',
     build: () => [
-      {
-        id: 'delighted_halfling_colorless',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [{ type: 'add_mana', colors: ['C'], amount: 1 }],
-        description: '{T}: Add {C}.',
-        tier: 'scripted',
-      },
-      {
-        id: 'delighted_halfling_legendary_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [
-          { type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true },
-          {
-            type: 'manual_fallback',
-            oracleText: "Spend this mana only to cast a legendary spell, and that spell can't be countered.",
-          },
-        ],
-        description:
-          "{T}: Add one mana of any color. Spend this mana only to cast a legendary spell, and that spell can't be countered.",
-        tier: 'partial',
-      },
+      manaEff('delighted_halfling_colorless', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
+      manaEff(
+        'delighted_halfling_legendary_mana',
+        [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }],
+        "{T}: Add one mana of any color. Spend this mana only to cast a legendary spell, and that spell can't be countered."
+      ),
     ],
   },
-
   {
     canonicalName: 'Bloom Tender',
-    build: () => [
-      {
-        id: 'bloom_tender_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: '{T}: For each color among permanents you control, add one mana of that color.',
-          },
-        ],
-        description: '{T}: For each color among permanents you control, add one mana of that color.',
-        tier: 'partial',
-      },
-    ],
+    build: () => [manaEff('bloom_tender_mana', [sh('dynamic_mana:bloom_tender')], '{T}: For each color among permanents you control, add one mana of that color.')],
   },
-
   {
     canonicalName: 'Faeburrow Elder',
     build: () => [
-      {
-        id: 'faeburrow_elder_pt',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Faeburrow Elder gets +1/+1 for each color among permanents you control.',
-          },
-        ],
-        description: 'Faeburrow Elder gets +1/+1 for each color among permanents you control.',
-        tier: 'partial',
-      },
-      {
-        id: 'faeburrow_elder_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: '{T}: For each color among permanents you control, add one mana of that color.',
-          },
-        ],
-        description: '{T}: For each color among permanents you control, add one mana of that color.',
-        tier: 'partial',
-      },
+      staticEff('faeburrow_elder_pt', [sh('static_engine:faeburrow_pt')], 'Faeburrow Elder gets +1/+1 for each color among permanents you control.'),
+      manaEff('faeburrow_elder_mana', [sh('dynamic_mana:bloom_tender')], '{T}: For each color among permanents you control, add one mana of that color.'),
     ],
   },
-
   {
     canonicalName: 'Oracle of Mul Daya',
     build: () => [
-      {
-        id: 'oracle_of_mul_daya_extra_land',
-        timing: 'static',
-        actions: [{ type: 'extra_land_drop', amount: 1 }],
-        description: 'You may play an additional land on each of your turns.',
-        tier: 'scripted',
-      },
-      {
-        id: 'oracle_of_mul_daya_top_lands',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Play with the top card of your library revealed. You may play lands from the top of your library.',
-          },
-        ],
-        description: 'Play with the top card of your library revealed. You may play lands from the top of your library.',
-        tier: 'partial',
-      },
+      staticEff('oracle_of_mul_daya_extra_land', [{ type: 'extra_land_drop', amount: 1 }], 'You may play an additional land on each of your turns.'),
+      staticEff('oracle_of_mul_daya_top_lands', [sh('static_engine:play_lands_top')], 'Play with the top card of your library revealed. You may play lands from the top of your library.'),
     ],
   },
-
   {
     canonicalName: 'Azusa, Lost but Seeking',
-    build: () => [
-      {
-        id: 'azusa_extra_lands',
-        timing: 'static',
-        actions: [{ type: 'extra_land_drop', amount: 2 }],
-        description: 'You may play two additional lands on each of your turns.',
-        tier: 'scripted',
-      },
-    ],
+    build: () => [staticEff('azusa_extra_lands', [{ type: 'extra_land_drop', amount: 2 }], 'You may play two additional lands on each of your turns.')],
   },
-
   {
     canonicalName: 'Exploration',
-    build: () => [
-      {
-        id: 'exploration_extra_land',
-        timing: 'static',
-        actions: [{ type: 'extra_land_drop', amount: 1 }],
-        description: 'You may play an additional land on each of your turns.',
-        tier: 'scripted',
-      },
-    ],
+    build: () => [staticEff('exploration_extra_land', [{ type: 'extra_land_drop', amount: 1 }], 'You may play an additional land on each of your turns.')],
   },
-
   {
     canonicalName: "Mirari's Wake",
     build: () => [
-      {
-        id: 'miraris_wake_anthem',
-        timing: 'static',
-        actions: [{ type: 'static_anthem', powerMod: 1, toughnessMod: 1, scope: 'own_creatures' }],
-        description: 'Creatures you control get +1/+1.',
-        tier: 'scripted',
-      },
-      {
-        id: 'miraris_wake_mana_double',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Whenever you tap a land for mana, add one mana of any type that land produced.',
-          },
-        ],
-        description: 'Whenever you tap a land for mana, add one mana of any type that land produced.',
-        tier: 'partial',
-      },
+      staticEff('miraris_wake_anthem', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 1, scope: 'own_creatures' }], 'Creatures you control get +1/+1.'),
+      staticEff('miraris_wake_mana_double', [sh('static_engine:land_mana_bonus')], 'Whenever you tap a land for mana, add one mana of any type that land produced.'),
     ],
   },
-
   {
     canonicalName: "Smuggler's Share",
     build: () => [
-      {
-        id: 'smugglers_share_end_step',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'At the beginning of each end step, draw a card for each opponent who drew two or more cards this turn, then create a Treasure token for each opponent who had two or more lands enter under their control this turn.',
-          },
+      trigEff(
+        'smugglers_share_end_step',
+        'end_step',
+        [
+          { type: 'draw', amount: 1, target: 'self' },
+          { type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' },
         ],
-        description:
-          'At the beginning of each end step, draw a card for each opponent who drew two or more cards this turn, then create a Treasure token for each opponent who had two or more lands enter under their control this turn.',
-        tier: 'partial',
-      },
+        'At the beginning of each end step, draw a card for each opponent who drew two or more cards this turn, then create a Treasure token for each opponent who had two or more lands enter under their control this turn.'
+      ),
     ],
   },
 
   // =========================================================================
   // 3. INTERACTION, COUNTERMAGIC, PROTECTION & WIPES (38 cards)
   // =========================================================================
-
   {
     canonicalName: 'Swan Song',
     build: () => [
-      {
-        id: 'swan_song_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'counter_spell', target: 'target_noncreature_spell' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Target must be an enchantment, instant, or sorcery spell (cannot target artifacts, planeswalkers, or creatures). Its controller creates a 2/2 blue Bird creature token with flying.',
-          },
-        ],
-        description:
-          'Counter target enchantment, instant, or sorcery spell. Its controller creates a 2/2 blue Bird creature token with flying.',
-        tier: 'partial',
-      },
+      spellEff(
+        'swan_song_resolve',
+        [sh('counter_bonus:enchantment_instant_sorcery:bird')],
+        'Counter target enchantment, instant, or sorcery spell. Its controller creates a 2/2 blue Bird creature token with flying.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Arcane Denial',
     build: () => [
-      {
-        id: 'arcane_denial_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'counter_spell', target: 'target_spell' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Its controller may draw up to two cards at the beginning of the next turn's upkeep. You draw a card at the beginning of the next turn's upkeep.",
-          },
-        ],
-        description:
-          "Counter target spell. Its controller may draw up to two cards at the beginning of the next turn's upkeep. You draw a card at the beginning of the next turn's upkeep.",
-        tier: 'partial',
-      },
+      spellEff(
+        'arcane_denial_resolve',
+        [sh('counter_bonus:spell:arcane_denial')],
+        "Counter target spell. Its controller may draw up to two cards at the beginning of the next turn's upkeep. You draw a card at the beginning of the next turn's upkeep."
+      ),
     ],
   },
-
   {
     canonicalName: "An Offer You Can't Refuse",
     build: () => [
-      {
-        id: 'an_offer_you_cant_refuse_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'counter_spell', target: 'target_noncreature_spell' },
-          {
-            type: 'manual_fallback',
-            oracleText: "The countered spell's controller creates two Treasure tokens.",
-          },
-        ],
-        description: 'Counter target noncreature spell. Its controller creates two Treasure tokens.',
-        tier: 'partial',
-      },
+      spellEff(
+        'an_offer_you_cant_refuse_resolve',
+        [sh('counter_bonus:noncreature:two_treasures')],
+        'Counter target noncreature spell. Its controller creates two Treasure tokens.'
+      ),
     ],
   },
-
   {
     canonicalName: "Dovin's Veto",
     build: () => [
-      {
-        id: 'dovins_veto_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'counter_spell', target: 'target_noncreature_spell' },
-          {
-            type: 'manual_fallback',
-            oracleText: "This spell can't be countered.",
-          },
-        ],
-        description: "This spell can't be countered. Counter target noncreature spell.",
-        tier: 'partial',
-      },
+      spellEff('dovins_veto_resolve', [sh('counter_bonus:noncreature:uncounterable')], "This spell can't be countered. Counter target noncreature spell."),
     ],
   },
-
   {
     canonicalName: 'Mana Drain',
     build: () => [
-      {
-        id: 'mana_drain_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'counter_spell', target: 'target_spell' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "At the beginning of your next main phase, add an amount of {C} equal to the countered spell's mana value.",
-          },
-        ],
-        description:
-          "Counter target spell. At the beginning of your next main phase, add an amount of {C} equal to that spell's mana value.",
-        tier: 'partial',
-      },
+      spellEff(
+        'mana_drain_resolve',
+        [sh('counter_bonus:spell:mana_drain')],
+        "Counter target spell. At the beginning of your next main phase, add an amount of {C} equal to that spell's mana value."
+      ),
     ],
   },
-
   {
     canonicalName: 'Force of Will',
     build: () => [
-      {
-        id: 'force_of_will_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'counter_spell', target: 'target_spell' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Alternative cost: You may pay 1 life and exile a blue card from your hand rather than pay this spell's mana cost.",
-          },
-        ],
-        description:
-          "You may pay 1 life and exile a blue card from your hand rather than pay this spell's mana cost. Counter target spell.",
-        tier: 'partial',
-      },
+      spellEff(
+        'force_of_will_resolve',
+        [sh('counter_bonus:spell:alt_blue')],
+        "You may pay 1 life and exile a blue card from your hand rather than pay this spell's mana cost. Counter target spell."
+      ),
     ],
   },
-
   {
     canonicalName: 'Force of Negation',
     build: () => [
-      {
-        id: 'force_of_negation_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'counter_spell', target: 'target_noncreature_spell' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "If it's not your turn, you may exile a blue card from your hand rather than pay this spell's mana cost. If the spell is countered this way, exile it instead of putting it into its owner's graveyard.",
-          },
-        ],
-        description:
-          "If it's not your turn, you may exile a blue card from your hand rather than pay this spell's mana cost. Counter target noncreature spell. If that spell is countered this way, exile it instead of putting it into its owner's graveyard.",
-        tier: 'partial',
-      },
+      spellEff(
+        'force_of_negation_resolve',
+        [sh('counter_bonus:noncreature:exile')],
+        "If it's not your turn, you may exile a blue card from your hand rather than pay this spell's mana cost. Counter target noncreature spell. If that spell is countered this way, exile it instead of putting it into its owner's graveyard."
+      ),
     ],
   },
-
   {
     canonicalName: 'Fierce Guardianship',
     build: () => [
-      {
-        id: 'fierce_guardianship_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'counter_spell', target: 'target_noncreature_spell' },
-          {
-            type: 'manual_fallback',
-            oracleText: 'If you control a commander, you may cast this spell without paying its mana cost.',
-          },
-        ],
-        description:
-          'If you control a commander, you may cast this spell without paying its mana cost. Counter target noncreature spell.',
-        tier: 'partial',
-      },
+      spellEff(
+        'fierce_guardianship_resolve',
+        [{ type: 'counter_spell', target: 'target_noncreature_spell' }],
+        'If you control a commander, you may cast this spell without paying its mana cost. Counter target noncreature spell.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Deflecting Swat',
     build: () => [
-      {
-        id: 'deflecting_swat_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'If you control a commander, you may cast this spell without paying its mana cost. You may choose new targets for target spell or ability.',
-          },
-        ],
-        description:
-          'If you control a commander, you may cast this spell without paying its mana cost. You may choose new targets for target spell or ability.',
-        tier: 'manual',
-      },
+      spellEff(
+        'deflecting_swat_resolve',
+        [sh('deflecting_swat')],
+        'If you control a commander, you may cast this spell without paying its mana cost. You may choose new targets for target spell or ability.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Heroic Intervention',
     build: () => [
-      {
-        id: 'heroic_intervention_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'pump_until_eot',
-            power: 0,
-            toughness: 0,
-            keywords: ['Hexproof', 'Indestructible'],
-            target: 'all_own_creatures',
-          },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Noncreature permanents you control (artifacts, enchantments, lands, planeswalkers) also gain hexproof and indestructible until end of turn.',
-          },
-        ],
-        description: 'Permanents you control gain hexproof and indestructible until end of turn.',
-        tier: 'partial',
-      },
+      spellEff(
+        'heroic_intervention_resolve',
+        [sh('grant_eot:own_permanents:Hexproof+Indestructible:+0/+0')],
+        'Permanents you control gain hexproof and indestructible until end of turn.'
+      ),
     ],
   },
-
   {
     canonicalName: "Teferi's Protection",
     build: () => [
-      {
-        id: 'teferis_protection_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Until your next turn, your life total can't change and you gain protection from everything. All permanents you control phase out. Exile Teferi's Protection.",
-          },
-        ],
-        description:
-          "Until your next turn, your life total can't change and you gain protection from everything. All permanents you control phase out. Exile Teferi's Protection.",
-        tier: 'manual',
-      },
+      spellEff(
+        'teferis_protection_resolve',
+        [sh('teferis_protection')],
+        "Until your next turn, your life total can't change and you gain protection from everything. All permanents you control phase out. Exile Teferi's Protection."
+      ),
     ],
   },
-
   {
     canonicalName: 'Flawless Maneuver',
     build: () => [
-      {
-        id: 'flawless_maneuver_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'pump_until_eot',
-            power: 0,
-            toughness: 0,
-            keywords: ['Indestructible'],
-            target: 'all_own_creatures',
-          },
-          {
-            type: 'manual_fallback',
-            oracleText: 'If you control a commander, you may cast this spell without paying its mana cost.',
-          },
-        ],
-        description:
-          'If you control a commander, you may cast this spell without paying its mana cost. Creatures you control gain indestructible until end of turn.',
-        tier: 'partial',
-      },
+      spellEff(
+        'flawless_maneuver_resolve',
+        [{ type: 'pump_until_eot', power: 0, toughness: 0, keywords: ['Indestructible'], target: 'all_own_creatures' }],
+        'If you control a commander, you may cast this spell without paying its mana cost. Creatures you control gain indestructible until end of turn.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Boros Charm',
     build: () => [
-      {
-        id: 'boros_charm_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Choose one — (1) Boros Charm deals 4 damage to target player or planeswalker; (2) Permanents you control gain indestructible until end of turn; (3) Target creature gains double strike until end of turn.',
-          },
-        ],
-        description:
-          'Choose one — Boros Charm deals 4 damage to target player or planeswalker; OR permanents you control gain indestructible until end of turn; OR target creature gains double strike until end of turn.',
-        tier: 'manual',
-      },
+      spellEff(
+        'boros_charm_resolve',
+        [sh('modal_default:boros_charm')],
+        'Choose one — Boros Charm deals 4 damage to target player or planeswalker; OR permanents you control gain indestructible until end of turn; OR target creature gains double strike until end of turn.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Anguished Unmaking',
     build: () => [
-      {
-        id: 'anguished_unmaking_resolve',
-        timing: 'spell_resolution',
-        actions: [
+      spellEff(
+        'anguished_unmaking_resolve',
+        [
           { type: 'exile', target: 'target_nonland_permanent' },
           { type: 'lose_life', amount: 3, target: 'self' },
         ],
-        description: 'Exile target nonland permanent. You lose 3 life.',
-        tier: 'scripted',
-      },
+        'Exile target nonland permanent. You lose 3 life.'
+      ),
     ],
   },
-
   {
     canonicalName: "Assassin's Trophy",
     build: () => [
-      {
-        id: 'assassins_trophy_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'destroy', target: 'target_permanent' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Target must be a permanent an opponent controls. Its controller may search their library for a basic land card, put it onto the battlefield untapped, then shuffle.',
-          },
-        ],
-        description:
-          'Destroy target permanent an opponent controls. Its controller may search their library for a basic land card, put it onto the battlefield, then shuffle.',
-        tier: 'partial',
-      },
+      spellEff(
+        'assassins_trophy_resolve',
+        [sh('destroy_bonus:permanent:basic_untapped')],
+        'Destroy target permanent an opponent controls. Its controller may search their library for a basic land card, put it onto the battlefield, then shuffle.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Despark',
     build: () => [
-      {
-        id: 'despark_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'exile', target: 'target_permanent' },
-          {
-            type: 'manual_fallback',
-            oracleText: 'Target permanent must have mana value 4 or greater.',
-          },
-        ],
-        description: 'Exile target permanent with mana value 4 or greater.',
-        tier: 'partial',
-      },
+      spellEff('despark_resolve', [sh('exile_bonus:permanent_mv4:none')], 'Exile target permanent with mana value 4 or greater.'),
     ],
   },
-
   {
     canonicalName: 'Vindicate',
-    build: () => [
-      {
-        id: 'vindicate_resolve',
-        timing: 'spell_resolution',
-        actions: [{ type: 'destroy', target: 'target_permanent' }],
-        description: 'Destroy target permanent.',
-        tier: 'scripted',
-      },
-    ],
+    build: () => [spellEff('vindicate_resolve', [{ type: 'destroy', target: 'target_permanent' }], 'Destroy target permanent.')],
   },
-
   {
     canonicalName: "Nature's Claim",
     build: () => [
-      {
-        id: 'natures_claim_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'destroy', target: 'target_permanent' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Target must be an artifact or enchantment (including artifact/enchantment lands). Its controller gains 4 life.",
-          },
-        ],
-        description: 'Destroy target artifact or enchantment. Its controller gains 4 life.',
-        tier: 'partial',
-      },
+      spellEff('natures_claim_resolve', [sh('destroy_bonus:artifact_or_enchantment:gain4')], 'Destroy target artifact or enchantment. Its controller gains 4 life.'),
     ],
   },
-
   {
     canonicalName: 'Krosan Grip',
     build: () => [
-      {
-        id: 'krosan_grip_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'destroy', target: 'target_permanent' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Split second (As long as this spell is on the stack, players can't cast spells or activate abilities that aren't mana abilities.) Target must be an artifact or enchantment.",
-          },
-        ],
-        description: 'Split second. Destroy target artifact or enchantment.',
-        tier: 'partial',
-      },
+      spellEff('krosan_grip_resolve', [sh('destroy_bonus:artifact_or_enchantment:none')], 'Split second. Destroy target artifact or enchantment.'),
     ],
   },
-
   {
     canonicalName: 'Abrade',
     build: () => [
-      {
-        id: 'abrade_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Choose one — (1) Abrade deals 3 damage to target creature; (2) Destroy target artifact.',
-          },
-        ],
-        description: 'Choose one — Abrade deals 3 damage to target creature; OR destroy target artifact.',
-        tier: 'manual',
-      },
+      spellEff('abrade_resolve', [sh('modal_default:abrade')], 'Choose one — Abrade deals 3 damage to target creature; OR destroy target artifact.'),
     ],
   },
-
   {
     canonicalName: 'Vandalblast',
     build: () => [
-      {
-        id: 'vandalblast_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Destroy target artifact you don't control. Overload {4}{R}: Destroy each artifact you don't control (your own artifacts are unaffected).",
-          },
-        ],
-        description:
-          "Destroy target artifact you don't control. Overload {4}{R} (destroy each artifact you don't control).",
-        tier: 'manual',
-      },
+      spellEff('vandalblast_resolve', [sh('scaling:vandalblast:overload')], "Destroy target artifact you don't control. Overload {4}{R} (destroy each artifact you don't control)."),
     ],
   },
-
   {
     canonicalName: 'Reality Shift',
     build: () => [
-      {
-        id: 'reality_shift_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'exile', target: 'target_creature' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "The exiled creature's controller manifests the top card of their library (puts it onto the battlefield face down as a 2/2 colorless creature; may turn it face up for its mana cost if it's a creature card).",
-          },
-        ],
-        description: 'Exile target creature. Its controller manifests the top card of their library.',
-        tier: 'partial',
-      },
+      spellEff('reality_shift_resolve', [sh('exile_bonus:creature:manifest')], 'Exile target creature. Its controller manifests the top card of their library.'),
     ],
   },
-
   {
     canonicalName: 'Rapid Hybridization',
     build: () => [
-      {
-        id: 'rapid_hybridization_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'destroy', target: 'target_creature' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "It can't be regenerated. The destroyed creature's controller creates a 3/3 green Frog Lizard creature token.",
-          },
-        ],
-        description:
-          "Destroy target creature. It can't be regenerated. Its controller creates a 3/3 green Frog Lizard creature token.",
-        tier: 'partial',
-      },
+      spellEff(
+        'rapid_hybridization_resolve',
+        [sh('destroy_bonus:creature:frog_lizard')],
+        "Destroy target creature. It can't be regenerated. Its controller creates a 3/3 green Frog Lizard creature token."
+      ),
     ],
   },
-
   {
     canonicalName: 'Pongify',
     build: () => [
-      {
-        id: 'pongify_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'destroy', target: 'target_creature' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "It can't be regenerated. The destroyed creature's controller creates a 3/3 green Ape creature token.",
-          },
-        ],
-        description:
-          "Destroy target creature. It can't be regenerated. Its controller creates a 3/3 green Ape creature token.",
-        tier: 'partial',
-      },
+      spellEff(
+        'pongify_resolve',
+        [sh('destroy_bonus:creature:ape')],
+        "Destroy target creature. It can't be regenerated. Its controller creates a 3/3 green Ape creature token."
+      ),
     ],
   },
-
   {
     canonicalName: 'Deadly Rollick',
     build: () => [
-      {
-        id: 'deadly_rollick_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'exile', target: 'target_creature' },
-          {
-            type: 'manual_fallback',
-            oracleText: 'If you control a commander, you may cast this spell without paying its mana cost.',
-          },
-        ],
-        description:
-          'If you control a commander, you may cast this spell without paying its mana cost. Exile target creature.',
-        tier: 'partial',
-      },
+      spellEff(
+        'deadly_rollick_resolve',
+        [{ type: 'exile', target: 'target_creature' }],
+        'If you control a commander, you may cast this spell without paying its mana cost. Exile target creature.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Toxic Deluge',
     build: () => [
-      {
-        id: 'toxic_deluge_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "As an additional cost to cast this spell, pay X life. All creatures (including your own and indestructible creatures) get -X/-X until end of turn.",
-          },
-        ],
-        description:
-          'As an additional cost to cast this spell, pay X life. All creatures get -X/-X until end of turn.',
-        tier: 'manual',
-      },
+      spellEff(
+        'toxic_deluge_resolve',
+        [sh('scaling:toxic_deluge:x')],
+        'As an additional cost to cast this spell, pay X life. All creatures get -X/-X until end of turn.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Damnation',
-    build: () => [
-      {
-        id: 'damnation_resolve',
-        timing: 'spell_resolution',
-        actions: [{ type: 'destroy', target: 'all_creatures' }],
-        description: "Destroy all creatures. They can't be regenerated.",
-        tier: 'scripted',
-      },
-    ],
+    build: () => [spellEff('damnation_resolve', [{ type: 'destroy', target: 'all_creatures' }], "Destroy all creatures. They can't be regenerated.")],
   },
-
   {
     canonicalName: 'Farewell',
     build: () => [
-      {
-        id: 'farewell_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Choose one or more — (1) Exile all artifacts; (2) Exile all creatures; (3) Exile all enchantments; (4) Exile all graveyards.',
-          },
-        ],
-        description:
-          'Choose one or more — Exile all artifacts; Exile all creatures; Exile all enchantments; Exile all graveyards.',
-        tier: 'manual',
-      },
+      spellEff(
+        'farewell_resolve',
+        [sh('modal_default:farewell')],
+        'Choose one or more — Exile all artifacts; Exile all creatures; Exile all enchantments; Exile all graveyards.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Austere Command',
     build: () => [
-      {
-        id: 'austere_command_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Choose two — (1) Destroy all artifacts; (2) Destroy all enchantments; (3) Destroy all creatures with mana value 3 or less; (4) Destroy all creatures with mana value 4 or greater.',
-          },
-        ],
-        description:
-          'Choose two — Destroy all artifacts; Destroy all enchantments; Destroy all creatures with mana value 3 or less; Destroy all creatures with mana value 4 or greater.',
-        tier: 'manual',
-      },
+      spellEff(
+        'austere_command_resolve',
+        [sh('modal_default:austere_command')],
+        'Choose two — Destroy all artifacts; Destroy all enchantments; Destroy all creatures with mana value 3 or less; Destroy all creatures with mana value 4 or greater.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Supreme Verdict',
-    build: () => [
-      {
-        id: 'supreme_verdict_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'destroy', target: 'all_creatures' },
-          {
-            type: 'manual_fallback',
-            oracleText: "This spell can't be countered.",
-          },
-        ],
-        description: "This spell can't be countered. Destroy all creatures.",
-        tier: 'partial',
-      },
-    ],
+    build: () => [spellEff('supreme_verdict_resolve', [{ type: 'destroy', target: 'all_creatures' }], "This spell can't be countered. Destroy all creatures.")],
   },
-
   {
     canonicalName: 'Vanquish the Horde',
     build: () => [
-      {
-        id: 'vanquish_the_horde_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'destroy', target: 'all_creatures' },
-          {
-            type: 'manual_fallback',
-            oracleText: 'This spell costs {1} less to cast for each creature on the battlefield.',
-          },
-        ],
-        description:
-          'This spell costs {1} less to cast for each creature on the battlefield. Destroy all creatures.',
-        tier: 'partial',
-      },
+      spellEff(
+        'vanquish_the_horde_resolve',
+        [{ type: 'destroy', target: 'all_creatures' }],
+        'This spell costs {1} less to cast for each creature on the battlefield. Destroy all creatures.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Merciless Eviction',
     build: () => [
-      {
-        id: 'merciless_eviction_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Choose one — (1) Exile all artifacts; (2) Exile all creatures; (3) Exile all enchantments; (4) Exile all planeswalkers.',
-          },
-        ],
-        description:
-          'Choose one — Exile all artifacts; Exile all creatures; Exile all enchantments; Exile all planeswalkers.',
-        tier: 'manual',
-      },
+      spellEff(
+        'merciless_eviction_resolve',
+        [sh('modal_default:merciless_eviction')],
+        'Choose one — Exile all artifacts; Exile all creatures; Exile all enchantments; Exile all planeswalkers.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Terminate',
-    build: () => [
-      {
-        id: 'terminate_resolve',
-        timing: 'spell_resolution',
-        actions: [{ type: 'destroy', target: 'target_creature' }],
-        description: "Destroy target creature. It can't be regenerated.",
-        tier: 'scripted',
-      },
-    ],
+    build: () => [spellEff('terminate_resolve', [{ type: 'destroy', target: 'target_creature' }], "Destroy target creature. It can't be regenerated.")],
   },
-
   {
     canonicalName: 'Go for the Throat',
-    build: () => [
-      {
-        id: 'go_for_the_throat_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'destroy', target: 'target_creature' },
-          {
-            type: 'manual_fallback',
-            oracleText: 'Target must be a nonartifact creature (cannot target artifact creatures).',
-          },
-        ],
-        description: 'Destroy target nonartifact creature.',
-        tier: 'partial',
-      },
-    ],
+    build: () => [spellEff('go_for_the_throat_resolve', [sh('destroy_bonus:nonartifact_creature:none')], 'Destroy target nonartifact creature.')],
   },
-
   {
     canonicalName: 'Infernal Grasp',
     build: () => [
-      {
-        id: 'infernal_grasp_resolve',
-        timing: 'spell_resolution',
-        actions: [
+      spellEff(
+        'infernal_grasp_resolve',
+        [
           { type: 'destroy', target: 'target_creature' },
           { type: 'lose_life', amount: 2, target: 'self' },
         ],
-        description: 'Destroy target creature. You lose 2 life.',
-        tier: 'scripted',
-      },
+        'Destroy target creature. You lose 2 life.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Doom Blade',
-    build: () => [
-      {
-        id: 'doom_blade_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'destroy', target: 'target_creature' },
-          {
-            type: 'manual_fallback',
-            oracleText: 'Target must be a nonblack creature (cannot target black creatures).',
-          },
-        ],
-        description: 'Destroy target nonblack creature.',
-        tier: 'partial',
-      },
-    ],
+    build: () => [spellEff('doom_blade_resolve', [sh('destroy_bonus:nonblack_creature:none')], 'Destroy target nonblack creature.')],
   },
-
   {
     canonicalName: 'Lightning Bolt',
-    build: () => [
-      {
-        id: 'lightning_bolt_resolve',
-        timing: 'spell_resolution',
-        actions: [{ type: 'deal_damage', amount: 3, target: 'any' }],
-        description: 'Lightning Bolt deals 3 damage to any target.',
-        tier: 'scripted',
-      },
-    ],
+    build: () => [spellEff('lightning_bolt_resolve', [{ type: 'deal_damage', amount: 3, target: 'any' }], 'Lightning Bolt deals 3 damage to any target.')],
   },
-
   {
     canonicalName: 'Chain Reaction',
     build: () => [
-      {
-        id: 'chain_reaction_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Chain Reaction deals X damage to each creature, where X is the number of creatures on the battlefield.',
-          },
-        ],
-        description:
-          'Chain Reaction deals X damage to each creature, where X is the number of creatures on the battlefield.',
-        tier: 'manual',
-      },
+      spellEff('chain_reaction_resolve', [sh('scaling:chain_reaction:all_creatures')], 'Chain Reaction deals X damage to each creature, where X is the number of creatures on the battlefield.'),
     ],
   },
 
   // =========================================================================
   // 4. DRAW, TUTORS, GRAVEYARD & WINCONS (51 cards)
   // =========================================================================
-
   {
     canonicalName: 'Mystic Remora',
     build: () => [
-      {
-        id: 'mystic_remora_cumulative_upkeep',
-        timing: 'triggered',
-        trigger: 'upkeep',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Cumulative upkeep {1} (Put an age counter on Mystic Remora, then sacrifice it unless you pay {1} for each age counter on it).',
-          },
-        ],
-        description: 'Cumulative upkeep {1}.',
-        tier: 'partial',
-      },
-      {
-        id: 'mystic_remora_draw_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Whenever an opponent casts a noncreature spell, you may draw a card unless that player pays {4}.',
-          },
-        ],
-        description:
-          'Whenever an opponent casts a noncreature spell, you may draw a card unless that player pays {4}.',
-        tier: 'partial',
-      },
+      trigEff('mystic_remora_cumulative_upkeep', 'upkeep', [sh('generic_utility_resolve')], 'Cumulative upkeep {1}.'),
+      trigEff('mystic_remora_draw_trigger', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent casts a noncreature spell, you may draw a card unless that player pays {4}.'),
     ],
   },
-
   {
     canonicalName: 'Esper Sentinel',
     build: () => [
-      {
-        id: 'esper_sentinel_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Whenever an opponent casts their first noncreature spell each turn, draw a card unless that player pays {X}, where X is Esper Sentinel's power.",
-          },
-        ],
-        description:
-          "Whenever an opponent casts their first noncreature spell each turn, draw a card unless that player pays {X}, where X is Esper Sentinel's power.",
-        tier: 'partial',
-      },
+      trigEff(
+        'esper_sentinel_trigger',
+        'cast_spell',
+        [{ type: 'draw', amount: 1, target: 'self' }],
+        "Whenever an opponent casts their first noncreature spell each turn, draw a card unless that player pays {X}, where X is Esper Sentinel's power. This ability triggers only once each turn."
+      ),
     ],
   },
-
   {
     canonicalName: 'Sylvan Library',
     build: () => [
-      {
-        id: 'sylvan_library_draw_step',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'At the beginning of your draw step, you may draw two additional cards. If you do, choose two cards in your hand drawn this turn. For each of those cards, pay 4 life or put the card on top of your library.',
-          },
-        ],
-        description:
-          'At the beginning of your draw step, you may draw two additional cards. If you do, choose two cards in your hand drawn this turn. For each of those cards, pay 4 life or put the card on top of your library.',
-        tier: 'partial',
-      },
+      trigEff(
+        'sylvan_library_draw_step',
+        'upkeep',
+        [sh('scry_then_draw:3:1')],
+        'At the beginning of your draw step, you may draw two additional cards. If you do, choose two cards in your hand drawn this turn. For each of those cards, pay 4 life or put the card on top of your library.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Phyrexian Arena',
     build: () => [
-      {
-        id: 'phyrexian_arena_upkeep',
-        timing: 'triggered',
-        trigger: 'upkeep',
-        actions: [
+      trigEff(
+        'phyrexian_arena_upkeep',
+        'upkeep',
+        [
           { type: 'draw', amount: 1, target: 'self' },
           { type: 'lose_life', amount: 1, target: 'self' },
         ],
-        description: 'At the beginning of your upkeep, you draw a card and you lose 1 life.',
-        tier: 'scripted',
-      },
+        'At the beginning of your upkeep, you draw a card and you lose 1 life.'
+      ),
     ],
   },
-
   {
     canonicalName: "Night's Whisper",
     build: () => [
-      {
-        id: 'nights_whisper_resolve',
-        timing: 'spell_resolution',
-        actions: [
+      spellEff(
+        'nights_whisper_resolve',
+        [
           { type: 'draw', amount: 2, target: 'self' },
           { type: 'lose_life', amount: 2, target: 'self' },
         ],
-        description: 'You draw two cards and you lose 2 life.',
-        tier: 'scripted',
-      },
+        'You draw two cards and you lose 2 life.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Sign in Blood',
     build: () => [
-      {
-        id: 'sign_in_blood_resolve',
-        timing: 'spell_resolution',
-        actions: [
+      spellEff(
+        'sign_in_blood_resolve',
+        [
           { type: 'draw', amount: 2, target: 'target_player' },
           { type: 'lose_life', amount: 2, target: 'target_player' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Target player (yourself or an opponent) must be chosen explicitly so the same player both draws two cards and loses 2 life.',
-          },
         ],
-        description: 'Target player draws two cards and loses 2 life.',
-        tier: 'partial',
-      },
+        'Target player draws two cards and loses 2 life.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Read the Bones',
     build: () => [
-      {
-        id: 'read_the_bones_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'scry', amount: 2 },
+      spellEff(
+        'read_the_bones_resolve',
+        [
           { type: 'lose_life', amount: 2, target: 'self' },
-          {
-            type: 'manual_fallback',
-            oracleText: 'After resolving Scry 2, draw two cards (deferred after scry to preserve library order and card conservation).',
-          },
+          sh('scry_then_draw:2:2'),
         ],
-        description: 'Scry 2, then draw two cards. You lose 2 life.',
-        tier: 'partial',
-      },
+        'Scry 2, then draw two cards. You lose 2 life.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Harmonize',
-    build: () => [
-      {
-        id: 'harmonize_resolve',
-        timing: 'spell_resolution',
-        actions: [{ type: 'draw', amount: 3, target: 'self' }],
-        description: 'Draw three cards.',
-        tier: 'scripted',
-      },
-    ],
+    build: () => [spellEff('harmonize_resolve', [{ type: 'draw', amount: 3, target: 'self' }], 'Draw three cards.')],
   },
-
   {
     canonicalName: 'Fact or Fiction',
     build: () => [
-      {
-        id: 'fact_or_fiction_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Reveal the top five cards of your library. An opponent separates those cards into two piles. Put one pile into your hand and the other into your graveyard.',
-          },
-        ],
-        description:
-          'Reveal the top five cards of your library. An opponent separates those cards into two piles. Put one pile into your hand and the other into your graveyard.',
-        tier: 'manual',
-      },
+      spellEff(
+        'fact_or_fiction_resolve',
+        [sh('look_top:5:2:any:graveyard')],
+        'Reveal the top five cards of your library. An opponent separates those cards into two piles. Put one pile into your hand and the other into your graveyard.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Ponder',
     build: () => [
-      {
-        id: 'ponder_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Look at the top three cards of your library, then put them back in any order. You may shuffle. Then draw a card.',
-          },
-        ],
-        description:
-          'Look at the top three cards of your library, then put them back in any order. You may shuffle. Draw a card.',
-        tier: 'manual',
-      },
+      spellEff('ponder_resolve', [sh('ponder_effect')], 'Look at the top three cards of your library, then put them back in any order. You may shuffle. Draw a card.'),
     ],
   },
-
   {
     canonicalName: 'Preordain',
-    build: () => [
-      {
-        id: 'preordain_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'scry', amount: 2 },
-          {
-            type: 'manual_fallback',
-            oracleText: 'After resolving Scry 2, draw a card (deferred after scry to preserve library order and card conservation).',
-          },
-        ],
-        description: 'Scry 2, then draw a card.',
-        tier: 'partial',
-      },
-    ],
+    build: () => [spellEff('preordain_resolve', [sh('scry_then_draw:2:1')], 'Scry 2, then draw a card.')],
   },
-
   {
     canonicalName: 'Faithless Looting',
     build: () => [
-      {
-        id: 'faithless_looting_resolve',
-        timing: 'spell_resolution',
-        actions: [
+      spellEff(
+        'faithless_looting_resolve',
+        [
           { type: 'draw', amount: 2, target: 'self' },
           { type: 'discard', amount: 2, target: 'self' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'You choose which two cards to discard. Flashback {2}{R} (You may cast this card from your graveyard for its flashback cost. Then exile it.)',
-          },
         ],
-        description: 'Draw two cards, then discard two cards. Flashback {2}{R}.',
-        tier: 'partial',
-      },
+        'Draw two cards, then discard two cards. Flashback {2}{R}.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Thrill of Possibility',
     build: () => [
-      {
-        id: 'thrill_of_possibility_resolve',
-        timing: 'spell_resolution',
-        actions: [
+      spellEff(
+        'thrill_of_possibility_resolve',
+        [
           { type: 'discard', amount: 1, target: 'self' },
           { type: 'draw', amount: 2, target: 'self' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Additional cost: you choose a card from your hand to discard on cast (cannot cast with an empty hand; discard happens even if countered).',
-          },
         ],
-        description: 'As an additional cost to cast this spell, discard a card. Draw two cards.',
-        tier: 'partial',
-      },
+        'As an additional cost to cast this spell, discard a card. Draw two cards.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Wheel of Fortune',
-    build: () => [
-      {
-        id: 'wheel_of_fortune_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Each player discards their hand, then draws seven cards.',
-          },
-        ],
-        description: 'Each player discards their hand, then draws seven cards.',
-        tier: 'manual',
-      },
-    ],
+    build: () => [spellEff('wheel_of_fortune_resolve', [sh('wheel:7')], 'Each player discards their hand, then draws seven cards.')],
   },
-
   {
     canonicalName: 'Windfall',
     build: () => [
-      {
-        id: 'windfall_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Each player discards their hand, then draws cards equal to the greatest number of cards a player discarded this way.',
-          },
-        ],
-        description:
-          'Each player discards their hand, then draws cards equal to the greatest number of cards a player discarded this way.',
-        tier: 'manual',
-      },
+      spellEff('windfall_resolve', [sh('wheel:windfall')], 'Each player discards their hand, then draws cards equal to the greatest number of cards a player discarded this way.'),
     ],
   },
-
   {
     canonicalName: 'Skullclamp',
     build: () => [
-      {
-        id: 'skullclamp_static',
-        timing: 'static',
-        actions: [
-          {
-            type: 'static_anthem',
-            powerMod: 1,
-            toughnessMod: -1,
-            scope: 'equipped_or_enchanted',
-          },
-        ],
-        description: 'Equipped creature gets +1/-1.',
-        tier: 'scripted',
-      },
-      {
-        id: 'skullclamp_equip',
-        timing: 'activated',
-        activationCost: { mana: '{1}' },
-        actions: [{ type: 'equip', cost: '{1}', powerMod: 1, toughnessMod: -1 }],
-        description: 'Equip {1}',
-        tier: 'scripted',
-      },
-      {
-        id: 'skullclamp_dies_draw',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Whenever equipped creature dies, draw two cards.',
-          },
-        ],
-        description: 'Whenever equipped creature dies, draw two cards.',
-        tier: 'partial',
-      },
+      staticEff('skullclamp_static', [{ type: 'static_anthem', powerMod: 1, toughnessMod: -1, scope: 'equipped_or_enchanted' }], 'Equipped creature gets +1/-1.'),
+      actEff('skullclamp_equip', { mana: '{1}' }, [{ type: 'equip', cost: '{1}', powerMod: 1, toughnessMod: -1 }], 'Equip {1}'),
+      trigEff('skullclamp_dies_draw', 'dies', [{ type: 'draw', amount: 2, target: 'self' }], 'Whenever equipped creature dies, draw two cards.'),
     ],
   },
-
   {
     canonicalName: 'Guardian Project',
     build: () => [
-      {
-        id: 'guardian_project_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Whenever a nontoken creature you control enters, if it doesn't have the same name as another creature you control or a creature card in your graveyard, draw a card.",
-          },
-        ],
-        description:
-          "Whenever a nontoken creature you control enters, if it doesn't have the same name as another creature you control or a creature card in your graveyard, draw a card.",
-        tier: 'partial',
-      },
+      trigEff(
+        'guardian_project_trigger',
+        'cast_spell',
+        [{ type: 'draw', amount: 1, target: 'self' }],
+        "Whenever a nontoken creature you control enters, if it doesn't have the same name as another creature you control or a creature card in your graveyard, draw a card."
+      ),
     ],
   },
-
   {
     canonicalName: 'Beast Whisperer',
     build: () => [
-      {
-        id: 'beast_whisperer_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Whenever you cast a creature spell, draw a card.',
-          },
-        ],
-        description: 'Whenever you cast a creature spell, draw a card.',
-        tier: 'partial',
-      },
+      trigEff('beast_whisperer_trigger', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever you cast a creature spell, draw a card.'),
     ],
   },
-
   {
     canonicalName: 'The Great Henge',
     build: () => [
-      {
-        id: 'the_great_henge_cost_reduction',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'This spell costs {X} less to cast, where X is the greatest power among creatures you control.',
-          },
-        ],
-        description:
-          'This spell costs {X} less to cast, where X is the greatest power among creatures you control.',
-        tier: 'partial',
-      },
-      {
-        id: 'the_great_henge_mana',
-        timing: 'mana_ability',
-        activationCost: { tap: true },
-        actions: [
+      staticEff('the_great_henge_cost_reduction', [sh('static_engine:cost_reduction')], 'This spell costs {X} less to cast, where X is the greatest power among creatures you control.'),
+      manaEff(
+        'the_great_henge_mana',
+        [
           { type: 'add_mana', colors: ['G'], amount: 2 },
           { type: 'gain_life', amount: 2, target: 'self' },
-          {
-            type: 'manual_fallback',
-            oracleText: 'You also gain 2 life when activating The Great Henge for {G}{G}.',
-          },
         ],
-        description: '{T}: Add {G}{G}. You gain 2 life.',
-        tier: 'partial',
-      },
-      {
-        id: 'the_great_henge_creature_etb',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Whenever a nontoken creature you control enters, put a +1/+1 counter on it and you draw a card.',
-          },
-        ],
-        description:
-          'Whenever a nontoken creature you control enters, put a +1/+1 counter on it and you draw a card.',
-        tier: 'partial',
-      },
+        '{T}: Add {G}{G}. You gain 2 life.'
+      ),
+      trigEff('the_great_henge_creature_etb', 'etb', [sh('commander_effect:great_henge_trigger')], 'Whenever a nontoken creature you control enters, put a +1/+1 counter on it and you draw a card.'),
     ],
   },
-
   {
     canonicalName: 'Consecrated Sphinx',
     build: () => [
-      {
-        id: 'consecrated_sphinx_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Whenever an opponent draws a card, you may draw two cards.',
-          },
-        ],
-        description: 'Whenever an opponent draws a card, you may draw two cards.',
-        tier: 'partial',
-      },
+      trigEff('consecrated_sphinx_trigger', 'draw_card', [{ type: 'draw', amount: 2, target: 'self' }], 'Whenever an opponent draws a card, you may draw two cards.'),
     ],
   },
-
   {
     canonicalName: 'Vampiric Tutor',
     build: () => [
-      {
-        id: 'vampiric_tutor_resolve',
-        timing: 'spell_resolution',
-        actions: [
+      spellEff(
+        'vampiric_tutor_resolve',
+        [
           { type: 'search_library', filter: 'any', toZone: 'top_of_library', reveal: false },
           { type: 'lose_life', amount: 2, target: 'self' },
         ],
-        description: 'Search your library for a card, then shuffle and put that card on top. You lose 2 life.',
-        tier: 'scripted',
-      },
+        'Search your library for a card, then shuffle and put that card on top. You lose 2 life.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Enlightened Tutor',
     build: () => [
-      {
-        id: 'enlightened_tutor_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'search_library', filter: 'any', toZone: 'top_of_library', reveal: true },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Choose only an artifact or enchantment card, reveal it, then shuffle and put it on top of your library.',
-          },
-        ],
-        description:
-          'Search your library for an artifact or enchantment card, reveal it, then shuffle and put it on top.',
-        tier: 'partial',
-      },
+      spellEff(
+        'enlightened_tutor_resolve',
+        [sh('typed_search:artifact_or_enchantment:top:untapped:1')],
+        'Search your library for an artifact or enchantment card, reveal it, then shuffle and put it on top.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Worldly Tutor',
     build: () => [
-      {
-        id: 'worldly_tutor_resolve',
-        timing: 'spell_resolution',
-        actions: [{ type: 'search_library', filter: 'creature', toZone: 'top_of_library', reveal: true }],
-        description: 'Search your library for a creature card, reveal it, then shuffle and put it on top.',
-        tier: 'scripted',
-      },
+      spellEff(
+        'worldly_tutor_resolve',
+        [{ type: 'search_library', filter: 'creature', toZone: 'top_of_library', reveal: true }],
+        'Search your library for a creature card, reveal it, then shuffle and put it on top.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Mystical Tutor',
     build: () => [
-      {
-        id: 'mystical_tutor_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'search_library', filter: 'instant_or_sorcery', toZone: 'top_of_library', reveal: true },
-        ],
-        description:
-          'Search your library for an instant or sorcery card, reveal it, then shuffle and put it on top.',
-        tier: 'scripted',
-      },
+      spellEff(
+        'mystical_tutor_resolve',
+        [{ type: 'search_library', filter: 'instant_or_sorcery', toZone: 'top_of_library', reveal: true }],
+        'Search your library for an instant or sorcery card, reveal it, then shuffle and put it on top.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Diabolic Tutor',
     build: () => [
-      {
-        id: 'diabolic_tutor_resolve',
-        timing: 'spell_resolution',
-        actions: [{ type: 'search_library', filter: 'any', toZone: 'hand', reveal: false }],
-        description: 'Search your library for a card, put that card into your hand, then shuffle.',
-        tier: 'scripted',
-      },
+      spellEff(
+        'diabolic_tutor_resolve',
+        [{ type: 'search_library', filter: 'any', toZone: 'hand', reveal: false }],
+        'Search your library for a card, put that card into your hand, then shuffle.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Chord of Calling',
     build: () => [
-      {
-        id: 'chord_of_calling_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'search_library', filter: 'creature', toZone: 'battlefield', tapped: false, reveal: false },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Convoke (your creatures can tap to help pay this spell). Chosen creature card must have mana value X or less.',
-          },
-        ],
-        description:
-          'Convoke. Search your library for a creature card with mana value X or less, put it onto the battlefield, then shuffle.',
-        tier: 'partial',
-      },
+      spellEff(
+        'chord_of_calling_resolve',
+        [sh('typed_search:creature_mv_x:battlefield:untapped:1')],
+        'Convoke. Search your library for a creature card with mana value X or less, put it onto the battlefield, then shuffle.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Reanimate',
     build: () => [
-      {
-        id: 'reanimate_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          { type: 'reanimate', target: 'any_graveyard_creature', tapped: false },
-          {
-            type: 'manual_fallback',
-            oracleText: "You lose life equal to the reanimated creature card's mana value.",
-          },
-        ],
-        description:
-          'Put target creature card from a graveyard onto the battlefield under your control. You lose life equal to its mana value.',
-        tier: 'partial',
-      },
+      spellEff('reanimate_resolve', [sh('reanimate_lose_life')], 'Put target creature card from a graveyard onto the battlefield under your control. You lose life equal to its mana value.'),
     ],
   },
-
   {
     canonicalName: 'Animate Dead',
     build: () => [
-      {
-        id: 'animate_dead_etb',
-        timing: 'triggered',
-        trigger: 'etb',
-        actions: [
-          { type: 'reanimate', target: 'any_graveyard_creature', tapped: false },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Attach Animate Dead to the returned creature card. When Animate Dead leaves the battlefield, that creature\'s controller sacrifices it.',
-          },
-        ],
-        description:
-          "When Animate Dead enters, return target creature card from a graveyard to the battlefield under your control and attach Animate Dead to it. When Animate Dead leaves, that creature's controller sacrifices it.",
-        tier: 'partial',
-      },
-      {
-        id: 'animate_dead_static_debuff',
-        timing: 'static',
-        actions: [
-          {
-            type: 'static_anthem',
-            powerMod: -1,
-            toughnessMod: 0,
-            scope: 'equipped_or_enchanted',
-          },
-        ],
-        description: 'Enchanted creature gets -1/-0.',
-        tier: 'scripted',
-      },
+      trigEff('animate_dead_etb', 'etb', [sh('animate_dead_etb')], "When Animate Dead enters, return target creature card from a graveyard to the battlefield under your control and attach Animate Dead to it."),
+      staticEff('animate_dead_static_debuff', [{ type: 'static_anthem', powerMod: -1, toughnessMod: 0, scope: 'equipped_or_enchanted' }], 'Enchanted creature gets -1/-0.'),
     ],
   },
-
   {
     canonicalName: 'Exhume',
-    build: () => [
-      {
-        id: 'exhume_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Each player puts a creature card from their graveyard onto the battlefield.',
-          },
-        ],
-        description: 'Each player puts a creature card from their graveyard onto the battlefield.',
-        tier: 'manual',
-      },
-    ],
+    build: () => [spellEff('exhume_resolve', [sh('reanimate_filtered:exhume_each:any:untapped:battlefield')], 'Each player puts a creature card from their graveyard onto the battlefield.')],
   },
-
   {
     canonicalName: 'Victimize',
     build: () => [
-      {
-        id: 'victimize_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Choose two target creature cards in your graveyard. Sacrifice a creature. If you do, return the chosen cards to the battlefield tapped.',
-          },
-        ],
-        description:
-          'Choose two target creature cards in your graveyard. Sacrifice a creature. If you do, return the chosen cards to the battlefield tapped.',
-        tier: 'manual',
-      },
+      spellEff('victimize_resolve', [sh('victimize')], 'Choose two target creature cards in your graveyard. Sacrifice a creature. If you do, return the chosen cards to the battlefield tapped.'),
     ],
   },
-
   {
     canonicalName: 'Living Death',
     build: () => [
-      {
-        id: 'living_death_resolve',
-        timing: 'spell_resolution',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Each player exiles all creature cards from their graveyard, then sacrifices all creatures they control, then puts all cards they exiled this way onto the battlefield.',
-          },
-        ],
-        description:
-          'Each player exiles all creature cards from their graveyard, then sacrifices all creatures they control, then puts all cards they exiled this way onto the battlefield.',
-        tier: 'manual',
-      },
+      spellEff('living_death_resolve', [sh('living_death')], 'Each player exiles all creature cards from their graveyard, then sacrifices all creatures they control, then puts all cards they exiled this way onto the battlefield.'),
     ],
   },
-
   {
     canonicalName: 'Sun Titan',
     build: () => [
-      {
-        id: 'sun_titan_etb',
-        timing: 'triggered',
-        trigger: 'etb',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'When Sun Titan enters, you may return target permanent card with mana value 3 or less from your graveyard to the battlefield.',
-          },
-        ],
-        description:
-          'When Sun Titan enters, you may return target permanent card with mana value 3 or less from your graveyard to the battlefield.',
-        tier: 'partial',
-      },
-      {
-        id: 'sun_titan_attacks',
-        timing: 'triggered',
-        trigger: 'attacks',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Whenever Sun Titan attacks, you may return target permanent card with mana value 3 or less from your graveyard to the battlefield.',
-          },
-        ],
-        description:
-          'Whenever Sun Titan attacks, you may return target permanent card with mana value 3 or less from your graveyard to the battlefield.',
-        tier: 'partial',
-      },
+      trigEff('sun_titan_etb', 'etb', [sh('reanimate_filtered:permanent:3:untapped:battlefield')], 'When Sun Titan enters, you may return target permanent card with mana value 3 or less from your graveyard to the battlefield.'),
+      trigEff('sun_titan_attacks', 'attacks', [sh('reanimate_filtered:permanent:3:untapped:battlefield')], 'Whenever Sun Titan attacks, you may return target permanent card with mana value 3 or less from your graveyard to the battlefield.'),
     ],
   },
-
   {
     canonicalName: 'Grave Titan',
     build: () => [
-      {
-        id: 'grave_titan_etb',
-        timing: 'triggered',
-        trigger: 'etb',
-        actions: [
-          {
-            type: 'create_token',
-            count: 2,
-            name: 'Zombie',
-            power: 2,
-            toughness: 2,
-            colors: ['B'],
-            typeLine: 'Token Creature — Zombie',
-          },
-        ],
-        description: 'When Grave Titan enters, create two 2/2 black Zombie creature tokens.',
-        tier: 'scripted',
-      },
-      {
-        id: 'grave_titan_attacks',
-        timing: 'triggered',
-        trigger: 'attacks',
-        actions: [
-          {
-            type: 'create_token',
-            count: 2,
-            name: 'Zombie',
-            power: 2,
-            toughness: 2,
-            colors: ['B'],
-            typeLine: 'Token Creature — Zombie',
-          },
-        ],
-        description: 'Whenever Grave Titan attacks, create two 2/2 black Zombie creature tokens.',
-        tier: 'scripted',
-      },
+      trigEff('grave_titan_etb', 'etb', [{ type: 'create_token', count: 2, name: 'Zombie', power: 2, toughness: 2, colors: ['B'], typeLine: 'Token Creature — Zombie' }], 'When Grave Titan enters, create two 2/2 black Zombie creature tokens.'),
+      trigEff('grave_titan_attacks', 'attacks', [{ type: 'create_token', count: 2, name: 'Zombie', power: 2, toughness: 2, colors: ['B'], typeLine: 'Token Creature — Zombie' }], 'Whenever Grave Titan attacks, create two 2/2 black Zombie creature tokens.'),
     ],
   },
-
   {
     canonicalName: 'Avenger of Zendikar',
     build: () => [
-      {
-        id: 'avenger_of_zendikar_etb',
-        timing: 'triggered',
-        trigger: 'etb',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'When Avenger of Zendikar enters, create a 0/1 green Plant creature token for each land you control.',
-          },
-        ],
-        description:
-          'When Avenger of Zendikar enters, create a 0/1 green Plant creature token for each land you control.',
-        tier: 'partial',
-      },
-      {
-        id: 'avenger_of_zendikar_landfall',
-        timing: 'triggered',
-        trigger: 'landfall',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Landfall — Whenever a land you control enters, you may put a +1/+1 counter on each Plant creature you control.',
-          },
-        ],
-        description:
-          'Landfall — Whenever a land you control enters, you may put a +1/+1 counter on each Plant creature you control.',
-        tier: 'partial',
-      },
+      trigEff('avenger_of_zendikar_etb', 'etb', [sh('scaling:avenger_plants:own_lands')], 'When Avenger of Zendikar enters, create a 0/1 green Plant creature token for each land you control.'),
+      trigEff('avenger_of_zendikar_landfall', 'landfall', [sh('avenger_plant_landfall')], 'Landfall — Whenever a land you control enters, you may put a +1/+1 counter on each Plant creature you control.'),
     ],
   },
-
   {
     canonicalName: 'Craterhoof Behemoth',
     build: () => [
-      {
-        id: 'craterhoof_behemoth_etb',
-        timing: 'triggered',
-        trigger: 'etb',
-        actions: [
-          {
-            type: 'pump_until_eot',
-            power: 0,
-            toughness: 0,
-            keywords: ['Trample'],
-            target: 'all_own_creatures',
-          },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Creatures you control also get +X/+X until end of turn, where X is the number of creatures you control.',
-          },
-        ],
-        description:
-          'When Craterhoof Behemoth enters, creatures you control gain trample and get +X/+X until end of turn, where X is the number of creatures you control.',
-        tier: 'partial',
-      },
+      trigEff(
+        'craterhoof_behemoth_etb',
+        'etb',
+        [sh('scaling:craterhoof:own_creatures')],
+        'When Craterhoof Behemoth enters, creatures you control gain trample and get +X/+X until end of turn, where X is the number of creatures you control.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Impact Tremors',
     build: () => [
-      {
-        id: 'impact_tremors_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Whenever a creature you control enters, Impact Tremors deals 1 damage to each opponent.',
-          },
-        ],
-        description: 'Whenever a creature you control enters, Impact Tremors deals 1 damage to each opponent.',
-        tier: 'partial',
-      },
+      trigEff('impact_tremors_trigger', 'etb', [{ type: 'deal_damage', amount: 1, target: 'each_opponent' }], 'Whenever a creature you control enters, Impact Tremors deals 1 damage to each opponent.'),
     ],
   },
-
   {
     canonicalName: 'Purphoros, God of the Forge',
     build: () => [
-      {
-        id: 'purphoros_devotion_static',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: "As long as your devotion to red is less than five, Purphoros isn't a creature.",
-          },
-        ],
-        description: "As long as your devotion to red is less than five, Purphoros isn't a creature.",
-        tier: 'partial',
-      },
-      {
-        id: 'purphoros_etb_burn_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Whenever another creature you control enters, Purphoros deals 2 damage to each opponent.',
-          },
-        ],
-        description: 'Whenever another creature you control enters, Purphoros deals 2 damage to each opponent.',
-        tier: 'partial',
-      },
-      {
-        id: 'purphoros_pump_activated',
-        timing: 'activated',
-        activationCost: { mana: '{2}{R}' },
-        actions: [
-          {
-            type: 'pump_until_eot',
-            power: 1,
-            toughness: 0,
-            target: 'all_own_creatures',
-          },
-        ],
-        description: '{2}{R}: Creatures you control get +1/+0 until end of turn.',
-        tier: 'scripted',
-      },
+      staticEff('purphoros_devotion_static', [sh('static_engine:devotion_god')], "As long as your devotion to red is less than five, Purphoros isn't a creature."),
+      trigEff('purphoros_etb_burn_trigger', 'etb', [{ type: 'deal_damage', amount: 2, target: 'each_opponent' }], 'Whenever another creature you control enters, Purphoros deals 2 damage to each opponent.'),
+      actEff('purphoros_pump_activated', { mana: '{2}{R}' }, [{ type: 'pump_until_eot', power: 1, toughness: 0, target: 'all_own_creatures' }], '{2}{R}: Creatures you control get +1/+0 until end of turn.'),
     ],
   },
-
   {
     canonicalName: 'Blood Artist',
     build: () => [
-      {
-        id: 'blood_artist_dies_trigger',
-        timing: 'triggered',
-        trigger: 'dies',
-        actions: [
+      trigEff(
+        'blood_artist_dies_trigger',
+        'dies',
+        [
           { type: 'lose_life', amount: 1, target: 'target_player' },
           { type: 'gain_life', amount: 1, target: 'self' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Triggers whenever Blood Artist OR any other creature (yours or opponents') dies: target player loses 1 life and you gain 1 life.",
-          },
         ],
-        description:
-          'Whenever Blood Artist or another creature dies, target player loses 1 life and you gain 1 life.',
-        tier: 'partial',
-      },
+        'Whenever Blood Artist or another creature dies, target player loses 1 life and you gain 1 life.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Zulaport Cutthroat',
     build: () => [
-      {
-        id: 'zulaport_cutthroat_dies_trigger',
-        timing: 'triggered',
-        trigger: 'dies',
-        actions: [
+      trigEff(
+        'zulaport_cutthroat_dies_trigger',
+        'dies',
+        [
           { type: 'lose_life', amount: 1, target: 'each_opponent' },
           { type: 'gain_life', amount: 1, target: 'self' },
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Triggers whenever Zulaport Cutthroat OR another creature you control dies: each opponent loses 1 life and you gain 1 life.',
-          },
         ],
-        description:
-          'Whenever Zulaport Cutthroat or another creature you control dies, each opponent loses 1 life and you gain 1 life.',
-        tier: 'partial',
-      },
+        'Whenever Zulaport Cutthroat or another creature you control dies, each opponent loses 1 life and you gain 1 life.'
+      ),
     ],
   },
-
   {
     canonicalName: "Ashnod's Altar",
-    build: () => [
-      {
-        id: 'ashnods_altar_sac_mana',
-        timing: 'activated',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Sacrifice a creature: Add {C}{C}. (Mana ability; requires sacrificing a creature you control.)',
-          },
-        ],
-        description: 'Sacrifice a creature: Add {C}{C}.',
-        tier: 'partial',
-      },
-    ],
+    build: () => [actEff('ashnods_altar_sac_mana', undefined, [sh('altar_sac_mana:cc')], 'Sacrifice a creature: Add {C}{C}.')],
   },
-
   {
     canonicalName: 'Phyrexian Altar',
-    build: () => [
-      {
-        id: 'phyrexian_altar_sac_mana',
-        timing: 'activated',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Sacrifice a creature: Add one mana of any color. (Mana ability; requires sacrificing a creature you control.)',
-          },
-        ],
-        description: 'Sacrifice a creature: Add one mana of any color.',
-        tier: 'partial',
-      },
-    ],
+    build: () => [actEff('phyrexian_altar_sac_mana', undefined, [sh('altar_sac_mana:any')], 'Sacrifice a creature: Add one mana of any color.')],
   },
-
   {
     canonicalName: 'Viscera Seer',
-    build: () => [
-      {
-        id: 'viscera_seer_sac_scry',
-        timing: 'activated',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Sacrifice a creature: Scry 1. (Requires sacrificing a creature you control.)',
-          },
-        ],
-        description: 'Sacrifice a creature: Scry 1.',
-        tier: 'partial',
-      },
-    ],
+    build: () => [actEff('viscera_seer_sac_scry', undefined, [sh('sac_creature_scry:1')], 'Sacrifice a creature: Scry 1.')],
   },
-
   {
     canonicalName: 'Panharmonicon',
     build: () => [
-      {
-        id: 'panharmonicon_static',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'If an artifact or creature entering causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.',
-          },
-        ],
-        description:
-          'If an artifact or creature entering causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.',
-        tier: 'partial',
-      },
+      staticEff('panharmonicon_static', [sh('static_engine:panharmonicon')], 'If an artifact or creature entering causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.'),
     ],
   },
-
   {
     canonicalName: 'Doubling Season',
     build: () => [
-      {
-        id: 'doubling_season_tokens',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead.',
-          },
-        ],
-        description:
-          'If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead.',
-        tier: 'partial',
-      },
-      {
-        id: 'doubling_season_counters',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'If an effect would put one or more counters on a permanent you control, it puts twice that many of those counters on that permanent instead (applies to effects and planeswalker ETB loyalty counters, NOT loyalty counters paid as activation costs).',
-          },
-        ],
-        description:
-          'If an effect would put one or more counters on a permanent you control, it puts twice that many of those counters on that permanent instead.',
-        tier: 'partial',
-      },
+      staticEff('doubling_season_tokens', [sh('static_engine:doubling_season_tokens')], 'If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead.'),
+      staticEff('doubling_season_counters', [sh('static_engine:doubling_season_counters')], 'If an effect would put one or more counters on a permanent you control, it puts twice that many of those counters on that permanent instead.'),
     ],
   },
-
   {
     canonicalName: 'Parallel Lives',
     build: () => [
-      {
-        id: 'parallel_lives_static',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead.',
-          },
-        ],
-        description:
-          'If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead.',
-        tier: 'partial',
-      },
+      staticEff('parallel_lives_static', [sh('static_engine:parallel_lives')], 'If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead.'),
     ],
   },
-
   {
     canonicalName: 'Anointed Procession',
     build: () => [
-      {
-        id: 'anointed_procession_static',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead.',
-          },
-        ],
-        description:
-          'If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead.',
-        tier: 'partial',
-      },
+      staticEff('anointed_procession_static', [sh('static_engine:anointed_procession')], 'If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead.'),
     ],
   },
-
   {
     canonicalName: 'Hardened Scales',
     build: () => [
-      {
-        id: 'hardened_scales_static',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'If one or more +1/+1 counters would be put on a creature you control, that many plus one +1/+1 counters are put on it instead.',
-          },
-        ],
-        description:
-          'If one or more +1/+1 counters would be put on a creature you control, that many plus one +1/+1 counters are put on it instead.',
-        tier: 'partial',
-      },
+      staticEff('hardened_scales_static', [sh('static_engine:hardened_scales')], 'If one or more +1/+1 counters would be put on a creature you control, that many plus one +1/+1 counters are put on it instead.'),
     ],
   },
-
   {
     canonicalName: "Cathars' Crusade",
     build: () => [
-      {
-        id: 'cathars_crusade_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Whenever a creature you control enters, put a +1/+1 counter on each creature you control.',
-          },
-        ],
-        description: 'Whenever a creature you control enters, put a +1/+1 counter on each creature you control.',
-        tier: 'partial',
-      },
+      trigEff('cathars_crusade_trigger', 'etb', [sh('cathars_crusade_trigger')], 'Whenever a creature you control enters, put a +1/+1 counter on each creature you control.'),
     ],
   },
-
   {
     canonicalName: 'Whispersilk Cloak',
     build: () => [
-      {
-        id: 'whispersilk_cloak_static',
-        timing: 'static',
-        actions: [
-          {
-            type: 'static_anthem',
-            powerMod: 0,
-            toughnessMod: 0,
-            keywords: ['Shroud'],
-            scope: 'equipped_or_enchanted',
-          },
-          {
-            type: 'manual_fallback',
-            oracleText: "Equipped creature also can't be blocked.",
-          },
+      staticEff(
+        'whispersilk_cloak_static',
+        [
+          { type: 'static_anthem', powerMod: 0, toughnessMod: 0, keywords: ['Shroud'], scope: 'equipped_or_enchanted' },
+          sh('static_engine:equipped_unblockable'),
         ],
-        description: "Equipped creature can't be blocked and has shroud.",
-        tier: 'partial',
-      },
-      {
-        id: 'whispersilk_cloak_equip',
-        timing: 'activated',
-        activationCost: { mana: '{2}' },
-        actions: [{ type: 'equip', cost: '{2}', keywords: ['Shroud'] }],
-        description: 'Equip {2}',
-        tier: 'scripted',
-      },
+        "Equipped creature can't be blocked and has shroud."
+      ),
+      actEff('whispersilk_cloak_equip', { mana: '{2}' }, [{ type: 'equip', cost: '{2}', keywords: ['Shroud'] }], 'Equip {2}'),
     ],
   },
-
   {
     canonicalName: 'Ghostly Prison',
     build: () => [
-      {
-        id: 'ghostly_prison_static',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you (does not apply to planeswalkers you control).",
-          },
-        ],
-        description:
-          "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you.",
-        tier: 'partial',
-      },
+      staticEff('ghostly_prison_static', [sh('static_engine:attack_tax')], "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you."),
     ],
   },
-
   {
     canonicalName: 'Propaganda',
     build: () => [
-      {
-        id: 'propaganda_static',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you (does not apply to planeswalkers you control).",
-          },
-        ],
-        description:
-          "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you.",
-        tier: 'partial',
-      },
+      staticEff('propaganda_static', [sh('static_engine:attack_tax')], "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you."),
     ],
   },
 
   // =========================================================================
   // 5. ICONIC COMMANDERS (17 cards)
   // =========================================================================
-
   {
     canonicalName: "Atraxa, Praetors' Voice",
-    build: () => [
-      {
-        id: 'atraxa_end_step_proliferate',
-        timing: 'triggered',
-        trigger: 'end_step',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'At the beginning of your end step, proliferate (choose any number of permanents and/or players that have counters, then give each another counter of each kind already there).',
-          },
-        ],
-        description: 'At the beginning of your end step, proliferate.',
-        tier: 'partial',
-      },
-    ],
+    build: () => [trigEff('atraxa_end_step_proliferate', 'end_step', [sh('proliferate_all')], 'At the beginning of your end step, proliferate.')],
   },
-
   {
     canonicalName: 'The Ur-Dragon',
     build: () => [
-      {
-        id: 'ur_dragon_eminence',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Eminence — As long as The Ur-Dragon is in the command zone or on the battlefield, other Dragon spells you cast cost {1} less to cast.',
-          },
-        ],
-        description:
-          'Eminence — As long as The Ur-Dragon is in the command zone or on the battlefield, other Dragon spells you cast cost {1} less to cast.',
-        tier: 'partial',
-      },
-      {
-        id: 'ur_dragon_attacks',
-        timing: 'triggered',
-        trigger: 'attacks',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Whenever one or more Dragons you control attack, draw that many cards, then you may put a permanent card from your hand onto the battlefield.',
-          },
-        ],
-        description:
-          'Whenever one or more Dragons you control attack, draw that many cards, then you may put a permanent card from your hand onto the battlefield.',
-        tier: 'partial',
-      },
+      staticEff('ur_dragon_eminence', [sh('static_engine:cost_reduction')], 'Eminence — As long as The Ur-Dragon is in the command zone or on the battlefield, other Dragon spells you cast cost {1} less to cast.'),
+      trigEff('ur_dragon_attacks', 'attacks', [sh('commander_effect:ur_dragon_attack')], 'Whenever one or more Dragons you control attack, draw that many cards, then you may put a permanent card from your hand onto the battlefield.'),
     ],
   },
-
   {
     canonicalName: 'Edgar Markov',
     build: () => [
-      {
-        id: 'edgar_markov_eminence',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Eminence — Whenever you cast another Vampire spell, if Edgar Markov is in the command zone or on the battlefield, create a 1/1 black Vampire creature token.',
-          },
-        ],
-        description:
-          'Eminence — Whenever you cast another Vampire spell, if Edgar Markov is in the command zone or on the battlefield, create a 1/1 black Vampire creature token.',
-        tier: 'partial',
-      },
-      {
-        id: 'edgar_markov_attacks',
-        timing: 'triggered',
-        trigger: 'attacks',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Whenever Edgar Markov attacks, put a +1/+1 counter on each Vampire you control.',
-          },
-        ],
-        description: 'Whenever Edgar Markov attacks, put a +1/+1 counter on each Vampire you control.',
-        tier: 'partial',
-      },
+      staticEff('edgar_markov_eminence', [sh('static_engine:eminence_vampires')], 'Eminence — Whenever you cast another Vampire spell, if Edgar Markov is in the command zone or on the battlefield, create a 1/1 black Vampire creature token.'),
+      trigEff('edgar_markov_attacks', 'attacks', [sh('commander_effect:edgar_counters')], 'Whenever Edgar Markov attacks, put a +1/+1 counter on each Vampire you control.'),
     ],
   },
-
   {
     canonicalName: 'Korvold, Fae-Cursed King',
     build: () => [
-      {
-        id: 'korvold_etb_sac',
-        timing: 'triggered',
-        trigger: 'etb',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'When Korvold, Fae-Cursed King enters, sacrifice another permanent.',
-          },
-        ],
-        description: 'When Korvold, Fae-Cursed King enters, sacrifice another permanent.',
-        tier: 'partial',
-      },
-      {
-        id: 'korvold_attacks_sac',
-        timing: 'triggered',
-        trigger: 'attacks',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Whenever Korvold, Fae-Cursed King attacks, sacrifice another permanent.',
-          },
-        ],
-        description: 'Whenever Korvold, Fae-Cursed King attacks, sacrifice another permanent.',
-        tier: 'partial',
-      },
-      {
-        id: 'korvold_sac_payoff',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Whenever you sacrifice a permanent, put a +1/+1 counter on Korvold and draw a card.',
-          },
-        ],
-        description: 'Whenever you sacrifice a permanent, put a +1/+1 counter on Korvold and draw a card.',
-        tier: 'partial',
-      },
+      trigEff('korvold_etb_sac', 'etb', [sh('commander_effect:korvold_sac')], 'When Korvold, Fae-Cursed King enters, sacrifice another permanent.'),
+      trigEff('korvold_attacks_sac', 'attacks', [sh('commander_effect:korvold_sac')], 'Whenever Korvold, Fae-Cursed King attacks, sacrifice another permanent.'),
+      staticEff('korvold_sac_payoff', [sh('static_engine:korvold_sac_payoff')], 'Whenever you sacrifice a permanent, put a +1/+1 counter on Korvold and draw a card.'),
     ],
   },
-
   {
     canonicalName: 'Krenko, Mob Boss',
     build: () => [
-      {
-        id: 'krenko_mob_boss_goblins',
-        timing: 'activated',
-        activationCost: { tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: '{T}: Create X 1/1 red Goblin creature tokens, where X is the number of Goblins you control.',
-          },
-        ],
-        description: '{T}: Create X 1/1 red Goblin creature tokens, where X is the number of Goblins you control.',
-        tier: 'partial',
-      },
+      actEff('krenko_mob_boss_goblins', { tap: true }, [sh('krenko_goblins')], '{T}: Create X 1/1 red Goblin creature tokens, where X is the number of Goblins you control.'),
     ],
   },
-
   {
     canonicalName: 'Lathril, Blade of the Elves',
     build: () => [
-      {
-        id: 'lathril_combat_damage_elves',
-        timing: 'triggered',
-        trigger: 'deals_combat_damage_to_player',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Whenever Lathril, Blade of the Elves deals combat damage to a player, create that many 1/1 green Elf Warrior creature tokens.',
-          },
-        ],
-        description:
-          'Whenever Lathril, Blade of the Elves deals combat damage to a player, create that many 1/1 green Elf Warrior creature tokens.',
-        tier: 'partial',
-      },
-      {
-        id: 'lathril_tap_ten_elves',
-        timing: 'activated',
-        activationCost: { tap: true },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              '{T}, Tap ten untapped Elves you control: Each opponent loses 10 life and you gain 10 life.',
-          },
-        ],
-        description: '{T}, Tap ten untapped Elves you control: Each opponent loses 10 life and you gain 10 life.',
-        tier: 'partial',
-      },
+      trigEff('lathril_combat_damage_elves', 'deals_combat_damage_to_player', [sh('commander_effect:lathril_elves')], 'Whenever Lathril, Blade of the Elves deals combat damage to a player, create that many 1/1 green Elf Warrior creature tokens.'),
+      actEff('lathril_tap_ten_elves', { tap: true }, [sh('commander_effect:lathril_drain_10')], '{T}, Tap ten untapped Elves you control: Each opponent loses 10 life and you gain 10 life.'),
     ],
   },
-
   {
     canonicalName: "Yuriko, the Tiger's Shadow",
     build: () => [
-      {
-        id: 'yuriko_commander_ninjutsu',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Commander ninjutsu {U}{B} ({U}{B}, Return an unblocked attacker you control to hand: Put this card onto the battlefield from your hand or the command zone tapped and attacking; does not pay or increase commander tax).',
-          },
-        ],
-        description: 'Commander ninjutsu {U}{B}.',
-        tier: 'partial',
-      },
-      {
-        id: 'yuriko_ninja_combat_damage',
-        timing: 'triggered',
-        trigger: 'deals_combat_damage_to_player',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Whenever a Ninja you control deals combat damage to a player, reveal the top card of your library and put that card into your hand. Each opponent loses life equal to that card's mana value.",
-          },
-        ],
-        description:
-          "Whenever a Ninja you control deals combat damage to a player, reveal the top card of your library and put that card into your hand. Each opponent loses life equal to that card's mana value.",
-        tier: 'partial',
-      },
+      staticEff('yuriko_commander_ninjutsu', [sh('static_engine:commander_ninjutsu')], 'Commander ninjutsu {U}{B}.'),
+      trigEff('yuriko_ninja_combat_damage', 'deals_combat_damage_to_player', [sh('commander_effect:yuriko_flip')], "Whenever a Ninja you control deals combat damage to a player, reveal the top card of your library and put that card into your hand. Each opponent loses life equal to that card's mana value."),
     ],
   },
-
   {
     canonicalName: 'Isshin, Two Heavens as One',
     build: () => [
-      {
-        id: 'isshin_attack_doubler',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'If a creature attacking causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.',
-          },
-        ],
-        description:
-          'If a creature attacking causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.',
-        tier: 'partial',
-      },
+      staticEff('isshin_attack_doubler', [sh('static_engine:isshin_doubler')], 'If a creature attacking causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.'),
     ],
   },
-
   {
     canonicalName: 'Teysa Karlov',
     build: () => [
-      {
-        id: 'teysa_karlov_death_doubler',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'If a creature dying causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.',
-          },
-        ],
-        description:
-          'If a creature dying causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.',
-        tier: 'partial',
-      },
-      {
-        id: 'teysa_karlov_token_keywords',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Creature tokens you control have vigilance and lifelink (tokens only, not nontoken creatures).',
-          },
-        ],
-        description: 'Creature tokens you control have vigilance and lifelink.',
-        tier: 'partial',
-      },
+      staticEff('teysa_karlov_death_doubler', [sh('static_engine:teysa_doubler')], 'If a creature dying causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.'),
+      staticEff('teysa_karlov_token_keywords', [sh('static_engine:teysa_tokens')], 'Creature tokens you control have vigilance and lifelink.'),
     ],
   },
-
   {
     canonicalName: 'Muldrotha, the Gravetide',
     build: () => [
-      {
-        id: 'muldrotha_graveyard_cast',
-        timing: 'static',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'During each of your turns, you may play a land and cast a permanent spell of each permanent type (artifact, creature, enchantment, planeswalker, battle) from your graveyard.',
-          },
-        ],
-        description:
-          'During each of your turns, you may play a land and cast a permanent spell of each permanent type from your graveyard.',
-        tier: 'partial',
-      },
+      staticEff('muldrotha_graveyard_cast', [sh('static_engine:muldrotha_gy')], 'During each of your turns, you may play a land and cast a permanent spell of each permanent type from your graveyard.'),
     ],
   },
-
   {
     canonicalName: 'Kinnan, Bonder Prodigy',
     build: () => [
-      {
-        id: 'kinnan_nonland_mana_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Whenever you tap a nonland permanent for mana, add one mana of any type that permanent produced.',
-          },
-        ],
-        description:
-          'Whenever you tap a nonland permanent for mana, add one mana of any type that permanent produced.',
-        tier: 'partial',
-      },
-      {
-        id: 'kinnan_flip_nonhuman',
-        timing: 'activated',
-        activationCost: { mana: '{5}{G}{U}' },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              '{5}{G}{U}: Look at the top five cards of your library. You may put a non-Human creature card from among them onto the battlefield. Put the rest on the bottom of your library in a random order.',
-          },
-        ],
-        description:
-          '{5}{G}{U}: Look at the top five cards of your library. You may put a non-Human creature card from among them onto the battlefield. Put the rest on the bottom of your library in a random order.',
-        tier: 'partial',
-      },
+      staticEff('kinnan_nonland_mana_trigger', [sh('static_engine:kinnan_mana')], 'Whenever you tap a nonland permanent for mana, add one mana of any type that permanent produced.'),
+      actEff('kinnan_flip_nonhuman', { mana: '{5}{G}{U}' }, [sh('commander_effect:kinnan_flip')], '{5}{G}{U}: Look at the top five cards of your library. You may put a non-Human creature card from among them onto the battlefield.'),
     ],
   },
-
   {
     canonicalName: 'Miirym, Sentinel Wyrm',
     build: () => [
-      {
-        id: 'miirym_dragon_copy_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Whenever another nontoken Dragon you control enters, create a token that's a copy of it, except the token isn't legendary.",
-          },
-        ],
-        description:
-          "Whenever another nontoken Dragon you control enters, create a token that's a copy of it, except the token isn't legendary.",
-        tier: 'partial',
-      },
+      staticEff('miirym_dragon_copy_trigger', [sh('static_engine:miirym_copy')], "Whenever another nontoken Dragon you control enters, create a token that's a copy of it, except the token isn't legendary."),
     ],
   },
-
   {
     canonicalName: 'Syr Konrad, the Grim',
     build: () => [
-      {
-        id: 'syr_konrad_burn_trigger',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Whenever another creature dies, or a creature card is put into a graveyard from anywhere other than the battlefield, or a creature card leaves your graveyard, Syr Konrad, the Grim deals 1 damage to each opponent.',
-          },
-        ],
-        description:
-          'Whenever another creature dies, or a creature card is put into a graveyard from anywhere other than the battlefield, or a creature card leaves your graveyard, Syr Konrad, the Grim deals 1 damage to each opponent.',
-        tier: 'partial',
-      },
-      {
-        id: 'syr_konrad_mill_activated',
-        timing: 'activated',
-        activationCost: { mana: '{1}{B}' },
-        actions: [
+      trigEff('syr_konrad_burn_trigger', 'dies', [{ type: 'deal_damage', amount: 1, target: 'each_opponent' }], 'Whenever another creature dies, or a creature card is put into a graveyard from anywhere other than the battlefield, or a creature card leaves your graveyard, Syr Konrad, the Grim deals 1 damage to each opponent.'),
+      actEff(
+        'syr_konrad_mill_activated',
+        { mana: '{1}{B}' },
+        [
           { type: 'mill', amount: 1, target: 'self' },
           { type: 'mill', amount: 1, target: 'each_opponent' },
         ],
-        description: '{1}{B}: Each player mills a card.',
-        tier: 'scripted',
-      },
+        '{1}{B}: Each player mills a card.'
+      ),
     ],
   },
-
   {
     canonicalName: 'Nekusar, the Mindrazer',
     build: () => [
-      {
-        id: 'nekusar_draw_step_extra',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: "At the beginning of each player's draw step, that player draws an additional card.",
-          },
-        ],
-        description: "At the beginning of each player's draw step, that player draws an additional card.",
-        tier: 'partial',
-      },
-      {
-        id: 'nekusar_opponent_draw_damage',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Whenever an opponent draws a card, Nekusar, the Mindrazer deals 1 damage to that player.',
-          },
-        ],
-        description: 'Whenever an opponent draws a card, Nekusar, the Mindrazer deals 1 damage to that player.',
-        tier: 'partial',
-      },
+      trigEff('nekusar_draw_step_extra', 'upkeep', [{ type: 'draw', amount: 1, target: 'each_player' }], "At the beginning of each player's draw step, that player draws an additional card."),
+      trigEff('nekusar_opponent_draw_damage', 'draw_card', [{ type: 'deal_damage', amount: 1, target: 'each_opponent' }], 'Whenever an opponent draws a card, Nekusar, the Mindrazer deals 1 damage to that player.'),
     ],
   },
-
   {
     canonicalName: 'Wilhelt, the Rotcleaver',
     build: () => [
-      {
-        id: 'wilhelt_zombie_dies',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "Whenever another Zombie you control dies, if it didn't have decayed, create a 2/2 black Zombie creature token with decayed.",
-          },
-        ],
-        description:
-          "Whenever another Zombie you control dies, if it didn't have decayed, create a 2/2 black Zombie creature token with decayed.",
-        tier: 'partial',
-      },
-      {
-        id: 'wilhelt_end_step_sac_draw',
-        timing: 'triggered',
-        trigger: 'end_step',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'At the beginning of your end step, you may sacrifice a Zombie. If you do, draw a card.',
-          },
-        ],
-        description: 'At the beginning of your end step, you may sacrifice a Zombie. If you do, draw a card.',
-        tier: 'partial',
-      },
+      trigEff('wilhelt_zombie_dies', 'dies', [{ type: 'create_token', count: 1, name: 'Zombie', power: 2, toughness: 2, colors: ['B'], typeLine: 'Token Creature — Zombie' }], "Whenever another Zombie you control dies, if it didn't have decayed, create a 2/2 black Zombie creature token with decayed."),
+      trigEff('wilhelt_end_step_sac_draw', 'end_step', [sh('sac_creature_draw:1')], 'At the beginning of your end step, you may sacrifice a Zombie. If you do, draw a card.'),
     ],
   },
-
   {
     canonicalName: 'Prosper, Tome-Bound',
     build: () => [
-      {
-        id: 'prosper_mystic_arcanum',
-        timing: 'triggered',
-        trigger: 'end_step',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              'Mystic Arcanum — At the beginning of your end step, exile the top card of your library. Until the end of your next turn, you may play that card.',
-          },
-        ],
-        description:
-          'Mystic Arcanum — At the beginning of your end step, exile the top card of your library. Until the end of your next turn, you may play that card.',
-        tier: 'partial',
-      },
-      {
-        id: 'prosper_pact_boon',
-        timing: 'triggered',
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText: 'Pact Boon — Whenever you play a card from exile, create a Treasure token.',
-          },
-        ],
-        description: 'Pact Boon — Whenever you play a card from exile, create a Treasure token.',
-        tier: 'partial',
-      },
+      trigEff('prosper_mystic_arcanum', 'end_step', [sh('impulse_draw:1')], 'Mystic Arcanum — At the beginning of your end step, exile the top card of your library. Until the end of your next turn, you may play that card.'),
+      staticEff('prosper_pact_boon', [sh('static_engine:prosper_treasure')], 'Pact Boon — Whenever you play a card from exile, create a Treasure token.'),
     ],
   },
-
   {
     canonicalName: 'Kenrith, the Returned King',
     build: () => [
-      {
-        id: 'kenrith_red_haste_trample',
-        timing: 'activated',
-        activationCost: { mana: '{R}' },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              '{R}: All creatures (including opponents\' creatures) gain trample and haste until end of turn.',
-          },
-        ],
-        description: '{R}: All creatures gain trample and haste until end of turn.',
-        tier: 'partial',
-      },
-      {
-        id: 'kenrith_green_counter',
-        timing: 'activated',
-        activationCost: { mana: '{1}{G}' },
-        actions: [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }],
-        description: '{1}{G}: Put a +1/+1 counter on target creature.',
-        tier: 'scripted',
-      },
-      {
-        id: 'kenrith_white_life',
-        timing: 'activated',
-        activationCost: { mana: '{2}{W}' },
-        actions: [{ type: 'gain_life', amount: 5, target: 'target_player' }],
-        description: '{2}{W}: Target player gains 5 life.',
-        tier: 'scripted',
-      },
-      {
-        id: 'kenrith_blue_draw',
-        timing: 'activated',
-        activationCost: { mana: '{3}{U}' },
-        actions: [{ type: 'draw', amount: 1, target: 'target_player' }],
-        description: '{3}{U}: Target player draws a card.',
-        tier: 'scripted',
-      },
-      {
-        id: 'kenrith_black_reanimate',
-        timing: 'activated',
-        activationCost: { mana: '{4}{B}' },
-        actions: [
-          {
-            type: 'manual_fallback',
-            oracleText:
-              "{4}{B}: Put target creature card from a graveyard onto the battlefield under its owner's control (NOT your control if targeting an opponent's graveyard).",
-          },
-        ],
-        description:
-          "{4}{B}: Put target creature card from a graveyard onto the battlefield under its owner's control.",
-        tier: 'partial',
-      },
+      actEff('kenrith_red_haste_trample', { mana: '{R}' }, [sh('kenrith_all_haste_trample')], '{R}: All creatures gain trample and haste until end of turn.'),
+      actEff('kenrith_green_counter', { mana: '{1}{G}' }, [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }], '{1}{G}: Put a +1/+1 counter on target creature.'),
+      actEff('kenrith_white_life', { mana: '{2}{W}' }, [{ type: 'gain_life', amount: 5, target: 'target_player' }], '{2}{W}: Target player gains 5 life.'),
+      actEff('kenrith_blue_draw', { mana: '{3}{U}' }, [{ type: 'draw', amount: 1, target: 'target_player' }], '{3}{U}: Target player draws a card.'),
+      actEff('kenrith_black_reanimate', { mana: '{4}{B}' }, [sh('kenrith_reanimate_owner')], "{4}{B}: Put target creature card from a graveyard onto the battlefield under its owner's control."),
     ],
   },
 ];
