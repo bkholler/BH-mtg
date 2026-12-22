@@ -13,6 +13,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Swords,
+  Trees,
   Undo2,
   Wrench,
 } from 'lucide-react';
@@ -95,11 +96,7 @@ export function TopControlBar({
 
   return (
     <header
-      className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b shrink-0"
-      style={{
-        backgroundColor: '#11141b',
-        borderColor: 'rgba(255, 255, 255, 0.08)',
-      }}
+      className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b shrink-0 mtg-chrome-bar"
     >
       {/* Left: Room Title, Turn #, Active Player & Priority */}
       <div className="flex items-center gap-2.5 flex-wrap">
@@ -360,6 +357,41 @@ export function TopControlBar({
           })}
         </div>
 
+        {/* 1-Click Table Aesthetic Switcher (Obsidian Matte <-> Rustic Wood Table) */}
+        <button
+          type="button"
+          aria-pressed={prefs.tableTheme === 'rustic'}
+          onClick={() =>
+            onUpdatePrefs({
+              tableTheme: prefs.tableTheme === 'rustic' ? 'obsidian' : 'rustic',
+            })
+          }
+          className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-semibold cursor-pointer transition-colors"
+          style={
+            prefs.tableTheme === 'rustic'
+              ? {
+                  backgroundColor: 'rgba(192, 119, 44, 0.24)',
+                  color: '#f3d199',
+                  border: '1px solid rgba(229, 163, 82, 0.55)',
+                }
+              : {
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-secondary)',
+                  border: '1px solid var(--border-subtle)',
+                }
+          }
+          title={
+            prefs.tableTheme === 'rustic'
+              ? 'Switch back to Obsidian Matte table aesthetic'
+              : 'Switch to Rustic Wood Table aesthetic'
+          }
+        >
+          <Trees className="w-3.5 h-3.5" />
+          <span className="hidden xl:inline">
+            {prefs.tableTheme === 'rustic' ? 'Rustic Wood' : 'Wood Table'}
+          </span>
+        </button>
+
         {/* Display Options Popover Button */}
         <div className="relative">
           <button
@@ -378,10 +410,10 @@ export function TopControlBar({
                 : {
                     backgroundColor: 'var(--bg-elevated)',
                     color: 'var(--text-primary)',
-                    border: '1px solid rgba(255, 255, 255, 0.12)',
+                    border: '1px solid var(--border-subtle)',
                   }
             }
-            title="Tabletop Display Options (Card Style, Layout, 3D Tilt, Playmat Tint, Animations)"
+            title="Tabletop Display Options (Aesthetic, Card Style, Layout, 3D Tilt, Playmat Tint, Animations)"
           >
             <Monitor className="w-3.5 h-3.5" />
             <span>Display</span>
@@ -391,13 +423,9 @@ export function TopControlBar({
             <div
               role="dialog"
               aria-label="Tabletop Display Preferences"
-              className="absolute right-0 mt-2 w-[310px] rounded-[var(--radius-md)] border p-3.5 shadow-2xl space-y-3 z-50"
-              style={{
-                backgroundColor: '#151922',
-                borderColor: 'rgba(255, 255, 255, 0.14)',
-              }}
+              className="absolute right-0 mt-2 w-[310px] rounded-[var(--radius-md)] border p-3.5 shadow-2xl space-y-3 z-50 mtg-popover-panel"
             >
-              <div className="flex items-center justify-between pb-1.5 border-b" style={{ borderColor: 'rgba(255,255,255,0.08)' }}>
+              <div className="flex items-center justify-between pb-1.5 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
                 <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
                   Tabletop Display
                 </span>
@@ -409,6 +437,42 @@ export function TopControlBar({
                 >
                   Close
                 </button>
+              </div>
+
+              {/* 0. Table Aesthetic */}
+              <div className="space-y-1">
+                <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+                  <Trees className="w-3 h-3" />
+                  Table Aesthetic
+                </span>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    aria-pressed={prefs.tableTheme === 'obsidian'}
+                    onClick={() => onUpdatePrefs({ tableTheme: 'obsidian' })}
+                    className="rounded px-2 py-1.5 text-[11px] font-medium cursor-pointer"
+                    style={
+                      prefs.tableTheme === 'obsidian'
+                        ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                        : { backgroundColor: 'var(--bg-canvas)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }
+                    }
+                  >
+                    Obsidian Matte
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={prefs.tableTheme === 'rustic'}
+                    onClick={() => onUpdatePrefs({ tableTheme: 'rustic' })}
+                    className="rounded px-2 py-1.5 text-[11px] font-medium cursor-pointer"
+                    style={
+                      prefs.tableTheme === 'rustic'
+                        ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                        : { backgroundColor: 'var(--bg-canvas)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }
+                    }
+                  >
+                    Rustic Wood
+                  </button>
+                </div>
               </div>
 
               {/* 1. Card Style */}

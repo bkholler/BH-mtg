@@ -9,6 +9,7 @@ import {
   Crown,
   Flame,
   Folder,
+  FolderPlus,
   Heart,
   Layers,
   Shield,
@@ -19,7 +20,17 @@ import { getEffectiveKeywords, getEffectivePowerToughness, getPlayerBoardPower }
 import type { CardVfxPulse } from '@/ui/vfx';
 import type { CardInstance, GameAction, GameState, TargetRef } from '@/types';
 import { BattlefieldCard, StackedLandTile } from './BattlefieldCard';
-import type { CardDisplayStyle, PlaymatTintMode } from './displayPrefs';
+import type { CardDisplayStyle, PlaymatTintMode, TableTheme } from './displayPrefs';
+import {
+  clearCardDrag,
+  computeCustomGroupForZoneDrop,
+  decodeCardDrag,
+  encodeCardDrag,
+  getActiveCardDrag,
+  resolveBoardPlacement,
+  type BoardZoneTarget,
+  type CardDragPayload,
+} from './dragTypes';
 import {
   formatTargetRef,
   getCardArtUrl,
@@ -46,6 +57,7 @@ export interface YourBattlefieldProps {
   myPlayerId: string;
   cardStyle: CardDisplayStyle;
   playmatTint: PlaymatTintMode;
+  tableTheme?: TableTheme;
   vfxCardPulses: Record<string, CardVfxPulse>;
   playerLifeDeltas: Record<string, { delta: number; id: string }>;
   animationsEnabled: boolean;
@@ -82,6 +94,10 @@ export interface YourBattlefieldProps {
   /** Right-flank Command Zone & Piles callbacks */
   onClickCastCommander: (instance: CardInstance) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
+  /** Drag-and-drop cast & board reorganization */
+  activeDrag?: CardDragPayload | null;
+  onCardDragChange?: (payload: CardDragPayload | null) => void;
+  onDropCardToCast?: (payload: CardDragPayload, targetRef?: TargetRef) => void;
   /** Inspection & dispatch */
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
@@ -93,6 +109,7 @@ export function YourBattlefield({
   myPlayerId,
   cardStyle,
   playmatTint,
+  tableTheme = 'obsidian',
   vfxCardPulses,
   playerLifeDeltas,
   animationsEnabled,
@@ -126,12 +143,23 @@ export function YourBattlefield({
   onTargetCard,
   onClickCastCommander,
   onOpenZoneViewer,
+  activeDrag,
+  onCardDragChange,
+  onDropCardToCast,
   onInspectHover,
   onInspectPin,
   onDispatchAction,
 }: YourBattlefieldProps): React.JSX.Element {
   const [stackBasicLands, setStackBasicLands] = useState(true);
   const [collapsedZones, setCollapsedZones] = useState<Record<string, boolean>>({});
+  const [dragOverTray, setDragOverTray] = useState<string | null>(null);
+  const [dragOverField, setDragOverField] = useState(false);
+  const [cardOrder, setCardOrder] = useState<string[]>([]);
+
+  const isDraggingToCast = Boolean(
+    activeDrag && (activeDrag.source === 'hand' || activeDrag.source === 'command'),
+  );
+  const isDraggingBoardCard = Boolean(activeDrag && activeDrag.source === 'battlefield');
 
   const myPlayer = gameState.players.find((p) => p.id === myPlayerId);
   const activePlayer = gameState.players[gameState.activePlayerIndex];
@@ -139,7 +167,7 @@ export function YourBattlefield({
   const livingOpponents = gameState.players.filter((p) => p.id !== myPlayerId && !p.eliminated);
   const myBoardPower = getPlayerBoardPower(gameState, myPlayerId);
   const myLifeDelta = playerLifeDeltas[myPlayerId];
-  const playmatStyle = getCommanderPlaymatStyle(gameState, myPlayerId, playmatTint);
+  const playmatStyle = getCommanderPlaymatStyle(gameState, myPlayerId, playmatTint, tableTheme);
 
   const isDeclareAttackers =
     gameState.status === 'playing' &&
@@ -168,9 +196,20 @@ export function YourBattlefield({
     [gameState.zones.battlefield, gameState.cards, myPlayerId],
   );
 
-  // Organize into Dedicated Tabletop Zone Geometry:
+  // Organize into Dedicated Tabletop Zone Geometry (honoring drag-and-drop zone overrides & custom order):
   // Frontline: Creatures | Backline: Lands | Left Flank: Artifacts + Enchantments + Other + Custom Groups
   const grouped = useMemo(() => {
+    const orderIndex = new Map<string, number>();
+    cardOrder.forEach((id, i) => orderIndex.set(id, i));
+    const orderedPermanents = [...myPermanents].sort((a, b) => {
+      const ia = orderIndex.get(a.instanceId);
+      const ib = orderIndex.get(b.instanceId);
+      if (ia !== undefined && ib !== undefined) return ia - ib;
+      if (ia !== undefined) return -1;
+      if (ib !== undefined) return 1;
+      return 0;
+    });
+
     const customGroups = new Map<string, CardInstance[]>();
     const creatures: CardInstance[] = [];
     const artifacts: CardInstance[] = [];
@@ -178,19 +217,18 @@ export function YourBattlefield({
     const other: CardInstance[] = [];
     const lands: CardInstance[] = [];
 
-    for (const inst of myPermanents) {
-      if (inst.customGroup && inst.customGroup.trim()) {
-        const key = inst.customGroup.trim();
-        const arr = customGroups.get(key) ?? [];
+    for (const inst of orderedPermanents) {
+      const placement = resolveBoardPlacement(inst);
+      if (placement.kind === 'custom') {
+        const arr = customGroups.get(placement.groupName) ?? [];
         arr.push(inst);
-        customGroups.set(key, arr);
+        customGroups.set(placement.groupName, arr);
         continue;
       }
-      const cat = getDedicatedZoneCategory(inst);
-      if (cat === 'creatures') creatures.push(inst);
-      else if (cat === 'lands') lands.push(inst);
-      else if (cat === 'artifacts') artifacts.push(inst);
-      else if (cat === 'enchantments') enchantments.push(inst);
+      if (placement.zone === 'creatures') creatures.push(inst);
+      else if (placement.zone === 'lands') lands.push(inst);
+      else if (placement.zone === 'artifacts') artifacts.push(inst);
+      else if (placement.zone === 'enchantments') enchantments.push(inst);
       else other.push(inst);
     }
 
@@ -200,7 +238,7 @@ export function YourBattlefield({
     if (stackBasicLands) {
       for (const land of lands) {
         const hasCounters = Object.values(land.counters).some((v) => v !== 0);
-        if (isBasicLandType(land.card.typeLine) && !hasCounters && !land.attachedTo) {
+        if (isBasicLandType(land.card.typeLine) && !hasCounters && !land.attachedTo && !land.customGroup) {
           const list = basicStacks.get(land.card.name) ?? [];
           list.push(land);
           basicStacks.set(land.card.name, list);
@@ -223,7 +261,7 @@ export function YourBattlefield({
       totalLands: lands.length,
       untappedLands: lands.filter((l) => !l.tapped).length,
     };
-  }, [myPermanents, stackBasicLands]);
+  }, [myPermanents, stackBasicLands, cardOrder]);
 
   const toggleZone = (key: string) =>
     setCollapsedZones((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -279,6 +317,99 @@ export function YourBattlefield({
     onInspectPin(instance.instanceId);
   };
 
+  const handleDropOnCard = (payload: CardDragPayload, targetInst: CardInstance) => {
+    if (payload.source === 'hand' || payload.source === 'command') {
+      onDropCardToCast?.(payload, { type: 'card', instanceId: targetInst.instanceId });
+      return;
+    }
+    if (payload.source === 'battlefield') {
+      const draggedInst = gameState.cards[payload.instanceId];
+      if (!draggedInst || draggedInst.controllerId !== myPlayerId) return;
+      // Move dragged card into the target card's current visual tray AND reorder before target card!
+      const targetPlacement = resolveBoardPlacement(targetInst);
+      const nextGroup =
+        targetPlacement.kind === 'custom'
+          ? targetPlacement.groupName
+          : computeCustomGroupForZoneDrop(draggedInst, targetPlacement.zone);
+      if ((draggedInst.customGroup ?? null) !== nextGroup) {
+        onDispatchAction({
+          type: 'SET_CUSTOM_GROUP',
+          playerId: myPlayerId,
+          instanceId: draggedInst.instanceId,
+          customGroup: nextGroup,
+        });
+      }
+      setCardOrder((prev) => {
+        const allIds = myPermanents.map((p) => p.instanceId);
+        const merged = [...prev.filter((id) => allIds.includes(id)), ...allIds.filter((id) => !prev.includes(id))];
+        const withoutDragged = merged.filter((id) => id !== draggedInst.instanceId);
+        const targetIdx = withoutDragged.indexOf(targetInst.instanceId);
+        if (targetIdx === -1) return [...withoutDragged, draggedInst.instanceId];
+        withoutDragged.splice(targetIdx, 0, draggedInst.instanceId);
+        return withoutDragged;
+      });
+    }
+  };
+
+  const makeTrayDropHandlers = (
+    trayKey: string,
+    target: { kind: 'zone'; zone: BoardZoneTarget } | { kind: 'custom'; groupName: string } | { kind: 'new_group' },
+  ) => ({
+    onDragOver: (e: React.DragEvent) => {
+      const payload = activeDrag ?? getActiveCardDrag();
+      if (!payload) return;
+      e.preventDefault();
+      if (payload.source === 'battlefield') {
+        e.stopPropagation();
+        setDragOverTray(trayKey);
+      }
+    },
+    onDragLeave: (e: React.DragEvent) => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+        setDragOverTray((prev) => (prev === trayKey ? null : prev));
+      }
+    },
+    onDrop: (e: React.DragEvent) => {
+      setDragOverTray(null);
+      setDragOverField(false);
+      const payload = decodeCardDrag(e);
+      if (!payload) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (payload.source === 'hand' || payload.source === 'command') {
+        onDropCardToCast?.(payload);
+        clearCardDrag();
+        onCardDragChange?.(null);
+        return;
+      }
+
+      if (payload.source === 'battlefield') {
+        const inst = gameState.cards[payload.instanceId];
+        if (!inst || inst.controllerId !== myPlayerId) return;
+        let nextGroup: string | null = null;
+        if (target.kind === 'zone') {
+          nextGroup = computeCustomGroupForZoneDrop(inst, target.zone);
+        } else if (target.kind === 'custom') {
+          nextGroup = target.groupName;
+        } else {
+          const existingNames = new Set(grouped.customGroups.map(([name]) => name));
+          let idx = 1;
+          while (existingNames.has(`Group ${idx}`)) idx += 1;
+          nextGroup = `Group ${idx}`;
+        }
+        onDispatchAction({
+          type: 'SET_CUSTOM_GROUP',
+          playerId: myPlayerId,
+          instanceId: inst.instanceId,
+          customGroup: nextGroup,
+        });
+        clearCardDrag();
+        onCardDragChange?.(null);
+      }
+    },
+  });
+
   const renderCard = (inst: CardInstance, cardSize: 'sm' | 'md' = 'md') => {
     const defenderId = draftAttackers[inst.instanceId];
     const defenderName = defenderId
@@ -315,6 +446,9 @@ export function YourBattlefield({
         isActiveBlocker={isActiveBlocker}
         isTargetable={isCardTargetable(inst)}
         isTargeted={isCardTargeted(inst.instanceId)}
+        draggableCard
+        onCardDragChange={onCardDragChange}
+        onDropOnCard={handleDropOnCard}
         onInspectHover={onInspectHover}
         onInspectPin={onInspectPin}
         onPrimaryAction={handleOwnPermanentClick}
@@ -340,17 +474,56 @@ export function YourBattlefield({
   return (
     <section
       aria-label="Your Battlefield"
-      className="flex-1 min-h-0 flex flex-col overflow-hidden"
+      className={`relative flex-1 min-h-0 flex flex-col overflow-hidden transition-shadow ${
+        dragOverField && isDraggingToCast ? 'ring-2 ring-inset ring-emerald-400/75' : ''
+      }`}
       style={playmatStyle}
       data-playmat-tint={playmatTint}
+      onDragOver={(e) => {
+        const payload = activeDrag ?? getActiveCardDrag();
+        if (payload && (payload.source === 'hand' || payload.source === 'command')) {
+          e.preventDefault();
+          setDragOverField(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setDragOverField(false);
+        }
+      }}
+      onDrop={(e) => {
+        setDragOverField(false);
+        setDragOverTray(null);
+        const payload = decodeCardDrag(e);
+        if (!payload) return;
+        if (payload.source === 'hand' || payload.source === 'command') {
+          e.preventDefault();
+          onDropCardToCast?.(payload);
+          clearCardDrag();
+          onCardDragChange?.(null);
+        }
+      }}
     >
+      {/* Visual Drop-to-Cast Banner while dragging from Hand or Command Zone */}
+      {isDraggingToCast && activeDrag && (
+        <div
+          className="pointer-events-none absolute top-11 left-1/2 -translate-x-1/2 z-30 rounded-full px-4 py-1 text-xs font-semibold shadow-xl border"
+          style={{
+            backgroundColor: dragOverField ? 'rgba(6, 78, 59, 0.94)' : 'rgba(17, 24, 39, 0.92)',
+            borderColor: dragOverField ? 'rgba(52, 211, 153, 0.85)' : 'rgba(96, 165, 250, 0.6)',
+            color: dragOverField ? '#d1fae5' : '#dbeafe',
+          }}
+        >
+          Drop on Battlefield to {activeDrag.isLand ? 'Play Land' : 'Cast'}: {activeDrag.cardName}
+        </div>
+      )}
       {/* Your Seat HUD Bar */}
       {myPlayer && (
         <div
           className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b shrink-0"
           style={{
-            backgroundColor: 'rgba(17, 20, 27, 0.72)',
-            borderColor: 'rgba(255, 255, 255, 0.06)',
+            backgroundColor: 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.72))',
+            borderColor: 'var(--border-subtle)',
           }}
         >
           <div className="flex items-center gap-3 flex-wrap">
@@ -876,17 +1049,22 @@ export function YourBattlefield({
         <div className="min-h-full flex flex-col lg:flex-row gap-2">
           {/* LEFT FLANK: Dedicated Artifacts & Enchantments Trays (+ Planeswalkers & Custom Groups) */}
           <div className="lg:w-[196px] xl:w-[218px] shrink-0 flex flex-col gap-2">
-            {/* Custom Groups (when player tags permanents via SET_CUSTOM_GROUP) */}
+            {/* Custom Groups (when player tags or drops permanents into custom groups) */}
             {grouped.customGroups.map(([groupName, cards]) => {
               const key = `custom:${groupName}`;
               const collapsed = Boolean(collapsedZones[key]);
+              const isOver = dragOverTray === key;
               return (
                 <div
                   key={key}
-                  className="rounded-[var(--radius-md)] p-2 space-y-2 border"
+                  {...makeTrayDropHandlers(key, { kind: 'custom', groupName })}
+                  data-drop-tray={key}
+                  className={`rounded-[var(--radius-md)] p-2 space-y-2 border transition-all ${
+                    isOver ? 'ring-2 ring-sky-400/80' : ''
+                  }`}
                   style={{
-                    backgroundColor: 'rgba(59, 130, 246, 0.06)',
-                    borderColor: 'rgba(59, 130, 246, 0.24)',
+                    backgroundColor: isOver ? 'rgba(59, 130, 246, 0.16)' : 'rgba(59, 130, 246, 0.06)',
+                    borderColor: isOver ? 'rgba(96, 165, 250, 0.85)' : 'rgba(59, 130, 246, 0.24)',
                   }}
                 >
                   <button
@@ -909,8 +1087,28 @@ export function YourBattlefield({
               );
             })}
 
+            {/* Drop target to spin up a new Custom Group while dragging any battlefield permanent */}
+            {isDraggingBoardCard && (
+              <div
+                {...makeTrayDropHandlers('new_group', { kind: 'new_group' })}
+                data-drop-tray="new_group"
+                className={`rounded-[var(--radius-md)] p-2 border border-dashed text-center text-[10px] font-semibold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
+                  dragOverTray === 'new_group' ? 'ring-2 ring-sky-400 bg-sky-500/20 text-sky-200' : 'text-sky-300/80 bg-sky-500/5 border-sky-400/40'
+                }`}
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                Drop for New Group
+              </div>
+            )}
+
             {/* Dedicated Artifacts Tray */}
-            <div className="rounded-[var(--radius-md)] p-1.5 mtg-zone-tray space-y-1">
+            <div
+              {...makeTrayDropHandlers('artifacts', { kind: 'zone', zone: 'artifacts' })}
+              data-drop-tray="artifacts"
+              className={`rounded-[var(--radius-md)] p-1.5 mtg-zone-tray space-y-1 transition-all ${
+                dragOverTray === 'artifacts' ? 'ring-2 ring-sky-400/80 bg-sky-500/15' : ''
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => toggleZone('artifacts')}
@@ -924,7 +1122,7 @@ export function YourBattlefield({
               {!collapsedZones.artifacts &&
                 (grouped.artifacts.length === 0 ? (
                   <div className="py-1 text-[10px] text-center" style={{ color: 'var(--text-muted)' }}>
-                    No artifacts
+                    {isDraggingBoardCard ? 'Drop card here' : 'No artifacts'}
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-1.5 items-center">
@@ -934,7 +1132,13 @@ export function YourBattlefield({
             </div>
 
             {/* Dedicated Enchantments Tray */}
-            <div className="rounded-[var(--radius-md)] p-1.5 mtg-zone-tray space-y-1">
+            <div
+              {...makeTrayDropHandlers('enchantments', { kind: 'zone', zone: 'enchantments' })}
+              data-drop-tray="enchantments"
+              className={`rounded-[var(--radius-md)] p-1.5 mtg-zone-tray space-y-1 transition-all ${
+                dragOverTray === 'enchantments' ? 'ring-2 ring-sky-400/80 bg-sky-500/15' : ''
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => toggleZone('enchantments')}
@@ -948,7 +1152,7 @@ export function YourBattlefield({
               {!collapsedZones.enchantments &&
                 (grouped.enchantments.length === 0 ? (
                   <div className="py-1 text-[10px] text-center" style={{ color: 'var(--text-muted)' }}>
-                    No enchantments
+                    {isDraggingBoardCard ? 'Drop card here' : 'No enchantments'}
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-1.5 items-center">
@@ -958,14 +1162,26 @@ export function YourBattlefield({
             </div>
 
             {/* Planeswalkers & Other Permanents */}
-            {grouped.other.length > 0 && (
-              <div className="rounded-[var(--radius-md)] p-2 mtg-zone-tray space-y-1.5">
+            {(grouped.other.length > 0 || isDraggingBoardCard) && (
+              <div
+                {...makeTrayDropHandlers('other', { kind: 'zone', zone: 'other' })}
+                data-drop-tray="other"
+                className={`rounded-[var(--radius-md)] p-2 mtg-zone-tray space-y-1.5 transition-all ${
+                  dragOverTray === 'other' ? 'ring-2 ring-sky-400/80 bg-sky-500/15' : ''
+                }`}
+              >
                 <span className="text-[10px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-secondary)' }}>
                   Planeswalkers &amp; Other ({grouped.other.length})
                 </span>
-                <div className="flex flex-wrap gap-2 items-center">
-                  {grouped.other.map((c) => renderCard(c, 'sm'))}
-                </div>
+                {grouped.other.length === 0 ? (
+                  <div className="py-1 text-[10px] text-center" style={{ color: 'var(--text-muted)' }}>
+                    Drop card here
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-2 items-center">
+                    {grouped.other.map((c) => renderCard(c, 'sm'))}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -973,7 +1189,13 @@ export function YourBattlefield({
           {/* CENTER ARENA: Creatures Frontline (ABOVE) + Lands Backline (BELOW) */}
           <div className="flex-1 min-w-0 flex flex-col justify-between gap-2">
             {/* CREATURES FRONTLINE */}
-            <div className="rounded-[var(--radius-md)] p-2 mtg-zone-tray flex-1 flex flex-col gap-1.5">
+            <div
+              {...makeTrayDropHandlers('creatures', { kind: 'zone', zone: 'creatures' })}
+              data-drop-tray="creatures"
+              className={`rounded-[var(--radius-md)] p-2 mtg-zone-tray flex-1 flex flex-col gap-1.5 transition-all ${
+                dragOverTray === 'creatures' ? 'ring-2 ring-sky-400/80 bg-sky-500/15' : ''
+              }`}
+            >
               <div className="flex items-center justify-between">
                 <button
                   type="button"
@@ -999,7 +1221,9 @@ export function YourBattlefield({
                     style={{ borderColor: 'rgba(255,255,255,0.06)', color: 'var(--text-muted)' }}
                   >
                     <Layers className="w-4 h-4 mb-0.5 opacity-40" />
-                    <span className="text-[11px]">Creatures frontline</span>
+                    <span className="text-[11px]">
+                      {isDraggingBoardCard ? 'Drop permanent into Creatures' : 'Creatures frontline — drag or click cards from hand to cast'}
+                    </span>
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-2.5 items-center py-0.5">
@@ -1009,7 +1233,13 @@ export function YourBattlefield({
             </div>
 
             {/* LANDS BACKLINE (BELOW CREATURES) */}
-            <div className="rounded-[var(--radius-md)] p-2 mtg-zone-tray flex flex-col gap-1.5">
+            <div
+              {...makeTrayDropHandlers('lands', { kind: 'zone', zone: 'lands' })}
+              data-drop-tray="lands"
+              className={`rounded-[var(--radius-md)] p-2 mtg-zone-tray flex flex-col gap-1.5 transition-all ${
+                dragOverTray === 'lands' ? 'ring-2 ring-sky-400/80 bg-sky-500/15' : ''
+              }`}
+            >
               <div className="flex items-center justify-between">
                 <button
                   type="button"
@@ -1028,7 +1258,7 @@ export function YourBattlefield({
               {!collapsedZones.lands &&
                 (grouped.totalLands === 0 ? (
                   <div className="py-1.5 text-center text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                    Play lands from your hand below
+                    {isDraggingBoardCard ? 'Drop permanent into Lands' : 'Drag or click lands from your hand below to play'}
                   </div>
                 ) : (
                   <div className="flex flex-wrap gap-2 items-center py-0.5">
@@ -1041,6 +1271,7 @@ export function YourBattlefield({
                         cardStyle={cardStyle}
                         size="sm"
                         isTargetable={stack.some((s) => isCardTargetable(s))}
+                        onCardDragChange={onCardDragChange}
                         onInspectHover={onInspectHover}
                         onInspectPin={onInspectPin}
                         onTargetInstance={onTargetCard}
@@ -1082,8 +1313,24 @@ export function YourBattlefield({
                     return (
                       <div
                         key={cmdId}
+                        draggable={inCmdZone}
+                        onDragStart={(e) => {
+                          if (!inCmdZone) return;
+                          const payload: CardDragPayload = {
+                            source: 'command',
+                            instanceId: cmdId,
+                            cardName: inst.card.name,
+                            isLand: false,
+                          };
+                          encodeCardDrag(e, payload);
+                          onCardDragChange?.(payload);
+                        }}
+                        onDragEnd={() => {
+                          clearCardDrag();
+                          onCardDragChange?.(null);
+                        }}
                         className={`w-[86px] rounded-[6px] border overflow-hidden flex flex-col transition-all ${
-                          inCmdZone ? '' : 'opacity-60'
+                          inCmdZone ? 'cursor-grab active:cursor-grabbing' : 'opacity-60'
                         }`}
                         style={{
                           backgroundColor: '#141821',
@@ -1101,13 +1348,13 @@ export function YourBattlefield({
                         >
                           {cardStyle === 'full' && fullImg ? (
                             <div className="aspect-[5/7] w-full overflow-hidden">
-                              <img src={fullImg} alt={inst.card.name} className="w-full h-full object-cover" />
+                              <img src={fullImg} alt={inst.card.name} draggable={false} className="w-full h-full object-cover" />
                             </div>
                           ) : (
                             <div>
                               <div className="h-[46px] w-full overflow-hidden bg-[#101319]">
                                 {artCrop ? (
-                                  <img src={artCrop} alt={inst.card.name} className="w-full h-full object-cover" />
+                                  <img src={artCrop} alt={inst.card.name} draggable={false} className="w-full h-full object-cover" />
                                 ) : (
                                   <div className="w-full h-full flex items-center justify-center text-[9px] px-1 text-center" style={{ color: 'var(--text-muted)' }}>
                                     {inst.card.name}

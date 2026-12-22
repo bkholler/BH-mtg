@@ -740,4 +740,246 @@ describe('GameTableView', () => {
     fireEvent.click(screen.getByRole('button', { name: /Return to Lobby \/ View Pod Stats/i }));
     expect(onExit).toHaveBeenCalledTimes(1);
   });
+
+  it('toggles the Rustic Wood Table aesthetic via TopControlBar and Display menu and persists to localStorage', () => {
+    const store = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        store.delete(key);
+      },
+      clear: () => {
+        store.clear();
+      },
+    };
+    const originalStorageDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    Object.defineProperty(window, 'localStorage', {
+      value: fakeStorage,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const { container } = render(
+        <GameTableView
+          room={buildTestRoom()}
+          gameState={buildPlayingState()}
+          myPlayerId="p1"
+          isHost
+          onDispatchAction={vi.fn()}
+          onExitGame={vi.fn()}
+        />,
+      );
+
+      const root = container.firstElementChild as HTMLElement;
+      expect(root.getAttribute('data-table-theme')).toBe('obsidian');
+
+      // Toggle via Display popover
+      fireEvent.click(screen.getByRole('button', { name: /Display/i }));
+      const displayDialog = screen.getByRole('dialog', { name: /Tabletop Display Preferences/i });
+      fireEvent.click(
+        Array.from(displayDialog.querySelectorAll('button')).find(
+          (b) => b.textContent?.trim() === 'Rustic Wood',
+        )!,
+      );
+      expect(root.getAttribute('data-table-theme')).toBe('rustic');
+
+      const stored = JSON.parse(fakeStorage.getItem('bh-mtg:table-display-prefs:v1') ?? '{}');
+      expect(stored.tableTheme).toBe('rustic');
+
+      // Toggle back to Obsidian Matte via the 1-click TopControlBar Wood button
+      fireEvent.click(screen.getByTitle(/Switch back to Obsidian Matte/i));
+      expect(root.getAttribute('data-table-theme')).toBe('obsidian');
+
+      // And toggle back to Rustic Wood via the 1-click TopControlBar Wood button
+      fireEvent.click(screen.getByTitle(/Switch to Rustic Wood Table/i));
+      expect(root.getAttribute('data-table-theme')).toBe('rustic');
+    } finally {
+      if (originalStorageDescriptor) {
+        Object.defineProperty(window, 'localStorage', originalStorageDescriptor);
+      }
+    }
+  });
+
+  it('renders a compact default Game Log and resizable RightSidebar splitters', () => {
+    render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={buildPlayingState({ stack: [] })}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const sidebar = screen.getByLabelText('Stack, Card Inspector and Game Log');
+    expect(sidebar.style.getPropertyValue('--sidebar-w')).toBe('388px');
+
+    const widthSplitter = screen.getByRole('separator', { name: /Resize sidebar width/i });
+    fireEvent.mouseDown(widthSplitter, { clientX: 800, clientY: 200 });
+    fireEvent.mouseMove(window, { clientX: 720, clientY: 200 });
+    fireEvent.mouseUp(window);
+    expect(sidebar.style.getPropertyValue('--sidebar-w')).toBe('468px');
+
+    const logSplitter = screen.getByRole('separator', { name: /Resize game log height/i });
+    const logContainer = logSplitter.nextElementSibling as HTMLElement;
+    expect(logContainer.style.height).toBe('92px');
+
+    // Drag up to make log taller
+    fireEvent.mouseDown(logSplitter, { clientX: 900, clientY: 500 });
+    fireEvent.mouseMove(window, { clientX: 900, clientY: 420 });
+    fireEvent.mouseUp(window);
+    expect(logContainer.style.height).toBe('172px');
+
+    // Cycle log size via Expand -> Hide -> Show
+    fireEvent.click(screen.getByRole('button', { name: /Expand/i }));
+    expect(logContainer.style.height).toBe('270px');
+    fireEvent.click(screen.getByRole('button', { name: /Hide/i }));
+    expect(logContainer.style.height).toBe('38px');
+    fireEvent.click(screen.getByRole('button', { name: /Show/i }));
+    expect(logContainer.style.height).toBe('104px');
+  });
+
+  it('supports drag-and-drop from Hand to Battlefield to play lands and cast spells', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const boltCard = makeCard({
+      name: 'Lightning Bolt',
+      manaCost: '{R}',
+      cmc: 1,
+      typeLine: 'Instant',
+      oracleText: 'Lightning Bolt deals 3 damage to any target.',
+      colors: ['R'],
+      colorIdentity: ['R'],
+    });
+    const baseState = buildPlayingState({ stack: [] });
+    const stateWithSpell: GameState = {
+      ...baseState,
+      players: baseState.players.map((p) =>
+        p.id === 'p1' ? { ...p, manaPool: { W: 0, U: 0, B: 0, R: 1, G: 0, C: 0 } } : p,
+      ),
+      cards: {
+        ...baseState.cards,
+        'c-hand-bolt': makeInstance('c-hand-bolt', boltCard, 'p1', 'hand', { automationTier: 'scripted' }),
+      },
+      zones: {
+        ...baseState.zones,
+        hands: {
+          ...baseState.zones.hands,
+          p1: ['c-hand-island', 'c-hand-bolt'],
+        },
+      },
+    };
+
+    const { container } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={stateWithSpell}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const mockDataTransfer = {
+      data: {} as Record<string, string>,
+      effectAllowed: 'move',
+      dropEffect: 'move',
+      setData(type: string, val: string) {
+        this.data[type] = val;
+      },
+      getData(type: string) {
+        return this.data[type] ?? '';
+      },
+    };
+
+    // 1. Drag Island from Hand onto Battlefield -> PLAY_LAND
+    const islandCard = screen.getByText('Island').closest('button')!;
+    const battlefield = screen.getByLabelText('Your Battlefield');
+    fireEvent.dragStart(islandCard, { dataTransfer: mockDataTransfer });
+    fireEvent.dragOver(battlefield, { dataTransfer: mockDataTransfer });
+    fireEvent.drop(battlefield, { dataTransfer: mockDataTransfer });
+    fireEvent.dragEnd(islandCard);
+
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'PLAY_LAND',
+      playerId: 'p1',
+      instanceId: 'c-hand-island',
+    });
+
+    // 2. Drag Lightning Bolt directly onto Aurelia Bot seat -> CAST_SPELL targeting p2!
+    const boltButton = screen.getByText('Lightning Bolt').closest('button')!;
+    const oppSeat = container.querySelector('[data-opponent-seat="p2"]') as HTMLElement;
+    fireEvent.dragStart(boltButton, { dataTransfer: mockDataTransfer });
+    fireEvent.dragOver(oppSeat, { dataTransfer: mockDataTransfer });
+    fireEvent.drop(oppSeat, { dataTransfer: mockDataTransfer });
+    fireEvent.dragEnd(boltButton);
+
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: 'c-hand-bolt',
+      fromZone: 'hand',
+      targets: [{ type: 'player', playerId: 'p2' }],
+    });
+  });
+
+  it('supports drag-and-drop reorganization of permanents between board trays', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const { container } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={buildPlayingState({ stack: [] })}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const mockDataTransfer = {
+      data: {} as Record<string, string>,
+      effectAllowed: 'move',
+      dropEffect: 'move',
+      setData(type: string, val: string) {
+        this.data[type] = val;
+      },
+      getData(type: string) {
+        return this.data[type] ?? '';
+      },
+    };
+
+    // Drag Questing Beast (Creature) into the Artifacts tray
+    const beastWrapper = container.querySelector('[data-vfx-card="c-beast"]') as HTMLElement;
+    const artifactsTray = container.querySelector('[data-drop-tray="artifacts"]') as HTMLElement;
+    fireEvent.dragStart(beastWrapper, { dataTransfer: mockDataTransfer });
+    fireEvent.dragOver(artifactsTray, { dataTransfer: mockDataTransfer });
+    fireEvent.drop(artifactsTray, { dataTransfer: mockDataTransfer });
+    fireEvent.dragEnd(beastWrapper);
+
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'SET_CUSTOM_GROUP',
+      playerId: 'p1',
+      instanceId: 'c-beast',
+      customGroup: '__zone:artifacts',
+    });
+
+    // Drag Sol Ring (currently customGroup: 'Ramp') back to its natural Artifacts tray -> clears customGroup to null
+    const solRingWrapper = container.querySelector('[data-vfx-card="c-sol-ring"]') as HTMLElement;
+    fireEvent.dragStart(solRingWrapper, { dataTransfer: mockDataTransfer });
+    fireEvent.dragOver(artifactsTray, { dataTransfer: mockDataTransfer });
+    fireEvent.drop(artifactsTray, { dataTransfer: mockDataTransfer });
+    fireEvent.dragEnd(solRingWrapper);
+
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'SET_CUSTOM_GROUP',
+      playerId: 'p1',
+      instanceId: 'c-sol-ring',
+      customGroup: null,
+    });
+  });
 });

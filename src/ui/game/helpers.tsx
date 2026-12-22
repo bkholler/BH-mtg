@@ -11,7 +11,7 @@ import type {
   Step,
   TargetRef,
 } from '@/types';
-import type { PlaymatTintMode } from './displayPrefs';
+import type { PlaymatTintMode, TableTheme } from './displayPrefs';
 
 /** Ordered visual phase rail items for the Top Control Bar. */
 export interface PhaseRailItem {
@@ -189,18 +189,29 @@ const PLAYMAT_RGB: Record<ManaColor, string> = {
 };
 
 /**
- * Computes a restrained Commander-tinted matte playmat surface style.
+ * Computes a restrained Commander-tinted playmat surface style for either the
+ * Obsidian Matte tabletop or the warm Rustic Wood Table aesthetic.
  * - 'subtle': 7% ambient radial tint derived from the seat's Commander color identity.
- * - 'matte': 0% pure dark obsidian matte charcoal.
+ * - 'matte': 0% pure obsidian charcoal or pure unadorned walnut wood grain.
  */
 export function getCommanderPlaymatStyle(
   gameState: GameState,
   playerId: string,
   tintMode: PlaymatTintMode,
+  tableTheme: TableTheme = 'obsidian',
 ): React.CSSProperties {
-  const baseBg = '#101319';
+  const isRustic = tableTheme === 'rustic';
+  const baseBg = isRustic ? 'rgba(34, 22, 14, 0.72)' : '#101319';
+  const rusticSheen =
+    'linear-gradient(180deg, rgba(232, 184, 114, 0.05) 0%, rgba(16, 9, 4, 0.14) 100%)';
+
   if (tintMode === 'matte') {
-    return { backgroundColor: baseBg };
+    return isRustic
+      ? {
+          backgroundColor: 'rgba(31, 20, 12, 0.68)',
+          backgroundImage: rusticSheen,
+        }
+      : { backgroundColor: baseBg };
   }
 
   const player = gameState.players.find((p) => p.id === playerId);
@@ -218,35 +229,37 @@ export function getCommanderPlaymatStyle(
   }
 
   const colors = Array.from(identitySet);
+  const withRusticFinish = (layers: string[]): React.CSSProperties => ({
+    backgroundColor: baseBg,
+    backgroundImage: isRustic ? [...layers, rusticSheen].join(', ') : layers.join(', '),
+  });
+
   if (colors.length === 0) {
-    return {
-      backgroundColor: baseBg,
-      backgroundImage: `radial-gradient(ellipse at 50% 35%, rgba(${PLAYMAT_RGB.C}, 0.05) 0%, transparent 72%)`,
-    };
+    return withRusticFinish([
+      `radial-gradient(ellipse at 50% 35%, rgba(${PLAYMAT_RGB.C}, ${isRustic ? 0.06 : 0.05}) 0%, transparent 72%)`,
+    ]);
   }
 
   if (colors.length === 1) {
-    return {
-      backgroundColor: baseBg,
-      backgroundImage: `radial-gradient(ellipse at 50% 35%, rgba(${PLAYMAT_RGB[colors[0]]}, 0.075) 0%, transparent 74%)`,
-    };
+    return withRusticFinish([
+      `radial-gradient(ellipse at 50% 35%, rgba(${PLAYMAT_RGB[colors[0]]}, ${isRustic ? 0.085 : 0.075}) 0%, transparent 74%)`,
+    ]);
   }
 
   const c1 = PLAYMAT_RGB[colors[0]];
   const c2 = PLAYMAT_RGB[colors[1]];
   const c3 = colors[2] ? PLAYMAT_RGB[colors[2]] : null;
   const layers = [
-    `radial-gradient(ellipse at 26% 32%, rgba(${c1}, 0.07) 0%, transparent 66%)`,
-    `radial-gradient(ellipse at 74% 38%, rgba(${c2}, 0.07) 0%, transparent 66%)`,
+    `radial-gradient(ellipse at 26% 32%, rgba(${c1}, ${isRustic ? 0.08 : 0.07}) 0%, transparent 66%)`,
+    `radial-gradient(ellipse at 74% 38%, rgba(${c2}, ${isRustic ? 0.08 : 0.07}) 0%, transparent 66%)`,
   ];
   if (c3) {
-    layers.push(`radial-gradient(ellipse at 50% 78%, rgba(${c3}, 0.06) 0%, transparent 68%)`);
+    layers.push(
+      `radial-gradient(ellipse at 50% 78%, rgba(${c3}, ${isRustic ? 0.07 : 0.06}) 0%, transparent 68%)`,
+    );
   }
 
-  return {
-    backgroundColor: baseBg,
-    backgroundImage: layers.join(', '),
-  };
+  return withRusticFinish(layers);
 }
 
 /** Returns a single mana pip visual badge for a symbol like "W", "2", "U/B", "T", "X". */

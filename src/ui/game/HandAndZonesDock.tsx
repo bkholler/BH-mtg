@@ -10,10 +10,16 @@ import {
 import type { CardInstance, GameAction, GameState } from '@/types';
 import type { CardDisplayStyle } from './displayPrefs';
 import {
+  clearCardDrag,
+  encodeCardDrag,
+  type CardDragPayload,
+} from './dragTypes';
+import {
   AutomationBadge,
   getCardAccentColor,
   getCardArtUrl,
   getCardFullImageUrl,
+  isLandType,
   MANA_COLORS,
   MANA_TEXT_COLOR,
   MANA_TOKEN_VAR,
@@ -30,6 +36,7 @@ export interface HandAndZonesDockProps {
   castableSpellIds: Set<string>;
   /** Optional contextual action hint/toast rendered right in the hand bar. */
   statusHint?: { tone: 'info' | 'warning'; text: string } | null;
+  onCardDragChange?: (payload: CardDragPayload | null) => void;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
   onClickHandCard: (instance: CardInstance) => void;
@@ -46,6 +53,7 @@ export function HandAndZonesDock({
   playableLandIds,
   castableSpellIds,
   statusHint,
+  onCardDragChange,
   onInspectHover,
   onInspectPin,
   onClickHandCard,
@@ -68,19 +76,11 @@ export function HandAndZonesDock({
   return (
     <section
       aria-label="Mana Pool and Hand"
-      className="relative z-20 border-t shrink-0"
-      style={{
-        backgroundColor: '#10131a',
-        borderColor: 'rgba(255, 255, 255, 0.08)',
-      }}
+      className="relative z-20 border-t shrink-0 mtg-hand-dock"
     >
       {/* Top thin utility bar: Mana Pool + Compact Zones (Quad) + Untap All */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b"
-        style={{
-          backgroundColor: '#141821',
-          borderColor: 'rgba(255, 255, 255, 0.06)',
-        }}
+        className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b mtg-chrome-subbar"
       >
         <div className="flex items-center gap-1.5 flex-wrap">
           <span
@@ -129,6 +129,22 @@ export function HandAndZonesDock({
                   <button
                     key={cmdId}
                     type="button"
+                    draggable={inCmd}
+                    onDragStart={(e) => {
+                      if (!inCmd) return;
+                      const payload: CardDragPayload = {
+                        source: 'command',
+                        instanceId: cmdId,
+                        cardName: inst.card.name,
+                        isLand: false,
+                      };
+                      encodeCardDrag(e, payload);
+                      onCardDragChange?.(payload);
+                    }}
+                    onDragEnd={() => {
+                      clearCardDrag();
+                      onCardDragChange?.(null);
+                    }}
                     onClick={() => (canCast ? onClickCastCommander(inst) : onInspectPin(cmdId))}
                     onMouseEnter={() => onInspectHover(cmdId)}
                     onMouseLeave={() => onInspectHover(null)}
@@ -254,10 +270,25 @@ export function HandAndZonesDock({
                 <div key={instanceId} className={`mtg-hand-slot ${overlapClass}`}>
                   <button
                     type="button"
+                    draggable
+                    onDragStart={(e) => {
+                      const payload: CardDragPayload = {
+                        source: 'hand',
+                        instanceId: inst.instanceId,
+                        cardName: inst.card.name,
+                        isLand: isLandType(inst.card.typeLine),
+                      };
+                      encodeCardDrag(e, payload);
+                      onCardDragChange?.(payload);
+                    }}
+                    onDragEnd={() => {
+                      clearCardDrag();
+                      onCardDragChange?.(null);
+                    }}
                     onClick={() => onClickHandCard(inst)}
                     onMouseEnter={() => onInspectHover(instanceId)}
                     onMouseLeave={() => onInspectHover(null)}
-                    className={`relative shrink-0 rounded-[8px] border text-left overflow-hidden mtg-hand-card cursor-pointer focus:outline-none ${
+                    className={`relative shrink-0 rounded-[8px] border text-left overflow-hidden mtg-hand-card cursor-grab active:cursor-grabbing focus:outline-none ${
                       cardStyle === 'full'
                         ? 'w-[126px] sm:w-[138px] xl:w-[152px] aspect-[5/7]'
                         : 'w-[156px] xl:w-[172px] flex flex-col'
@@ -269,12 +300,12 @@ export function HandAndZonesDock({
                           : ''
                     }`}
                     style={{
-                      backgroundColor: '#151922',
+                      backgroundColor: 'var(--mtg-card-bg, #151922)',
                       borderColor: canPlayLand
                         ? 'rgba(52, 211, 153, 0.78)'
                         : canCast
                           ? 'rgba(96, 165, 250, 0.78)'
-                          : 'rgba(255, 255, 255, 0.14)',
+                          : 'var(--border-subtle)',
                       transform: `translateY(${dropY + liftY}px) rotate(${angle.toFixed(2)}deg)`,
                     }}
                   >
@@ -284,6 +315,7 @@ export function HandAndZonesDock({
                           <img
                             src={fullImg}
                             alt={inst.card.name}
+                            draggable={false}
                             loading="lazy"
                             className="w-full h-full object-cover"
                           />
@@ -328,7 +360,7 @@ export function HandAndZonesDock({
                         </div>
                         <div className="relative h-[78px] w-full overflow-hidden bg-[#101319]">
                           {artCrop ? (
-                            <img src={artCrop} alt={inst.card.name} loading="lazy" className="w-full h-full object-cover" />
+                            <img src={artCrop} alt={inst.card.name} draggable={false} loading="lazy" className="w-full h-full object-cover" />
                           ) : (
                             <div className="w-full h-full flex items-center justify-center px-2 text-center text-[10px]" style={{ color: 'var(--text-muted)' }}>
                               {inst.card.typeLine}

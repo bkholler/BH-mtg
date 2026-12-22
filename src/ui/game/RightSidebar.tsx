@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
   ChevronUp,
   Crosshair,
   Eye,
+  GripHorizontal,
+  GripVertical,
   Layers,
   MessageSquare,
   Pin,
@@ -42,6 +44,56 @@ export interface RightSidebarProps {
 
 type LogFilter = 'all' | 'cast' | 'combat' | 'manual' | 'chat';
 
+const SIDEBAR_LAYOUT_STORAGE_KEY = 'bh-mtg:sidebar-layout';
+
+interface SidebarLayoutSizes {
+  sidebarWidth: number;
+  stackHeight: number;
+  logHeight: number;
+}
+
+const DEFAULT_SIDEBAR_SIZES: SidebarLayoutSizes = {
+  sidebarWidth: 388,
+  stackHeight: 152,
+  logHeight: 92,
+};
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+function loadSidebarSizes(): SidebarLayoutSizes {
+  try {
+    const raw = window.localStorage?.getItem(SIDEBAR_LAYOUT_STORAGE_KEY);
+    if (!raw) return DEFAULT_SIDEBAR_SIZES;
+    const parsed = JSON.parse(raw) as Partial<SidebarLayoutSizes>;
+    return {
+      sidebarWidth:
+        typeof parsed.sidebarWidth === 'number'
+          ? clamp(parsed.sidebarWidth, 290, 620)
+          : DEFAULT_SIDEBAR_SIZES.sidebarWidth,
+      stackHeight:
+        typeof parsed.stackHeight === 'number'
+          ? clamp(parsed.stackHeight, 88, 360)
+          : DEFAULT_SIDEBAR_SIZES.stackHeight,
+      logHeight:
+        typeof parsed.logHeight === 'number'
+          ? clamp(parsed.logHeight, 36, 440)
+          : DEFAULT_SIDEBAR_SIZES.logHeight,
+    };
+  } catch {
+    return DEFAULT_SIDEBAR_SIZES;
+  }
+}
+
+function saveSidebarSizes(sizes: SidebarLayoutSizes): void {
+  try {
+    window.localStorage?.setItem(SIDEBAR_LAYOUT_STORAGE_KEY, JSON.stringify(sizes));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 const LOG_CATEGORY_COLORS: Record<GameLogCategory, string> = {
   system: 'var(--text-muted)',
   turn: 'var(--text-secondary)',
@@ -71,9 +123,67 @@ export function RightSidebar({
   onDispatchAction,
 }: RightSidebarProps): React.JSX.Element {
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
-  const [logExpanded, setLogExpanded] = useState(false);
+  const [sizes, setSizes] = useState<SidebarLayoutSizes>(() => loadSidebarSizes());
+  const [resizingAxis, setResizingAxis] = useState<'width' | 'stack' | 'log' | null>(null);
   const [chatInput, setChatInput] = useState('');
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const sizesRef = useRef(sizes);
+  sizesRef.current = sizes;
+
+  const isLogCollapsed = sizes.logHeight <= 44;
+  const isLogExpanded = sizes.logHeight >= 220;
+
+  const updateSizes = useCallback((updater: (prev: SidebarLayoutSizes) => SidebarLayoutSizes) => {
+    setSizes((prev) => {
+      const next = updater(prev);
+      saveSidebarSizes(next);
+      return next;
+    });
+  }, []);
+
+  const startResize = useCallback(
+    (axis: 'width' | 'stack' | 'log', e: React.MouseEvent) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const startSizes = sizesRef.current;
+      setResizingAxis(axis);
+
+      const handleMouseMove = (moveEvent: MouseEvent) => {
+        if (axis === 'width') {
+          const deltaX = startX - moveEvent.clientX;
+          const nextWidth = clamp(startSizes.sidebarWidth + deltaX, 290, 620);
+          setSizes((prev) => ({ ...prev, sidebarWidth: nextWidth }));
+        } else if (axis === 'stack') {
+          const deltaY = moveEvent.clientY - startY;
+          const nextStack = clamp(startSizes.stackHeight + deltaY, 88, 360);
+          setSizes((prev) => ({ ...prev, stackHeight: nextStack }));
+        } else {
+          const deltaY = startY - moveEvent.clientY;
+          const nextLog = clamp(startSizes.logHeight + deltaY, 36, 440);
+          setSizes((prev) => ({ ...prev, logHeight: nextLog }));
+        }
+      };
+
+      const handleMouseUp = () => {
+        setResizingAxis(null);
+        saveSidebarSizes(sizesRef.current);
+        window.removeEventListener('mousemove', handleMouseMove);
+        window.removeEventListener('mouseup', handleMouseUp);
+      };
+
+      window.addEventListener('mousemove', handleMouseMove);
+      window.addEventListener('mouseup', handleMouseUp);
+    },
+    [],
+  );
+
+  const cycleLogHeight = () => {
+    updateSizes((prev) => ({
+      ...prev,
+      logHeight: prev.logHeight <= 44 ? 104 : prev.logHeight < 220 ? 270 : 38,
+    }));
+  };
 
   // Stack rendered LIFO (top of stack first!)
   const lifoStack = useMemo(() => [...gameState.stack].reverse(), [gameState.stack]);
@@ -124,13 +234,31 @@ export function RightSidebar({
   return (
     <aside
       aria-label="Stack, Card Inspector and Game Log"
-      className="w-full lg:w-[376px] xl:w-[420px] shrink-0 border-l flex flex-col min-h-0 overflow-hidden"
-      style={{
-        backgroundColor: 'var(--bg-surface)',
-        borderColor: 'var(--border-subtle)',
-      }}
+      className={`relative w-full mtg-right-sidebar shrink-0 border-l flex flex-col min-h-0 overflow-hidden ${
+        resizingAxis ? 'select-none' : ''
+      }`}
+      style={
+        {
+          '--sidebar-w': `${sizes.sidebarWidth}px`,
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-subtle)',
+        } as React.CSSProperties
+      }
     >
-      {/* 1. LIFO STACK PANEL (Compact 1-line bar when empty; expands immediately when spells hit the stack) */}
+      {/* Draggable Left-Edge Sidebar Width Splitter */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize sidebar width"
+        title="Drag left or right to resize Inspector sidebar (double-click to reset)"
+        onMouseDown={(e) => startResize('width', e)}
+        onDoubleClick={() => updateSizes((prev) => ({ ...prev, sidebarWidth: DEFAULT_SIDEBAR_SIZES.sidebarWidth }))}
+        className="hidden lg:flex items-center justify-center absolute inset-y-0 left-0 w-2 -ml-1 z-30 cursor-col-resize group hover:bg-amber-400/25 transition-colors"
+      >
+        <GripVertical className="w-2.5 h-4 opacity-0 group-hover:opacity-90 transition-opacity text-amber-200" />
+      </div>
+
+      {/* 1. LIFO STACK PANEL (Compact 1-line bar when empty; resizable when spells hit the stack) */}
       <div
         className="border-b flex flex-col shrink-0"
         style={{ borderColor: 'var(--border-subtle)' }}
@@ -179,7 +307,10 @@ export function RightSidebar({
         </div>
 
         {lifoStack.length > 0 && (
-        <div className="max-h-[185px] overflow-y-auto p-2 space-y-1.5">
+        <div
+          className="overflow-y-auto p-2 space-y-1.5"
+          style={{ height: `${sizes.stackHeight}px` }}
+        >
           {lifoStack.map((item, idx) => {
               const isTop = idx === 0;
               const chainNumber = lifoStack.length - idx;
@@ -341,10 +472,24 @@ export function RightSidebar({
         )}
       </div>
 
-      {/* 2. HERO CARD INSPECTOR PANEL (Dominant readable card zoom & full Oracle text) */}
+      {/* Draggable Stack <-> Inspector Horizontal Resize Handle */}
+      {lifoStack.length > 0 && (
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize stack height"
+          title="Drag up or down to resize Stack panel (double-click to reset)"
+          onMouseDown={(e) => startResize('stack', e)}
+          onDoubleClick={() => updateSizes((prev) => ({ ...prev, stackHeight: DEFAULT_SIDEBAR_SIZES.stackHeight }))}
+          className="h-2 shrink-0 flex items-center justify-center cursor-row-resize hover:bg-amber-400/20 transition-colors border-b mtg-sidebar-splitter"
+        >
+          <GripHorizontal className="w-4 h-2.5 opacity-65" style={{ color: 'var(--text-muted)' }} />
+        </div>
+      )}
+
+      {/* 2. HERO CARD INSPECTOR PANEL (Dominant resizable card zoom & full Oracle text) */}
       <div
-        className={`border-b flex flex-col min-h-0 overflow-hidden ${logExpanded ? 'max-h-[300px] shrink-0' : 'flex-1'}`}
-        style={{ borderColor: 'var(--border-subtle)' }}
+        className="flex-1 min-h-[140px] flex flex-col overflow-hidden"
       >
         <div
           className="flex items-center justify-between px-3 py-1.5 border-b shrink-0"
@@ -384,7 +529,7 @@ export function RightSidebar({
             </div>
           ) : (
             <div className="space-y-3">
-              {/* Large, Crystal-Clear Full Scryfall Card Preview */}
+              {/* Large, Crystal-Clear Full Scryfall Card Preview (scales up cleanly as sidebar widens) */}
               {(() => {
                 const fullImg = getCardFullImageUrl(
                   inspectedInstance.card,
@@ -395,7 +540,8 @@ export function RightSidebar({
                     <img
                       src={fullImg}
                       alt={inspectedInstance.card.name}
-                      className="w-[232px] xl:w-[264px] max-w-full rounded-[10px] border shadow-xl object-contain"
+                      draggable={false}
+                      className="w-full max-w-[310px] rounded-[10px] border shadow-xl object-contain"
                       style={{ borderColor: 'rgba(255, 255, 255, 0.14)' }}
                     />
                   </div>
@@ -480,37 +626,55 @@ export function RightSidebar({
         </div>
       </div>
 
-      {/* 3. COMPACT COLLAPSIBLE GAME LOG + TABLE CHAT PANEL */}
+      {/* Draggable Inspector <-> Game Log Horizontal Resize Handle */}
       <div
-        className={`flex flex-col overflow-hidden ${
-          logExpanded ? 'flex-1 min-h-[200px]' : 'h-[156px] shrink-0'
-        }`}
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize game log height"
+        title="Drag up or down to resize Game Log (double-click to reset)"
+        onMouseDown={(e) => startResize('log', e)}
+        onDoubleClick={() => updateSizes((prev) => ({ ...prev, logHeight: DEFAULT_SIDEBAR_SIZES.logHeight }))}
+        className="h-2 shrink-0 flex items-center justify-center cursor-row-resize hover:bg-amber-400/20 transition-colors border-y mtg-sidebar-splitter"
+      >
+        <GripHorizontal className="w-4 h-2.5 opacity-65" style={{ color: 'var(--text-muted)' }} />
+      </div>
+
+      {/* 3. ULTRA-COMPACT RESIZABLE GAME LOG + TABLE CHAT PANEL */}
+      <div
+        className="flex flex-col overflow-hidden shrink-0"
+        style={{ height: `${sizes.logHeight}px` }}
       >
         <div
-          className="flex items-center justify-between gap-1 px-3 py-1.5 border-b shrink-0"
+          className="flex items-center justify-between gap-1 px-2.5 py-1 border-b shrink-0"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
           }}
         >
           <div className="flex items-center gap-1.5">
-            <MessageSquare className="w-3.5 h-3.5" style={{ color: 'var(--text-secondary)' }} />
-            <h2 className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--text-primary)' }}>
-              Game Log
+            <MessageSquare className="w-3 h-3" style={{ color: 'var(--text-secondary)' }} />
+            <h2 className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: 'var(--text-primary)' }}>
+              Log
             </h2>
             <button
               type="button"
-              onClick={() => setLogExpanded((prev) => !prev)}
+              onClick={cycleLogHeight}
               className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 color: 'var(--text-secondary)',
                 border: '1px solid var(--border-subtle)',
               }}
-              title={logExpanded ? 'Compact Game Log to give Card Inspector more room' : 'Expand Game Log'}
+              title="Cycle Game Log size (Hidden / Compact / Expanded) or drag the divider bar"
             >
-              {logExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
-              {logExpanded ? 'Compact' : 'Expand'}
+              {isLogCollapsed ? (
+                <ChevronUp className="w-3 h-3" />
+              ) : isLogExpanded ? (
+                <ChevronDown className="w-3 h-3" />
+              ) : (
+                <ChevronUp className="w-3 h-3" />
+              )}
+              {isLogCollapsed ? 'Show' : isLogExpanded ? 'Hide' : 'Expand'}
             </button>
           </div>
           <div className="flex items-center gap-1">

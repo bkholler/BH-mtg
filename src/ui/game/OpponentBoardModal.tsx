@@ -13,7 +13,7 @@ import { getPlayerBoardPower } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
 import type { CardInstance, GameAction, GameState } from '@/types';
 import { BattlefieldCard } from './BattlefieldCard';
-import type { CardDisplayStyle, PlaymatTintMode } from './displayPrefs';
+import type { CardDisplayStyle, PlaymatTintMode, TableTheme } from './displayPrefs';
 import {
   getCardFullImageUrl,
   getCommanderPlaymatStyle,
@@ -27,6 +27,7 @@ export interface OpponentBoardModalProps {
   myPlayerId: string;
   cardStyle: CardDisplayStyle;
   playmatTint: PlaymatTintMode;
+  tableTheme?: TableTheme;
   vfxCardPulses: Record<string, CardVfxPulse>;
   animationsEnabled: boolean;
   isCardTargetable: (instance: CardInstance) => boolean;
@@ -46,6 +47,7 @@ export function OpponentBoardModal({
   myPlayerId,
   cardStyle,
   playmatTint,
+  tableTheme = 'obsidian',
   vfxCardPulses,
   animationsEnabled,
   isCardTargetable,
@@ -107,7 +109,7 @@ export function OpponentBoardModal({
   const handCount = gameState.zones.hands[opp.id]?.length ?? 0;
   const libCount = gameState.zones.libraries[opp.id]?.length ?? 0;
   const cmdZoneIds = gameState.zones.command[opp.id] ?? [];
-  const playmatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint);
+  const playmatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint, tableTheme);
   const untappedLands = grouped.lands.filter((l) => !l.tapped).length;
 
   const renderPerm = (inst: CardInstance) => {

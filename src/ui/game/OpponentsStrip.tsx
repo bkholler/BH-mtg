@@ -14,9 +14,15 @@ import {
 } from 'lucide-react';
 import { getPlayerBoardPower } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
-import type { CardInstance, GameAction, GameState, PlayerState } from '@/types';
+import type { CardInstance, GameAction, GameState, PlayerState, TargetRef } from '@/types';
 import { BattlefieldCard, StackedLandTile } from './BattlefieldCard';
-import type { CardDisplayStyle, PlaymatTintMode } from './displayPrefs';
+import type { CardDisplayStyle, PlaymatTintMode, TableTheme } from './displayPrefs';
+import {
+  clearCardDrag,
+  decodeCardDrag,
+  getActiveCardDrag,
+  type CardDragPayload,
+} from './dragTypes';
 import {
   formatEliminationReason,
   getCommanderPlaymatStyle,
@@ -29,6 +35,7 @@ export interface OpponentsStripProps {
   myPlayerId: string;
   cardStyle: CardDisplayStyle;
   playmatTint: PlaymatTintMode;
+  tableTheme?: TableTheme;
   vfxCardPulses: Record<string, CardVfxPulse>;
   playerLifeDeltas: Record<string, { delta: number; id: string }>;
   animationsEnabled: boolean;
@@ -44,6 +51,8 @@ export interface OpponentsStripProps {
   isCardTargetable: (instance: CardInstance) => boolean;
   isCardTargeted: (instanceId: string) => boolean;
   onTargetCard: (instance: CardInstance) => void;
+  activeDrag?: CardDragPayload | null;
+  onDropCardToCast?: (payload: CardDragPayload, targetRef?: TargetRef) => void;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
@@ -59,6 +68,7 @@ export function OpponentsStrip({
   myPlayerId,
   cardStyle,
   playmatTint,
+  tableTheme = 'obsidian',
   vfxCardPulses,
   playerLifeDeltas,
   animationsEnabled,
@@ -74,14 +84,20 @@ export function OpponentsStrip({
   isCardTargetable,
   isCardTargeted,
   onTargetCard,
+  activeDrag,
+  onDropCardToCast,
   onInspectHover,
   onInspectPin,
   onOpenZoneViewer,
   onDispatchAction,
 }: OpponentsStripProps): React.JSX.Element {
   const [hoveredOpponentId, setHoveredOpponentId] = useState<string | null>(null);
+  const [dragOverOppId, setDragOverOppId] = useState<string | null>(null);
   const enterTimerRef = useRef<number | null>(null);
   const leaveTimerRef = useRef<number | null>(null);
+  const isDraggingCastable = Boolean(
+    activeDrag && (activeDrag.source === 'hand' || activeDrag.source === 'command'),
+  );
 
   const clearTimers = useCallback(() => {
     if (enterTimerRef.current !== null) {
@@ -159,10 +175,8 @@ export function OpponentsStrip({
   if (opponents.length === 0) {
     return (
       <div
-        className="flex items-center justify-between px-4 py-2 border-b text-xs shrink-0"
+        className="flex items-center justify-between px-4 py-2 border-b text-xs shrink-0 mtg-chrome-subbar"
         style={{
-          backgroundColor: 'rgba(17, 20, 27, 0.9)',
-          borderColor: 'rgba(255, 255, 255, 0.06)',
           color: 'var(--text-secondary)',
         }}
       >
@@ -263,7 +277,7 @@ export function OpponentsStrip({
       borderColor = 'rgba(59, 130, 246, 0.45)';
     }
 
-    const playmatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint);
+    const playmatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint, tableTheme);
 
     const handleHeaderAction = () => {
       if (targetable) {
@@ -272,6 +286,12 @@ export function OpponentsStrip({
         onSelectDefender(opp.id);
       } else {
         onToggleExpandOpponent(opp.id);
+      }
+    };
+
+    const handleDropOnOppCard = (payload: CardDragPayload, targetInstance: CardInstance) => {
+      if ((payload.source === 'hand' || payload.source === 'command') && onDropCardToCast) {
+        onDropCardToCast(payload, { type: 'card', instanceId: targetInstance.instanceId });
       }
     };
 
@@ -292,6 +312,7 @@ export function OpponentsStrip({
           isActiveBlocker={gameState.combat.blockers.some((b) => b.blockerId === perm.instanceId)}
           isTargetable={canTarget}
           isTargeted={isCardTargeted(perm.instanceId)}
+          onDropOnCard={onDropCardToCast ? handleDropOnOppCard : undefined}
           onInspectHover={onInspectHover}
           onInspectPin={onInspectPin}
           onPrimaryAction={canTarget ? onTargetCard : undefined}
@@ -300,18 +321,42 @@ export function OpponentsStrip({
       );
     };
 
+    const isDragOverSeat = dragOverOppId === opp.id;
+
     return (
       <div
         key={opp.id}
         data-opponent-seat={opp.id}
         onMouseEnter={() => handleSeatPointerEnter(opp.id)}
         onMouseLeave={handleCorridorPointerLeave}
+        onDragOver={(e) => {
+          const drag = activeDrag ?? getActiveCardDrag();
+          if (!onDropCardToCast || !drag || (drag.source !== 'hand' && drag.source !== 'command')) {
+            return;
+          }
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          setDragOverOppId(opp.id);
+        }}
+        onDragLeave={() => {
+          setDragOverOppId((prev) => (prev === opp.id ? null : prev));
+        }}
+        onDrop={(e) => {
+          setDragOverOppId(null);
+          if (!onDropCardToCast) return;
+          const payload = decodeCardDrag(e);
+          if (!payload || (payload.source !== 'hand' && payload.source !== 'command')) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onDropCardToCast(payload, { type: 'player', playerId: opp.id });
+          clearCardDrag();
+        }}
         className={`relative flex flex-col rounded-[var(--radius-md)] border overflow-hidden transition-all ${
           opp.eliminated ? 'opacity-55' : ''
-        }`}
+        } ${isDragOverSeat ? 'ring-2 ring-amber-400' : isDraggingCastable ? 'ring-1 ring-white/10' : ''}`}
         style={{
           ...playmatStyle,
-          borderColor,
+          borderColor: isDragOverSeat ? 'var(--status-warning)' : borderColor,
           boxShadow,
         }}
         data-playmat-tint={playmatTint}
@@ -337,8 +382,8 @@ export function OpponentsStrip({
         <div
           className="flex items-center justify-between gap-1.5 px-2 py-1.5 border-b cursor-pointer"
           style={{
-            borderColor: 'rgba(255, 255, 255, 0.06)',
-            backgroundColor: isActive ? 'rgba(59, 130, 246, 0.1)' : 'rgba(17, 20, 27, 0.65)',
+            borderColor: 'var(--border-subtle)',
+            backgroundColor: isActive ? 'rgba(59, 130, 246, 0.14)' : 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.65))',
           }}
           onClick={handleHeaderAction}
         >
@@ -663,7 +708,7 @@ export function OpponentsStrip({
         const gyCount = gameState.zones.graveyards[opp.id]?.length ?? 0;
         const exileCount = gameState.zones.exile.filter((id) => gameState.cards[id]?.ownerId === opp.id).length;
         const cmdZoneIds = gameState.zones.command[opp.id] ?? [];
-        const focusPlaymatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint);
+        const focusPlaymatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint, tableTheme);
 
         const renderFocusedCard = (perm: CardInstance) => {
           const canTarget = isCardTargetable(perm);
@@ -682,6 +727,15 @@ export function OpponentsStrip({
               isActiveBlocker={gameState.combat.blockers.some((b) => b.blockerId === perm.instanceId)}
               isTargetable={canTarget}
               isTargeted={isCardTargeted(perm.instanceId)}
+              onDropOnCard={
+                onDropCardToCast
+                  ? (payload, targetInst) => {
+                      if (payload.source === 'hand' || payload.source === 'command') {
+                        onDropCardToCast(payload, { type: 'card', instanceId: targetInst.instanceId });
+                      }
+                    }
+                  : undefined
+              }
               onInspectHover={onInspectHover}
               onInspectPin={onInspectPin}
               onPrimaryAction={canTarget ? onTargetCard : undefined}
@@ -706,8 +760,8 @@ export function OpponentsStrip({
             <div
               className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b"
               style={{
-                backgroundColor: 'rgba(14, 17, 24, 0.94)',
-                borderColor: 'rgba(255, 255, 255, 0.08)',
+                backgroundColor: 'var(--mtg-focus-header-bg, rgba(14, 17, 24, 0.94))',
+                borderColor: 'var(--border-subtle)',
               }}
             >
               <div className="flex items-center gap-2.5 flex-wrap text-xs">

@@ -4,6 +4,7 @@ export type CardDisplayStyle = 'full' | 'arena';
 export type TableLayoutMode = 'focus' | 'quad';
 export type TablePerspectiveMode = 'tilt3d' | 'flat2d';
 export type PlaymatTintMode = 'subtle' | 'matte';
+export type TableTheme = 'obsidian' | 'rustic';
 
 /** The 3 first-class 1-click tabletop view presets in the top HUD. */
 export type TableViewPreset = 'focus3d' | 'quad2d' | 'quad3d';
@@ -13,6 +14,7 @@ export interface TableDisplayPrefs {
   layout: TableLayoutMode;
   perspective: TablePerspectiveMode;
   playmatTint: PlaymatTintMode;
+  tableTheme: TableTheme;
   animations: boolean;
 }
 
@@ -21,6 +23,7 @@ export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
   layout: 'focus',
   perspective: 'tilt3d',
   playmatTint: 'subtle',
+  tableTheme: 'obsidian',
   animations: true,
 };
 
@@ -58,6 +61,7 @@ function readStoredPrefs(): TableDisplayPrefs {
       layout: parsed.layout === 'quad' ? 'quad' : 'focus',
       perspective: parsed.perspective === 'flat2d' ? 'flat2d' : 'tilt3d',
       playmatTint: parsed.playmatTint === 'matte' ? 'matte' : 'subtle',
+      tableTheme: parsed.tableTheme === 'rustic' ? 'rustic' : 'obsidian',
       animations: typeof parsed.animations === 'boolean' ? parsed.animations : true,
     };
   } catch {

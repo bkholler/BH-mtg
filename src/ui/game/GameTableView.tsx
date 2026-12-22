@@ -12,6 +12,7 @@ import type {
 } from '@/types';
 import './tabletop.css';
 import { useTableDisplayPrefs } from './displayPrefs';
+import type { CardDragPayload } from './dragTypes';
 import { HandAndZonesDock } from './HandAndZonesDock';
 import {
   inspectCastRequirements,
@@ -102,6 +103,7 @@ export function GameTableView({
   // Pre-cast targeting / X-value UI draft state
   const [pendingCast, setPendingCast] = useState<PendingCastDraft | null>(null);
   const [clickNotice, setClickNotice] = useState<string | null>(null);
+  const [activeDrag, setActiveDrag] = useState<CardDragPayload | null>(null);
 
   useEffect(() => {
     if (!clickNotice) return;
@@ -336,6 +338,60 @@ export function GameTableView({
     [castableSpellSet, explainUnplayableCard, initiateCastSpell],
   );
 
+  // Drag-and-drop cast/play handler from Hand or Command Zone onto the Battlefield (or directly onto a target!)
+  const handleDropCardToCast = useCallback(
+    (payload: CardDragPayload, directTarget?: TargetRef) => {
+      const inst = gameState.cards[payload.instanceId];
+      if (!inst) return;
+      setPinnedCardId(inst.instanceId);
+
+      if (payload.source === 'hand' && playableLandSet.has(inst.instanceId)) {
+        setClickNotice(null);
+        onDispatchAction({
+          type: 'PLAY_LAND',
+          playerId: myPlayerId,
+          instanceId: inst.instanceId,
+        });
+        return;
+      }
+
+      if ((payload.source === 'hand' || payload.source === 'command') && castableSpellSet.has(inst.instanceId)) {
+        setClickNotice(null);
+        const { targetSpec, needsX } = inspectCastRequirements(inst.card);
+        if (directTarget && targetSpec && !needsX) {
+          const targetValid =
+            (directTarget.type === 'player' && targetSpec.allowPlayers) ||
+            (directTarget.type === 'card' &&
+              Boolean(gameState.cards[directTarget.instanceId]) &&
+              matchesBattlefieldTargetSpec(gameState.cards[directTarget.instanceId], targetSpec));
+          if (targetValid) {
+            onDispatchAction({
+              type: 'CAST_SPELL',
+              playerId: myPlayerId,
+              instanceId: inst.instanceId,
+              fromZone: payload.source,
+              targets: [directTarget],
+            });
+            return;
+          }
+        }
+        initiateCastSpell(inst, payload.source);
+        return;
+      }
+
+      setClickNotice(explainUnplayableCard(inst));
+    },
+    [
+      castableSpellSet,
+      explainUnplayableCard,
+      gameState.cards,
+      initiateCastSpell,
+      myPlayerId,
+      onDispatchAction,
+      playableLandSet,
+    ],
+  );
+
   const isPlayerTargetable = useCallback(
     (playerId: string): boolean => {
       if (!pendingCast?.targetSpec?.allowPlayers) return false;
@@ -518,6 +574,7 @@ export function GameTableView({
         !prefs.animations ? 'mtg-reduced-motion' : ''
       }`}
       style={{ color: 'var(--text-primary)' }}
+      data-table-theme={prefs.tableTheme}
       data-table-perspective={prefs.perspective}
       data-table-layout={prefs.layout}
       data-card-style-pref={prefs.cardStyle}
@@ -597,6 +654,7 @@ export function GameTableView({
                   myPlayerId={myPlayerId}
                   cardStyle={prefs.cardStyle}
                   playmatTint={prefs.playmatTint}
+                  tableTheme={prefs.tableTheme}
                   vfxCardPulses={vfx.cardPulses}
                   playerLifeDeltas={vfx.playerLifeDeltas}
                   animationsEnabled={prefs.animations}
@@ -628,6 +686,9 @@ export function GameTableView({
                   isCardTargeted={isCardTargeted}
                   onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
                   onClickCastCommander={handleClickCastCommander}
+                  activeDrag={activeDrag}
+                  onCardDragChange={setActiveDrag}
+                  onDropCardToCast={handleDropCardToCast}
                   onInspectFullBoard={setFullBoardOpponentId}
                   onInspectHover={handleInspectHover}
                   onInspectPin={setPinnedCardId}
@@ -641,6 +702,7 @@ export function GameTableView({
                     myPlayerId={myPlayerId}
                     cardStyle={prefs.cardStyle}
                     playmatTint={prefs.playmatTint}
+                    tableTheme={prefs.tableTheme}
                     vfxCardPulses={vfx.cardPulses}
                     playerLifeDeltas={vfx.playerLifeDeltas}
                     animationsEnabled={prefs.animations}
@@ -658,6 +720,8 @@ export function GameTableView({
                     isCardTargetable={isCardTargetable}
                     isCardTargeted={isCardTargeted}
                     onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
+                    activeDrag={activeDrag}
+                    onDropCardToCast={handleDropCardToCast}
                     onInspectHover={handleInspectHover}
                     onInspectPin={setPinnedCardId}
                     onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
@@ -669,6 +733,7 @@ export function GameTableView({
                     myPlayerId={myPlayerId}
                     cardStyle={prefs.cardStyle}
                     playmatTint={prefs.playmatTint}
+                    tableTheme={prefs.tableTheme}
                     vfxCardPulses={vfx.cardPulses}
                     playerLifeDeltas={vfx.playerLifeDeltas}
                     animationsEnabled={prefs.animations}
@@ -710,6 +775,9 @@ export function GameTableView({
                     isCardTargeted={isCardTargeted}
                     onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
                     onClickCastCommander={handleClickCastCommander}
+                    activeDrag={activeDrag}
+                    onCardDragChange={setActiveDrag}
+                    onDropCardToCast={handleDropCardToCast}
                     onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
                     onInspectHover={handleInspectHover}
                     onInspectPin={setPinnedCardId}
@@ -745,10 +813,11 @@ export function GameTableView({
                       gameState.turnNumber <= 2
                     ? {
                         tone: 'info',
-                        text: 'Your Main Phase — click any highlighted card in your hand (or your Commander) to play it.',
+                        text: 'Your Main Phase — click or drag any highlighted card in your hand (or Commander) onto the board to play it.',
                       }
                     : null
             }
+            onCardDragChange={setActiveDrag}
             onInspectHover={handleInspectHover}
             onInspectPin={setPinnedCardId}
             onClickHandCard={handleClickHandCard}
@@ -805,6 +874,7 @@ export function GameTableView({
           myPlayerId={myPlayerId}
           cardStyle={prefs.cardStyle}
           playmatTint={prefs.playmatTint}
+          tableTheme={prefs.tableTheme}
           vfxCardPulses={vfx.cardPulses}
           animationsEnabled={prefs.animations}
           isCardTargetable={isCardTargetable}

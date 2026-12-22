@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Bot,
   Check,
@@ -12,9 +12,19 @@ import {
 } from 'lucide-react';
 import { getPlayerBoardPower } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
-import type { CardInstance, GameAction, GameState, PlayerState } from '@/types';
+import type { CardInstance, GameAction, GameState, PlayerState, TargetRef } from '@/types';
 import { BattlefieldCard, StackedLandTile } from './BattlefieldCard';
-import type { CardDisplayStyle, PlaymatTintMode } from './displayPrefs';
+import type { CardDisplayStyle, PlaymatTintMode, TableTheme } from './displayPrefs';
+import {
+  clearCardDrag,
+  computeCustomGroupForZoneDrop,
+  decodeCardDrag,
+  encodeCardDrag,
+  getActiveCardDrag,
+  resolveBoardPlacement,
+  type BoardZoneTarget,
+  type CardDragPayload,
+} from './dragTypes';
 import {
   formatEliminationReason,
   getCommanderPlaymatStyle,
@@ -29,6 +39,7 @@ export interface QuadTableLayoutProps {
   myPlayerId: string;
   cardStyle: CardDisplayStyle;
   playmatTint: PlaymatTintMode;
+  tableTheme?: TableTheme;
   vfxCardPulses: Record<string, CardVfxPulse>;
   playerLifeDeltas: Record<string, { delta: number; id: string }>;
   animationsEnabled: boolean;
@@ -60,6 +71,9 @@ export interface QuadTableLayoutProps {
   isCardTargeted: (instanceId: string) => boolean;
   onTargetCard: (instance: CardInstance) => void;
   onClickCastCommander: (instance: CardInstance) => void;
+  activeDrag?: CardDragPayload | null;
+  onCardDragChange?: (payload: CardDragPayload | null) => void;
+  onDropCardToCast?: (payload: CardDragPayload, targetRef?: TargetRef) => void;
   onInspectFullBoard: (playerId: string) => void;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
@@ -74,6 +88,7 @@ export function QuadTableLayout({
   myPlayerId,
   cardStyle,
   playmatTint,
+  tableTheme = 'obsidian',
   vfxCardPulses,
   playerLifeDeltas,
   animationsEnabled,
@@ -105,12 +120,16 @@ export function QuadTableLayout({
   isCardTargeted,
   onTargetCard,
   onClickCastCommander,
+  activeDrag,
+  onCardDragChange,
+  onDropCardToCast,
   onInspectFullBoard,
   onInspectHover,
   onInspectPin,
   onOpenZoneViewer,
   onDispatchAction,
 }: QuadTableLayoutProps): React.JSX.Element {
+  const [dragOverZone, setDragOverZone] = useState<string | null>(null);
   const me = gameState.players.find((p) => p.id === myPlayerId);
   const opponents = gameState.players.filter((p) => p.id !== myPlayerId);
   const activePlayer = gameState.players[gameState.activePlayerIndex];
@@ -157,7 +176,7 @@ export function QuadTableLayout({
     const targeted = isPlayerTargeted(player.id);
     const isAttackTarget = !isMe && isDeclareAttackers && !player.eliminated;
     const isSelectedDefender = isAttackTarget && defaultDefenderId === player.id;
-    const playmatStyle = getCommanderPlaymatStyle(gameState, player.id, playmatTint);
+    const playmatStyle = getCommanderPlaymatStyle(gameState, player.id, playmatTint, tableTheme);
     const boardPower = getPlayerBoardPower(gameState, player.id);
     const lifeDelta = playerLifeDeltas[player.id];
 
@@ -165,11 +184,23 @@ export function QuadTableLayout({
       .map((id) => gameState.cards[id])
       .filter((c): c is CardInstance => Boolean(c && c.controllerId === player.id));
 
-    const creatures = perms.filter((c) => getDedicatedZoneCategory(c) === 'creatures');
-    const lands = perms.filter((c) => getDedicatedZoneCategory(c) === 'lands');
-    const artifacts = perms.filter((c) => getDedicatedZoneCategory(c) === 'artifacts');
-    const enchantments = perms.filter((c) => getDedicatedZoneCategory(c) === 'enchantments');
-    const other = perms.filter((c) => getDedicatedZoneCategory(c) === 'other');
+    const creatures: CardInstance[] = [];
+    const lands: CardInstance[] = [];
+    const artifacts: CardInstance[] = [];
+    const enchantments: CardInstance[] = [];
+    const other: CardInstance[] = [];
+    for (const c of perms) {
+      const placement = resolveBoardPlacement(c);
+      if (placement.kind === 'zone') {
+        if (placement.zone === 'creatures') creatures.push(c);
+        else if (placement.zone === 'lands') lands.push(c);
+        else if (placement.zone === 'artifacts') artifacts.push(c);
+        else if (placement.zone === 'enchantments') enchantments.push(c);
+        else other.push(c);
+      } else {
+        other.push(c);
+      }
+    }
     const untappedLands = lands.filter((l) => !l.tapped).length;
 
     const basicStacks = new Map<string, CardInstance[]>();
@@ -224,6 +255,46 @@ export function QuadTableLayout({
       onInspectPin(inst.instanceId);
     };
 
+    const makeQuadTrayDrop = (zone: BoardZoneTarget) =>
+      !isMe
+        ? {}
+        : {
+            onDragOver: (e: React.DragEvent) => {
+              const payload = activeDrag ?? getActiveCardDrag();
+              if (!payload) return;
+              e.preventDefault();
+              e.stopPropagation();
+              setDragOverZone(`${player.id}:${zone}`);
+            },
+            onDragLeave: (e: React.DragEvent) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setDragOverZone((prev) => (prev === `${player.id}:${zone}` ? null : prev));
+              }
+            },
+            onDrop: (e: React.DragEvent) => {
+              setDragOverZone(null);
+              const payload = decodeCardDrag(e);
+              if (!payload) return;
+              e.preventDefault();
+              e.stopPropagation();
+              if (payload.source === 'hand' || payload.source === 'command') {
+                onDropCardToCast?.(payload);
+              } else if (payload.source === 'battlefield') {
+                const inst = gameState.cards[payload.instanceId];
+                if (inst && inst.controllerId === myPlayerId) {
+                  onDispatchAction({
+                    type: 'SET_CUSTOM_GROUP',
+                    playerId: myPlayerId,
+                    instanceId: inst.instanceId,
+                    customGroup: computeCustomGroupForZoneDrop(inst, zone),
+                  });
+                }
+              }
+              clearCardDrag();
+              onCardDragChange?.(null);
+            },
+          };
+
     const renderPerm = (inst: CardInstance) => (
       <BattlefieldCard
         key={inst.instanceId}
@@ -246,6 +317,27 @@ export function QuadTableLayout({
         isActiveBlocker={gameState.combat.blockers.some((b) => b.blockerId === inst.instanceId)}
         isTargetable={isCardTargetable(inst)}
         isTargeted={isCardTargeted(inst.instanceId)}
+        draggableCard={isMe}
+        onCardDragChange={onCardDragChange}
+        onDropOnCard={(payload, targetInst) => {
+          if (payload.source === 'hand' || payload.source === 'command') {
+            onDropCardToCast?.(payload, { type: 'card', instanceId: targetInst.instanceId });
+          } else if (isMe && payload.source === 'battlefield') {
+            const dragged = gameState.cards[payload.instanceId];
+            if (!dragged || dragged.controllerId !== myPlayerId) return;
+            const tp = resolveBoardPlacement(targetInst);
+            const nextGroup =
+              tp.kind === 'custom'
+                ? tp.groupName
+                : computeCustomGroupForZoneDrop(dragged, tp.zone);
+            onDispatchAction({
+              type: 'SET_CUSTOM_GROUP',
+              playerId: myPlayerId,
+              instanceId: dragged.instanceId,
+              customGroup: nextGroup,
+            });
+          }
+        }}
         onInspectHover={onInspectHover}
         onInspectPin={onInspectPin}
         onPrimaryAction={handleCardClick}
@@ -254,7 +346,12 @@ export function QuadTableLayout({
     );
 
     const landsRow = (
-      <div className="rounded px-2 py-1.5 mtg-zone-tray space-y-1">
+      <div
+        {...makeQuadTrayDrop('lands')}
+        className={`rounded px-2 py-1.5 mtg-zone-tray space-y-1 transition-all ${
+          dragOverZone === `${player.id}:lands` ? 'ring-2 ring-sky-400/80' : ''
+        }`}
+      >
         <div className="flex items-center justify-between text-[9px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
           <span>Lands ({lands.length})</span>
           <span className="font-mono">
@@ -275,6 +372,7 @@ export function QuadTableLayout({
                 size="xs"
                 readOnly={!isMe}
                 isTargetable={stack.some((s) => isCardTargetable(s))}
+                onCardDragChange={isMe ? onCardDragChange : undefined}
                 onInspectHover={onInspectHover}
                 onInspectPin={onInspectPin}
                 onTargetInstance={onTargetCard}
@@ -288,7 +386,12 @@ export function QuadTableLayout({
     );
 
     const creaturesRow = (
-      <div className="rounded px-2 py-1.5 mtg-zone-tray space-y-1 flex-1">
+      <div
+        {...makeQuadTrayDrop('creatures')}
+        className={`rounded px-2 py-1.5 mtg-zone-tray space-y-1 flex-1 transition-all ${
+          dragOverZone === `${player.id}:creatures` ? 'ring-2 ring-sky-400/80' : ''
+        }`}
+      >
         <div className="flex items-center justify-between text-[9px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
           <span>Creatures ({creatures.length})</span>
           <span className="font-mono" style={{ color: 'var(--status-buff)' }}>Pwr {boardPower}</span>
@@ -303,7 +406,12 @@ export function QuadTableLayout({
 
     const supportFlank = (
       <div className="w-full xl:w-[172px] shrink-0 flex flex-row xl:flex-col gap-1.5">
-        <div className="flex-1 rounded px-2 py-1 mtg-zone-tray space-y-1">
+        <div
+          {...makeQuadTrayDrop('artifacts')}
+          className={`flex-1 rounded px-2 py-1 mtg-zone-tray space-y-1 transition-all ${
+            dragOverZone === `${player.id}:artifacts` ? 'ring-2 ring-sky-400/80' : ''
+          }`}
+        >
           <span className="text-[9px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
             Artifacts ({artifacts.length})
           </span>
@@ -313,7 +421,12 @@ export function QuadTableLayout({
             <div className="flex flex-wrap gap-1.5 items-center">{artifacts.map(renderPerm)}</div>
           )}
         </div>
-        <div className="flex-1 rounded px-2 py-1 mtg-zone-tray space-y-1">
+        <div
+          {...makeQuadTrayDrop('enchantments')}
+          className={`flex-1 rounded px-2 py-1 mtg-zone-tray space-y-1 transition-all ${
+            dragOverZone === `${player.id}:enchantments` ? 'ring-2 ring-sky-400/80' : ''
+          }`}
+        >
           <span className="text-[9px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
             Enchantments ({enchantments.length + other.length})
           </span>
@@ -332,8 +445,8 @@ export function QuadTableLayout({
       <div
         className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 border-b cursor-pointer"
         style={{
-          backgroundColor: isActive ? 'rgba(59, 130, 246, 0.12)' : 'rgba(17, 20, 27, 0.78)',
-          borderColor: 'rgba(255, 255, 255, 0.06)',
+          backgroundColor: isActive ? 'rgba(59, 130, 246, 0.14)' : 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.78))',
+          borderColor: 'var(--border-subtle)',
         }}
         onClick={() => {
           if (targetable) onTargetPlayer(player.id);
@@ -448,6 +561,23 @@ export function QuadTableLayout({
                   : 'rgba(255, 255, 255, 0.08)',
         }}
         data-quad-seat={player.id}
+        onDragOver={(e) => {
+          const payload = activeDrag ?? getActiveCardDrag();
+          if (isMe && payload && (payload.source === 'hand' || payload.source === 'command')) {
+            e.preventDefault();
+          }
+        }}
+        onDrop={(e) => {
+          setDragOverZone(null);
+          const payload = decodeCardDrag(e);
+          if (!payload) return;
+          if (isMe && (payload.source === 'hand' || payload.source === 'command')) {
+            e.preventDefault();
+            onDropCardToCast?.(payload);
+            clearCardDrag();
+            onCardDragChange?.(null);
+          }
+        }}
       >
         {player.eliminated && (
           <div
@@ -476,6 +606,22 @@ export function QuadTableLayout({
                   <button
                     key={cmdId}
                     type="button"
+                    draggable={isMe && inCmd}
+                    onDragStart={(e) => {
+                      if (!isMe || !inCmd) return;
+                      const payload: CardDragPayload = {
+                        source: 'command',
+                        instanceId: cmdId,
+                        cardName: cmd.card.name,
+                        isLand: false,
+                      };
+                      encodeCardDrag(e, payload);
+                      onCardDragChange?.(payload);
+                    }}
+                    onDragEnd={() => {
+                      clearCardDrag();
+                      onCardDragChange?.(null);
+                    }}
                     onClick={() => (canCastMyCmd ? onClickCastCommander(cmd) : onInspectPin(cmdId))}
                     onMouseEnter={() => onInspectHover(cmdId)}
                     onMouseLeave={() => onInspectHover(null)}

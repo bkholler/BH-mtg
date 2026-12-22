@@ -16,6 +16,12 @@ import { getCardVfxClass, KeywordBadgeStrip, type CardVfxPulse } from '@/ui/vfx'
 import type { CardInstance, GameAction, GameState, ManaColor } from '@/types';
 import type { CardDisplayStyle } from './displayPrefs';
 import {
+  clearCardDrag,
+  decodeCardDrag,
+  encodeCardDrag,
+  type CardDragPayload,
+} from './dragTypes';
+import {
   AutomationBadge,
   getCardAccentColor,
   getCardArtUrl,
@@ -52,6 +58,9 @@ export interface BattlefieldCardProps {
   isTargetable?: boolean;
   isTargeted?: boolean;
   /** Callbacks */
+  draggableCard?: boolean;
+  onCardDragChange?: (payload: CardDragPayload | null) => void;
+  onDropOnCard?: (payload: CardDragPayload, targetInstance: CardInstance) => void;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
   onPrimaryAction?: (instance: CardInstance) => void;
@@ -83,6 +92,9 @@ export function BattlefieldCard({
   isActiveBlocker = false,
   isTargetable = false,
   isTargeted = false,
+  draggableCard,
+  onCardDragChange,
+  onDropOnCard,
   onInspectHover,
   onInspectPin,
   onPrimaryAction,
@@ -90,6 +102,48 @@ export function BattlefieldCard({
 }: BattlefieldCardProps): React.JSX.Element {
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const [customGroupInput, setCustomGroupInput] = useState(instance.customGroup ?? '');
+  const [isDragOverCard, setIsDragOverCard] = useState(false);
+
+  const canDragThisCard = Boolean(draggableCard ?? isOwnPermanent);
+
+  const handleDragStart = (e: React.DragEvent) => {
+    if (!canDragThisCard) return;
+    const payload: CardDragPayload = {
+      source: 'battlefield',
+      instanceId: instance.instanceId,
+      cardName: instance.card.name,
+    };
+    encodeCardDrag(e, payload);
+    onCardDragChange?.(payload);
+  };
+
+  const handleDragEnd = () => {
+    clearCardDrag();
+    onCardDragChange?.(null);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (!onDropOnCard) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragOverCard(true);
+  };
+
+  const handleDragLeave = () => {
+    setIsDragOverCard(false);
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    setIsDragOverCard(false);
+    if (!onDropOnCard) return;
+    const payload = decodeCardDrag(e);
+    if (!payload || payload.instanceId === instance.instanceId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onDropOnCard(payload, instance);
+    clearCardDrag();
+    onCardDragChange?.(null);
+  };
 
   const resolvedSize = size ?? (compact ? 'sm' : 'md');
   const pt = getEffectivePowerToughness(gameState, instance.instanceId);
@@ -201,7 +255,15 @@ export function BattlefieldCard({
 
     return (
       <div
-        className={`group relative inline-flex flex-col items-center select-none transition-all duration-200 ${tappedMarginClass}`}
+        className={`group relative inline-flex flex-col items-center select-none transition-all duration-200 ${tappedMarginClass} ${
+          isDragOverCard ? 'ring-2 ring-sky-400 rounded-[8px]' : ''
+        }`}
+        draggable={canDragThisCard}
+        onDragStart={handleDragStart}
+        onDragEnd={handleDragEnd}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
         onMouseEnter={() => onInspectHover(instance.instanceId)}
         onMouseLeave={() => onInspectHover(null)}
         data-card-style="full"
@@ -228,6 +290,7 @@ export function BattlefieldCard({
               <img
                 src={fullImgUrl}
                 alt={instance.card.name}
+                draggable={false}
                 loading="lazy"
                 className="w-full h-full object-cover"
               />
@@ -627,12 +690,18 @@ export function BattlefieldCard({
     <div
       className={`group relative flex flex-col rounded-[var(--radius-md)] border select-none mtg-table-card ${tileWidthClass} ${
         instance.tapped ? 'mtg-card-tapped-arena opacity-80' : 'mtg-card-untapped-frame opacity-100'
-      } ${vfxClass}`}
+      } ${isDragOverCard ? 'ring-2 ring-sky-400' : ''} ${vfxClass}`}
       style={{
-        backgroundColor: '#141821',
+        backgroundColor: 'var(--mtg-card-bg, #141821)',
         borderColor,
         boxShadow,
       }}
+      draggable={canDragThisCard}
+      onDragStart={handleDragStart}
+      onDragEnd={handleDragEnd}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
       onMouseEnter={() => onInspectHover(instance.instanceId)}
       onMouseLeave={() => onInspectHover(null)}
       data-card-style="arena"
@@ -678,6 +747,7 @@ export function BattlefieldCard({
             <img
               src={artCropUrl}
               alt={instance.card.name}
+              draggable={false}
               loading="lazy"
               className="w-full h-full object-cover object-center"
             />
@@ -1092,6 +1162,7 @@ export function StackedLandTile({
   size = 'md',
   readOnly = false,
   isTargetable = false,
+  onCardDragChange,
   onInspectHover,
   onInspectPin,
   onTargetInstance,
@@ -1104,6 +1175,7 @@ export function StackedLandTile({
   size?: 'xs' | 'sm' | 'md';
   readOnly?: boolean;
   isTargetable?: boolean;
+  onCardDragChange?: (payload: CardDragPayload | null) => void;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
   onTargetInstance?: (instance: CardInstance) => void;
@@ -1143,6 +1215,22 @@ export function StackedLandTile({
     return (
       <div
         className={`relative inline-flex flex-col items-center select-none ${tappedMargin}`}
+        draggable={!readOnly}
+        onDragStart={(e) => {
+          if (readOnly) return;
+          const payload: CardDragPayload = {
+            source: 'battlefield',
+            instanceId: sample.instanceId,
+            cardName: sample.card.name,
+            isLand: true,
+          };
+          encodeCardDrag(e, payload);
+          onCardDragChange?.(payload);
+        }}
+        onDragEnd={() => {
+          clearCardDrag();
+          onCardDragChange?.(null);
+        }}
         onMouseEnter={() => onInspectHover(sample.instanceId)}
         onMouseLeave={() => onInspectHover(null)}
         data-card-style="full"
@@ -1171,6 +1259,7 @@ export function StackedLandTile({
             <img
               src={fullImgUrl}
               alt={sample.card.name}
+              draggable={false}
               loading="lazy"
               className="w-full h-full object-cover"
             />
@@ -1231,8 +1320,24 @@ export function StackedLandTile({
   return (
     <div
       className={`relative ${widthClass} rounded-[var(--radius-md)] border transition-all select-none mtg-table-card`}
+      draggable={!readOnly}
+      onDragStart={(e) => {
+        if (readOnly) return;
+        const payload: CardDragPayload = {
+          source: 'battlefield',
+          instanceId: sample.instanceId,
+          cardName: sample.card.name,
+          isLand: true,
+        };
+        encodeCardDrag(e, payload);
+        onCardDragChange?.(payload);
+      }}
+      onDragEnd={() => {
+        clearCardDrag();
+        onCardDragChange?.(null);
+      }}
       style={{
-        backgroundColor: '#141821',
+        backgroundColor: 'var(--mtg-card-bg, #141821)',
         borderColor: isTargetable
           ? 'var(--accent-hover)'
           : untapped.length > 0
@@ -1273,6 +1378,7 @@ export function StackedLandTile({
             <img
               src={artCropUrl}
               alt={sample.card.name}
+              draggable={false}
               loading="lazy"
               className={`w-full h-full object-cover ${allTapped ? 'opacity-45 grayscale-[30%]' : ''}`}
             />
