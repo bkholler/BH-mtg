@@ -1,0 +1,885 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Bot,
+  Crosshair,
+  Crown,
+  Heart,
+  Maximize2,
+  Pin,
+  PinOff,
+  Skull,
+  Sparkles,
+  Swords,
+  X,
+} from 'lucide-react';
+import { getPlayerBoardPower } from '@/engine';
+import type { CardVfxPulse } from '@/ui/vfx';
+import type { CardInstance, GameAction, GameState, PlayerState } from '@/types';
+import { BattlefieldCard, StackedLandTile } from './BattlefieldCard';
+import type { CardDisplayStyle, PlaymatTintMode } from './displayPrefs';
+import {
+  formatEliminationReason,
+  getCommanderPlaymatStyle,
+  getDedicatedZoneCategory,
+  isBasicLandType,
+} from './helpers';
+
+export interface OpponentsStripProps {
+  gameState: GameState;
+  myPlayerId: string;
+  cardStyle: CardDisplayStyle;
+  playmatTint: PlaymatTintMode;
+  vfxCardPulses: Record<string, CardVfxPulse>;
+  playerLifeDeltas: Record<string, { delta: number; id: string }>;
+  animationsEnabled: boolean;
+  expandedOpponentId: string | null;
+  onToggleExpandOpponent: (playerId: string) => void;
+  onInspectFullBoard: (playerId: string) => void;
+  selectedDefenderId?: string | null;
+  isDeclareAttackersActive?: boolean;
+  onSelectDefender?: (playerId: string) => void;
+  isPlayerTargetable: (playerId: string) => boolean;
+  isPlayerTargeted: (playerId: string) => boolean;
+  onTargetPlayer: (playerId: string) => void;
+  isCardTargetable: (instance: CardInstance) => boolean;
+  isCardTargeted: (instanceId: string) => boolean;
+  onTargetCard: (instance: CardInstance) => void;
+  onInspectHover: (instanceId: string | null) => void;
+  onInspectPin: (instanceId: string) => void;
+  onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
+  onDispatchAction: (action: GameAction) => void;
+}
+
+const EMPTY_SET = new Set<string>();
+const HOVER_ENTER_MS = 150;
+const HOVER_LEAVE_MS = 180;
+
+export function OpponentsStrip({
+  gameState,
+  myPlayerId,
+  cardStyle,
+  playmatTint,
+  vfxCardPulses,
+  playerLifeDeltas,
+  animationsEnabled,
+  expandedOpponentId,
+  onToggleExpandOpponent,
+  onInspectFullBoard,
+  selectedDefenderId,
+  isDeclareAttackersActive = false,
+  onSelectDefender,
+  isPlayerTargetable,
+  isPlayerTargeted,
+  onTargetPlayer,
+  isCardTargetable,
+  isCardTargeted,
+  onTargetCard,
+  onInspectHover,
+  onInspectPin,
+  onOpenZoneViewer,
+  onDispatchAction,
+}: OpponentsStripProps): React.JSX.Element {
+  const [hoveredOpponentId, setHoveredOpponentId] = useState<string | null>(null);
+  const enterTimerRef = useRef<number | null>(null);
+  const leaveTimerRef = useRef<number | null>(null);
+
+  const clearTimers = useCallback(() => {
+    if (enterTimerRef.current !== null) {
+      window.clearTimeout(enterTimerRef.current);
+      enterTimerRef.current = null;
+    }
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearTimers, [clearTimers]);
+
+  const handleSeatPointerEnter = useCallback(
+    (oppId: string) => {
+      if (leaveTimerRef.current !== null) {
+        window.clearTimeout(leaveTimerRef.current);
+        leaveTimerRef.current = null;
+      }
+      if (hoveredOpponentId === oppId) return;
+      if (enterTimerRef.current !== null) {
+        window.clearTimeout(enterTimerRef.current);
+      }
+      enterTimerRef.current = window.setTimeout(() => {
+        setHoveredOpponentId(oppId);
+        enterTimerRef.current = null;
+      }, HOVER_ENTER_MS);
+    },
+    [hoveredOpponentId],
+  );
+
+  const handleCorridorPointerLeave = useCallback(() => {
+    if (enterTimerRef.current !== null) {
+      window.clearTimeout(enterTimerRef.current);
+      enterTimerRef.current = null;
+    }
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+    }
+    leaveTimerRef.current = window.setTimeout(() => {
+      setHoveredOpponentId(null);
+      leaveTimerRef.current = null;
+    }, HOVER_LEAVE_MS);
+  }, []);
+
+  const handleFocusPanelEnter = useCallback(() => {
+    if (leaveTimerRef.current !== null) {
+      window.clearTimeout(leaveTimerRef.current);
+      leaveTimerRef.current = null;
+    }
+  }, []);
+
+  const opponents = gameState.players.filter((p) => p.id !== myPlayerId);
+  const activePlayer = gameState.players[gameState.activePlayerIndex];
+  const priorityPlayer = gameState.players[gameState.priorityPlayerIndex];
+  const cmdThreshold = gameState.settings.commanderDamageThreshold;
+  const poisonThreshold = gameState.settings.poisonThreshold;
+
+  const allCommanders: Array<{ instanceId: string; name: string; ownerId: string; ownerName: string }> = [];
+  for (const p of gameState.players) {
+    for (const cmdId of p.commanders) {
+      const card = gameState.cards[cmdId];
+      if (card) {
+        allCommanders.push({
+          instanceId: cmdId,
+          name: card.card.name,
+          ownerId: p.id,
+          ownerName: p.name,
+        });
+      }
+    }
+  }
+
+  if (opponents.length === 0) {
+    return (
+      <div
+        className="flex items-center justify-between px-4 py-2 border-b text-xs shrink-0"
+        style={{
+          backgroundColor: 'rgba(17, 20, 27, 0.9)',
+          borderColor: 'rgba(255, 255, 255, 0.06)',
+          color: 'var(--text-secondary)',
+        }}
+      >
+        <span className="inline-flex items-center gap-2">
+          <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
+          <strong>Solo Goldfish Mode</strong> — Practice opening hands, mana curves, triggers, and Commander sequencing at your own pace.
+        </span>
+      </div>
+    );
+  }
+
+  const gridColsClass =
+    opponents.length === 1
+      ? 'grid-cols-1 max-w-3xl'
+      : opponents.length === 2
+        ? 'grid-cols-1 md:grid-cols-2'
+        : opponents.length === 3
+          ? 'grid-cols-1 md:grid-cols-3'
+          : opponents.length === 4
+            ? 'grid-cols-1 sm:grid-cols-2 xl:grid-cols-4'
+            : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5';
+
+  const getPlayerBattlefield = (playerId: string): CardInstance[] =>
+    gameState.zones.battlefield
+      .map((id) => gameState.cards[id])
+      .filter((c): c is CardInstance => Boolean(c && c.controllerId === playerId));
+
+  // Focused opponent: pinned seat takes precedence, otherwise hovered seat
+  const focusedOpponentId = expandedOpponentId ?? hoveredOpponentId;
+  const focusedOpponent = opponents.find((o) => o.id === focusedOpponentId) ?? null;
+  const isFocusedPinned = Boolean(expandedOpponentId && expandedOpponentId === focusedOpponentId);
+
+  const renderOpponentCard = (opp: PlayerState) => {
+    const isActive = activePlayer?.id === opp.id;
+    const hasPrio = priorityPlayer?.id === opp.id;
+    const isFocused = focusedOpponentId === opp.id;
+    const targetable = isPlayerTargetable(opp.id);
+    const targeted = isPlayerTargeted(opp.id);
+    const isAttackTarget = isDeclareAttackersActive && !opp.eliminated;
+    const isSelectedDefender = isAttackTarget && selectedDefenderId === opp.id;
+    const lifeDelta = playerLifeDeltas[opp.id];
+
+    const permanents = getPlayerBattlefield(opp.id);
+    const creatures = permanents.filter((c) => getDedicatedZoneCategory(c) === 'creatures');
+    const lands = permanents.filter((c) => getDedicatedZoneCategory(c) === 'lands');
+    const artifacts = permanents.filter((c) => getDedicatedZoneCategory(c) === 'artifacts');
+    const enchantments = permanents.filter((c) => getDedicatedZoneCategory(c) === 'enchantments');
+    const otherPerms = permanents.filter((c) => getDedicatedZoneCategory(c) === 'other');
+    const boardPower = getPlayerBoardPower(gameState, opp.id);
+    const untappedLands = lands.filter((l) => !l.tapped).length;
+
+    const basicLandStacks = new Map<string, CardInstance[]>();
+    const nonBasicLands: CardInstance[] = [];
+    for (const land of lands) {
+      if (isBasicLandType(land.card.typeLine)) {
+        const list = basicLandStacks.get(land.card.name) ?? [];
+        list.push(land);
+        basicLandStacks.set(land.card.name, list);
+      } else {
+        nonBasicLands.push(land);
+      }
+    }
+
+    const handCount = gameState.zones.hands[opp.id]?.length ?? 0;
+    const libCount = gameState.zones.libraries[opp.id]?.length ?? 0;
+    const gyCount = gameState.zones.graveyards[opp.id]?.length ?? 0;
+    const exileCount = gameState.zones.exile.filter(
+      (id) => gameState.cards[id]?.ownerId === opp.id,
+    ).length;
+    const cmdZoneIds = gameState.zones.command[opp.id] ?? [];
+
+    const relevantCmdDamage = allCommanders
+      .filter((c) => c.ownerId !== opp.id)
+      .map((c) => ({
+        ...c,
+        damage: opp.commanderDamageTaken[c.instanceId] ?? 0,
+      }))
+      .sort((a, b) => b.damage - a.damage);
+
+    const incomingAttackersOnOpp = gameState.combat.active
+      ? gameState.combat.attackers.filter((a) => a.defendingPlayerId === opp.id).length
+      : 0;
+
+    let borderColor = 'rgba(255, 255, 255, 0.08)';
+    let boxShadow: string | undefined;
+    if (targeted) {
+      borderColor = 'var(--status-warning)';
+      boxShadow = '0 0 0 2px rgba(251, 191, 36, 0.36)';
+    } else if (targetable) {
+      borderColor = 'var(--accent-hover)';
+      boxShadow = '0 0 0 2px rgba(96, 165, 250, 0.36)';
+    } else if (isSelectedDefender) {
+      borderColor = 'var(--status-damage)';
+      boxShadow = '0 0 0 2px rgba(248, 113, 113, 0.36)';
+    } else if (isFocused) {
+      borderColor = 'rgba(96, 165, 250, 0.55)';
+    } else if (isActive) {
+      borderColor = 'rgba(59, 130, 246, 0.45)';
+    }
+
+    const playmatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint);
+
+    const handleHeaderAction = () => {
+      if (targetable) {
+        onTargetPlayer(opp.id);
+      } else if (isAttackTarget && onSelectDefender) {
+        onSelectDefender(opp.id);
+      } else {
+        onToggleExpandOpponent(opp.id);
+      }
+    };
+
+    const renderPermCard = (perm: CardInstance) => {
+      const canTarget = isCardTargetable(perm);
+      return (
+        <BattlefieldCard
+          key={perm.instanceId}
+          gameState={gameState}
+          instance={perm}
+          myPlayerId={myPlayerId}
+          isOwnPermanent={false}
+          cardStyle={cardStyle}
+          size="xs"
+          vfxPulse={vfxCardPulses[perm.instanceId]}
+          animationsEnabled={animationsEnabled}
+          isActiveAttacker={gameState.combat.attackers.some((a) => a.attackerId === perm.instanceId)}
+          isActiveBlocker={gameState.combat.blockers.some((b) => b.blockerId === perm.instanceId)}
+          isTargetable={canTarget}
+          isTargeted={isCardTargeted(perm.instanceId)}
+          onInspectHover={onInspectHover}
+          onInspectPin={onInspectPin}
+          onPrimaryAction={canTarget ? onTargetCard : undefined}
+          onDispatchAction={onDispatchAction}
+        />
+      );
+    };
+
+    return (
+      <div
+        key={opp.id}
+        data-opponent-seat={opp.id}
+        onMouseEnter={() => handleSeatPointerEnter(opp.id)}
+        onMouseLeave={handleCorridorPointerLeave}
+        className={`relative flex flex-col rounded-[var(--radius-md)] border overflow-hidden transition-all ${
+          opp.eliminated ? 'opacity-55' : ''
+        }`}
+        style={{
+          ...playmatStyle,
+          borderColor,
+          boxShadow,
+        }}
+        data-playmat-tint={playmatTint}
+      >
+        {opp.eliminated && (
+          <div
+            className="flex items-center justify-between px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider"
+            style={{
+              backgroundColor: 'rgba(248, 113, 113, 0.16)',
+              color: 'var(--status-damage)',
+              borderBottom: '1px solid rgba(248, 113, 113, 0.28)',
+            }}
+          >
+            <span className="inline-flex items-center gap-1">
+              <Skull className="w-3 h-3" />
+              Eliminated
+            </span>
+            <span>{formatEliminationReason(opp.eliminatedReason)}</span>
+          </div>
+        )}
+
+        {/* Seat Header */}
+        <div
+          className="flex items-center justify-between gap-1.5 px-2 py-1.5 border-b cursor-pointer"
+          style={{
+            borderColor: 'rgba(255, 255, 255, 0.06)',
+            backgroundColor: isActive ? 'rgba(59, 130, 246, 0.1)' : 'rgba(17, 20, 27, 0.65)',
+          }}
+          onClick={handleHeaderAction}
+        >
+          <div className="flex items-center gap-1 min-w-0 flex-1">
+            <span
+              className="w-2 h-2 rounded-full shrink-0"
+              style={{
+                backgroundColor: hasPrio
+                  ? 'var(--status-success)'
+                  : isActive
+                    ? 'var(--accent-primary)'
+                    : 'var(--border-strong)',
+              }}
+              title={hasPrio ? 'Has Priority' : isActive ? 'Active Turn' : 'Waiting'}
+            />
+            <span
+              className="text-xs font-semibold min-w-0 flex-1 truncate"
+              style={{ color: 'var(--text-primary)' }}
+              title={opp.name}
+            >
+              {opp.name}
+            </span>
+            {opp.isBot && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold uppercase shrink-0"
+                style={{ backgroundColor: 'rgba(255, 255, 255, 0.05)', color: 'var(--text-muted)' }}
+                title="AI Bot"
+              >
+                <Bot className="w-2.5 h-2.5" />
+                <span className="hidden 2xl:inline">Bot</span>
+              </span>
+            )}
+            {targetable && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase shrink-0"
+                style={{
+                  backgroundColor: targeted ? 'var(--status-warning)' : 'var(--accent-primary)',
+                  color: '#0c0e12',
+                }}
+              >
+                <Crosshair className="w-2.5 h-2.5" />
+                {targeted ? 'Targeted' : 'Target'}
+              </span>
+            )}
+            {isAttackTarget && !targetable && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase shrink-0"
+                style={{
+                  backgroundColor: isSelectedDefender ? 'var(--status-damage)' : 'rgba(255,255,255,0.06)',
+                  color: isSelectedDefender ? '#120909' : 'var(--text-secondary)',
+                }}
+              >
+                <Swords className="w-2.5 h-2.5" />
+                {isSelectedDefender ? 'Defender' : 'Attack'}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <span
+              data-vfx-player={opp.id}
+              className="relative inline-flex items-center gap-1 font-mono text-sm font-bold"
+              style={{
+                color:
+                  opp.life <= 10
+                    ? 'var(--status-damage)'
+                    : opp.life <= 20
+                      ? 'var(--status-warning)'
+                      : 'var(--text-primary)',
+              }}
+              title="Life Total"
+            >
+              <Heart className="w-3 h-3" style={{ color: 'var(--status-damage)' }} />
+              {opp.life}
+              {lifeDelta && animationsEnabled && (
+                <span
+                  key={lifeDelta.id}
+                  className="text-[10px] font-bold ml-0.5"
+                  style={{ color: lifeDelta.delta > 0 ? 'var(--status-buff)' : 'var(--status-damage)' }}
+                >
+                  {lifeDelta.delta > 0 ? `+${lifeDelta.delta}` : lifeDelta.delta}
+                </span>
+              )}
+            </span>
+
+            {opp.poison > 0 && (
+              <span
+                className="rounded px-1 py-0.5 font-mono text-[10px] font-bold"
+                style={{
+                  backgroundColor:
+                    opp.poison >= poisonThreshold - 2
+                      ? 'rgba(248, 113, 113, 0.2)'
+                      : 'rgba(52, 211, 153, 0.14)',
+                  color:
+                    opp.poison >= poisonThreshold - 2
+                      ? 'var(--status-damage)'
+                      : 'var(--status-buff)',
+                }}
+              >
+                ☠{opp.poison}
+              </span>
+            )}
+
+            <span
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+              style={{ backgroundColor: 'rgba(11, 13, 17, 0.65)', color: 'var(--text-secondary)' }}
+              title="Board Power"
+            >
+              <Swords className="w-2.5 h-2.5" style={{ color: 'var(--status-warning)' }} />
+              {boardPower}
+            </span>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleExpandOpponent(opp.id);
+              }}
+              className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+              style={{ color: expandedOpponentId === opp.id ? 'var(--accent-hover)' : 'var(--text-muted)' }}
+              title={expandedOpponentId === opp.id ? 'Unpin enlarged opponent board' : 'Pin enlarged opponent board'}
+              aria-label={`Pin board for ${opp.name}`}
+            >
+              {expandedOpponentId === opp.id ? <Pin className="w-3 h-3" /> : <PinOff className="w-3 h-3" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onInspectFullBoard(opp.id);
+              }}
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium hover:bg-white/10 cursor-pointer shrink-0"
+              style={{
+                backgroundColor: 'rgba(255, 255, 255, 0.06)',
+                color: 'var(--accent-hover)',
+              }}
+              title="Inspect Full Board"
+              aria-label={`Inspect Full Board for ${opp.name}`}
+            >
+              <Maximize2 className="w-2.5 h-2.5" />
+              <span className="hidden xl:inline">Inspect</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Metadata Strip */}
+        <div
+          className="px-2.5 py-1 flex flex-wrap items-center justify-between gap-1.5 text-[10px] border-b"
+          style={{ borderColor: 'rgba(255, 255, 255, 0.05)' }}
+        >
+          <div className="flex items-center gap-1.5 font-mono" style={{ color: 'var(--text-secondary)' }}>
+            <span>H {handCount}</span>
+            <span className="opacity-40">·</span>
+            <span>L {libCount}</span>
+            <span className="opacity-40">·</span>
+            <button
+              type="button"
+              onClick={() => onOpenZoneViewer(opp.id, 'graveyard')}
+              className="hover:underline cursor-pointer"
+              style={{ color: gyCount > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}
+            >
+              GY {gyCount}
+            </button>
+            <span className="opacity-40">·</span>
+            <button
+              type="button"
+              onClick={() => onOpenZoneViewer(opp.id, 'exile')}
+              className="hover:underline cursor-pointer"
+              style={{ color: exileCount > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}
+            >
+              Ex {exileCount}
+            </button>
+            <span className="opacity-40">·</span>
+            <span title="Untapped / Total Lands">
+              Mana <strong style={{ color: 'var(--status-buff)' }}>{untappedLands}</strong>/{lands.length}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1 flex-wrap">
+            {opp.commanders.map((cmdId) => {
+              const cmd = gameState.cards[cmdId];
+              if (!cmd) return null;
+              const inCmdZone = cmdZoneIds.includes(cmdId);
+              const tax = opp.commanderTax[cmdId] ?? 0;
+              return (
+                <button
+                  key={cmdId}
+                  type="button"
+                  onClick={() => onInspectPin(cmdId)}
+                  onMouseEnter={() => onInspectHover(cmdId)}
+                  onMouseLeave={() => onInspectHover(null)}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] cursor-pointer"
+                  style={{
+                    backgroundColor: inCmdZone ? 'rgba(255,255,255,0.05)' : 'rgba(251, 191, 36, 0.1)',
+                    color: 'var(--text-primary)',
+                    border: `1px solid ${inCmdZone ? 'rgba(255,255,255,0.08)' : 'rgba(251, 191, 36, 0.35)'}`,
+                  }}
+                >
+                  <Crown className="w-2.5 h-2.5 shrink-0" style={{ color: 'var(--status-warning)' }} />
+                  <span className="truncate max-w-[96px]">{cmd.card.name}</span>
+                  {tax > 0 && <span className="font-mono" style={{ color: 'var(--status-warning)' }}>+{tax}</span>}
+                </button>
+              );
+            })}
+
+            {relevantCmdDamage.map((entry) => {
+              const isLethal = entry.damage >= cmdThreshold;
+              const isDanger = entry.damage >= Math.min(15, cmdThreshold - 6);
+              return (
+                <span
+                  key={entry.instanceId}
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[9px]"
+                  style={{
+                    backgroundColor: isLethal
+                      ? 'rgba(248, 113, 113, 0.2)'
+                      : isDanger
+                        ? 'rgba(251, 191, 36, 0.16)'
+                        : 'rgba(11, 13, 17, 0.55)',
+                    color: isLethal
+                      ? 'var(--status-damage)'
+                      : isDanger
+                        ? 'var(--status-warning)'
+                        : entry.damage > 0
+                          ? 'var(--text-primary)'
+                          : 'var(--text-muted)',
+                  }}
+                  title={`${entry.damage}/${cmdThreshold} commander combat damage from ${entry.name}`}
+                >
+                  <span className="truncate max-w-[44px]">{entry.ownerName}</span>
+                  <strong>{entry.damage}</strong>
+                </span>
+              );
+            })}
+
+            {incomingAttackersOnOpp > 0 && (
+              <span
+                className="rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
+                style={{ backgroundColor: 'rgba(248, 113, 113, 0.18)', color: 'var(--status-damage)' }}
+              >
+                {incomingAttackersOnOpp} Incoming
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Compact Top-Ridge Opponent Playmat Preview */}
+        <div className="p-1.5 space-y-1 max-h-[116px] overflow-y-auto">
+          {permanents.length === 0 ? (
+            <div className="py-1.5 text-center text-[10px]" style={{ color: 'var(--text-muted)' }}>
+              No permanents on board
+            </div>
+          ) : (
+            <>
+              {(lands.length > 0 || artifacts.length > 0 || enchantments.length > 0 || otherPerms.length > 0) && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {Array.from(basicLandStacks.values()).map((stack) => (
+                    <StackedLandTile
+                      key={`opp-land-${opp.id}-${stack[0].card.name}`}
+                      instances={stack}
+                      canTapForManaIds={EMPTY_SET}
+                      myPlayerId={myPlayerId}
+                      cardStyle={cardStyle}
+                      size="xs"
+                      readOnly
+                      isTargetable={stack.some((s) => isCardTargetable(s))}
+                      onInspectHover={onInspectHover}
+                      onInspectPin={onInspectPin}
+                      onTargetInstance={onTargetCard}
+                      onDispatchAction={onDispatchAction}
+                    />
+                  ))}
+                  {nonBasicLands.map(renderPermCard)}
+                  {artifacts.length > 0 && (
+                    <div className="inline-flex items-center gap-1 pl-1.5 border-l" style={{ borderColor: 'rgba(255,255,255,0.08)' }}>
+                      {artifacts.map(renderPermCard)}
+                    </div>
+                  )}
+                  {(enchantments.length > 0 || otherPerms.length > 0) && (
+                    <div className="inline-flex items-center gap-1 pl-1.5 border-l" style={{ borderColor: 'rgba(255,255,255,0.08)' }}>
+                      {[...enchantments, ...otherPerms].map(renderPermCard)}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {creatures.length > 0 && (
+                <div
+                  className="pt-1.5 border-t flex flex-wrap items-center gap-1.5"
+                  style={{ borderColor: 'rgba(255, 255, 255, 0.06)' }}
+                >
+                  {creatures.map(renderPermCard)}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <section
+      aria-label="Opponents"
+      className="relative z-20 border-b px-2.5 py-1.5 shrink-0 space-y-1"
+      style={{ borderColor: 'rgba(255, 255, 255, 0.08)' }}
+    >
+      <div className={`grid gap-2 ${gridColsClass}`}>
+        {opponents.map(renderOpponentCard)}
+      </div>
+
+      {/* Hover-to-Enlarge (or Pinned) Focused Opponent Tabletop Overlay directly above clash line */}
+      {focusedOpponent && (() => {
+        const opp = focusedOpponent;
+        const perms = getPlayerBattlefield(opp.id);
+        const creatures = perms.filter((c) => getDedicatedZoneCategory(c) === 'creatures');
+        const lands = perms.filter((c) => getDedicatedZoneCategory(c) === 'lands');
+        const artifacts = perms.filter((c) => getDedicatedZoneCategory(c) === 'artifacts');
+        const enchantments = perms.filter((c) => getDedicatedZoneCategory(c) === 'enchantments');
+        const other = perms.filter((c) => getDedicatedZoneCategory(c) === 'other');
+        const untappedLands = lands.filter((l) => !l.tapped).length;
+        const gyCount = gameState.zones.graveyards[opp.id]?.length ?? 0;
+        const exileCount = gameState.zones.exile.filter((id) => gameState.cards[id]?.ownerId === opp.id).length;
+        const cmdZoneIds = gameState.zones.command[opp.id] ?? [];
+        const focusPlaymatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint);
+
+        const renderFocusedCard = (perm: CardInstance) => {
+          const canTarget = isCardTargetable(perm);
+          return (
+            <BattlefieldCard
+              key={`focus-${perm.instanceId}`}
+              gameState={gameState}
+              instance={perm}
+              myPlayerId={myPlayerId}
+              isOwnPermanent={false}
+              cardStyle={cardStyle}
+              size="sm"
+              vfxPulse={vfxCardPulses[perm.instanceId]}
+              animationsEnabled={animationsEnabled}
+              isActiveAttacker={gameState.combat.attackers.some((a) => a.attackerId === perm.instanceId)}
+              isActiveBlocker={gameState.combat.blockers.some((b) => b.blockerId === perm.instanceId)}
+              isTargetable={canTarget}
+              isTargeted={isCardTargeted(perm.instanceId)}
+              onInspectHover={onInspectHover}
+              onInspectPin={onInspectPin}
+              onPrimaryAction={canTarget ? onTargetCard : undefined}
+              onDispatchAction={onDispatchAction}
+            />
+          );
+        };
+
+        return (
+          <div
+            data-testid="opponent-hover-focus"
+            onMouseEnter={handleFocusPanelEnter}
+            onMouseLeave={handleCorridorPointerLeave}
+            className="mtg-opponent-focus-panel absolute left-3 right-3 top-full mt-1 z-30 rounded-[var(--radius-lg)] border shadow-2xl overflow-hidden"
+            style={{
+              ...focusPlaymatStyle,
+              borderColor: 'rgba(96, 165, 250, 0.45)',
+              boxShadow: '0 24px 48px rgba(0, 0, 0, 0.82)',
+            }}
+          >
+            {/* Header */}
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b"
+              style={{
+                backgroundColor: 'rgba(14, 17, 24, 0.94)',
+                borderColor: 'rgba(255, 255, 255, 0.08)',
+              }}
+            >
+              <div className="flex items-center gap-2.5 flex-wrap text-xs">
+                <strong style={{ color: 'var(--text-primary)' }}>{opp.name} — Enlarged Board</strong>
+                <span className="font-mono font-bold inline-flex items-center gap-1" style={{ color: 'var(--text-primary)' }}>
+                  <Heart className="w-3 h-3" style={{ color: 'var(--status-damage)' }} />
+                  {opp.life}
+                </span>
+                {opp.poison > 0 && (
+                  <span className="font-mono" style={{ color: 'var(--status-buff)' }}>
+                    ☠ {opp.poison}
+                  </span>
+                )}
+                <span className="font-mono text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                  Power {getPlayerBoardPower(gameState, opp.id)}
+                </span>
+                <span className="font-mono text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  Lands <strong style={{ color: 'var(--status-buff)' }}>{untappedLands}</strong>/{lands.length} open
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onOpenZoneViewer(opp.id, 'graveyard')}
+                  className="font-mono text-[11px] hover:underline cursor-pointer"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  GY {gyCount}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenZoneViewer(opp.id, 'exile')}
+                  className="font-mono text-[11px] hover:underline cursor-pointer"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Exile {exileCount}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onToggleExpandOpponent(opp.id)}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
+                  style={
+                    isFocusedPinned
+                      ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                      : { backgroundColor: 'rgba(255,255,255,0.08)', color: 'var(--text-primary)' }
+                  }
+                >
+                  {isFocusedPinned ? <Pin className="w-3 h-3" /> : <PinOff className="w-3 h-3" />}
+                  {isFocusedPinned ? 'Pinned' : 'Pin'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onInspectFullBoard(opp.id)}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium cursor-pointer"
+                  style={{ backgroundColor: 'rgba(255,255,255,0.08)', color: 'var(--accent-hover)' }}
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  Full Modal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isFocusedPinned) onToggleExpandOpponent(opp.id);
+                    setHoveredOpponentId(null);
+                  }}
+                  className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                  style={{ color: 'var(--text-secondary)' }}
+                  title="Close enlarged focus"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Full Enlarged Board Content: All Lands, Artifacts, Enchantments, Command Zone, Creatures */}
+            <div className="p-3 max-h-[340px] overflow-y-auto space-y-2.5">
+              {/* Top Row: All Lands (every tapped/untapped land visible!) + Command Zone */}
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex-1 min-w-[200px] space-y-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
+                    Lands ({lands.length} · {untappedLands} open)
+                  </span>
+                  {lands.length === 0 ? (
+                    <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>No lands</span>
+                  ) : (
+                    <div className="flex flex-wrap gap-2 items-center">{lands.map(renderFocusedCard)}</div>
+                  )}
+                </div>
+
+                {opp.commanders.length > 0 && (
+                  <div className="space-y-1 shrink-0">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--status-warning)' }}>
+                      <Crown className="w-3 h-3" /> Command Zone
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {opp.commanders.map((cmdId) => {
+                        const cmd = gameState.cards[cmdId];
+                        if (!cmd) return null;
+                        const inCmd = cmdZoneIds.includes(cmdId);
+                        const tax = opp.commanderTax[cmdId] ?? 0;
+                        return (
+                          <button
+                            key={cmdId}
+                            type="button"
+                            onClick={() => onInspectPin(cmdId)}
+                            onMouseEnter={() => onInspectHover(cmdId)}
+                            onMouseLeave={() => onInspectHover(null)}
+                            className="rounded px-2 py-1 text-[11px] border cursor-pointer"
+                            style={{
+                              backgroundColor: 'rgba(17, 20, 27, 0.85)',
+                              borderColor: inCmd ? 'rgba(251, 191, 36, 0.45)' : 'rgba(255,255,255,0.1)',
+                              color: 'var(--text-primary)',
+                            }}
+                          >
+                            {cmd.card.name}{' '}
+                            <span className="font-mono text-[10px]" style={{ color: 'var(--status-warning)' }}>
+                              (Tax +{tax})
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Dedicated Artifacts & Enchantments */}
+              {(artifacts.length > 0 || enchantments.length > 0 || other.length > 0) && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t" style={{ borderColor: 'rgba(255,255,255,0.06)' }}>
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
+                      Artifacts ({artifacts.length})
+                    </span>
+                    <div className="flex flex-wrap gap-2 items-center">
+                      {artifacts.length === 0 ? (
+                        <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>None</span>
+                      ) : (
+                        artifacts.map(renderFocusedCard)
+                      )}
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
+                      Enchantments &amp; Planeswalkers ({enchantments.length + other.length})
+                    </span>
+                    <div className="flex flex-wrap gap-2 items-center">
+                      {enchantments.length + other.length === 0 ? (
+                        <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>None</span>
+                      ) : (
+                        [...enchantments, ...other].map(renderFocusedCard)
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Creatures Frontline */}
+              <div className="pt-2 border-t space-y-1" style={{ borderColor: 'rgba(255,255,255,0.06)' }}>
+                <span className="text-[10px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
+                  Creatures ({creatures.length})
+                </span>
+                {creatures.length === 0 ? (
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>No creatures</span>
+                ) : (
+                  <div className="flex flex-wrap gap-2.5 items-center">{creatures.map(renderFocusedCard)}</div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </section>
+  );
+}

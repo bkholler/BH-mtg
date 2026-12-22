@@ -1,0 +1,86 @@
+/**
+ * Public API barrel for the 100% headless pure TypeScript MTG Commander rules engine.
+ * Downstream layers (`services`, `ui`) MUST import engine primitives exclusively from `@/engine`.
+ */
+
+// Core 17 Canonical Exports (strictly backwards-compatible across services, ui-core, ui-game)
+export {
+  DEFAULT_GAME_SETTINGS,
+  createGame,
+  applyAction,
+  getLegalActions,
+  buildMatchRecordFromGame,
+} from './reducer';
+
+export {
+  getEffectivePowerToughness,
+  getEffectiveKeywords,
+  getPlayerBoardPower,
+} from './cardUtils';
+
+export { parseManaCost, canPayManaCost } from './mana';
+
+export { compileCard, getCardAutomationTier } from './compiler';
+
+export { computeBotAction, runBotLoop } from './bot';
+
+export { redactGameStateForPublic, mergePrivateView } from './privacy';
+
+export { validateDeck } from './deckValidator';
+
+// Extended CR 613 Continuous-Effect Layers, CR 614 Replacements, Planeswalkers & Mechanics Exports
+export {
+  evaluateContinuousEffects,
+  evaluateCardCharacteristics,
+  getLayerSummaryForCard,
+} from './layers';
+
+export {
+  applyTokenReplacements,
+  applyCounterReplacements,
+  applyZoneChangeReplacements,
+  applyDamageReplacements,
+  applyLifeChangeReplacements,
+  shouldPermanentEnterTapped,
+  evaluateEnteredTapped,
+  isPhasedOut,
+  hasTeferisProtection,
+} from './replacements';
+
+export {
+  parseLoyaltyAbilities,
+  getStartingLoyalty,
+  getCurrentLoyalty,
+  canActivateLoyaltyAbility,
+  activateLoyaltyAbility,
+  damagePlaneswalker,
+  checkPlaneswalkerSBA,
+} from './planeswalkers';
+
+export {
+  parseModalChoices,
+  hasStorm,
+  countSpellsCastThisTurn,
+  createStormCopies,
+  hasCascade,
+  resolveCascade,
+  parseCyclingCost,
+  canActivateCycling,
+  activateCycling,
+  parseAlternateCosts,
+  resolveProliferate,
+  resolveFight,
+  resolveBlink,
+  resolvePopulate,
+  phaseOutPermanent,
+  phaseOutPlayerBoard,
+  phaseInPlayerBoard,
+  activateStandardTokenAbility,
+  goadCreature,
+  getGoadConstraints,
+  getMonarch,
+  setMonarch,
+} from './mechanics';
+
+export { EXTRA_SCRIPTED_STAPLE_NAMES } from './staplesExtra';
+export { classifyCardCoverage } from './compilerPatterns';

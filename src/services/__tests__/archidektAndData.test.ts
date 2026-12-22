@@ -1,0 +1,363 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SAMPLE_CARDS_BY_NAME, SAMPLE_DECKS } from '@/data';
+import { validateDeck } from '@/engine';
+import { archidektService } from '@/services/archidektService';
+import { authService } from '@/services/authService';
+import { deckService } from '@/services/deckService';
+import { localStore } from '@/services/localStore';
+import { clearScryfallCaches, mapScryfallCard, scryfallService } from '@/services/scryfallService';
+
+describe('Sample Data Catalog & Commander Deck Legality', () => {
+  it('provides a rich catalog of 120+ Scryfall-compatible Commander cards with image URIs', () => {
+    const cards = Object.values(SAMPLE_CARDS_BY_NAME);
+    expect(cards.length).toBeGreaterThanOrEqual(120);
+
+    for (const card of cards) {
+      expect(card.id).toBeTruthy();
+      expect(card.oracleId).toBeTruthy();
+      expect(card.name).toBeTruthy();
+      expect(card.typeLine).toBeTruthy();
+      expect(card.imageUris?.normal).toContain('https://api.scryfall.com/cards/named');
+      expect(card.imageUris?.artCrop).toContain('version=art_crop');
+      expect(card.legalities.commander).toBe('legal');
+    }
+  });
+
+  it('ships 4 complete, 100-card Commander-legal starter decks with zero validation errors', () => {
+    expect(SAMPLE_DECKS).toHaveLength(4);
+
+    const expectedCommanders = [
+      'Aurelia, the Warleader',
+      'Aesi, Tyrant of Gyre Strait',
+      'Meren of Clan Nel Toth',
+      'Niv-Mizzet, Parun',
+    ];
+
+    for (const [idx, deck] of SAMPLE_DECKS.entries()) {
+      expect(deck.commanders).toHaveLength(1);
+      expect(deck.commanders[0].cardName).toBe(expectedCommanders[idx]);
+      expect(deck.customCategories).toEqual(
+        expect.arrayContaining(['Commander', 'Ramp', 'Card Draw', 'Removal', 'Lands'])
+      );
+
+      const validation = validateDeck(deck);
+      expect(validation.warnings, `Deck "${deck.name}" warnings: ${JSON.stringify(validation.warnings)}`).toEqual([]);
+      expect(validation.isLegal).toBe(true);
+      expect(validation.totalCards).toBe(100);
+      expect(validation.commanderCount).toBe(1);
+    }
+  });
+});
+
+describe('Archidekt Text & URL Deck Importer', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('parses Archidekt text exports preserving commander tags, multi-categories, and skipping Maybeboard', async () => {
+    const exportText = `
+1x Aurelia, the Warleader (gtc) 143 *F* [Commander{top}] ^Have,#37d67a^
+1x Sol Ring (cmm) 410 [Ramp,Artifacts]
+1x Arcane Signet (lcc) 299 [Ramp]
+1x Swords to Plowshares (cmm) 61 [Removal]
+2x Plains (mom) 277 [Lands]
+1x Wrath of God (2xm) 39 [Board Wipes]
+1x Lightning Bolt (2x2) 117 [Maybeboard]
+1x Path to Exile [Sideboard]
+`;
+
+    const result = await archidektService.importFromArchidektText(
+      exportText,
+      'Aurelia Test\u0000 Brew'
+    );
+
+    expect(result.name).toBe('Aurelia Test Brew');
+    expect(result.commanders).toHaveLength(1);
+    expect(result.commanders[0].cardName).toBe('Aurelia, the Warleader');
+    expect(result.commanders[0].card?.name).toBe('Aurelia, the Warleader');
+    expect(result.commanders[0].isCommander).toBe(true);
+
+    const cardNames = result.cards.map((c) => c.cardName);
+    expect(cardNames).toContain('Sol Ring');
+    expect(cardNames).toContain('Arcane Signet');
+    expect(cardNames).toContain('Swords to Plowshares');
+    expect(cardNames).toContain('Plains');
+    expect(cardNames).toContain('Wrath of God');
+    expect(cardNames).not.toContain('Lightning Bolt');
+    expect(cardNames).not.toContain('Path to Exile');
+
+    const solRing = result.cards.find((c) => c.cardName === 'Sol Ring')!;
+    expect(solRing.categories).toEqual(['Ramp', 'Artifacts']);
+    expect(solRing.card?.manaCost).toBe('{1}');
+
+    const plains = result.cards.find((c) => c.cardName === 'Plains')!;
+    expect(plains.quantity).toBe(2);
+
+    expect(result.customCategories).toEqual(
+      expect.arrayContaining(['Commander', 'Ramp', 'Artifacts', 'Removal', 'Lands', 'Board Wipes'])
+    );
+    expect(result.unresolvedCards).toEqual([]);
+    expect(result.warnings.some((w) => /Maybeboard|Sideboard/i.test(w))).toBe(true);
+  });
+
+  it('parses plain MTGO / Moxfield format with COMMANDER section headers', async () => {
+    const plainText = `
+COMMANDER:
+1 Meren of Clan Nel Toth
+
+Ramp:
+1 Sol Ring
+1 Cultivate
+1 Sakura-Tribe Elder
+
+Lands:
+5 Forest
+5 Swamp
+`;
+
+    const result = await archidektService.importFromArchidektText(plainText);
+    expect(result.commanders).toHaveLength(1);
+    expect(result.commanders[0].cardName).toBe('Meren of Clan Nel Toth');
+    expect(result.cards.reduce((s, c) => s + c.quantity, 0)).toBe(13);
+    expect(result.cards.find((c) => c.cardName === 'Cultivate')?.categories).toContain('Ramp');
+    expect(result.cards.find((c) => c.cardName === 'Forest')?.quantity).toBe(5);
+  });
+
+  it('round-trips a full 100-card Commander deck through exportDeckToArchidektText and importFromArchidektText', async () => {
+    const sourceDeck = SAMPLE_DECKS[0];
+    const exported = archidektService.exportDeckToArchidektText(sourceDeck);
+    expect(exported).toContain('1x Aurelia, the Warleader [Commander{top}]');
+    expect(exported).toContain('1x Sol Ring [Ramp]');
+
+    const reimported = await archidektService.importFromArchidektText(exported, sourceDeck.name);
+    expect(reimported.commanders).toHaveLength(1);
+    expect(reimported.commanders[0].cardName).toBe('Aurelia, the Warleader');
+
+    const totalCards =
+      reimported.commanders.reduce((s, c) => s + c.quantity, 0) +
+      reimported.cards.reduce((s, c) => s + c.quantity, 0);
+    expect(totalCards).toBe(100);
+    expect(reimported.unresolvedCards).toEqual([]);
+    expect(reimported.customCategories).toEqual(
+      expect.arrayContaining(['Commander', 'Ramp', 'Card Draw', 'Removal', 'Board Wipes', 'Lands'])
+    );
+  });
+
+  it('imports a deck via Archidekt URL through the guarded proxy and surfaces helpful errors on network failure', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          id: 555123,
+          name: 'Simic Value Engine',
+          categories: [
+            { name: 'Commander', includedInDeck: true },
+            { name: 'Ramp', includedInDeck: true },
+            { name: 'Maybeboard', includedInDeck: false },
+          ],
+          cards: [
+            {
+              quantity: 1,
+              categories: ['Commander'],
+              card: { oracleCard: { name: 'Aesi, Tyrant of Gyre Strait' } },
+            },
+            {
+              quantity: 1,
+              categories: ['Ramp'],
+              card: { oracleCard: { name: 'Cultivate' } },
+            },
+            {
+              quantity: 1,
+              categories: ['Maybeboard'],
+              card: { oracleCard: { name: 'Counterspell' } },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const imported = await archidektService.importFromArchidektUrl(
+      'https://archidekt.com/decks/555123/simic-value'
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/archidekt/decks/555123/',
+      expect.objectContaining({ method: 'GET' })
+    );
+    expect(imported.name).toBe('Simic Value Engine');
+    expect(imported.sourceUrl).toBe('https://archidekt.com/decks/555123');
+    expect(imported.commanders[0].cardName).toBe('Aesi, Tyrant of Gyre Strait');
+    expect(imported.cards.map((c) => c.cardName)).toEqual(['Cultivate']);
+
+    // Network/CORS failure gives actionable fallback message
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(archidektService.importFromArchidektUrl('555123')).rejects.toThrow(
+      /Export Deck.*Text/i
+    );
+
+    // Invalid/SSRF host is rejected before any fetch call
+    const beforeCalls = fetchMock.mock.calls.length;
+    await expect(
+      archidektService.importFromArchidektUrl('https://evil.com/decks/555123')
+    ).rejects.toThrow(/Invalid Archidekt URL/i);
+    expect(fetchMock.mock.calls.length).toBe(beforeCalls);
+  });
+});
+
+describe('Deck Service Local Dev Storage & Scryfall Offline Fallback', () => {
+  beforeEach(() => {
+    localStore.clear();
+    clearScryfallCaches();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('seeds all 4 starter Commander decks for a new user and supports save/get/delete', async () => {
+    const { user } = await authService.signInLocalDev('ben@pod.local');
+    expect(user).toBeDefined();
+
+    const seeded = await deckService.ensureStarterDecksForUser(user!);
+    expect(seeded).toHaveLength(4);
+    expect(seeded.every((d) => d.ownerUid === user!.uid)).toBe(true);
+
+    // Calling again should not duplicate decks
+    const secondCall = await deckService.ensureStarterDecksForUser(user!);
+    expect(secondCall).toHaveLength(4);
+
+    // Save update and verify persistence
+    const updated = await deckService.saveDeck({
+      ...seeded[0],
+      name: 'Updated Aurelia List',
+    });
+    expect((await deckService.getDeck(updated.id))?.name).toBe('Updated Aurelia List');
+
+    // Delete and verify count drops to 3
+    await deckService.deleteDeck(updated.id);
+    expect(await deckService.getDeck(updated.id)).toBeNull();
+    expect(await deckService.listDecks(user!.uid)).toHaveLength(3);
+  });
+
+  it('falls back to sample card search with Scryfall filters when offline', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('Offline'));
+    const res = await scryfallService.searchCards('t:angel id<=rw');
+    expect(res.cards.length).toBeGreaterThan(0);
+    expect(res.cards.every((c) => c.typeLine.toLowerCase().includes('angel'))).toBe(true);
+    expect(
+      res.cards.every((c) => c.colorIdentity.every((col) => col === 'R' || col === 'W'))
+    ).toBe(true);
+  });
+
+  it('fetches, maps, caps, and caches Scryfall alt-art printings via getCardPrintings, with offline fallback', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: 'print-cmm-410',
+              oracle_id: 'oracle-sol-ring',
+              name: 'Sol Ring',
+              mana_cost: '{1}',
+              cmc: 1,
+              type_line: 'Artifact',
+              oracle_text: '{T}: Add {C}{C}.',
+              colors: [],
+              color_identity: [],
+              keywords: [],
+              set: 'cmm',
+              collector_number: '410',
+              rarity: 'uncommon',
+              image_uris: {
+                normal: 'https://cards.scryfall.io/normal/front/sol-cmm.jpg',
+                art_crop: 'https://cards.scryfall.io/art_crop/front/sol-cmm.jpg',
+              },
+            },
+            {
+              id: 'print-sld-001',
+              oracle_id: 'oracle-sol-ring',
+              name: 'Sol Ring',
+              mana_cost: '{1}',
+              cmc: 1,
+              type_line: 'Artifact',
+              oracle_text: '{T}: Add {C}{C}.',
+              colors: [],
+              color_identity: [],
+              keywords: [],
+              set: 'sld',
+              collector_number: '1',
+              rarity: 'rare',
+              image_uris: {
+                normal: 'https://cards.scryfall.io/normal/front/sol-sld.jpg',
+                art_crop: 'https://cards.scryfall.io/art_crop/front/sol-sld.jpg',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    const first = await scryfallService.getCardPrintings('Sol Ring');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const requestedUrl = String(fetchMock.mock.calls[0][0]);
+    expect(requestedUrl).toContain('https://api.scryfall.com/cards/search?');
+    expect(requestedUrl).toContain('unique=prints');
+    expect(requestedUrl).toContain('order=released');
+    expect(first).toHaveLength(2);
+    expect(first[0].id).toBe('print-cmm-410');
+    expect(first[0].set).toBe('cmm');
+    expect(first[0].collectorNumber).toBe('410');
+    expect(first[0].imageUris?.normal).toBe('https://cards.scryfall.io/normal/front/sol-cmm.jpg');
+    expect(first[0].imageUris?.artCrop).toBe('https://cards.scryfall.io/art_crop/front/sol-cmm.jpg');
+    expect(first[1].id).toBe('print-sld-001');
+    expect(first[1].set).toBe('sld');
+
+    // Second call (different casing/whitespace) MUST hit cache with zero additional fetches
+    const cached = await scryfallService.getCardPrintings('  sol ring ');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cached).toHaveLength(2);
+    expect(cached[1].id).toBe('print-sld-001');
+
+    // Offline fallback returns the bundled SAMPLE_CARDS_BY_NAME entry gracefully
+    clearScryfallCaches();
+    fetchMock.mockRejectedValueOnce(new TypeError('Offline'));
+    const offline = await scryfallService.getCardPrintings('Aurelia, the Warleader');
+    expect(offline).toHaveLength(1);
+    expect(offline[0].name).toBe('Aurelia, the Warleader');
+    expect(offline[0].id).toBe(SAMPLE_CARDS_BY_NAME['Aurelia, the Warleader'].id);
+  });
+
+  it('preserves commas in Partner With names and checks front-face / non-solo Background rules in mapScryfallCard', () => {
+    const pir = mapScryfallCard({
+      id: 'pir-id',
+      name: 'Pir, Imaginative Rascal',
+      type_line: 'Legendary Creature — Human',
+      oracle_text:
+        'Partner with Toothy, Imaginary Friend (When this creature enters, target player may put Toothy into their hand from their library, then shuffle.)',
+      keywords: ['Partner with'],
+    });
+    expect(pir.hasPartnerWith).toBe('Toothy, Imaginary Friend');
+    expect(pir.hasPartner).toBeUndefined();
+    expect(pir.canBeCommander).toBe(true);
+
+    const background = mapScryfallCard({
+      id: 'bg-id',
+      name: 'Raised by Giants',
+      type_line: 'Legendary Enchantment — Background',
+      oracle_text: 'Commander creatures you own have base power and toughness 10/10.',
+    });
+    expect(background.isBackground).toBe(true);
+    expect(background.canBeCommander).toBe(false);
+
+    const elbrus = mapScryfallCard({
+      id: 'elbrus-id',
+      name: 'Elbrus, the Binding Blade // Withengar Unbound',
+      type_line: 'Legendary Artifact — Equipment // Legendary Creature — Demon',
+      card_faces: [
+        { name: 'Elbrus, the Binding Blade', type_line: 'Legendary Artifact — Equipment' },
+        { name: 'Withengar Unbound', type_line: 'Legendary Creature — Demon' },
+      ],
+    });
+    expect(elbrus.canBeCommander).toBe(false);
+  });
+});

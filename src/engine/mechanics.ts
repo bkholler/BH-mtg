@@ -1,0 +1,2529 @@
+import type {
+  CardData,
+  CardInstance,
+  ColorSymbol,
+  GameState,
+  ManaColor,
+  ManaCost,
+  PendingChoice,
+  PlayerState,
+  StackItem,
+} from '@/types';
+import {
+  createTokenCardInstance,
+  getEffectiveKeywords,
+  getEffectivePowerToughness,
+  hasFlash,
+  hasKeyword,
+  isCreature,
+  isInstant,
+  isLand,
+  isPlaneswalker,
+} from './cardUtils';
+import { compileCard } from './compiler';
+import { drawCardsForPlayer, fireTriggers } from './effects';
+import {
+  computeAutoTapPlan,
+  createEmptyManaPool,
+  parseManaCost,
+  payManaCost,
+} from './mana';
+import { initPlaneswalkerCounters, LOYALTY_ACTIVATED_TURN_KEY } from './planeswalkers';
+import { shuffleArray } from './rng';
+import {
+  appendLog,
+  getInternalTagValue,
+  hasInternalTag,
+  moveCardToZone,
+  removeInternalTag,
+  removePermanentFromCombat,
+  runStateBasedActions,
+  setInternalTag,
+} from './sba';
+
+// ============================================================================
+// Internal Metadata Keys & Shared Helpers (stored via sba.ts tags in `card.notes`,
+// NEVER polluting `card.counters`!)
+// ============================================================================
+
+const PHASED_OUT_TAG = 'phased_out';
+const PHASED_OUT_DIRECT = 'direct';
+const PHASED_OUT_INDIRECT = 'indirect';
+const GOAD_TAG = 'goaded_by';
+const FLASHBACK_CAST_TAG = 'flashback_cast';
+const DEATHTOUCH_DAMAGED_TAG = 'deathtouch_damaged';
+const EVOKE_PENDING_TAG = 'evoke_pending';
+const PLAYER_EXPERIENCE_TAG = 'player_experience';
+
+interface GameStateWithMonarch extends GameState {
+  monarchPlayerId?: string | null;
+}
+
+const WORD_TO_NUM: Record<string, number> = {
+  zero: 0,
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+};
+
+function parseWordOrInt(raw: string): number {
+  const lower = raw.trim().toLowerCase();
+  if (WORD_TO_NUM[lower] !== undefined) return WORD_TO_NUM[lower];
+  const parsed = parseInt(lower, 10);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function stripReminderText(text: string): string {
+  return text.replace(/\([^)]*\)/g, '').trim();
+}
+
+/**
+ * Returns true if a key in `CardInstance.counters` is internal engine metadata rather than
+ * a real MTG counter (must never be proliferated!).
+ */
+export function isInternalCounterKey(key: string): boolean {
+  return key.startsWith('__') || key === LOYALTY_ACTIVATED_TURN_KEY;
+}
+
+function nextMechanicTokenId(state: GameState, prefix: string): string {
+  let seq = Object.keys(state.cards).length + 1;
+  let candidate = `${prefix}_${state.actionSequence}_${state.turnNumber}_${seq}`;
+  while (state.cards[candidate]) {
+    seq += 1;
+    candidate = `${prefix}_${state.actionSequence}_${state.turnNumber}_${seq}`;
+  }
+  return candidate;
+}
+
+/**
+ * Compute an auto-tap plan while temporarily excluding phased-out permanents and any
+ * permanent being tapped/sacrificed as part of its own activation cost.
+ */
+function computeAutoTapPlanSafe(
+  state: GameState,
+  playerId: string,
+  cost: ManaCost,
+  excludeInstanceIds: string[] = []
+): ReturnType<typeof computeAutoTapPlan> {
+  const excluded = new Set(excludeInstanceIds);
+  const saved: Array<{ inst: CardInstance; prevTapped: boolean }> = [];
+
+  for (const id of state.zones.battlefield) {
+    const inst = state.cards[id];
+    if (!inst) continue;
+    if (!inst.tapped && (isPhasedOut(inst) || excluded.has(id))) {
+      saved.push({ inst, prevTapped: false });
+      inst.tapped = true;
+    }
+  }
+
+  try {
+    return computeAutoTapPlan(state, playerId, cost, 0, 0);
+  } finally {
+    for (const entry of saved) {
+      entry.inst.tapped = entry.prevTapped;
+    }
+  }
+}
+
+function executeTapPlan(
+  state: GameState,
+  player: PlayerState,
+  taps: NonNullable<ReturnType<typeof computeAutoTapPlan>>['taps'],
+  events: string[]
+): void {
+  for (const tap of taps) {
+    const src = state.cards[tap.instanceId];
+    if (!src || src.zone !== 'battlefield') continue;
+    src.tapped = true;
+    if (tap.consumedColors && tap.consumedColors.length > 0) {
+      for (const c of tap.consumedColors) {
+        if (player.manaPool[c] > 0) {
+          player.manaPool[c] -= 1;
+        }
+      }
+    }
+    if (tap.bundle) {
+      for (const c of tap.bundle) {
+        player.manaPool[c] += 1;
+      }
+    } else {
+      player.manaPool[tap.color] += tap.amount;
+    }
+    if (tap.painDamage && tap.painDamage > 0) {
+      player.life -= tap.painDamage;
+      events.push(`${src.card.name} deals ${tap.painDamage} damage to ${player.name}.`);
+    }
+  }
+  if (taps.length > 0) {
+    events.push(`${player.name} taps ${taps.length} mana source(s).`);
+  }
+}
+
+// ============================================================================
+// 1. Modal Spells (CR 700.2)
+// ============================================================================
+
+export interface ModalMode {
+  index: number;
+  text: string;
+}
+
+export interface ModalSpellSpec {
+  header: string;
+  minSelections: number;
+  maxSelections: number;
+  allowDuplicates: boolean;
+  modes: ModalMode[];
+}
+
+/**
+ * Parse modal spell instructions ("Choose one —", "Choose two —", "Choose one or more —",
+ * "Choose up to two —", "Choose one or both —", etc.) and bullet mode lines (`• ...`).
+ */
+export function parseModalChoices(oracleText: string): ModalSpellSpec | null {
+  if (!oracleText || !oracleText.trim()) return null;
+
+  const lines = oracleText.split(/\r?\n/);
+  const allowDuplicates = /you may choose the same mode more than once/i.test(oracleText);
+
+  const headerRegex =
+    /choose\s+(one or more|one or both|one or two|up to\s+(?:one|two|three|four|five|\d+)|one|two|three|four|five|\d+)(?:\s+that hasn't been chosen)?(?:\.\s*you may choose the same mode more than once\.?(?:\s*(?:—|\u2014|\u2013|--|-))?|\s*(?:—|\u2014|\u2013|--|-))/i;
+
+  let headerLineIndex = -1;
+  let headerMatch: RegExpMatchArray | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(headerRegex);
+    if (m) {
+      headerLineIndex = i;
+      headerMatch = m;
+      break;
+    }
+  }
+
+  if (headerLineIndex === -1 || !headerMatch) return null;
+
+  const modes: ModalMode[] = [];
+  for (let i = headerLineIndex + 1; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      if (modes.length > 0) break;
+      continue;
+    }
+    const bulletMatch = trimmed.match(/^(?:\u2022|•|\*|-)\s+(.+)$/);
+    if (bulletMatch) {
+      modes.push({ index: modes.length, text: bulletMatch[1].trim() });
+    } else if (modes.length > 0) {
+      // Stop collecting once a non-bullet line appears after modes started.
+      break;
+    }
+  }
+
+  if (modes.length < 2) return null;
+
+  const phrase = headerMatch[1].trim().toLowerCase();
+  let minSelections = 1;
+  let maxSelections = 1;
+
+  if (phrase === 'one or more') {
+    minSelections = 1;
+    maxSelections = modes.length;
+  } else if (phrase === 'one or both' || phrase === 'one or two') {
+    minSelections = 1;
+    maxSelections = Math.min(2, modes.length);
+  } else if (phrase.startsWith('up to')) {
+    const n = parseWordOrInt(phrase.replace(/^up to\s+/, ''));
+    minSelections = 0;
+    maxSelections = Math.min(Math.max(1, n), modes.length);
+  } else {
+    const n = parseWordOrInt(phrase);
+    minSelections = Math.min(Math.max(1, n), modes.length);
+    maxSelections = allowDuplicates ? Math.max(1, n) : minSelections;
+  }
+
+  return {
+    header: headerMatch[0].trim(),
+    minSelections,
+    maxSelections,
+    allowDuplicates,
+    modes,
+  };
+}
+
+/**
+ * Construct a clean `PendingChoice` (`kind: 'modal'`) for a modal spell or ability.
+ */
+export function buildModalPendingChoice(params: {
+  state: GameState;
+  playerId: string;
+  cardName: string;
+  oracleText: string;
+  sourceInstanceId?: string;
+  stackItemId?: string;
+}): PendingChoice | null {
+  const spec = parseModalChoices(params.oracleText);
+  if (!spec) return null;
+
+  return {
+    id: `choice_modal_${params.state.actionSequence}_${params.state.stack.length}`,
+    kind: 'modal',
+    playerId: params.playerId,
+    prompt: `Choose modes for ${params.cardName} (${spec.header})`,
+    sourceInstanceId: params.sourceInstanceId,
+    stackItemId: params.stackItemId,
+    cardName: params.cardName,
+    minSelections: spec.minSelections,
+    maxSelections: spec.maxSelections,
+    options: spec.modes.map((m) => ({
+      id: `mode_${m.index}`,
+      label: `Mode ${m.index + 1}: ${m.text}`,
+      description: m.text,
+    })),
+    oracleText: params.oracleText,
+  };
+}
+
+/**
+ * Return the selected mode clauses for `chosenModes` in printed card order (CR 700.2 / 608.2c).
+ * Deduplicates repeated indices unless the card explicitly allows choosing the same mode more than once.
+ */
+export function getSelectedModeClauses(oracleText: string, chosenModes: number[]): string[] {
+  const spec = parseModalChoices(oracleText);
+  if (!spec || chosenModes.length === 0) return [];
+
+  const valid = chosenModes.filter(
+    (idx) => Number.isInteger(idx) && idx >= 0 && idx < spec.modes.length
+  );
+
+  const normalized = spec.allowDuplicates ? [...valid] : Array.from(new Set(valid));
+  // CR 700.2 / 608.2c: Modes are always carried out in the order printed on the card.
+  normalized.sort((a, b) => a - b);
+
+  const capped = normalized.slice(0, spec.maxSelections);
+  return capped.map((idx) => spec.modes[idx].text);
+}
+
+// ============================================================================
+// 2. Storm (CR 702.40)
+// ============================================================================
+
+export function hasStorm(card: CardData): boolean {
+  if (hasKeyword(card.keywords, 'storm')) return true;
+  const cleaned = stripReminderText(card.oracleText ?? '');
+  return /(?:^|\n)\s*storm\b/i.test(cleaned);
+}
+
+/**
+ * Count the total number of spells cast by ALL players this turn (CR 702.40a).
+ * Includes spells cast by opponents and even players who later left the game.
+ */
+export function countSpellsCastThisTurn(state: GameState): number {
+  let total = 0;
+  for (const player of state.players) {
+    total += Math.max(0, player.cardsCastThisTurn ?? 0);
+  }
+  return total;
+}
+
+/**
+ * Create `max(0, totalSpellsCastThisTurn - 1)` Storm copies of `originalStackItem`
+ * and push them onto `state.stack` ABOVE the original spell (LIFO — copies resolve first).
+ *
+ * Per CR 707.10, Storm copies are NOT cast: they do NOT increment `cardsCastThisTurn`
+ * and do NOT trigger Storm again. Each copy uses a synthetic `sourceInstanceId` so
+ * resolving a copy never moves the physical original card to the graveyard prematurely.
+ */
+export function createStormCopies(
+  state: GameState,
+  originalStackItem: StackItem,
+  events?: string[]
+): StackItem[] {
+  if (originalStackItem.kind !== 'spell') return [];
+
+  const totalCast = countSpellsCastThisTurn(state);
+  const copyCount = Math.max(0, totalCast - 1);
+  if (copyCount === 0) return [];
+
+  const sourceEffects =
+    originalStackItem.compiledEffects ??
+    (originalStackItem.card ? compileCard(originalStackItem.card).effects : []);
+  const resolutionEffects = sourceEffects.filter((e) => e.timing === 'spell_resolution');
+
+  const copies: StackItem[] = [];
+  for (let i = 0; i < copyCount; i++) {
+    const copyNum = i + 1;
+    const copy: StackItem = {
+      id: `${originalStackItem.id}_storm_${copyNum}`,
+      kind: 'spell',
+      sourceInstanceId: `${originalStackItem.id}_storm_copy_${copyNum}`,
+      controllerId: originalStackItem.controllerId,
+      cardName: originalStackItem.cardName,
+      card: originalStackItem.card,
+      abilityText: `Storm copy #${copyNum} of ${originalStackItem.cardName}`,
+      targets: originalStackItem.targets.map((t) => ({ ...t })),
+      chosenModes: originalStackItem.chosenModes ? [...originalStackItem.chosenModes] : undefined,
+      xValue: originalStackItem.xValue,
+      automationTier: originalStackItem.automationTier,
+      compiledEffects: resolutionEffects.length > 0 ? resolutionEffects : undefined,
+      requiresManualResolution: originalStackItem.requiresManualResolution,
+      createdAtTurn: state.turnNumber,
+    };
+    state.stack.push(copy);
+    copies.push(copy);
+  }
+
+  state.passedPriorityPlayerIds = [];
+
+  const msg = `Storm triggers for ${originalStackItem.cardName}: ${copyCount} cop${copyCount === 1 ? 'y' : 'ies'} put on the stack (storm count: ${totalCast}).`;
+  events?.push(msg);
+  appendLog(state, 'ability', msg, {
+    actorPlayerId: originalStackItem.controllerId,
+    cardName: originalStackItem.cardName,
+    instanceId: originalStackItem.sourceInstanceId,
+  });
+
+  return copies;
+}
+
+// ============================================================================
+// 3. Cascade (CR 702.85)
+// ============================================================================
+
+export interface CascadeResult {
+  hitInstanceId: string | null;
+  castStackItem: StackItem | null;
+  exiledInstanceIds: string[];
+  bottomedInstanceIds: string[];
+  events: string[];
+}
+
+export function hasCascade(card: CardData): boolean {
+  if (hasKeyword(card.keywords, 'cascade')) return true;
+  const cleaned = stripReminderText(card.oracleText ?? '');
+  return /(?:^|\n)\s*cascade\b/i.test(cleaned);
+}
+
+/**
+ * Resolve Cascade (CR 702.85a) for `casterId` from a spell of mana value `sourceManaValue`:
+ * 1. Exile cards from the top of `casterId`'s library (index 0) until hitting a NONLAND card
+ *    whose mana value (`card.cmc`) is STRICTLY LESS than `sourceManaValue`.
+ * 2. If found and `acceptCast !== false`, cast it without paying its mana cost onto `state.stack`
+ *    (with X = 0 per CR 107.3b, incrementing `cardsCastThisTurn` & `cardsCastThisGame`).
+ * 3. Put all other exiled cards (or all exiled cards if declined / none found) on the bottom
+ *    of `casterId`'s library in a deterministic random order via `shuffleArray`.
+ */
+export function resolveCascade(
+  state: GameState,
+  casterId: string,
+  sourceManaValue: number,
+  options?: { acceptCast?: boolean; events?: string[] }
+): CascadeResult {
+  const events: string[] = options?.events ?? [];
+  const acceptCast = options?.acceptCast ?? true;
+  const player = state.players.find((p) => p.id === casterId);
+  if (!player || player.eliminated) {
+    return {
+      hitInstanceId: null,
+      castStackItem: null,
+      exiledInstanceIds: [],
+      bottomedInstanceIds: [],
+      events,
+    };
+  }
+
+  const exiledInstanceIds: string[] = [];
+  let hitInstanceId: string | null = null;
+  const library = state.zones.libraries[casterId] ?? [];
+
+  while (library.length > 0) {
+    const topId = library[0];
+    const cardInst = state.cards[topId];
+    if (!cardInst) {
+      library.shift();
+      continue;
+    }
+
+    // Move top card of library to exile (skip commander replacement while Cascade resolves)
+    moveCardToZone(state, topId, 'exile', {
+      skipCommanderReplacement: true,
+      events,
+    });
+    exiledInstanceIds.push(topId);
+
+    // CR 702.85a: Must be NONLAND and strictly LESS than sourceManaValue
+    if (!isLand(cardInst.card) && cardInst.card.cmc < sourceManaValue) {
+      hitInstanceId = topId;
+      break;
+    }
+  }
+
+  let castStackItem: StackItem | null = null;
+  if (hitInstanceId && acceptCast) {
+    const hitCard = state.cards[hitInstanceId];
+    if (hitCard) {
+      moveCardToZone(state, hitInstanceId, 'stack', { events });
+      hitCard.controllerId = casterId;
+      const compiled = compileCard(hitCard.card);
+      castStackItem = {
+        id: `stk_${state.actionSequence}_${state.stack.length + 1}_${hitCard.instanceId}_cascade`,
+        kind: 'spell',
+        sourceInstanceId: hitCard.instanceId,
+        controllerId: casterId,
+        cardName: hitCard.card.name,
+        card: hitCard.card,
+        targets: [],
+        xValue: 0,
+        manaPaid: createEmptyManaPool(),
+        automationTier: compiled.tier,
+        compiledEffects: compiled.effects,
+        requiresManualResolution: compiled.tier === 'manual',
+        createdAtTurn: state.turnNumber,
+      };
+      state.stack.push(castStackItem);
+      state.passedPriorityPlayerIds = [];
+
+      // Casting via Cascade counts as casting a spell (e.g. for Storm and cast triggers).
+      player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+      player.cardsCastThisGame[hitCard.card.name] =
+        (player.cardsCastThisGame[hitCard.card.name] ?? 0) + 1;
+
+      const msg = `${player.name} cascades into ${hitCard.card.name} (MV ${hitCard.card.cmc} < ${sourceManaValue}) and casts it without paying its mana cost.`;
+      events.push(msg);
+      appendLog(state, 'cast', msg, {
+        actorPlayerId: casterId,
+        cardName: hitCard.card.name,
+        instanceId: hitCard.instanceId,
+      });
+    }
+  }
+
+  // Put all uncast exiled cards on the bottom of library in deterministic random order
+  const uncastIds =
+    hitInstanceId && castStackItem
+      ? exiledInstanceIds.filter((id) => id !== hitInstanceId)
+      : [...exiledInstanceIds];
+
+  let bottomedInstanceIds: string[] = [];
+  if (uncastIds.length > 0) {
+    const shuffled = shuffleArray(uncastIds, state.rngSeed);
+    state.rngSeed = shuffled.nextSeed;
+    bottomedInstanceIds = shuffled.value;
+
+    for (const id of bottomedInstanceIds) {
+      const ownerId = state.cards[id]?.ownerId ?? casterId;
+      moveCardToZone(state, id, 'library', {
+        toOwnerId: ownerId,
+        position: 'bottom',
+        events,
+      });
+    }
+  }
+
+  // CR 702.85a / 603.3: Fire cast_spell triggers (e.g. Rhystic Study, Niv-Mizzet) onto stack above cascaded spell
+  if (hitInstanceId && castStackItem && state.cards[hitInstanceId]) {
+    fireTriggers(
+      state,
+      'cast_spell',
+      { actorPlayerId: casterId, spellCard: state.cards[hitInstanceId] },
+      events
+    );
+  }
+
+  if (!castStackItem) {
+    const msg =
+      hitInstanceId && !acceptCast
+        ? `${player.name} declined to cast cascaded card; ${bottomedInstanceIds.length} exiled card(s) put on bottom of library in random order.`
+        : `${player.name}'s Cascade found no nonland card with MV < ${sourceManaValue}; ${bottomedInstanceIds.length} card(s) put on bottom of library in random order.`;
+    events.push(msg);
+    appendLog(state, 'ability', msg, { actorPlayerId: casterId });
+  }
+
+  return {
+    hitInstanceId,
+    castStackItem,
+    exiledInstanceIds,
+    bottomedInstanceIds,
+    events,
+  };
+}
+
+// ============================================================================
+// 4. Cycling (CR 702.29)
+// ============================================================================
+
+export interface CyclingActivationResult {
+  ok: boolean;
+  error?: string;
+  costPaid?: string;
+  stackItem?: StackItem;
+  events: string[];
+}
+
+/**
+ * Parse a standard Cycling mana cost from Oracle text (e.g. "Cycling {2}" -> "{2}").
+ * Ignores typecycling ("Plainscycling {2}", "Basic landcycling {1}{G}") and reminder text.
+ */
+export function parseCyclingCost(oracleText: string): string | null {
+  if (!oracleText) return null;
+  const cleaned = stripReminderText(oracleText);
+  const lines = cleaned.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Match standalone keyword "Cycling {cost}" (at start of line or after comma/semicolon),
+    // NOT "Plainscycling", "Landcycling", "Wizardcycling", etc.
+    const match = line.match(/(?:^|[,;]\s*)cycling\s+((?:\{[^}\s]+\})+)/i);
+    if (match) {
+      return match[1].trim();
+    }
+  }
+  return null;
+}
+
+export function validateCyclingActivation(
+  state: GameState,
+  playerId: string,
+  instanceId: string
+): { ok: boolean; error?: string; cost?: string; parsedCost?: ManaCost } {
+  if (state.status !== 'playing') {
+    return { ok: false, error: 'Cycling can only be activated during active gameplay.' };
+  }
+
+  const player = state.players.find((p) => p.id === playerId);
+  if (!player || player.eliminated) {
+    return { ok: false, error: 'Player is not active in the game.' };
+  }
+
+  if (state.pendingChoice !== null) {
+    return { ok: false, error: 'Cannot cycle a card while a pending choice is open.' };
+  }
+
+  const priorityPlayer = state.players[state.priorityPlayerIndex];
+  if (!priorityPlayer || priorityPlayer.id !== playerId) {
+    return { ok: false, error: 'You do not have priority to cycle a card.' };
+  }
+
+  const hand = state.zones.hands[playerId] ?? [];
+  const card = state.cards[instanceId];
+  if (!card || card.zone !== 'hand' || !hand.includes(instanceId)) {
+    return { ok: false, error: 'You can only cycle a card from your hand.' };
+  }
+
+  const cost = parseCyclingCost(card.card.oracleText);
+  if (!cost) {
+    return { ok: false, error: `${card.card.name} does not have a mana Cycling ability.` };
+  }
+
+  const parsedCost = parseManaCost(cost);
+  const plan = computeAutoTapPlanSafe(state, playerId, parsedCost);
+  if (!plan) {
+    return { ok: false, error: `Not enough mana to pay Cycling ${cost} for ${card.card.name}.` };
+  }
+
+  return { ok: true, cost, parsedCost };
+}
+
+/**
+ * Boolean legality check for activating Cycling (CR 702.29a — instant speed from hand).
+ */
+export function canActivateCycling(
+  state: GameState,
+  playerId: string,
+  instanceId: string
+): boolean {
+  return validateCyclingActivation(state, playerId, instanceId).ok;
+}
+
+/**
+ * Activate Cycling on `instanceId` from `playerId`'s hand:
+ * pays the cycling mana cost (auto-tapping sources if needed), discards the card to
+ * its owner's graveyard as a cost, and draws 1 card.
+ */
+export function activateCycling(
+  state: GameState,
+  playerId: string,
+  instanceId: string,
+  options?: { useStack?: boolean; events?: string[] }
+): CyclingActivationResult {
+  const events: string[] = options?.events ?? [];
+  const check = validateCyclingActivation(state, playerId, instanceId);
+  if (!check.ok || !check.cost || !check.parsedCost) {
+    return { ok: false, error: check.error, events };
+  }
+
+  const player = state.players.find((p) => p.id === playerId)!;
+  const card = state.cards[instanceId]!;
+
+  // Pay cycling mana cost
+  const plan = computeAutoTapPlanSafe(state, playerId, check.parsedCost);
+  if (!plan) {
+    return { ok: false, error: `Not enough mana to pay Cycling ${check.cost}.`, events };
+  }
+  executeTapPlan(state, player, plan.taps, events);
+  const remainingPool = payManaCost(player.manaPool, check.parsedCost, 0, 0);
+  if (!remainingPool) {
+    return { ok: false, error: 'Failed to deduct cycling mana cost.', events };
+  }
+  player.manaPool = remainingPool;
+
+  // Discard card from hand to owner's graveyard as a cost BEFORE drawing
+  moveCardToZone(state, instanceId, 'graveyard', { events });
+
+  const msg = `${player.name} cycles ${card.card.name} (${check.cost}).`;
+  events.push(msg);
+  appendLog(state, 'ability', msg, {
+    actorPlayerId: playerId,
+    cardName: card.card.name,
+    instanceId,
+  });
+
+  if (options?.useStack) {
+    const stackItem: StackItem = {
+      id: `stk_${state.actionSequence}_${state.stack.length + 1}_${instanceId}_cycle`,
+      kind: 'activated_ability',
+      sourceInstanceId: instanceId,
+      controllerId: playerId,
+      cardName: card.card.name,
+      card: card.card,
+      abilityText: `Cycling (${check.cost}): Draw a card.`,
+      targets: [],
+      automationTier: 'compiled',
+      compiledEffects: [
+        {
+          id: `cycle_draw_${instanceId}`,
+          timing: 'activated',
+          actions: [{ type: 'draw', amount: 1, target: 'self' }],
+          description: 'Draw a card.',
+          tier: 'compiled',
+        },
+      ],
+      createdAtTurn: state.turnNumber,
+    };
+    state.stack.push(stackItem);
+    state.passedPriorityPlayerIds = [];
+    return { ok: true, costPaid: check.cost, stackItem, events };
+  }
+
+  // Draw 1 card immediately (default) and run SBAs (in case of deck-out)
+  drawCardsForPlayer(state, playerId, 1, events);
+  runStateBasedActions(state, events);
+
+  return { ok: true, costPaid: check.cost, events };
+}
+
+// ============================================================================
+// 5. Alternate & Additional Costs (Kicker, Overload, Evoke, Flashback, Escape)
+// ============================================================================
+
+export interface ParsedAlternateCosts {
+  kicker?: {
+    cost: string;
+    raw: string;
+    isMultikicker: boolean;
+  };
+  overload?: {
+    cost: string;
+    raw: string;
+  };
+  evoke?: {
+    cost: string;
+    raw: string;
+  };
+  flashback?: {
+    cost: string;
+    raw: string;
+    lifeCost?: number;
+    isNonManaCost?: boolean;
+  };
+  escape?: {
+    cost: string;
+    exileCount: number;
+    raw: string;
+  };
+}
+
+/**
+ * Parse Kicker/Multikicker (CR 702.33), Overload (CR 702.96), Evoke (CR 702.74),
+ * Flashback (CR 702.34), and Escape (CR 702.138) costs from Oracle text.
+ * Strips parenthetical reminder text first to prevent false positives.
+ */
+export function parseAlternateCosts(oracleText: string): ParsedAlternateCosts {
+  const result: ParsedAlternateCosts = {};
+  if (!oracleText) return result;
+
+  const cleaned = stripReminderText(oracleText);
+  const lines = cleaned.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // Kicker / Multikicker
+    const kickerMatch = line.match(
+      /^(multi)?kicker(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+|.+?)\.?$/i
+    );
+    if (kickerMatch && !result.kicker) {
+      const costStr = kickerMatch[2].trim();
+      const manaOnly = costStr.match(/^((?:\{[^}\s]+\})+)/);
+      result.kicker = {
+        cost: manaOnly ? manaOnly[1] : costStr,
+        raw: line,
+        isMultikicker: Boolean(kickerMatch[1]),
+      };
+      continue;
+    }
+
+    // Overload
+    const overloadMatch = line.match(/^overload\s+((?:\{[^}\s]+\})+)/i);
+    if (overloadMatch && !result.overload) {
+      result.overload = {
+        cost: overloadMatch[1].trim(),
+        raw: line,
+      };
+      continue;
+    }
+
+    // Evoke
+    const evokeMatch = line.match(
+      /^evoke(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+|.+?)\.?$/i
+    );
+    if (evokeMatch && !result.evoke) {
+      const costStr = evokeMatch[1].trim();
+      const manaOnly = costStr.match(/^((?:\{[^}\s]+\})+)/);
+      result.evoke = {
+        cost: manaOnly ? manaOnly[1] : costStr,
+        raw: line,
+      };
+      continue;
+    }
+
+    // Flashback (supports "Flashback {2}{R}", "Flashback—{1}{U}, Pay 3 life.", and non-mana/multi-part costs like Conflagrate & Dread Return)
+    const flashbackManaMatch = line.match(
+      /^flashback(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+)(?:,\s*pay\s+(\d+)\s+life)?\.?$/i
+    );
+    if (flashbackManaMatch && !result.flashback) {
+      const lifeCost = flashbackManaMatch[2] ? parseInt(flashbackManaMatch[2], 10) : undefined;
+      result.flashback = {
+        cost: flashbackManaMatch[1].trim(),
+        raw: line,
+        ...(lifeCost !== undefined ? { lifeCost } : {}),
+      };
+      continue;
+    }
+    const flashbackOtherMatch = line.match(/^flashback\s*(?:—|\u2014|-)\s*(.+?)\.?$/i);
+    if (flashbackOtherMatch && !result.flashback) {
+      result.flashback = {
+        cost: flashbackOtherMatch[1].trim(),
+        raw: line,
+        isNonManaCost: true,
+      };
+      continue;
+    }
+
+    // Escape (e.g. "Escape—{G}{G}{U}{U}, Exile five other cards from your graveyard.")
+    const escapeMatch = line.match(
+      /^escape(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+),\s*exile\s+(\w+|\d+)\s+other\s+cards?\s+from\s+your\s+graveyard/i
+    );
+    if (escapeMatch && !result.escape) {
+      result.escape = {
+        cost: escapeMatch[1].trim(),
+        exileCount: Math.max(1, parseWordOrInt(escapeMatch[2])),
+        raw: line,
+      };
+      continue;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Combine a spell's base mana cost with its Kicker (or Multikicker × count) additional cost (CR 702.33).
+ */
+export function computeKickedManaCost(
+  baseManaCost: string,
+  kickerCost: string,
+  kickCount = 1
+): ManaCost {
+  const count = Math.max(0, Math.floor(kickCount));
+  let combinedRaw = baseManaCost.trim();
+  for (let i = 0; i < count; i++) {
+    combinedRaw += kickerCost.trim();
+  }
+  return parseManaCost(combinedRaw);
+}
+
+/**
+ * Transform a spell's Oracle text when cast for its Overload cost (CR 702.96a):
+ * removes the Overload ability line and replaces every instance of "target" with "each"
+ * (preserving capitalization). Overloaded spells have NO targets (bypassing Hexproof/Shroud).
+ */
+export function applyOverloadText(oracleText: string): string {
+  const cleaned = stripReminderText(oracleText);
+  const keptLines = cleaned
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !/^overload\b/i.test(l));
+
+  return keptLines
+    .join('\n')
+    .replace(/\bTarget\b/g, 'Each')
+    .replace(/\btarget\b/g, 'each');
+}
+
+/**
+ * Push the Evoke ETB sacrifice trigger onto `state.stack` (CR 702.74a).
+ * Tags the permanent with `evoke_pending` so that if it is blinked or leaves the battlefield
+ * before the trigger resolves (CR 400.7), the new game object is NOT sacrificed.
+ */
+export function createEvokeSacrificeTrigger(
+  state: GameState,
+  instanceId: string,
+  controllerId: string,
+  events?: string[]
+): StackItem | null {
+  const inst = state.cards[instanceId];
+  if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) return null;
+
+  setInternalTag(inst, EVOKE_PENDING_TAG, '1');
+
+  const stackItem: StackItem = {
+    id: `stk_${state.actionSequence}_${state.stack.length + 1}_${instanceId}_evoke_sac`,
+    kind: 'triggered_ability',
+    sourceInstanceId: instanceId,
+    controllerId,
+    cardName: inst.card.name,
+    card: inst.card,
+    abilityText: `When ${inst.card.name} enters the battlefield, if its evoke cost was paid, its controller sacrifices it.`,
+    targets: [],
+    automationTier: 'scripted',
+    compiledEffects: [
+      {
+        id: `evoke_sac_${instanceId}`,
+        timing: 'triggered',
+        trigger: 'etb',
+        actions: [{ type: 'scripted_handler', scriptId: 'evoke_sacrifice' }],
+        description: `Sacrifice ${inst.card.name} (Evoke).`,
+        tier: 'scripted',
+      },
+    ],
+    createdAtTurn: state.turnNumber,
+  };
+
+  state.stack.push(stackItem);
+  state.passedPriorityPlayerIds = [];
+
+  const msg = `Evoke trigger for ${inst.card.name} goes on the stack (sacrifice on resolution).`;
+  events?.push(msg);
+  appendLog(state, 'ability', msg, {
+    actorPlayerId: controllerId,
+    cardName: inst.card.name,
+    instanceId,
+  });
+
+  return stackItem;
+}
+
+/**
+ * Resolve the Evoke ETB sacrifice trigger (CR 702.74a / 400.7):
+ * Only sacrifices the permanent if the SAME game object (still carrying `evoke_pending`) is
+ * on the battlefield and phased in; blinking it in response clears `evoke_pending` and keeps it alive!
+ */
+export function resolveEvokeSacrifice(
+  state: GameState,
+  instanceId: string,
+  events?: string[]
+): boolean {
+  const outEvents = events ?? [];
+  const inst = state.cards[instanceId];
+  if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) return false;
+  if (!hasInternalTag(inst, EVOKE_PENDING_TAG)) return false;
+
+  removeInternalTag(inst, EVOKE_PENDING_TAG);
+
+  moveCardToZone(state, instanceId, 'graveyard', {
+    events: outEvents,
+    onDied: (deadId, deadCtrl) =>
+      fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, outEvents),
+  });
+
+  const msg = `${inst.card.name} is sacrificed due to Evoke.`;
+  outEvents.push(msg);
+  appendLog(state, 'zone', msg, {
+    actorPlayerId: inst.controllerId,
+    cardName: inst.card.name,
+    instanceId,
+  });
+
+  runStateBasedActions(state, outEvents);
+  return true;
+}
+
+/**
+ * Check whether `playerId` can legally cast `instanceId` from their graveyard using Flashback (CR 702.34a).
+ */
+export function canCastWithFlashback(
+  state: GameState,
+  playerId: string,
+  instanceId: string
+): boolean {
+  if (state.status !== 'playing') return false;
+  if (state.pendingChoice !== null) return false;
+  const player = state.players.find((p) => p.id === playerId);
+  if (!player || player.eliminated) return false;
+  if (state.players[state.priorityPlayerIndex]?.id !== playerId) return false;
+
+  const gy = state.zones.graveyards[playerId] ?? [];
+  const card = state.cards[instanceId];
+  if (!card || card.zone !== 'graveyard' || !gy.includes(instanceId)) return false;
+
+  const alt = parseAlternateCosts(card.card.oracleText);
+  if (!alt.flashback || alt.flashback.isNonManaCost) return false;
+
+  // Timing check: instants & flash at instant speed; sorceries only at sorcery speed.
+  const instantSpeed = isInstant(card.card) || hasFlash(card.card);
+  if (!instantSpeed) {
+    const isActive = state.players[state.activePlayerIndex]?.id === playerId;
+    const isMainPhase = state.step === 'precombat_main' || state.step === 'postcombat_main';
+    if (!isActive || !isMainPhase || state.stack.length > 0) return false;
+  }
+
+  // CR 119.4: A player can pay an exact life total down to 0, only disallowed if life < cost.
+  if (alt.flashback.lifeCost && player.life < alt.flashback.lifeCost) {
+    return false;
+  }
+
+  const cost = parseManaCost(alt.flashback.cost);
+  return computeAutoTapPlanSafe(state, playerId, cost) !== null;
+}
+
+/**
+ * Cast `instanceId` from `playerId`'s graveyard using Flashback (CR 702.34a):
+ * pays the flashback cost, puts the spell on `state.stack`, increments `cardsCastThisTurn`,
+ * and marks it so that leaving the stack exiles it instead of returning it to the graveyard.
+ */
+export function castWithFlashback(
+  state: GameState,
+  playerId: string,
+  instanceId: string,
+  options?: { events?: string[] }
+): { ok: boolean; error?: string; stackItem?: StackItem; events: string[] } {
+  const events: string[] = options?.events ?? [];
+  if (!canCastWithFlashback(state, playerId, instanceId)) {
+    return { ok: false, error: 'Cannot cast this card with Flashback right now.', events };
+  }
+
+  const player = state.players.find((p) => p.id === playerId)!;
+  const card = state.cards[instanceId]!;
+  const fb = parseAlternateCosts(card.card.oracleText).flashback!;
+  const cost = parseManaCost(fb.cost);
+
+  const plan = computeAutoTapPlanSafe(state, playerId, cost);
+  if (!plan) {
+    return { ok: false, error: `Not enough mana for Flashback ${fb.cost}.`, events };
+  }
+
+  executeTapPlan(state, player, plan.taps, events);
+  const rem = payManaCost(player.manaPool, cost, 0, 0);
+  if (!rem) {
+    return { ok: false, error: 'Failed to pay Flashback mana cost.', events };
+  }
+  player.manaPool = rem;
+
+  if (fb.lifeCost) {
+    player.life -= fb.lifeCost;
+  }
+
+  moveCardToZone(state, instanceId, 'stack', { events });
+  card.controllerId = playerId;
+  setInternalTag(card, FLASHBACK_CAST_TAG, '1');
+
+  const compiled = compileCard(card.card);
+  const stackItem: StackItem = {
+    id: `stk_${state.actionSequence}_${state.stack.length + 1}_${instanceId}_flashback`,
+    kind: 'spell',
+    sourceInstanceId: instanceId,
+    controllerId: playerId,
+    cardName: card.card.name,
+    card: card.card,
+    targets: [],
+    automationTier: compiled.tier,
+    compiledEffects: compiled.effects,
+    requiresManualResolution: compiled.tier === 'manual',
+    createdAtTurn: state.turnNumber,
+  };
+
+  state.stack.push(stackItem);
+  state.passedPriorityPlayerIds = [];
+  player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+  player.cardsCastThisGame[card.card.name] =
+    (player.cardsCastThisGame[card.card.name] ?? 0) + 1;
+
+  const msg = `${player.name} casts ${card.card.name} from the graveyard using Flashback (${fb.cost}).`;
+  events.push(msg);
+  appendLog(state, 'cast', msg, {
+    actorPlayerId: playerId,
+    cardName: card.card.name,
+    instanceId,
+  });
+
+  fireTriggers(state, 'cast_spell', { actorPlayerId: playerId, spellCard: card }, events);
+  runStateBasedActions(state, events);
+
+  return { ok: true, stackItem, events };
+}
+
+/**
+ * CR 702.34a replacement effect: if a spell cast with Flashback leaves the stack
+ * (whether it resolves OR is countered), exile it instead of putting it into the graveyard.
+ */
+export function exileIfFlashback(
+  state: GameState,
+  instanceId: string,
+  events?: string[]
+): boolean {
+  const card = state.cards[instanceId];
+  if (!card || !hasInternalTag(card, FLASHBACK_CAST_TAG)) return false;
+
+  removeInternalTag(card, FLASHBACK_CAST_TAG);
+  moveCardToZone(state, instanceId, 'exile', { events });
+
+  const msg = `${card.card.name} is exiled instead of going to the graveyard (Flashback).`;
+  events?.push(msg);
+  appendLog(state, 'zone', msg, {
+    actorPlayerId: card.ownerId,
+    cardName: card.card.name,
+    instanceId,
+  });
+
+  return true;
+}
+
+/**
+ * Check whether `playerId` can legally cast `instanceId` from their graveyard using Escape (CR 702.138a):
+ * must have at least `escape.exileCount` OTHER cards in their graveyard plus required mana.
+ */
+export function canCastWithEscape(
+  state: GameState,
+  playerId: string,
+  instanceId: string
+): boolean {
+  if (state.status !== 'playing') return false;
+  if (state.pendingChoice !== null) return false;
+  const player = state.players.find((p) => p.id === playerId);
+  if (!player || player.eliminated) return false;
+  if (state.players[state.priorityPlayerIndex]?.id !== playerId) return false;
+
+  const gy = state.zones.graveyards[playerId] ?? [];
+  const card = state.cards[instanceId];
+  if (!card || card.zone !== 'graveyard' || !gy.includes(instanceId)) return false;
+
+  const alt = parseAlternateCosts(card.card.oracleText);
+  if (!alt.escape) return false;
+
+  const otherCardsInGy = gy.filter((id) => id !== instanceId);
+  if (otherCardsInGy.length < alt.escape.exileCount) return false;
+
+  const instantSpeed = isInstant(card.card) || hasFlash(card.card);
+  if (!instantSpeed) {
+    const isActive = state.players[state.activePlayerIndex]?.id === playerId;
+    const isMainPhase = state.step === 'precombat_main' || state.step === 'postcombat_main';
+    if (!isActive || !isMainPhase || state.stack.length > 0) return false;
+  }
+
+  const cost = parseManaCost(alt.escape.cost);
+  return computeAutoTapPlanSafe(state, playerId, cost) !== null;
+}
+
+// ============================================================================
+// 6. Proliferate (CR 701.27)
+// ============================================================================
+
+export interface ProliferateResult {
+  proliferatedPermanents: Record<string, string[]>;
+  proliferatedPlayers: string[];
+  events: string[];
+}
+
+/**
+ * Resolve Proliferate (CR 701.27a):
+ * - Does NOT target (can choose permanents with Hexproof or Shroud).
+ * - For each chosen phased-in permanent on the battlefield, adds +1 to EVERY existing real
+ *   counter type (`count > 0` and not internal engine metadata). Permanents with no counters
+ *   receive nothing.
+ * - For each chosen alive player, adds +1 poison counter ONLY if they already have >= 1 poison
+ *   counter (players with 0 poison receive nothing!).
+ * - Deduplicates repeated IDs so each permanent/player is proliferated at most once.
+ * - Runs State-Based Actions afterward (e.g. 10th poison counter eliminates player).
+ */
+export function resolveProliferate(
+  state: GameState,
+  playerId: string,
+  targetInstanceIds: string[],
+  targetPlayerIds: string[],
+  options?: {
+    events?: string[];
+    applyCounterReplacement?: (
+      baseAmount: number,
+      card: CardInstance,
+      counterType: string
+    ) => number;
+    applyPlayerCounterReplacement?: (
+      baseAmount: number,
+      targetPlayerId: string,
+      counterType: string
+    ) => number;
+  }
+): ProliferateResult {
+  const events: string[] = options?.events ?? [];
+  const proliferatedPermanents: Record<string, string[]> = {};
+  const proliferatedPlayers: string[] = [];
+
+  const uniqueInstances = Array.from(new Set(targetInstanceIds));
+  const uniquePlayers = Array.from(new Set(targetPlayerIds));
+
+  for (const id of uniqueInstances) {
+    const inst = state.cards[id];
+    if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) continue;
+
+    const addedTypes: string[] = [];
+    for (const [counterType, count] of Object.entries(inst.counters)) {
+      if (isInternalCounterKey(counterType)) continue;
+      if (count <= 0) continue;
+
+      const delta = options?.applyCounterReplacement
+        ? Math.max(0, Math.floor(options.applyCounterReplacement(1, inst, counterType)))
+        : 1;
+      if (delta > 0) {
+        inst.counters[counterType] = count + delta;
+        addedTypes.push(counterType);
+      }
+    }
+
+    if (addedTypes.length > 0) {
+      proliferatedPermanents[id] = addedTypes;
+    }
+  }
+
+  for (const pid of uniquePlayers) {
+    const p = state.players.find((pl) => pl.id === pid);
+    if (!p || p.eliminated) continue;
+    // CR 701.27a: Only add a poison counter if the player ALREADY has at least 1 poison counter!
+    if (p.poison > 0) {
+      const poisonDelta = options?.applyPlayerCounterReplacement
+        ? Math.max(0, Math.floor(options.applyPlayerCounterReplacement(1, pid, 'poison')))
+        : 1;
+      if (poisonDelta > 0) {
+        p.poison += poisonDelta;
+        proliferatedPlayers.push(pid);
+      }
+    }
+  }
+
+  const actor = state.players.find((p) => p.id === playerId);
+  const permCount = Object.keys(proliferatedPermanents).length;
+  const msg = `${actor?.name ?? playerId} proliferates (${permCount} permanent(s), ${proliferatedPlayers.length} player(s)).`;
+  events.push(msg);
+  appendLog(state, 'ability', msg, { actorPlayerId: playerId });
+
+  runStateBasedActions(state, events, (deadId, deadCtrl) =>
+    fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+  );
+
+  return {
+    proliferatedPermanents,
+    proliferatedPlayers,
+    events,
+  };
+}
+
+// ============================================================================
+// 7. Fight (CR 701.12)
+// ============================================================================
+
+export interface FightResult {
+  fought: boolean;
+  damageDealtByA: number;
+  damageDealtByB: number;
+  events: string[];
+}
+
+/**
+ * Resolve Fight between two creatures (CR 701.12):
+ * - If either permanent is missing, phased out, not on the battlefield, or not a creature,
+ *   NEITHER deals damage (CR 701.12b).
+ * - Both creatures simultaneously deal non-combat damage equal to their effective power
+ *   (`getEffectivePowerToughness`) to each other (CR 701.12a, 701.12d).
+ * - If a creature fights itself, it deals damage to itself equal to twice its power (CR 701.12c).
+ * - Respects Deathtouch (only when damage > 0), Lifelink (only when damage > 0), and Indestructible.
+ * - First Strike / Double Strike do NOT apply (fight is not combat damage).
+ */
+export function resolveFight(
+  state: GameState,
+  creatureAId: string,
+  creatureBId: string,
+  events?: string[]
+): FightResult {
+  const outEvents = events ?? [];
+  const a = state.cards[creatureAId];
+  const b = state.cards[creatureBId];
+
+  if (
+    !a ||
+    !b ||
+    a.zone !== 'battlefield' ||
+    b.zone !== 'battlefield' ||
+    isPhasedOut(a) ||
+    isPhasedOut(b) ||
+    !isCreature(a.card) ||
+    !isCreature(b.card)
+  ) {
+    return { fought: false, damageDealtByA: 0, damageDealtByB: 0, events: outEvents };
+  }
+
+  const ptA = getEffectivePowerToughness(state, creatureAId);
+  const ptB = getEffectivePowerToughness(state, creatureBId);
+  if (!ptA || !ptB) {
+    return { fought: false, damageDealtByA: 0, damageDealtByB: 0, events: outEvents };
+  }
+
+  const kwsA = getEffectiveKeywords(state, creatureAId);
+  const kwsB = getEffectiveKeywords(state, creatureBId);
+
+  const aDeathtouch = hasKeyword(kwsA, 'deathtouch');
+  const aLifelink = hasKeyword(kwsA, 'lifelink');
+  const bDeathtouch = hasKeyword(kwsB, 'deathtouch');
+  const bLifelink = hasKeyword(kwsB, 'lifelink');
+
+  const dmgA = Math.max(0, ptA.power);
+  const dmgB = Math.max(0, ptB.power);
+
+  // CR 701.12c: Self-fight deals twice its power to itself
+  if (creatureAId === creatureBId) {
+    const totalSelfDmg = dmgA * 2;
+    if (totalSelfDmg > 0) {
+      a.damageMarked += totalSelfDmg;
+      if (aDeathtouch) {
+        setInternalTag(a, DEATHTOUCH_DAMAGED_TAG, '1');
+      }
+      if (aLifelink) {
+        const ctrl = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
+        if (ctrl) {
+          ctrl.life += totalSelfDmg;
+          fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id }, outEvents);
+        }
+      }
+    }
+    const msg = `${a.card.name} fights itself, dealing ${totalSelfDmg} damage to itself.`;
+    outEvents.push(msg);
+    appendLog(state, 'damage', msg, { cardName: a.card.name, instanceId: creatureAId });
+  } else {
+    // Apply simultaneous damage
+    if (dmgA > 0) {
+      b.damageMarked += dmgA;
+      if (aDeathtouch) {
+        setInternalTag(b, DEATHTOUCH_DAMAGED_TAG, '1');
+      }
+    }
+    if (dmgB > 0) {
+      a.damageMarked += dmgB;
+      if (bDeathtouch) {
+        setInternalTag(a, DEATHTOUCH_DAMAGED_TAG, '1');
+      }
+    }
+
+    // Apply Lifelink simultaneously before SBAs
+    if (dmgA > 0 && aLifelink) {
+      const ctrlA = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
+      if (ctrlA) {
+        ctrlA.life += dmgA;
+        const llMsg = `${ctrlA.name} gains ${dmgA} life from ${a.card.name}'s Lifelink.`;
+        outEvents.push(llMsg);
+        appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlA.id, cardName: a.card.name });
+        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlA.id }, outEvents);
+      }
+    }
+    if (dmgB > 0 && bLifelink) {
+      const ctrlB = state.players.find((p) => p.id === b.controllerId && !p.eliminated);
+      if (ctrlB) {
+        ctrlB.life += dmgB;
+        const llMsg = `${ctrlB.name} gains ${dmgB} life from ${b.card.name}'s Lifelink.`;
+        outEvents.push(llMsg);
+        appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlB.id, cardName: b.card.name });
+        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlB.id }, outEvents);
+      }
+    }
+
+    const msg = `${a.card.name} (${dmgA}) fights ${b.card.name} (${dmgB}).`;
+    outEvents.push(msg);
+    appendLog(state, 'damage', msg, { cardName: a.card.name, instanceId: creatureAId });
+  }
+
+  runStateBasedActions(state, outEvents, (deadId, deadCtrl) =>
+    fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, outEvents)
+  );
+
+  // CR 704.5h: Deathtouch damage only destroys since the last SBA check; ensure tag is cleared on survivors
+  // so an Indestructible creature losing Indestructible later this turn does not spontaneously die.
+  if (state.cards[creatureAId]) {
+    removeInternalTag(state.cards[creatureAId], DEATHTOUCH_DAMAGED_TAG);
+  }
+  if (state.cards[creatureBId]) {
+    removeInternalTag(state.cards[creatureBId], DEATHTOUCH_DAMAGED_TAG);
+  }
+
+  return {
+    fought: true,
+    damageDealtByA: dmgA,
+    damageDealtByB: dmgB,
+    events: outEvents,
+  };
+}
+
+// ============================================================================
+// 8. Blink / Flicker (CR 400.7)
+// ============================================================================
+
+export interface BlinkResult {
+  blinked: boolean;
+  returnedToBattlefield: boolean;
+  tokenCeasedToExist: boolean;
+  newControllerId?: string;
+  events: string[];
+}
+
+/**
+ * Blink / Flicker a permanent (CR 400.7):
+ * - Exiles the permanent (triggering LTB; tokens cease to exist in exile and do NOT return!).
+ * - Immediately returns non-token cards to the battlefield under their **owner's** control
+ *   (or `options.returnUnderControllerId` for "under your control" effects like Cloudshift).
+ * - Resets ALL old-object state (counters, damage, permanent/temp P/T mods, granted keywords,
+ *   goads, loyalty activation turn, face-down status) because it enters as a brand-new game object.
+ * - Re-initializes starting loyalty counters if it is a Planeswalker and fires ETB / Landfall triggers.
+ */
+export function resolveBlink(
+  state: GameState,
+  instanceId: string,
+  returnTapped = false,
+  options?: { returnUnderControllerId?: string; events?: string[] }
+): BlinkResult {
+  const events: string[] = options?.events ?? [];
+  const card = state.cards[instanceId];
+  if (!card || card.zone !== 'battlefield' || isPhasedOut(card)) {
+    return {
+      blinked: false,
+      returnedToBattlefield: false,
+      tokenCeasedToExist: false,
+      events,
+    };
+  }
+
+  const prevControllerId = card.controllerId;
+  const cardName = card.card.name;
+  const ownerId = card.ownerId;
+  const wasToken = card.isToken;
+
+  // Fire LTB trigger before moving to exile
+  fireTriggers(
+    state,
+    'leaves_battlefield',
+    { sourceInstanceId: instanceId, actorPlayerId: prevControllerId },
+    events
+  );
+
+  // Exile step (skipCommanderReplacement: true so blinking a Commander returns it to battlefield)
+  moveCardToZone(state, instanceId, 'exile', {
+    skipCommanderReplacement: true,
+    events,
+  });
+
+  // CR 111.7 / 704.5d: Tokens cease to exist in exile and CANNOT return to the battlefield!
+  if (wasToken || !state.cards[instanceId]) {
+    const msg = `${cardName} (token) is exiled by blink and ceases to exist.`;
+    events.push(msg);
+    appendLog(state, 'zone', msg, {
+      actorPlayerId: prevControllerId,
+      cardName,
+      instanceId,
+    });
+    runStateBasedActions(state, events);
+    return {
+      blinked: true,
+      returnedToBattlefield: false,
+      tokenCeasedToExist: true,
+      events,
+    };
+  }
+
+  // CR 400.7: Completely reset all old-object state before re-entering as a new game object,
+  // while preserving player-scoped metadata such as Meren's `player_experience` tag.
+  const exiledCard = state.cards[instanceId];
+  const preservedPlayerExperience = getInternalTagValue(exiledCard, PLAYER_EXPERIENCE_TAG);
+  exiledCard.counters = {};
+  exiledCard.damageMarked = 0;
+  exiledCard.powerMod = 0;
+  exiledCard.toughnessMod = 0;
+  exiledCard.tempPowerMod = 0;
+  exiledCard.tempToughnessMod = 0;
+  exiledCard.grantedKeywords = [];
+  exiledCard.tempGrantedKeywords = [];
+  exiledCard.cantUntapNextUntap = false;
+  exiledCard.faceDown = false;
+  exiledCard.attachedTo = undefined;
+  exiledCard.notes = undefined;
+  if (preservedPlayerExperience !== null) {
+    setInternalTag(exiledCard, PLAYER_EXPERIENCE_TAG, preservedPlayerExperience);
+  }
+
+  // Default: return under OWNER'S control ("under its owner's control")
+  const returnControllerId = options?.returnUnderControllerId ?? ownerId;
+
+  moveCardToZone(state, instanceId, 'battlefield', {
+    toOwnerId: returnControllerId,
+    tapped: returnTapped,
+    events,
+    onEnteredBattlefield: (enteredId) => {
+      const entered = state.cards[enteredId];
+      if (entered && isPlaneswalker(entered.card)) {
+        state.cards[enteredId] = initPlaneswalkerCounters(entered);
+      }
+      fireTriggers(state, 'etb', { sourceInstanceId: enteredId }, events);
+      if (entered && isLand(entered.card)) {
+        fireTriggers(state, 'landfall', { sourceInstanceId: enteredId }, events);
+      }
+    },
+  });
+
+  const controller = state.players.find((p) => p.id === returnControllerId);
+  const msg = `${cardName} is blinked and returns to the battlefield${returnTapped ? ' tapped' : ''} under ${controller?.name ?? returnControllerId}'s control.`;
+  events.push(msg);
+  appendLog(state, 'zone', msg, {
+    actorPlayerId: returnControllerId,
+    cardName,
+    instanceId,
+  });
+
+  // Clean up any Auras that were detached when this permanent left the battlefield
+  runStateBasedActions(state, events, (deadId, deadCtrl) =>
+    fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+  );
+
+  return {
+    blinked: true,
+    returnedToBattlefield: true,
+    tokenCeasedToExist: false,
+    newControllerId: returnControllerId,
+    events,
+  };
+}
+
+// ============================================================================
+// 9. Populate (CR 701.30)
+// ============================================================================
+
+export interface PopulateResult {
+  populated: boolean;
+  createdInstanceId?: string;
+  events: string[];
+}
+
+/**
+ * Resolve Populate (CR 701.30a):
+ * Choose a phased-in creature token you control on the battlefield and create a token copy of it
+ * (copying only copiable base values per CR 707.2 — NOT counters, damage, or temp buffs).
+ */
+export function resolvePopulate(
+  state: GameState,
+  playerId: string,
+  tokenInstanceId?: string,
+  events?: string[]
+): PopulateResult {
+  const outEvents = events ?? [];
+  const player = state.players.find((p) => p.id === playerId);
+  if (!player || player.eliminated) {
+    return { populated: false, events: outEvents };
+  }
+
+  let sourceToken: CardInstance | undefined;
+  if (tokenInstanceId) {
+    const candidate = state.cards[tokenInstanceId];
+    if (
+      candidate &&
+      candidate.zone === 'battlefield' &&
+      candidate.controllerId === playerId &&
+      candidate.isToken &&
+      isCreature(candidate.card) &&
+      !isPhasedOut(candidate)
+    ) {
+      sourceToken = candidate;
+    }
+  } else {
+    for (const id of state.zones.battlefield) {
+      const candidate = state.cards[id];
+      if (
+        candidate &&
+        candidate.controllerId === playerId &&
+        candidate.isToken &&
+        isCreature(candidate.card) &&
+        !isPhasedOut(candidate)
+      ) {
+        sourceToken = candidate;
+        break;
+      }
+    }
+  }
+
+  if (!sourceToken) {
+    return { populated: false, events: outEvents };
+  }
+
+  const newId = nextMechanicTokenId(state, 'pop');
+  const basePower = parseInt(sourceToken.card.power ?? '0', 10) || 0;
+  const baseToughness = parseInt(sourceToken.card.toughness ?? '0', 10) || 0;
+
+  const tokenCopy = createTokenCardInstance({
+    instanceId: newId,
+    controllerId: playerId,
+    name: sourceToken.card.name,
+    power: basePower,
+    toughness: baseToughness,
+    colors: [...sourceToken.card.colors],
+    typeLine: sourceToken.card.typeLine,
+    keywords: [...sourceToken.card.keywords],
+    tapped: false,
+    turnNumber: state.turnNumber,
+  });
+  tokenCopy.card.oracleText = sourceToken.card.oracleText;
+
+  state.cards[newId] = tokenCopy;
+  state.zones.battlefield.push(newId);
+
+  const msg = `${player.name} populates ${sourceToken.card.name}, creating a token copy.`;
+  outEvents.push(msg);
+  appendLog(state, 'zone', msg, {
+    actorPlayerId: playerId,
+    cardName: sourceToken.card.name,
+    instanceId: newId,
+  });
+
+  fireTriggers(state, 'etb', { sourceInstanceId: newId }, outEvents);
+  runStateBasedActions(state, outEvents);
+
+  return { populated: true, createdInstanceId: newId, events: outEvents };
+}
+
+// ============================================================================
+// 10. Phasing (CR 702.26)
+// ============================================================================
+
+export interface PhaseResult {
+  phasedOutIds: string[];
+  indirectlyPhasedOutIds: string[];
+  events: string[];
+}
+
+export interface PhaseInResult {
+  phasedInIds: string[];
+  phasedOutKeywordIds: string[];
+  events: string[];
+}
+
+/** Returns true if `card` is currently phased out (either directly or indirectly). */
+export function isPhasedOut(card: CardInstance): boolean {
+  return hasInternalTag(card, PHASED_OUT_TAG);
+}
+
+/** Returns true if `card` phased out indirectly by being attached to another phasing permanent. */
+export function isIndirectlyPhasedOut(card: CardInstance): boolean {
+  return getInternalTagValue(card, PHASED_OUT_TAG) === PHASED_OUT_INDIRECT;
+}
+
+function removeFromCombat(state: GameState, instanceId: string): void {
+  // CR 509.1h / 510.1c: sba.ts removePermanentFromCombat removes `instanceId` from attackers/blockers
+  // while intentionally preserving `atk.blocked = true` when a blocker phases out!
+  removePermanentFromCombat(state, instanceId);
+  if (state.combat.attackers.length === 0) {
+    state.combat.active = false;
+  }
+}
+
+/**
+ * Phase out a single permanent (CR 702.26b, 702.26d, 702.26f):
+ * - Does NOT change zones (stays on battlefield, NEVER triggers LTB/ETB).
+ * - Preserves ALL counters, tokens, tapped state, damage, and attachments.
+ * - Any Auras/Equipment attached to it phase out INDIRECTLY at the same time (CR 702.26f).
+ * - Removes the permanent from combat if it was attacking or blocking (CR 506.4).
+ */
+export function phaseOutPermanent(
+  state: GameState,
+  instanceId: string,
+  options?: { events?: string[] }
+): PhaseResult {
+  const events: string[] = options?.events ?? [];
+  const card = state.cards[instanceId];
+  if (!card || card.zone !== 'battlefield' || isPhasedOut(card)) {
+    return { phasedOutIds: [], indirectlyPhasedOutIds: [], events };
+  }
+
+  setInternalTag(card, PHASED_OUT_TAG, PHASED_OUT_DIRECT);
+  removeFromCombat(state, instanceId);
+
+  const phasedOutIds = [instanceId];
+  const indirectlyPhasedOutIds: string[] = [];
+
+  // CR 702.26f: Attached Auras, Equipment, and Fortifications phase out indirectly with host (transitively).
+  const phasedSet = new Set<string>([instanceId]);
+  let foundNew = true;
+  while (foundNew) {
+    foundNew = false;
+    for (const bfId of state.zones.battlefield) {
+      const other = state.cards[bfId];
+      if (!other || phasedSet.has(bfId) || isPhasedOut(other)) continue;
+      if (other.attachedTo && phasedSet.has(other.attachedTo)) {
+        setInternalTag(other, PHASED_OUT_TAG, PHASED_OUT_INDIRECT);
+        phasedSet.add(bfId);
+        indirectlyPhasedOutIds.push(bfId);
+        foundNew = true;
+      }
+    }
+  }
+
+  const msg = `${card.card.name} phases out${indirectlyPhasedOutIds.length > 0 ? ` (with ${indirectlyPhasedOutIds.length} attached permanent(s))` : ''}.`;
+  events.push(msg);
+  appendLog(state, 'ability', msg, {
+    actorPlayerId: card.controllerId,
+    cardName: card.card.name,
+    instanceId,
+  });
+
+  return { phasedOutIds, indirectlyPhasedOutIds, events };
+}
+
+/**
+ * Phase out ALL phased-in permanents controlled by `playerId` (e.g. Teferi's Protection).
+ * Opponent-controlled Auras/Equipment attached to those permanents phase out indirectly.
+ * Tokens survive, counters and attachments are preserved, and ZERO LTB/ETB triggers fire!
+ */
+export function phaseOutPlayerBoard(
+  state: GameState,
+  playerId: string,
+  events?: string[]
+): PhaseResult {
+  const outEvents = events ?? [];
+  const phasedOutIds: string[] = [];
+  const indirectlyPhasedOutIds: string[] = [];
+
+  // Snapshot all phased-in permanents currently controlled by playerId first
+  const targets: string[] = [];
+  for (const id of state.zones.battlefield) {
+    const inst = state.cards[id];
+    if (inst && inst.controllerId === playerId && !isPhasedOut(inst)) {
+      targets.push(id);
+    }
+  }
+
+  // Mark all controlled permanents directly phased out first so controlled attachments
+  // on controlled hosts are marked DIRECT rather than INDIRECT (CR 702.26f).
+  for (const id of targets) {
+    const inst = state.cards[id];
+    if (!inst) continue;
+    setInternalTag(inst, PHASED_OUT_TAG, PHASED_OUT_DIRECT);
+    removeFromCombat(state, id);
+    phasedOutIds.push(id);
+  }
+
+  // Phase out any remaining (e.g. opponent-controlled) attachments on those permanents indirectly (transitively)
+  const targetSet = new Set(targets);
+  let foundIndirect = true;
+  while (foundIndirect) {
+    foundIndirect = false;
+    for (const id of state.zones.battlefield) {
+      const inst = state.cards[id];
+      if (!inst || isPhasedOut(inst)) continue;
+      if (inst.attachedTo && targetSet.has(inst.attachedTo)) {
+        setInternalTag(inst, PHASED_OUT_TAG, PHASED_OUT_INDIRECT);
+        targetSet.add(id);
+        indirectlyPhasedOutIds.push(id);
+        foundIndirect = true;
+      }
+    }
+  }
+
+  const player = state.players.find((p) => p.id === playerId);
+  const msg = `${player?.name ?? playerId}'s board phases out (${phasedOutIds.length} permanent(s)).`;
+  outEvents.push(msg);
+  appendLog(state, 'ability', msg, { actorPlayerId: playerId });
+
+  return { phasedOutIds, indirectlyPhasedOutIds, events: outEvents };
+}
+
+/**
+ * Untap-step phasing turn-based action (CR 502.1 & CR 702.26a):
+ * Simultaneously:
+ * 1. All phased-in permanents with the Phasing keyword controlled by `playerId` phase OUT.
+ * 2. All directly phased-out permanents controlled by `playerId` phase IN, along with any
+ *    permanents that phased out indirectly while attached to them (CR 702.26g).
+ * NEVER triggers ETB or LTB, NEVER gives summoning sickness, and preserves all counters/tokens!
+ */
+export function phaseInPlayerBoard(
+  state: GameState,
+  playerId: string,
+  events?: string[]
+): PhaseInResult {
+  const outEvents = events ?? [];
+
+  // Take snapshots BEFORE mutating so phasing-out and phasing-in happen simultaneously!
+  const toPhaseOut: string[] = [];
+  const toPhaseInDirect: string[] = [];
+
+  for (const id of state.zones.battlefield) {
+    const inst = state.cards[id];
+    if (!inst || inst.controllerId !== playerId) continue;
+
+    if (!isPhasedOut(inst)) {
+      const kws = getEffectiveKeywords(state, id);
+      if (hasKeyword(kws, 'phasing')) {
+        toPhaseOut.push(id);
+      }
+    } else if (getInternalTagValue(inst, PHASED_OUT_TAG) === PHASED_OUT_DIRECT) {
+      toPhaseInDirect.push(id);
+    }
+    // Note: INDIRECTly phased-out permanents do NOT phase in on their own!
+  }
+
+  const phasedInIds: string[] = [];
+  const phasedOutKeywordIds: string[] = [];
+
+  // Phase in directly phased-out permanents and their indirectly phased-out attachments
+  const phasedInHostSet = new Set(toPhaseInDirect);
+  for (const id of toPhaseInDirect) {
+    const inst = state.cards[id];
+    if (!inst) continue;
+    removeInternalTag(inst, PHASED_OUT_TAG);
+    phasedInIds.push(id);
+  }
+
+  // CR 702.26g: Indirectly phased-out attachments phase in simultaneously with their host (transitively)
+  let foundAttached = true;
+  while (foundAttached) {
+    foundAttached = false;
+    for (const id of state.zones.battlefield) {
+      const inst = state.cards[id];
+      if (!inst || !isIndirectlyPhasedOut(inst)) continue;
+      if (inst.attachedTo && phasedInHostSet.has(inst.attachedTo)) {
+        removeInternalTag(inst, PHASED_OUT_TAG);
+        phasedInHostSet.add(id);
+        phasedInIds.push(id);
+        foundAttached = true;
+      }
+    }
+  }
+
+  // Phase out permanents with the Phasing keyword (and their attachments indirectly)
+  for (const id of toPhaseOut) {
+    const res = phaseOutPermanent(state, id, { events: outEvents });
+    phasedOutKeywordIds.push(...res.phasedOutIds);
+  }
+
+  if (phasedInIds.length > 0) {
+    const player = state.players.find((p) => p.id === playerId);
+    const msg = `${player?.name ?? playerId}'s board phases in (${phasedInIds.length} permanent(s)).`;
+    outEvents.push(msg);
+    appendLog(state, 'ability', msg, { actorPlayerId: playerId });
+  }
+
+  return { phasedInIds, phasedOutKeywordIds, events: outEvents };
+}
+
+// ============================================================================
+// 11. Standard Artifact Token Abilities (CR 111.10: Clue, Food, Blood, Treasure)
+// ============================================================================
+
+export type StandardArtifactTokenKind = 'clue' | 'food' | 'blood' | 'treasure';
+
+export interface ActivateStandardTokenOptions {
+  /** Color of mana to add when activating a Treasure token (must be W, U, B, R, or G — never C!). */
+  manaColorChoice?: ManaColor;
+  /** Instance ID of the card in hand to discard when activating a Blood token. */
+  discardInstanceId?: string;
+  events?: string[];
+}
+
+export interface ActivateStandardTokenResult {
+  ok: boolean;
+  error?: string;
+  tokenKind?: StandardArtifactTokenKind;
+  manaAdded?: ColorSymbol;
+  lifeGained?: number;
+  cardsDrawn?: number;
+  events: string[];
+}
+
+const VALID_COLOR_SYMBOLS = new Set<string>(['W', 'U', 'B', 'R', 'G']);
+
+/** Detect whether a CardData represents a Clue, Food, Blood, or Treasure artifact. */
+export function detectStandardTokenKind(card: CardData): StandardArtifactTokenKind | null {
+  const typeLower = card.typeLine.toLowerCase();
+  const nameLower = card.name.trim().toLowerCase();
+  const isArt = typeLower.includes('artifact');
+  if (!isArt) return null;
+
+  if (typeLower.includes('treasure') || nameLower === 'treasure') return 'treasure';
+  if (typeLower.includes('clue') || nameLower === 'clue') return 'clue';
+  if (typeLower.includes('food') || nameLower === 'food') return 'food';
+  if (typeLower.includes('blood') || nameLower === 'blood') return 'blood';
+  return null;
+}
+
+/**
+ * Create a standard predefined MTG artifact token (CR 111.10: Treasure, Clue, Food, or Blood)
+ * directly on the battlefield under `controllerId`'s control.
+ */
+export function createStandardArtifactToken(
+  state: GameState,
+  controllerId: string,
+  kind: StandardArtifactTokenKind,
+  options?: { tapped?: boolean; events?: string[] }
+): CardInstance {
+  const defs: Record<
+    StandardArtifactTokenKind,
+    { name: string; typeLine: string; oracleText: string; producedMana?: ManaColor[] }
+  > = {
+    treasure: {
+      name: 'Treasure',
+      typeLine: 'Token Artifact — Treasure',
+      oracleText: '{T}, Sacrifice this artifact: Add one mana of any color.',
+      producedMana: ['W', 'U', 'B', 'R', 'G'],
+    },
+    clue: {
+      name: 'Clue',
+      typeLine: 'Token Artifact — Clue',
+      oracleText: '{2}, Sacrifice this artifact: Draw a card.',
+    },
+    food: {
+      name: 'Food',
+      typeLine: 'Token Artifact — Food',
+      oracleText: '{2}, {T}, Sacrifice this artifact: You gain 3 life.',
+    },
+    blood: {
+      name: 'Blood',
+      typeLine: 'Token Artifact — Blood',
+      oracleText: '{1}, {T}, Discard a card, Sacrifice this artifact: Draw a card.',
+    },
+  };
+
+  const def = defs[kind];
+  const id = nextMechanicTokenId(state, `tok_${kind}`);
+  const inst = createTokenCardInstance({
+    instanceId: id,
+    controllerId,
+    name: def.name,
+    power: 0,
+    toughness: 0,
+    colors: [],
+    typeLine: def.typeLine,
+    tapped: Boolean(options?.tapped),
+    turnNumber: state.turnNumber,
+  });
+  inst.card.oracleText = def.oracleText;
+  inst.card.producedMana = def.producedMana;
+
+  state.cards[id] = inst;
+  state.zones.battlefield.push(id);
+
+  const player = state.players.find((p) => p.id === controllerId);
+  const msg = `${player?.name ?? controllerId} creates a ${def.name} token.`;
+  options?.events?.push(msg);
+  appendLog(state, 'zone', msg, {
+    actorPlayerId: controllerId,
+    cardName: def.name,
+    instanceId: id,
+  });
+
+  return inst;
+}
+
+/**
+ * Activate a predefined Artifact token ability (CR 111.10):
+ * - **Treasure**: `{T}, Sacrifice: Add one mana of any color` (W/U/B/R/G; mana ability).
+ * - **Clue**: `{2}, Sacrifice: Draw a card` (does NOT require tapping!).
+ * - **Food**: `{2}, {T}, Sacrifice: You gain 3 life` (requires tapping!).
+ * - **Blood**: `{1}, {T}, Discard a card, Sacrifice: Draw a card` (requires tapping + hand card!).
+ */
+export function activateStandardTokenAbility(
+  state: GameState,
+  playerId: string,
+  instanceId: string,
+  options?: ActivateStandardTokenOptions
+): ActivateStandardTokenResult {
+  const events: string[] = options?.events ?? [];
+  if (state.status !== 'playing') {
+    return { ok: false, error: 'Abilities can only be activated during active gameplay.', events };
+  }
+
+  const player = state.players.find((p) => p.id === playerId);
+  if (!player || player.eliminated) {
+    return { ok: false, error: 'Player is not active in the game.', events };
+  }
+
+  const inst = state.cards[instanceId];
+  if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) {
+    return { ok: false, error: 'Artifact is not on the battlefield.', events };
+  }
+  if (inst.controllerId !== playerId) {
+    return { ok: false, error: `You do not control ${inst.card.name}.`, events };
+  }
+
+  const kind = detectStandardTokenKind(inst.card);
+  if (!kind) {
+    return { ok: false, error: `${inst.card.name} is not a Treasure, Clue, Food, or Blood artifact.`, events };
+  }
+
+  // Non-mana activated token abilities (Clue, Food, Blood) require priority (CR 117.1b);
+  // Treasure is a mana ability (CR 605.1a).
+  if (kind !== 'treasure') {
+    if (state.pendingChoice !== null) {
+      return { ok: false, error: 'Cannot activate ability while a pending choice is open.', events };
+    }
+    const priorityPlayer = state.players[state.priorityPlayerIndex];
+    if (!priorityPlayer || priorityPlayer.id !== playerId) {
+      return { ok: false, error: `You do not have priority to activate ${inst.card.name}.`, events };
+    }
+  }
+
+  const requiresTap = kind === 'treasure' || kind === 'food' || kind === 'blood';
+  if (requiresTap) {
+    if (inst.tapped) {
+      return { ok: false, error: `${inst.card.name} is already tapped.`, events };
+    }
+    if (
+      isCreature(inst.card) &&
+      inst.summoningSick &&
+      !hasKeyword(getEffectiveKeywords(state, instanceId), 'haste')
+    ) {
+      return { ok: false, error: `${inst.card.name} has summoning sickness and cannot tap.`, events };
+    }
+  }
+
+  const sacrificeToken = () => {
+    const wasCreature = isCreature(inst.card);
+    moveCardToZone(state, instanceId, 'graveyard', {
+      events,
+      onDied: wasCreature
+        ? (deadId, deadCtrl) =>
+            fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+        : undefined,
+    });
+  };
+
+  // --- TREASURE: {T}, Sacrifice: Add 1 mana of any color (CR 111.10a / CR 605.1a) ---
+  if (kind === 'treasure') {
+    const requested = options?.manaColorChoice ?? 'G';
+    if (!VALID_COLOR_SYMBOLS.has(requested)) {
+      return {
+        ok: false,
+        error: `Treasure can only add colored mana (W, U, B, R, or G), not "${requested}".`,
+        events,
+      };
+    }
+    const chosenColor = requested as ColorSymbol;
+    inst.tapped = true;
+    sacrificeToken();
+    player.manaPool[chosenColor] += 1;
+
+    const msg = `${player.name} sacrifices ${inst.card.name} to add {${chosenColor}}.`;
+    events.push(msg);
+    appendLog(state, 'ability', msg, {
+      actorPlayerId: playerId,
+      cardName: inst.card.name,
+      instanceId,
+    });
+
+    return { ok: true, tokenKind: 'treasure', manaAdded: chosenColor, events };
+  }
+
+  // --- CLUE: {2}, Sacrifice: Draw 1 card (CR 111.10f — NO tap required!) ---
+  if (kind === 'clue') {
+    const cost = parseManaCost('{2}');
+    const plan = computeAutoTapPlanSafe(state, playerId, cost, [instanceId]);
+    if (!plan) {
+      return { ok: false, error: 'Not enough mana to pay {2} for Clue.', events };
+    }
+    executeTapPlan(state, player, plan.taps, events);
+    const rem = payManaCost(player.manaPool, cost, 0, 0);
+    if (!rem) {
+      return { ok: false, error: 'Failed to pay {2} for Clue.', events };
+    }
+    player.manaPool = rem;
+    sacrificeToken();
+
+    const msg = `${player.name} pays {2} and sacrifices ${inst.card.name} to draw a card.`;
+    events.push(msg);
+    appendLog(state, 'ability', msg, {
+      actorPlayerId: playerId,
+      cardName: inst.card.name,
+      instanceId,
+    });
+
+    drawCardsForPlayer(state, playerId, 1, events);
+    runStateBasedActions(state, events);
+    return { ok: true, tokenKind: 'clue', cardsDrawn: 1, events };
+  }
+
+  // --- FOOD: {2}, {T}, Sacrifice: Gain 3 life (CR 111.10b) ---
+  if (kind === 'food') {
+    const cost = parseManaCost('{2}');
+    const plan = computeAutoTapPlanSafe(state, playerId, cost, [instanceId]);
+    if (!plan) {
+      return { ok: false, error: 'Not enough mana to pay {2} for Food.', events };
+    }
+    executeTapPlan(state, player, plan.taps, events);
+    const rem = payManaCost(player.manaPool, cost, 0, 0);
+    if (!rem) {
+      return { ok: false, error: 'Failed to pay {2} for Food.', events };
+    }
+    player.manaPool = rem;
+    inst.tapped = true;
+    sacrificeToken();
+
+    player.life += 3;
+    const msg = `${player.name} pays {2} and sacrifices ${inst.card.name} to gain 3 life (life: ${player.life}).`;
+    events.push(msg);
+    appendLog(state, 'ability', msg, {
+      actorPlayerId: playerId,
+      cardName: inst.card.name,
+      instanceId,
+    });
+
+    fireTriggers(state, 'gain_life', { actorPlayerId: playerId }, events);
+    runStateBasedActions(state, events);
+    return { ok: true, tokenKind: 'food', lifeGained: 3, events };
+  }
+
+  // --- BLOOD: {1}, {T}, Discard a card, Sacrifice: Draw 1 card (CR 111.10g) ---
+  const hand = state.zones.hands[playerId] ?? [];
+  if (hand.length === 0) {
+    return { ok: false, error: 'Cannot activate Blood token: you have no cards in hand to discard.', events };
+  }
+  const discardId = options?.discardInstanceId;
+  if (!discardId || !hand.includes(discardId) || state.cards[discardId]?.zone !== 'hand') {
+    return { ok: false, error: 'Blood token requires discarding a valid card from your hand.', events };
+  }
+
+  const cost = parseManaCost('{1}');
+  const plan = computeAutoTapPlanSafe(state, playerId, cost, [instanceId]);
+  if (!plan) {
+    return { ok: false, error: 'Not enough mana to pay {1} for Blood.', events };
+  }
+
+  executeTapPlan(state, player, plan.taps, events);
+  const rem = payManaCost(player.manaPool, cost, 0, 0);
+  if (!rem) {
+    return { ok: false, error: 'Failed to pay {1} for Blood.', events };
+  }
+  player.manaPool = rem;
+  inst.tapped = true;
+
+  const discardedName = state.cards[discardId]?.card.name ?? discardId;
+  // Costs paid before draw: discard chosen card + sacrifice Blood token
+  moveCardToZone(state, discardId, 'graveyard', { events });
+  sacrificeToken();
+
+  const msg = `${player.name} pays {1}, discards ${discardedName}, and sacrifices ${inst.card.name} to draw a card.`;
+  events.push(msg);
+  appendLog(state, 'ability', msg, {
+    actorPlayerId: playerId,
+    cardName: inst.card.name,
+    instanceId,
+  });
+
+  drawCardsForPlayer(state, playerId, 1, events);
+  runStateBasedActions(state, events);
+  return { ok: true, tokenKind: 'blood', cardsDrawn: 1, events };
+}
+
+// ============================================================================
+// 12. Goad (CR 701.38)
+// ============================================================================
+
+export interface GoadResult {
+  goaded: boolean;
+  alreadyGoadedByPlayer: boolean;
+  events: string[];
+}
+
+export interface GoadConstraints {
+  isGoaded: boolean;
+  /** True when the creature is goaded AND legally able to attack an alive opponent. */
+  mustAttack: boolean;
+  /** All players currently goading this creature. */
+  goadedByPlayerIds: string[];
+  /** Goaders that MUST NOT be attacked because another legal opponent exists. */
+  forbiddenDefendingPlayerIds: string[];
+  /** Valid players this creature must attack (non-goader opponents if any exist, else all alive opponents). */
+  requiredDefendingPlayerIds: string[];
+  /** True when at least one non-goader alive opponent exists (CR 701.38b: must attack a player, not a planeswalker). */
+  mustAttackPlayerNotPlaneswalker: boolean;
+}
+
+function getRawGoadEntries(card: CardInstance): Array<{ goaderId: string; etbTurn: number }> {
+  const raw = getInternalTagValue(card, GOAD_TAG);
+  if (!raw) return [];
+  const currentEtbTurn = card.enteredBattlefieldTurn ?? 0;
+  const entries: Array<{ goaderId: string; etbTurn: number }> = [];
+  for (const token of raw.split(',')) {
+    const trimmed = token.trim();
+    if (!trimmed) continue;
+    const atIdx = trimmed.lastIndexOf('@');
+    if (atIdx !== -1) {
+      const goaderId = trimmed.slice(0, atIdx);
+      const etbTurn = parseInt(trimmed.slice(atIdx + 1), 10);
+      if (goaderId && etbTurn === currentEtbTurn) {
+        entries.push({ goaderId, etbTurn });
+      }
+    } else {
+      entries.push({ goaderId: trimmed, etbTurn: currentEtbTurn });
+    }
+  }
+  return entries;
+}
+
+function setRawGoadEntries(
+  card: CardInstance,
+  entries: Array<{ goaderId: string; etbTurn: number }>
+): void {
+  if (entries.length === 0) {
+    removeInternalTag(card, GOAD_TAG);
+  } else {
+    setInternalTag(
+      card,
+      GOAD_TAG,
+      entries.map((e) => `${e.goaderId}@${e.etbTurn}`).join(',')
+    );
+  }
+}
+
+/**
+ * Mark `instanceId` as goaded by `goadedByPlayerId` until `goadedByPlayerId`'s next turn (CR 701.38).
+ * Multiple players can goad the same creature; the same player goading it again is idempotent (CR 701.38d).
+ */
+export function goadCreature(
+  state: GameState,
+  instanceId: string,
+  goadedByPlayerId: string,
+  events?: string[]
+): GoadResult {
+  const outEvents = events ?? [];
+  const card = state.cards[instanceId];
+  const goader = state.players.find((p) => p.id === goadedByPlayerId);
+  if (!card || card.zone !== 'battlefield' || isPhasedOut(card) || !isCreature(card.card) || !goader) {
+    return { goaded: false, alreadyGoadedByPlayer: false, events: outEvents };
+  }
+
+  const entries = getRawGoadEntries(card);
+  const already = entries.some((e) => e.goaderId === goadedByPlayerId);
+  if (!already) {
+    entries.push({ goaderId: goadedByPlayerId, etbTurn: card.enteredBattlefieldTurn ?? 0 });
+    setRawGoadEntries(card, entries);
+
+    const msg = `${goader.name} goads ${card.card.name}.`;
+    outEvents.push(msg);
+    appendLog(state, 'ability', msg, {
+      actorPlayerId: goadedByPlayerId,
+      cardName: card.card.name,
+      instanceId,
+    });
+  }
+
+  return { goaded: true, alreadyGoadedByPlayer: already, events: outEvents };
+}
+
+/**
+ * Clear goad designations created by `goaderPlayerId` when `goaderPlayerId`'s next turn begins (CR 701.38a).
+ */
+export function clearExpiredGoadsForPlayer(state: GameState, goaderPlayerId: string): void {
+  for (const id of state.zones.battlefield) {
+    const inst = state.cards[id];
+    if (!inst) continue;
+    const entries = getRawGoadEntries(inst);
+    const remaining = entries.filter((e) => e.goaderId !== goaderPlayerId);
+    if (remaining.length !== entries.length) {
+      setRawGoadEntries(inst, remaining);
+    }
+  }
+}
+
+/**
+ * Compute live Goad combat constraints for `instanceId` under CR 701.38b–c & CR 508.1d:
+ * - Must attack if able (not tapped, no Defender, not summoning sick unless Haste, not phased out).
+ * - Must attack a player other than each goader if able (cannot attack a Planeswalker instead if
+ *   a non-goader player is available).
+ * - If ALL alive opponents have goaded it (e.g. 1v1 game), it MUST still attack an opponent
+ *   (satisfying the "attacks if able" requirement).
+ */
+export function getGoadConstraints(state: GameState, instanceId: string): GoadConstraints {
+  const empty: GoadConstraints = {
+    isGoaded: false,
+    mustAttack: false,
+    goadedByPlayerIds: [],
+    forbiddenDefendingPlayerIds: [],
+    requiredDefendingPlayerIds: [],
+    mustAttackPlayerNotPlaneswalker: false,
+  };
+
+  const inst = state.cards[instanceId];
+  if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst) || !isCreature(inst.card)) {
+    return empty;
+  }
+
+  const goadedByPlayerIds = getRawGoadEntries(inst).map((e) => e.goaderId);
+
+  if (goadedByPlayerIds.length === 0) {
+    return empty;
+  }
+
+  const aliveOpponents = state.players
+    .filter((p) => p.id !== inst.controllerId && !p.eliminated)
+    .map((p) => p.id);
+
+  const kws = getEffectiveKeywords(state, instanceId);
+  const ableToAttack =
+    aliveOpponents.length > 0 &&
+    !inst.tapped &&
+    !hasKeyword(kws, 'defender') &&
+    (!inst.summoningSick || hasKeyword(kws, 'haste'));
+
+  const goaderSet = new Set(goadedByPlayerIds);
+  const nonGoaderOpponents = aliveOpponents.filter((pid) => !goaderSet.has(pid));
+
+  const requiredDefendingPlayerIds =
+    nonGoaderOpponents.length > 0 ? nonGoaderOpponents : aliveOpponents;
+  const forbiddenDefendingPlayerIds =
+    nonGoaderOpponents.length > 0
+      ? aliveOpponents.filter((pid) => goaderSet.has(pid))
+      : [];
+
+  return {
+    isGoaded: true,
+    mustAttack: ableToAttack,
+    goadedByPlayerIds,
+    forbiddenDefendingPlayerIds,
+    requiredDefendingPlayerIds,
+    mustAttackPlayerNotPlaneswalker: ableToAttack && nonGoaderOpponents.length > 0,
+  };
+}
+
+/**
+ * Validate a player's attack declaration against all Goad requirements on creatures they control.
+ */
+export function validateGoadAttackDeclarations(
+  state: GameState,
+  attackingPlayerId: string,
+  declarations: Array<{
+    attackerId: string;
+    defendingPlayerId: string;
+    defendingPlaneswalkerId?: string;
+  }>
+): { ok: boolean; error?: string } {
+  const declByAttacker = new Map(declarations.map((d) => [d.attackerId, d]));
+
+  for (const id of state.zones.battlefield) {
+    const inst = state.cards[id];
+    if (!inst || inst.controllerId !== attackingPlayerId) continue;
+
+    const goad = getGoadConstraints(state, id);
+    if (!goad.mustAttack) continue;
+
+    const decl = declByAttacker.get(id);
+    if (!decl) {
+      return {
+        ok: false,
+        error: `${inst.card.name} is goaded and must attack this combat if able.`,
+      };
+    }
+
+    if (!goad.requiredDefendingPlayerIds.includes(decl.defendingPlayerId)) {
+      return {
+        ok: false,
+        error: `${inst.card.name} is goaded and must attack a player other than the player(s) who goaded it.`,
+      };
+    }
+
+    if (goad.mustAttackPlayerNotPlaneswalker && decl.defendingPlaneswalkerId) {
+      return {
+        ok: false,
+        error: `${inst.card.name} is goaded and must attack a player other than the goader (not a Planeswalker) if able.`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
+// ============================================================================
+// 13. The Monarch (CR 722)
+// ============================================================================
+
+export interface MonarchResult {
+  changed: boolean;
+  previousMonarchId: string | null;
+  monarchId: string | null;
+  events: string[];
+}
+
+/** Return the playerId who is currently the Monarch, or `null` if no player is the Monarch (CR 722.1). */
+export function getMonarch(state: GameState): string | null {
+  const id = (state as GameStateWithMonarch).monarchPlayerId ?? null;
+  if (!id) return null;
+  const player = state.players.find((p) => p.id === id);
+  if (!player || player.eliminated) return null;
+  return id;
+}
+
+/**
+ * Designate `playerId` as the Monarch (CR 722.3: only one player can be the Monarch at a time;
+ * the previous Monarch automatically ceases to be the Monarch).
+ */
+export function setMonarch(
+  state: GameState,
+  playerId: string,
+  events?: string[]
+): MonarchResult {
+  const outEvents = events ?? [];
+  const player = state.players.find((p) => p.id === playerId);
+  const previousMonarchId = getMonarch(state);
+
+  if (!player || player.eliminated) {
+    return {
+      changed: false,
+      previousMonarchId,
+      monarchId: previousMonarchId,
+      events: outEvents,
+    };
+  }
+
+  const changed = previousMonarchId !== playerId;
+  (state as GameStateWithMonarch).monarchPlayerId = playerId;
+
+  if (changed) {
+    const msg = `${player.name} becomes the Monarch.`;
+    outEvents.push(msg);
+    appendLog(state, 'system', msg, { actorPlayerId: playerId });
+  }
+
+  return {
+    changed,
+    previousMonarchId,
+    monarchId: playerId,
+    events: outEvents,
+  };
+}
+
+/**
+ * Inherent Monarch end-step trigger (CR 722.2):
+ * "At the beginning of the monarch's end step, that player draws a card."
+ */
+export function handleMonarchEndStepDraw(
+  state: GameState,
+  activePlayerId: string,
+  events?: string[]
+): { drew: boolean; monarchId: string | null; events: string[] } {
+  const outEvents = events ?? [];
+  const monarchId = getMonarch(state);
+
+  if (!monarchId || monarchId !== activePlayerId) {
+    return { drew: false, monarchId, events: outEvents };
+  }
+
+  const monarch = state.players.find((p) => p.id === monarchId);
+  if (!monarch || monarch.eliminated) {
+    return { drew: false, monarchId: null, events: outEvents };
+  }
+
+  const msg = `${monarch.name} draws a card (The Monarch).`;
+  outEvents.push(msg);
+  appendLog(state, 'ability', msg, { actorPlayerId: monarchId });
+
+  drawCardsForPlayer(state, monarchId, 1, outEvents);
+  runStateBasedActions(state, outEvents);
+
+  return { drew: true, monarchId, events: outEvents };
+}
+
+/**
+ * Inherent Monarch combat-damage trigger (CR 722.2):
+ * "Whenever a creature deals combat damage to the monarch, its controller becomes the monarch."
+ */
+export function handleMonarchCombatTransfer(
+  state: GameState,
+  attackerControllerId: string,
+  damagedPlayerId: string,
+  events?: string[]
+): { transferred: boolean; newMonarchId: string | null; events: string[] } {
+  const outEvents = events ?? [];
+  const currentMonarch = getMonarch(state);
+
+  if (!currentMonarch || damagedPlayerId !== currentMonarch) {
+    return { transferred: false, newMonarchId: currentMonarch, events: outEvents };
+  }
+
+  if (attackerControllerId === currentMonarch) {
+    return { transferred: false, newMonarchId: currentMonarch, events: outEvents };
+  }
+
+  const attackerCtrl = state.players.find((p) => p.id === attackerControllerId);
+  if (!attackerCtrl || attackerCtrl.eliminated) {
+    return { transferred: false, newMonarchId: currentMonarch, events: outEvents };
+  }
+
+  const res = setMonarch(state, attackerControllerId, outEvents);
+  return {
+    transferred: res.changed,
+    newMonarchId: res.monarchId,
+    events: outEvents,
+  };
+}
+
+/**
+ * CR 722.4: If the monarch leaves the game, the active player becomes the monarch.
+ * If the active player is the one leaving (or is eliminated), the next alive player
+ * in turn order becomes the monarch. If no alive player remains, there is no monarch.
+ */
+export function handleMonarchPlayerLeftGame(
+  state: GameState,
+  eliminatedPlayerId: string,
+  events?: string[]
+): string | null {
+  const outEvents = events ?? [];
+  const rawMonarch = (state as GameStateWithMonarch).monarchPlayerId ?? null;
+  if (rawMonarch !== eliminatedPlayerId) {
+    return getMonarch(state);
+  }
+
+  const active = state.players[state.activePlayerIndex];
+  if (active && active.id !== eliminatedPlayerId && !active.eliminated) {
+    setMonarch(state, active.id, outEvents);
+    return active.id;
+  }
+
+  const n = state.players.length;
+  for (let offset = 1; offset <= n; offset++) {
+    const idx = (state.activePlayerIndex + offset) % n;
+    const candidate = state.players[idx];
+    if (candidate && candidate.id !== eliminatedPlayerId && !candidate.eliminated) {
+      setMonarch(state, candidate.id, outEvents);
+      return candidate.id;
+    }
+  }
+
+  (state as GameStateWithMonarch).monarchPlayerId = null;
+  return null;
+}

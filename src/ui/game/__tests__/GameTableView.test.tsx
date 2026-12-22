@@ -1,0 +1,743 @@
+import React from 'react';
+import '@testing-library/jest-dom/vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import type { CardData, CardInstance, GameAction, GameRoom, GameState, PlayerState } from '@/types';
+import { GameTableView } from '../index';
+
+beforeEach(() => {
+  try {
+    window.localStorage?.clear();
+  } catch {
+    // Ignore jsdom storage limits
+  }
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+function makeCard(overrides: Partial<CardData> & { name: string }): CardData {
+  return {
+    id: `card-${overrides.name.toLowerCase().replace(/[^a-z0-9]/g, '-')}`,
+    oracleId: `oracle-${overrides.name.toLowerCase().replace(/[^a-z0-9]/g, '-')}`,
+    manaCost: '',
+    cmc: 0,
+    typeLine: 'Creature — Human',
+    oracleText: '',
+    colors: [],
+    colorIdentity: [],
+    keywords: [],
+    legalities: { commander: 'legal' },
+    set: 'cmm',
+    collectorNumber: '1',
+    layout: 'normal',
+    ...overrides,
+  };
+}
+
+function makeInstance(
+  instanceId: string,
+  card: CardData,
+  ownerId: string,
+  zone: CardInstance['zone'],
+  overrides?: Partial<CardInstance>,
+): CardInstance {
+  return {
+    instanceId,
+    card,
+    ownerId,
+    controllerId: ownerId,
+    zone,
+    tapped: false,
+    summoningSick: false,
+    damageMarked: 0,
+    counters: {},
+    powerMod: 0,
+    toughnessMod: 0,
+    tempPowerMod: 0,
+    tempToughnessMod: 0,
+    isCommander: false,
+    isToken: false,
+    automationTier: 'compiled',
+    grantedKeywords: [],
+    ...overrides,
+  };
+}
+
+function makePlayer(id: string, name: string, seatIndex: number, overrides?: Partial<PlayerState>): PlayerState {
+  return {
+    id,
+    uid: id,
+    name,
+    isBot: seatIndex > 0,
+    seatIndex,
+    life: 40,
+    poison: 0,
+    commanderDamageTaken: {},
+    commanderTax: {},
+    manaPool: { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 },
+    landPlaysRemaining: 1,
+    mulliganCount: 0,
+    hasKeptHand: true,
+    eliminated: false,
+    commanders: [],
+    autoPass: false,
+    holdFullControl: false,
+    cardsCastThisGame: {},
+    ...overrides,
+  };
+}
+
+function buildTestRoom(): GameRoom {
+  return {
+    id: 'room-1',
+    code: 'CMD42',
+    name: 'Friday Commander Pod',
+    hostUid: 'p1',
+    hostName: 'Ben',
+    status: 'playing',
+    maxPlayers: 4,
+    settings: {
+      startingLife: 40,
+      commanderDamageThreshold: 21,
+      poisonThreshold: 10,
+      freeFirstMulligan: true,
+      allowUndo: true,
+      softLegalityWarnings: true,
+      format: 'commander',
+    },
+    seats: [
+      { seatIndex: 0, playerId: 'p1', uid: 'p1', displayName: 'Ben', isBot: false, ready: true, connected: true },
+      { seatIndex: 1, playerId: 'p2', displayName: 'Aurelia Bot', isBot: true, ready: true, connected: true },
+      { seatIndex: 2, playerId: 'p3', displayName: 'Meren Bot', isBot: true, ready: true, connected: true },
+      { seatIndex: 3, playerId: 'p4', displayName: 'Aesi Bot', isBot: true, ready: true, connected: true },
+    ],
+    actionSequence: 1,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+}
+
+function buildPlayingState(overrides?: Partial<GameState>): GameState {
+  const forestCard = makeCard({
+    name: 'Forest',
+    typeLine: 'Basic Land — Forest',
+    oracleText: '({T}: Add {G}.)',
+    colorIdentity: ['G'],
+    producedMana: ['G'],
+  });
+  const plainsCard = makeCard({
+    name: 'Plains',
+    typeLine: 'Basic Land — Plains',
+    oracleText: '({T}: Add {W}.)',
+    colorIdentity: ['W'],
+    producedMana: ['W'],
+  });
+  const beastCard = makeCard({
+    name: 'Questing Beast',
+    manaCost: '{2}{G}{G}',
+    cmc: 4,
+    typeLine: 'Legendary Creature — Beast',
+    oracleText: 'Vigilance, deathtouch, haste',
+    colors: ['G'],
+    colorIdentity: ['G'],
+    keywords: ['Vigilance', 'Deathtouch', 'Haste'],
+    power: '4',
+    toughness: '4',
+  });
+  const cmdCard = makeCard({
+    name: 'Aesi, Tyrant of Gyre Strait',
+    manaCost: '{4}{G}{U}',
+    cmc: 6,
+    typeLine: 'Legendary Creature — Serpent',
+    oracleText: 'You may play an additional land on each of your turns.',
+    colors: ['G', 'U'],
+    colorIdentity: ['G', 'U'],
+    power: '5',
+    toughness: '5',
+    canBeCommander: true,
+  });
+  const oppCmdCard = makeCard({
+    name: 'Aurelia, the Warleader',
+    manaCost: '{2}{R}{R}{W}{W}',
+    cmc: 6,
+    typeLine: 'Legendary Creature — Angel',
+    oracleText: 'Flying, vigilance, haste',
+    colors: ['R', 'W'],
+    colorIdentity: ['R', 'W'],
+    keywords: ['Flying', 'Vigilance', 'Haste'],
+    power: '3',
+    toughness: '4',
+    canBeCommander: true,
+  });
+  const solRingCard = makeCard({
+    name: 'Sol Ring',
+    manaCost: '{1}',
+    cmc: 1,
+    typeLine: 'Artifact',
+    oracleText: '{T}: Add {C}{C}.',
+    producedMana: ['C'],
+  });
+  const rhysticCard = makeCard({
+    name: 'Rhystic Study',
+    manaCost: '{2}{U}',
+    cmc: 3,
+    typeLine: 'Enchantment',
+    oracleText: 'Whenever an opponent casts a spell, you may draw a card unless that player pays {1}.',
+    colors: ['U'],
+    colorIdentity: ['U'],
+  });
+  const arcaneSignetCard = makeCard({
+    name: 'Arcane Signet',
+    manaCost: '{2}',
+    cmc: 2,
+    typeLine: 'Artifact',
+    oracleText: '{T}: Add one mana of any color in your commander\'s color identity.',
+  });
+  const handLandCard = makeCard({
+    name: 'Island',
+    typeLine: 'Basic Land — Island',
+    oracleText: '({T}: Add {U}.)',
+    colorIdentity: ['U'],
+    producedMana: ['U'],
+  });
+  const exoticSpell = makeCard({
+    name: 'Warp World',
+    manaCost: '{5}{R}{R}{R}',
+    cmc: 8,
+    typeLine: 'Sorcery',
+    oracleText: 'Each player shuffles all permanents they own into their library.',
+    colors: ['R'],
+    colorIdentity: ['R'],
+  });
+
+  const cards: Record<string, CardInstance> = {
+    'c-forest-1': makeInstance('c-forest-1', forestCard, 'p1', 'battlefield', { automationTier: 'scripted' }),
+    'c-forest-2': makeInstance('c-forest-2', forestCard, 'p1', 'battlefield', { automationTier: 'scripted', tapped: true }),
+    'c-beast': makeInstance('c-beast', beastCard, 'p1', 'battlefield', {
+      counters: { '+1/+1': 2 },
+      automationTier: 'compiled',
+    }),
+    'c-sol-ring': makeInstance('c-sol-ring', solRingCard, 'p1', 'battlefield', {
+      automationTier: 'scripted',
+      customGroup: 'Ramp',
+    }),
+    'c-signet': makeInstance('c-signet', arcaneSignetCard, 'p1', 'battlefield', {
+      automationTier: 'scripted',
+    }),
+    'c-rhystic': makeInstance('c-rhystic', rhysticCard, 'p1', 'battlefield', {
+      automationTier: 'scripted',
+    }),
+    'c-p1-cmd': makeInstance('c-p1-cmd', cmdCard, 'p1', 'command', {
+      isCommander: true,
+      automationTier: 'scripted',
+    }),
+    'c-p2-cmd': makeInstance('c-p2-cmd', oppCmdCard, 'p2', 'battlefield', {
+      isCommander: true,
+      automationTier: 'scripted',
+    }),
+    'c-p2-plains': makeInstance('c-p2-plains', plainsCard, 'p2', 'battlefield', {
+      automationTier: 'scripted',
+      tapped: true,
+    }),
+    'c-hand-island': makeInstance('c-hand-island', handLandCard, 'p1', 'hand', { automationTier: 'scripted' }),
+    'c-warp': makeInstance('c-warp', exoticSpell, 'p2', 'stack', { automationTier: 'manual' }),
+  };
+
+  return {
+    gameId: 'game-1',
+    roomId: 'room-1',
+    format: 'commander',
+    settings: {
+      startingLife: 40,
+      commanderDamageThreshold: 21,
+      poisonThreshold: 10,
+      freeFirstMulligan: true,
+      allowUndo: true,
+      softLegalityWarnings: true,
+      format: 'commander',
+    },
+    status: 'playing',
+    turnNumber: 4,
+    activePlayerIndex: 0,
+    priorityPlayerIndex: 0,
+    passedPriorityPlayerIds: [],
+    phase: 'precombat_main',
+    step: 'precombat_main',
+    players: [
+      makePlayer('p1', 'Ben', 0, {
+        commanders: ['c-p1-cmd'],
+        commanderTax: { 'c-p1-cmd': 2 },
+        manaPool: { W: 0, U: 1, B: 0, R: 0, G: 2, C: 0 },
+      }),
+      makePlayer('p2', 'Aurelia Bot', 1, {
+        life: 32,
+        commanders: ['c-p2-cmd'],
+        commanderDamageTaken: { 'c-p1-cmd': 16 },
+      }),
+      makePlayer('p3', 'Meren Bot', 2, { life: 28, poison: 4 }),
+      makePlayer('p4', 'Aesi Bot', 3, { life: 0, eliminated: true, eliminatedReason: 'life' }),
+    ],
+    cards,
+    zones: {
+      libraries: { p1: [], p2: [], p3: [], p4: [] },
+      hands: { p1: ['c-hand-island'], p2: [], p3: [], p4: [] },
+      battlefield: [
+        'c-forest-1',
+        'c-forest-2',
+        'c-beast',
+        'c-sol-ring',
+        'c-signet',
+        'c-rhystic',
+        'c-p2-cmd',
+        'c-p2-plains',
+      ],
+      graveyards: { p1: [], p2: [], p3: [], p4: [] },
+      exile: [],
+      command: { p1: ['c-p1-cmd'], p2: [], p3: [], p4: [] },
+    },
+    stack: [
+      {
+        id: 'stack-1',
+        kind: 'spell',
+        sourceInstanceId: 'c-warp',
+        controllerId: 'p2',
+        cardName: 'Warp World',
+        card: exoticSpell,
+        targets: [],
+        automationTier: 'manual',
+        requiresManualResolution: true,
+        createdAtTurn: 4,
+      },
+    ],
+    combat: { active: false, attackers: [], blockers: [], damageAssigned: false },
+    pendingChoice: null,
+    log: [
+      {
+        id: 'log-1',
+        turn: 4,
+        phase: 'precombat_main',
+        step: 'precombat_main',
+        timestamp: '2026-01-01T00:01:00.000Z',
+        category: 'cast',
+        actorPlayerId: 'p2',
+        message: 'Aurelia Bot cast Warp World.',
+      },
+    ],
+    rngSeed: 12345,
+    actionSequence: 10,
+    startedAt: '2026-01-01T00:00:00.000Z',
+    undoHistory: [
+      { sequence: 9, turnNumber: 4, activePlayerId: 'p1', label: 'Before cast', serializedState: '{}' },
+    ],
+    ...overrides,
+  };
+}
+
+describe('GameTableView', () => {
+  it('renders 3D Focus default board with dedicated Artifacts/Enchantments trays, buffed P/T, chain-numbered LIFO stack, and dispatches Pass Priority', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const state = buildPlayingState();
+
+    const { container } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={state}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const root = container.firstElementChild as HTMLElement;
+    expect(root.dataset.cardStylePref).toBe('full');
+    expect(root.dataset.tableLayout).toBe('focus');
+    expect(root.dataset.tablePerspective).toBe('tilt3d');
+    expect(root.dataset.playmatTintPref).toBe('subtle');
+
+    // Dedicated zone trays: Artifacts, Enchantments, Creatures, Lands, Custom Group ("Ramp")
+    expect(screen.getByText(/Artifacts \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Enchantments \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Ramp \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText('Questing Beast')).toBeInTheDocument();
+    expect(screen.getByText('6/6')).toBeInTheDocument();
+    expect(screen.getByText('x2')).toBeInTheDocument();
+
+    // LIFO stack displays Master Duel chain numbering + manual assist button
+    expect(screen.getByText('#1 · Resolves Next')).toBeInTheDocument();
+    expect(screen.getByText('Warp World')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Resolve with Tabletop Assist/i })).toBeInTheDocument();
+
+    // Clicking Pass / Resolve dispatches PASS_PRIORITY
+    const passButtons = screen.getAllByRole('button', { name: /Pass \/ Resolve/i });
+    fireEvent.click(passButtons[0]);
+    expect(onDispatch).toHaveBeenCalledWith({ type: 'PASS_PRIORITY', playerId: 'p1' });
+  });
+
+  it('toggles Card Style (Full Card <-> Arena Art Tile), 3D Tilt <-> Flat 2D, Playmat Tint, and Animations in Display options', () => {
+    const state = buildPlayingState({ stack: [] });
+
+    const { container } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={state}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const root = container.firstElementChild as HTMLElement;
+    expect(screen.getByTestId('table-vfx-layer')).toBeInTheDocument();
+
+    // Open Display popover
+    fireEvent.click(screen.getByRole('button', { name: /Display/i }));
+
+    // Toggle Card Style -> Arena Art Tile (renders KeywordBadgeStrip SVG icons)
+    fireEvent.click(screen.getByRole('button', { name: 'Arena Art Tile' }));
+    expect(root.dataset.cardStylePref).toBe('arena');
+    expect(container.querySelectorAll('[data-card-style="arena"]').length).toBeGreaterThan(0);
+
+    // Toggle Perspective -> Flat 2D
+    fireEvent.click(screen.getByRole('button', { name: 'Flat 2D' }));
+    expect(root.dataset.tablePerspective).toBe('flat2d');
+
+    // Toggle Playmat Tint -> Pure Matte (0%)
+    fireEvent.click(screen.getByRole('button', { name: 'Pure Matte (0%)' }));
+    expect(root.dataset.playmatTintPref).toBe('matte');
+
+    // Toggle Animations -> Reduced / Off (unmounts TableVfxLayer)
+    fireEvent.click(screen.getByRole('button', { name: 'Reduced / Off' }));
+    expect(screen.queryByTestId('table-vfx-layer')).not.toBeInTheDocument();
+  });
+
+  it('switches cleanly across all 3 1-click tabletop presets (3D Focus, 4-Player Full Quad, 3D Tilted Quad)', () => {
+    const state = buildPlayingState({ stack: [] });
+
+    const { container } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={state}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const root = container.firstElementChild as HTMLElement;
+
+    // Click "4-Player Full Quad" (Option 2 — flat 2D, 4 full simultaneous rectangles)
+    fireEvent.click(screen.getByRole('button', { name: '4-Player Full Quad' }));
+    expect(root.dataset.tableLayout).toBe('quad');
+    expect(root.dataset.tablePerspective).toBe('flat2d');
+    expect(container.querySelectorAll('[data-quad-seat]').length).toBe(4);
+
+    // Click "3D Tilted Quad" (Option 2+3 Hybrid — quad + ~11deg 3D tilt)
+    fireEvent.click(screen.getByRole('button', { name: '3D Tilted Quad' }));
+    expect(root.dataset.tableLayout).toBe('quad');
+    expect(root.dataset.tablePerspective).toBe('tilt3d');
+    expect(container.querySelector('.mtg-perspective-3d-quad')).toBeInTheDocument();
+
+    // Click back to "3D Focus" (Option 3 — default ~14deg focus seat)
+    fireEvent.click(screen.getByRole('button', { name: '3D Focus' }));
+    expect(root.dataset.tableLayout).toBe('focus');
+    expect(root.dataset.tablePerspective).toBe('tilt3d');
+    expect(container.querySelector('.mtg-perspective-3d-focus')).toBeInTheDocument();
+  });
+
+  it('supports Hover-to-Enlarge Opponent Focus (150ms intent) and Inspect Full Board modal', () => {
+    vi.useFakeTimers();
+    const state = buildPlayingState({ stack: [] });
+
+    const { container } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={state}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const oppSeat = container.querySelector('[data-opponent-seat="p2"]') as HTMLElement;
+    expect(oppSeat).toBeTruthy();
+
+    // Hover opponent seat -> wait 160ms hover-intent delay
+    fireEvent.mouseEnter(oppSeat);
+    act(() => {
+      vi.advanceTimersByTime(160);
+    });
+    expect(screen.getByTestId('opponent-hover-focus')).toBeInTheDocument();
+    expect(screen.getByText(/Aurelia Bot — Enlarged Board/i)).toBeInTheDocument();
+
+    // Open Inspect Full Board modal
+    fireEvent.click(screen.getByRole('button', { name: /Inspect Full Board for Aurelia Bot/i }));
+    expect(screen.getByRole('dialog', { name: /Aurelia Bot's Full Board/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Graveyard \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Exile \(0\)/i })).toBeInTheDocument();
+  });
+
+  it('triggers steal VFX banner and violet Stolen chip when a permanent changes controller', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const initialState = buildPlayingState({ stack: [] });
+
+    const { rerender } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={initialState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // Open Tabletop Assist -> Card Mods -> Steal / Transfer an opponent permanent
+    fireEvent.click(screen.getByTitle(/Open Tabletop Assist manual controls/i));
+    fireEvent.click(screen.getByRole('button', { name: /Card Mods/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Steal \/ Transfer/i }));
+    expect(onDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'MANUAL_MOVE_CARD',
+        playerId: 'p1',
+        toZone: 'battlefield',
+        toOwnerId: 'p1',
+      }),
+    );
+
+    // Simulate engine applying steal (controllerId changes p2 -> p1 while ownerId stays p2)
+    const stolenState: GameState = {
+      ...initialState,
+      actionSequence: initialState.actionSequence + 1,
+      cards: {
+        ...initialState.cards,
+        'c-p2-cmd': {
+          ...initialState.cards['c-p2-cmd'],
+          controllerId: 'p1',
+        },
+      },
+    };
+
+    rerender(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={stolenState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // Violet stolen ownership badge + @/ui/vfx steal event banner appear
+    expect(screen.getByText(/Stolen · Aurelia Bot/i)).toBeInTheDocument();
+    const stealBanner = screen.getByTestId('vfx-event-banner');
+    expect(stealBanner).toHaveAttribute('data-vfx-kind', 'steal');
+  });
+
+  it('renders London Mulligan overlay with Free First Mulligan badge and dispatches KEEP_HAND / TAKE_MULLIGAN', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const state = buildPlayingState({
+      status: 'mulligan',
+      players: [
+        makePlayer('p1', 'Ben', 0, { hasKeptHand: false, mulliganCount: 0, commanders: ['c-p1-cmd'] }),
+        makePlayer('p2', 'Aurelia Bot', 1, { hasKeptHand: true }),
+      ],
+    });
+
+    render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={state}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/Free First Mulligan/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Take Free Mulligan/i }));
+    expect(onDispatch).toHaveBeenCalledWith({ type: 'TAKE_MULLIGAN', playerId: 'p1' });
+
+    fireEvent.click(screen.getByRole('button', { name: /Keep 7 Cards/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'KEEP_HAND',
+      playerId: 'p1',
+      bottomInstanceIds: undefined,
+    });
+  });
+
+  it('supports Declare Attackers and Declare Blockers combat assignment flows', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const atkState = buildPlayingState({
+      phase: 'combat',
+      step: 'declare_attackers',
+      stack: [],
+    });
+
+    const { rerender } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={atkState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Attack All/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Attackers/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: 'c-beast', defendingPlayerId: 'p2' }],
+    });
+
+    // Now test Declare Blockers (grant Reach so Questing Beast can legally block flying Aurelia)
+    const blkState = buildPlayingState({
+      activePlayerIndex: 1,
+      priorityPlayerIndex: 0,
+      phase: 'combat',
+      step: 'declare_blockers',
+      stack: [],
+      cards: {
+        ...atkState.cards,
+        'c-beast': { ...atkState.cards['c-beast'], grantedKeywords: ['Reach'] },
+      },
+      combat: {
+        active: true,
+        attackers: [{ attackerId: 'c-p2-cmd', defendingPlayerId: 'p1', blockerIds: [], blocked: false }],
+        blockers: [],
+        damageAssigned: false,
+      },
+    });
+
+    rerender(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={blkState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByText('Questing Beast'));
+    const aureliaButtons = screen.getAllByText('Aurelia, the Warleader');
+    fireEvent.click(aureliaButtons[aureliaButtons.length - 1]);
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Blockers \(1\)/i }));
+
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'DECLARE_BLOCKERS',
+      playerId: 'p1',
+      blockers: [{ blockerId: 'c-beast', blockingAttackerId: 'c-p2-cmd' }],
+    });
+  });
+
+  it('supports PendingChoiceModal Peek Board, Undo Approval, Scry, and VictoryOverlay', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const onExit = vi.fn();
+
+    const undoState = buildPlayingState({
+      pendingChoice: {
+        id: 'choice-undo-1',
+        kind: 'undo_approval',
+        playerId: 'p1',
+        prompt: 'Approve undo request from Meren Bot?',
+        minSelections: 1,
+        maxSelections: 1,
+        options: [],
+        undoRequest: {
+          requestedByPlayerId: 'p3',
+          targetSequence: 9,
+          reason: 'Misclicked land',
+          approvals: {},
+        },
+      },
+    });
+
+    const { rerender } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={undoState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={onExit}
+      />,
+    );
+
+    // Peek Board toggle hides modal cleanly and lets player return
+    fireEvent.click(screen.getByRole('button', { name: /Peek Board/i }));
+    expect(screen.getByRole('button', { name: /Return to Prompt/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Return to Prompt/i }));
+
+    fireEvent.click(screen.getByRole('button', { name: /Approve Undo/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'RESPOND_UNDO',
+      playerId: 'p1',
+      choiceId: 'choice-undo-1',
+      approved: true,
+    });
+
+    // Scry choice
+    const scryState = buildPlayingState({
+      pendingChoice: {
+        id: 'choice-scry-1',
+        kind: 'scry',
+        playerId: 'p1',
+        prompt: 'Scry 2',
+        minSelections: 0,
+        maxSelections: 2,
+        candidateInstanceIds: ['c-forest-1', 'c-hand-island'],
+        options: [
+          { id: 'c-forest-1', label: 'Forest', instanceId: 'c-forest-1' },
+          { id: 'c-hand-island', label: 'Island', instanceId: 'c-hand-island' },
+        ],
+      },
+    });
+    rerender(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={scryState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={onExit}
+      />,
+    );
+    fireEvent.click(screen.getAllByRole('button', { name: /^Bottom$/i })[0]);
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Scry/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: 'choice-scry-1',
+      scryTopOrderIds: ['c-hand-island'],
+      scryBottomIds: ['c-forest-1'],
+    });
+
+    // Victory overlay
+    rerender(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={buildPlayingState({ status: 'finished', winnerId: 'p1', pendingChoice: null })}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={onExit}
+      />,
+    );
+    expect(screen.getByText('Victory!')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Return to Lobby \/ View Pod Stats/i }));
+    expect(onExit).toHaveBeenCalledTimes(1);
+  });
+});

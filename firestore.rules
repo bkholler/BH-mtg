@@ -1,0 +1,111 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticatedEmail() {
+      return request.auth != null
+        && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function isWhitelisted() {
+      return isAuthenticatedEmail()
+        && exists(/databases/$(database)/documents/whitelist/$(request.auth.token.email.lower()))
+        && get(/databases/$(database)/documents/whitelist/$(request.auth.token.email.lower())).data.get('enabled', true) != false;
+    }
+
+    function isRoomHost(roomId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
+    }
+
+    // Email whitelist: authenticated users may check ONLY their own lowercase email doc.
+    // Client writes are always denied; manage whitelist entries via Firebase Console or Admin SDK.
+    match /whitelist/{emailId} {
+      allow get: if isAuthenticatedEmail()
+        && request.auth.token.email.lower() == emailId;
+      allow list, create, update, delete: if false;
+    }
+
+    // User profiles
+    match /users/{uid} {
+      allow read: if isWhitelisted();
+      allow create, update: if isWhitelisted()
+        && request.auth.uid == uid
+        && request.resource.data.uid == uid
+        && request.resource.data.email == request.auth.token.email.lower();
+      allow delete: if false;
+    }
+
+    // Commander decks (shared read among whitelisted pod; write only by deck owner)
+    match /decks/{deckId} {
+      allow read: if isWhitelisted();
+      allow create: if isWhitelisted()
+        && request.resource.data.ownerUid == request.auth.uid;
+      allow update: if isWhitelisted()
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == resource.data.ownerUid;
+      allow delete: if isWhitelisted()
+        && resource.data.ownerUid == request.auth.uid;
+    }
+
+    // Multiplayer rooms & host-authoritative state
+    match /rooms/{roomId} {
+      allow read: if isWhitelisted();
+      allow create: if isWhitelisted()
+        && request.resource.data.hostUid == request.auth.uid;
+      allow update: if isWhitelisted()
+        && request.resource.data.hostUid == resource.data.hostUid
+        && (
+          resource.data.hostUid == request.auth.uid
+          || (
+            request.resource.data.status == resource.data.status
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seats', 'updatedAt'])
+          )
+        );
+      allow delete: if isWhitelisted()
+        && resource.data.hostUid == request.auth.uid;
+
+      // Per-player hidden information (hands, scry/tutor candidates)
+      match /privateViews/{playerId} {
+        allow get: if isWhitelisted()
+          && (request.auth.uid == playerId || isRoomHost(roomId));
+        allow list: if false;
+        allow write: if isWhitelisted() && isRoomHost(roomId);
+      }
+
+      // Player action intents submitted to the host rules engine
+      match /actions/{actionId} {
+        allow read: if isWhitelisted();
+        allow create: if isWhitelisted()
+          && request.resource.data.roomId == roomId
+          && request.resource.data.senderUid == request.auth.uid
+          && request.resource.data.playerId == request.auth.uid
+          && request.resource.data.action.playerId == request.auth.uid
+          && request.resource.data.processed == false;
+        allow update, delete: if isWhitelisted() && isRoomHost(roomId);
+      }
+    }
+
+    // Completed match records
+    match /matches/{matchId} {
+      allow read: if isWhitelisted();
+      allow create: if isWhitelisted()
+        && request.resource.data.recordedByUid == request.auth.uid;
+      allow update: if isWhitelisted()
+        && resource.data.recordedByUid == request.auth.uid
+        && request.resource.data.recordedByUid == resource.data.recordedByUid;
+      allow delete: if isWhitelisted()
+        && resource.data.recordedByUid == request.auth.uid;
+    }
+
+    // Aggregated pod statistics snapshots
+    match /stats/{statId} {
+      allow read, write: if isWhitelisted();
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

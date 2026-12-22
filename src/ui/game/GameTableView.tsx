@@ -1,0 +1,763 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Trophy } from 'lucide-react';
+import { getLegalActions } from '@/engine';
+import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
+import type {
+  CardInstance,
+  GameAction,
+  GameRoom,
+  GameState,
+  StackItem,
+  TargetRef,
+} from '@/types';
+import './tabletop.css';
+import { useTableDisplayPrefs } from './displayPrefs';
+import { HandAndZonesDock } from './HandAndZonesDock';
+import {
+  inspectCastRequirements,
+  isCreatureType,
+  matchesBattlefieldTargetSpec,
+} from './helpers';
+import { MulliganOverlay } from './MulliganOverlay';
+import { OpponentBoardModal } from './OpponentBoardModal';
+import { OpponentsStrip } from './OpponentsStrip';
+import { PendingChoiceModal } from './PendingChoiceModal';
+import { QuadTableLayout } from './QuadTableLayout';
+import { RightSidebar } from './RightSidebar';
+import { TabletopAssistDrawer } from './TabletopAssistDrawer';
+import { TopControlBar } from './TopControlBar';
+import { VictoryOverlay } from './VictoryOverlay';
+import { YourBattlefield, type PendingCastDraft } from './YourBattlefield';
+import { ZoneViewerModal } from './ZoneViewerModal';
+
+export interface GameTableViewProps {
+  room: GameRoom;
+  gameState: GameState;
+  myPlayerId: string;
+  isHost: boolean;
+  onDispatchAction: (action: GameAction) => void;
+  onExitGame: () => void;
+}
+
+export function GameTableView({
+  room,
+  gameState,
+  myPlayerId,
+  isHost,
+  onDispatchAction,
+  onExitGame,
+}: GameTableViewProps): React.JSX.Element {
+  // Persistent user display preferences (Full Card vs Arena Art Tile, 3D Focus / 4-Player Full Quad / 3D Tilted Quad, Playmat Tint, Animations)
+  const { prefs, updatePrefs, applyPreset } = useTableDisplayPrefs();
+
+  // Client-side mechanic & keyword VFX diff hook
+  const vfx = useGameVfx(gameState, prefs.animations);
+
+  // Pure UI interaction state (never mutates GameState!)
+  const [hoveredCardId, setHoveredCardId] = useState<string | null>(null);
+  const [pinnedCardId, setPinnedCardId] = useState<string | null>(null);
+  const [hoveredStackItem, setHoveredStackItem] = useState<StackItem | null>(null);
+  const hoverIntentTimerRef = useRef<number | null>(null);
+
+  // Anti-flicker 65ms enter / 85ms leave hover-intent for Card Inspector
+  const handleInspectHover = useCallback((instanceId: string | null) => {
+    if (hoverIntentTimerRef.current !== null) {
+      window.clearTimeout(hoverIntentTimerRef.current);
+      hoverIntentTimerRef.current = null;
+    }
+    const delay = instanceId ? 65 : 85;
+    hoverIntentTimerRef.current = window.setTimeout(() => {
+      setHoveredCardId(instanceId);
+      hoverIntentTimerRef.current = null;
+    }, delay);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (hoverIntentTimerRef.current !== null) {
+        window.clearTimeout(hoverIntentTimerRef.current);
+      }
+    };
+  }, []);
+  const [expandedOpponentId, setExpandedOpponentId] = useState<string | null>(null);
+  const [fullBoardOpponentId, setFullBoardOpponentId] = useState<string | null>(null);
+  const [assistOpen, setAssistOpen] = useState(false);
+  const [minimizedManualChoice, setMinimizedManualChoice] = useState(false);
+  const [dismissedVictoryOverlay, setDismissedVictoryOverlay] = useState(false);
+  const [zoneViewer, setZoneViewer] = useState<{
+    playerId: string;
+    zone: 'graveyard' | 'exile' | 'library';
+  } | null>(null);
+
+  // Combat UI draft state
+  const [draftAttackers, setDraftAttackers] = useState<Record<string, string>>({});
+  const [defaultDefenderId, setDefaultDefenderId] = useState<string | null>(null);
+  const [draftBlockers, setDraftBlockers] = useState<Record<string, string>>({});
+  const [selectedBlockerId, setSelectedBlockerId] = useState<string | null>(null);
+
+  // Pre-cast targeting / X-value UI draft state
+  const [pendingCast, setPendingCast] = useState<PendingCastDraft | null>(null);
+
+  // Read legal actions straight from the deterministic rules engine
+  const legalActions = useMemo(
+    () => getLegalActions(gameState, myPlayerId),
+    [gameState, myPlayerId],
+  );
+
+  const playableLandSet = useMemo(() => new Set(legalActions.playableLandIds), [legalActions.playableLandIds]);
+  const castableSpellSet = useMemo(() => new Set(legalActions.castableSpellIds), [legalActions.castableSpellIds]);
+  const tapForManaSet = useMemo(() => new Set(legalActions.canTapForManaIds), [legalActions.canTapForManaIds]);
+  const activatableSet = useMemo(() => new Set(legalActions.activatablePermanentIds), [legalActions.activatablePermanentIds]);
+  const canAttackSet = useMemo(() => new Set(legalActions.canAttackIds), [legalActions.canAttackIds]);
+  const canBlockSet = useMemo(() => new Set(legalActions.canBlockIds), [legalActions.canBlockIds]);
+
+  const livingOpponents = useMemo(
+    () => gameState.players.filter((p) => p.id !== myPlayerId && !p.eliminated),
+    [gameState.players, myPlayerId],
+  );
+
+  const activePlayer = gameState.players[gameState.activePlayerIndex];
+  const isDeclareAttackersActive =
+    gameState.status === 'playing' &&
+    gameState.step === 'declare_attackers' &&
+    activePlayer?.id === myPlayerId &&
+    livingOpponents.length > 0;
+
+  useEffect(() => {
+    if (livingOpponents.length === 0) {
+      setDefaultDefenderId(null);
+      return;
+    }
+    if (!defaultDefenderId || !livingOpponents.some((o) => o.id === defaultDefenderId)) {
+      setDefaultDefenderId(livingOpponents[0].id);
+    }
+  }, [livingOpponents, defaultDefenderId]);
+
+  useEffect(() => {
+    if (gameState.step !== 'declare_attackers') {
+      setDraftAttackers({});
+    }
+    if (gameState.step !== 'declare_blockers') {
+      setDraftBlockers({});
+      setSelectedBlockerId(null);
+    }
+  }, [gameState.step, gameState.turnNumber]);
+
+  useEffect(() => {
+    setMinimizedManualChoice(false);
+  }, [gameState.pendingChoice?.id]);
+
+  useEffect(() => {
+    if (!pendingCast) return;
+    const inst = gameState.cards[pendingCast.instanceId];
+    if (!inst || (inst.zone !== 'hand' && inst.zone !== 'command')) {
+      setPendingCast(null);
+    }
+  }, [gameState.cards, pendingCast]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isFormControl =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+      if (isFormControl) return;
+
+      if (e.key === 'Escape') {
+        if (pendingCast) {
+          setPendingCast(null);
+        } else if (fullBoardOpponentId) {
+          setFullBoardOpponentId(null);
+        } else if (expandedOpponentId) {
+          setExpandedOpponentId(null);
+        } else if (zoneViewer) {
+          setZoneViewer(null);
+        } else if (selectedBlockerId) {
+          setSelectedBlockerId(null);
+        } else if (assistOpen) {
+          setAssistOpen(false);
+        }
+      } else if (
+        e.key === ' ' &&
+        gameState.status === 'playing' &&
+        !gameState.pendingChoice &&
+        !zoneViewer &&
+        !fullBoardOpponentId &&
+        !pendingCast &&
+        legalActions.canPassPriority
+      ) {
+        e.preventDefault();
+        onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    assistOpen,
+    expandedOpponentId,
+    fullBoardOpponentId,
+    gameState.pendingChoice,
+    gameState.status,
+    legalActions.canPassPriority,
+    myPlayerId,
+    onDispatchAction,
+    pendingCast,
+    selectedBlockerId,
+    zoneViewer,
+  ]);
+
+  const initiateCastSpell = useCallback(
+    (instance: CardInstance, fromZone: 'hand' | 'command') => {
+      const { targetSpec, needsX } = inspectCastRequirements(instance.card);
+      if (!targetSpec && !needsX) {
+        onDispatchAction({
+          type: 'CAST_SPELL',
+          playerId: myPlayerId,
+          instanceId: instance.instanceId,
+          fromZone,
+        });
+        return;
+      }
+
+      setPendingCast({
+        instanceId: instance.instanceId,
+        cardName: instance.card.name,
+        fromZone,
+        targetSpec,
+        targets: [],
+        needsX,
+        xValue: 0,
+      });
+
+      if (targetSpec?.allowGraveyards) {
+        const myGy = gameState.zones.graveyards[myPlayerId] ?? [];
+        const fallbackOwner =
+          myGy.length > 0 || targetSpec.ownGraveyardOnly
+            ? myPlayerId
+            : gameState.players.find((p) => (gameState.zones.graveyards[p.id]?.length ?? 0) > 0)?.id ??
+              myPlayerId;
+        setZoneViewer({ playerId: fallbackOwner, zone: 'graveyard' });
+      }
+    },
+    [gameState.players, gameState.zones.graveyards, myPlayerId, onDispatchAction],
+  );
+
+  const handleClickHandCard = useCallback(
+    (instance: CardInstance) => {
+      setPinnedCardId(instance.instanceId);
+      if (playableLandSet.has(instance.instanceId)) {
+        onDispatchAction({
+          type: 'PLAY_LAND',
+          playerId: myPlayerId,
+          instanceId: instance.instanceId,
+        });
+        return;
+      }
+      if (castableSpellSet.has(instance.instanceId)) {
+        initiateCastSpell(instance, 'hand');
+      }
+    },
+    [castableSpellSet, initiateCastSpell, myPlayerId, onDispatchAction, playableLandSet],
+  );
+
+  const handleClickCastCommander = useCallback(
+    (instance: CardInstance) => {
+      setPinnedCardId(instance.instanceId);
+      if (castableSpellSet.has(instance.instanceId)) {
+        initiateCastSpell(instance, 'command');
+      }
+    },
+    [castableSpellSet, initiateCastSpell],
+  );
+
+  const isPlayerTargetable = useCallback(
+    (playerId: string): boolean => {
+      if (!pendingCast?.targetSpec?.allowPlayers) return false;
+      const p = gameState.players.find((pl) => pl.id === playerId);
+      return Boolean(p && !p.eliminated);
+    },
+    [gameState.players, pendingCast],
+  );
+
+  const isPlayerTargeted = useCallback(
+    (playerId: string): boolean =>
+      Boolean(
+        pendingCast?.targets.some((t) => t.type === 'player' && t.playerId === playerId) ||
+          hoveredStackItem?.targets.some((t) => t.type === 'player' && t.playerId === playerId),
+      ),
+    [hoveredStackItem, pendingCast],
+  );
+
+  const isCardTargetable = useCallback(
+    (instance: CardInstance): boolean => {
+      if (!pendingCast?.targetSpec) return false;
+      if (instance.zone === 'battlefield') {
+        return matchesBattlefieldTargetSpec(instance, pendingCast.targetSpec);
+      }
+      if (instance.zone === 'graveyard' && pendingCast.targetSpec.allowGraveyards) {
+        if (pendingCast.targetSpec.ownGraveyardOnly && instance.ownerId !== myPlayerId) {
+          return false;
+        }
+        return true;
+      }
+      return false;
+    },
+    [myPlayerId, pendingCast],
+  );
+
+  const isCardTargeted = useCallback(
+    (instanceId: string): boolean =>
+      Boolean(
+        pendingCast?.targets.some((t) => t.type === 'card' && t.instanceId === instanceId) ||
+          hoveredStackItem?.targets.some((t) => t.type === 'card' && t.instanceId === instanceId),
+      ),
+    [hoveredStackItem, pendingCast],
+  );
+
+  const isStackItemTargetable = useCallback(
+    (item: StackItem): boolean => {
+      if (!pendingCast?.targetSpec?.allowStack) return false;
+      if (item.kind !== 'spell') return false;
+      if (pendingCast.targetSpec.nonCreatureStackOnly && item.card) {
+        return !isCreatureType(item.card.typeLine);
+      }
+      return true;
+    },
+    [pendingCast],
+  );
+
+  const isStackItemTargeted = useCallback(
+    (stackItemId: string): boolean =>
+      Boolean(pendingCast?.targets.some((t) => t.type === 'stack' && t.stackItemId === stackItemId)),
+    [pendingCast],
+  );
+
+  const applyPendingTarget = useCallback(
+    (target: TargetRef) => {
+      if (!pendingCast) return;
+      if (!pendingCast.needsX) {
+        onDispatchAction({
+          type: 'CAST_SPELL',
+          playerId: myPlayerId,
+          instanceId: pendingCast.instanceId,
+          fromZone: pendingCast.fromZone,
+          targets: [target],
+        });
+        setPendingCast(null);
+      } else {
+        setPendingCast((prev) => (prev ? { ...prev, targets: [target] } : null));
+      }
+    },
+    [myPlayerId, onDispatchAction, pendingCast],
+  );
+
+  const confirmPendingCast = useCallback(() => {
+    if (!pendingCast) return;
+    onDispatchAction({
+      type: 'CAST_SPELL',
+      playerId: myPlayerId,
+      instanceId: pendingCast.instanceId,
+      fromZone: pendingCast.fromZone,
+      targets: pendingCast.targets.length > 0 ? pendingCast.targets : undefined,
+      xValue: pendingCast.needsX ? pendingCast.xValue : undefined,
+    });
+    setPendingCast(null);
+  }, [myPlayerId, onDispatchAction, pendingCast]);
+
+  const handleToggleDraftAttacker = useCallback(
+    (attackerId: string) => {
+      setDraftAttackers((prev) => {
+        if (prev[attackerId]) {
+          const next = { ...prev };
+          delete next[attackerId];
+          return next;
+        }
+        const defender = defaultDefenderId ?? livingOpponents[0]?.id;
+        if (!defender) return prev;
+        return { ...prev, [attackerId]: defender };
+      });
+    },
+    [defaultDefenderId, livingOpponents],
+  );
+
+  const handleAttackAll = useCallback(() => {
+    const defender = defaultDefenderId ?? livingOpponents[0]?.id;
+    if (!defender) return;
+    const next: Record<string, string> = {};
+    for (const id of legalActions.canAttackIds) {
+      next[id] = defender;
+    }
+    setDraftAttackers(next);
+  }, [defaultDefenderId, legalActions.canAttackIds, livingOpponents]);
+
+  const handleConfirmAttackers = useCallback(() => {
+    const attackers = Object.entries(draftAttackers).map(([attackerId, defendingPlayerId]) => ({
+      attackerId,
+      defendingPlayerId,
+    }));
+    onDispatchAction({
+      type: 'DECLARE_ATTACKERS',
+      playerId: myPlayerId,
+      attackers,
+    });
+    setDraftAttackers({});
+  }, [draftAttackers, myPlayerId, onDispatchAction]);
+
+  const handleAssignBlockerToAttacker = useCallback((blockerId: string, attackerId: string) => {
+    setDraftBlockers((prev) => {
+      if (!attackerId) {
+        const next = { ...prev };
+        delete next[blockerId];
+        return next;
+      }
+      return { ...prev, [blockerId]: attackerId };
+    });
+    setSelectedBlockerId(null);
+  }, []);
+
+  const handleConfirmBlockers = useCallback(() => {
+    const blockers = Object.entries(draftBlockers).map(([blockerId, blockingAttackerId]) => ({
+      blockerId,
+      blockingAttackerId,
+    }));
+    onDispatchAction({
+      type: 'DECLARE_BLOCKERS',
+      playerId: myPlayerId,
+      blockers,
+    });
+    setDraftBlockers({});
+    setSelectedBlockerId(null);
+  }, [draftBlockers, myPlayerId, onDispatchAction]);
+
+  const inspectedCardId = hoveredCardId ?? pinnedCardId;
+  const perspectiveClass =
+    prefs.perspective === 'tilt3d'
+      ? prefs.layout === 'quad'
+        ? 'mtg-perspective-3d-quad'
+        : 'mtg-perspective-3d-focus'
+      : 'mtg-perspective-2d';
+
+  return (
+    <div
+      className={`h-full w-full flex flex-col overflow-hidden mtg-table-canvas ${
+        !prefs.animations ? 'mtg-reduced-motion' : ''
+      }`}
+      style={{ color: 'var(--text-primary)' }}
+      data-table-perspective={prefs.perspective}
+      data-table-layout={prefs.layout}
+      data-card-style-pref={prefs.cardStyle}
+      data-playmat-tint-pref={prefs.playmatTint}
+    >
+      {/* 1. Top Phase, Turn, Priority & Display Control Bar */}
+      <TopControlBar
+        room={room}
+        gameState={gameState}
+        myPlayerId={myPlayerId}
+        hasPriority={legalActions.hasPriority}
+        canPassPriority={legalActions.canPassPriority}
+        assistOpen={assistOpen}
+        prefs={prefs}
+        onUpdatePrefs={updatePrefs}
+        onApplyPreset={applyPreset}
+        onToggleAssist={() => setAssistOpen((prev) => !prev)}
+        onDispatchAction={onDispatchAction}
+        onExitGame={onExitGame}
+      />
+
+      {/* Reopen Victory Summary bar if user is reviewing final board */}
+      {gameState.status === 'finished' && dismissedVictoryOverlay && (
+        <div
+          className="flex items-center justify-between px-4 py-1.5 border-b text-xs shrink-0"
+          style={{
+            backgroundColor: 'rgba(251, 191, 36, 0.14)',
+            borderColor: 'rgba(251, 191, 36, 0.38)',
+          }}
+        >
+          <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: 'var(--status-warning)' }}>
+            <Trophy className="w-3.5 h-3.5" />
+            Match finished — inspecting final board state.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setDismissedVictoryOverlay(false)}
+              className="rounded px-2.5 py-0.5 font-semibold cursor-pointer"
+              style={{ backgroundColor: 'var(--status-warning)', color: '#0c0e12' }}
+            >
+              Show Match Summary
+            </button>
+            <button
+              type="button"
+              onClick={onExitGame}
+              className="rounded px-2.5 py-0.5 font-medium cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              Return to Lobby
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Tabletop + Right Sidebar */}
+      <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+        {/* Left/Center Main Tabletop Column (mtg-vfx-host keeps VFX banners over tabletop, off RightSidebar) */}
+        <main className="relative mtg-vfx-host flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          {/* Client-side Mechanic & Keyword VFX Overlay Layer */}
+          <TableVfxLayer
+            gameState={gameState}
+            vfx={vfx}
+            enabled={prefs.animations}
+          />
+
+          {/* 3D Slight-Tilt / Flat 2D Perspective Plane for the Tabletop Boards */}
+          <div className={`flex-1 min-h-0 flex flex-col overflow-hidden ${perspectiveClass}`}>
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden mtg-board-plane">
+              {prefs.layout === 'quad' ? (
+                <QuadTableLayout
+                  gameState={gameState}
+                  myPlayerId={myPlayerId}
+                  cardStyle={prefs.cardStyle}
+                  playmatTint={prefs.playmatTint}
+                  vfxCardPulses={vfx.cardPulses}
+                  playerLifeDeltas={vfx.playerLifeDeltas}
+                  animationsEnabled={prefs.animations}
+                  pinnedCardId={pinnedCardId}
+                  canPassPriority={legalActions.canPassPriority}
+                  canTapForManaIds={tapForManaSet}
+                  activatablePermanentIds={activatableSet}
+                  castableSpellIds={castableSpellSet}
+                  canAttackIds={canAttackSet}
+                  canBlockIds={canBlockSet}
+                  draftAttackers={draftAttackers}
+                  defaultDefenderId={defaultDefenderId}
+                  onChangeDefaultDefender={setDefaultDefenderId}
+                  onToggleDraftAttacker={handleToggleDraftAttacker}
+                  onAttackAll={handleAttackAll}
+                  onConfirmAttackers={handleConfirmAttackers}
+                  draftBlockers={draftBlockers}
+                  selectedBlockerId={selectedBlockerId}
+                  onSelectBlocker={setSelectedBlockerId}
+                  onAssignBlockerToAttacker={handleAssignBlockerToAttacker}
+                  onConfirmBlockers={handleConfirmBlockers}
+                  pendingCast={pendingCast}
+                  onConfirmPendingCast={confirmPendingCast}
+                  onCancelPendingCast={() => setPendingCast(null)}
+                  isPlayerTargetable={isPlayerTargetable}
+                  isPlayerTargeted={isPlayerTargeted}
+                  onTargetPlayer={(playerId) => applyPendingTarget({ type: 'player', playerId })}
+                  isCardTargetable={isCardTargetable}
+                  isCardTargeted={isCardTargeted}
+                  onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
+                  onClickCastCommander={handleClickCastCommander}
+                  onInspectFullBoard={setFullBoardOpponentId}
+                  onInspectHover={handleInspectHover}
+                  onInspectPin={setPinnedCardId}
+                  onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
+                  onDispatchAction={onDispatchAction}
+                />
+              ) : (
+                <>
+                  <OpponentsStrip
+                    gameState={gameState}
+                    myPlayerId={myPlayerId}
+                    cardStyle={prefs.cardStyle}
+                    playmatTint={prefs.playmatTint}
+                    vfxCardPulses={vfx.cardPulses}
+                    playerLifeDeltas={vfx.playerLifeDeltas}
+                    animationsEnabled={prefs.animations}
+                    expandedOpponentId={expandedOpponentId}
+                    onToggleExpandOpponent={(id) =>
+                      setExpandedOpponentId((prev) => (prev === id ? null : id))
+                    }
+                    onInspectFullBoard={setFullBoardOpponentId}
+                    selectedDefenderId={defaultDefenderId}
+                    isDeclareAttackersActive={isDeclareAttackersActive}
+                    onSelectDefender={(id) => setDefaultDefenderId(id)}
+                    isPlayerTargetable={isPlayerTargetable}
+                    isPlayerTargeted={isPlayerTargeted}
+                    onTargetPlayer={(playerId) => applyPendingTarget({ type: 'player', playerId })}
+                    isCardTargetable={isCardTargetable}
+                    isCardTargeted={isCardTargeted}
+                    onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
+                    onInspectHover={handleInspectHover}
+                    onInspectPin={setPinnedCardId}
+                    onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
+                    onDispatchAction={onDispatchAction}
+                  />
+
+                  <YourBattlefield
+                    gameState={gameState}
+                    myPlayerId={myPlayerId}
+                    cardStyle={prefs.cardStyle}
+                    playmatTint={prefs.playmatTint}
+                    vfxCardPulses={vfx.cardPulses}
+                    playerLifeDeltas={vfx.playerLifeDeltas}
+                    animationsEnabled={prefs.animations}
+                    pinnedCardId={pinnedCardId}
+                    canTapForManaIds={tapForManaSet}
+                    activatablePermanentIds={activatableSet}
+                    castableSpellIds={castableSpellSet}
+                    canAttackIds={canAttackSet}
+                    canBlockIds={canBlockSet}
+                    draftAttackers={draftAttackers}
+                    defaultDefenderId={defaultDefenderId}
+                    onChangeDefaultDefender={setDefaultDefenderId}
+                    onToggleDraftAttacker={handleToggleDraftAttacker}
+                    onAssignAttackerDefender={(attackerId, defenderId) =>
+                      setDraftAttackers((prev) => ({ ...prev, [attackerId]: defenderId }))
+                    }
+                    onAttackAll={handleAttackAll}
+                    onClearAttackers={() => setDraftAttackers({})}
+                    onConfirmAttackers={handleConfirmAttackers}
+                    draftBlockers={draftBlockers}
+                    selectedBlockerId={selectedBlockerId}
+                    onSelectBlocker={setSelectedBlockerId}
+                    onAssignBlockerToAttacker={handleAssignBlockerToAttacker}
+                    onClearBlockers={() => {
+                      setDraftBlockers({});
+                      setSelectedBlockerId(null);
+                    }}
+                    onConfirmBlockers={handleConfirmBlockers}
+                    pendingCast={pendingCast}
+                    onChangePendingCastX={(x) =>
+                      setPendingCast((prev) => (prev ? { ...prev, xValue: x } : null))
+                    }
+                    onClearPendingCastTargets={() =>
+                      setPendingCast((prev) => (prev ? { ...prev, targets: [] } : null))
+                    }
+                    onConfirmPendingCast={confirmPendingCast}
+                    onCancelPendingCast={() => setPendingCast(null)}
+                    isCardTargetable={isCardTargetable}
+                    isCardTargeted={isCardTargeted}
+                    onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
+                    onClickCastCommander={handleClickCastCommander}
+                    onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
+                    onInspectHover={handleInspectHover}
+                    onInspectPin={setPinnedCardId}
+                    onDispatchAction={onDispatchAction}
+                  />
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Crisp 2D Bottom Fanned Hand & Mana Pool Dock */}
+          <HandAndZonesDock
+            gameState={gameState}
+            myPlayerId={myPlayerId}
+            cardStyle={prefs.cardStyle}
+            showCompactZones={prefs.layout === 'quad'}
+            playableLandIds={playableLandSet}
+            castableSpellIds={castableSpellSet}
+            onInspectHover={handleInspectHover}
+            onInspectPin={setPinnedCardId}
+            onClickHandCard={handleClickHandCard}
+            onClickCastCommander={handleClickCastCommander}
+            onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
+            onDispatchAction={onDispatchAction}
+          />
+        </main>
+
+        {/* Right Sidebar: LIFO Stack + Card Inspector + Game Log/Chat */}
+        <RightSidebar
+          gameState={gameState}
+          myPlayerId={myPlayerId}
+          canPassPriority={legalActions.canPassPriority}
+          inspectedCardId={inspectedCardId}
+          isPinned={Boolean(pinnedCardId && !hoveredCardId)}
+          onTogglePin={setPinnedCardId}
+          onInspectHover={handleInspectHover}
+          onHoverStackItem={setHoveredStackItem}
+          isStackItemTargetable={isStackItemTargetable}
+          isStackItemTargeted={isStackItemTargeted}
+          onTargetStackItem={(item) => applyPendingTarget({ type: 'stack', stackItemId: item.id })}
+          onOpenTabletopAssist={() => setAssistOpen(true)}
+          onDispatchAction={onDispatchAction}
+        />
+      </div>
+
+      {/* Overlays & Drawers */}
+      {gameState.status === 'mulligan' && (
+        <MulliganOverlay
+          gameState={gameState}
+          myPlayerId={myPlayerId}
+          onDispatchAction={onDispatchAction}
+        />
+      )}
+
+      {gameState.pendingChoice && gameState.status === 'playing' && (
+        <PendingChoiceModal
+          gameState={gameState}
+          choice={gameState.pendingChoice}
+          myPlayerId={myPlayerId}
+          isHost={isHost}
+          minimized={minimizedManualChoice}
+          onSetMinimized={setMinimizedManualChoice}
+          onOpenTabletopAssist={() => setAssistOpen(true)}
+          onDispatchAction={onDispatchAction}
+        />
+      )}
+
+      {fullBoardOpponentId && (
+        <OpponentBoardModal
+          gameState={gameState}
+          opponentId={fullBoardOpponentId}
+          myPlayerId={myPlayerId}
+          cardStyle={prefs.cardStyle}
+          playmatTint={prefs.playmatTint}
+          vfxCardPulses={vfx.cardPulses}
+          animationsEnabled={prefs.animations}
+          isCardTargetable={isCardTargetable}
+          isCardTargeted={isCardTargeted}
+          onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
+          onInspectHover={handleInspectHover}
+          onInspectPin={setPinnedCardId}
+          onDispatchAction={onDispatchAction}
+          onClose={() => setFullBoardOpponentId(null)}
+        />
+      )}
+
+      {zoneViewer && (
+        <ZoneViewerModal
+          gameState={gameState}
+          playerId={zoneViewer.playerId}
+          zone={zoneViewer.zone}
+          myPlayerId={myPlayerId}
+          isCardTargetable={isCardTargetable}
+          onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
+          onInspectHover={handleInspectHover}
+          onInspectPin={setPinnedCardId}
+          onDispatchAction={onDispatchAction}
+          onClose={() => setZoneViewer(null)}
+        />
+      )}
+
+      <TabletopAssistDrawer
+        open={assistOpen}
+        onClose={() => setAssistOpen(false)}
+        gameState={gameState}
+        myPlayerId={myPlayerId}
+        selectedCardId={pinnedCardId}
+        onDispatchAction={onDispatchAction}
+      />
+
+      {gameState.status === 'finished' && !dismissedVictoryOverlay && (
+        <VictoryOverlay
+          room={room}
+          gameState={gameState}
+          myPlayerId={myPlayerId}
+          onReviewBoard={() => setDismissedVictoryOverlay(true)}
+          onExitGame={onExitGame}
+        />
+      )}
+    </div>
+  );
+}

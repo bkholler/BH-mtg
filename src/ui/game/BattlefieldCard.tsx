@@ -1,0 +1,1349 @@
+import React, { useState } from 'react';
+import {
+  Crosshair,
+  Crown,
+  FolderPlus,
+  Minus,
+  Plus,
+  RotateCw,
+  Shield,
+  Sparkles,
+  Swords,
+  Zap,
+} from 'lucide-react';
+import { getEffectiveKeywords, getEffectivePowerToughness } from '@/engine';
+import { getCardVfxClass, KeywordBadgeStrip, type CardVfxPulse } from '@/ui/vfx';
+import type { CardInstance, GameAction, GameState, ManaColor } from '@/types';
+import type { CardDisplayStyle } from './displayPrefs';
+import {
+  AutomationBadge,
+  getCardAccentColor,
+  getCardArtUrl,
+  getCardFullImageUrl,
+  isCreatureType,
+  isPlaneswalkerType,
+  MANA_TOKEN_VAR,
+  ManaPips,
+} from './helpers';
+
+export interface BattlefieldCardProps {
+  gameState: GameState;
+  instance: CardInstance;
+  myPlayerId: string;
+  isOwnPermanent: boolean;
+  cardStyle?: CardDisplayStyle;
+  size?: 'xs' | 'sm' | 'md' | 'lg';
+  compact?: boolean;
+  /** VFX props */
+  vfxPulse?: CardVfxPulse;
+  animationsEnabled?: boolean;
+  /** Highlight / interaction states */
+  isSelected?: boolean;
+  canTapForMana?: boolean;
+  canActivate?: boolean;
+  canAttack?: boolean;
+  isDraftAttacker?: boolean;
+  draftDefenderName?: string;
+  canBlock?: boolean;
+  isDraftBlocker?: boolean;
+  draftBlockingName?: string;
+  isActiveAttacker?: boolean;
+  isActiveBlocker?: boolean;
+  isTargetable?: boolean;
+  isTargeted?: boolean;
+  /** Callbacks */
+  onInspectHover: (instanceId: string | null) => void;
+  onInspectPin: (instanceId: string) => void;
+  onPrimaryAction?: (instance: CardInstance) => void;
+  onDispatchAction: (action: GameAction) => void;
+}
+
+const CUSTOM_GROUP_PRESETS = ['Combo Pieces', 'Tokens', 'Ramp', 'Value Engine', 'Protection'];
+
+export function BattlefieldCard({
+  gameState,
+  instance,
+  myPlayerId,
+  isOwnPermanent,
+  cardStyle = 'full',
+  size,
+  compact = false,
+  vfxPulse,
+  animationsEnabled = true,
+  isSelected = false,
+  canTapForMana = false,
+  canActivate = false,
+  canAttack = false,
+  isDraftAttacker = false,
+  draftDefenderName,
+  canBlock = false,
+  isDraftBlocker = false,
+  draftBlockingName,
+  isActiveAttacker = false,
+  isActiveBlocker = false,
+  isTargetable = false,
+  isTargeted = false,
+  onInspectHover,
+  onInspectPin,
+  onPrimaryAction,
+  onDispatchAction,
+}: BattlefieldCardProps): React.JSX.Element {
+  const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const [customGroupInput, setCustomGroupInput] = useState(instance.customGroup ?? '');
+
+  const resolvedSize = size ?? (compact ? 'sm' : 'md');
+  const pt = getEffectivePowerToughness(gameState, instance.instanceId);
+  const keywords = getEffectiveKeywords(gameState, instance.instanceId);
+  const vfxClass = animationsEnabled
+    ? getCardVfxClass(keywords, vfxPulse)
+    : '';
+
+  const artCropUrl = getCardArtUrl(instance.card, instance.activeFaceIndex ?? 0);
+  const fullImgUrl = getCardFullImageUrl(instance.card, instance.activeFaceIndex ?? 0);
+  const accentColor = getCardAccentColor(instance.card);
+  const showCreatureStats = pt !== null || isCreatureType(instance.card.typeLine);
+  const loyaltyCount = instance.counters.loyalty;
+  const counterEntries = Object.entries(instance.counters).filter(
+    ([key, value]) => value !== 0 && key !== 'loyalty' && !key.startsWith('__'),
+  );
+
+  const isPtModifiedOrDamaged = Boolean(
+    pt &&
+      (pt.isBuffed ||
+        pt.isDamaged ||
+        pt.power !== pt.basePower ||
+        pt.toughness !== pt.baseToughness ||
+        instance.damageMarked > 0),
+  );
+  const isStolen = instance.controllerId !== instance.ownerId;
+  const originalOwnerName = isStolen
+    ? gameState.players.find((p) => p.id === instance.ownerId)?.name ?? 'Opponent'
+    : null;
+
+  // Subtle matte ring highlights — never loud neon clutter
+  let borderColor = 'rgba(255, 255, 255, 0.1)';
+  let boxShadow: string | undefined;
+
+  if (isTargeted) {
+    borderColor = 'var(--status-warning)';
+    boxShadow = '0 0 0 2px rgba(251, 191, 36, 0.42)';
+  } else if (isTargetable) {
+    borderColor = 'var(--accent-hover)';
+    boxShadow = '0 0 0 2px rgba(96, 165, 250, 0.36)';
+  } else if (isDraftAttacker || isActiveAttacker) {
+    borderColor = 'var(--status-damage)';
+    boxShadow = '0 0 0 2px rgba(248, 113, 113, 0.38)';
+  } else if (isDraftBlocker || isActiveBlocker) {
+    borderColor = 'var(--accent-primary)';
+    boxShadow = '0 0 0 2px rgba(59, 130, 246, 0.38)';
+  } else if (canAttack || canBlock) {
+    borderColor = 'rgba(251, 191, 36, 0.65)';
+  } else if (isSelected) {
+    borderColor = 'rgba(96, 165, 250, 0.75)';
+  }
+
+  // Color-code P/T pill using restrained emerald / crimson semantic tokens
+  let ptBg = 'rgba(13, 16, 22, 0.9)';
+  let ptColor = 'var(--text-primary)';
+  let ptBorder = 'rgba(255, 255, 255, 0.18)';
+  if (pt) {
+    if (pt.isDamaged || pt.power < pt.basePower || pt.toughness < pt.baseToughness) {
+      ptColor = '#fecdd3';
+      ptBorder = 'rgba(248, 113, 113, 0.72)';
+      ptBg = 'rgba(127, 29, 29, 0.92)';
+    } else if (pt.isBuffed || pt.power > pt.basePower || pt.toughness > pt.baseToughness) {
+      ptColor = '#d1fae5';
+      ptBorder = 'rgba(52, 211, 153, 0.72)';
+      ptBg = 'rgba(6, 78, 59, 0.92)';
+    }
+  }
+
+  const handleCardClick = () => {
+    if (onPrimaryAction) {
+      onPrimaryAction(instance);
+    } else {
+      onInspectPin(instance.instanceId);
+    }
+  };
+
+  const applyCustomGroup = (groupName: string | null) => {
+    onDispatchAction({
+      type: 'SET_CUSTOM_GROUP',
+      playerId: myPlayerId,
+      instanceId: instance.instanceId,
+      customGroup: groupName && groupName.trim() ? groupName.trim() : null,
+    });
+    setGroupMenuOpen(false);
+  };
+
+  // =========================================================================
+  // MODE 1: FULL PHYSICAL MTG CARD (DEFAULT)
+  // =========================================================================
+  if (cardStyle === 'full') {
+    const widthClass =
+      resolvedSize === 'xs'
+        ? 'w-[72px]'
+        : resolvedSize === 'sm'
+          ? 'w-[92px]'
+          : resolvedSize === 'lg'
+            ? 'w-[144px]'
+            : 'w-[114px]';
+
+    const tappedMarginClass = instance.tapped
+      ? resolvedSize === 'xs'
+        ? 'mx-2.5'
+        : resolvedSize === 'sm'
+          ? 'mx-3.5'
+          : resolvedSize === 'lg'
+            ? 'mx-6'
+            : 'mx-4'
+      : '';
+
+    return (
+      <div
+        className={`group relative inline-flex flex-col items-center select-none transition-all duration-200 ${tappedMarginClass}`}
+        onMouseEnter={() => onInspectHover(instance.instanceId)}
+        onMouseLeave={() => onInspectHover(null)}
+        data-card-style="full"
+        data-tapped={instance.tapped ? 'true' : 'false'}
+      >
+        <div
+          className={`relative ${widthClass} aspect-[5/7] rounded-[7px] overflow-hidden border mtg-table-card ${
+            instance.tapped ? 'mtg-card-tapped-frame opacity-85' : 'mtg-card-untapped-frame'
+          } ${vfxClass}`}
+          data-vfx-card={instance.instanceId}
+          style={{
+            backgroundColor: '#13161d',
+            borderColor,
+            boxShadow,
+          }}
+        >
+          <button
+            type="button"
+            onClick={handleCardClick}
+            className="relative w-full h-full block text-left cursor-pointer focus:outline-none"
+            title={`${instance.card.name}${instance.tapped ? ' (Tapped)' : ''}`}
+          >
+            {fullImgUrl ? (
+              <img
+                src={fullImgUrl}
+                alt={instance.card.name}
+                loading="lazy"
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              /* Clean matte physical card fallback when image URI is absent */
+              <div className="w-full h-full p-1.5 flex flex-col justify-between bg-[#151922]">
+                <div>
+                  <div className="h-0.5 w-full rounded-full mb-1" style={{ backgroundColor: accentColor }} />
+                  <div className="text-[10px] font-semibold leading-tight line-clamp-2" style={{ color: 'var(--text-primary)' }}>
+                    {instance.card.name}
+                  </div>
+                  <div className="mt-0.5">
+                    <ManaPips manaCost={instance.card.manaCost} size="xs" />
+                  </div>
+                </div>
+                <div className="text-[9px] leading-tight line-clamp-2" style={{ color: 'var(--text-muted)' }}>
+                  {instance.card.typeLine}
+                </div>
+              </div>
+            )}
+
+            {/* Subtle top-left badges: Commander ★ / Token / Sick */}
+            <div className="absolute top-1 left-1 flex items-center gap-0.5 flex-wrap max-w-[88%]">
+              {instance.isCommander && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold leading-none"
+                  style={{
+                    backgroundColor: 'rgba(11, 13, 17, 0.86)',
+                    color: 'var(--status-warning)',
+                    border: '1px solid rgba(251, 191, 36, 0.48)',
+                  }}
+                  title="Commander"
+                >
+                  ★
+                </span>
+              )}
+              {instance.isToken && (
+                <span
+                  className="rounded px-1 py-0.5 text-[8px] font-semibold uppercase leading-none"
+                  style={{
+                    backgroundColor: 'rgba(11, 13, 17, 0.84)',
+                    color: 'var(--text-secondary)',
+                    border: '1px solid rgba(255,255,255,0.14)',
+                  }}
+                >
+                  Token
+                </span>
+              )}
+              {isStolen && originalOwnerName && (
+                <span
+                  className="rounded px-1 py-0.5 text-[8px] font-semibold leading-none truncate max-w-[82px]"
+                  style={{
+                    backgroundColor: 'rgba(28, 22, 48, 0.92)',
+                    color: '#c4b5fd',
+                    border: '1px solid rgba(167, 139, 250, 0.45)',
+                  }}
+                  title={`Stolen from ${originalOwnerName}`}
+                >
+                  Stolen · {originalOwnerName}
+                </span>
+              )}
+              {instance.summoningSick && showCreatureStats && !instance.tapped && (
+                <span
+                  className="rounded px-1 py-0.5 text-[8px] font-medium leading-none"
+                  style={{
+                    backgroundColor: 'rgba(11, 13, 17, 0.84)',
+                    color: 'var(--text-muted)',
+                  }}
+                  title="Summoning Sickness"
+                >
+                  Sick
+                </span>
+              )}
+            </div>
+
+            {/* Clean counter chip ONLY when counters > 0 */}
+            {counterEntries.length > 0 && (
+              <div className="absolute top-1 right-1 flex flex-col items-end gap-0.5">
+                {counterEntries.slice(0, 2).map(([counterType, amount]) => (
+                  <span
+                    key={counterType}
+                    className="rounded px-1 py-0.5 font-mono text-[9px] font-bold leading-none shadow"
+                    style={{
+                      backgroundColor:
+                        counterType === '+1/+1'
+                          ? 'rgba(6, 78, 59, 0.92)'
+                          : counterType === '-1/-1'
+                            ? 'rgba(127, 29, 29, 0.92)'
+                            : 'rgba(15, 19, 26, 0.92)',
+                      color:
+                        counterType === '+1/+1'
+                          ? '#d1fae5'
+                          : counterType === '-1/-1'
+                            ? '#fecdd3'
+                            : 'var(--text-primary)',
+                      border: '1px solid rgba(255, 255, 255, 0.16)',
+                    }}
+                    title={`${amount} ${counterType} counter(s)`}
+                  >
+                    {amount > 0 && counterType.startsWith('+') ? amount : `${amount}`}
+                    {counterType === '+1/+1' ? ' +1' : counterType === '-1/-1' ? ' -1' : ` ${counterType}`}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {/* Combat / Target state overlay */}
+            {(isDraftAttacker || isActiveAttacker || isDraftBlocker || isActiveBlocker || isTargetable) && (
+              <div className="absolute inset-x-1 bottom-7 flex justify-center">
+                {(isDraftAttacker || isActiveAttacker) && (
+                  <span
+                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[8px] font-bold uppercase shadow"
+                    style={{ backgroundColor: 'rgba(225, 29, 72, 0.92)', color: '#fff' }}
+                  >
+                    <Swords className="w-2.5 h-2.5" />
+                    {draftDefenderName ? `→ ${draftDefenderName}` : 'ATK'}
+                  </span>
+                )}
+                {(isDraftBlocker || isActiveBlocker) && (
+                  <span
+                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[8px] font-bold uppercase shadow"
+                    style={{ backgroundColor: 'rgba(37, 99, 235, 0.92)', color: '#fff' }}
+                  >
+                    <Shield className="w-2.5 h-2.5" />
+                    {draftBlockingName ? `BLK` : 'BLK'}
+                  </span>
+                )}
+                {isTargetable && !isDraftAttacker && !isDraftBlocker && (
+                  <span
+                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[8px] font-bold uppercase shadow"
+                    style={{
+                      backgroundColor: isTargeted ? 'var(--status-warning)' : 'var(--accent-primary)',
+                      color: '#0c0e12',
+                    }}
+                  >
+                    <Crosshair className="w-2.5 h-2.5" />
+                    {isTargeted ? 'Targeted' : 'Target'}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/*
+              Restrained bottom-right P/T override pill ONLY when buffed or damaged/debuffed
+              (or when no card image is present to display base stats).
+            */}
+            {pt && (isPtModifiedOrDamaged || !fullImgUrl) && (
+              <div
+                className="absolute bottom-1 right-1 inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[11px] font-bold leading-none shadow"
+                style={{
+                  backgroundColor: ptBg,
+                  color: ptColor,
+                  border: `1px solid ${ptBorder}`,
+                }}
+                title={`Effective ${pt.power}/${pt.toughness} (Base ${pt.basePower}/${pt.baseToughness}${
+                  instance.damageMarked > 0 ? `, ${instance.damageMarked} dmg` : ''
+                })`}
+              >
+                <span>
+                  {pt.power}/{pt.toughness}
+                </span>
+                {instance.damageMarked > 0 && (
+                  <span className="text-[9px] opacity-90">(-{instance.damageMarked})</span>
+                )}
+              </div>
+            )}
+
+            {!pt && isPlaneswalkerType(instance.card.typeLine) && loyaltyCount !== undefined && (
+              <div
+                className="absolute bottom-1 right-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow"
+                style={{
+                  backgroundColor: 'rgba(12, 14, 18, 0.92)',
+                  color: 'var(--status-warning)',
+                  border: '1px solid rgba(251, 191, 36, 0.45)',
+                }}
+              >
+                ◆ {loyaltyCount}
+              </div>
+            )}
+          </button>
+        </div>
+
+        {/* Floating restrained hover action bar for your own permanents */}
+        {isOwnPermanent && resolvedSize !== 'xs' && (
+          <div
+            className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity absolute -bottom-2.5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-0.5 rounded-full px-1.5 py-0.5 border shadow-lg"
+            style={{
+              backgroundColor: 'rgba(16, 19, 25, 0.95)',
+              borderColor: 'rgba(255, 255, 255, 0.14)',
+            }}
+          >
+            {canTapForMana && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDispatchAction({
+                    type: 'TAP_FOR_MANA',
+                    playerId: myPlayerId,
+                    instanceId: instance.instanceId,
+                  });
+                }}
+                className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                style={{ color: 'var(--status-success)' }}
+                title="Tap for mana"
+              >
+                <Zap className="w-3 h-3" />
+              </button>
+            )}
+            {canActivate && !canTapForMana && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDispatchAction({
+                    type: 'ACTIVATE_ABILITY',
+                    playerId: myPlayerId,
+                    instanceId: instance.instanceId,
+                  });
+                }}
+                className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                style={{ color: 'var(--accent-hover)' }}
+                title="Activate ability"
+              >
+                <Sparkles className="w-3 h-3" />
+              </button>
+            )}
+            {showCreatureStats && (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDispatchAction({
+                      type: 'MANUAL_ADD_COUNTER',
+                      playerId: myPlayerId,
+                      instanceId: instance.instanceId,
+                      counterType: '+1/+1',
+                      delta: 1,
+                    });
+                  }}
+                  className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                  style={{ color: 'var(--status-buff)' }}
+                  title="Add +1/+1 counter"
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDispatchAction({
+                      type: 'MANUAL_ADD_COUNTER',
+                      playerId: myPlayerId,
+                      instanceId: instance.instanceId,
+                      counterType: '+1/+1',
+                      delta: -1,
+                    });
+                  }}
+                  className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                  title="Remove +1/+1 counter"
+                >
+                  <Minus className="w-3 h-3" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDispatchAction({
+                  type: 'MANUAL_TOGGLE_TAP',
+                  playerId: myPlayerId,
+                  instanceId: instance.instanceId,
+                });
+              }}
+              className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+              title={instance.tapped ? 'Untap' : 'Tap'}
+            >
+              <RotateCw className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setCustomGroupInput(instance.customGroup ?? '');
+                setGroupMenuOpen((prev) => !prev);
+              }}
+              className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+              style={{ color: instance.customGroup ? 'var(--accent-hover)' : 'var(--text-muted)' }}
+              title="Assign custom group"
+            >
+              <FolderPlus className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+
+        {/* Custom Group Popover */}
+        {groupMenuOpen && (
+          <div
+            className="absolute right-0 bottom-8 z-40 w-48 rounded-[var(--radius-md)] border p-2 shadow-2xl space-y-1.5"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-strong)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase" style={{ color: 'var(--text-secondary)' }}>
+                Custom Group
+              </span>
+              {instance.customGroup && (
+                <button
+                  type="button"
+                  onClick={() => applyCustomGroup(null)}
+                  className="text-[10px] underline cursor-pointer"
+                  style={{ color: 'var(--status-damage)' }}
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {CUSTOM_GROUP_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => applyCustomGroup(preset)}
+                  className="rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                applyCustomGroup(customGroupInput);
+              }}
+              className="flex gap-1"
+            >
+              <input
+                type="text"
+                value={customGroupInput}
+                onChange={(e) => setCustomGroupInput(e.target.value)}
+                placeholder="Group name..."
+                className="w-full rounded px-1.5 py-1 text-[11px] outline-none"
+                style={{
+                  backgroundColor: 'var(--bg-canvas)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+              />
+              <button
+                type="submit"
+                className="rounded px-2 py-1 text-[10px] font-semibold cursor-pointer"
+                style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+              >
+                Set
+              </button>
+            </form>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // =========================================================================
+  // MODE 2: ARENA ART TILE (Scryfall artCrop + SVG KeywordBadgeStrip + Bold P/T)
+  // =========================================================================
+  const tileWidthClass =
+    resolvedSize === 'xs'
+      ? 'w-[106px]'
+      : resolvedSize === 'sm'
+        ? 'w-[132px]'
+        : resolvedSize === 'lg'
+          ? 'w-[184px]'
+          : 'w-[154px]';
+
+  const artHeightClass =
+    resolvedSize === 'xs'
+      ? 'h-[50px]'
+      : resolvedSize === 'sm'
+        ? 'h-[62px]'
+        : resolvedSize === 'lg'
+          ? 'h-[92px]'
+          : 'h-[78px]';
+
+  return (
+    <div
+      className={`group relative flex flex-col rounded-[var(--radius-md)] border select-none mtg-table-card ${tileWidthClass} ${
+        instance.tapped ? 'mtg-card-tapped-arena opacity-80' : 'mtg-card-untapped-frame opacity-100'
+      } ${vfxClass}`}
+      style={{
+        backgroundColor: '#141821',
+        borderColor,
+        boxShadow,
+      }}
+      onMouseEnter={() => onInspectHover(instance.instanceId)}
+      onMouseLeave={() => onInspectHover(null)}
+      data-card-style="arena"
+      data-tapped={instance.tapped ? 'true' : 'false'}
+      data-vfx-card={instance.instanceId}
+    >
+      {/* Subtle mana identity top accent */}
+      <div
+        className="h-0.5 w-full rounded-t-[calc(var(--radius-md)-1px)]"
+        style={{ backgroundColor: accentColor }}
+      />
+
+      <button
+        type="button"
+        onClick={handleCardClick}
+        className="flex flex-col text-left w-full focus:outline-none cursor-pointer"
+      >
+        {/* Title Row */}
+        <div
+          className="flex items-center justify-between gap-1 px-2 py-1 border-b"
+          style={{ borderColor: 'rgba(255, 255, 255, 0.06)' }}
+        >
+          <span
+            className="text-[11px] font-semibold truncate"
+            style={{ color: 'var(--text-primary)' }}
+            title={instance.card.name}
+          >
+            {instance.card.name}
+          </span>
+          {resolvedSize !== 'xs' && (
+            <div className="shrink-0">
+              <ManaPips manaCost={instance.card.manaCost} size="xs" />
+            </div>
+          )}
+        </div>
+
+        {/* Cropped Scryfall artCrop Frame */}
+        <div
+          className={`relative w-full overflow-hidden ${artHeightClass}`}
+          style={{ backgroundColor: '#101319' }}
+        >
+          {artCropUrl ? (
+            <img
+              src={artCropUrl}
+              alt={instance.card.name}
+              loading="lazy"
+              className="w-full h-full object-cover object-center"
+            />
+          ) : (
+            <div className="w-full h-full flex items-center justify-center px-2 text-center">
+              <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                {instance.card.typeLine}
+              </span>
+            </div>
+          )}
+
+          {/* Top-left badges */}
+          <div className="absolute top-1 left-1 flex items-center gap-1 flex-wrap max-w-[85%]">
+            {instance.isCommander && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold uppercase leading-none"
+                style={{
+                  backgroundColor: 'rgba(11, 13, 17, 0.86)',
+                  color: 'var(--status-warning)',
+                  border: '1px solid rgba(251, 191, 36, 0.45)',
+                }}
+              >
+                <Crown className="w-2.5 h-2.5" />
+                CMD
+              </span>
+            )}
+            {instance.isToken && (
+              <span
+                className="rounded px-1 py-0.5 text-[9px] font-semibold uppercase leading-none"
+                style={{
+                  backgroundColor: 'rgba(11, 13, 17, 0.85)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                Token
+              </span>
+            )}
+            {isStolen && originalOwnerName && (
+              <span
+                className="rounded px-1 py-0.5 text-[9px] font-semibold leading-none truncate max-w-[96px]"
+                style={{
+                  backgroundColor: 'rgba(28, 22, 48, 0.92)',
+                  color: '#c4b5fd',
+                  border: '1px solid rgba(167, 139, 250, 0.45)',
+                }}
+                title={`Stolen from ${originalOwnerName}`}
+              >
+                Stolen · {originalOwnerName}
+              </span>
+            )}
+            {instance.tapped && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold uppercase leading-none"
+                style={{
+                  backgroundColor: 'rgba(11, 13, 17, 0.88)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <RotateCw className="w-2.5 h-2.5" />
+                Tap
+              </span>
+            )}
+            {instance.summoningSick && showCreatureStats && !instance.tapped && (
+              <span
+                className="rounded px-1 py-0.5 text-[9px] leading-none"
+                style={{
+                  backgroundColor: 'rgba(11, 13, 17, 0.85)',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                Sick
+              </span>
+            )}
+          </div>
+
+          {/* Combat / Targeting status */}
+          {(isDraftAttacker || isActiveAttacker || isDraftBlocker || isActiveBlocker || isTargetable) && (
+            <div className="absolute bottom-1 left-1 flex items-center gap-1">
+              {(isDraftAttacker || isActiveAttacker) && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
+                  style={{ backgroundColor: 'rgba(225, 29, 72, 0.92)', color: '#fff' }}
+                >
+                  <Swords className="w-2.5 h-2.5" />
+                  {draftDefenderName ? `→ ${draftDefenderName}` : 'ATK'}
+                </span>
+              )}
+              {(isDraftBlocker || isActiveBlocker) && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
+                  style={{ backgroundColor: 'rgba(37, 99, 235, 0.92)', color: '#fff' }}
+                >
+                  <Shield className="w-2.5 h-2.5" />
+                  {draftBlockingName ? `Blocks ${draftBlockingName}` : 'BLK'}
+                </span>
+              )}
+              {isTargetable && !isDraftAttacker && !isDraftBlocker && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
+                  style={{
+                    backgroundColor: isTargeted ? 'var(--status-warning)' : 'var(--accent-primary)',
+                    color: '#0c0e12',
+                  }}
+                >
+                  <Crosshair className="w-2.5 h-2.5" />
+                  {isTargeted ? 'Targeted' : 'Target'}
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Bold bottom-right P/T Box (Always shown on Arena Art Tiles) */}
+          {pt && (
+            <div
+              className="absolute bottom-1 right-1 flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-xs font-bold shadow"
+              style={{
+                backgroundColor: ptBg,
+                color: ptColor,
+                border: `1px solid ${ptBorder}`,
+              }}
+              title={`Base ${pt.basePower}/${pt.baseToughness}${
+                instance.damageMarked > 0 ? ` • ${instance.damageMarked} damage marked` : ''
+              }`}
+            >
+              <span>
+                {pt.power}/{pt.toughness}
+              </span>
+              {instance.damageMarked > 0 && (
+                <span className="text-[9px] opacity-90">(-{instance.damageMarked})</span>
+              )}
+            </div>
+          )}
+
+          {!pt && isPlaneswalkerType(instance.card.typeLine) && loyaltyCount !== undefined && (
+            <div
+              className="absolute bottom-1 right-1 rounded px-1.5 py-0.5 font-mono text-xs font-bold"
+              style={{
+                backgroundColor: 'rgba(11, 13, 17, 0.9)',
+                color: 'var(--status-warning)',
+                border: '1px solid rgba(251, 191, 36, 0.45)',
+              }}
+            >
+              ◆ {loyaltyCount}
+            </div>
+          )}
+        </div>
+
+        {/* Footer: SVG KeywordBadgeStrip + Counters + Automation */}
+        <div className="px-2 py-1 space-y-1">
+          {keywords.length > 0 && (
+            <KeywordBadgeStrip
+              keywords={keywords}
+              compact
+              maxVisible={resolvedSize === 'xs' ? 2 : resolvedSize === 'sm' ? 3 : 5}
+            />
+          )}
+
+          <div className="flex items-center justify-between gap-1 flex-wrap">
+            <div className="flex items-center gap-1 flex-wrap">
+              {counterEntries.map(([counterType, amount]) => (
+                <span
+                  key={counterType}
+                  className="rounded px-1 py-0.5 font-mono text-[9px] font-semibold leading-none"
+                  style={{
+                    backgroundColor:
+                      counterType === '+1/+1'
+                        ? 'rgba(52, 211, 153, 0.16)'
+                        : counterType === '-1/-1'
+                          ? 'rgba(248, 113, 113, 0.16)'
+                          : 'var(--bg-elevated)',
+                    color:
+                      counterType === '+1/+1'
+                        ? 'var(--status-buff)'
+                        : counterType === '-1/-1'
+                          ? 'var(--status-damage)'
+                          : 'var(--text-secondary)',
+                  }}
+                >
+                  {amount > 0 ? `+${amount}` : amount} {counterType}
+                </span>
+              ))}
+              {instance.customGroup && (
+                <span
+                  className="rounded px-1 py-0.5 text-[9px] leading-none"
+                  style={{
+                    backgroundColor: 'rgba(59, 130, 246, 0.14)',
+                    color: 'var(--accent-hover)',
+                  }}
+                >
+                  {instance.customGroup}
+                </span>
+              )}
+            </div>
+            {resolvedSize !== 'xs' && <AutomationBadge tier={instance.automationTier} compact />}
+          </div>
+        </div>
+      </button>
+
+      {/* Own permanent quick action strip */}
+      {isOwnPermanent && resolvedSize !== 'xs' && resolvedSize !== 'sm' && (
+        <div
+          className="flex items-center justify-between gap-1 px-1.5 py-1 border-t"
+          style={{
+            borderColor: 'rgba(255, 255, 255, 0.06)',
+            backgroundColor: 'rgba(11, 13, 17, 0.45)',
+            borderBottomLeftRadius: 'calc(var(--radius-md) - 1px)',
+            borderBottomRightRadius: 'calc(var(--radius-md) - 1px)',
+          }}
+        >
+          <div className="flex items-center gap-1">
+            {canTapForMana && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDispatchAction({
+                    type: 'TAP_FOR_MANA',
+                    playerId: myPlayerId,
+                    instanceId: instance.instanceId,
+                  });
+                }}
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                style={{
+                  backgroundColor: 'rgba(34, 197, 94, 0.14)',
+                  color: 'var(--status-success)',
+                }}
+                title="Tap for mana"
+              >
+                <Zap className="w-2.5 h-2.5" />
+                Mana
+              </button>
+            )}
+            {canActivate && !canTapForMana && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDispatchAction({
+                    type: 'ACTIVATE_ABILITY',
+                    playerId: myPlayerId,
+                    instanceId: instance.instanceId,
+                  });
+                }}
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                style={{
+                  backgroundColor: 'rgba(59, 130, 246, 0.14)',
+                  color: 'var(--accent-hover)',
+                }}
+                title="Activate ability"
+              >
+                <Sparkles className="w-2.5 h-2.5" />
+                Use
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-0.5">
+            {showCreatureStats && (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDispatchAction({
+                      type: 'MANUAL_ADD_COUNTER',
+                      playerId: myPlayerId,
+                      instanceId: instance.instanceId,
+                      counterType: '+1/+1',
+                      delta: 1,
+                    });
+                  }}
+                  className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                  style={{ color: 'var(--status-buff)' }}
+                  title="Add +1/+1 counter"
+                >
+                  <Plus className="w-3 h-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onDispatchAction({
+                      type: 'MANUAL_ADD_COUNTER',
+                      playerId: myPlayerId,
+                      instanceId: instance.instanceId,
+                      counterType: '+1/+1',
+                      delta: -1,
+                    });
+                  }}
+                  className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                  title="Remove +1/+1 counter"
+                >
+                  <Minus className="w-3 h-3" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDispatchAction({
+                  type: 'MANUAL_TOGGLE_TAP',
+                  playerId: myPlayerId,
+                  instanceId: instance.instanceId,
+                });
+              }}
+              className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+              title={instance.tapped ? 'Untap' : 'Tap'}
+            >
+              <RotateCw className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setCustomGroupInput(instance.customGroup ?? '');
+                setGroupMenuOpen((prev) => !prev);
+              }}
+              className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+              style={{ color: instance.customGroup ? 'var(--accent-hover)' : 'var(--text-muted)' }}
+              title="Assign to custom battlefield group"
+            >
+              <FolderPlus className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Inline custom group popover */}
+      {groupMenuOpen && (
+        <div
+          className="absolute right-0 bottom-8 z-40 w-48 rounded-[var(--radius-md)] border p-2 shadow-xl space-y-1.5"
+          style={{
+            backgroundColor: 'var(--bg-elevated)',
+            borderColor: 'var(--border-strong)',
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[10px] font-semibold uppercase" style={{ color: 'var(--text-secondary)' }}>
+              Custom Group
+            </span>
+            {instance.customGroup && (
+              <button
+                type="button"
+                onClick={() => applyCustomGroup(null)}
+                className="text-[10px] underline cursor-pointer"
+                style={{ color: 'var(--status-damage)' }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {CUSTOM_GROUP_PRESETS.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => applyCustomGroup(preset)}
+                className="rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              applyCustomGroup(customGroupInput);
+            }}
+            className="flex gap-1"
+          >
+            <input
+              type="text"
+              value={customGroupInput}
+              onChange={(e) => setCustomGroupInput(e.target.value)}
+              placeholder="Group name..."
+              className="w-full rounded px-1.5 py-1 text-[11px] outline-none"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            />
+            <button
+              type="submit"
+              className="rounded px-2 py-1 text-[10px] font-semibold cursor-pointer"
+              style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+            >
+              Set
+            </button>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Auto-stacked Basic Land tile displaying identical basic lands with physical tap readability & one-click tap for mana. */
+export function StackedLandTile({
+  instances,
+  canTapForManaIds,
+  myPlayerId,
+  cardStyle = 'full',
+  size = 'md',
+  readOnly = false,
+  isTargetable = false,
+  onInspectHover,
+  onInspectPin,
+  onTargetInstance,
+  onDispatchAction,
+}: {
+  instances: CardInstance[];
+  canTapForManaIds: Set<string>;
+  myPlayerId: string;
+  cardStyle?: CardDisplayStyle;
+  size?: 'xs' | 'sm' | 'md';
+  readOnly?: boolean;
+  isTargetable?: boolean;
+  onInspectHover: (instanceId: string | null) => void;
+  onInspectPin: (instanceId: string) => void;
+  onTargetInstance?: (instance: CardInstance) => void;
+  onDispatchAction: (action: GameAction) => void;
+}): React.JSX.Element {
+  const sample = instances[0];
+  const untapped = instances.filter((i) => !i.tapped);
+  const tappedCount = instances.length - untapped.length;
+  const allTapped = untapped.length === 0;
+  const tapCandidate = untapped.find((i) => canTapForManaIds.has(i.instanceId)) ?? untapped[0];
+  const artCropUrl = getCardArtUrl(sample.card);
+  const fullImgUrl = getCardFullImageUrl(sample.card);
+  const manaColor: ManaColor = sample.card.producedMana?.[0] ?? sample.card.colorIdentity[0] ?? 'C';
+  const accent = MANA_TOKEN_VAR[manaColor] ?? 'var(--mana-c)';
+
+  const handleClick = () => {
+    if (isTargetable && onTargetInstance) {
+      onTargetInstance(sample);
+      return;
+    }
+    if (!readOnly && tapCandidate && canTapForManaIds.has(tapCandidate.instanceId)) {
+      onDispatchAction({
+        type: 'TAP_FOR_MANA',
+        playerId: myPlayerId,
+        instanceId: tapCandidate.instanceId,
+      });
+    } else {
+      onInspectPin(sample.instanceId);
+    }
+  };
+
+  if (cardStyle === 'full') {
+    const widthClass =
+      size === 'xs' ? 'w-[62px]' : size === 'sm' ? 'w-[78px]' : 'w-[96px]';
+    const tappedMargin = allTapped ? (size === 'xs' ? 'mx-2' : 'mx-3') : '';
+
+    return (
+      <div
+        className={`relative inline-flex flex-col items-center select-none ${tappedMargin}`}
+        onMouseEnter={() => onInspectHover(sample.instanceId)}
+        onMouseLeave={() => onInspectHover(null)}
+        data-card-style="full"
+      >
+        <button
+          type="button"
+          onClick={handleClick}
+          className={`relative ${widthClass} aspect-[5/7] rounded-[7px] overflow-hidden border mtg-table-card cursor-pointer focus:outline-none ${
+            allTapped ? 'mtg-card-tapped-frame opacity-70' : 'mtg-card-untapped-frame'
+          }`}
+          style={{
+            backgroundColor: '#13161d',
+            borderColor: isTargetable
+              ? 'var(--accent-hover)'
+              : untapped.length > 0
+                ? 'rgba(255, 255, 255, 0.16)'
+                : 'rgba(255, 255, 255, 0.08)',
+            boxShadow:
+              instances.length > 1
+                ? '2px 2px 0 #1c222e, 4px 4px 0 #12161e, 0 6px 16px rgba(0,0,0,0.55)'
+                : undefined,
+          }}
+          title={`${sample.card.name} x${instances.length} (${untapped.length} untapped, ${tappedCount} tapped)`}
+        >
+          {fullImgUrl ? (
+            <img
+              src={fullImgUrl}
+              alt={sample.card.name}
+              loading="lazy"
+              className="w-full h-full object-cover"
+            />
+          ) : (
+            <div className="w-full h-full p-1.5 flex flex-col justify-between bg-[#151922]">
+              <div className="h-0.5 w-full rounded" style={{ backgroundColor: accent }} />
+              <span className="text-[10px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                {sample.card.name}
+              </span>
+              <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                Basic Land
+              </span>
+            </div>
+          )}
+
+          {/* Stack count pill */}
+          <span
+            className="absolute top-1 right-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow"
+            style={{
+              backgroundColor: 'rgba(11, 13, 17, 0.92)',
+              color: 'var(--text-primary)',
+              border: '1px solid rgba(255, 255, 255, 0.18)',
+            }}
+          >
+            x{instances.length}
+          </span>
+
+          {/* Untapped / Tapped readability bar */}
+          <div className="absolute inset-x-1 bottom-1 flex items-center justify-between gap-0.5">
+            <span
+              className="rounded px-1 py-0.5 font-mono text-[9px] font-semibold leading-none"
+              style={{
+                backgroundColor: 'rgba(11, 13, 17, 0.9)',
+                color: untapped.length > 0 ? 'var(--status-buff)' : 'var(--text-muted)',
+              }}
+            >
+              {untapped.length} open
+            </span>
+            {tappedCount > 0 && (
+              <span
+                className="rounded px-1 py-0.5 font-mono text-[9px] leading-none"
+                style={{
+                  backgroundColor: 'rgba(11, 13, 17, 0.85)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                {tappedCount}T
+              </span>
+            )}
+          </div>
+        </button>
+      </div>
+    );
+  }
+
+  // Arena Art Tile Basic Land Stack
+  const widthClass = size === 'xs' ? 'w-[104px]' : size === 'sm' ? 'w-[126px]' : 'w-[148px]';
+  return (
+    <div
+      className={`relative ${widthClass} rounded-[var(--radius-md)] border transition-all select-none mtg-table-card`}
+      style={{
+        backgroundColor: '#141821',
+        borderColor: isTargetable
+          ? 'var(--accent-hover)'
+          : untapped.length > 0
+            ? 'rgba(255, 255, 255, 0.14)'
+            : 'rgba(255, 255, 255, 0.06)',
+        boxShadow:
+          instances.length > 1
+            ? '3px 3px 0 #1b202b, 4px 4px 0 rgba(255,255,255,0.06)'
+            : undefined,
+      }}
+      onMouseEnter={() => onInspectHover(sample.instanceId)}
+      onMouseLeave={() => onInspectHover(null)}
+      data-card-style="arena"
+    >
+      <div
+        className="h-0.5 w-full rounded-t-[calc(var(--radius-md)-1px)]"
+        style={{ backgroundColor: accent }}
+      />
+      <button
+        type="button"
+        onClick={handleClick}
+        className="w-full text-left cursor-pointer focus:outline-none"
+      >
+        <div className="flex items-center justify-between px-2 py-1 border-b" style={{ borderColor: 'rgba(255,255,255,0.06)' }}>
+          <span className="text-[11px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+            {sample.card.name}
+          </span>
+          <span
+            className="rounded px-1.5 py-0.5 font-mono text-[10px] font-bold"
+            style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
+          >
+            x{instances.length}
+          </span>
+        </div>
+
+        <div className="relative h-[48px] w-full overflow-hidden" style={{ backgroundColor: '#101319' }}>
+          {artCropUrl ? (
+            <img
+              src={artCropUrl}
+              alt={sample.card.name}
+              loading="lazy"
+              className={`w-full h-full object-cover ${allTapped ? 'opacity-45 grayscale-[30%]' : ''}`}
+            />
+          ) : (
+            <div className="w-full h-full flex items-center justify-center text-[10px]" style={{ color: 'var(--text-muted)' }}>
+              Basic Land
+            </div>
+          )}
+          <div className="absolute bottom-1 left-1 flex items-center gap-1">
+            <span
+              className="rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold"
+              style={{
+                backgroundColor: 'rgba(11, 13, 17, 0.88)',
+                color: untapped.length > 0 ? 'var(--status-buff)' : 'var(--text-muted)',
+              }}
+            >
+              {untapped.length} open
+            </span>
+            {tappedCount > 0 && (
+              <span
+                className="rounded px-1.5 py-0.5 font-mono text-[9px]"
+                style={{
+                  backgroundColor: 'rgba(11, 13, 17, 0.82)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                {tappedCount}T
+              </span>
+            )}
+          </div>
+        </div>
+      </button>
+
+      {!readOnly && size !== 'xs' && (
+        <div
+          className="flex items-center justify-between px-2 py-1 border-t"
+          style={{
+            borderColor: 'rgba(255, 255, 255, 0.06)',
+            backgroundColor: 'rgba(11, 13, 17, 0.4)',
+            borderBottomLeftRadius: 'calc(var(--radius-md) - 1px)',
+            borderBottomRightRadius: 'calc(var(--radius-md) - 1px)',
+          }}
+        >
+          <button
+            type="button"
+            disabled={!tapCandidate || !canTapForManaIds.has(tapCandidate.instanceId)}
+            onClick={() => {
+              if (tapCandidate) {
+                onDispatchAction({
+                  type: 'TAP_FOR_MANA',
+                  playerId: myPlayerId,
+                  instanceId: tapCandidate.instanceId,
+                });
+              }
+            }}
+            className="inline-flex items-center gap-1 text-[10px] font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+            style={{ color: 'var(--status-success)' }}
+          >
+            <Zap className="w-3 h-3" />
+            Tap +{'{' + manaColor + '}'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onInspectPin(sample.instanceId)}
+            className="text-[10px] hover:underline cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            Inspect
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

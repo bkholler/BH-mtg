@@ -1,0 +1,665 @@
+import React from 'react';
+import {
+  Bot,
+  Check,
+  Crosshair,
+  Crown,
+  Heart,
+  Layers,
+  Maximize2,
+  Skull,
+  Swords,
+} from 'lucide-react';
+import { getPlayerBoardPower } from '@/engine';
+import type { CardVfxPulse } from '@/ui/vfx';
+import type { CardInstance, GameAction, GameState, PlayerState } from '@/types';
+import { BattlefieldCard, StackedLandTile } from './BattlefieldCard';
+import type { CardDisplayStyle, PlaymatTintMode } from './displayPrefs';
+import {
+  formatEliminationReason,
+  getCommanderPlaymatStyle,
+  getDedicatedZoneCategory,
+  isBasicLandType,
+  STEP_LABELS,
+} from './helpers';
+import type { PendingCastDraft } from './YourBattlefield';
+
+export interface QuadTableLayoutProps {
+  gameState: GameState;
+  myPlayerId: string;
+  cardStyle: CardDisplayStyle;
+  playmatTint: PlaymatTintMode;
+  vfxCardPulses: Record<string, CardVfxPulse>;
+  playerLifeDeltas: Record<string, { delta: number; id: string }>;
+  animationsEnabled: boolean;
+  pinnedCardId: string | null;
+  canPassPriority: boolean;
+  canTapForManaIds: Set<string>;
+  activatablePermanentIds: Set<string>;
+  castableSpellIds: Set<string>;
+  canAttackIds: Set<string>;
+  canBlockIds: Set<string>;
+  draftAttackers: Record<string, string>;
+  defaultDefenderId: string | null;
+  onChangeDefaultDefender: (playerId: string) => void;
+  onToggleDraftAttacker: (attackerId: string) => void;
+  onAttackAll: () => void;
+  onConfirmAttackers: () => void;
+  draftBlockers: Record<string, string>;
+  selectedBlockerId: string | null;
+  onSelectBlocker: (blockerId: string | null) => void;
+  onAssignBlockerToAttacker: (blockerId: string, attackerId: string) => void;
+  onConfirmBlockers: () => void;
+  pendingCast: PendingCastDraft | null;
+  onConfirmPendingCast: () => void;
+  onCancelPendingCast: () => void;
+  isPlayerTargetable: (playerId: string) => boolean;
+  isPlayerTargeted: (playerId: string) => boolean;
+  onTargetPlayer: (playerId: string) => void;
+  isCardTargetable: (instance: CardInstance) => boolean;
+  isCardTargeted: (instanceId: string) => boolean;
+  onTargetCard: (instance: CardInstance) => void;
+  onClickCastCommander: (instance: CardInstance) => void;
+  onInspectFullBoard: (playerId: string) => void;
+  onInspectHover: (instanceId: string | null) => void;
+  onInspectPin: (instanceId: string) => void;
+  onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
+  onDispatchAction: (action: GameAction) => void;
+}
+
+const EMPTY_SET = new Set<string>();
+
+export function QuadTableLayout({
+  gameState,
+  myPlayerId,
+  cardStyle,
+  playmatTint,
+  vfxCardPulses,
+  playerLifeDeltas,
+  animationsEnabled,
+  pinnedCardId,
+  canPassPriority,
+  canTapForManaIds,
+  activatablePermanentIds,
+  castableSpellIds,
+  canAttackIds,
+  canBlockIds,
+  draftAttackers,
+  defaultDefenderId,
+  onChangeDefaultDefender,
+  onToggleDraftAttacker,
+  onAttackAll,
+  onConfirmAttackers,
+  draftBlockers,
+  selectedBlockerId,
+  onSelectBlocker,
+  onAssignBlockerToAttacker,
+  onConfirmBlockers,
+  pendingCast,
+  onConfirmPendingCast,
+  onCancelPendingCast,
+  isPlayerTargetable,
+  isPlayerTargeted,
+  onTargetPlayer,
+  isCardTargetable,
+  isCardTargeted,
+  onTargetCard,
+  onClickCastCommander,
+  onInspectFullBoard,
+  onInspectHover,
+  onInspectPin,
+  onOpenZoneViewer,
+  onDispatchAction,
+}: QuadTableLayoutProps): React.JSX.Element {
+  const me = gameState.players.find((p) => p.id === myPlayerId);
+  const opponents = gameState.players.filter((p) => p.id !== myPlayerId);
+  const activePlayer = gameState.players[gameState.activePlayerIndex];
+  const isMyTurn = activePlayer?.id === myPlayerId;
+  const livingOpponents = opponents.filter((o) => !o.eliminated);
+  const cmdThreshold = gameState.settings.commanderDamageThreshold;
+
+  const allCommanders: Array<{ instanceId: string; name: string; ownerId: string; ownerName: string }> = [];
+  for (const p of gameState.players) {
+    for (const cmdId of p.commanders) {
+      const c = gameState.cards[cmdId];
+      if (c) allCommanders.push({ instanceId: cmdId, name: c.card.name, ownerId: p.id, ownerName: p.name });
+    }
+  }
+
+  const isDeclareAttackers =
+    gameState.status === 'playing' &&
+    gameState.step === 'declare_attackers' &&
+    isMyTurn &&
+    livingOpponents.length > 0;
+
+  const incomingAttackers = gameState.combat.active
+    ? gameState.combat.attackers.filter((a) => a.defendingPlayerId === myPlayerId)
+    : [];
+  const isDeclareBlockers =
+    gameState.status === 'playing' &&
+    gameState.step === 'declare_blockers' &&
+    incomingAttackers.length > 0;
+
+  // 4-Player Full Quad (and smooth 2–6p scaling): top row faces down, bottom row faces up (YOU in bottom-left)
+  const topSeats: PlayerState[] = opponents.slice(0, Math.max(2, Math.ceil(opponents.length / 2)));
+  const bottomSeats: PlayerState[] = [
+    ...(me ? [me] : []),
+    ...opponents.slice(topSeats.length),
+  ];
+
+  const topStack =
+    gameState.stack.length > 0 ? gameState.stack[gameState.stack.length - 1] : null;
+
+  const renderQuadrant = (player: PlayerState, isTopRow: boolean) => {
+    const isMe = player.id === myPlayerId;
+    const isActive = activePlayer?.id === player.id;
+    const targetable = isPlayerTargetable(player.id);
+    const targeted = isPlayerTargeted(player.id);
+    const isAttackTarget = !isMe && isDeclareAttackers && !player.eliminated;
+    const isSelectedDefender = isAttackTarget && defaultDefenderId === player.id;
+    const playmatStyle = getCommanderPlaymatStyle(gameState, player.id, playmatTint);
+    const boardPower = getPlayerBoardPower(gameState, player.id);
+    const lifeDelta = playerLifeDeltas[player.id];
+
+    const perms = gameState.zones.battlefield
+      .map((id) => gameState.cards[id])
+      .filter((c): c is CardInstance => Boolean(c && c.controllerId === player.id));
+
+    const creatures = perms.filter((c) => getDedicatedZoneCategory(c) === 'creatures');
+    const lands = perms.filter((c) => getDedicatedZoneCategory(c) === 'lands');
+    const artifacts = perms.filter((c) => getDedicatedZoneCategory(c) === 'artifacts');
+    const enchantments = perms.filter((c) => getDedicatedZoneCategory(c) === 'enchantments');
+    const other = perms.filter((c) => getDedicatedZoneCategory(c) === 'other');
+    const untappedLands = lands.filter((l) => !l.tapped).length;
+
+    const basicStacks = new Map<string, CardInstance[]>();
+    const nonBasicLands: CardInstance[] = [];
+    for (const land of lands) {
+      if (isBasicLandType(land.card.typeLine)) {
+        const arr = basicStacks.get(land.card.name) ?? [];
+        arr.push(land);
+        basicStacks.set(land.card.name, arr);
+      } else {
+        nonBasicLands.push(land);
+      }
+    }
+
+    const gyCount = gameState.zones.graveyards[player.id]?.length ?? 0;
+    const exileCount = gameState.zones.exile.filter((id) => gameState.cards[id]?.ownerId === player.id).length;
+    const libCount = gameState.zones.libraries[player.id]?.length ?? 0;
+    const handCount = gameState.zones.hands[player.id]?.length ?? 0;
+    const cmdZoneIds = gameState.zones.command[player.id] ?? [];
+
+    const relevantCmdDamage = allCommanders
+      .filter((c) => c.ownerId !== player.id)
+      .map((c) => ({ ...c, damage: player.commanderDamageTaken[c.instanceId] ?? 0 }))
+      .filter((c) => c.damage > 0);
+
+    const handleCardClick = (inst: CardInstance) => {
+      if (isCardTargetable(inst)) {
+        onTargetCard(inst);
+        return;
+      }
+      if (isMe && isDeclareAttackers && canAttackIds.has(inst.instanceId)) {
+        onToggleDraftAttacker(inst.instanceId);
+        return;
+      }
+      if (isMe && isDeclareBlockers && canBlockIds.has(inst.instanceId)) {
+        onSelectBlocker(selectedBlockerId === inst.instanceId ? null : inst.instanceId);
+        return;
+      }
+      if (
+        !isMe &&
+        isDeclareBlockers &&
+        selectedBlockerId &&
+        incomingAttackers.some((a) => a.attackerId === inst.instanceId)
+      ) {
+        onAssignBlockerToAttacker(selectedBlockerId, inst.instanceId);
+        return;
+      }
+      if (isMe && canTapForManaIds.has(inst.instanceId) && getDedicatedZoneCategory(inst) === 'lands') {
+        onDispatchAction({ type: 'TAP_FOR_MANA', playerId: myPlayerId, instanceId: inst.instanceId });
+        return;
+      }
+      onInspectPin(inst.instanceId);
+    };
+
+    const renderPerm = (inst: CardInstance) => (
+      <BattlefieldCard
+        key={inst.instanceId}
+        gameState={gameState}
+        instance={inst}
+        myPlayerId={myPlayerId}
+        isOwnPermanent={isMe}
+        cardStyle={cardStyle}
+        size="sm"
+        vfxPulse={vfxCardPulses[inst.instanceId]}
+        animationsEnabled={animationsEnabled}
+        isSelected={pinnedCardId === inst.instanceId || selectedBlockerId === inst.instanceId}
+        canTapForMana={isMe && canTapForManaIds.has(inst.instanceId)}
+        canActivate={isMe && activatablePermanentIds.has(inst.instanceId)}
+        canAttack={isMe && isDeclareAttackers && canAttackIds.has(inst.instanceId)}
+        isDraftAttacker={Boolean(draftAttackers[inst.instanceId])}
+        canBlock={isMe && isDeclareBlockers && canBlockIds.has(inst.instanceId)}
+        isDraftBlocker={Boolean(draftBlockers[inst.instanceId])}
+        isActiveAttacker={gameState.combat.attackers.some((a) => a.attackerId === inst.instanceId)}
+        isActiveBlocker={gameState.combat.blockers.some((b) => b.blockerId === inst.instanceId)}
+        isTargetable={isCardTargetable(inst)}
+        isTargeted={isCardTargeted(inst.instanceId)}
+        onInspectHover={onInspectHover}
+        onInspectPin={onInspectPin}
+        onPrimaryAction={handleCardClick}
+        onDispatchAction={onDispatchAction}
+      />
+    );
+
+    const landsRow = (
+      <div className="rounded px-2 py-1.5 mtg-zone-tray space-y-1">
+        <div className="flex items-center justify-between text-[9px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+          <span>Lands ({lands.length})</span>
+          <span className="font-mono">
+            <strong style={{ color: 'var(--status-buff)' }}>{untappedLands}</strong> open
+          </span>
+        </div>
+        {lands.length === 0 ? (
+          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>No lands</div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {Array.from(basicStacks.values()).map((stack) => (
+              <StackedLandTile
+                key={`quad-land-${player.id}-${stack[0].card.name}`}
+                instances={stack}
+                canTapForManaIds={isMe ? canTapForManaIds : EMPTY_SET}
+                myPlayerId={myPlayerId}
+                cardStyle={cardStyle}
+                size="xs"
+                readOnly={!isMe}
+                isTargetable={stack.some((s) => isCardTargetable(s))}
+                onInspectHover={onInspectHover}
+                onInspectPin={onInspectPin}
+                onTargetInstance={onTargetCard}
+                onDispatchAction={onDispatchAction}
+              />
+            ))}
+            {nonBasicLands.map(renderPerm)}
+          </div>
+        )}
+      </div>
+    );
+
+    const creaturesRow = (
+      <div className="rounded px-2 py-1.5 mtg-zone-tray space-y-1 flex-1">
+        <div className="flex items-center justify-between text-[9px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+          <span>Creatures ({creatures.length})</span>
+          <span className="font-mono" style={{ color: 'var(--status-buff)' }}>Pwr {boardPower}</span>
+        </div>
+        {creatures.length === 0 ? (
+          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>No creatures</div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">{creatures.map(renderPerm)}</div>
+        )}
+      </div>
+    );
+
+    const supportFlank = (
+      <div className="w-full xl:w-[172px] shrink-0 flex flex-row xl:flex-col gap-1.5">
+        <div className="flex-1 rounded px-2 py-1 mtg-zone-tray space-y-1">
+          <span className="text-[9px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
+            Artifacts ({artifacts.length})
+          </span>
+          {artifacts.length === 0 ? (
+            <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>—</span>
+          ) : (
+            <div className="flex flex-wrap gap-1.5 items-center">{artifacts.map(renderPerm)}</div>
+          )}
+        </div>
+        <div className="flex-1 rounded px-2 py-1 mtg-zone-tray space-y-1">
+          <span className="text-[9px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
+            Enchantments ({enchantments.length + other.length})
+          </span>
+          {enchantments.length + other.length === 0 ? (
+            <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>—</span>
+          ) : (
+            <div className="flex flex-wrap gap-1.5 items-center">
+              {[...enchantments, ...other].map(renderPerm)}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+
+    const seatHeader = (
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 border-b cursor-pointer"
+        style={{
+          backgroundColor: isActive ? 'rgba(59, 130, 246, 0.12)' : 'rgba(17, 20, 27, 0.78)',
+          borderColor: 'rgba(255, 255, 255, 0.06)',
+        }}
+        onClick={() => {
+          if (targetable) onTargetPlayer(player.id);
+          else if (isAttackTarget) onChangeDefaultDefender(player.id);
+        }}
+      >
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+            {player.name} {isMe ? '(You)' : ''}
+          </span>
+          {player.isBot && <Bot className="w-3 h-3 shrink-0" style={{ color: 'var(--text-muted)' }} />}
+          {targetable && (
+            <span
+              className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold uppercase"
+              style={{
+                backgroundColor: targeted ? 'var(--status-warning)' : 'var(--accent-primary)',
+                color: '#0c0e12',
+              }}
+            >
+              <Crosshair className="w-2.5 h-2.5" />
+              {targeted ? 'Targeted' : 'Target'}
+            </span>
+          )}
+          {isSelectedDefender && (
+            <span className="rounded px-1 py-0.5 text-[9px] font-bold uppercase" style={{ backgroundColor: 'var(--status-damage)', color: '#120909' }}>
+              Defender
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0 text-[11px] font-mono">
+          <span
+            data-vfx-player={player.id}
+            className="inline-flex items-center gap-0.5 font-bold"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            <Heart className="w-3 h-3" style={{ color: 'var(--status-damage)' }} />
+            {player.life}
+            {lifeDelta && animationsEnabled && (
+              <span style={{ color: lifeDelta.delta > 0 ? 'var(--status-buff)' : 'var(--status-damage)' }}>
+                {lifeDelta.delta > 0 ? `+${lifeDelta.delta}` : lifeDelta.delta}
+              </span>
+            )}
+          </span>
+          {player.poison > 0 && (
+            <span className="text-[10px]" style={{ color: 'var(--status-buff)' }}>☠{player.poison}</span>
+          )}
+          <span className="inline-flex items-center gap-0.5 text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+            <Swords className="w-2.5 h-2.5" style={{ color: 'var(--status-buff)' }} />
+            {boardPower}
+          </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenZoneViewer(player.id, 'graveyard');
+            }}
+            className="text-[10px] hover:underline cursor-pointer"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            GY {gyCount}
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenZoneViewer(player.id, 'exile');
+            }}
+            className="text-[10px] hover:underline cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            Ex {exileCount}
+          </button>
+          <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            H{handCount}/L{libCount}
+          </span>
+          {!isMe && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onInspectFullBoard(player.id);
+              }}
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+              style={{ backgroundColor: 'rgba(255,255,255,0.06)', color: 'var(--accent-hover)' }}
+              aria-label={`Inspect Full Board for ${player.name}`}
+              title={`Inspect ${player.name}'s full board`}
+            >
+              <Maximize2 className="w-2.5 h-2.5" />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+
+    return (
+      <div
+        key={player.id}
+        className={`flex flex-col rounded-[var(--radius-md)] border overflow-hidden min-h-0 ${
+          player.eliminated ? 'opacity-55' : ''
+        }`}
+        style={{
+          ...playmatStyle,
+          borderColor: targeted
+            ? 'var(--status-warning)'
+            : targetable
+              ? 'var(--accent-hover)'
+              : isSelectedDefender
+                ? 'var(--status-damage)'
+                : isActive
+                  ? 'rgba(59, 130, 246, 0.55)'
+                  : 'rgba(255, 255, 255, 0.08)',
+        }}
+        data-quad-seat={player.id}
+      >
+        {player.eliminated && (
+          <div
+            className="flex items-center justify-between px-2.5 py-0.5 text-[10px] font-bold uppercase"
+            style={{ backgroundColor: 'rgba(248, 113, 113, 0.18)', color: 'var(--status-damage)' }}
+          >
+            <span className="inline-flex items-center gap-1">
+              <Skull className="w-3 h-3" /> Eliminated
+            </span>
+            <span>{formatEliminationReason(player.eliminatedReason)}</span>
+          </div>
+        )}
+        {seatHeader}
+
+        {/* Command Zone + Commander Damage Matrix bar */}
+        {(player.commanders.length > 0 || relevantCmdDamage.length > 0) && (
+          <div className="px-2.5 py-1 flex items-center justify-between gap-1.5 flex-wrap border-b" style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
+            <div className="flex items-center gap-1 flex-wrap">
+              {player.commanders.map((cmdId) => {
+                const cmd = gameState.cards[cmdId];
+                if (!cmd) return null;
+                const inCmd = cmdZoneIds.includes(cmdId);
+                const tax = player.commanderTax[cmdId] ?? 0;
+                const canCastMyCmd = isMe && inCmd && castableSpellIds.has(cmdId);
+                return (
+                  <button
+                    key={cmdId}
+                    type="button"
+                    onClick={() => (canCastMyCmd ? onClickCastCommander(cmd) : onInspectPin(cmdId))}
+                    onMouseEnter={() => onInspectHover(cmdId)}
+                    onMouseLeave={() => onInspectHover(null)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+                    style={{
+                      backgroundColor: canCastMyCmd ? 'var(--status-warning)' : 'rgba(255,255,255,0.06)',
+                      color: canCastMyCmd ? '#0c0e12' : 'var(--text-primary)',
+                    }}
+                  >
+                    <Crown className="w-2.5 h-2.5" style={{ color: canCastMyCmd ? '#0c0e12' : 'var(--status-warning)' }} />
+                    <span className="truncate max-w-[120px] font-medium">{cmd.card.name}</span>
+                    <span className="font-mono text-[9px]">{tax > 0 ? `+${tax}` : ''}</span>
+                    {canCastMyCmd && <span className="font-bold uppercase text-[9px]">Cast</span>}
+                  </button>
+                );
+              })}
+            </div>
+
+            {relevantCmdDamage.length > 0 && (
+              <div className="flex items-center gap-1 flex-wrap">
+                {relevantCmdDamage.map((c) => {
+                  const lethal = c.damage >= cmdThreshold;
+                  const warn = c.damage >= Math.min(15, cmdThreshold - 6);
+                  return (
+                    <span
+                      key={c.instanceId}
+                      className="rounded px-1 py-0.5 font-mono text-[9px]"
+                      style={{
+                        backgroundColor: lethal
+                          ? 'rgba(248, 113, 113, 0.22)'
+                          : warn
+                            ? 'rgba(251, 191, 36, 0.16)'
+                            : 'rgba(11, 13, 17, 0.6)',
+                        color: lethal
+                          ? 'var(--status-damage)'
+                          : warn
+                            ? 'var(--status-warning)'
+                            : 'var(--text-primary)',
+                      }}
+                      title={`${c.damage}/${cmdThreshold} commander damage from ${c.name}`}
+                    >
+                      {c.ownerName}:{c.damage}
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Complete Simultaneous Board State: Dedicated Artifacts/Enchantments + Creatures + Lands */}
+        <div className="flex-1 overflow-y-auto p-2 flex flex-col xl:flex-row gap-2">
+          {supportFlank}
+          <div className="flex-1 min-w-0 flex flex-col justify-between gap-2">
+            {isTopRow ? (
+              <>
+                {landsRow}
+                {creaturesRow}
+              </>
+            ) : (
+              <>
+                {creaturesRow}
+                {landsRow}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <section
+      aria-label="4-Player Full Quad Commander Table"
+      className="flex-1 min-h-0 flex flex-col gap-2 p-2.5 overflow-hidden"
+      data-layout-mode="quad"
+    >
+      {/* Top Quadrants (Lands on outer top edge, Creatures facing center clash hub) */}
+      {topSeats.length > 0 && (
+        <div
+          className={`flex-1 min-h-0 grid gap-2.5 ${
+            topSeats.length === 1 ? 'grid-cols-1' : topSeats.length === 2 ? 'grid-cols-2' : 'grid-cols-3'
+          }`}
+        >
+          {topSeats.map((p) => renderQuadrant(p, true))}
+        </div>
+      )}
+
+      {/* Central Phase / Stack / Combat Clash Hub */}
+      <div
+        className="rounded-[var(--radius-md)] border px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        style={{
+          backgroundColor: 'rgba(17, 20, 27, 0.92)',
+          borderColor: 'rgba(255, 255, 255, 0.1)',
+        }}
+      >
+        <div className="flex items-center gap-2.5 text-xs flex-wrap">
+          <span className="font-mono font-bold" style={{ color: 'var(--text-primary)' }}>
+            Turn {gameState.turnNumber} · {STEP_LABELS[gameState.step]}
+          </span>
+          <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+            <Layers className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
+            Stack: <strong style={{ color: 'var(--text-primary)' }}>{gameState.stack.length}</strong>
+            {topStack && <span>({topStack.cardName})</span>}
+          </span>
+          {pendingCast && (
+            <span className="inline-flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--accent-hover)' }}>
+              <strong>Casting {pendingCast.cardName}</strong>
+              <button
+                type="button"
+                onClick={onConfirmPendingCast}
+                className="rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
+                style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+              >
+                Cast
+              </button>
+              <button
+                type="button"
+                onClick={onCancelPendingCast}
+                className="rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+                style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+              >
+                Cancel
+              </button>
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {isDeclareAttackers && (
+            <>
+              {canAttackIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={onAttackAll}
+                  className="rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+                  style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--status-warning)' }}
+                >
+                  Attack All ({canAttackIds.size})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onConfirmAttackers}
+                className="inline-flex items-center gap-1 rounded px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer"
+                style={{ backgroundColor: 'var(--status-damage)', color: '#120909' }}
+              >
+                <Check className="w-3 h-3" />
+                Confirm Attackers ({Object.keys(draftAttackers).length})
+              </button>
+            </>
+          )}
+          {isDeclareBlockers && (
+            <button
+              type="button"
+              onClick={onConfirmBlockers}
+              className="inline-flex items-center gap-1 rounded px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer"
+              style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+            >
+              <Check className="w-3 h-3" />
+              Confirm Blockers ({Object.keys(draftBlockers).length})
+            </button>
+          )}
+          {canPassPriority && (
+            <button
+              type="button"
+              onClick={() => onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId })}
+              className="rounded px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer"
+              style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+            >
+              {gameState.stack.length > 0 ? 'Resolve Top' : 'Pass'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Bottom Quadrants (Creatures facing center clash hub, Lands on bottom outer edge) */}
+      <div
+        className={`flex-1 min-h-0 grid gap-2.5 ${
+          bottomSeats.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+        }`}
+      >
+        {bottomSeats.map((p) => renderQuadrant(p, false))}
+      </div>
+    </section>
+  );
+}

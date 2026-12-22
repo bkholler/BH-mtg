@@ -1,0 +1,584 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  Deck,
+  GameAction,
+  GameRoom,
+  GameState,
+  PlayerPrivateView,
+  RoomActionIntent,
+  UserProfile,
+} from '@/types';
+import {
+  DEFAULT_GAME_SETTINGS,
+  applyAction,
+  buildMatchRecordFromGame,
+  createGame,
+  mergePrivateView,
+  runBotLoop,
+} from '@/engine';
+import { deckService, roomService, statsService } from '@/services';
+import { AuthGate } from '@/ui/auth/AuthGate';
+import { AppShell, type AppTab } from '@/ui/layout/AppShell';
+import { DeckbuilderView } from '@/ui/deckbuilder/DeckbuilderView';
+import { LobbyView } from '@/ui/lobby/LobbyView';
+import { StatsView } from '@/ui/stats/StatsView';
+import { GameTableView } from '@/ui/game';
+
+const BOT_NAMES = ['Aurelia Bot', 'Aesi Bot', 'Meren Bot', 'Niv-Mizzet Bot', 'Pod Bot'];
+
+export function validateRoomActionIntent(
+  room: GameRoom,
+  intent: RoomActionIntent
+): { ok: true } | { ok: false; error: string } {
+  if (!intent.senderUid || !intent.playerId || !intent.action || !intent.action.playerId) {
+    return { ok: false, error: 'Unauthorized action sender' };
+  }
+  if (intent.roomId && intent.roomId !== room.id) {
+    return { ok: false, error: 'Unauthorized action sender' };
+  }
+  const senderSeat = room.seats.find(
+    (seat) => !seat.isBot && Boolean(seat.uid) && seat.uid === intent.senderUid
+  );
+  if (!senderSeat) {
+    return { ok: false, error: 'Unauthorized action sender' };
+  }
+  if (intent.playerId !== senderSeat.playerId || intent.action.playerId !== senderSeat.playerId) {
+    return { ok: false, error: 'Unauthorized action sender' };
+  }
+  if (intent.action.type === 'RESPOND_UNDO' && intent.senderUid !== room.hostUid) {
+    return {
+      ok: false,
+      error: 'Unauthorized action sender: only the room host may respond to undo requests',
+    };
+  }
+  return { ok: true };
+}
+
+function needsBotStep(state: GameState): boolean {
+  if (state.status === 'finished') return false;
+  if (state.status === 'mulligan') {
+    return state.players.some((p) => p.isBot && !p.hasKeptHand);
+  }
+  if (state.pendingChoice) {
+    const chooser = state.players.find((p) => p.id === state.pendingChoice?.playerId);
+    return Boolean(chooser?.isBot && !chooser.eliminated);
+  }
+  const priorityPlayer = state.players[state.priorityPlayerIndex];
+  if (priorityPlayer?.isBot && !priorityPlayer.eliminated) {
+    return true;
+  }
+  if (state.step === 'declare_blockers' && state.combat.active) {
+    return state.combat.attackers.some((atk) =>
+      state.players.some((p) => p.id === atk.defendingPlayerId && p.isBot && !p.eliminated)
+    );
+  }
+  return false;
+}
+
+function AuthenticatedApp({
+  user,
+  mode,
+  onSignOut,
+}: {
+  user: UserProfile;
+  mode: 'firebase' | 'local-dev';
+  onSignOut: () => Promise<void>;
+}) {
+  const [activeTab, setActiveTab] = useState<AppTab>('lobby');
+  const [decks, setDecks] = useState<Deck[]>([]);
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [activeRoom, setActiveRoom] = useState<GameRoom | null>(null);
+  const [inTableView, setInTableView] = useState(false);
+
+  // Authoritative host state + non-host private view
+  const [hostFullState, setHostFullState] = useState<GameState | null>(null);
+  const [privateView, setPrivateView] = useState<PlayerPrivateView | null>(null);
+
+  const hostStateRef = useRef<GameState | null>(null);
+  const activeRoomRef = useRef<GameRoom | null>(null);
+  const processedIntentIdsRef = useRef<Set<string>>(new Set());
+  const recordedGameIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    hostStateRef.current = hostFullState;
+  }, [hostFullState]);
+
+  useEffect(() => {
+    activeRoomRef.current = activeRoom;
+  }, [activeRoom]);
+
+  // Seed & load user decks upon sign-in
+  useEffect(() => {
+    let cancelled = false;
+    void deckService
+      .ensureStarterDecksForUser(user)
+      .then((loaded) => {
+        if (!cancelled) setDecks(loaded);
+      })
+      .catch(() => {
+        if (!cancelled) setDecks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user]);
+
+  const isHost = Boolean(activeRoom && activeRoom.hostUid === user.uid);
+
+  const myPlayerId = useMemo(() => {
+    if (!activeRoom) return user.uid;
+    const seat = activeRoom.seats.find((s) => s.uid === user.uid && !s.isBot);
+    return seat?.playerId ?? user.uid;
+  }, [activeRoom, user.uid]);
+
+  const commitHostGameState = useCallback(
+    (room: GameRoom, nextState: GameState) => {
+      hostStateRef.current = nextState;
+      setHostFullState(nextState);
+      void roomService.publishHostGameState(room.id, nextState);
+
+      if (nextState.status === 'finished' && !recordedGameIdsRef.current.has(nextState.gameId)) {
+        recordedGameIdsRef.current.add(nextState.gameId);
+        const record = buildMatchRecordFromGame(nextState, user.uid, room.name);
+        void statsService.recordMatch(record);
+      }
+    },
+    [user.uid]
+  );
+
+  // Subscribe to active room document
+  useEffect(() => {
+    if (!activeRoomId) {
+      setActiveRoom(null);
+      return;
+    }
+    const unsubscribe = roomService.subscribeRoom(activeRoomId, (room) => {
+      if (!room) {
+        setActiveRoom(null);
+        setActiveRoomId(null);
+        setHostFullState(null);
+        setPrivateView(null);
+        setInTableView(false);
+        return;
+      }
+      setActiveRoom(room);
+      if (room.status === 'playing') {
+        setInTableView(true);
+      }
+    });
+    return unsubscribe;
+  }, [activeRoomId]);
+
+  // Non-host private view subscription
+  useEffect(() => {
+    if (!activeRoomId || !activeRoom || isHost) {
+      setPrivateView(null);
+      return;
+    }
+    const unsubscribe = roomService.subscribePrivateView(activeRoomId, myPlayerId, (view) => {
+      setPrivateView(view);
+    });
+    return unsubscribe;
+  }, [activeRoomId, activeRoom, isHost, myPlayerId]);
+
+  // Host action-intent subscription (processes remote player intents deterministically)
+  useEffect(() => {
+    if (!activeRoomId || !isHost) return;
+    const unsubscribe = roomService.subscribeRoomActions(
+      activeRoomId,
+      (intents: RoomActionIntent[]) => {
+        const currentRoom = activeRoomRef.current;
+        const initialState = hostStateRef.current;
+        if (!currentRoom || !initialState) return;
+        let currentState: GameState = initialState;
+
+        const unprocessed = intents.filter(
+          (intent) => !intent.processed && !processedIntentIdsRef.current.has(intent.id)
+        );
+        if (unprocessed.length === 0) return;
+
+        let stateChanged = false;
+        for (const intent of unprocessed) {
+          processedIntentIdsRef.current.add(intent.id);
+          const authCheck = validateRoomActionIntent(currentRoom, intent);
+          if (!authCheck.ok) {
+            void roomService.markActionProcessed(currentRoom.id, intent.id, authCheck.error);
+            continue;
+          }
+          const result = applyAction(currentState, intent.action);
+          if (result.ok) {
+            currentState = result.state;
+            stateChanged = true;
+            void roomService.markActionProcessed(currentRoom.id, intent.id);
+          } else {
+            void roomService.markActionProcessed(
+              currentRoom.id,
+              intent.id,
+              result.error ?? 'Action rejected by rules engine'
+            );
+          }
+        }
+
+        if (stateChanged) {
+          commitHostGameState(currentRoom, currentState);
+        }
+      }
+    );
+    return unsubscribe;
+  }, [activeRoomId, isHost, commitHostGameState]);
+
+  // Host smooth AI bot loop (450ms cadence per bot decision so humans can follow)
+  useEffect(() => {
+    if (!isHost || !activeRoom || !hostFullState) return;
+    if (hostFullState.status === 'finished') return;
+    if (!needsBotStep(hostFullState)) return;
+
+    const timer = window.setTimeout(() => {
+      const latestRoom = activeRoomRef.current;
+      const latestState = hostStateRef.current;
+      if (!latestRoom || !latestState || latestState.status === 'finished') return;
+
+      const stepped = runBotLoop(latestState, 1);
+      if (stepped.actionsExecuted > 0) {
+        commitHostGameState(latestRoom, stepped.state);
+      }
+    }, 450);
+
+    return () => window.clearTimeout(timer);
+  }, [isHost, activeRoom, hostFullState, commitHostGameState]);
+
+  // Deck CRUD handlers
+  const handleSaveDeck = useCallback(async (deck: Deck): Promise<Deck> => {
+    const saved = await deckService.saveDeck(deck);
+    setDecks((prev) => {
+      const idx = prev.findIndex((d) => d.id === saved.id);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = saved;
+        return next;
+      }
+      return [saved, ...prev];
+    });
+    return saved;
+  }, []);
+
+  const handleDeleteDeck = useCallback(async (deckId: string): Promise<void> => {
+    await deckService.deleteDeck(deckId);
+    setDecks((prev) => prev.filter((d) => d.id !== deckId));
+  }, []);
+
+  // Resolve a deck by ID from local state or deckService fallback
+  const resolveSeatDeck = useCallback(
+    async (deckId?: string, fallbackIndex = 0): Promise<Deck> => {
+      if (deckId) {
+        const local = decks.find((d) => d.id === deckId);
+        if (local) return local;
+        const remote = await deckService.getDeck(deckId);
+        if (remote) return remote;
+      }
+      if (decks.length > 0) {
+        return decks[fallbackIndex % decks.length];
+      }
+      throw new Error('No deck available to launch the Commander game.');
+    },
+    [decks]
+  );
+
+  // Start a game from a configured lobby room
+  const handleStartRoomGame = useCallback(
+    async (room: GameRoom) => {
+      const playersWithDecks = await Promise.all(
+        room.seats.map(async (seat, idx) => ({
+          id: seat.playerId,
+          uid: seat.uid ?? seat.playerId,
+          name: seat.displayName,
+          isBot: seat.isBot,
+          botDifficulty: seat.botDifficulty ?? 'standard',
+          deck: await resolveSeatDeck(seat.deckId, idx),
+        }))
+      );
+
+      processedIntentIdsRef.current.clear();
+      const initialState = createGame({
+        roomId: room.id,
+        players: playersWithDecks,
+        settings: room.settings,
+      });
+
+      await roomService.startRoomGame(room.id, initialState);
+      hostStateRef.current = initialState;
+      setHostFullState(initialState);
+      setActiveRoomId(room.id);
+      setActiveRoom({ ...room, status: 'playing' });
+      setInTableView(true);
+    },
+    [resolveSeatDeck]
+  );
+
+  // Quick Solo Goldfish launch
+  const handleQuickSoloGoldfish = useCallback(
+    async (deck: Deck) => {
+      const room = await roomService.createRoom({
+        host: user,
+        name: `Solo Goldfish — ${deck.name}`,
+        maxPlayers: 1,
+        isSoloGoldfish: true,
+        settings: { ...DEFAULT_GAME_SETTINGS },
+      });
+
+      const hostSeat = room.seats[0];
+      if (hostSeat) {
+        await roomService.updateSeatDeck(room.id, hostSeat.playerId, deck);
+      }
+
+      processedIntentIdsRef.current.clear();
+      const initialState = createGame({
+        roomId: room.id,
+        players: [
+          {
+            id: hostSeat?.playerId ?? user.uid,
+            uid: user.uid,
+            name: user.displayName,
+            isBot: false,
+            deck,
+          },
+        ],
+        settings: room.settings,
+      });
+
+      await roomService.startRoomGame(room.id, initialState);
+      hostStateRef.current = initialState;
+      setHostFullState(initialState);
+      setActiveRoomId(room.id);
+      setActiveRoom({
+        ...room,
+        status: 'playing',
+        seats: room.seats.map((s) => ({
+          ...s,
+          deckId: deck.id,
+          deckName: deck.name,
+          commanderNames: deck.commanders.map((c) => c.cardName),
+          ready: true,
+        })),
+      });
+      setInTableView(true);
+    },
+    [user]
+  );
+
+  // Quick 4-Player Pod vs. 3 AI Bots launch
+  const handleQuickBotPod = useCallback(
+    async (playerDeck: Deck) => {
+      const otherDecks = decks.filter((d) => d.id !== playerDeck.id);
+      const botDecks: Deck[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        const pick =
+          otherDecks[i] ??
+          otherDecks[i % Math.max(1, otherDecks.length)] ??
+          playerDeck;
+        botDecks.push(pick);
+      }
+
+      const room = await roomService.createRoom({
+        host: user,
+        name: `4-Player Pod vs. AI Bots`,
+        maxPlayers: 4,
+        settings: { ...DEFAULT_GAME_SETTINGS },
+      });
+
+      const hostSeat = room.seats[0];
+      if (hostSeat) {
+        await roomService.updateSeatDeck(room.id, hostSeat.playerId, playerDeck);
+      }
+
+      const botPlayers: Array<{
+        id: string;
+        uid: string;
+        name: string;
+        isBot: boolean;
+        botDifficulty: 'standard';
+        deck: Deck;
+      }> = [];
+
+      for (let i = 0; i < 3; i += 1) {
+        const bDeck = botDecks[i];
+        const cmdShort = bDeck.commanders[0]?.cardName.split(',')[0];
+        const botName = cmdShort ? `${cmdShort} (Bot)` : BOT_NAMES[i];
+        await roomService.addBotToRoom(room.id, botName, bDeck);
+        botPlayers.push({
+          id: `bot-${i + 1}`,
+          uid: `bot-${i + 1}`,
+          name: botName,
+          isBot: true,
+          botDifficulty: 'standard',
+          deck: bDeck,
+        });
+      }
+
+      // Read updated seats from active rooms so playerIds match roomService seats
+      const allRooms = await roomService.listActiveRooms();
+      const refreshedRoom = allRooms.find((r) => r.id === room.id) ?? room;
+      const seatedBots = refreshedRoom.seats.filter((s) => s.isBot);
+
+      const gamePlayers = [
+        {
+          id: hostSeat?.playerId ?? user.uid,
+          uid: user.uid,
+          name: user.displayName,
+          isBot: false,
+          deck: playerDeck,
+        },
+        ...botPlayers.map((bp, idx) => ({
+          ...bp,
+          id: seatedBots[idx]?.playerId ?? bp.id,
+          uid: seatedBots[idx]?.uid ?? seatedBots[idx]?.playerId ?? bp.uid,
+          name: seatedBots[idx]?.displayName ?? bp.name,
+        })),
+      ];
+
+      processedIntentIdsRef.current.clear();
+      const initialState = createGame({
+        roomId: room.id,
+        players: gamePlayers,
+        settings: refreshedRoom.settings,
+      });
+
+      await roomService.startRoomGame(room.id, initialState);
+      hostStateRef.current = initialState;
+      setHostFullState(initialState);
+      setActiveRoomId(room.id);
+      setActiveRoom({ ...refreshedRoom, status: 'playing' });
+      setInTableView(true);
+    },
+    [decks, user]
+  );
+
+  // Unified Action Dispatcher for GameTableView
+  const handleDispatchAction = useCallback(
+    (action: GameAction) => {
+      const currentRoom = activeRoomRef.current;
+      if (!currentRoom) return;
+
+      if (currentRoom.hostUid === user.uid) {
+        const currentState = hostStateRef.current;
+        if (!currentState) return;
+        const result = applyAction(currentState, action);
+        if (result.ok) {
+          commitHostGameState(currentRoom, result.state);
+        }
+      } else {
+        void roomService.submitPlayerAction(currentRoom.id, user.uid, myPlayerId, action);
+      }
+    },
+    [user.uid, myPlayerId, commitHostGameState]
+  );
+
+  const handleLeaveRoom = useCallback(async () => {
+    const room = activeRoomRef.current;
+    if (room) {
+      await roomService.leaveOrCloseRoom(room.id, user.uid);
+    }
+    setActiveRoomId(null);
+    setActiveRoom(null);
+    setHostFullState(null);
+    setPrivateView(null);
+    setInTableView(false);
+    processedIntentIdsRef.current.clear();
+  }, [user.uid]);
+
+  const handleExitGame = useCallback(() => {
+    const finished =
+      hostStateRef.current?.status === 'finished' ||
+      activeRoomRef.current?.publicState?.status === 'finished';
+    void handleLeaveRoom();
+    setActiveTab(finished ? 'stats' : 'lobby');
+  }, [handleLeaveRoom]);
+
+  // Compute playable gameState for GameTableView
+  const playableGameState = useMemo<GameState | null>(() => {
+    if (!activeRoom) return null;
+    if (isHost) {
+      return hostFullState ?? activeRoom.publicState ?? null;
+    }
+    if (!activeRoom.publicState) return null;
+    return mergePrivateView(activeRoom.publicState, privateView);
+  }, [activeRoom, isHost, hostFullState, privateView]);
+
+  // Render full-viewport Commander Game Table when an active match is running or showing Victory Summary
+  if (
+    inTableView &&
+    activeRoom &&
+    (activeRoom.status === 'playing' || activeRoom.status === 'finished') &&
+    playableGameState
+  ) {
+    return (
+      <GameTableView
+        room={activeRoom}
+        gameState={playableGameState}
+        myPlayerId={myPlayerId}
+        isHost={isHost}
+        onDispatchAction={handleDispatchAction}
+        onExitGame={handleExitGame}
+      />
+    );
+  }
+
+  return (
+    <AppShell
+      activeTab={activeTab}
+      onSelectTab={setActiveTab}
+      user={user}
+      mode={mode}
+      activeRoom={activeRoom}
+      onResumeRoom={() => {
+        if (activeRoom?.status === 'playing' || activeRoom?.status === 'finished') {
+          setInTableView(true);
+        } else {
+          setActiveTab('lobby');
+        }
+      }}
+      onSignOut={onSignOut}
+    >
+      {activeTab === 'lobby' && (
+        <LobbyView
+          user={user}
+          decks={decks}
+          activeRoom={activeRoom}
+          onRoomEntered={(room) => {
+            setActiveRoomId(room.id);
+            setActiveRoom(room);
+          }}
+          onLeaveRoom={handleLeaveRoom}
+          onStartRoomGame={handleStartRoomGame}
+          onQuickSoloGoldfish={handleQuickSoloGoldfish}
+          onQuickBotPod={handleQuickBotPod}
+        />
+      )}
+
+      {activeTab === 'decks' && (
+        <DeckbuilderView
+          user={user}
+          decks={decks}
+          onSaveDeck={handleSaveDeck}
+          onDeleteDeck={handleDeleteDeck}
+          onQuickSoloGoldfish={handleQuickSoloGoldfish}
+          onQuickBotPod={handleQuickBotPod}
+        />
+      )}
+
+      {activeTab === 'stats' && <StatsView />}
+    </AppShell>
+  );
+}
+
+export function App() {
+  return (
+    <AuthGate>
+      {({ user, mode, onSignOut }) => (
+        <AuthenticatedApp user={user} mode={mode} onSignOut={onSignOut} />
+      )}
+    </AuthGate>
+  );
+}
+
+export default App;

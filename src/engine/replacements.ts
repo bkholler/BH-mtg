@@ -1,0 +1,1199 @@
+import type { CardInstance, GameState, ManaColor, PlayerState, ZoneType } from '@/types';
+import {
+  evaluateContinuousEffects,
+  parseCardTypeLine,
+  type ComputedCardCharacteristics,
+} from './layers';
+
+/**
+ * Deterministic MTG Comprehensive Rules 614 (Replacement Effects) & 615 (Prevention Effects) Engine.
+ *
+ * Pure, side-effect-free evaluators with zero React/DOM/Firebase/Math.random dependencies.
+ * Integrates with CR 613 `evaluateContinuousEffects` so phased-out permanents and creatures whose
+ * abilities were removed (e.g. by Humility / Dress Down) properly cease generating replacement effects.
+ */
+
+export interface ExtraTokenSpec {
+  controllerId: string;
+  name: string;
+  count: number;
+  power: number;
+  toughness: number;
+  colors: ManaColor[];
+  typeLine: string;
+  source: string;
+}
+
+export interface TokenReplacementResult {
+  finalCount: number;
+  appliedSources: string[];
+  extraTokens?: ExtraTokenSpec[];
+}
+
+export interface CounterReplacementResult {
+  finalAmount: number;
+  appliedSources: string[];
+}
+
+export interface ZoneChangeReplacementResult {
+  finalZone: ZoneType;
+  appliedSource?: string;
+  libraryPosition?: 'top' | 'bottom' | 'shuffle';
+  voidCounter?: boolean;
+  extraTokens?: ExtraTokenSpec[];
+}
+
+export interface DamageReplacementResult {
+  finalAmount: number;
+  prevented: boolean;
+  appliedSources: string[];
+}
+
+export interface LifeChangeReplacementResult {
+  finalDelta: number;
+  blocked: boolean;
+  appliedSources: string[];
+}
+
+export interface EnteredTappedEvaluation {
+  entersTapped: boolean;
+  appliedSources: string[];
+  hasAmuletOfVigor: boolean;
+  amuletOfVigorCount: number;
+}
+
+/**
+ * Helper to check truthy note flag tokens separated by `|`, `;`, `,`, or whitespace,
+ * strictly rejecting explicit falsy values (`:0`, `=0`, `:false`, `=false`, `:no`, `=no`).
+ */
+function hasTruthyNoteFlag(notes: string | undefined, flagNames: readonly string[]): boolean {
+  if (typeof notes !== 'string' || notes.length === 0) return false;
+  const tokens = notes
+    .split(/[|;,\s]+/)
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  for (const token of tokens) {
+    for (const flag of flagNames) {
+      if (token === flag) return true;
+      if (token.startsWith(`${flag}:`) || token.startsWith(`${flag}=`)) {
+        const val = token.slice(flag.length + 1);
+        if (val !== '0' && val !== 'false' && val !== 'no') return true;
+      }
+    }
+  }
+  return false;
+}
+
+function getNumericNoteFlag(notes: string | undefined, flagNames: readonly string[]): number | null {
+  if (typeof notes !== 'string' || notes.length === 0) return null;
+  const tokens = notes
+    .split(/[|;,\s]+/)
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  for (const token of tokens) {
+    for (const flag of flagNames) {
+      if (token.startsWith(`${flag}:`) || token.startsWith(`${flag}=`)) {
+        const parsed = parseInt(token.slice(flag.length + 1), 10);
+        if (!Number.isNaN(parsed)) return parsed;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Helper supporting Teferi's Protection & Phasing (CR 702.26).
+ * Compatible with `sba.ts`/`mechanics.ts` internal tags (`__phased_out:direct` / `__phased_out:indirect`),
+ * plain notes flags, counters, and boolean `phasedOut` property.
+ * Phased-out permanents are treated as though they do not exist without triggering LTB/ETB.
+ */
+export function isPhasedOut(instance: CardInstance): boolean {
+  const extended = instance as CardInstance & { phasedOut?: boolean };
+  if (extended.phasedOut === true) return true;
+  if ((instance.counters?.['__phased_out'] ?? 0) > 0) return true;
+  if ((instance.counters?.['phased_out'] ?? 0) > 0) return true;
+  return hasTruthyNoteFlag(instance.notes, ['__phased_out', 'phased_out']);
+}
+
+/**
+ * Check whether `playerId` currently has Teferi's Protection active
+ * ("Until your next turn, your life total can't change and you gain protection from everything.").
+ */
+export function hasTeferisProtection(state: GameState, playerId: string): boolean {
+  const player = state.players.find((p) => p.id === playerId) as
+    | (PlayerState & {
+        teferisProtection?: boolean;
+        teferisProtectionActive?: boolean;
+        protectedFromEverything?: boolean;
+        lifeTotalCantChange?: boolean;
+      })
+    | undefined;
+
+  if (player) {
+    if (
+      player.teferisProtection === true ||
+      player.teferisProtectionActive === true ||
+      player.protectedFromEverything === true
+    ) {
+      return true;
+    }
+  }
+
+  // Also check exile / battlefield / command markers stamped by Teferi's Protection resolution
+  for (const inst of Object.values(state.cards)) {
+    if (inst.ownerId !== playerId && inst.controllerId !== playerId) continue;
+    const isTpCard = inst.card.name.trim().toLowerCase() === "teferi's protection";
+    if (
+      (inst.counters?.['__teferis_protection'] ?? 0) > 0 ||
+      (inst.counters?.['__teferis_protection_active'] ?? 0) > 0 ||
+      (isTpCard && (inst.counters?.['__active'] ?? 0) > 0)
+    ) {
+      return true;
+    }
+    if (hasTruthyNoteFlag(inst.notes, ['__teferis_protection', '__teferis_protection_active'])) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Check whether a combat-damage prevention effect (e.g. Fog, Constant Mists) is active this turn.
+ */
+export function getActiveCombatFogSource(state: GameState): string | null {
+  const extended = state as GameState & {
+    preventCombatDamageThisTurn?: boolean;
+    combatDamagePrevented?: boolean;
+    combatDamagePreventedSource?: string;
+  };
+  if (extended.preventCombatDamageThisTurn === true || extended.combatDamagePrevented === true) {
+    return extended.combatDamagePreventedSource ?? 'Fog';
+  }
+
+  for (const inst of Object.values(state.cards)) {
+    const noteFogTurn = getNumericNoteFlag(inst.notes, [
+      '__fog_turn',
+      '__prevent_combat_damage_turn',
+    ]);
+    if (
+      inst.counters?.['__fog_turn'] === state.turnNumber ||
+      inst.counters?.['__prevent_combat_damage_turn'] === state.turnNumber ||
+      noteFogTurn === state.turnNumber
+    ) {
+      return inst.card.name;
+    }
+    if (hasTruthyNoteFlag(inst.notes, ['__fog', '__prevent_combat_damage'])) {
+      return inst.card.name;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Check whether an unpreventable-damage static effect (e.g. Leyline of Punishment, Questing Beast) is active.
+ */
+function isDamageUnpreventable(
+  state: GameState,
+  computed: Record<string, ComputedCardCharacteristics>
+): boolean {
+  const extended = state as GameState & { damageCantBePreventedThisTurn?: boolean };
+  if (extended.damageCantBePreventedThisTurn === true) return true;
+
+  for (const bfId of state.zones.battlefield) {
+    const inst = state.cards[bfId];
+    const c = computed[bfId];
+    if (!inst || !c || isPhasedOut(inst) || c.abilitiesRemoved) continue;
+    const lower = inst.card.name.trim().toLowerCase();
+    if (lower === 'leyline of punishment') return true;
+  }
+  return false;
+}
+
+/** Return active battlefield permanents (not phased out, abilities not removed by Layer 4/6). */
+function getActiveBattlefieldPermanents(
+  state: GameState,
+  computed: Record<string, ComputedCardCharacteristics>
+): Array<{ inst: CardInstance; comp: ComputedCardCharacteristics; lowerName: string }> {
+  const result: Array<{ inst: CardInstance; comp: ComputedCardCharacteristics; lowerName: string }> =
+    [];
+  for (const bfId of state.zones.battlefield) {
+    const inst = state.cards[bfId];
+    const comp = computed[bfId];
+    if (!inst || !comp || isPhasedOut(inst) || comp.abilitiesRemoved) continue;
+    result.push({ inst, comp, lowerName: inst.card.name.trim().toLowerCase() });
+  }
+  return result;
+}
+
+/**
+ * CR 614 Token Creation Replacements:
+ * - Doubling Season (2x, controller)
+ * - Parallel Lives (2x, controller)
+ * - Anointed Procession (2x, controller)
+ * - Mondrak, Glory Dominus (2x, controller)
+ * - Ojer Taq, Deepest Foundation (3x creature tokens ONLY, controller)
+ * - Primal Vigor (2x, ALL players!)
+ * - Chatterfang, Squirrel General (plus that many 1/1 green Squirrel creature tokens, controller)
+ *
+ * Multipliers stack multiplicatively (two doublers = 4x, doubler + tripler = 6x).
+ */
+export function applyTokenReplacements(
+  state: GameState,
+  controllerId: string,
+  baseCount: number,
+  options?: { isCreatureToken?: boolean }
+): TokenReplacementResult {
+  if (baseCount <= 0) {
+    return { finalCount: 0, appliedSources: [] };
+  }
+
+  const isCreatureToken = options?.isCreatureToken ?? true;
+  const computed = evaluateContinuousEffects(state);
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+
+  let allTokenMultiplier = 1;
+  let creatureTokenMultiplier = 1;
+  let chatterfangCount = 0;
+  const appliedSources: string[] = [];
+
+  for (const { inst, lowerName } of activePerms) {
+    const isOwn = inst.controllerId === controllerId;
+
+    if (
+      isOwn &&
+      (lowerName === 'doubling season' ||
+        lowerName === 'parallel lives' ||
+        lowerName === 'anointed procession' ||
+        lowerName === 'mondrak, glory dominus')
+    ) {
+      allTokenMultiplier *= 2;
+      appliedSources.push(inst.card.name);
+      continue;
+    }
+
+    if (lowerName === 'primal vigor') {
+      // Primal Vigor affects ALL players!
+      allTokenMultiplier *= 2;
+      appliedSources.push(inst.card.name);
+      continue;
+    }
+
+    if (isOwn && lowerName === 'ojer taq, deepest foundation') {
+      creatureTokenMultiplier *= 3;
+      if (isCreatureToken) {
+        appliedSources.push(inst.card.name);
+      }
+      continue;
+    }
+
+    if (isOwn && lowerName === 'chatterfang, squirrel general') {
+      chatterfangCount += 1;
+      appliedSources.push(inst.card.name);
+    }
+  }
+
+  // If Chatterfang adds Squirrel creature tokens when creating a noncreature token (e.g. Treasure),
+  // optimal CR 616.1 ordering applies Chatterfang BEFORE Ojer Taq so Ojer Taq triples the Squirrels!
+  if (!isCreatureToken && chatterfangCount > 0 && creatureTokenMultiplier > 1) {
+    for (const { inst, lowerName } of activePerms) {
+      if (inst.controllerId === controllerId && lowerName === 'ojer taq, deepest foundation') {
+        appliedSources.push(inst.card.name);
+      }
+    }
+  }
+
+  const primaryMultiplier = isCreatureToken
+    ? allTokenMultiplier * creatureTokenMultiplier
+    : allTokenMultiplier;
+  const finalCount = baseCount * primaryMultiplier;
+
+  if (chatterfangCount > 0) {
+    // Under optimal CR 616.1 ordering, apply Chatterfang(s) first, then all-token multipliers,
+    // then creature-token multipliers (Squirrels are always creature tokens!).
+    let squirrelBase = 0;
+    for (let i = 0; i < chatterfangCount; i++) {
+      squirrelBase += baseCount + squirrelBase;
+    }
+    const squirrelCount = squirrelBase * allTokenMultiplier * creatureTokenMultiplier;
+
+    return {
+      finalCount,
+      appliedSources,
+      extraTokens: [
+        {
+          controllerId,
+          name: 'Squirrel',
+          count: squirrelCount,
+          power: 1,
+          toughness: 1,
+          colors: ['G'],
+          typeLine: 'Token Creature — Squirrel',
+          source: 'Chatterfang, Squirrel General',
+        },
+      ],
+    };
+  }
+
+  return { finalCount, appliedSources };
+}
+
+/**
+ * CR 614 Counter Placement Replacements:
+ * - Doubling Season: 2x counters placed by an 'effect' or 'etb' on permanents you control.
+ *   CRITICAL MTG RULE: NEVER doubles counters paid as an activation 'cost' (e.g. Planeswalker +1)!
+ * - Vorinclex, Monstrous Raider: 2x when you put counters (including 'cost', 'etb', 'effect'!),
+ *   and Math.floor(amount / 2) when an opponent puts counters!
+ * - Hardened Scales: +1 on +1/+1 counters on creatures you control.
+ * - Branching Evolution: 2x on +1/+1 counters on creatures you control.
+ * - Corpsejack Menace: 2x on +1/+1 counters on creatures you control.
+ * - Pir, Imaginative Rascal: +1 on ANY counter type on permanents you control.
+ * - Winding Constrictor: +1 on ANY counter type on artifacts or creatures you control.
+ * - Primal Vigor: 2x on +1/+1 counters on ANY player's creatures!
+ *
+ * CR 616.1 Ordering: The affected permanent's controller chooses order (maximize beneficial counters:
+ * +1 additives before 2x doublers before opposing halving; minimize harmful -1/-1 counters).
+ */
+export function applyCounterReplacements(
+  state: GameState,
+  targetInstanceId: string,
+  counterType: string,
+  baseAmount: number,
+  sourceKind: 'effect' | 'cost' | 'etb',
+  options?: { actingPlayerId?: string }
+): CounterReplacementResult {
+  if (baseAmount <= 0) {
+    return { finalAmount: baseAmount, appliedSources: [] };
+  }
+
+  const target = state.cards[targetInstanceId];
+  if (!target) {
+    return { finalAmount: baseAmount, appliedSources: [] };
+  }
+
+  const computed = evaluateContinuousEffects(state);
+  const targetComp = computed[targetInstanceId];
+  const targetControllerId = target.controllerId;
+  const actingPlayerId = options?.actingPlayerId ?? targetControllerId;
+
+  const normalizedType = counterType.trim().toLowerCase();
+  const isPlusOneCounter = normalizedType === '+1/+1';
+  const isMinusOneCounter = normalizedType === '-1/-1';
+
+  const targetIsCreature =
+    targetComp?.isCreature ?? parseCardTypeLine(target.card).cardTypes.includes('Creature');
+  const targetIsArtifact =
+    targetComp?.isArtifact ?? parseCardTypeLine(target.card).cardTypes.includes('Artifact');
+
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+
+  const additives: string[] = [];
+  const doublers: string[] = [];
+  const halvers: string[] = [];
+
+  for (const { inst, lowerName } of activePerms) {
+    const controlsTarget = inst.controllerId === targetControllerId;
+    const isActor = inst.controllerId === actingPlayerId;
+
+    // Doubling Season: ONLY 'effect' and 'etb' — NEVER 'cost'!
+    if (lowerName === 'doubling season') {
+      if (controlsTarget && (sourceKind === 'effect' || sourceKind === 'etb')) {
+        doublers.push(inst.card.name);
+      }
+      continue;
+    }
+
+    // Vorinclex, Monstrous Raider: applies to 'effect', 'etb', AND 'cost' (Planeswalker +N!)
+    if (lowerName === 'vorinclex, monstrous raider') {
+      if (isActor) {
+        doublers.push(inst.card.name);
+      } else {
+        halvers.push(inst.card.name);
+      }
+      continue;
+    }
+
+    // Hardened Scales: +1 on +1/+1 counters on creatures you control
+    if (lowerName === 'hardened scales') {
+      if (controlsTarget && targetIsCreature && isPlusOneCounter) {
+        additives.push(inst.card.name);
+      }
+      continue;
+    }
+
+    // Branching Evolution / Corpsejack Menace: 2x on +1/+1 counters on creatures you control
+    if (lowerName === 'branching evolution' || lowerName === 'corpsejack menace') {
+      if (controlsTarget && targetIsCreature && isPlusOneCounter) {
+        doublers.push(inst.card.name);
+      }
+      continue;
+    }
+
+    // Primal Vigor: 2x on +1/+1 counters on ANY creature (all players!)
+    if (lowerName === 'primal vigor') {
+      if (targetIsCreature && isPlusOneCounter) {
+        doublers.push(inst.card.name);
+      }
+      continue;
+    }
+
+    // Pir, Imaginative Rascal: +1 on ANY counter type on permanents you control
+    if (lowerName === 'pir, imaginative rascal') {
+      if (controlsTarget) {
+        additives.push(inst.card.name);
+      }
+      continue;
+    }
+
+    // Winding Constrictor: +1 on ANY counter type on artifacts or creatures you control
+    if (lowerName === 'winding constrictor') {
+      if (controlsTarget && (targetIsCreature || targetIsArtifact)) {
+        additives.push(inst.card.name);
+      }
+    }
+  }
+
+  // Exact CR 616.1 optimal ordering via polynomial-time dynamic programming over (a, d, h).
+  // Since every step (+1, *2, floor(/2), and 0 -> 0 stop) is monotonically non-decreasing in amount,
+  // DP over (additivesUsed, doublersUsed, halversUsed) is globally optimal for BOTH maximize (beneficial)
+  // and minimize (-1/-1 counters). E.g. base=2 + Hardened Scales + opposing Vorinclex -> floor(2/2)+1 = 2!
+  const A = additives.length;
+  const D = doublers.length;
+  const H = halvers.length;
+
+  if (H === 0) {
+    let amount = baseAmount;
+    const appliedSources: string[] = [];
+    const sequence = isMinusOneCounter
+      ? [
+          ...doublers.map((src) => ({ kind: 'd' as const, src })),
+          ...additives.map((src) => ({ kind: 'a' as const, src })),
+        ]
+      : [
+          ...additives.map((src) => ({ kind: 'a' as const, src })),
+          ...doublers.map((src) => ({ kind: 'd' as const, src })),
+        ];
+    for (const step of sequence) {
+      if (amount <= 0) break;
+      amount = step.kind === 'a' ? amount + 1 : amount * 2;
+      appliedSources.push(step.src);
+    }
+    return { finalAmount: amount, appliedSources };
+  }
+
+  interface DpCell {
+    val: number;
+    sources: string[];
+  }
+  const dp: DpCell[][][] = Array.from({ length: A + 1 }, () =>
+    Array.from({ length: D + 1 }, () => new Array<DpCell>(H + 1))
+  );
+  dp[0][0][0] = { val: baseAmount, sources: [] };
+
+  const pickBetter = (incumbent: DpCell | null, candidate: DpCell): DpCell => {
+    if (incumbent === null) return candidate;
+    const better = isMinusOneCounter
+      ? candidate.val < incumbent.val
+      : candidate.val > incumbent.val;
+    return better ? candidate : incumbent;
+  };
+
+  for (let a = 0; a <= A; a++) {
+    for (let d = 0; d <= D; d++) {
+      for (let h = 0; h <= H; h++) {
+        if (a === 0 && d === 0 && h === 0) continue;
+        let best: DpCell | null = null;
+
+        if (a > 0) {
+          const prev = dp[a - 1][d][h];
+          const nextCell: DpCell =
+            prev.val > 0
+              ? { val: prev.val + 1, sources: [...prev.sources, additives[a - 1]] }
+              : { val: 0, sources: prev.sources };
+          best = pickBetter(best, nextCell);
+        }
+        if (d > 0) {
+          const prev = dp[a][d - 1][h];
+          const nextCell: DpCell =
+            prev.val > 0
+              ? { val: prev.val * 2, sources: [...prev.sources, doublers[d - 1]] }
+              : { val: 0, sources: prev.sources };
+          best = pickBetter(best, nextCell);
+        }
+        if (h > 0) {
+          const prev = dp[a][d][h - 1];
+          const nextCell: DpCell =
+            prev.val > 0
+              ? { val: Math.floor(prev.val / 2), sources: [...prev.sources, halvers[h - 1]] }
+              : { val: 0, sources: prev.sources };
+          best = pickBetter(best, nextCell);
+        }
+
+        dp[a][d][h] = best!;
+      }
+    }
+  }
+
+  const optimal = dp[A][D][H];
+  return { finalAmount: optimal.val, appliedSources: optimal.sources };
+}
+
+const TRUE_SHUFFLE_REPLACEMENT_CARDS = new Set([
+  'blightsteel colossus',
+  'darksteel colossus',
+  'progenitus',
+  'nexus of fate',
+  'legacy weapon',
+]);
+
+const ELDRAZI_GRAVEYARD_SHUFFLERS = new Set([
+  'emrakul, the aeons torn',
+  'kozilek, butcher of truth',
+  'ulamog, the infinite gyre',
+]);
+
+/**
+ * CR 614 Zone-Change Replacements (Graveyard redirection / exile replacement):
+ * - Rest in Peace: ANY card or token going to ANY graveyard from anywhere -> exile.
+ * - Leyline of the Void: Opponents' NONTOKEN cards going to graveyard from anywhere -> exile.
+ * - Dauthi Voidwalker: Opponents' NONTOKEN cards going to graveyard from anywhere -> exile with void counter.
+ * - Kalitas, Traitor of Ghet: Opponents' NONTOKEN creatures DYING (battlefield -> graveyard) -> exile + 2/2 Zombie metadata.
+ * - Wheel of Sun and Moon: Enchanted player's NONTOKEN cards going to graveyard -> bottom of library.
+ * - Blightsteel Colossus / Darksteel Colossus / Progenitus / old Eldrazi titans -> shuffle into library.
+ */
+export function applyZoneChangeReplacements(
+  state: GameState,
+  instanceId: string,
+  fromZone: ZoneType,
+  toZone: ZoneType
+): ZoneChangeReplacementResult {
+  if (toZone !== 'graveyard') {
+    return { finalZone: toZone };
+  }
+
+  const card = state.cards[instanceId];
+  if (!card) {
+    return { finalZone: toZone };
+  }
+
+  const computed = evaluateContinuousEffects(state);
+  const cardComp = computed[instanceId];
+  const cardLowerName = card.card.name.trim().toLowerCase();
+  const isDying = fromZone === 'battlefield';
+  const cardIsCreature =
+    cardComp?.isCreature ?? parseCardTypeLine(card.card).cardTypes.includes('Creature');
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+
+  // 1. True self-shuffle replacement cards (Blightsteel Colossus, Darksteel Colossus, Progenitus, etc.)
+  //    On battlefield, Humility/Dress Down removes this ability before the move (CR 614.10a).
+  //    From hand/library/stack, Humility does not apply so it ALWAYS replaces into library!
+  //    Under CR 616.1, if both Blightsteel and Rest in Peace apply, owner chooses Blightsteel -> library!
+  const cardAbilitiesActive = !(fromZone === 'battlefield' && cardComp?.abilitiesRemoved);
+  if (cardAbilitiesActive && TRUE_SHUFFLE_REPLACEMENT_CARDS.has(cardLowerName)) {
+    return {
+      finalZone: 'library',
+      appliedSource: card.card.name,
+      libraryPosition: 'shuffle',
+    };
+  }
+
+  // 2. Check battlefield graveyard-replacement effects in priority/timestamp order
+  //    Check Kalitas first for dying opponent nontoken creatures (grants Zombie + exile),
+  //    then Rest in Peace, Leyline of the Void, Dauthi Voidwalker, Wheel of Sun and Moon.
+  const candidates: ZoneChangeReplacementResult[] = [];
+
+  for (const { inst, lowerName } of activePerms) {
+    // Rest in Peace: replaces BOTH cards AND tokens for ALL players from ANY zone!
+    if (lowerName === 'rest in peace') {
+      candidates.push({
+        finalZone: 'exile',
+        appliedSource: inst.card.name,
+      });
+      continue;
+    }
+
+    // Leyline of the Void: Opponents' cards ONLY (NOT tokens, NOT controller's own cards!)
+    if (lowerName === 'leyline of the void') {
+      if (!card.isToken && card.ownerId !== inst.controllerId) {
+        candidates.push({
+          finalZone: 'exile',
+          appliedSource: inst.card.name,
+        });
+      }
+      continue;
+    }
+
+    // Dauthi Voidwalker: Opponents' cards ONLY (NOT tokens, NOT controller's own cards!)
+    if (lowerName === 'dauthi voidwalker') {
+      if (!card.isToken && card.ownerId !== inst.controllerId) {
+        candidates.push({
+          finalZone: 'exile',
+          appliedSource: inst.card.name,
+          voidCounter: true,
+        });
+      }
+      continue;
+    }
+
+    // Kalitas, Traitor of Ghet: Nontoken creature an OPPONENT CONTROLS dying (battlefield -> graveyard)
+    if (lowerName === 'kalitas, traitor of ghet') {
+      if (isDying && !card.isToken && cardIsCreature && card.controllerId !== inst.controllerId) {
+        candidates.push({
+          finalZone: 'exile',
+          appliedSource: inst.card.name,
+          extraTokens: [
+            {
+              controllerId: inst.controllerId,
+              name: 'Zombie',
+              count: 1,
+              power: 2,
+              toughness: 2,
+              colors: ['B'],
+              typeLine: 'Token Creature — Zombie',
+              source: inst.card.name,
+            },
+          ],
+        });
+      }
+      continue;
+    }
+
+    // Wheel of Sun and Moon: Enchanted player's NONTOKEN cards go to bottom of library instead
+    if (lowerName === 'wheel of sun and moon') {
+      let enchantedPlayerId: string | null = null;
+      if (inst.attachedTo && state.players.some((p) => p.id === inst.attachedTo)) {
+        enchantedPlayerId = inst.attachedTo;
+      } else if (inst.notes) {
+        const match = inst.notes.match(/enchant_player:([^\s;,|]+)/i);
+        if (match && state.players.some((p) => p.id === match[1])) {
+          enchantedPlayerId = match[1];
+        }
+      }
+      if (!enchantedPlayerId) {
+        enchantedPlayerId = inst.controllerId;
+      }
+      if (!card.isToken && enchantedPlayerId === card.ownerId) {
+        candidates.push({
+          finalZone: 'library',
+          appliedSource: inst.card.name,
+          libraryPosition: 'bottom',
+        });
+      }
+    }
+  }
+
+  if (candidates.length > 0) {
+    // Under CR 616.1, the affected object's controller/owner chooses which replacement effect applies:
+    // 1. Prefer library (Wheel of Sun and Moon) over exile.
+    const libraryChoice = candidates.find((c) => c.finalZone === 'library');
+    if (libraryChoice) return libraryChoice;
+    // 2. Among exile replacements, affected player denies opponents bonus triggers/tokens (e.g. choosing
+    //    Rest in Peace or Leyline of the Void over opposing Kalitas Zombie or Dauthi void counter).
+    const plainExile = candidates.find((c) => !c.extraTokens && !c.voidCounter);
+    return plainExile ?? candidates[0];
+  }
+
+  // 3. Old Eldrazi titans (Emrakul / Kozilek / Ulamog) — only shuffle when actually reaching GY
+  //    (so Rest in Peace / Leyline of the Void exile them first before they ever hit the graveyard!)
+  if (ELDRAZI_GRAVEYARD_SHUFFLERS.has(cardLowerName)) {
+    return {
+      finalZone: 'library',
+      appliedSource: card.card.name,
+      libraryPosition: 'shuffle',
+    };
+  }
+
+  return { finalZone: toZone };
+}
+
+/**
+ * CR 614 & CR 615 Damage Replacement & Prevention Pipeline:
+ * - Teferi's Protection: protection from everything prevents all damage to that player!
+ * - Fog / Constant Mists / combat prevention flags: prevent all combat damage!
+ * - Glacial Chasm / Solitary Confinement: prevent all damage to controller!
+ * - Fiery Emancipation (3x, sources you control)
+ * - City on Fire (3x, sources you control)
+ * - Furnace of Rath / Dictate of the Twin Gods (2x, ALL sources!)
+ * - Gratuitous Violence (2x, CREATURES you control ONLY!)
+ * - Solphim, Mayhem Dominus (2x, NONCOMBAT damage from your sources to opponents/their permanents!)
+ * - Torbran, Thane of Red Fell (+2, RED sources you control to opponents/their permanents!)
+ *
+ * CRITICAL CR 616.1 RULE: The AFFECTED PLAYER (target player or damaged creature's controller)
+ * chooses the order of replacement effects — minimizing damage by applying multipliers BEFORE
+ * Torbran's additive +2! E.g. 3 damage + Fiery Emancipation (3x) + Torbran (+2) = (3 * 3) + 2 = 11!
+ */
+export function applyDamageReplacements(
+  state: GameState,
+  sourceInstanceId: string | null,
+  target: { kind: 'player' | 'creature'; id: string },
+  amount: number,
+  isCombat: boolean
+): DamageReplacementResult {
+  if (amount <= 0) {
+    return { finalAmount: 0, prevented: false, appliedSources: [] };
+  }
+
+  const computed = evaluateContinuousEffects(state);
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+  const unpreventable = isDamageUnpreventable(state, computed);
+
+  // 0. Phased-out creatures are treated as though they do not exist (CR 702.26b)
+  if (target.kind === 'creature') {
+    const targetCreature = state.cards[target.id];
+    if (targetCreature && isPhasedOut(targetCreature)) {
+      return {
+        finalAmount: 0,
+        prevented: true,
+        appliedSources: ['Phased Out'],
+      };
+    }
+  }
+
+  // 1. Prevention effects (CR 615) — skipped only if damage can't be prevented
+  if (!unpreventable) {
+    if (target.kind === 'player' && hasTeferisProtection(state, target.id)) {
+      return {
+        finalAmount: 0,
+        prevented: true,
+        appliedSources: ["Teferi's Protection"],
+      };
+    }
+
+    if (isCombat) {
+      const fogSource = getActiveCombatFogSource(state);
+      if (fogSource) {
+        return {
+          finalAmount: 0,
+          prevented: true,
+          appliedSources: [fogSource],
+        };
+      }
+    }
+
+    if (target.kind === 'player') {
+      for (const { inst, lowerName } of activePerms) {
+        if (
+          inst.controllerId === target.id &&
+          (lowerName === 'glacial chasm' || lowerName === 'solitary confinement')
+        ) {
+          return {
+            finalAmount: 0,
+            prevented: true,
+            appliedSources: [inst.card.name],
+          };
+        }
+      }
+    }
+  }
+
+  // 2. Collect applicable damage multipliers and additive modifiers
+  const sourceInst = sourceInstanceId ? state.cards[sourceInstanceId] ?? null : null;
+  const sourceComp = sourceInstanceId ? computed[sourceInstanceId] ?? null : null;
+  const sourceControllerId = sourceInst?.controllerId ?? null;
+  const sourceIsRed = sourceComp
+    ? sourceComp.colors.includes('R')
+    : Boolean(sourceInst?.card.colors.includes('R'));
+  const sourceIsCreature = sourceComp
+    ? sourceComp.isCreature
+    : Boolean(sourceInst && parseCardTypeLine(sourceInst.card).cardTypes.includes('Creature'));
+
+  const affectedPlayerId =
+    target.kind === 'player' ? target.id : state.cards[target.id]?.controllerId ?? null;
+
+  const multipliers: Array<{ factor: number; source: string }> = [];
+  const additives: Array<{ bonus: number; source: string }> = [];
+
+  for (const { inst, lowerName } of activePerms) {
+    const controlsSource = sourceControllerId !== null && inst.controllerId === sourceControllerId;
+    const targetIsOpponentSide =
+      affectedPlayerId !== null && affectedPlayerId !== inst.controllerId;
+
+    // Fiery Emancipation & City on Fire: 3x for sources you control
+    if (lowerName === 'fiery emancipation' || lowerName === 'city on fire') {
+      if (controlsSource) {
+        multipliers.push({ factor: 3, source: inst.card.name });
+      }
+      continue;
+    }
+
+    // Furnace of Rath & Dictate of the Twin Gods: 2x for ALL sources (symmetric!)
+    if (lowerName === 'furnace of rath' || lowerName === 'dictate of the twin gods') {
+      multipliers.push({ factor: 2, source: inst.card.name });
+      continue;
+    }
+
+    // Gratuitous Violence: 2x for CREATURES you control ONLY
+    if (lowerName === 'gratuitous violence') {
+      if (controlsSource && sourceIsCreature) {
+        multipliers.push({ factor: 2, source: inst.card.name });
+      }
+      continue;
+    }
+
+    // Solphim, Mayhem Dominus: 2x NONCOMBAT damage from your sources to opponents / their permanents
+    if (lowerName === 'solphim, mayhem dominus') {
+      if (!isCombat && controlsSource && targetIsOpponentSide) {
+        multipliers.push({ factor: 2, source: inst.card.name });
+      }
+      continue;
+    }
+
+    // Torbran, Thane of Red Fell: +2 from RED sources you control to opponents / their permanents
+    if (lowerName === 'torbran, thane of red fell') {
+      if (controlsSource && sourceIsRed && targetIsOpponentSide) {
+        additives.push({ bonus: 2, source: inst.card.name });
+      }
+    }
+  }
+
+  // CR 616.1: Affected player chooses ordering -> apply multipliers FIRST, then additive bonuses (+2),
+  // minimizing total damage taken (e.g. (3 * 3) + 2 = 11, NOT (3 + 2) * 3 = 15!).
+  let finalAmount = amount;
+  const appliedSources: string[] = [];
+
+  for (const m of multipliers) {
+    finalAmount *= m.factor;
+    appliedSources.push(m.source);
+  }
+  for (const a of additives) {
+    finalAmount += a.bonus;
+    appliedSources.push(a.source);
+  }
+
+  return {
+    finalAmount,
+    prevented: false,
+    appliedSources,
+  };
+}
+
+/**
+ * CR 614 Life Change Replacements:
+ * - Teferi's Protection: life total can't change (blocks BOTH gain AND loss!).
+ * - Platinum Emperion: controller's life total can't change (blocks BOTH gain AND loss!).
+ * - Erebos, God of the Dead: OPPONENTS can't gain life!
+ * - Sulfuric Vortex / Leyline of Punishment: ALL players can't gain life!
+ * - Rhox Faithmender / Boon Reflection / Alhammarret's Archive: 2x life gain (controller, multiplicative!).
+ */
+export function applyLifeChangeReplacements(
+  state: GameState,
+  playerId: string,
+  delta: number
+): LifeChangeReplacementResult {
+  if (delta === 0) {
+    return { finalDelta: 0, blocked: false, appliedSources: [] };
+  }
+
+  const computed = evaluateContinuousEffects(state);
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+
+  // 1. "Your life total can't change" (blocks BOTH life gain and life loss)
+  if (hasTeferisProtection(state, playerId)) {
+    return {
+      finalDelta: 0,
+      blocked: true,
+      appliedSources: ["Teferi's Protection"],
+    };
+  }
+
+  for (const { inst, lowerName } of activePerms) {
+    if (lowerName === 'platinum emperion' && inst.controllerId === playerId) {
+      return {
+        finalDelta: 0,
+        blocked: true,
+        appliedSources: [inst.card.name],
+      };
+    }
+  }
+
+  // 2. Life gain blocks & multipliers
+  if (delta > 0) {
+    // CR 101.2: "Can't gain life" prevents life gain before doublers apply
+    for (const { inst, lowerName } of activePerms) {
+      if (lowerName === 'erebos, god of the dead' && inst.controllerId !== playerId) {
+        return {
+          finalDelta: 0,
+          blocked: true,
+          appliedSources: [inst.card.name],
+        };
+      }
+      if (lowerName === 'sulfuric vortex' || lowerName === 'leyline of punishment') {
+        return {
+          finalDelta: 0,
+          blocked: true,
+          appliedSources: [inst.card.name],
+        };
+      }
+    }
+
+    let finalDelta = delta;
+    const appliedSources: string[] = [];
+
+    for (const { inst, lowerName } of activePerms) {
+      if (
+        inst.controllerId === playerId &&
+        (lowerName === 'rhox faithmender' ||
+          lowerName === 'boon reflection' ||
+          lowerName === "alhammarret's archive")
+      ) {
+        finalDelta *= 2;
+        appliedSources.push(inst.card.name);
+      }
+    }
+
+    return { finalDelta, blocked: false, appliedSources };
+  }
+
+  // 3. Life loss (delta < 0) not blocked by Teferi's Protection / Platinum Emperion
+  return { finalDelta: delta, blocked: false, appliedSources: [] };
+}
+
+/**
+ * Evaluate whether a permanent enters the battlefield tapped (CR 614.12), returning detailed metadata
+ * including whether `Amulet of Vigor`'s untap trigger will fire after it enters tapped.
+ */
+export function evaluateEnteredTapped(
+  state: GameState,
+  instanceId: string
+): EnteredTappedEvaluation {
+  const inst = state.cards[instanceId];
+  if (!inst) {
+    return { entersTapped: false, appliedSources: [], hasAmuletOfVigor: false, amuletOfVigorCount: 0 };
+  }
+
+  const computed = evaluateContinuousEffects(state);
+  const targetComp = computed[instanceId];
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+
+  let isArt = targetComp?.isArtifact ?? parseCardTypeLine(inst.card).cardTypes.includes('Artifact');
+  const isCrea = targetComp?.isCreature ?? parseCardTypeLine(inst.card).cardTypes.includes('Creature');
+  let isLnd = targetComp?.isLand ?? parseCardTypeLine(inst.card).cardTypes.includes('Land');
+  const isBasic =
+    targetComp?.isBasicLand ??
+    (isLnd && parseCardTypeLine(inst.card).supertypes.includes('Basic'));
+
+  // CR 614.12 lookahead when permanent is not yet on the battlefield
+  if (inst.zone !== 'battlefield') {
+    for (const { inst: perm, lowerName } of activePerms) {
+      if (lowerName === 'mycosynth lattice') isArt = true;
+      if (
+        lowerName === 'ashaya, soul of the wild' &&
+        !inst.isToken &&
+        isCrea &&
+        perm.controllerId === inst.controllerId
+      ) {
+        isLnd = true;
+      }
+    }
+  }
+
+  const appliedSources: string[] = [];
+  let amuletOfVigorCount = 0;
+  let hasBloodMoonEffect = false;
+
+  for (const { inst: perm, lowerName } of activePerms) {
+    if (perm.instanceId === instanceId) continue;
+
+    if (lowerName === 'amulet of vigor' && perm.controllerId === inst.controllerId) {
+      amuletOfVigorCount += 1;
+      continue;
+    }
+
+    if (
+      lowerName === 'blood moon' ||
+      lowerName === 'magus of the moon' ||
+      lowerName === 'harbinger of the seas'
+    ) {
+      hasBloodMoonEffect = true;
+      continue;
+    }
+
+    const isOpponent = perm.controllerId !== inst.controllerId;
+
+    if (lowerName === 'blind obedience' && isOpponent && (isArt || isCrea)) {
+      appliedSources.push(perm.card.name);
+      continue;
+    }
+
+    if (
+      (lowerName === 'kismet' || lowerName === 'frozen aether' || lowerName === 'loxodon gatekeeper') &&
+      isOpponent &&
+      (isArt || isCrea || isLnd)
+    ) {
+      appliedSources.push(perm.card.name);
+      continue;
+    }
+
+    if (lowerName === 'authority of the consuls' && isOpponent && isCrea) {
+      appliedSources.push(perm.card.name);
+      continue;
+    }
+
+    if (lowerName === 'thalia, heretic cathar' && isOpponent && (isCrea || (isLnd && !isBasic))) {
+      appliedSources.push(perm.card.name);
+      continue;
+    }
+
+    if (lowerName === 'root maze' && (isArt || isLnd)) {
+      appliedSources.push(perm.card.name);
+    }
+  }
+
+  // Self-text enters-tapped check (CR 614.12: Blood Moon blanks nonbasic lands' own ETB-tapped text!)
+  // Strictly line-anchored to self-entry wording so triggered abilities like Amulet of Vigor
+  // ("Whenever a permanent enters the battlefield tapped...") NEVER falsely trigger self-entry!
+  const selfTextBlanked = isLnd && !isBasic && hasBloodMoonEffect;
+  const oracle = (inst.card.oracleText ?? '').replace(/\([^)]*\)/g, '');
+
+  if (!selfTextBlanked && oracle.trim().length > 0) {
+    const frontName = (inst.card.name.split(/\s*\/\/\s*/)[0] ?? inst.card.name).trim();
+    const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const nameAlts = [escapeRegex(frontName)];
+    const shortBeforeComma = frontName.split(',')[0]?.trim();
+    if (shortBeforeComma && shortBeforeComma !== frontName) {
+      nameAlts.push(escapeRegex(shortBeforeComma));
+    }
+    const selfSubject = `(?:~|this\\s+(?:land|permanent|creature|artifact|enchantment|planeswalker|card)|${nameAlts.join('|')})`;
+
+    const shockRegex = new RegExp(
+      `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+pay\\s+2\\s+life\\.\\s*if\\s+you\\s+don't,\\s*it\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
+      'i'
+    );
+    const checklandRegex = new RegExp(
+      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+([a-z]+)\\s+or\\s+an?\\s+([a-z]+)`,
+      'i'
+    );
+    const crowdlandRegex = new RegExp(
+      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+have\\s+two\\s+or\\s+more\\s+opponents`,
+      'i'
+    );
+    const fastlandRegex = new RegExp(
+      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+fewer\\s+other\\s+lands`,
+      'i'
+    );
+    const slowlandRegex = new RegExp(
+      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands`,
+      'i'
+    );
+    const unconditionalTapRegex = new RegExp(
+      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped(?:\\.|,|\\s+with\\b|\\s+and\\b|$)`,
+      'i'
+    );
+
+    const lines = oracle
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    for (const line of lines) {
+      // Never treat triggered abilities ("When..." / "Whenever...") as self-enters-tapped replacements
+      if (/^(?:when|whenever)\b/i.test(line)) continue;
+
+      if (shockRegex.test(line)) {
+        const shockPaidByCounter = (inst.counters?.['__shock_paid'] ?? 0) > 0;
+        const shockPaidByNote = hasTruthyNoteFlag(inst.notes, ['__shock_paid']);
+        if (!shockPaidByCounter && !shockPaidByNote) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+
+      const checkMatch = line.match(checklandRegex);
+      if (checkMatch) {
+        const subA = checkMatch[1].toLowerCase();
+        const subB = checkMatch[2].toLowerCase();
+        const controlsMatchingLand = state.zones.battlefield.some((bfId) => {
+          if (bfId === instanceId) return false;
+          const other = state.cards[bfId];
+          const otherComp = computed[bfId];
+          if (!other || !otherComp || isPhasedOut(other) || other.controllerId !== inst.controllerId) {
+            return false;
+          }
+          return otherComp.subtypes.some((s) => {
+            const sl = s.toLowerCase();
+            return sl === subA || sl === subB;
+          });
+        });
+        if (!controlsMatchingLand) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+
+      if (crowdlandRegex.test(line)) {
+        const activeOpponents = state.players.filter(
+          (p) => p.id !== inst.controllerId && !p.eliminated
+        ).length;
+        if (activeOpponents < 2) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+
+      if (fastlandRegex.test(line)) {
+        const otherLands = state.zones.battlefield.filter((bfId) => {
+          if (bfId === instanceId) return false;
+          const other = state.cards[bfId];
+          const otherComp = computed[bfId];
+          return Boolean(
+            other &&
+              otherComp &&
+              !isPhasedOut(other) &&
+              other.controllerId === inst.controllerId &&
+              otherComp.isLand
+          );
+        }).length;
+        if (otherLands > 2) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+
+      if (slowlandRegex.test(line)) {
+        const otherLands = state.zones.battlefield.filter((bfId) => {
+          if (bfId === instanceId) return false;
+          const other = state.cards[bfId];
+          const otherComp = computed[bfId];
+          return Boolean(
+            other &&
+              otherComp &&
+              !isPhasedOut(other) &&
+              other.controllerId === inst.controllerId &&
+              otherComp.isLand
+          );
+        }).length;
+        if (otherLands < 2) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+
+      if (
+        unconditionalTapRegex.test(line) &&
+        !/\bunless\b/i.test(line) &&
+        !/if you don't/i.test(line)
+      ) {
+        appliedSources.push(inst.card.name);
+        break;
+      }
+    }
+  }
+
+  const entersTapped = appliedSources.length > 0;
+  return {
+    entersTapped,
+    appliedSources,
+    hasAmuletOfVigor: entersTapped && amuletOfVigorCount > 0,
+    amuletOfVigorCount,
+  };
+}
+
+/**
+ * Determine whether permanent `instanceId` should enter the battlefield tapped.
+ * Note: `Amulet of Vigor` is a triggered ability (not a replacement effect), so the permanent still
+ * enters tapped (`true`) and `evaluateEnteredTapped(...).hasAmuletOfVigor` flags the untap trigger.
+ */
+export function shouldPermanentEnterTapped(state: GameState, instanceId: string): boolean {
+  return evaluateEnteredTapped(state, instanceId).entersTapped;
+}

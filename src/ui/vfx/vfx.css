@@ -1,0 +1,737 @@
+/*
+ * BH-mtg Tabletop VFX & Keyword Diegetic Auras
+ *
+ * 100% GPU compositor-only animations (`translate`, `scale`, `transform`, `opacity`).
+ * - Keyword rims and pulse glows render on a static `::after` inset overlay whose
+ *   `opacity` animates on the compositor (never animating `box-shadow` or `filter`),
+ *   so inline card target rings (`style={{ boxShadow }}`) never clobber VFX and
+ *   `overflow-hidden` full-art cards never clip the rim.
+ * - Individual CSS `translate` / `scale` properties compose cleanly with 90° tap
+ *   rotation (`rotate: 90deg`) and 3D perspective tilt.
+ * - `--vfx-speed` (default 1) scales durations cleanly for Normal (1×) / Snappy (2×).
+ */
+
+/* ============================================================================
+ * 1. KEYWORD DIEGETIC CARD AURAS (Static `::after` inset rims, 0 idle will-change)
+ * ========================================================================== */
+
+.vfx-kw-flying {
+  animation: vfx-flying-hover calc(3.8s / var(--vfx-speed, 1)) ease-in-out infinite;
+}
+
+.vfx-kw-indestructible::after,
+.vfx-kw-hexproof::after,
+.vfx-kw-shroud::after,
+.vfx-kw-ward::after,
+.vfx-kw-deathtouch::after,
+.vfx-kw-lifelink::after,
+.vfx-kw-haste::after,
+.vfx-kw-first-strike::after,
+.vfx-kw-double-strike::after,
+.vfx-kw-trample::after,
+.vfx-kw-menace::after,
+.vfx-kw-vigilance::after,
+.vfx-kw-reach::after,
+.vfx-kw-defender::after,
+.vfx-kw-flash::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 15;
+}
+
+.vfx-kw-indestructible::after {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(245, 197, 86, 0.72),
+    inset 0 0 10px rgba(245, 197, 86, 0.24);
+}
+
+.vfx-kw-hexproof::after {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(56, 189, 248, 0.62),
+    inset 0 0 12px rgba(56, 189, 248, 0.26);
+  animation: vfx-ward-breathe calc(4s / var(--vfx-speed, 1)) ease-in-out infinite;
+}
+
+.vfx-kw-shroud::after {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(167, 139, 250, 0.58),
+    inset 0 0 12px rgba(139, 92, 246, 0.24);
+  animation: vfx-ward-breathe calc(4.4s / var(--vfx-speed, 1)) ease-in-out infinite;
+}
+
+.vfx-kw-ward::after {
+  box-shadow:
+    inset 0 0 0 1.25px rgba(125, 211, 252, 0.52),
+    inset 0 0 9px rgba(56, 189, 248, 0.2);
+}
+
+.vfx-kw-deathtouch::after {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(16, 185, 129, 0.62),
+    inset 0 0 10px rgba(16, 185, 129, 0.24);
+}
+
+.vfx-kw-lifelink::after {
+  box-shadow:
+    inset 0 0 0 1.25px rgba(251, 224, 152, 0.56),
+    inset 0 0 10px rgba(251, 191, 36, 0.2);
+}
+
+.vfx-kw-haste::after {
+  box-shadow:
+    inset 0 0 0 1.25px rgba(249, 115, 22, 0.58),
+    inset 0 0 10px rgba(234, 88, 12, 0.22);
+}
+
+.vfx-kw-first-strike::after {
+  box-shadow:
+    inset 0 0 0 1.25px rgba(226, 232, 240, 0.52),
+    inset 0 0 8px rgba(203, 213, 225, 0.18);
+}
+
+.vfx-kw-double-strike::after {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(253, 224, 71, 0.56),
+    inset 0 0 10px rgba(248, 250, 252, 0.22);
+}
+
+.vfx-kw-trample::after {
+  box-shadow:
+    inset 0 0 0 1.25px rgba(76, 169, 115, 0.55),
+    inset 0 -4px 10px rgba(22, 101, 52, 0.28);
+}
+
+.vfx-kw-menace::after {
+  box-shadow:
+    inset 0 0 0 1.25px rgba(220, 38, 38, 0.56),
+    inset 0 0 10px rgba(185, 28, 28, 0.26);
+}
+
+.vfx-kw-vigilance::after {
+  box-shadow:
+    inset 0 0 0 1.25px rgba(244, 238, 215, 0.5),
+    inset 0 0 8px rgba(244, 238, 215, 0.16);
+}
+
+.vfx-kw-reach::after {
+  box-shadow: inset 0 0 0 1.25px rgba(134, 239, 172, 0.45);
+}
+
+.vfx-kw-defender::after {
+  box-shadow: inset 0 0 0 1.25px rgba(148, 163, 184, 0.48);
+}
+
+.vfx-kw-flash::after {
+  box-shadow: inset 0 0 0 1.25px rgba(96, 165, 250, 0.5);
+}
+
+/* ============================================================================
+ * 2. ACTIVE CARD MECHANIC PULSES (Compositor-only `translate`/`scale` + `::after` opacity)
+ * ========================================================================== */
+
+.vfx-pulse-steal::after,
+.vfx-pulse-destroy::after,
+.vfx-pulse-exile::after,
+.vfx-pulse-summon::after,
+.vfx-pulse-damage::after,
+.vfx-pulse-buff::after,
+.vfx-pulse-counter::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 16;
+  will-change: opacity;
+}
+
+.vfx-pulse-steal {
+  animation: vfx-pulse-steal-motion calc(1.35s / var(--vfx-speed, 1))
+    cubic-bezier(0.22, 1, 0.36, 1) var(--vfx-delay, 0ms) forwards;
+  will-change: scale, translate;
+}
+.vfx-pulse-steal::after {
+  box-shadow:
+    inset 0 0 0 2px rgba(167, 139, 250, 0.92),
+    inset 0 0 18px rgba(56, 189, 248, 0.5);
+  animation: vfx-pulse-rim-sustain calc(1.4s / var(--vfx-speed, 1)) ease-out
+    var(--vfx-delay, 0ms) forwards;
+}
+
+.vfx-pulse-destroy {
+  animation: vfx-pulse-destroy-motion calc(0.68s / var(--vfx-speed, 1))
+    cubic-bezier(0.36, 0.07, 0.19, 0.97) var(--vfx-delay, 0ms) forwards;
+  will-change: translate, scale;
+}
+.vfx-pulse-destroy::after {
+  box-shadow:
+    inset 0 0 0 2px rgba(248, 113, 113, 0.94),
+    inset 0 0 20px rgba(251, 146, 60, 0.55);
+  animation: vfx-pulse-rim-flash calc(0.72s / var(--vfx-speed, 1)) ease-out
+    var(--vfx-delay, 0ms) forwards;
+}
+
+.vfx-pulse-exile {
+  animation: vfx-pulse-exile-motion calc(0.92s / var(--vfx-speed, 1)) ease-out
+    var(--vfx-delay, 0ms) forwards;
+  will-change: scale;
+}
+.vfx-pulse-exile::after {
+  box-shadow:
+    inset 0 0 0 2px rgba(254, 243, 199, 0.94),
+    inset 0 0 22px rgba(245, 158, 11, 0.52);
+  animation: vfx-pulse-rim-flash calc(0.95s / var(--vfx-speed, 1)) ease-out
+    var(--vfx-delay, 0ms) forwards;
+}
+
+.vfx-pulse-summon {
+  animation: vfx-pulse-summon-motion calc(0.48s / var(--vfx-speed, 1))
+    cubic-bezier(0.16, 1, 0.3, 1) var(--vfx-delay, 0ms) forwards;
+  will-change: scale, translate;
+}
+.vfx-pulse-summon::after {
+  box-shadow:
+    inset 0 0 0 1.5px rgba(237, 241, 247, 0.65),
+    inset 0 0 14px rgba(237, 241, 247, 0.25);
+  animation: vfx-pulse-rim-flash calc(0.54s / var(--vfx-speed, 1)) ease-out
+    var(--vfx-delay, 0ms) forwards;
+}
+
+.vfx-pulse-damage {
+  animation: vfx-pulse-damage-motion calc(0.56s / var(--vfx-speed, 1))
+    cubic-bezier(0.36, 0.07, 0.19, 0.97) var(--vfx-delay, 0ms) forwards;
+  will-change: translate, scale;
+}
+.vfx-pulse-damage::after {
+  box-shadow:
+    inset 0 0 0 2px rgba(248, 113, 113, 0.92),
+    inset 0 0 18px rgba(239, 68, 68, 0.48);
+  animation: vfx-pulse-rim-flash calc(0.6s / var(--vfx-speed, 1)) ease-out
+    var(--vfx-delay, 0ms) forwards;
+}
+
+.vfx-pulse-buff {
+  animation: vfx-pulse-buff-motion calc(0.82s / var(--vfx-speed, 1))
+    cubic-bezier(0.175, 0.885, 0.32, 1.18) var(--vfx-delay, 0ms) forwards;
+  will-change: translate, scale;
+}
+.vfx-pulse-buff::after {
+  box-shadow:
+    inset 0 0 0 2px rgba(52, 211, 153, 0.88),
+    inset 0 0 18px rgba(16, 185, 129, 0.42);
+  animation: vfx-pulse-rim-flash calc(0.88s / var(--vfx-speed, 1)) ease-out
+    var(--vfx-delay, 0ms) forwards;
+}
+
+.vfx-pulse-counter {
+  animation: vfx-pulse-counter-motion calc(0.72s / var(--vfx-speed, 1)) ease-out
+    var(--vfx-delay, 0ms) forwards;
+  will-change: translate;
+}
+.vfx-pulse-counter::after {
+  box-shadow:
+    inset 0 0 0 2px rgba(96, 165, 250, 0.92),
+    inset 0 0 18px rgba(59, 130, 246, 0.48);
+  animation: vfx-pulse-rim-flash calc(0.76s / var(--vfx-speed, 1)) ease-out
+    var(--vfx-delay, 0ms) forwards;
+}
+
+/* ============================================================================
+ * 3. KEYFRAMES — COMPOSITOR-ONLY CARD MOTION & RIM OPACITY
+ * ========================================================================== */
+
+@keyframes vfx-flying-hover {
+  0%,
+  100% {
+    translate: 0 0;
+  }
+  50% {
+    translate: 0 -2.5px;
+  }
+}
+
+@keyframes vfx-ward-breathe {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes vfx-pulse-rim-flash {
+  0% {
+    opacity: 0;
+  }
+  18% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes vfx-pulse-rim-sustain {
+  0% {
+    opacity: 0;
+  }
+  16% {
+    opacity: 1;
+  }
+  62% {
+    opacity: 0.78;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* Anticipation lift → hit-stop settle for stolen permanents */
+@keyframes vfx-pulse-steal-motion {
+  0% {
+    scale: 1.07;
+    translate: 0 -7px;
+  }
+  42% {
+    scale: 1.03;
+    translate: 0 -2px;
+  }
+  100% {
+    scale: 1;
+    translate: 0 0;
+  }
+}
+
+/* 4-beat impact recoil shake for destroyed permanents */
+@keyframes vfx-pulse-destroy-motion {
+  0% {
+    translate: 0 0;
+    scale: 1.03;
+  }
+  18% {
+    translate: -4px 1px;
+    scale: 1.01;
+  }
+  38% {
+    translate: 4px -1px;
+    scale: 0.99;
+  }
+  58% {
+    translate: -2.5px 1px;
+  }
+  78% {
+    translate: 2px 0;
+  }
+  100% {
+    translate: 0 0;
+    scale: 1;
+  }
+}
+
+@keyframes vfx-pulse-exile-motion {
+  0% {
+    scale: 1.045;
+  }
+  50% {
+    scale: 0.985;
+  }
+  100% {
+    scale: 1;
+  }
+}
+
+/* Crisp drop-in landing with micro-settle */
+@keyframes vfx-pulse-summon-motion {
+  0% {
+    scale: 1.07;
+    translate: 0 -10px;
+  }
+  66% {
+    scale: 0.99;
+    translate: 0 1px;
+  }
+  100% {
+    scale: 1;
+    translate: 0 0;
+  }
+}
+
+/* Hit-stop + damped horizontal recoil */
+@keyframes vfx-pulse-damage-motion {
+  0% {
+    translate: 0 0;
+    scale: 1.035;
+  }
+  12% {
+    translate: 0 0;
+    scale: 1.035;
+  }
+  30% {
+    translate: -4px 0;
+    scale: 1;
+  }
+  50% {
+    translate: 4px 0;
+  }
+  70% {
+    translate: -2px 0;
+  }
+  86% {
+    translate: 1px 0;
+  }
+  100% {
+    translate: 0 0;
+    scale: 1;
+  }
+}
+
+@keyframes vfx-pulse-buff-motion {
+  0% {
+    translate: 0 0;
+    scale: 1;
+  }
+  38% {
+    translate: 0 -5px;
+    scale: 1.04;
+  }
+  100% {
+    translate: 0 0;
+    scale: 1;
+  }
+}
+
+@keyframes vfx-pulse-counter-motion {
+  0% {
+    translate: 0 0;
+  }
+  30% {
+    translate: -3px -1px;
+  }
+  60% {
+    translate: 3px 1px;
+  }
+  100% {
+    translate: 0 0;
+  }
+}
+
+/* ============================================================================
+ * 4. TABLETOP OVERLAY ANIMATIONS (Scoped inside `<main className="relative">`)
+ * ========================================================================== */
+
+.vfx-table-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 40;
+  overflow: hidden;
+}
+
+.vfx-burst-stage {
+  animation: vfx-burst-lifecycle calc(1.75s / var(--vfx-speed, 1))
+    cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.vfx-svg-steal-arc {
+  stroke-dasharray: 220;
+  stroke-dashoffset: 220;
+  animation: vfx-steal-draw calc(0.82s / var(--vfx-speed, 1))
+    cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.vfx-svg-bezier-arc {
+  stroke-dasharray: 640;
+  stroke-dashoffset: 640;
+  animation: vfx-bezier-draw calc(0.75s / var(--vfx-speed, 1))
+    cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.vfx-svg-combat-arc {
+  stroke-dasharray: 7 5;
+  animation: vfx-combat-dash calc(1.2s / var(--vfx-speed, 1)) linear infinite;
+}
+
+.vfx-svg-fracture-line {
+  stroke-dasharray: 96;
+  stroke-dashoffset: 96;
+  animation: vfx-fracture-crack calc(0.6s / var(--vfx-speed, 1))
+    cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.vfx-svg-exile-ring-cw {
+  transform-origin: 90px 90px;
+  animation: vfx-vortex-spin-cw calc(1.55s / var(--vfx-speed, 1))
+    cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.vfx-svg-exile-ring-ccw {
+  transform-origin: 90px 90px;
+  animation: vfx-vortex-spin-ccw calc(1.55s / var(--vfx-speed, 1))
+    cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.vfx-svg-counter-ring {
+  transform-origin: 90px 90px;
+  animation: vfx-counter-shatter calc(1.12s / var(--vfx-speed, 1))
+    cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.vfx-svg-summon-ring {
+  transform-origin: 90px 90px;
+  animation: vfx-summon-expand calc(1.22s / var(--vfx-speed, 1))
+    cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.vfx-svg-clash-slash {
+  stroke-dasharray: 160;
+  stroke-dashoffset: 160;
+  animation: vfx-clash-draw calc(0.52s / var(--vfx-speed, 1))
+    cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.vfx-life-pill {
+  animation: vfx-life-float calc(1.85s / var(--vfx-speed, 1))
+    cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.vfx-banner {
+  animation: vfx-banner-lifecycle calc(2.4s / var(--vfx-speed, 1))
+    cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes vfx-burst-lifecycle {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(0.84);
+  }
+  16% {
+    opacity: 0.92;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  72% {
+    opacity: 0.78;
+    transform: translate3d(0, 0, 0) scale(1.03);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(1.09);
+  }
+}
+
+@keyframes vfx-steal-draw {
+  0% {
+    stroke-dashoffset: 220;
+    opacity: 0.3;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes vfx-bezier-draw {
+  0% {
+    stroke-dashoffset: 640;
+    opacity: 0.25;
+  }
+  30% {
+    opacity: 0.95;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0.88;
+  }
+}
+
+@keyframes vfx-combat-dash {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes vfx-fracture-crack {
+  0% {
+    stroke-dashoffset: 96;
+    opacity: 0.25;
+  }
+  45% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0.82;
+  }
+}
+
+@keyframes vfx-vortex-spin-cw {
+  0% {
+    transform: rotate(0deg) scale(1.18);
+    opacity: 0.2;
+  }
+  35% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: rotate(150deg) scale(0.76);
+    opacity: 0;
+  }
+}
+
+@keyframes vfx-vortex-spin-ccw {
+  0% {
+    transform: rotate(0deg) scale(0.82);
+    opacity: 0.25;
+  }
+  35% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: rotate(-140deg) scale(1.12);
+    opacity: 0;
+  }
+}
+
+@keyframes vfx-counter-shatter {
+  0% {
+    transform: scale(0.74) rotate(-8deg);
+    opacity: 0.2;
+  }
+  30% {
+    transform: scale(1.03) rotate(0deg);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.22) rotate(12deg);
+    opacity: 0;
+  }
+}
+
+@keyframes vfx-summon-expand {
+  0% {
+    transform: scale(0.68);
+    opacity: 0.15;
+  }
+  35% {
+    transform: scale(1);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1.18);
+    opacity: 0;
+  }
+}
+
+@keyframes vfx-clash-draw {
+  0% {
+    stroke-dashoffset: 160;
+    opacity: 0.25;
+  }
+  55% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0.75;
+  }
+}
+
+/* Hearthstone-style elastic pop → smooth rise & fade */
+@keyframes vfx-life-float {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.84);
+  }
+  16% {
+    opacity: 1;
+    transform: translate3d(0, -4px, 0) scale(1.09);
+  }
+  30% {
+    opacity: 1;
+    transform: translate3d(0, -7px, 0) scale(1);
+  }
+  78% {
+    opacity: 0.94;
+    transform: translate3d(0, -18px, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -26px, 0) scale(0.95);
+  }
+}
+
+@keyframes vfx-banner-lifecycle {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0) scale(0.97);
+  }
+  10% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  82% {
+    opacity: 0.96;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -5px, 0) scale(0.98);
+  }
+}
+
+/* ============================================================================
+ * 5. REDUCED MOTION ACCESSIBILITY
+ * ========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  .vfx-kw-flying,
+  .vfx-kw-hexproof::after,
+  .vfx-kw-shroud::after,
+  .vfx-pulse-steal,
+  .vfx-pulse-steal::after,
+  .vfx-pulse-destroy,
+  .vfx-pulse-destroy::after,
+  .vfx-pulse-exile,
+  .vfx-pulse-exile::after,
+  .vfx-pulse-summon,
+  .vfx-pulse-summon::after,
+  .vfx-pulse-damage,
+  .vfx-pulse-damage::after,
+  .vfx-pulse-buff,
+  .vfx-pulse-buff::after,
+  .vfx-pulse-counter,
+  .vfx-pulse-counter::after,
+  .vfx-burst-stage,
+  .vfx-svg-steal-arc,
+  .vfx-svg-bezier-arc,
+  .vfx-svg-combat-arc,
+  .vfx-svg-fracture-line,
+  .vfx-svg-exile-ring-cw,
+  .vfx-svg-exile-ring-ccw,
+  .vfx-svg-counter-ring,
+  .vfx-svg-summon-ring,
+  .vfx-svg-clash-slash,
+  .vfx-life-pill,
+  .vfx-banner {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .vfx-svg-steal-arc,
+  .vfx-svg-bezier-arc,
+  .vfx-svg-fracture-line,
+  .vfx-svg-clash-slash {
+    stroke-dashoffset: 0 !important;
+  }
+}

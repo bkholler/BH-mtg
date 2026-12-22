@@ -1,0 +1,104 @@
+import { useCallback, useEffect, useState } from 'react';
+
+export type CardDisplayStyle = 'full' | 'arena';
+export type TableLayoutMode = 'focus' | 'quad';
+export type TablePerspectiveMode = 'tilt3d' | 'flat2d';
+export type PlaymatTintMode = 'subtle' | 'matte';
+
+/** The 3 first-class 1-click tabletop view presets in the top HUD. */
+export type TableViewPreset = 'focus3d' | 'quad2d' | 'quad3d';
+
+export interface TableDisplayPrefs {
+  cardStyle: CardDisplayStyle;
+  layout: TableLayoutMode;
+  perspective: TablePerspectiveMode;
+  playmatTint: PlaymatTintMode;
+  animations: boolean;
+}
+
+export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
+  cardStyle: 'full',
+  layout: 'focus',
+  perspective: 'tilt3d',
+  playmatTint: 'subtle',
+  animations: true,
+};
+
+/** Derives which of the 3 named HUD presets is currently active (or null for flat 2D focus). */
+export function getActivePreset(prefs: TableDisplayPrefs): TableViewPreset | null {
+  if (prefs.layout === 'focus' && prefs.perspective === 'tilt3d') return 'focus3d';
+  if (prefs.layout === 'quad' && prefs.perspective === 'flat2d') return 'quad2d';
+  if (prefs.layout === 'quad' && prefs.perspective === 'tilt3d') return 'quad3d';
+  return null;
+}
+
+export function getPresetPatch(preset: TableViewPreset): Partial<TableDisplayPrefs> {
+  switch (preset) {
+    case 'focus3d':
+      return { layout: 'focus', perspective: 'tilt3d' };
+    case 'quad2d':
+      return { layout: 'quad', perspective: 'flat2d' };
+    case 'quad3d':
+      return { layout: 'quad', perspective: 'tilt3d' };
+  }
+}
+
+const STORAGE_KEY = 'bh-mtg:table-display-prefs:v1';
+
+function readStoredPrefs(): TableDisplayPrefs {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return DEFAULT_DISPLAY_PREFS;
+    }
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return DEFAULT_DISPLAY_PREFS;
+    const parsed = JSON.parse(raw) as Partial<TableDisplayPrefs>;
+    return {
+      cardStyle: parsed.cardStyle === 'arena' ? 'arena' : 'full',
+      layout: parsed.layout === 'quad' ? 'quad' : 'focus',
+      perspective: parsed.perspective === 'flat2d' ? 'flat2d' : 'tilt3d',
+      playmatTint: parsed.playmatTint === 'matte' ? 'matte' : 'subtle',
+      animations: typeof parsed.animations === 'boolean' ? parsed.animations : true,
+    };
+  } catch {
+    return DEFAULT_DISPLAY_PREFS;
+  }
+}
+
+function writeStoredPrefs(prefs: TableDisplayPrefs): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    }
+  } catch {
+    // Ignore storage quota or private browsing errors gracefully
+  }
+}
+
+/** Hook managing instant-toggleable tabletop display preferences persisted to localStorage. */
+export function useTableDisplayPrefs(): {
+  prefs: TableDisplayPrefs;
+  updatePrefs: (patch: Partial<TableDisplayPrefs>) => void;
+  applyPreset: (preset: TableViewPreset) => void;
+  resetPrefs: () => void;
+} {
+  const [prefs, setPrefs] = useState<TableDisplayPrefs>(() => readStoredPrefs());
+
+  useEffect(() => {
+    writeStoredPrefs(prefs);
+  }, [prefs]);
+
+  const updatePrefs = useCallback((patch: Partial<TableDisplayPrefs>) => {
+    setPrefs((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const applyPreset = useCallback((preset: TableViewPreset) => {
+    setPrefs((prev) => ({ ...prev, ...getPresetPatch(preset) }));
+  }, []);
+
+  const resetPrefs = useCallback(() => {
+    setPrefs(DEFAULT_DISPLAY_PREFS);
+  }, []);
+
+  return { prefs, updatePrefs, applyPreset, resetPrefs };
+}

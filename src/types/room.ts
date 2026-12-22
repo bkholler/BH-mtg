@@ -1,0 +1,72 @@
+import type { CardInstance, GameAction, GameSettings, GameState } from './game';
+
+/** Authenticated user profile stored in Firestore `users/{uid}` or Local Dev Mode. */
+export interface UserProfile {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string;
+  isLocalDev?: boolean;
+  createdAt: string;
+  lastSeenAt: string;
+}
+
+export interface RoomSeat {
+  seatIndex: number;
+  playerId: string;
+  uid?: string;
+  displayName: string;
+  photoURL?: string;
+  isBot: boolean;
+  botDifficulty?: 'casual' | 'standard';
+  deckId?: string;
+  deckName?: string;
+  commanderNames?: string[];
+  commanderImageUrl?: string;
+  ready: boolean;
+  connected: boolean;
+}
+
+export type RoomStatus = 'lobby' | 'playing' | 'finished';
+
+/** Multiplayer (2–6 player) or Solo Goldfish game room synced via Firestore or Local Dev store. */
+export interface GameRoom {
+  id: string;
+  code: string;
+  name: string;
+  hostUid: string;
+  hostName: string;
+  status: RoomStatus;
+  maxPlayers: number;
+  isSoloGoldfish?: boolean;
+  settings: GameSettings;
+  seats: RoomSeat[];
+  /** Redacted public game state; each player's hidden cards come from PlayerPrivateView. */
+  publicState?: GameState | null;
+  actionSequence: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Action intent written by a non-host player to `rooms/{roomId}/actions/{actionId}` for host execution. */
+export interface RoomActionIntent {
+  id: string;
+  roomId: string;
+  senderUid: string;
+  playerId: string;
+  action: GameAction;
+  createdAt: string;
+  processed: boolean;
+  error?: string;
+}
+
+/** Per-player hidden view written by host to `rooms/{roomId}/privateViews/{playerId}`. */
+export interface PlayerPrivateView {
+  roomId: string;
+  playerId: string;
+  actionSequence: number;
+  handCards: CardInstance[];
+  handOrder: string[];
+  revealedCards?: CardInstance[];
+  updatedAt: string;
+}
