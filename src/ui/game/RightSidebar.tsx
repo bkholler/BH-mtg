@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Crosshair,
   Eye,
   Layers,
@@ -69,6 +71,7 @@ export function RightSidebar({
   onDispatchAction,
 }: RightSidebarProps): React.JSX.Element {
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
+  const [logExpanded, setLogExpanded] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -121,22 +124,22 @@ export function RightSidebar({
   return (
     <aside
       aria-label="Stack, Card Inspector and Game Log"
-      className="w-full lg:w-[340px] xl:w-[372px] shrink-0 border-l flex flex-col min-h-0 overflow-hidden"
+      className="w-full lg:w-[376px] xl:w-[420px] shrink-0 border-l flex flex-col min-h-0 overflow-hidden"
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-subtle)',
       }}
     >
-      {/* 1. LIFO STACK PANEL */}
+      {/* 1. LIFO STACK PANEL (Compact 1-line bar when empty; expands immediately when spells hit the stack) */}
       <div
         className="border-b flex flex-col shrink-0"
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div
-          className="flex items-center justify-between px-3 py-2 border-b"
+          className="flex items-center justify-between px-3 py-1.5"
           style={{
             backgroundColor: 'var(--bg-elevated)',
-            borderColor: 'var(--border-subtle)',
+            borderBottom: lifoStack.length > 0 ? '1px solid var(--border-subtle)' : undefined,
           }}
         >
           <div className="flex items-center gap-1.5">
@@ -153,6 +156,11 @@ export function RightSidebar({
             >
               {gameState.stack.length}
             </span>
+            {lifoStack.length === 0 && (
+              <span className="text-[11px] ml-1" style={{ color: 'var(--text-muted)' }}>
+                · Empty
+              </span>
+            )}
           </div>
           {gameState.stack.length > 0 && canPassPriority && (
             <button
@@ -170,13 +178,9 @@ export function RightSidebar({
           )}
         </div>
 
-        <div className="max-h-[190px] overflow-y-auto p-2 space-y-1.5">
-          {lifoStack.length === 0 ? (
-            <div className="text-center py-3 text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Stack is empty
-            </div>
-          ) : (
-            lifoStack.map((item, idx) => {
+        {lifoStack.length > 0 && (
+        <div className="max-h-[185px] overflow-y-auto p-2 space-y-1.5">
+          {lifoStack.map((item, idx) => {
               const isTop = idx === 0;
               const chainNumber = lifoStack.length - idx;
               const controller = gameState.players.find((p) => p.id === item.controllerId);
@@ -332,18 +336,18 @@ export function RightSidebar({
                   )}
                 </div>
               );
-            })
-          )}
+            })}
         </div>
+        )}
       </div>
 
-      {/* 2. CARD INSPECTOR PANEL */}
+      {/* 2. HERO CARD INSPECTOR PANEL (Dominant readable card zoom & full Oracle text) */}
       <div
-        className="border-b flex flex-col shrink-0"
+        className={`border-b flex flex-col min-h-0 overflow-hidden ${logExpanded ? 'max-h-[300px] shrink-0' : 'flex-1'}`}
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div
-          className="flex items-center justify-between px-3 py-1.5 border-b"
+          className="flex items-center justify-between px-3 py-1.5 border-b shrink-0"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
@@ -373,84 +377,82 @@ export function RightSidebar({
           )}
         </div>
 
-        <div className="p-3 max-h-[285px] overflow-y-auto">
+        <div className="flex-1 min-h-0 p-3 overflow-y-auto">
           {!inspectedInstance ? (
-            <div className="text-center py-6 text-xs" style={{ color: 'var(--text-muted)' }}>
-              Hover or click any card on the table, hand, or stack to inspect full Scryfall details &amp; Oracle text.
+            <div className="text-center py-10 text-xs" style={{ color: 'var(--text-muted)' }}>
+              Hover or click any card on the table, hand, or stack to inspect full Scryfall art &amp; Oracle text.
             </div>
           ) : (
-            <div className="space-y-2.5">
-              {/* Top row: Art thumbnail + Core Metadata */}
-              <div className="flex gap-2.5 items-start">
-                {(() => {
-                  const fullImg = getCardFullImageUrl(
-                    inspectedInstance.card,
-                    inspectedInstance.activeFaceIndex ?? 0,
-                  );
-                  return fullImg ? (
+            <div className="space-y-3">
+              {/* Large, Crystal-Clear Full Scryfall Card Preview */}
+              {(() => {
+                const fullImg = getCardFullImageUrl(
+                  inspectedInstance.card,
+                  inspectedInstance.activeFaceIndex ?? 0,
+                );
+                return fullImg ? (
+                  <div className="flex justify-center">
                     <img
                       src={fullImg}
                       alt={inspectedInstance.card.name}
-                      className="w-[92px] rounded-[var(--radius-sm)] border shrink-0 object-cover"
-                      style={{ borderColor: 'var(--border-strong)' }}
+                      className="w-[232px] xl:w-[264px] max-w-full rounded-[10px] border shadow-xl object-contain"
+                      style={{ borderColor: 'rgba(255, 255, 255, 0.14)' }}
                     />
-                  ) : null;
-                })()}
-
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex items-start justify-between gap-1">
-                    <h3 className="text-sm font-semibold leading-tight" style={{ color: 'var(--text-primary)' }}>
-                      {inspectedInstance.card.name}
-                    </h3>
                   </div>
+                ) : null;
+              })()}
 
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <ManaPips manaCost={inspectedInstance.card.manaCost} size="sm" />
-                    <AutomationBadge tier={inspectedInstance.automationTier} />
-                  </div>
+              {/* Crisp Card Metadata */}
+              <div className="space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <h3 className="text-sm font-semibold leading-snug" style={{ color: 'var(--text-primary)' }}>
+                    {inspectedInstance.card.name}
+                  </h3>
+                  <ManaPips manaCost={inspectedInstance.card.manaCost} size="sm" />
+                </div>
 
-                  <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
                     {inspectedInstance.card.typeLine}
-                  </div>
+                  </span>
+                  <AutomationBadge tier={inspectedInstance.automationTier} />
+                </div>
 
-                  <div className="text-[10px] font-mono" style={{ color: 'var(--text-muted)' }}>
-                    Zone: {inspectedInstance.zone}
-                    {inspectedInstance.isCommander ? ' · Commander' : ''}
-                    {inspectedInstance.isToken ? ' · Token' : ''}
-                  </div>
+                <div className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                  Zone: {inspectedInstance.zone}
+                  {inspectedInstance.isCommander ? ' · Commander' : ''}
+                  {inspectedInstance.isToken ? ' · Token' : ''}
+                </div>
 
-                  {/* Effective P/T Breakdown */}
-                  {inspectedPt && (
-                    <div
-                      className="rounded px-2 py-1 text-[11px] font-mono space-y-0.5"
+                {/* Effective P/T Breakdown */}
+                {inspectedPt && (
+                  <div
+                    className="rounded px-2.5 py-1.5 text-xs font-mono flex items-center justify-between gap-2"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <span style={{ color: 'var(--text-muted)' }}>
+                      Base {inspectedPt.basePower}/{inspectedPt.baseToughness}
+                      {inspectedInstance.damageMarked > 0
+                        ? ` · ${inspectedInstance.damageMarked} dmg`
+                        : ''}
+                    </span>
+                    <strong
+                      className="text-sm"
                       style={{
-                        backgroundColor: 'var(--bg-canvas)',
-                        border: '1px solid var(--border-subtle)',
+                        color: inspectedPt.isDamaged
+                          ? 'var(--status-damage)'
+                          : inspectedPt.isBuffed
+                            ? 'var(--status-buff)'
+                            : 'var(--text-primary)',
                       }}
                     >
-                      <div className="flex items-center justify-between">
-                        <span style={{ color: 'var(--text-muted)' }}>Effective P/T</span>
-                        <strong
-                          style={{
-                            color: inspectedPt.isDamaged
-                              ? 'var(--status-damage)'
-                              : inspectedPt.isBuffed
-                                ? 'var(--status-buff)'
-                                : 'var(--text-primary)',
-                          }}
-                        >
-                          {inspectedPt.power}/{inspectedPt.toughness}
-                        </strong>
-                      </div>
-                      <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                        Base {inspectedPt.basePower}/{inspectedPt.baseToughness}
-                        {inspectedInstance.damageMarked > 0
-                          ? ` · ${inspectedInstance.damageMarked} dmg (${inspectedPt.remainingToughness} left)`
-                          : ''}
-                      </div>
-                    </div>
-                  )}
-                </div>
+                      {inspectedPt.power}/{inspectedPt.toughness}
+                    </strong>
+                  </div>
+                )}
               </div>
 
               {/* Effective Keywords (Full accessible SVG badges from @/ui/vfx) */}
@@ -458,13 +460,13 @@ export function RightSidebar({
                 <KeywordBadgeStrip keywords={inspectedKeywords} />
               )}
 
-              {/* Oracle Text */}
+              {/* Readable Oracle Text */}
               <div
-                className="rounded-[var(--radius-sm)] p-2.5 text-xs border"
+                className="rounded-[var(--radius-sm)] p-2.5 text-xs leading-relaxed border"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
+                  color: 'var(--text-primary)',
                 }}
               >
                 {inspectedInstance.card.oracleText ? (
@@ -478,8 +480,12 @@ export function RightSidebar({
         </div>
       </div>
 
-      {/* 3. GAME LOG + TABLE CHAT PANEL */}
-      <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+      {/* 3. COMPACT COLLAPSIBLE GAME LOG + TABLE CHAT PANEL */}
+      <div
+        className={`flex flex-col overflow-hidden ${
+          logExpanded ? 'flex-1 min-h-[200px]' : 'h-[156px] shrink-0'
+        }`}
+      >
         <div
           className="flex items-center justify-between gap-1 px-3 py-1.5 border-b shrink-0"
           style={{
@@ -492,6 +498,20 @@ export function RightSidebar({
             <h2 className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--text-primary)' }}>
               Game Log
             </h2>
+            <button
+              type="button"
+              onClick={() => setLogExpanded((prev) => !prev)}
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--text-secondary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+              title={logExpanded ? 'Compact Game Log to give Card Inspector more room' : 'Expand Game Log'}
+            >
+              {logExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
+              {logExpanded ? 'Compact' : 'Expand'}
+            </button>
           </div>
           <div className="flex items-center gap-1">
             {(['all', 'cast', 'combat', 'manual', 'chat'] as LogFilter[]).map((f) => (

@@ -13,6 +13,7 @@ import {
   applyAction,
   buildMatchRecordFromGame,
   createGame,
+  getLegalActions,
   mergePrivateView,
   runBotLoop,
 } from '@/engine';
@@ -93,6 +94,7 @@ function AuthenticatedApp({
   // Authoritative host state + non-host private view
   const [hostFullState, setHostFullState] = useState<GameState | null>(null);
   const [privateView, setPrivateView] = useState<PlayerPrivateView | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const hostStateRef = useRef<GameState | null>(null);
   const activeRoomRef = useRef<GameRoom | null>(null);
@@ -227,11 +229,21 @@ function AuthenticatedApp({
     return unsubscribe;
   }, [activeRoomId, isHost, commitHostGameState]);
 
-  // Host smooth AI bot loop (450ms cadence per bot decision so humans can follow)
+  // Host smooth AI bot loop (fast 110ms for empty priority passes, 420ms for main/combat plays)
   useEffect(() => {
     if (!isHost || !activeRoom || !hostFullState) return;
     if (hostFullState.status === 'finished') return;
     if (!needsBotStep(hostFullState)) return;
+
+    const fastStep =
+      hostFullState.status === 'playing' &&
+      hostFullState.stack.length === 0 &&
+      (hostFullState.step === 'upkeep' ||
+        hostFullState.step === 'draw' ||
+        hostFullState.step === 'beginning_of_combat' ||
+        hostFullState.step === 'end_of_combat' ||
+        hostFullState.step === 'end_step');
+    const delayMs = fastStep ? 110 : 420;
 
     const timer = window.setTimeout(() => {
       const latestRoom = activeRoomRef.current;
@@ -242,7 +254,7 @@ function AuthenticatedApp({
       if (stepped.actionsExecuted > 0) {
         commitHostGameState(latestRoom, stepped.state);
       }
-    }, 450);
+    }, delayMs);
 
     return () => window.clearTimeout(timer);
   }, [isHost, activeRoom, hostFullState, commitHostGameState]);
@@ -464,9 +476,13 @@ function AuthenticatedApp({
         if (!currentState) return;
         const result = applyAction(currentState, action);
         if (result.ok) {
+          setActionError(null);
           commitHostGameState(currentRoom, result.state);
+        } else if (result.error) {
+          setActionError(result.error);
         }
       } else {
+        setActionError(null);
         void roomService.submitPlayerAction(currentRoom.id, user.uid, myPlayerId, action);
       }
     },
@@ -504,6 +520,34 @@ function AuthenticatedApp({
     return mergePrivateView(activeRoom.publicState, privateView);
   }, [activeRoom, isHost, hostFullState, privateView]);
 
+  // MTG Arena-style smart auto-advance through empty Upkeep & Draw straight to Main 1
+  // when Full Control is off, the stack is empty, and you have zero instant-speed responses.
+  useEffect(() => {
+    if (!inTableView || !playableGameState) return;
+    if (playableGameState.status !== 'playing' || playableGameState.pendingChoice) return;
+    if (playableGameState.stack.length > 0) return;
+    if (playableGameState.step !== 'upkeep' && playableGameState.step !== 'draw') return;
+
+    const myPlayer = playableGameState.players.find((p) => p.id === myPlayerId);
+    if (!myPlayer || myPlayer.isBot || myPlayer.eliminated || myPlayer.holdFullControl) return;
+
+    const legal = getLegalActions(playableGameState, myPlayerId);
+    if (!legal.hasPriority || !legal.canPassPriority) return;
+    if (legal.castableSpellIds.length > 0 || legal.activatablePermanentIds.length > 0) return;
+
+    const timer = window.setTimeout(() => {
+      handleDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [inTableView, playableGameState, myPlayerId, handleDispatchAction]);
+
+  // Auto-clear engine action error after 4 seconds
+  useEffect(() => {
+    if (!actionError) return;
+    const timer = window.setTimeout(() => setActionError(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [actionError]);
+
   // Render full-viewport Commander Game Table when an active match is running or showing Victory Summary
   if (
     inTableView &&
@@ -517,6 +561,7 @@ function AuthenticatedApp({
         gameState={playableGameState}
         myPlayerId={myPlayerId}
         isHost={isHost}
+        actionFeedback={actionError}
         onDispatchAction={handleDispatchAction}
         onExitGame={handleExitGame}
       />

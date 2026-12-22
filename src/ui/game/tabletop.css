@@ -143,8 +143,8 @@
 
 .mtg-hand-slot:hover .mtg-hand-card,
 .mtg-hand-slot:focus-within .mtg-hand-card {
-  transform: translateY(-16px) rotate(0deg) scale(1.09) !important;
-  box-shadow: 0 18px 34px rgba(0, 0, 0, 0.78);
+  transform: translateY(-28px) rotate(0deg) scale(1.22) !important;
+  box-shadow: 0 22px 42px rgba(0, 0, 0, 0.85);
 }
 
 /* Restrained playable elevation highlight */

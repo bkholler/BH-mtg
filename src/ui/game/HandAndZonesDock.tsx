@@ -28,6 +28,8 @@ export interface HandAndZonesDockProps {
   showCompactZones?: boolean;
   playableLandIds: Set<string>;
   castableSpellIds: Set<string>;
+  /** Optional contextual action hint/toast rendered right in the hand bar. */
+  statusHint?: { tone: 'info' | 'warning'; text: string } | null;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
   onClickHandCard: (instance: CardInstance) => void;
@@ -43,6 +45,7 @@ export function HandAndZonesDock({
   showCompactZones = false,
   playableLandIds,
   castableSpellIds,
+  statusHint,
   onInspectHover,
   onInspectPin,
   onClickHandCard,
@@ -192,11 +195,34 @@ export function HandAndZonesDock({
         </div>
       </div>
 
-      {/* Crisp 2D Slightly Fanned Physical Hand */}
-      <div className="px-3 py-1.5 overflow-x-auto">
+      {/* Inline Contextual Guidance / Playable Hint Strip */}
+      {statusHint && (
+        <div
+          role="status"
+          className="px-3 py-1 text-xs font-medium flex items-center justify-between gap-2 border-b"
+          style={
+            statusHint.tone === 'warning'
+              ? {
+                  backgroundColor: 'rgba(251, 191, 36, 0.12)',
+                  borderColor: 'rgba(251, 191, 36, 0.3)',
+                  color: '#fde68a',
+                }
+              : {
+                  backgroundColor: 'rgba(52, 211, 153, 0.1)',
+                  borderColor: 'rgba(52, 211, 153, 0.25)',
+                  color: '#a7f3d0',
+                }
+          }
+        >
+          <span>{statusHint.text}</span>
+        </div>
+      )}
+
+      {/* Crisp 2D Slightly Fanned Physical Hand (Large, Readable Cards) */}
+      <div className="px-4 pt-3 pb-2 overflow-x-auto overflow-y-visible">
         {handIds.length === 0 ? (
           <div
-            className="h-[92px] rounded-[var(--radius-md)] border border-dashed flex items-center justify-center text-xs"
+            className="h-[132px] rounded-[var(--radius-md)] border border-dashed flex items-center justify-center text-xs"
             style={{
               borderColor: 'rgba(255,255,255,0.08)',
               color: 'var(--text-muted)',
@@ -205,7 +231,7 @@ export function HandAndZonesDock({
             Your hand is empty
           </div>
         ) : (
-          <div className="flex items-end justify-center min-w-max py-0.5">
+          <div className="flex items-end justify-center min-w-max pt-2 pb-1">
             {handIds.map((instanceId, idx) => {
               const inst = gameState.cards[instanceId];
               if (!inst) return null;
@@ -215,14 +241,14 @@ export function HandAndZonesDock({
               const artCrop = getCardArtUrl(inst.card);
               const accent = getCardAccentColor(inst.card);
 
-              // Subtle fan geometry (-4.5deg to +4.5deg, slight arc)
+              // Subtle fan geometry (-4deg to +4deg, slight arc)
               const count = handIds.length;
               const mid = (count - 1) / 2;
               const offset = count > 1 ? (idx - mid) / Math.max(mid, 1) : 0;
-              const angle = count > 2 ? offset * Math.min(4.5, count * 0.65) : 0;
+              const angle = count > 2 ? offset * Math.min(4.0, count * 0.55) : 0;
               const dropY = count > 2 ? Math.abs(offset) * 5 : 0;
-              const liftY = canPlayLand || canCast ? -4 : 0;
-              const overlapClass = idx === 0 ? '' : count > 6 ? '-ml-3' : 'ml-1.5';
+              const liftY = canPlayLand || canCast ? -6 : 0;
+              const overlapClass = idx === 0 ? '' : count > 7 ? '-ml-5' : count > 5 ? '-ml-3' : 'ml-2';
 
               return (
                 <div key={instanceId} className={`mtg-hand-slot ${overlapClass}`}>
@@ -231,8 +257,10 @@ export function HandAndZonesDock({
                     onClick={() => onClickHandCard(inst)}
                     onMouseEnter={() => onInspectHover(instanceId)}
                     onMouseLeave={() => onInspectHover(null)}
-                    className={`relative shrink-0 rounded-[7px] border text-left overflow-hidden mtg-hand-card cursor-pointer focus:outline-none ${
-                      cardStyle === 'full' ? 'w-[88px] xl:w-[96px] aspect-[5/7]' : 'w-[128px] flex flex-col'
+                    className={`relative shrink-0 rounded-[8px] border text-left overflow-hidden mtg-hand-card cursor-pointer focus:outline-none ${
+                      cardStyle === 'full'
+                        ? 'w-[126px] sm:w-[138px] xl:w-[152px] aspect-[5/7]'
+                        : 'w-[156px] xl:w-[172px] flex flex-col'
                     } ${
                       canPlayLand
                         ? 'mtg-hand-playable-land'
@@ -243,10 +271,10 @@ export function HandAndZonesDock({
                     style={{
                       backgroundColor: '#151922',
                       borderColor: canPlayLand
-                        ? 'rgba(52, 211, 153, 0.7)'
+                        ? 'rgba(52, 211, 153, 0.78)'
                         : canCast
-                          ? 'rgba(96, 165, 250, 0.7)'
-                          : 'rgba(255, 255, 255, 0.12)',
+                          ? 'rgba(96, 165, 250, 0.78)'
+                          : 'rgba(255, 255, 255, 0.14)',
                       transform: `translateY(${dropY + liftY}px) rotate(${angle.toFixed(2)}deg)`,
                     }}
                   >
@@ -260,28 +288,28 @@ export function HandAndZonesDock({
                             className="w-full h-full object-cover"
                           />
                         ) : (
-                          <div className="w-full h-full p-2 flex flex-col justify-between">
+                          <div className="w-full h-full p-2.5 flex flex-col justify-between">
                             <div>
-                              <div className="h-0.5 w-full rounded mb-1" style={{ backgroundColor: accent }} />
-                              <div className="text-[11px] font-semibold leading-tight line-clamp-2" style={{ color: 'var(--text-primary)' }}>
+                              <div className="h-0.5 w-full rounded mb-1.5" style={{ backgroundColor: accent }} />
+                              <div className="text-xs font-semibold leading-snug line-clamp-2" style={{ color: 'var(--text-primary)' }}>
                                 {inst.card.name}
                               </div>
                               <div className="mt-1">
-                                <ManaPips manaCost={inst.card.manaCost} size="xs" />
+                                <ManaPips manaCost={inst.card.manaCost} size="sm" />
                               </div>
                             </div>
-                            <div className="text-[9px] truncate" style={{ color: 'var(--text-muted)' }}>
+                            <div className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
                               {inst.card.typeLine}
                             </div>
                           </div>
                         )}
                         {(canPlayLand || canCast) && (
                           <span
-                            className="absolute bottom-1 inset-x-1 rounded py-0.5 text-center text-[9px] font-bold uppercase tracking-wide shadow"
+                            className="absolute bottom-1.5 inset-x-1.5 rounded py-0.5 text-center text-[10px] font-bold uppercase tracking-wide shadow"
                             style={{
                               backgroundColor: canPlayLand
-                                ? 'rgba(6, 78, 59, 0.92)'
-                                : 'rgba(30, 58, 138, 0.92)',
+                                ? 'rgba(6, 78, 59, 0.94)'
+                                : 'rgba(30, 58, 138, 0.94)',
                               color: canPlayLand ? '#d1fae5' : '#dbeafe',
                             }}
                           >
@@ -292,30 +320,30 @@ export function HandAndZonesDock({
                     ) : (
                       <>
                         <div className="h-0.5 w-full" style={{ backgroundColor: accent }} />
-                        <div className="flex items-center justify-between gap-1 px-2 py-1 border-b" style={{ borderColor: 'rgba(255,255,255,0.06)' }}>
-                          <span className="text-[11px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                        <div className="flex items-center justify-between gap-1 px-2.5 py-1.5 border-b" style={{ borderColor: 'rgba(255,255,255,0.06)' }}>
+                          <span className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
                             {inst.card.name}
                           </span>
                           <ManaPips manaCost={inst.card.manaCost} size="xs" />
                         </div>
-                        <div className="relative h-[54px] w-full overflow-hidden bg-[#101319]">
+                        <div className="relative h-[78px] w-full overflow-hidden bg-[#101319]">
                           {artCrop ? (
                             <img src={artCrop} alt={inst.card.name} loading="lazy" className="w-full h-full object-cover" />
                           ) : (
-                            <div className="w-full h-full flex items-center justify-center px-1.5 text-center text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                            <div className="w-full h-full flex items-center justify-center px-2 text-center text-[10px]" style={{ color: 'var(--text-muted)' }}>
                               {inst.card.typeLine}
                             </div>
                           )}
                         </div>
-                        <div className="px-2 py-1 flex items-center justify-between gap-1">
+                        <div className="px-2.5 py-1.5 flex items-center justify-between gap-1">
                           {canPlayLand ? (
-                            <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold" style={{ color: 'var(--status-buff)' }}>
-                              <Sparkles className="w-2.5 h-2.5" />
-                              Play
+                            <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold" style={{ color: 'var(--status-buff)' }}>
+                              <Sparkles className="w-3 h-3" />
+                              Play Land
                             </span>
                           ) : canCast ? (
-                            <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold" style={{ color: 'var(--accent-hover)' }}>
-                              <Sparkles className="w-2.5 h-2.5" />
+                            <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold" style={{ color: 'var(--accent-hover)' }}>
+                              <Sparkles className="w-3 h-3" />
                               Cast
                             </span>
                           ) : (

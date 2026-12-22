@@ -16,7 +16,9 @@ import { HandAndZonesDock } from './HandAndZonesDock';
 import {
   inspectCastRequirements,
   isCreatureType,
+  isLandType,
   matchesBattlefieldTargetSpec,
+  STEP_LABELS,
 } from './helpers';
 import { MulliganOverlay } from './MulliganOverlay';
 import { OpponentBoardModal } from './OpponentBoardModal';
@@ -35,6 +37,7 @@ export interface GameTableViewProps {
   gameState: GameState;
   myPlayerId: string;
   isHost: boolean;
+  actionFeedback?: string | null;
   onDispatchAction: (action: GameAction) => void;
   onExitGame: () => void;
 }
@@ -44,6 +47,7 @@ export function GameTableView({
   gameState,
   myPlayerId,
   isHost,
+  actionFeedback,
   onDispatchAction,
   onExitGame,
 }: GameTableViewProps): React.JSX.Element {
@@ -97,6 +101,13 @@ export function GameTableView({
 
   // Pre-cast targeting / X-value UI draft state
   const [pendingCast, setPendingCast] = useState<PendingCastDraft | null>(null);
+  const [clickNotice, setClickNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!clickNotice) return;
+    const t = window.setTimeout(() => setClickNotice(null), 4200);
+    return () => window.clearTimeout(t);
+  }, [clickNotice]);
 
   // Read legal actions straight from the deterministic rules engine
   const legalActions = useMemo(
@@ -246,10 +257,55 @@ export function GameTableView({
     [gameState.players, gameState.zones.graveyards, myPlayerId, onDispatchAction],
   );
 
+  const explainUnplayableCard = useCallback(
+    (instance: CardInstance): string => {
+      if (gameState.pendingChoice) {
+        return 'Resolve the active prompt before playing cards.';
+      }
+      if (!legalActions.hasPriority) {
+        const prioName = gameState.players[gameState.priorityPlayerIndex]?.name ?? 'another player';
+        return `Waiting on priority from ${prioName}.`;
+      }
+      const isMain = gameState.step === 'precombat_main' || gameState.step === 'postcombat_main';
+      const isMyTurn = activePlayer?.id === myPlayerId;
+      const me = gameState.players.find((p) => p.id === myPlayerId);
+      if (isLandType(instance.card.typeLine)) {
+        if (!isMyTurn || !isMain) {
+          return `Lands can only be played during your Main Phase (currently ${STEP_LABELS[gameState.step]}). Click the phase button or press Space to advance to Main 1.`;
+        }
+        if (gameState.stack.length > 0) {
+          return 'Wait for the stack to resolve before playing a land.';
+        }
+        if ((me?.landPlaysRemaining ?? 0) <= 0) {
+          return 'You already used your land drop for this turn.';
+        }
+      }
+      const isInstantOrFlash =
+        /\binstant\b/i.test(instance.card.typeLine) ||
+        instance.card.keywords.some((k) => k.toLowerCase() === 'flash');
+      if (!isInstantOrFlash && (!isMyTurn || !isMain || gameState.stack.length > 0)) {
+        return `${instance.card.name} is sorcery-speed — advance to your Main Phase with an empty stack (currently ${STEP_LABELS[gameState.step]}).`;
+      }
+      const costText = instance.card.manaCost ? ` (${instance.card.manaCost})` : '';
+      return `Cannot cast ${instance.card.name}${costText} right now — check available mana/lands or legal targets.`;
+    },
+    [
+      activePlayer?.id,
+      gameState.pendingChoice,
+      gameState.players,
+      gameState.priorityPlayerIndex,
+      gameState.stack.length,
+      gameState.step,
+      legalActions.hasPriority,
+      myPlayerId,
+    ],
+  );
+
   const handleClickHandCard = useCallback(
     (instance: CardInstance) => {
       setPinnedCardId(instance.instanceId);
       if (playableLandSet.has(instance.instanceId)) {
+        setClickNotice(null);
         onDispatchAction({
           type: 'PLAY_LAND',
           playerId: myPlayerId,
@@ -258,20 +314,26 @@ export function GameTableView({
         return;
       }
       if (castableSpellSet.has(instance.instanceId)) {
+        setClickNotice(null);
         initiateCastSpell(instance, 'hand');
+        return;
       }
+      setClickNotice(explainUnplayableCard(instance));
     },
-    [castableSpellSet, initiateCastSpell, myPlayerId, onDispatchAction, playableLandSet],
+    [castableSpellSet, explainUnplayableCard, initiateCastSpell, myPlayerId, onDispatchAction, playableLandSet],
   );
 
   const handleClickCastCommander = useCallback(
     (instance: CardInstance) => {
       setPinnedCardId(instance.instanceId);
       if (castableSpellSet.has(instance.instanceId)) {
+        setClickNotice(null);
         initiateCastSpell(instance, 'command');
+        return;
       }
+      setClickNotice(explainUnplayableCard(instance));
     },
-    [castableSpellSet, initiateCastSpell],
+    [castableSpellSet, explainUnplayableCard, initiateCastSpell],
   );
 
   const isPlayerTargetable = useCallback(
@@ -433,7 +495,16 @@ export function GameTableView({
     setSelectedBlockerId(null);
   }, [draftBlockers, myPlayerId, onDispatchAction]);
 
-  const inspectedCardId = hoveredCardId ?? pinnedCardId;
+  const defaultInspectCardId = useMemo(() => {
+    const me = gameState.players.find((p) => p.id === myPlayerId);
+    const firstCmd = me?.commanders[0];
+    if (firstCmd && gameState.cards[firstCmd]) return firstCmd;
+    const firstHand = gameState.zones.hands[myPlayerId]?.[0];
+    if (firstHand && gameState.cards[firstHand]) return firstHand;
+    return null;
+  }, [gameState.cards, gameState.players, gameState.zones.hands, myPlayerId]);
+
+  const inspectedCardId = hoveredCardId ?? pinnedCardId ?? defaultInspectCardId;
   const perspectiveClass =
     prefs.perspective === 'tilt3d'
       ? prefs.layout === 'quad'
@@ -657,6 +728,27 @@ export function GameTableView({
             showCompactZones={prefs.layout === 'quad'}
             playableLandIds={playableLandSet}
             castableSpellIds={castableSpellSet}
+            statusHint={
+              actionFeedback || clickNotice
+                ? { tone: 'warning', text: actionFeedback ?? clickNotice ?? '' }
+                : gameState.status === 'playing' &&
+                    legalActions.hasPriority &&
+                    activePlayer?.id === myPlayerId &&
+                    (gameState.step === 'upkeep' || gameState.step === 'draw')
+                  ? {
+                      tone: 'info',
+                      text: `${STEP_LABELS[gameState.step]} step — press Space or click "${gameState.step === 'upkeep' ? 'To Draw' : 'To Main 1'}" to reach Main 1 and play cards.`,
+                    }
+                  : gameState.status === 'playing' &&
+                      legalActions.hasPriority &&
+                      (playableLandSet.size > 0 || castableSpellSet.size > 0) &&
+                      gameState.turnNumber <= 2
+                    ? {
+                        tone: 'info',
+                        text: 'Your Main Phase — click any highlighted card in your hand (or your Commander) to play it.',
+                      }
+                    : null
+            }
             onInspectHover={handleInspectHover}
             onInspectPin={setPinnedCardId}
             onClickHandCard={handleClickHandCard}

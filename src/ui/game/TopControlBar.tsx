@@ -70,6 +70,29 @@ export function TopControlBar({
   const isMyTurn = activePlayer?.id === myPlayerId;
   const isPlaying = gameState.status === 'playing';
 
+  const primaryPassLabel = (() => {
+    if (gameState.stack.length > 0) return 'Pass / Resolve';
+    if (!isMyTurn) return 'Pass Priority';
+    switch (gameState.step) {
+      case 'upkeep':
+        return 'To Draw';
+      case 'draw':
+        return 'To Main 1';
+      case 'precombat_main':
+        return 'To Combat';
+      case 'beginning_of_combat':
+        return 'To Attackers';
+      case 'declare_attackers':
+        return 'Skip Combat';
+      case 'postcombat_main':
+        return 'End Turn';
+      case 'end_step':
+        return 'Pass Turn';
+      default:
+        return 'Pass Priority';
+    }
+  })();
+
   return (
     <header
       className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b shrink-0"
@@ -233,7 +256,7 @@ export function TopControlBar({
               title="Pass Priority (Space)"
             >
               <ChevronRight className="w-3.5 h-3.5" />
-              {gameState.stack.length > 0 ? 'Pass / Resolve' : 'Pass Priority'}
+              {primaryPassLabel}
             </button>
 
             <button
