@@ -377,7 +377,7 @@ describe('GameTableView', () => {
     expect(onDispatch).toHaveBeenCalledWith({ type: 'PASS_PRIORITY', playerId: 'p1' });
   });
 
-  it('toggles Card Style (Full Card <-> Arena Art Tile), 3D Tilt <-> Flat 2D, Playmat Tint, and Animations in Display options', () => {
+  it('toggles Card Style (Full Card <-> Arena Art Tile), 3D Tilt <-> Flat 2D, Playmat Tint, and Animations inside Settings', () => {
     const state = buildPlayingState({ stack: [] });
 
     const { container } = render(
@@ -394,16 +394,20 @@ describe('GameTableView', () => {
     const root = container.firstElementChild as HTMLElement;
     expect(screen.getByTestId('table-vfx-layer')).toBeInTheDocument();
 
-    // Open Display popover
-    fireEvent.click(screen.getByRole('button', { name: /Display/i }));
+    // Visual presets and theme buttons should be tucked inside Settings (not crowding the top bar)
+    expect(screen.queryByRole('button', { name: '4-Player Full Quad' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Rustic Wood' })).not.toBeInTheDocument();
+
+    // Open Settings popover
+    fireEvent.click(screen.getByRole('button', { name: /Settings/i }));
 
     // Toggle Card Style -> Arena Art Tile (renders KeywordBadgeStrip SVG icons)
     fireEvent.click(screen.getByRole('button', { name: 'Arena Art Tile' }));
     expect(root.dataset.cardStylePref).toBe('arena');
     expect(container.querySelectorAll('[data-card-style="arena"]').length).toBeGreaterThan(0);
 
-    // Toggle Perspective -> Flat 2D
-    fireEvent.click(screen.getByRole('button', { name: 'Flat 2D' }));
+    // Toggle Perspective -> Flat Focus
+    fireEvent.click(screen.getByRole('button', { name: 'Flat Focus' }));
     expect(root.dataset.tablePerspective).toBe('flat2d');
 
     // Toggle Playmat Tint -> Pure Matte (0%)
@@ -413,9 +417,16 @@ describe('GameTableView', () => {
     // Toggle Animations -> Reduced / Off (unmounts TableVfxLayer)
     fireEvent.click(screen.getByRole('button', { name: 'Reduced / Off' }));
     expect(screen.queryByTestId('table-vfx-layer')).not.toBeInTheDocument();
+
+    // Reset Defaults restores all defaults cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Reset Defaults/i }));
+    expect(root.dataset.cardStylePref).toBe('full');
+    expect(root.dataset.tablePerspective).toBe('tilt3d');
+    expect(root.dataset.playmatTintPref).toBe('subtle');
+    expect(screen.getByTestId('table-vfx-layer')).toBeInTheDocument();
   });
 
-  it('switches cleanly across all 3 1-click tabletop presets (3D Focus, 4-Player Full Quad, 3D Tilted Quad)', () => {
+  it('switches cleanly across all 3 tabletop presets (3D Focus, 4-Player Full Quad, 3D Tilted Quad) inside Settings', () => {
     const state = buildPlayingState({ stack: [] });
 
     const { container } = render(
@@ -430,6 +441,9 @@ describe('GameTableView', () => {
     );
 
     const root = container.firstElementChild as HTMLElement;
+
+    // Open Settings popover to access the consolidated tabletop view presets
+    fireEvent.click(screen.getByRole('button', { name: /Settings/i }));
 
     // Click "4-Player Full Quad" (Option 2 — flat 2D, 4 full simultaneous rectangles)
     fireEvent.click(screen.getByRole('button', { name: '4-Player Full Quad' }));
@@ -741,7 +755,7 @@ describe('GameTableView', () => {
     expect(onExit).toHaveBeenCalledTimes(1);
   });
 
-  it('toggles the Rustic Wood Table aesthetic via TopControlBar and Display menu and persists to localStorage', () => {
+  it('toggles the Rustic Wood Table aesthetic inside Settings and persists to localStorage', () => {
     const store = new Map<string, string>();
     const fakeStorage = {
       getItem: (key: string) => store.get(key) ?? null,
@@ -777,11 +791,11 @@ describe('GameTableView', () => {
       const root = container.firstElementChild as HTMLElement;
       expect(root.getAttribute('data-table-theme')).toBe('obsidian');
 
-      // Toggle via Display popover
-      fireEvent.click(screen.getByRole('button', { name: /Display/i }));
-      const displayDialog = screen.getByRole('dialog', { name: /Tabletop Display Preferences/i });
+      // Open Settings popover
+      fireEvent.click(screen.getByRole('button', { name: /Settings/i }));
+      const settingsDialog = screen.getByRole('dialog', { name: /Visual & Tabletop Settings/i });
       fireEvent.click(
-        Array.from(displayDialog.querySelectorAll('button')).find(
+        Array.from(settingsDialog.querySelectorAll('button')).find(
           (b) => b.textContent?.trim() === 'Rustic Wood',
         )!,
       );
@@ -790,13 +804,13 @@ describe('GameTableView', () => {
       const stored = JSON.parse(fakeStorage.getItem('bh-mtg:table-display-prefs:v1') ?? '{}');
       expect(stored.tableTheme).toBe('rustic');
 
-      // Toggle back to Obsidian Matte via the 1-click TopControlBar Wood button
-      fireEvent.click(screen.getByTitle(/Switch back to Obsidian Matte/i));
+      // Switch back to Obsidian Matte inside Settings
+      fireEvent.click(
+        Array.from(settingsDialog.querySelectorAll('button')).find(
+          (b) => b.textContent?.trim() === 'Obsidian Matte',
+        )!,
+      );
       expect(root.getAttribute('data-table-theme')).toBe('obsidian');
-
-      // And toggle back to Rustic Wood via the 1-click TopControlBar Wood button
-      fireEvent.click(screen.getByTitle(/Switch to Rustic Wood Table/i));
-      expect(root.getAttribute('data-table-theme')).toBe('rustic');
     } finally {
       if (originalStorageDescriptor) {
         Object.defineProperty(window, 'localStorage', originalStorageDescriptor);
@@ -817,31 +831,31 @@ describe('GameTableView', () => {
     );
 
     const sidebar = screen.getByLabelText('Stack, Card Inspector and Game Log');
-    expect(sidebar.style.getPropertyValue('--sidebar-w')).toBe('388px');
+    expect(sidebar.style.getPropertyValue('--sidebar-w')).toBe('336px');
 
     const widthSplitter = screen.getByRole('separator', { name: /Resize sidebar width/i });
     fireEvent.mouseDown(widthSplitter, { clientX: 800, clientY: 200 });
     fireEvent.mouseMove(window, { clientX: 720, clientY: 200 });
     fireEvent.mouseUp(window);
-    expect(sidebar.style.getPropertyValue('--sidebar-w')).toBe('468px');
+    expect(sidebar.style.getPropertyValue('--sidebar-w')).toBe('416px');
 
     const logSplitter = screen.getByRole('separator', { name: /Resize game log height/i });
     const logContainer = logSplitter.nextElementSibling as HTMLElement;
-    expect(logContainer.style.height).toBe('92px');
+    expect(logContainer.style.height).toBe('180px');
 
     // Drag up to make log taller
     fireEvent.mouseDown(logSplitter, { clientX: 900, clientY: 500 });
-    fireEvent.mouseMove(window, { clientX: 900, clientY: 420 });
+    fireEvent.mouseMove(window, { clientX: 900, clientY: 470 });
     fireEvent.mouseUp(window);
-    expect(logContainer.style.height).toBe('172px');
+    expect(logContainer.style.height).toBe('210px');
 
     // Cycle log size via Expand -> Hide -> Show
     fireEvent.click(screen.getByRole('button', { name: /Expand/i }));
-    expect(logContainer.style.height).toBe('270px');
+    expect(logContainer.style.height).toBe('290px');
     fireEvent.click(screen.getByRole('button', { name: /Hide/i }));
     expect(logContainer.style.height).toBe('38px');
     fireEvent.click(screen.getByRole('button', { name: /Show/i }));
-    expect(logContainer.style.height).toBe('104px');
+    expect(logContainer.style.height).toBe('180px');
   });
 
   it('supports drag-and-drop from Hand to Battlefield to play lands and cast spells', () => {

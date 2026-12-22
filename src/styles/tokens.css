@@ -7,6 +7,7 @@
  * reskin the entire application from this file without touching rules or logic.
  */
 :root {
+  color-scheme: dark;
   /* Surface hierarchy */
   --bg-canvas: #0c0e12;
   --bg-surface: #141820;
@@ -69,5 +70,33 @@
   pre,
   kbd {
     font-family: var(--font-mono);
+  }
+
+  /* Subtle dark-themed scrollbars (zero glaring white native Windows scrollbars) */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--mtg-scrollbar-thumb, rgba(148, 163, 184, 0.24)) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--mtg-scrollbar-thumb, rgba(148, 163, 184, 0.24));
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--mtg-scrollbar-thumb-hover, rgba(148, 163, 184, 0.44));
+  }
+
+  *::-webkit-scrollbar-corner {
+    background: transparent;
   }
 }

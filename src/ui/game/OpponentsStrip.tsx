@@ -25,6 +25,8 @@ import {
 } from './dragTypes';
 import {
   formatEliminationReason,
+  getCardArtUrl,
+  getCardFullImageUrl,
   getCommanderPlaymatStyle,
   getDedicatedZoneCategory,
   isBasicLandType,
@@ -254,27 +256,28 @@ export function OpponentsStrip({
         ...c,
         damage: opp.commanderDamageTaken[c.instanceId] ?? 0,
       }))
+      .filter((c) => c.damage > 0)
       .sort((a, b) => b.damage - a.damage);
 
     const incomingAttackersOnOpp = gameState.combat.active
       ? gameState.combat.attackers.filter((a) => a.defendingPlayerId === opp.id).length
       : 0;
 
-    let borderColor = 'rgba(255, 255, 255, 0.08)';
+    let borderColor = 'var(--border-subtle)';
     let boxShadow: string | undefined;
     if (targeted) {
       borderColor = 'var(--status-warning)';
       boxShadow = '0 0 0 2px rgba(251, 191, 36, 0.36)';
     } else if (targetable) {
       borderColor = 'var(--accent-hover)';
-      boxShadow = '0 0 0 2px rgba(96, 165, 250, 0.36)';
+      boxShadow = '0 0 0 2px var(--mtg-accent-border, rgba(96, 165, 250, 0.36))';
     } else if (isSelectedDefender) {
       borderColor = 'var(--status-damage)';
       boxShadow = '0 0 0 2px rgba(248, 113, 113, 0.36)';
     } else if (isFocused) {
-      borderColor = 'rgba(96, 165, 250, 0.55)';
+      borderColor = 'var(--border-strong)';
     } else if (isActive) {
-      borderColor = 'rgba(59, 130, 246, 0.45)';
+      borderColor = 'var(--mtg-active-seat-border, rgba(59, 130, 246, 0.45))';
     }
 
     const playmatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint, tableTheme);
@@ -383,7 +386,9 @@ export function OpponentsStrip({
           className="flex items-center justify-between gap-1.5 px-2 py-1.5 border-b cursor-pointer"
           style={{
             borderColor: 'var(--border-subtle)',
-            backgroundColor: isActive ? 'rgba(59, 130, 246, 0.14)' : 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.65))',
+            backgroundColor: isActive
+              ? 'var(--mtg-active-seat-bg, rgba(59, 130, 246, 0.14))'
+              : 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.65))',
           }}
           onClick={handleHeaderAction}
         >
@@ -489,7 +494,7 @@ export function OpponentsStrip({
 
             <span
               className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold"
-              style={{ backgroundColor: 'rgba(11, 13, 17, 0.65)', color: 'var(--text-secondary)' }}
+              style={{ backgroundColor: 'var(--mtg-hud-chip-bg, rgba(11, 13, 17, 0.65))', color: 'var(--text-secondary)' }}
               title="Board Power"
             >
               <Swords className="w-2.5 h-2.5" style={{ color: 'var(--status-warning)' }} />
@@ -749,11 +754,12 @@ export function OpponentsStrip({
             data-testid="opponent-hover-focus"
             onMouseEnter={handleFocusPanelEnter}
             onMouseLeave={handleCorridorPointerLeave}
-            className="mtg-opponent-focus-panel absolute left-3 right-3 top-full mt-1 z-30 rounded-[var(--radius-lg)] border shadow-2xl overflow-hidden"
+            className="mtg-opponent-focus-panel absolute left-3 right-3 top-full mt-1 z-40 rounded-[var(--radius-lg)] border shadow-2xl overflow-hidden backdrop-blur-md"
             style={{
-              ...focusPlaymatStyle,
-              borderColor: 'rgba(96, 165, 250, 0.45)',
-              boxShadow: '0 24px 48px rgba(0, 0, 0, 0.82)',
+              backgroundColor: 'var(--mtg-focus-panel-bg, rgba(13, 16, 23, 0.97))',
+              backgroundImage: focusPlaymatStyle.backgroundImage,
+              borderColor: 'var(--border-strong)',
+              boxShadow: '0 24px 52px rgba(0, 0, 0, 0.86)',
             }}
           >
             {/* Header */}
@@ -857,12 +863,13 @@ export function OpponentsStrip({
                     <span className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--status-warning)' }}>
                       <Crown className="w-3 h-3" /> Command Zone
                     </span>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-2">
                       {opp.commanders.map((cmdId) => {
                         const cmd = gameState.cards[cmdId];
                         if (!cmd) return null;
                         const inCmd = cmdZoneIds.includes(cmdId);
                         const tax = opp.commanderTax[cmdId] ?? 0;
+                        const thumbUrl = getCardFullImageUrl(cmd.card) ?? getCardArtUrl(cmd.card);
                         return (
                           <button
                             key={cmdId}
@@ -870,17 +877,30 @@ export function OpponentsStrip({
                             onClick={() => onInspectPin(cmdId)}
                             onMouseEnter={() => onInspectHover(cmdId)}
                             onMouseLeave={() => onInspectHover(null)}
-                            className="rounded px-2 py-1 text-[11px] border cursor-pointer"
+                            className="inline-flex items-center gap-2 rounded-[var(--radius-sm)] p-1.5 pr-2.5 text-left border cursor-pointer transition-colors hover:brightness-110"
                             style={{
-                              backgroundColor: 'rgba(17, 20, 27, 0.85)',
-                              borderColor: inCmd ? 'rgba(251, 191, 36, 0.45)' : 'rgba(255,255,255,0.1)',
+                              backgroundColor: 'var(--bg-elevated)',
+                              borderColor: inCmd ? 'rgba(251, 191, 36, 0.45)' : 'var(--border-subtle)',
                               color: 'var(--text-primary)',
                             }}
                           >
-                            {cmd.card.name}{' '}
-                            <span className="font-mono text-[10px]" style={{ color: 'var(--status-warning)' }}>
-                              (Tax +{tax})
-                            </span>
+                            {thumbUrl && (
+                              <img
+                                src={thumbUrl}
+                                alt={cmd.card.name}
+                                draggable={false}
+                                className="w-10 h-14 rounded-[4px] object-cover shrink-0 border"
+                                style={{ borderColor: 'var(--border-subtle)' }}
+                              />
+                            )}
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="text-[11px] font-semibold leading-tight truncate max-w-[160px]">
+                                {cmd.card.name}
+                              </div>
+                              <div className="text-[10px] font-mono" style={{ color: 'var(--status-warning)' }}>
+                                {inCmd ? `Command Zone · Tax +${tax}` : `In ${cmd.zone} · Tax +${tax}`}
+                              </div>
+                            </div>
                           </button>
                         );
                       })}

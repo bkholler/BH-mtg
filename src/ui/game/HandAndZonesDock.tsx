@@ -15,7 +15,6 @@ import {
   type CardDragPayload,
 } from './dragTypes';
 import {
-  AutomationBadge,
   getCardAccentColor,
   getCardArtUrl,
   getCardFullImageUrl,
@@ -211,21 +210,21 @@ export function HandAndZonesDock({
         </div>
       </div>
 
-      {/* Inline Contextual Guidance / Playable Hint Strip */}
+      {/* Floating Non-Reflowing Contextual Guidance / Feedback Pill */}
       {statusHint && (
         <div
           role="status"
-          className="px-3 py-1 text-xs font-medium flex items-center justify-between gap-2 border-b"
+          className="pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 z-30 max-w-[92%] rounded-full px-3.5 py-1 text-[11px] font-medium border shadow-lg backdrop-blur-md whitespace-nowrap truncate"
           style={
             statusHint.tone === 'warning'
               ? {
-                  backgroundColor: 'rgba(251, 191, 36, 0.12)',
-                  borderColor: 'rgba(251, 191, 36, 0.3)',
+                  backgroundColor: 'rgba(38, 26, 10, 0.94)',
+                  borderColor: 'rgba(251, 191, 36, 0.5)',
                   color: '#fde68a',
                 }
               : {
-                  backgroundColor: 'rgba(52, 211, 153, 0.1)',
-                  borderColor: 'rgba(52, 211, 153, 0.25)',
+                  backgroundColor: 'rgba(10, 32, 24, 0.94)',
+                  borderColor: 'rgba(52, 211, 153, 0.45)',
                   color: '#a7f3d0',
                 }
           }
@@ -234,20 +233,24 @@ export function HandAndZonesDock({
         </div>
       )}
 
-      {/* Crisp 2D Slightly Fanned Physical Hand (Large, Readable Cards) */}
-      <div className="px-4 pt-3 pb-2 overflow-x-auto overflow-y-visible">
+      {/* Crisp 2D Slightly Fanned Physical Hand (Avoids overflow-x:auto spec trap for ≤9 cards so hover lift never clips!) */}
+      <div
+        className={`px-4 pt-2.5 pb-2.5 ${
+          handIds.length > 9 ? 'overflow-x-auto' : 'overflow-visible'
+        }`}
+      >
         {handIds.length === 0 ? (
           <div
-            className="h-[132px] rounded-[var(--radius-md)] border border-dashed flex items-center justify-center text-xs"
+            className="h-[120px] rounded-[var(--radius-md)] border border-dashed flex items-center justify-center text-xs"
             style={{
-              borderColor: 'rgba(255,255,255,0.08)',
+              borderColor: 'var(--border-subtle)',
               color: 'var(--text-muted)',
             }}
           >
             Your hand is empty
           </div>
         ) : (
-          <div className="flex items-end justify-center min-w-max pt-2 pb-1">
+          <div className="flex items-end justify-center min-w-max pt-1 pb-0.5">
             {handIds.map((instanceId, idx) => {
               const inst = gameState.cards[instanceId];
               if (!inst) return null;
@@ -256,15 +259,22 @@ export function HandAndZonesDock({
               const fullImg = getCardFullImageUrl(inst.card);
               const artCrop = getCardArtUrl(inst.card);
               const accent = getCardAccentColor(inst.card);
+              const shortType =
+                inst.card.power !== undefined && inst.card.toughness !== undefined
+                  ? `${inst.card.power}/${inst.card.toughness}`
+                  : (inst.card.typeLine.split('—')[0] ?? inst.card.typeLine)
+                      .replace(/\b(Basic|Legendary|Snow)\b/gi, '')
+                      .trim();
 
-              // Subtle fan geometry (-4deg to +4deg, slight arc)
+              // Subtle fan geometry (-3deg to +3deg, slight arc keeping outer corners cleanly inside viewport)
               const count = handIds.length;
               const mid = (count - 1) / 2;
               const offset = count > 1 ? (idx - mid) / Math.max(mid, 1) : 0;
-              const angle = count > 2 ? offset * Math.min(4.0, count * 0.55) : 0;
-              const dropY = count > 2 ? Math.abs(offset) * 5 : 0;
+              const angle = count > 2 ? offset * Math.min(3.0, count * 0.45) : 0;
+              const dropY = count > 2 ? Math.abs(offset) * 2.5 : 0;
               const liftY = canPlayLand || canCast ? -6 : 0;
-              const overlapClass = idx === 0 ? '' : count > 7 ? '-ml-5' : count > 5 ? '-ml-3' : 'ml-2';
+              const overlapClass =
+                idx === 0 ? '' : count > 8 ? '-ml-7' : count > 6 ? '-ml-4' : count > 4 ? '-ml-1.5' : 'ml-2';
 
               return (
                 <div key={instanceId} className={`mtg-hand-slot ${overlapClass}`}>
@@ -290,8 +300,8 @@ export function HandAndZonesDock({
                     onMouseLeave={() => onInspectHover(null)}
                     className={`relative shrink-0 rounded-[8px] border text-left overflow-hidden mtg-hand-card cursor-grab active:cursor-grabbing focus:outline-none ${
                       cardStyle === 'full'
-                        ? 'w-[126px] sm:w-[138px] xl:w-[152px] aspect-[5/7]'
-                        : 'w-[156px] xl:w-[172px] flex flex-col'
+                        ? 'w-[112px] sm:w-[122px] xl:w-[132px] aspect-[5/7]'
+                        : 'w-[144px] xl:w-[158px] flex flex-col'
                     } ${
                       canPlayLand
                         ? 'mtg-hand-playable-land'
@@ -352,11 +362,11 @@ export function HandAndZonesDock({
                     ) : (
                       <>
                         <div className="h-0.5 w-full" style={{ backgroundColor: accent }} />
-                        <div className="flex items-center justify-between gap-1 px-2.5 py-1.5 border-b" style={{ borderColor: 'rgba(255,255,255,0.06)' }}>
-                          <span className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
+                        <div className="flex items-center justify-between gap-1.5 px-2 py-1.5 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                          <span className="text-[11px] font-semibold truncate min-w-0" style={{ color: 'var(--text-primary)' }}>
                             {inst.card.name}
                           </span>
-                          <ManaPips manaCost={inst.card.manaCost} size="xs" />
+                          <ManaPips manaCost={inst.card.manaCost} size="xs" nowrap />
                         </div>
                         <div className="relative h-[78px] w-full overflow-hidden bg-[#101319]">
                           {artCrop ? (
@@ -367,23 +377,22 @@ export function HandAndZonesDock({
                             </div>
                           )}
                         </div>
-                        <div className="px-2.5 py-1.5 flex items-center justify-between gap-1">
+                        <div className="px-2 py-1 flex items-center justify-between gap-1">
                           {canPlayLand ? (
-                            <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold" style={{ color: 'var(--status-buff)' }}>
+                            <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold" style={{ color: 'var(--status-buff)' }}>
                               <Sparkles className="w-3 h-3" />
                               Play Land
                             </span>
                           ) : canCast ? (
-                            <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold" style={{ color: 'var(--accent-hover)' }}>
+                            <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold" style={{ color: 'var(--accent-hover)' }}>
                               <Sparkles className="w-3 h-3" />
                               Cast
                             </span>
                           ) : (
-                            <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                              Inspect
+                            <span className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                              {shortType || 'Card'}
                             </span>
                           )}
-                          <AutomationBadge tier={inst.automationTier} compact />
                         </div>
                       </>
                     )}

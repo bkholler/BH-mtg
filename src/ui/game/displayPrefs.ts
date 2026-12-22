@@ -47,6 +47,7 @@ export function getPresetPatch(preset: TableViewPreset): Partial<TableDisplayPre
 }
 
 const STORAGE_KEY = 'bh-mtg:table-display-prefs:v1';
+const PREFS_SYNC_EVENT = 'bh-mtg:display-prefs-changed';
 
 function readStoredPrefs(): TableDisplayPrefs {
   try {
@@ -92,15 +93,43 @@ export function useTableDisplayPrefs(): {
     writeStoredPrefs(prefs);
   }, [prefs]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleSync = (e: Event) => {
+      const detail = (e as CustomEvent<TableDisplayPrefs>).detail;
+      if (detail) {
+        setPrefs(detail);
+      }
+    };
+    window.addEventListener(PREFS_SYNC_EVENT, handleSync);
+    return () => window.removeEventListener(PREFS_SYNC_EVENT, handleSync);
+  }, []);
+
+  const broadcast = (next: TableDisplayPrefs) => {
+    writeStoredPrefs(next);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(PREFS_SYNC_EVENT, { detail: next }));
+    }
+  };
+
   const updatePrefs = useCallback((patch: Partial<TableDisplayPrefs>) => {
-    setPrefs((prev) => ({ ...prev, ...patch }));
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      broadcast(next);
+      return next;
+    });
   }, []);
 
   const applyPreset = useCallback((preset: TableViewPreset) => {
-    setPrefs((prev) => ({ ...prev, ...getPresetPatch(preset) }));
+    setPrefs((prev) => {
+      const next = { ...prev, ...getPresetPatch(preset) };
+      broadcast(next);
+      return next;
+    });
   }, []);
 
   const resetPrefs = useCallback(() => {
+    broadcast(DEFAULT_DISPLAY_PREFS);
     setPrefs(DEFAULT_DISPLAY_PREFS);
   }, []);
 

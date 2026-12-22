@@ -53,9 +53,9 @@ interface SidebarLayoutSizes {
 }
 
 const DEFAULT_SIDEBAR_SIZES: SidebarLayoutSizes = {
-  sidebarWidth: 388,
+  sidebarWidth: 336,
   stackHeight: 152,
-  logHeight: 92,
+  logHeight: 180,
 };
 
 function clamp(value: number, min: number, max: number): number {
@@ -181,7 +181,7 @@ export function RightSidebar({
   const cycleLogHeight = () => {
     updateSizes((prev) => ({
       ...prev,
-      logHeight: prev.logHeight <= 44 ? 104 : prev.logHeight < 220 ? 270 : 38,
+      logHeight: prev.logHeight <= 44 ? 180 : prev.logHeight < 220 ? 290 : 38,
     }));
   };
 
@@ -360,9 +360,9 @@ export function RightSidebar({
                           style={
                             isTop
                               ? {
-                                  backgroundColor: 'rgba(59, 130, 246, 0.22)',
+                                  backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.22))',
                                   color: 'var(--accent-hover)',
-                                  border: '1px solid rgba(59, 130, 246, 0.4)',
+                                  border: '1px solid var(--mtg-accent-border, rgba(59, 130, 246, 0.4))',
                                 }
                               : {
                                   backgroundColor: 'rgba(255, 255, 255, 0.06)',
@@ -510,9 +510,11 @@ export function RightSidebar({
               onClick={() => onTogglePin(isPinned ? null : inspectedInstance.instanceId)}
               className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
               style={{
-                backgroundColor: isPinned ? 'rgba(59, 130, 246, 0.16)' : 'var(--bg-surface)',
+                backgroundColor: isPinned
+                  ? 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))'
+                  : 'var(--bg-surface)',
                 color: isPinned ? 'var(--accent-hover)' : 'var(--text-muted)',
-                border: '1px solid var(--border-subtle)',
+                border: `1px solid ${isPinned ? 'var(--mtg-accent-border, var(--border-subtle))' : 'var(--border-subtle)'}`,
               }}
               title={isPinned ? 'Unpin card' : 'Pin card'}
             >
@@ -522,14 +524,14 @@ export function RightSidebar({
           )}
         </div>
 
-        <div className="flex-1 min-h-0 p-3 overflow-y-auto">
+        <div className="flex-1 min-h-0 p-2.5 overflow-y-auto">
           {!inspectedInstance ? (
-            <div className="text-center py-10 text-xs" style={{ color: 'var(--text-muted)' }}>
+            <div className="text-center py-8 text-xs" style={{ color: 'var(--text-muted)' }}>
               Hover or click any card on the table, hand, or stack to inspect full Scryfall art &amp; Oracle text.
             </div>
           ) : (
-            <div className="space-y-3">
-              {/* Large, Crystal-Clear Full Scryfall Card Preview (scales up cleanly as sidebar widens) */}
+            <div className="space-y-2.5">
+              {/* Crisp Full Scryfall Card Preview (sized cleanly to fit alongside Oracle text & readable log) */}
               {(() => {
                 const fullImg = getCardFullImageUrl(
                   inspectedInstance.card,
@@ -541,8 +543,8 @@ export function RightSidebar({
                       src={fullImg}
                       alt={inspectedInstance.card.name}
                       draggable={false}
-                      className="w-full max-w-[310px] rounded-[10px] border shadow-xl object-contain"
-                      style={{ borderColor: 'rgba(255, 255, 255, 0.14)' }}
+                      className="w-full max-w-[236px] rounded-[9px] border shadow-xl object-contain"
+                      style={{ borderColor: 'var(--border-subtle)' }}
                     />
                   </div>
                 ) : null;
@@ -606,9 +608,9 @@ export function RightSidebar({
                 <KeywordBadgeStrip keywords={inspectedKeywords} />
               )}
 
-              {/* Readable Oracle Text */}
+              {/* Compact Always-Visible Oracle Text */}
               <div
-                className="rounded-[var(--radius-sm)] p-2.5 text-xs leading-relaxed border"
+                className="rounded-[var(--radius-sm)] p-2 text-[11px] leading-snug border"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   borderColor: 'var(--border-subtle)',
@@ -746,7 +748,7 @@ export function RightSidebar({
         {/* Table Chat Form */}
         <form
           onSubmit={handleSendChat}
-          className="flex items-center gap-1.5 p-2 border-t shrink-0"
+          className="flex items-center gap-1.5 px-2 py-1.5 border-t shrink-0"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
@@ -757,7 +759,7 @@ export function RightSidebar({
             value={chatInput}
             onChange={(e) => setChatInput(e.target.value)}
             placeholder="Table chat..."
-            className="flex-1 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-xs outline-none"
+            className="flex-1 rounded-[var(--radius-sm)] px-2 py-1 text-xs outline-none"
             style={{
               backgroundColor: 'var(--bg-canvas)',
               color: 'var(--text-primary)',
@@ -767,7 +769,7 @@ export function RightSidebar({
           <button
             type="submit"
             disabled={!chatInput.trim()}
-            className="inline-flex items-center justify-center rounded-[var(--radius-sm)] p-1.5 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+            className="inline-flex items-center justify-center rounded-[var(--radius-sm)] p-1 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
             style={{
               backgroundColor: 'var(--accent-primary)',
               color: '#fff',

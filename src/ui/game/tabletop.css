@@ -12,12 +12,24 @@
   --mtg-dock-bg: #10131a;
   --mtg-popover-bg: #151922;
   --mtg-splitter-bg: #12151e;
-  --mtg-seat-header-bg: rgba(17, 20, 27, 0.68);
-  --mtg-focus-header-bg: rgba(14, 17, 24, 0.94);
+  --mtg-seat-header-bg: rgba(17, 20, 27, 0.72);
+  --mtg-focus-header-bg: rgba(14, 17, 24, 0.96);
+  --mtg-focus-panel-bg: rgba(13, 16, 23, 0.97);
   --mtg-card-bg: #141821;
   --mtg-chrome-border: rgba(255, 255, 255, 0.08);
   --mtg-tray-bg: rgba(16, 19, 25, 0.56);
   --mtg-tray-border: rgba(255, 255, 255, 0.06);
+  --mtg-accent-soft-bg: rgba(59, 130, 246, 0.16);
+  --mtg-accent-border: rgba(59, 130, 246, 0.48);
+  --mtg-active-seat-bg: rgba(59, 130, 246, 0.14);
+  --mtg-active-seat-border: rgba(59, 130, 246, 0.52);
+  --mtg-phase-chip-bg: rgba(28, 34, 45, 0.72);
+  --mtg-hud-chip-bg: rgba(11, 13, 17, 0.65);
+  --mtg-library-bg: linear-gradient(145deg, #1b2230 0%, #10141c 100%);
+  --mtg-graveyard-bg: #131720;
+  --mtg-clash-hub-bg: rgba(17, 20, 27, 0.92);
+  --mtg-scrollbar-thumb: rgba(148, 163, 184, 0.24);
+  --mtg-scrollbar-thumb-hover: rgba(148, 163, 184, 0.44);
   background-color: #0b0d11;
   background-image:
     radial-gradient(circle at 50% 42%, rgba(255, 255, 255, 0.025) 0%, transparent 62%),
@@ -25,73 +37,80 @@
 }
 
 /*
- * Rustic Wooden Table Aesthetic (Warm Dark Walnut Planks, Stitched Leather Trays & Antique Brass Trim)
- * Overrides semantic tokens locally on the GameTableView root so every panel harmonizes cleanly.
+ * Rustic Wooden Table Aesthetic (Warm Dark Walnut Planks, Organic Wood Grain, Recessed Leather & Antique Brass)
+ * Overrides semantic tokens locally on the GameTableView root so every panel harmonizes with zero blue/slate leaks.
  */
 .mtg-table-canvas[data-table-theme='rustic'] {
-  --bg-canvas: #1a110b;
-  --bg-surface: #23170f;
-  --bg-elevated: #2e1f15;
+  --bg-canvas: #19100a;
+  --bg-surface: #22160e;
+  --bg-elevated: #2d1e13;
   --border-subtle: rgba(217, 170, 99, 0.22);
-  --border-strong: rgba(230, 184, 112, 0.42);
+  --border-strong: rgba(232, 188, 118, 0.46);
   --text-primary: #f5ebd9;
   --text-secondary: #cfbc9e;
-  --text-muted: #9f8a6e;
+  --text-muted: #a18b6e;
   --accent-primary: #c0772c;
-  --accent-hover: #e5a352;
+  --accent-hover: #e8aa5b;
   --status-buff: #65c98a;
   --status-warning: #f1ba52;
 
-  --mtg-chrome-bg: #1c120b;
-  --mtg-chrome-subbar-bg: #271a11;
-  --mtg-dock-bg: #1e130c;
-  --mtg-popover-bg: #261910;
-  --mtg-splitter-bg: #21150d;
-  --mtg-seat-header-bg: rgba(28, 18, 11, 0.8);
-  --mtg-focus-header-bg: rgba(24, 15, 9, 0.96);
+  --mtg-chrome-bg: #1b110a;
+  --mtg-chrome-subbar-bg: #261910;
+  --mtg-dock-bg: #1d120b;
+  --mtg-popover-bg: #24170e;
+  --mtg-splitter-bg: #20140c;
+  --mtg-seat-header-bg: rgba(26, 16, 10, 0.78);
+  --mtg-focus-header-bg: rgba(22, 13, 8, 0.98);
+  --mtg-focus-panel-bg: rgba(25, 15, 9, 0.97);
   --mtg-card-bg: #24170f;
   --mtg-chrome-border: rgba(217, 170, 99, 0.24);
-  --mtg-tray-bg: rgba(24, 15, 9, 0.62);
-  --mtg-tray-border: rgba(217, 170, 99, 0.24);
+  --mtg-tray-bg: rgba(20, 12, 7, 0.34);
+  --mtg-tray-border: rgba(217, 170, 99, 0.26);
+  --mtg-accent-soft-bg: rgba(192, 119, 44, 0.2);
+  --mtg-accent-border: rgba(229, 163, 82, 0.55);
+  --mtg-active-seat-bg: rgba(192, 119, 44, 0.22);
+  --mtg-active-seat-border: rgba(232, 176, 98, 0.62);
+  --mtg-phase-chip-bg: rgba(45, 29, 18, 0.78);
+  --mtg-hud-chip-bg: rgba(20, 12, 7, 0.65);
+  --mtg-library-bg: linear-gradient(145deg, #3c2516 0%, #22140b 100%);
+  --mtg-graveyard-bg: #23160e;
+  --mtg-clash-hub-bg: rgba(27, 17, 10, 0.92);
+  --mtg-scrollbar-thumb: rgba(217, 170, 99, 0.26);
+  --mtg-scrollbar-thumb-hover: rgba(232, 188, 118, 0.48);
 
-  background-color: #2d1c11;
+  background-color: #311d11;
   background-image:
-    /* Warm overhead tavern lamp glow & soft table-edge vignette */
-    radial-gradient(ellipse at 50% 40%, rgba(246, 194, 116, 0.16) 0%, rgba(196, 128, 58, 0.05) 48%, rgba(12, 7, 3, 0.52) 100%),
-    /* Horizontal wooden plank joinery grooves & bevel highlights */
+    /* Warm overhead tavern lamp pool + subtle vignette */
+    radial-gradient(ellipse at 48% 42%, rgba(252, 204, 132, 0.2) 0%, rgba(196, 124, 54, 0.08) 46%, rgba(14, 8, 4, 0.56) 100%),
+    /* Organic brushed walnut grain noise (SVG feTurbulence, low alpha to preserve card figure-ground contrast) */
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='420' height='240'%3E%3Cfilter id='w'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.012 0.14' numOctaves='3' seed='7'/%3E%3CfeColorMatrix type='matrix' values='0.35 0 0 0 0.16 0 0.20 0 0 0.08 0 0 0.08 0 0.03 0 0 0 0.26 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23w)'/%3E%3C/svg%3E"),
+    /* Hand-joined walnut plank bevel seams */
     repeating-linear-gradient(
       180deg,
-      rgba(10, 5, 2, 0.56) 0px,
-      rgba(10, 5, 2, 0.56) 2px,
-      rgba(229, 174, 102, 0.08) 2px,
-      rgba(229, 174, 102, 0.08) 3px,
-      transparent 3px,
-      transparent 138px
+      rgba(12, 6, 2, 0.52) 0px,
+      rgba(12, 6, 2, 0.52) 1.5px,
+      rgba(244, 194, 124, 0.11) 1.5px,
+      rgba(244, 194, 124, 0.11) 2.5px,
+      transparent 2.5px,
+      transparent 148px
     ),
-    /* Organic walnut wood-grain streaks */
+    /* Soft longitudinal timber figure */
     repeating-linear-gradient(
-      178.5deg,
-      rgba(94, 56, 28, 0.22) 0px,
-      rgba(52, 30, 15, 0.12) 4px,
-      rgba(116, 70, 34, 0.14) 9px,
-      rgba(34, 19, 10, 0.22) 15px,
-      rgba(76, 44, 21, 0.16) 22px
+      179deg,
+      rgba(116, 68, 33, 0.16) 0px,
+      rgba(56, 32, 15, 0.1) 6px,
+      rgba(134, 82, 40, 0.12) 13px,
+      rgba(38, 21, 10, 0.14) 21px,
+      rgba(90, 52, 24, 0.12) 30px
     ),
-    /* Subtle cross-grain knots / timber variation */
-    repeating-linear-gradient(
-      90deg,
-      rgba(255, 206, 140, 0.02) 0px,
-      rgba(16, 9, 4, 0.06) 90px,
-      rgba(222, 160, 90, 0.03) 210px,
-      rgba(18, 10, 5, 0.05) 340px
-    ),
-    linear-gradient(180deg, #3c2516 0%, #2c1b10 46%, #22140b 100%);
+    linear-gradient(180deg, #432917 0%, #341f12 46%, #25150b 100%);
+  background-size: auto, 420px 240px, auto, auto, auto;
 }
 
 /* Responsive desktop resizable right sidebar width */
 @media (min-width: 1024px) {
   .mtg-right-sidebar {
-    width: var(--sidebar-w, 388px);
+    width: var(--sidebar-w, 336px);
   }
 }
 
@@ -158,29 +177,29 @@
   inset: 0;
 }
 
-/* Perspective wrappers: 3D Focus (~14deg), 3D Tilted Quad (~11deg), Flat 2D (0deg) */
+/* Perspective wrappers: refined subtle 3D Focus (~9deg), 3D Tilted Quad (~7deg), Flat 2D (0deg) */
 .mtg-perspective-3d-focus {
-  perspective: 1450px;
+  perspective: 1650px;
   perspective-origin: 50% 42%;
 }
 
 .mtg-perspective-3d-quad {
-  perspective: 1550px;
+  perspective: 1750px;
   perspective-origin: 50% 46%;
 }
 
 .mtg-board-plane {
   transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
-  transform-origin: center 56%;
+  transform-origin: center 58%;
 }
 
 .mtg-perspective-3d-focus .mtg-board-plane {
-  transform: rotateX(14deg);
+  transform: rotateX(9deg);
   transform-style: preserve-3d;
 }
 
 .mtg-perspective-3d-quad .mtg-board-plane {
-  transform: rotateX(11deg);
+  transform: rotateX(7deg);
   transform-style: preserve-3d;
 }
 
@@ -282,7 +301,7 @@
 
 .mtg-hand-slot:hover .mtg-hand-card,
 .mtg-hand-slot:focus-within .mtg-hand-card {
-  transform: translateY(-28px) rotate(0deg) scale(1.22) !important;
+  transform: translateY(-24px) rotate(0deg) scale(1.22) !important;
   box-shadow: 0 22px 42px rgba(0, 0, 0, 0.85);
 }
 

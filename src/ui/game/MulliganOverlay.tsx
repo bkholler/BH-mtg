@@ -160,16 +160,16 @@ export function MulliganOverlay({
                     setInspectedId(instanceId);
                   }}
                   onMouseEnter={() => setInspectedId(instanceId)}
-                  className="group relative flex flex-col rounded-[var(--radius-md)] border overflow-hidden text-left transition-all cursor-pointer"
+                  className="group relative flex flex-col rounded-[10px] border overflow-hidden text-left transition-all duration-150 cursor-pointer hover:-translate-y-1.5"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
                     borderColor: isSelectedBottom
                       ? 'var(--status-warning)'
                       : 'var(--border-subtle)',
                     boxShadow: isSelectedBottom
-                      ? '0 0 0 2px rgba(251, 191, 36, 0.45)'
-                      : undefined,
-                    transform: isSelectedBottom ? 'translateY(-4px)' : undefined,
+                      ? '0 0 0 2px rgba(251, 191, 36, 0.5), 0 12px 24px rgba(0, 0, 0, 0.65)'
+                      : '0 8px 20px rgba(0, 0, 0, 0.55)',
+                    transform: isSelectedBottom ? 'translateY(-6px)' : undefined,
                   }}
                 >
                   {imgUrl ? (
@@ -177,6 +177,7 @@ export function MulliganOverlay({
                       <img
                         src={imgUrl}
                         alt={inst.card.name}
+                        draggable={false}
                         className={`w-full h-full object-cover ${isSelectedBottom ? 'opacity-65' : ''}`}
                       />
                     </div>
@@ -208,18 +209,6 @@ export function MulliganOverlay({
                       Bottom #{selectedBottomIds.indexOf(instanceId) + 1}
                     </div>
                   )}
-
-                  <div
-                    className="px-2 py-1.5 border-t"
-                    style={{ borderColor: 'var(--border-subtle)' }}
-                  >
-                    <div className="text-[11px] font-medium truncate" style={{ color: 'var(--text-primary)' }}>
-                      {inst.card.name}
-                    </div>
-                    <div className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
-                      {inst.card.typeLine}
-                    </div>
-                  </div>
                 </button>
               );
             })}
@@ -273,14 +262,30 @@ export function MulliganOverlay({
             borderColor: 'var(--border-subtle)',
           }}
         >
-          <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-            Command Zone:{' '}
-            <strong style={{ color: 'var(--text-primary)' }}>
-              {myPlayer.commanders
-                .map((id) => gameState.cards[id]?.card.name)
-                .filter(Boolean)
-                .join(' & ') || 'None'}
-            </strong>
+          <div className="flex items-center gap-2.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
+            {myPlayer.commanders.map((cmdId) => {
+              const cmd = gameState.cards[cmdId];
+              const thumb = cmd ? getCardFullImageUrl(cmd.card) : undefined;
+              return thumb ? (
+                <img
+                  key={cmdId}
+                  src={thumb}
+                  alt={cmd?.card.name ?? 'Commander'}
+                  draggable={false}
+                  className="w-7 h-10 rounded-[3px] object-cover border shrink-0 shadow"
+                  style={{ borderColor: 'rgba(251, 191, 36, 0.45)' }}
+                />
+              ) : null;
+            })}
+            <div>
+              Command Zone:{' '}
+              <strong style={{ color: 'var(--text-primary)' }}>
+                {myPlayer.commanders
+                  .map((id) => gameState.cards[id]?.card.name)
+                  .filter(Boolean)
+                  .join(' & ') || 'None'}
+              </strong>
+            </div>
           </div>
 
           {!myPlayer.hasKeptHand && (

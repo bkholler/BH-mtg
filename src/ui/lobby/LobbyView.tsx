@@ -700,10 +700,11 @@ export function LobbyView({
               type="button"
               disabled={quickLaunching !== null || !selectedQuickDeck}
               onClick={() => void handleQuickSolo()}
-              className="px-4 py-2 text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+              className="px-4 py-2 text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50 border transition-colors hover:brightness-110"
               style={{
-                backgroundColor: 'var(--status-success)',
-                color: '#07140c',
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--text-primary)',
+                borderColor: 'rgba(52, 211, 153, 0.45)',
                 borderRadius: 'var(--radius-md)',
               }}
             >
@@ -1048,19 +1049,33 @@ export function LobbyView({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      disabled={joiningRoom || room.status !== 'lobby'}
-                      onClick={() => void handleJoinExisting(room.code)}
-                      className="px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
-                      style={{
-                        backgroundColor: 'var(--accent-primary)',
-                        color: '#ffffff',
-                        borderRadius: 'var(--radius-sm)',
-                      }}
-                    >
-                      {room.status === 'lobby' ? 'Join' : 'In Game'}
-                    </button>
+                    {room.status === 'lobby' ? (
+                      <button
+                        type="button"
+                        disabled={joiningRoom}
+                        onClick={() => void handleJoinExisting(room.code)}
+                        className="px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                        style={{
+                          backgroundColor: 'var(--accent-primary)',
+                          color: '#ffffff',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      >
+                        Join
+                      </button>
+                    ) : (
+                      <span
+                        className="px-2.5 py-1 text-[11px] font-medium border shrink-0 select-none"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-muted)',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      >
+                        In Progress
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>

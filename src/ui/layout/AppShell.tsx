@@ -1,6 +1,8 @@
 import type { ReactNode } from 'react';
 import { BarChart3, Layers, LogOut, Play, Shield, Swords, Terminal } from 'lucide-react';
 import type { GameRoom, UserProfile } from '@/types';
+import { useTableDisplayPrefs } from '@/ui/game/displayPrefs';
+import { TableSettingsPopover } from '@/ui/game/TableSettingsPopover';
 
 export type AppTab = 'lobby' | 'decks' | 'stats';
 
@@ -31,6 +33,8 @@ export function AppShell({
   onSignOut,
   children,
 }: AppShellProps) {
+  const { prefs, updatePrefs, applyPreset, resetPrefs } = useTableDisplayPrefs();
+
   return (
     <div
       className="min-h-screen flex flex-col"
@@ -184,6 +188,14 @@ export function AppShell({
               </span>
               <span className="font-medium max-w-[120px] truncate">{user.displayName}</span>
             </div>
+
+            <TableSettingsPopover
+              prefs={prefs}
+              onUpdatePrefs={updatePrefs}
+              onApplyPreset={applyPreset}
+              onResetPrefs={resetPrefs}
+              variant="shell"
+            />
 
             <button
               type="button"

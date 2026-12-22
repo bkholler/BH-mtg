@@ -201,14 +201,15 @@ export function getCommanderPlaymatStyle(
   tableTheme: TableTheme = 'obsidian',
 ): React.CSSProperties {
   const isRustic = tableTheme === 'rustic';
-  const baseBg = isRustic ? 'rgba(34, 22, 14, 0.72)' : '#101319';
+  // Translucent dark-walnut glaze in Rustic mode so ~65–70% of tactile wood grain shows beneath cards
+  const baseBg = isRustic ? 'rgba(24, 14, 8, 0.28)' : '#101319';
   const rusticSheen =
-    'linear-gradient(180deg, rgba(232, 184, 114, 0.05) 0%, rgba(16, 9, 4, 0.14) 100%)';
+    'linear-gradient(180deg, rgba(242, 192, 122, 0.05) 0%, rgba(16, 8, 3, 0.14) 100%)';
 
   if (tintMode === 'matte') {
     return isRustic
       ? {
-          backgroundColor: 'rgba(31, 20, 12, 0.68)',
+          backgroundColor: 'rgba(22, 13, 7, 0.24)',
           backgroundImage: rusticSheen,
         }
       : { backgroundColor: baseBg };
@@ -318,16 +319,18 @@ export function ManaSymbol({
 export function ManaPips({
   manaCost,
   size = 'sm',
+  nowrap = false,
 }: {
   manaCost?: string;
   size?: 'xs' | 'sm' | 'md';
+  nowrap?: boolean;
 }): React.JSX.Element | null {
   if (!manaCost) return null;
   const matches = manaCost.match(/\{[^}]+\}/g);
   if (!matches || matches.length === 0) return null;
 
   return (
-    <span className="inline-flex items-center gap-0.5 flex-wrap">
+    <span className={`inline-flex items-center gap-0.5 shrink-0 ${nowrap ? 'flex-nowrap' : 'flex-wrap'}`}>
       {matches.map((token, idx) => {
         const inner = token.slice(1, -1);
         return <ManaSymbol key={`${inner}-${idx}`} symbol={inner} size={size} />;
@@ -393,7 +396,7 @@ export function AutomationBadge({
       label: 'Compiled',
       shortLabel: 'Auto',
       color: 'var(--accent-hover)',
-      bg: 'rgba(59, 130, 246, 0.14)',
+      bg: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.14))',
       title: 'Automatically compiled from Oracle text',
     },
     partial: {

@@ -53,7 +53,7 @@ export function GameTableView({
   onExitGame,
 }: GameTableViewProps): React.JSX.Element {
   // Persistent user display preferences (Full Card vs Arena Art Tile, 3D Focus / 4-Player Full Quad / 3D Tilted Quad, Playmat Tint, Animations)
-  const { prefs, updatePrefs, applyPreset } = useTableDisplayPrefs();
+  const { prefs, updatePrefs, applyPreset, resetPrefs } = useTableDisplayPrefs();
 
   // Client-side mechanic & keyword VFX diff hook
   const vfx = useGameVfx(gameState, prefs.animations);
@@ -591,6 +591,7 @@ export function GameTableView({
         prefs={prefs}
         onUpdatePrefs={updatePrefs}
         onApplyPreset={applyPreset}
+        onResetPrefs={resetPrefs}
         onToggleAssist={() => setAssistOpen((prev) => !prev)}
         onDispatchAction={onDispatchAction}
         onExitGame={onExitGame}
@@ -645,7 +646,41 @@ export function GameTableView({
             enabled={prefs.animations}
           />
 
-          {/* 3D Slight-Tilt / Flat 2D Perspective Plane for the Tabletop Boards */}
+          {/* Flat 2D Opponents Strip in Focus layout so HUD headers & Hover-to-Enlarge overlay stay razor-sharp (zero 3D skew) */}
+          {prefs.layout !== 'quad' && (
+            <OpponentsStrip
+              gameState={gameState}
+              myPlayerId={myPlayerId}
+              cardStyle={prefs.cardStyle}
+              playmatTint={prefs.playmatTint}
+              tableTheme={prefs.tableTheme}
+              vfxCardPulses={vfx.cardPulses}
+              playerLifeDeltas={vfx.playerLifeDeltas}
+              animationsEnabled={prefs.animations}
+              expandedOpponentId={expandedOpponentId}
+              onToggleExpandOpponent={(id) =>
+                setExpandedOpponentId((prev) => (prev === id ? null : id))
+              }
+              onInspectFullBoard={setFullBoardOpponentId}
+              selectedDefenderId={defaultDefenderId}
+              isDeclareAttackersActive={isDeclareAttackersActive}
+              onSelectDefender={(id) => setDefaultDefenderId(id)}
+              isPlayerTargetable={isPlayerTargetable}
+              isPlayerTargeted={isPlayerTargeted}
+              onTargetPlayer={(playerId) => applyPendingTarget({ type: 'player', playerId })}
+              isCardTargetable={isCardTargetable}
+              isCardTargeted={isCardTargeted}
+              onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
+              activeDrag={activeDrag}
+              onDropCardToCast={handleDropCardToCast}
+              onInspectHover={handleInspectHover}
+              onInspectPin={setPinnedCardId}
+              onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
+              onDispatchAction={onDispatchAction}
+            />
+          )}
+
+          {/* 3D Slight-Tilt / Flat 2D Perspective Plane for the Tabletop Board */}
           <div className={`flex-1 min-h-0 flex flex-col overflow-hidden ${perspectiveClass}`}>
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden mtg-board-plane">
               {prefs.layout === 'quad' ? (
@@ -696,94 +731,61 @@ export function GameTableView({
                   onDispatchAction={onDispatchAction}
                 />
               ) : (
-                <>
-                  <OpponentsStrip
-                    gameState={gameState}
-                    myPlayerId={myPlayerId}
-                    cardStyle={prefs.cardStyle}
-                    playmatTint={prefs.playmatTint}
-                    tableTheme={prefs.tableTheme}
-                    vfxCardPulses={vfx.cardPulses}
-                    playerLifeDeltas={vfx.playerLifeDeltas}
-                    animationsEnabled={prefs.animations}
-                    expandedOpponentId={expandedOpponentId}
-                    onToggleExpandOpponent={(id) =>
-                      setExpandedOpponentId((prev) => (prev === id ? null : id))
-                    }
-                    onInspectFullBoard={setFullBoardOpponentId}
-                    selectedDefenderId={defaultDefenderId}
-                    isDeclareAttackersActive={isDeclareAttackersActive}
-                    onSelectDefender={(id) => setDefaultDefenderId(id)}
-                    isPlayerTargetable={isPlayerTargetable}
-                    isPlayerTargeted={isPlayerTargeted}
-                    onTargetPlayer={(playerId) => applyPendingTarget({ type: 'player', playerId })}
-                    isCardTargetable={isCardTargetable}
-                    isCardTargeted={isCardTargeted}
-                    onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
-                    activeDrag={activeDrag}
-                    onDropCardToCast={handleDropCardToCast}
-                    onInspectHover={handleInspectHover}
-                    onInspectPin={setPinnedCardId}
-                    onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
-                    onDispatchAction={onDispatchAction}
-                  />
-
-                  <YourBattlefield
-                    gameState={gameState}
-                    myPlayerId={myPlayerId}
-                    cardStyle={prefs.cardStyle}
-                    playmatTint={prefs.playmatTint}
-                    tableTheme={prefs.tableTheme}
-                    vfxCardPulses={vfx.cardPulses}
-                    playerLifeDeltas={vfx.playerLifeDeltas}
-                    animationsEnabled={prefs.animations}
-                    pinnedCardId={pinnedCardId}
-                    canTapForManaIds={tapForManaSet}
-                    activatablePermanentIds={activatableSet}
-                    castableSpellIds={castableSpellSet}
-                    canAttackIds={canAttackSet}
-                    canBlockIds={canBlockSet}
-                    draftAttackers={draftAttackers}
-                    defaultDefenderId={defaultDefenderId}
-                    onChangeDefaultDefender={setDefaultDefenderId}
-                    onToggleDraftAttacker={handleToggleDraftAttacker}
-                    onAssignAttackerDefender={(attackerId, defenderId) =>
-                      setDraftAttackers((prev) => ({ ...prev, [attackerId]: defenderId }))
-                    }
-                    onAttackAll={handleAttackAll}
-                    onClearAttackers={() => setDraftAttackers({})}
-                    onConfirmAttackers={handleConfirmAttackers}
-                    draftBlockers={draftBlockers}
-                    selectedBlockerId={selectedBlockerId}
-                    onSelectBlocker={setSelectedBlockerId}
-                    onAssignBlockerToAttacker={handleAssignBlockerToAttacker}
-                    onClearBlockers={() => {
-                      setDraftBlockers({});
-                      setSelectedBlockerId(null);
-                    }}
-                    onConfirmBlockers={handleConfirmBlockers}
-                    pendingCast={pendingCast}
-                    onChangePendingCastX={(x) =>
-                      setPendingCast((prev) => (prev ? { ...prev, xValue: x } : null))
-                    }
-                    onClearPendingCastTargets={() =>
-                      setPendingCast((prev) => (prev ? { ...prev, targets: [] } : null))
-                    }
-                    onConfirmPendingCast={confirmPendingCast}
-                    onCancelPendingCast={() => setPendingCast(null)}
-                    isCardTargetable={isCardTargetable}
-                    isCardTargeted={isCardTargeted}
-                    onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
-                    onClickCastCommander={handleClickCastCommander}
-                    activeDrag={activeDrag}
-                    onCardDragChange={setActiveDrag}
-                    onDropCardToCast={handleDropCardToCast}
-                    onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
-                    onInspectHover={handleInspectHover}
-                    onInspectPin={setPinnedCardId}
-                    onDispatchAction={onDispatchAction}
-                  />
-                </>
+                <YourBattlefield
+                  gameState={gameState}
+                  myPlayerId={myPlayerId}
+                  cardStyle={prefs.cardStyle}
+                  playmatTint={prefs.playmatTint}
+                  tableTheme={prefs.tableTheme}
+                  vfxCardPulses={vfx.cardPulses}
+                  playerLifeDeltas={vfx.playerLifeDeltas}
+                  animationsEnabled={prefs.animations}
+                  pinnedCardId={pinnedCardId}
+                  canTapForManaIds={tapForManaSet}
+                  activatablePermanentIds={activatableSet}
+                  castableSpellIds={castableSpellSet}
+                  canAttackIds={canAttackSet}
+                  canBlockIds={canBlockSet}
+                  draftAttackers={draftAttackers}
+                  defaultDefenderId={defaultDefenderId}
+                  onChangeDefaultDefender={setDefaultDefenderId}
+                  onToggleDraftAttacker={handleToggleDraftAttacker}
+                  onAssignAttackerDefender={(attackerId, defenderId) =>
+                    setDraftAttackers((prev) => ({ ...prev, [attackerId]: defenderId }))
+                  }
+                  onAttackAll={handleAttackAll}
+                  onClearAttackers={() => setDraftAttackers({})}
+                  onConfirmAttackers={handleConfirmAttackers}
+                  draftBlockers={draftBlockers}
+                  selectedBlockerId={selectedBlockerId}
+                  onSelectBlocker={setSelectedBlockerId}
+                  onAssignBlockerToAttacker={handleAssignBlockerToAttacker}
+                  onClearBlockers={() => {
+                    setDraftBlockers({});
+                    setSelectedBlockerId(null);
+                  }}
+                  onConfirmBlockers={handleConfirmBlockers}
+                  pendingCast={pendingCast}
+                  onChangePendingCastX={(x) =>
+                    setPendingCast((prev) => (prev ? { ...prev, xValue: x } : null))
+                  }
+                  onClearPendingCastTargets={() =>
+                    setPendingCast((prev) => (prev ? { ...prev, targets: [] } : null))
+                  }
+                  onConfirmPendingCast={confirmPendingCast}
+                  onCancelPendingCast={() => setPendingCast(null)}
+                  isCardTargetable={isCardTargetable}
+                  isCardTargeted={isCardTargeted}
+                  onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
+                  onClickCastCommander={handleClickCastCommander}
+                  activeDrag={activeDrag}
+                  onCardDragChange={setActiveDrag}
+                  onDropCardToCast={handleDropCardToCast}
+                  onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
+                  onInspectHover={handleInspectHover}
+                  onInspectPin={setPinnedCardId}
+                  onDispatchAction={onDispatchAction}
+                />
               )}
             </div>
           </div>

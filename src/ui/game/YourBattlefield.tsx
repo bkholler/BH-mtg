@@ -1047,8 +1047,18 @@ export function YourBattlefield({
          ================================================================= */}
       <div className="flex-1 min-h-0 overflow-y-auto p-2">
         <div className="min-h-full flex flex-col lg:flex-row gap-2">
-          {/* LEFT FLANK: Dedicated Artifacts & Enchantments Trays (+ Planeswalkers & Custom Groups) */}
-          <div className="lg:w-[196px] xl:w-[218px] shrink-0 flex flex-col gap-2">
+          {/* LEFT FLANK: Compact drop-rails when empty, smoothly expanding when populated or dragging */}
+          <div
+            className={`${
+              grouped.artifacts.length === 0 &&
+              grouped.enchantments.length === 0 &&
+              grouped.customGroups.length === 0 &&
+              grouped.other.length === 0 &&
+              !isDraggingBoardCard
+                ? 'lg:w-[138px] xl:w-[148px]'
+                : 'lg:w-[192px] xl:w-[212px]'
+            } shrink-0 flex flex-col gap-1.5 transition-all`}
+          >
             {/* Custom Groups (when player tags or drops permanents into custom groups) */}
             {grouped.customGroups.map(([groupName, cards]) => {
               const key = `custom:${groupName}`;
@@ -1060,11 +1070,15 @@ export function YourBattlefield({
                   {...makeTrayDropHandlers(key, { kind: 'custom', groupName })}
                   data-drop-tray={key}
                   className={`rounded-[var(--radius-md)] p-2 space-y-2 border transition-all ${
-                    isOver ? 'ring-2 ring-sky-400/80' : ''
+                    isOver ? 'ring-2 ring-amber-400/80' : ''
                   }`}
                   style={{
-                    backgroundColor: isOver ? 'rgba(59, 130, 246, 0.16)' : 'rgba(59, 130, 246, 0.06)',
-                    borderColor: isOver ? 'rgba(96, 165, 250, 0.85)' : 'rgba(59, 130, 246, 0.24)',
+                    backgroundColor: isOver
+                      ? 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))'
+                      : 'var(--mtg-tray-bg, rgba(16, 19, 25, 0.56))',
+                    borderColor: isOver
+                      ? 'var(--accent-hover)'
+                      : 'var(--mtg-accent-border, rgba(59, 130, 246, 0.28))',
                   }}
                 >
                   <button
@@ -1208,7 +1222,7 @@ export function YourBattlefield({
                 </button>
                 <span
                   className="rounded px-1.5 py-0.5 font-mono text-[10px]"
-                  style={{ backgroundColor: 'rgba(11, 13, 17, 0.65)', color: 'var(--status-buff)' }}
+                  style={{ backgroundColor: 'var(--mtg-hud-chip-bg, rgba(11, 13, 17, 0.65))', color: 'var(--status-buff)' }}
                 >
                   Total Power: {myBoardPower}
                 </span>
@@ -1288,13 +1302,30 @@ export function YourBattlefield({
           <div className="lg:w-[132px] xl:w-[142px] shrink-0 flex flex-row lg:flex-col gap-1.5 items-start lg:items-stretch">
             {/* Command Zone */}
             <div className="rounded-[var(--radius-md)] p-1.5 mtg-zone-tray space-y-1 flex-1 lg:flex-none">
-              <span
-                className="inline-flex items-center gap-1 text-[9px] font-semibold uppercase tracking-wider"
-                style={{ color: 'var(--status-warning)' }}
-              >
-                <Crown className="w-3 h-3" />
-                Command Zone
-              </span>
+              <div className="flex items-center justify-between gap-1">
+                <span
+                  className="inline-flex items-center gap-1 text-[9px] font-semibold uppercase tracking-wider"
+                  style={{ color: 'var(--status-warning)' }}
+                >
+                  <Crown className="w-3 h-3" />
+                  Command
+                </span>
+                {(myPlayer?.commanders ?? []).length === 1 && (
+                  <span
+                    className="rounded px-1 py-0.2 font-mono text-[9px] font-semibold"
+                    style={{
+                      backgroundColor: 'var(--mtg-hud-chip-bg, rgba(11, 13, 17, 0.65))',
+                      color:
+                        (myPlayer?.commanderTax[myPlayer.commanders[0]] ?? 0) > 0
+                          ? 'var(--status-warning)'
+                          : 'var(--text-muted)',
+                    }}
+                    title="Commander Tax"
+                  >
+                    +{myPlayer?.commanderTax[myPlayer.commanders[0]] ?? 0}
+                  </span>
+                )}
+              </div>
               <div className="flex flex-wrap lg:flex-col gap-1.5 items-center">
                 {(myPlayer?.commanders ?? []).length === 0 ? (
                   <div className="py-2 text-[10px] text-center" style={{ color: 'var(--text-muted)' }}>
@@ -1329,14 +1360,14 @@ export function YourBattlefield({
                           clearCardDrag();
                           onCardDragChange?.(null);
                         }}
-                        className={`w-[86px] rounded-[6px] border overflow-hidden flex flex-col transition-all ${
+                        className={`w-[88px] rounded-[6px] border overflow-hidden flex flex-col transition-all ${
                           inCmdZone ? 'cursor-grab active:cursor-grabbing' : 'opacity-60'
                         }`}
                         style={{
-                          backgroundColor: '#141821',
+                          backgroundColor: 'var(--mtg-card-bg, #141821)',
                           borderColor: canCast
                             ? 'rgba(251, 191, 36, 0.75)'
-                            : 'rgba(255, 255, 255, 0.1)',
+                            : 'var(--border-subtle)',
                         }}
                         onMouseEnter={() => onInspectHover(cmdId)}
                         onMouseLeave={() => onInspectHover(null)}
@@ -1352,7 +1383,7 @@ export function YourBattlefield({
                             </div>
                           ) : (
                             <div>
-                              <div className="h-[46px] w-full overflow-hidden bg-[#101319]">
+                              <div className="h-[46px] w-full overflow-hidden" style={{ backgroundColor: 'var(--bg-canvas)' }}>
                                 {artCrop ? (
                                   <img src={artCrop} alt={inst.card.name} draggable={false} className="w-full h-full object-cover" />
                                 ) : (
@@ -1361,25 +1392,30 @@ export function YourBattlefield({
                                   </div>
                                 )}
                               </div>
-                              <div className="px-1 py-0.5">
+                              <div className="px-1 py-1 space-y-0.5">
                                 <div className="text-[9px] font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
                                   {inst.card.name}
                                 </div>
-                                <ManaPips manaCost={inst.card.manaCost} size="xs" />
+                                <div className="flex items-center justify-between gap-1 text-[9px] font-mono" style={{ color: 'var(--text-muted)' }}>
+                                  <span>MV {inst.card.cmc}</span>
+                                  {tax > 0 && <span style={{ color: 'var(--status-warning)' }}>+{tax}</span>}
+                                </div>
                               </div>
                             </div>
                           )}
 
-                          <span
-                            className="absolute top-0.5 right-0.5 rounded px-1 py-0.5 font-mono text-[8px] font-bold shadow"
-                            style={{
-                              backgroundColor: 'rgba(11, 13, 17, 0.9)',
-                              color: tax > 0 ? 'var(--status-warning)' : 'var(--text-secondary)',
-                            }}
-                            title={`Commander tax: +${tax} generic`}
-                          >
-                            +{tax}
-                          </span>
+                          {(myPlayer?.commanders ?? []).length > 1 && tax > 0 && (
+                            <span
+                              className="absolute bottom-0.5 right-0.5 rounded px-1 py-0.5 font-mono text-[8px] font-bold shadow"
+                              style={{
+                                backgroundColor: 'rgba(11, 13, 17, 0.9)',
+                                color: 'var(--status-warning)',
+                              }}
+                              title={`Commander tax: +${tax} generic`}
+                            >
+                              +{tax}
+                            </span>
+                          )}
                           {!inCmdZone && (
                             <span
                               className="absolute bottom-0.5 inset-x-0.5 rounded py-0.5 text-center text-[8px] font-semibold uppercase"
@@ -1413,8 +1449,8 @@ export function YourBattlefield({
               onClick={() => onOpenZoneViewer(myPlayerId, 'library')}
               className="w-[96px] lg:w-full rounded-[7px] border px-2 py-1.5 flex items-center justify-between gap-1.5 mtg-library-pile cursor-pointer transition-transform hover:-translate-y-0.5"
               style={{
-                background: 'linear-gradient(145deg, #1b2230 0%, #10141c 100%)',
-                borderColor: 'rgba(255, 255, 255, 0.14)',
+                background: 'var(--mtg-library-bg, linear-gradient(145deg, #1b2230 0%, #10141c 100%))',
+                borderColor: 'var(--border-subtle)',
               }}
               title="Inspect or search Library (Tabletop Assist)"
             >
@@ -1440,8 +1476,8 @@ export function YourBattlefield({
                 onMouseLeave={() => onInspectHover(null)}
                 className="relative rounded-[7px] border px-1.5 py-1.5 flex flex-col items-center justify-center gap-0.5 overflow-hidden cursor-pointer hover:border-white/25 transition-colors"
                 style={{
-                  backgroundColor: '#131720',
-                  borderColor: 'rgba(255, 255, 255, 0.1)',
+                  backgroundColor: 'var(--mtg-graveyard-bg, #131720)',
+                  borderColor: 'var(--border-subtle)',
                 }}
                 title="Open Graveyard"
               >

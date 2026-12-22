@@ -404,48 +404,59 @@ export function QuadTableLayout({
       </div>
     );
 
-    const supportFlank = (
-      <div className="w-full xl:w-[172px] shrink-0 flex flex-row xl:flex-col gap-1.5">
-        <div
-          {...makeQuadTrayDrop('artifacts')}
-          className={`flex-1 rounded px-2 py-1 mtg-zone-tray space-y-1 transition-all ${
-            dragOverZone === `${player.id}:artifacts` ? 'ring-2 ring-sky-400/80' : ''
-          }`}
-        >
-          <span className="text-[9px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
-            Artifacts ({artifacts.length})
-          </span>
-          {artifacts.length === 0 ? (
-            <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>—</span>
-          ) : (
-            <div className="flex flex-wrap gap-1.5 items-center">{artifacts.map(renderPerm)}</div>
-          )}
-        </div>
-        <div
-          {...makeQuadTrayDrop('enchantments')}
-          className={`flex-1 rounded px-2 py-1 mtg-zone-tray space-y-1 transition-all ${
-            dragOverZone === `${player.id}:enchantments` ? 'ring-2 ring-sky-400/80' : ''
-          }`}
-        >
-          <span className="text-[9px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
-            Enchantments ({enchantments.length + other.length})
-          </span>
-          {enchantments.length + other.length === 0 ? (
-            <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>—</span>
-          ) : (
-            <div className="flex flex-wrap gap-1.5 items-center">
-              {[...enchantments, ...other].map(renderPerm)}
-            </div>
-          )}
-        </div>
+    const isDraggingMyBoard = Boolean(isMe && activeDrag?.source === 'battlefield');
+    const showArtifactsTray = artifacts.length > 0 || isDraggingMyBoard;
+    const showEnchantmentsTray = enchantments.length + other.length > 0 || isDraggingMyBoard;
+    const showSupportFlank = showArtifactsTray || showEnchantmentsTray;
+
+    const supportFlank = showSupportFlank ? (
+      <div className="w-full xl:w-[152px] shrink-0 flex flex-row xl:flex-col gap-1.5">
+        {showArtifactsTray && (
+          <div
+            {...makeQuadTrayDrop('artifacts')}
+            className={`flex-1 rounded px-2 py-1 mtg-zone-tray space-y-1 transition-all ${
+              dragOverZone === `${player.id}:artifacts` ? 'ring-2 ring-amber-400/80' : ''
+            }`}
+          >
+            <span className="text-[9px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
+              Artifacts ({artifacts.length})
+            </span>
+            {artifacts.length === 0 ? (
+              <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>Drop here</span>
+            ) : (
+              <div className="flex flex-wrap gap-1.5 items-center">{artifacts.map(renderPerm)}</div>
+            )}
+          </div>
+        )}
+        {showEnchantmentsTray && (
+          <div
+            {...makeQuadTrayDrop('enchantments')}
+            className={`flex-1 rounded px-2 py-1 mtg-zone-tray space-y-1 transition-all ${
+              dragOverZone === `${player.id}:enchantments` ? 'ring-2 ring-amber-400/80' : ''
+            }`}
+          >
+            <span className="text-[9px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
+              Enchantments ({enchantments.length + other.length})
+            </span>
+            {enchantments.length + other.length === 0 ? (
+              <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>Drop here</span>
+            ) : (
+              <div className="flex flex-wrap gap-1.5 items-center">
+                {[...enchantments, ...other].map(renderPerm)}
+              </div>
+            )}
+          </div>
+        )}
       </div>
-    );
+    ) : null;
 
     const seatHeader = (
       <div
-        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 border-b cursor-pointer"
+        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1 border-b cursor-pointer"
         style={{
-          backgroundColor: isActive ? 'rgba(59, 130, 246, 0.14)' : 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.78))',
+          backgroundColor: isActive
+            ? 'var(--mtg-active-seat-bg, rgba(59, 130, 246, 0.14))'
+            : 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.78))',
           borderColor: 'var(--border-subtle)',
         }}
         onClick={() => {
@@ -557,8 +568,8 @@ export function QuadTableLayout({
               : isSelectedDefender
                 ? 'var(--status-damage)'
                 : isActive
-                  ? 'rgba(59, 130, 246, 0.55)'
-                  : 'rgba(255, 255, 255, 0.08)',
+                  ? 'var(--mtg-active-seat-border, rgba(59, 130, 246, 0.55))'
+                  : 'var(--border-subtle)',
         }}
         data-quad-seat={player.id}
         onDragOver={(e) => {
@@ -710,12 +721,12 @@ export function QuadTableLayout({
         </div>
       )}
 
-      {/* Central Phase / Stack / Combat Clash Hub */}
+      {/* Central Phase / Stack / Combat Clash Hub (Single canonical Pass button stays in TopControlBar) */}
       <div
-        className="rounded-[var(--radius-md)] border px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        className="rounded-[var(--radius-md)] border px-3 py-1 flex flex-wrap items-center justify-between gap-2 shrink-0"
         style={{
-          backgroundColor: 'rgba(17, 20, 27, 0.92)',
-          borderColor: 'rgba(255, 255, 255, 0.1)',
+          backgroundColor: 'var(--mtg-clash-hub-bg, rgba(17, 20, 27, 0.92))',
+          borderColor: 'var(--border-subtle)',
         }}
       >
         <div className="flex items-center gap-2.5 text-xs flex-wrap">
@@ -783,16 +794,6 @@ export function QuadTableLayout({
             >
               <Check className="w-3 h-3" />
               Confirm Blockers ({Object.keys(draftBlockers).length})
-            </button>
-          )}
-          {canPassPriority && (
-            <button
-              type="button"
-              onClick={() => onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId })}
-              className="rounded px-2.5 py-0.5 text-[11px] font-semibold cursor-pointer"
-              style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
-            >
-              {gameState.stack.length > 0 ? 'Resolve Top' : 'Pass'}
             </button>
           )}
         </div>

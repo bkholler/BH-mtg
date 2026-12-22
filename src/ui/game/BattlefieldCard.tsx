@@ -22,7 +22,6 @@ import {
   type CardDragPayload,
 } from './dragTypes';
 import {
-  AutomationBadge,
   getCardAccentColor,
   getCardArtUrl,
   getCardFullImageUrl,
@@ -269,21 +268,19 @@ export function BattlefieldCard({
         data-card-style="full"
         data-tapped={instance.tapped ? 'true' : 'false'}
       >
-        <div
-          className={`relative ${widthClass} aspect-[5/7] rounded-[7px] overflow-hidden border mtg-table-card ${
-            instance.tapped ? 'mtg-card-tapped-frame opacity-85' : 'mtg-card-untapped-frame'
-          } ${vfxClass}`}
-          data-vfx-card={instance.instanceId}
-          style={{
-            backgroundColor: '#13161d',
-            borderColor,
-            boxShadow,
-          }}
-        >
+        <div className={`relative ${widthClass} aspect-[5/7]`} data-vfx-card={instance.instanceId}>
+          {/* Only the physical card frame rotates 90deg when tapped so all status badges remain upright & legible */}
           <button
             type="button"
             onClick={handleCardClick}
-            className="relative w-full h-full block text-left cursor-pointer focus:outline-none"
+            className={`relative w-full h-full block text-left rounded-[7px] overflow-hidden border mtg-table-card cursor-pointer focus:outline-none ${
+              instance.tapped ? 'mtg-card-tapped-frame opacity-85' : 'mtg-card-untapped-frame'
+            } ${vfxClass}`}
+            style={{
+              backgroundColor: 'var(--mtg-card-bg, #13161d)',
+              borderColor,
+              boxShadow,
+            }}
             title={`${instance.card.name}${instance.tapped ? ' (Tapped)' : ''}`}
           >
             {fullImgUrl ? (
@@ -296,7 +293,7 @@ export function BattlefieldCard({
               />
             ) : (
               /* Clean matte physical card fallback when image URI is absent */
-              <div className="w-full h-full p-1.5 flex flex-col justify-between bg-[#151922]">
+              <div className="w-full h-full p-1.5 flex flex-col justify-between" style={{ backgroundColor: 'var(--mtg-card-bg, #151922)' }}>
                 <div>
                   <div className="h-0.5 w-full rounded-full mb-1" style={{ backgroundColor: accentColor }} />
                   <div className="text-[10px] font-semibold leading-tight line-clamp-2" style={{ color: 'var(--text-primary)' }}>
@@ -311,7 +308,10 @@ export function BattlefieldCard({
                 </div>
               </div>
             )}
+          </button>
 
+          {/* Non-rotated overlay layer: counters, Commander ★, combat tags, and modified P/T ALWAYS stay horizontal */}
+          <div className="pointer-events-none absolute inset-0 z-10">
             {/* Subtle top-left badges: Commander ★ / Token / Sick */}
             <div className="absolute top-1 left-1 flex items-center gap-0.5 flex-wrap max-w-[88%]">
               {instance.isCommander && (
@@ -470,7 +470,7 @@ export function BattlefieldCard({
                 ◆ {loyaltyCount}
               </div>
             )}
-          </button>
+          </div>
         </div>
 
         {/* Floating restrained hover action bar for your own permanents */}
@@ -689,7 +689,7 @@ export function BattlefieldCard({
   return (
     <div
       className={`group relative flex flex-col rounded-[var(--radius-md)] border select-none mtg-table-card ${tileWidthClass} ${
-        instance.tapped ? 'mtg-card-tapped-arena opacity-80' : 'mtg-card-untapped-frame opacity-100'
+        instance.tapped ? 'mtg-card-tapped-arena opacity-80 my-2 mx-1' : 'mtg-card-untapped-frame opacity-100'
       } ${isDragOverCard ? 'ring-2 ring-sky-400' : ''} ${vfxClass}`}
       style={{
         backgroundColor: 'var(--mtg-card-bg, #141821)',
@@ -933,7 +933,7 @@ export function BattlefieldCard({
                 <span
                   className="rounded px-1 py-0.5 text-[9px] leading-none"
                   style={{
-                    backgroundColor: 'rgba(59, 130, 246, 0.14)',
+                    backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.14))',
                     color: 'var(--accent-hover)',
                   }}
                 >
@@ -941,7 +941,6 @@ export function BattlefieldCard({
                 </span>
               )}
             </div>
-            {resolvedSize !== 'xs' && <AutomationBadge tier={instance.automationTier} compact />}
           </div>
         </div>
       </button>
@@ -1210,7 +1209,7 @@ export function StackedLandTile({
   if (cardStyle === 'full') {
     const widthClass =
       size === 'xs' ? 'w-[62px]' : size === 'sm' ? 'w-[78px]' : 'w-[96px]';
-    const tappedMargin = allTapped ? (size === 'xs' ? 'mx-2' : 'mx-3') : '';
+    const tappedMargin = allTapped ? (size === 'xs' ? 'mx-3' : 'mx-4') : '';
 
     return (
       <div
@@ -1235,82 +1234,90 @@ export function StackedLandTile({
         onMouseLeave={() => onInspectHover(null)}
         data-card-style="full"
       >
-        <button
-          type="button"
-          onClick={handleClick}
-          className={`relative ${widthClass} aspect-[5/7] rounded-[7px] overflow-hidden border mtg-table-card cursor-pointer focus:outline-none ${
-            allTapped ? 'mtg-card-tapped-frame opacity-70' : 'mtg-card-untapped-frame'
-          }`}
-          style={{
-            backgroundColor: '#13161d',
-            borderColor: isTargetable
-              ? 'var(--accent-hover)'
-              : untapped.length > 0
-                ? 'rgba(255, 255, 255, 0.16)'
-                : 'rgba(255, 255, 255, 0.08)',
-            boxShadow:
-              instances.length > 1
-                ? '2px 2px 0 #1c222e, 4px 4px 0 #12161e, 0 6px 16px rgba(0,0,0,0.55)'
-                : undefined,
-          }}
-          title={`${sample.card.name} x${instances.length} (${untapped.length} untapped, ${tappedCount} tapped)`}
-        >
-          {fullImgUrl ? (
-            <img
-              src={fullImgUrl}
-              alt={sample.card.name}
-              draggable={false}
-              loading="lazy"
-              className="w-full h-full object-cover"
-            />
-          ) : (
-            <div className="w-full h-full p-1.5 flex flex-col justify-between bg-[#151922]">
-              <div className="h-0.5 w-full rounded" style={{ backgroundColor: accent }} />
-              <span className="text-[10px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                {sample.card.name}
-              </span>
-              <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>
-                Basic Land
-              </span>
-            </div>
-          )}
-
-          {/* Stack count pill */}
-          <span
-            className="absolute top-1 right-1 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow"
+        <div className={`relative ${widthClass} aspect-[5/7]`}>
+          {/* Only the card art rotates 90deg when tapped; stack counts & open/T pills stay crisp horizontal */}
+          <button
+            type="button"
+            onClick={handleClick}
+            className={`relative w-full h-full block rounded-[7px] overflow-hidden border mtg-table-card cursor-pointer focus:outline-none ${
+              allTapped ? 'mtg-card-tapped-frame opacity-75' : 'mtg-card-untapped-frame'
+            }`}
             style={{
-              backgroundColor: 'rgba(11, 13, 17, 0.92)',
-              color: 'var(--text-primary)',
-              border: '1px solid rgba(255, 255, 255, 0.18)',
+              backgroundColor: 'var(--mtg-card-bg, #13161d)',
+              borderColor: isTargetable
+                ? 'var(--accent-hover)'
+                : untapped.length > 0
+                  ? 'rgba(255, 255, 255, 0.16)'
+                  : 'rgba(255, 255, 255, 0.08)',
+              boxShadow:
+                instances.length > 1
+                  ? '2px 2px 0 #1c222e, 4px 4px 0 #12161e, 0 6px 16px rgba(0,0,0,0.55)'
+                  : undefined,
             }}
+            title={`${sample.card.name} x${instances.length} (${untapped.length} untapped, ${tappedCount} tapped)`}
           >
-            x{instances.length}
-          </span>
+            {fullImgUrl ? (
+              <img
+                src={fullImgUrl}
+                alt={sample.card.name}
+                draggable={false}
+                loading="lazy"
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <div className="w-full h-full p-1.5 flex flex-col justify-between" style={{ backgroundColor: 'var(--mtg-card-bg, #151922)' }}>
+                <div className="h-0.5 w-full rounded" style={{ backgroundColor: accent }} />
+                <span className="text-[10px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  {sample.card.name}
+                </span>
+                <span className="text-[9px]" style={{ color: 'var(--text-muted)' }}>
+                  Basic Land
+                </span>
+              </div>
+            )}
+          </button>
 
-          {/* Untapped / Tapped readability bar */}
-          <div className="absolute inset-x-1 bottom-1 flex items-center justify-between gap-0.5">
+          {/* Upright horizontal stack count & mana open/tapped readability badges (hug rotated card bounds cleanly) */}
+          <div className="pointer-events-none absolute inset-0 z-10">
             <span
-              className="rounded px-1 py-0.5 font-mono text-[9px] font-semibold leading-none"
+              className={`absolute ${allTapped ? 'top-3.5 -right-1.5' : 'top-1 right-1'} rounded px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow whitespace-nowrap`}
               style={{
-                backgroundColor: 'rgba(11, 13, 17, 0.9)',
-                color: untapped.length > 0 ? 'var(--status-buff)' : 'var(--text-muted)',
+                backgroundColor: 'rgba(11, 13, 17, 0.92)',
+                color: 'var(--text-primary)',
+                border: '1px solid rgba(255, 255, 255, 0.18)',
               }}
             >
-              {untapped.length} open
+              x{instances.length}
             </span>
-            {tappedCount > 0 && (
+
+            <div
+              className={`absolute ${
+                allTapped ? 'bottom-3.5 -inset-x-1.5' : 'bottom-1 inset-x-1'
+              } flex items-center justify-between gap-0.5`}
+            >
               <span
-                className="rounded px-1 py-0.5 font-mono text-[9px] leading-none"
+                className="rounded px-1 py-0.5 font-mono text-[9px] font-semibold leading-none shadow whitespace-nowrap"
                 style={{
-                  backgroundColor: 'rgba(11, 13, 17, 0.85)',
-                  color: 'var(--text-secondary)',
+                  backgroundColor: 'rgba(11, 13, 17, 0.92)',
+                  color: untapped.length > 0 ? 'var(--status-buff)' : 'var(--text-muted)',
                 }}
               >
-                {tappedCount}T
+                {size === 'xs' ? `${untapped.length}/${instances.length}` : `${untapped.length} open`}
               </span>
-            )}
+              {tappedCount > 0 && (
+                <span
+                  className="rounded px-1 py-0.5 font-mono text-[9px] leading-none shadow whitespace-nowrap"
+                  style={{
+                    backgroundColor: 'rgba(11, 13, 17, 0.9)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {tappedCount}T
+                </span>
+              )}
+            </div>
           </div>
-        </button>
+        </div>
       </div>
     );
   }
