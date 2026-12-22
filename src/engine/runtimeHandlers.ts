@@ -991,7 +991,7 @@ export function executeExtendedScriptedHandler(
         }
       }
       events.push(`Creatures ${controller.name} controls get +${n}/+${n} and Trample until end of turn.`);
-    } else if (kind === 'plant_tokens') {
+    } else if (kind === 'plant_tokens' || kind === 'avenger_plants') {
       spawnTokens(
         state,
         controllerId,
@@ -1133,7 +1133,6 @@ export function executeExtendedScriptedHandler(
       } else if (scriptId === 'animate_dead_etb' && target) {
         const src = state.cards[stackItem.sourceInstanceId];
         if (src) src.attachedTo = target.instanceId;
-        target.powerMod -= 1;
       }
     }
     return true;
@@ -1273,12 +1272,51 @@ export function executeExtendedScriptedHandler(
     return true;
   }
 
-  // 20. Crew Vehicle (CR 702.122): animate Vehicle into artifact creature until EOT
+  // 20. Crew Vehicle (CR 702.122): tap untapped creatures with total power >= N to animate Vehicle until EOT
   if (scriptId.startsWith('crew_vehicle:')) {
+    const powerReq = Math.max(1, parseInt(scriptId.split(':')[1] ?? '1', 10) || 1);
     const vehicle = state.cards[stackItem.sourceInstanceId];
     if (vehicle && vehicle.zone === 'battlefield') {
-      setInternalTag(vehicle, 'crewed_until_eot', String(state.turnNumber));
-      events.push(`${vehicle.card.name} is crewed and becomes an artifact creature until end of turn.`);
+      const candidates = state.zones.battlefield
+        .map((id) => state.cards[id])
+        .filter(
+          (c): c is CardInstance =>
+            Boolean(
+              c &&
+                c.instanceId !== vehicle.instanceId &&
+                !isPhasedOut(c) &&
+                !c.tapped &&
+                c.controllerId === controllerId &&
+                isCreature(c.card)
+            )
+        )
+        .map((c) => ({
+          inst: c,
+          power: Math.max(0, getEffectivePowerToughness(state, c.instanceId)?.power ?? 0),
+        }))
+        .filter((x) => x.power > 0)
+        .sort((a, b) => a.power - b.power);
+
+      const chosen: CardInstance[] = [];
+      let totalPower = 0;
+      for (const cand of candidates) {
+        if (totalPower >= powerReq) break;
+        chosen.push(cand.inst);
+        totalPower += cand.power;
+      }
+
+      if (totalPower >= powerReq) {
+        for (const pilot of chosen) {
+          pilot.tapped = true;
+        }
+        setInternalTag(vehicle, 'crewed_until_eot', String(state.turnNumber));
+        setInternalTag(vehicle, 'crewed_turn', String(state.turnNumber));
+        events.push(
+          `${vehicle.card.name} is crewed (tapped ${chosen.map((c) => c.card.name).join(', ')}, power ${totalPower}) and becomes an artifact creature until end of turn.`
+        );
+      } else {
+        events.push(`${vehicle.card.name} could not be crewed (insufficient untapped creature power ${totalPower}/${powerReq}).`);
+      }
     }
     return true;
   }

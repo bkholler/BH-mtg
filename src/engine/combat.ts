@@ -3,7 +3,7 @@ import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasKeyword,
-  isCreature,
+  isActiveCreature,
   isPlaneswalker,
 } from './cardUtils';
 import { fireTriggers } from './effects';
@@ -58,7 +58,7 @@ export function getEligibleAttackers(state: GameState, playerId: string): string
   const eligible: string[] = [];
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId || !isCreature(inst.card)) continue;
+    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId || !isActiveCreature(inst, state.turnNumber)) continue;
     if (inst.tapped) continue;
 
     const kws = getEffectiveKeywords(state, id);
@@ -84,7 +84,7 @@ export function getEligibleBlockers(state: GameState, playerId: string): string[
   const eligible: string[] = [];
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId || !isCreature(inst.card)) continue;
+    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId || !isActiveCreature(inst, state.turnNumber)) continue;
     if (inst.tapped) continue;
 
     const canBlockAtLeastOne = incomingAttackers.some((atk) =>
@@ -107,7 +107,7 @@ export function canCreatureBlockAttacker(
   const attacker = state.cards[attackerId];
   if (!blocker || !attacker) return false;
   if (blocker.zone !== 'battlefield' || attacker.zone !== 'battlefield') return false;
-  if (!isCreature(blocker.card) || !isCreature(attacker.card)) return false;
+  if (!isActiveCreature(blocker, state.turnNumber) || !isActiveCreature(attacker, state.turnNumber)) return false;
   if (blocker.tapped) return false;
 
   const atkKws = getEffectiveKeywords(state, attackerId);

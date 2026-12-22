@@ -10,6 +10,7 @@ import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasKeyword,
+  isActiveCreature,
   isArtifact,
   isAura,
   isCreature,
@@ -652,8 +653,8 @@ export function runStateBasedActions(
         continue;
       }
 
-      // CR 708.2: Face-down permanents are 2/2 creatures even if the printed card is a noncreature!
-      if (!isCreature(inst.card) && !inst.faceDown) continue;
+      // CR 708.2 / 702.122: Check active creatures (face-down 2/2s, crewed Vehicles, active DFC creature faces)
+      if (!isActiveCreature(inst, state.turnNumber)) continue;
 
       const pt = getEffectivePowerToughness(state, id);
       if (!pt) continue;
@@ -725,13 +726,27 @@ export function runStateBasedActions(
       if (isAura(inst.card)) {
         const host = inst.attachedTo ? state.cards[inst.attachedTo] : undefined;
         if (!host || !isLegalAuraHost(inst, host)) {
+          const auraNameLower = inst.card.name.trim().toLowerCase();
+          const isGyReanimateAura =
+            auraNameLower === 'animate dead' ||
+            auraNameLower === 'dance of the dead' ||
+            auraNameLower === 'necromancy' ||
+            /enchant\s+creature\s+card\s+in\s+a\s+graveyard/i.test(inst.card.oracleText ?? '');
+          const hasPendingEtbOnStack =
+            isGyReanimateAura &&
+            state.stack.some(
+              (si) => si.kind === 'triggered_ability' && si.sourceInstanceId === id
+            );
+          if (hasPendingEtbOnStack) {
+            continue;
+          }
           inst.attachedTo = undefined;
           moveCardToZone(state, id, 'graveyard', { events });
           changed = true;
         }
       } else if (inst.attachedTo) {
         const host = state.cards[inst.attachedTo];
-        if (!host || host.zone !== 'battlefield' || !isCreature(host.card)) {
+        if (!host || host.zone !== 'battlefield' || !isActiveCreature(host, state.turnNumber)) {
           inst.attachedTo = undefined;
           changed = true;
         }

@@ -46,12 +46,17 @@ function normalizeCardKey(name: string): string {
   return name.trim().toLowerCase();
 }
 
-/** Normalize punctuation, curly quotes, and single-slash split/DFC delimiters (`A / B` -> `A // B`). */
+/**
+ * Normalize punctuation, curly quotes, and split/DFC/Room/Adventure slash delimiters (`A / B` -> `A // B`),
+ * while preserving single-face card names with embedded slashes such as `SP//dr, Piloted by Peni`.
+ */
 export function normalizeCardLookupName(rawName: string): string {
   return rawName
     .replace(/[\u2018\u2019\u02BC]/g, "'")
     .replace(/[\u201C\u201D]/g, '"')
-    .replace(/\s*\/+\s*/g, ' // ')
+    .replace(/\s+\/+\s+/g, ' // ')
+    .replace(/([^\s/])\/([^\s/])/g, '$1 // $2')
+    .replace(/([^\s/])\/\/([A-Z])/g, '$1 // $2')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -142,11 +147,22 @@ async function readCachedCard(name: string): Promise<CardData | null> {
   });
 }
 
-async function writeCachedCard(card: CardData): Promise<void> {
-  const keys = [normalizeCardKey(card.name)];
+async function writeCachedCard(card: CardData, extraKeys: string[] = []): Promise<void> {
+  const keySet = new Set<string>([
+    normalizeCardKey(card.name),
+    stripDiacritics(card.name).toLowerCase(),
+  ]);
   if (card.name.includes(' // ')) {
-    keys.push(normalizeCardKey(card.name.split(' // ')[0]));
+    const front = card.name.split(' // ')[0].trim();
+    keySet.add(normalizeCardKey(front));
+    keySet.add(stripDiacritics(front).toLowerCase());
   }
+  for (const extra of extraKeys) {
+    if (!extra?.trim()) continue;
+    keySet.add(normalizeCardKey(extra));
+    keySet.add(stripDiacritics(extra).toLowerCase());
+  }
+  const keys = Array.from(keySet);
   for (const k of keys) {
     memoryCache.set(k, card);
   }
@@ -252,10 +268,12 @@ interface RawScryfallImageUris {
 
 interface RawScryfallFace {
   name: string;
+  flavor_name?: string;
   mana_cost?: string;
   type_line?: string;
   oracle_text?: string;
   colors?: string[];
+  color_indicator?: string[];
   power?: string;
   toughness?: string;
   loyalty?: string;
@@ -272,6 +290,7 @@ interface RawScryfallCard {
   type_line?: string;
   oracle_text?: string;
   colors?: string[];
+  color_indicator?: string[];
   color_identity?: string[];
   keywords?: string[];
   power?: string;
@@ -307,6 +326,26 @@ function filterManaColors(arr?: string[]): ManaColor[] {
   return arr.filter((c): c is ManaColor => valid.has(c as ManaColor));
 }
 
+function mergeColorsWithIndicator(colors?: string[], indicator?: string[]): ManaColor[] {
+  const combined = [...filterManaColors(colors), ...filterManaColors(indicator)];
+  return Array.from(new Set(combined));
+}
+
+function collectRawFlavorKeys(raw: RawScryfallCard): string[] {
+  const extras: string[] = [];
+  if (raw.flavor_name) extras.push(raw.flavor_name);
+  const faceFlavors = (raw.card_faces ?? [])
+    .map((f) => f.flavor_name?.trim())
+    .filter((n): n is string => Boolean(n));
+  if (faceFlavors.length > 0) {
+    extras.push(faceFlavors[0]);
+    if (faceFlavors.length > 1) {
+      extras.push(faceFlavors.join(' // '));
+    }
+  }
+  return extras;
+}
+
 /** Convert a raw Scryfall REST card JSON object into our canonical `CardData`. */
 export function mapScryfallCard(raw: RawScryfallCard): CardData {
   const faces: CardFace[] | undefined = raw.card_faces?.map((face) => ({
@@ -314,7 +353,7 @@ export function mapScryfallCard(raw: RawScryfallCard): CardData {
     manaCost: face.mana_cost,
     typeLine: face.type_line ?? '',
     oracleText: face.oracle_text,
-    colors: filterManaColors(face.colors),
+    colors: mergeColorsWithIndicator(face.colors, face.color_indicator),
     power: face.power,
     toughness: face.toughness,
     loyalty: face.loyalty,
@@ -330,19 +369,47 @@ export function mapScryfallCard(raw: RawScryfallCard): CardData {
   const imageUris = mapImageUris(raw.image_uris) ?? frontFace?.imageUris;
   const keywords = Array.isArray(raw.keywords) ? raw.keywords : [];
 
-  const frontTypeLower = (frontFace?.typeLine ?? typeLine.split('//')[0] ?? '').toLowerCase();
+  const frontTypeLower = (frontFace?.typeLine ?? typeLine.split(/\s*\/\/\s*/)[0] ?? '').toLowerCase();
+  const frontOracleText = frontFace?.oracleText ?? oracleText;
   const oracleLower = oracleText.toLowerCase();
   const isBackground = frontTypeLower.includes('legendary') && frontTypeLower.includes('background');
   const hasChooseABackground = oracleLower.includes('choose a background');
-  const partnerWithMatch = oracleText.match(/partner with ([^(\n.]+)/i);
+  const partnerWithMatch =
+    oracleText.match(/(?:^|\n)\s*partner with ([^(\n]+?)(?:\.?\s*\(|\.?$|\n)/i) ??
+    oracleText.match(/partner with ([^(\n.]+)/i);
   const hasPartnerWith = partnerWithMatch ? partnerWithMatch[1].trim() : undefined;
+  const hasPartnerVariant =
+    /(?:^|\n)\s*partner\s*[—–-]\s*[^(\n.]+/i.test(oracleText) ||
+    /(?:^|\n)\s*friends forever(\s*\(|$|\n)/i.test(oracleText) ||
+    keywords.some((k) => /^partner\s*[—–-]/i.test(k) || k.toLowerCase() === 'friends forever');
   const hasPartner =
     !hasPartnerWith &&
-    (keywords.some((k) => k.toLowerCase() === 'partner') ||
-      /(^|\n)\s*partner(\s*\(|$|\n)/i.test(oracleText));
+    !hasPartnerVariant &&
+    (/(^|\n)\s*partner(\s*\(|$|\n)/i.test(oracleText) ||
+      (!oracleText.trim() && keywords.some((k) => k.toLowerCase() === 'partner')));
+
+  const frontPower = frontFace?.power ?? raw.power;
+  const frontToughness = frontFace?.toughness ?? raw.toughness;
+  const hasFrontPT =
+    typeof frontPower === 'string' &&
+    frontPower.trim() !== '' &&
+    typeof frontToughness === 'string' &&
+    frontToughness.trim() !== '';
+  const isFrontLegendaryVehicleOrSpacecraft =
+    frontTypeLower.includes('legendary') &&
+    (/\bvehicle\b/.test(frontTypeLower) || /\bspacecraft\b/.test(frontTypeLower)) &&
+    hasFrontPT;
+  const isOffBattlefieldLegendaryCreature =
+    frontTypeLower.includes('legendary') &&
+    /isn't on the battlefield, it's a [^\n.]*\bcreature\b/i.test(frontOracleText);
+
   const canBeCommander =
     (frontTypeLower.includes('legendary') && frontTypeLower.includes('creature')) ||
-    oracleLower.includes('can be your commander');
+    isFrontLegendaryVehicleOrSpacecraft ||
+    isOffBattlefieldLegendaryCreature ||
+    /\bcan be your commander\b/i.test(frontOracleText);
+
+  const topColors = mergeColorsWithIndicator(raw.colors, raw.color_indicator);
 
   return {
     id: raw.id,
@@ -352,7 +419,7 @@ export function mapScryfallCard(raw: RawScryfallCard): CardData {
     cmc: typeof raw.cmc === 'number' ? raw.cmc : 0,
     typeLine,
     oracleText,
-    colors: filterManaColors(raw.colors ?? frontFace?.colors),
+    colors: topColors.length > 0 ? topColors : (frontFace?.colors ?? []),
     colorIdentity: filterManaColors(raw.color_identity),
     keywords,
     power: raw.power ?? frontFace?.power,
@@ -461,6 +528,19 @@ async function fetchFromMtgApiFallback(cardName: string): Promise<CardData | nul
     const gathererHttps = exact.imageUrl ? exact.imageUrl.replace(/^http:\/\//i, 'https://') : undefined;
     const scryfallUris = getScryfallImageUris(exact.name);
 
+    const hasFallbackPT =
+      typeof exact.power === 'string' &&
+      exact.power.trim() !== '' &&
+      typeof exact.toughness === 'string' &&
+      exact.toughness.trim() !== '';
+    const isFallbackVehicleOrSpacecraft =
+      frontLower.includes('legendary') &&
+      (/\bvehicle\b/.test(frontLower) || /\bspacecraft\b/.test(frontLower)) &&
+      hasFallbackPT;
+    const isFallbackOffBattlefieldCreature =
+      frontLower.includes('legendary') &&
+      /isn't on the battlefield, it's a [^\n.]*\bcreature\b/i.test(oracleText);
+
     return {
       id: exact.id ?? `mtgio-${stripDiacritics(exact.name).toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
       oracleId: exact.id ?? `mtgio-oracle-${stripDiacritics(exact.name).toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
@@ -491,6 +571,8 @@ async function fetchFromMtgApiFallback(cardName: string): Promise<CardData | nul
       rarity: exact.rarity?.toLowerCase(),
       canBeCommander:
         (frontLower.includes('legendary') && frontLower.includes('creature')) ||
+        isFallbackVehicleOrSpacecraft ||
+        isFallbackOffBattlefieldCreature ||
         oracleLower.includes('can be your commander'),
     };
   } catch {
@@ -506,12 +588,18 @@ async function resolveSingleMissingCard(rawName: string): Promise<CardData | nul
   const normalized = normalizeCardLookupName(rawName);
   const frontFace = normalized.includes(' // ') ? normalized.split(' // ')[0].trim() : normalized;
 
-  // 1. Scryfall exact -> fuzzy (handles diacritics, typos, single-face DFCs)
+  // 1. Scryfall exact -> fuzzy (handles diacritics, typos, split/room/adventure/DFC names)
   try {
     const exactUrl = `${SCRYFALL_API_BASE}/cards/named?exact=${encodeURIComponent(normalized)}`;
     let res = await enqueueScryfallFetch(() =>
       fetch(exactUrl, { headers: { Accept: 'application/json' } }),
     );
+    if (res.status === 404 && normalized !== frontFace) {
+      const fullFuzzyUrl = `${SCRYFALL_API_BASE}/cards/named?fuzzy=${encodeURIComponent(normalized)}`;
+      res = await enqueueScryfallFetch(() =>
+        fetch(fullFuzzyUrl, { headers: { Accept: 'application/json' } }),
+      );
+    }
     if (res.status === 404) {
       const fuzzyUrl = `${SCRYFALL_API_BASE}/cards/named?fuzzy=${encodeURIComponent(frontFace)}`;
       res = await enqueueScryfallFetch(() =>
@@ -521,7 +609,7 @@ async function resolveSingleMissingCard(rawName: string): Promise<CardData | nul
     if (res.ok) {
       const raw = (await res.json()) as RawScryfallCard;
       const card = mapScryfallCard(raw);
-      await writeCachedCard(card);
+      await writeCachedCard(card, [rawName, normalized, ...collectRawFlavorKeys(raw)]);
       return card;
     }
   } catch {
@@ -531,17 +619,23 @@ async function resolveSingleMissingCard(rawName: string): Promise<CardData | nul
   // 2. Scryfall flavor_name search (Godzilla / Dracula / Jurassic World / Marvel / Secret Lair reskins)
   try {
     const escaped = frontFace.replace(/"/g, '');
-    const flavorUrl = `${SCRYFALL_API_BASE}/cards/search?q=${encodeURIComponent(`flavor:"${escaped}"`)}`;
-    const flavorRes = await enqueueScryfallFetch(() =>
-      fetch(flavorUrl, { headers: { Accept: 'application/json' } }),
-    );
-    if (flavorRes.ok) {
-      const json = (await flavorRes.json()) as { data?: RawScryfallCard[] };
-      const first = json.data?.[0];
-      if (first) {
-        const card = mapScryfallCard(first);
-        await writeCachedCard(card);
-        return card;
+    const flavorQueries = [
+      `flavor:"${escaped}"`,
+      `!"${escaped}"`,
+    ];
+    for (const q of flavorQueries) {
+      const flavorUrl = `${SCRYFALL_API_BASE}/cards/search?q=${encodeURIComponent(q)}&include_extras=true`;
+      const flavorRes = await enqueueScryfallFetch(() =>
+        fetch(flavorUrl, { headers: { Accept: 'application/json' } }),
+      );
+      if (flavorRes.ok) {
+        const json = (await flavorRes.json()) as { data?: RawScryfallCard[] };
+        const first = json.data?.[0];
+        if (first) {
+          const card = mapScryfallCard(first);
+          await writeCachedCard(card, [rawName, normalized, ...collectRawFlavorKeys(first)]);
+          return card;
+        }
       }
     }
   } catch {
@@ -760,6 +854,42 @@ export const scryfallService = {
       registerMatchKeys(req, missingIndex);
     }
 
+    const indexBatchResponse = async (payload: { data?: RawScryfallCard[] }) => {
+      for (const raw of payload.data ?? []) {
+        const card = mapScryfallCard(raw);
+        const flavorKeys = collectRawFlavorKeys(raw);
+        await writeCachedCard(card, flavorKeys);
+
+        const keys = [
+          normalizeCardKey(card.name),
+          stripDiacritics(card.name).toLowerCase(),
+        ];
+        if (card.name.includes(' // ')) {
+          const parts = card.name.split(' // ').map((p) => p.trim());
+          for (const part of parts) {
+            if (!part) continue;
+            keys.push(normalizeCardKey(part), stripDiacritics(part).toLowerCase());
+          }
+        }
+        for (const fk of flavorKeys) {
+          keys.push(normalizeCardKey(fk), stripDiacritics(fk).toLowerCase());
+        }
+        if (card.set && card.collectorNumber) {
+          keys.push(`print:${card.set.toLowerCase()}#${card.collectorNumber.toLowerCase()}`);
+        }
+
+        for (const key of keys) {
+          const originals = missingIndex.get(key);
+          if (originals) {
+            for (const orig of originals) {
+              result[orig] = card;
+            }
+          }
+        }
+        result[card.name] = card;
+      }
+    };
+
     const CHUNK_SIZE = 75;
     for (let i = 0; i < missing.length; i += CHUNK_SIZE) {
       const chunk = missing.slice(i, i + CHUNK_SIZE);
@@ -781,42 +911,34 @@ export const scryfallService = {
         );
 
         if (!response.ok) continue;
-
         const payload = (await response.json()) as { data?: RawScryfallCard[] };
-        for (const raw of payload.data ?? []) {
-          const card = mapScryfallCard(raw);
-          await writeCachedCard(card);
-
-          const keys = [
-            normalizeCardKey(card.name),
-            stripDiacritics(card.name).toLowerCase(),
-          ];
-          if (card.name.includes(' // ')) {
-            const front = card.name.split(' // ')[0].trim();
-            keys.push(normalizeCardKey(front), stripDiacritics(front).toLowerCase());
-          }
-          if (raw.flavor_name) {
-            keys.push(
-              normalizeCardKey(raw.flavor_name),
-              stripDiacritics(raw.flavor_name).toLowerCase(),
-            );
-          }
-          if (card.set && card.collectorNumber) {
-            keys.push(`print:${card.set.toLowerCase()}#${card.collectorNumber.toLowerCase()}`);
-          }
-
-          for (const key of keys) {
-            const originals = missingIndex.get(key);
-            if (originals) {
-              for (const orig of originals) {
-                result[orig] = card;
-              }
-            }
-          }
-          result[card.name] = card;
-        }
+        await indexBatchResponse(payload);
       } catch {
-        // Fall through to per-card fallback resolver below
+        // Fall through to batch name retry & per-card fallback resolver below
+      }
+    }
+
+    // Batch name-only retry for cards whose specific (set, collector_number) printing missed (e.g. promo suffix 123★ / 123† / 0410 / PLST)
+    const missedByPrint = missing.filter((req) => !result[req.name] && req.set && req.collectorNumber);
+    for (let i = 0; i < missedByPrint.length; i += CHUNK_SIZE) {
+      const chunk = missedByPrint.slice(i, i + CHUNK_SIZE);
+      try {
+        const identifiers = chunk.map((req) => ({ name: normalizeCardLookupName(req.name) }));
+        const response = await enqueueScryfallFetch(() =>
+          fetch(`${SCRYFALL_API_BASE}/cards/collection`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({ identifiers }),
+          }),
+        );
+        if (!response.ok) continue;
+        const payload = (await response.json()) as { data?: RawScryfallCard[] };
+        await indexBatchResponse(payload);
+      } catch {
+        // Fall through to per-card fallback resolver
       }
     }
 

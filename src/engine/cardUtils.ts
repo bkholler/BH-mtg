@@ -33,8 +33,43 @@ export function isBasicLand(card: CardData): boolean {
   );
 }
 
+function getFrontFaceTypeLine(card: CardData): string {
+  if (card.cardFaces && card.cardFaces.length > 0 && card.cardFaces[0]?.typeLine) {
+    return card.cardFaces[0].typeLine;
+  }
+  const slashIdx = card.typeLine.indexOf('//');
+  if (slashIdx > 0) {
+    return card.typeLine.slice(0, slashIdx).trim();
+  }
+  return card.typeLine;
+}
+
 export function isCreature(card: CardData): boolean {
-  return card.typeLine.toLowerCase().includes('creature');
+  return getFrontFaceTypeLine(card).toLowerCase().includes('creature');
+}
+
+/** Return true when `instance` is a Vehicle currently animated by Crew this turn (CR 702.122). */
+export function isCrewedVehicle(instance: CardInstance, turnNumber: number): boolean {
+  if (instance.zone !== 'battlefield') return false;
+  if (!instance.card.typeLine.toLowerCase().includes('vehicle')) return false;
+  if (!instance.notes) return false;
+  const t = String(turnNumber);
+  for (const part of instance.notes.split(' | ')) {
+    const trimmed = part.trim();
+    if (trimmed === `__crewed_until_eot:${t}` || trimmed === `__crewed_turn:${t}`) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Return true when `instance` is currently a creature on the battlefield (including crewed Vehicles, face-down creatures & transformed back faces). */
+export function isActiveCreature(instance: CardInstance, turnNumber: number): boolean {
+  if (instance.zone === 'battlefield' && instance.faceDown) return true;
+  if (instance.activeFaceIndex !== undefined && instance.card.cardFaces?.[instance.activeFaceIndex]) {
+    return instance.card.cardFaces[instance.activeFaceIndex].typeLine.toLowerCase().includes('creature');
+  }
+  return isCreature(instance.card) || isCrewedVehicle(instance, turnNumber);
 }
 
 export function isInstant(card: CardData): boolean {
@@ -115,8 +150,18 @@ type LayerCharacteristicsResolver = (
   instanceId: string
 ) => LayerCharacteristicsView | null;
 
+type DynamicStaticPTResolver = (
+  state: GameState,
+  instanceId: string,
+  options?: { skipLayerHandledCdas?: boolean; skipLayerHandledGlobalDebuffs?: boolean }
+) => { power: number; toughness: number };
+
+type DynamicStaticKeywordsResolver = (state: GameState, instanceId: string) => string[];
+
 let staticEffectsResolver: StaticEffectsResolver | null = null;
 let layerCharacteristicsResolver: LayerCharacteristicsResolver | null = null;
+let dynamicStaticPTResolver: DynamicStaticPTResolver | null = null;
+let dynamicStaticKeywordsResolver: DynamicStaticKeywordsResolver | null = null;
 
 export function registerStaticEffectsResolver(resolver: StaticEffectsResolver): void {
   staticEffectsResolver = resolver;
@@ -126,6 +171,14 @@ export function registerLayerCharacteristicsResolver(
   resolver: LayerCharacteristicsResolver
 ): void {
   layerCharacteristicsResolver = resolver;
+}
+
+export function registerDynamicStaticResolvers(resolvers: {
+  evaluatePTBonus: DynamicStaticPTResolver;
+  evaluateKeywords: DynamicStaticKeywordsResolver;
+}): void {
+  dynamicStaticPTResolver = resolvers.evaluatePTBonus;
+  dynamicStaticKeywordsResolver = resolvers.evaluateKeywords;
 }
 
 const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
@@ -186,7 +239,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
     if (GLOBAL_LAYER_EFFECT_NAMES.has(lower)) return true;
     const oracle = bf.card.oracleText ?? '';
     if (
-      /lose(?:s)? all abilities|base power and toughness|nonbasic lands are|all lands are|creatures you control get|other creatures you control/i.test(
+      /lose(?:s)? all abilities|base power and toughness|nonbasic lands are|all lands are|(?:^|\n)(?:other\s+)?creatures you control get/i.test(
         oracle
       )
     ) {
@@ -236,13 +289,21 @@ export function getEffectivePowerToughness(
     const computed = layerCharacteristicsResolver(state, instanceId);
     if (computed) {
       if (!computed.isCreature && computed.power === null && computed.toughness === null) {
-        return null;
-      }
-      if (computed.power !== null && computed.toughness !== null) {
+        if (!isCrewedVehicle(instance, state.turnNumber)) {
+          return null;
+        }
+      } else if (computed.power !== null && computed.toughness !== null) {
         const basePower = computed.basePower ?? parseStatNumber(instance.card.power);
         const baseToughness = computed.baseToughness ?? parseStatNumber(instance.card.toughness);
-        const power = computed.power;
-        const toughness = computed.toughness;
+        const dynBonus =
+          dynamicStaticPTResolver && instance.zone === 'battlefield'
+            ? dynamicStaticPTResolver(state, instanceId, {
+                skipLayerHandledCdas: true,
+                skipLayerHandledGlobalDebuffs: true,
+              })
+            : { power: 0, toughness: 0 };
+        const power = computed.power + dynBonus.power;
+        const toughness = computed.toughness + dynBonus.toughness;
         const remainingToughness = toughness - instance.damageMarked;
         const isBuffed = power > basePower || toughness > baseToughness;
         const isDamaged = instance.damageMarked > 0 || toughness < baseToughness;
@@ -259,12 +320,29 @@ export function getEffectivePowerToughness(
     }
   }
 
-  if (!isCreature(instance.card) && instance.card.power === undefined && instance.card.toughness === undefined) {
+  const isVehicleCard =
+    !isCreature(instance.card) && instance.card.typeLine.toLowerCase().includes('vehicle');
+  if (isVehicleCard && !isCrewedVehicle(instance, state.turnNumber)) {
     return null;
   }
 
-  const basePower = parseStatNumber(instance.card.power);
-  const baseToughness = parseStatNumber(instance.card.toughness);
+  const activeFace =
+    instance.activeFaceIndex !== undefined
+      ? instance.card.cardFaces?.[instance.activeFaceIndex]
+      : undefined;
+  const rawPower = activeFace?.power ?? instance.card.power;
+  const rawToughness = activeFace?.toughness ?? instance.card.toughness;
+
+  if (
+    !isActiveCreature(instance, state.turnNumber) &&
+    rawPower === undefined &&
+    rawToughness === undefined
+  ) {
+    return null;
+  }
+
+  const basePower = parseStatNumber(rawPower);
+  const baseToughness = parseStatNumber(rawToughness);
 
   const plusCounters = instance.counters['+1/+1'] ?? 0;
   const minusCounters = instance.counters['-1/-1'] ?? 0;
@@ -305,6 +383,12 @@ export function getEffectivePowerToughness(
     }
   }
 
+  if (dynamicStaticPTResolver) {
+    const dynBonus = dynamicStaticPTResolver(state, instanceId);
+    power += dynBonus.power;
+    toughness += dynBonus.toughness;
+  }
+
   const remainingToughness = toughness - instance.damageMarked;
   const isBuffed = power > basePower || toughness > baseToughness;
   const isDamaged = instance.damageMarked > 0 || toughness < baseToughness;
@@ -320,6 +404,49 @@ export function getEffectivePowerToughness(
   };
 }
 
+const DFC_FACE_KEYWORDS = [
+  'Flying',
+  'First strike',
+  'Double strike',
+  'Deathtouch',
+  'Haste',
+  'Hexproof',
+  'Indestructible',
+  'Lifelink',
+  'Menace',
+  'Reach',
+  'Shroud',
+  'Trample',
+  'Vigilance',
+  'Defender',
+  'Flash',
+];
+
+function extractActiveFaceKeywords(instance: CardInstance): string[] {
+  if (instance.activeFaceIndex === undefined || !instance.card.cardFaces?.[instance.activeFaceIndex]) {
+    return [];
+  }
+  const faceOracle = instance.card.cardFaces[instance.activeFaceIndex].oracleText ?? '';
+  if (!faceOracle) return [];
+  const found: string[] = [];
+  for (const line of faceOracle.split(/\r?\n/)) {
+    const stripped = line.replace(/\([^)]*\)/g, '').replace(/\.$/, '').trim();
+    if (!stripped) continue;
+    const parts = stripped.split(/,\s*/).map((p) => p.trim());
+    if (parts.length === 0) continue;
+    const matchedAll = parts.every((part) =>
+      DFC_FACE_KEYWORDS.some((kw) => kw.toLowerCase() === part.toLowerCase())
+    );
+    if (matchedAll) {
+      for (const part of parts) {
+        const canonical = DFC_FACE_KEYWORDS.find((kw) => kw.toLowerCase() === part.toLowerCase());
+        if (canonical) found.push(canonical);
+      }
+    }
+  }
+  return found;
+}
+
 /**
  * Compute all effective keywords currently active on `instanceId`, including
  * intrinsic card keywords, permanent/temp granted keywords, and battlefield
@@ -329,6 +456,8 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
   const instance = state.cards[instanceId];
   if (!instance) return [];
 
+  const activeFaceKeywords = extractActiveFaceKeywords(instance);
+
   // Delegate battlefield keyword evaluation to CR 613 Layer 6 when any layer effect applies
   if (
     layerCharacteristicsResolver &&
@@ -337,7 +466,28 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
   ) {
     const computed = layerCharacteristicsResolver(state, instanceId);
     if (computed) {
-      return [...computed.keywords];
+      const merged = new Map<string, string>();
+      for (const kw of computed.keywords) {
+        const trimmed = kw.trim();
+        if (trimmed) merged.set(trimmed.toLowerCase(), trimmed);
+      }
+      if (!computed.abilitiesRemoved) {
+        for (const kw of activeFaceKeywords) {
+          const trimmed = kw.trim();
+          if (trimmed && !merged.has(trimmed.toLowerCase())) {
+            merged.set(trimmed.toLowerCase(), trimmed);
+          }
+        }
+        if (dynamicStaticKeywordsResolver) {
+          for (const kw of dynamicStaticKeywordsResolver(state, instanceId)) {
+            const trimmed = kw.trim();
+            if (trimmed && !merged.has(trimmed.toLowerCase())) {
+              merged.set(trimmed.toLowerCase(), trimmed);
+            }
+          }
+        }
+      }
+      return Array.from(merged.values());
     }
   }
 
@@ -352,6 +502,7 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
   };
 
   for (const kw of instance.card.keywords) addKw(kw);
+  for (const kw of activeFaceKeywords) addKw(kw);
   for (const kw of instance.grantedKeywords) addKw(kw);
   for (const kw of instance.tempGrantedKeywords ?? []) addKw(kw);
 
@@ -376,6 +527,12 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
           }
         }
       }
+    }
+  }
+
+  if (dynamicStaticKeywordsResolver && instance.zone === 'battlefield') {
+    for (const kw of dynamicStaticKeywordsResolver(state, instanceId)) {
+      addKw(kw);
     }
   }
 

@@ -7,6 +7,13 @@ import type {
   TriggerCondition,
 } from '@/types';
 import { isCreature, isEquipment, isInstant, isLand, isPlaneswalker, isSorcery } from './cardUtils';
+import {
+  parseV4EffectClause,
+  parseV4FullLine,
+  parseV4KeywordLine,
+  parseV4StaticLine,
+  parseV4TriggerHeader,
+} from './compilerV4';
 
 // ============================================================================
 // Public Structured Metadata Types
@@ -2635,6 +2642,12 @@ function normalizeDamageTarget(rawTarget: string): {
   return null;
 }
 
+function parseClauseWithV4(clause: string, card: CardData): CompiledEffectAction[] {
+  const base = parseSingleEffectClause(clause, card);
+  if (base.length > 0) return base;
+  return parseV4EffectClause(clause, card);
+}
+
 /**
  * Parse a single-sentence or multi-sentence / compound Oracle effect clause into
  * structured `CompiledEffectAction[]`, strictly enforcing all anti-false-positive
@@ -2654,7 +2667,7 @@ export function parseExtendedEffectClause(clause: string, card: CardData): Compi
   const actions: CompiledEffectAction[] = [];
 
   for (const sub of subClauses) {
-    const parsed = parseSingleEffectClause(sub, card);
+    const parsed = parseClauseWithV4(sub, card);
     actions.push(...parsed);
   }
 
@@ -4042,7 +4055,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
           matched++;
           continue;
         }
-        const acts = parseSingleEffectClause(cl, card);
+        const acts = parseClauseWithV4(cl, card);
         if (acts.length > 0 && !acts.some((a) => a.type === 'manual_fallback')) {
           actions.push(...acts);
           matched++;
@@ -4092,7 +4105,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
           prefixRecognized = false;
         }
       } else if (modalLeadMatch && /^(?:[A-Za-z0-9'\s]{2,28}\s+—\s+)?(?:when|whenever|at\s+the\s+beginning)/i.test(modalLeadMatch[1])) {
-        const trig = parseTriggerHeader(modalLeadMatch[1], card);
+        const trig = parseTriggerHeader(modalLeadMatch[1], card) ?? parseV4TriggerHeader(modalLeadMatch[1], card);
         if (trig) {
           timing = 'triggered';
           trigger = trig.baseTrigger;
@@ -4153,7 +4166,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
           lineRecognizedCount++;
           continue;
         }
-        const acts = parseSingleEffectClause(cl, card);
+        const acts = parseClauseWithV4(cl, card);
         if (acts.length > 0 && !acts.some((a) => a.type === 'manual_fallback')) {
           allActions.push(...acts);
           lineRecognizedCount++;
@@ -4175,12 +4188,21 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
       continue;
     }
 
-    // 3. Keyword ability line (Flying, Prowess, Exalted, Extort, Cycling, Kicker, Overload, Evoke, Flashback, Cascade, Storm, Equip)
+    // 3. Keyword ability line (Flying, Prowess, Exalted, Extort, Cycling, Kicker, Overload, Evoke, Flashback, Cascade, Storm, Equip + Compiler v4 150+ keywords)
     const kwLine = parseKeywordAbilityLine(line);
     if (kwLine.recognized) {
       totalSentences++;
       recognizedSentences++;
       for (const eff of kwLine.effects) {
+        effects.push({ ...eff, id: `${eff.id}:${++effectIdxRef.n}` });
+      }
+      continue;
+    }
+    const v4KwLine = parseV4KeywordLine(line, card);
+    if (v4KwLine.recognized) {
+      totalSentences++;
+      recognizedSentences++;
+      for (const eff of v4KwLine.effects) {
         effects.push({ ...eff, id: `${eff.id}:${++effectIdxRef.n}` });
       }
       continue;
@@ -4193,8 +4215,10 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
       continue;
     }
 
-    // 5. Static ability line (anthems, tribal lords, extra land drops, control magic, enters with counters, no max hand size)
-    const staticEff = parseStaticAbilityLine(line, card, effectIdxRef);
+    // 5. Static ability line (anthems, tribal lords, extra land drops, control magic, enters with counters, no max hand size + Compiler v4 statics)
+    const staticEff =
+      parseStaticAbilityLine(line, card, effectIdxRef) ??
+      parseV4StaticLine(line, card, effectIdxRef);
     if (staticEff) {
       totalSentences++;
       recognizedSentences++;
@@ -4209,37 +4233,64 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
         ? line.replace(new RegExp(escapeRegExp(card.name), 'gi'), '~')
         : line;
     const triggerLineMatch = normalizedForTriggerSplit.match(
-      /^((?:[A-Za-z0-9'\s]{2,28}\s+—\s+)?(?:when|whenever|at\s+the\s+beginning\s+of)\s+[^,]+),\s*(.+)$/i
+      /^((?:[A-Za-z0-9'\s-]{2,28}\s+—\s+)?(?:when|whenever|at\s+the\s+beginning\s+of)\s+[^,]+),\s*(.+)$/i
     );
     if (triggerLineMatch) {
-      const headerSpec = parseTriggerHeader(triggerLineMatch[1], card);
+      const headerSpec =
+        parseTriggerHeader(triggerLineMatch[1], card) ??
+        parseV4TriggerHeader(triggerLineMatch[1], card);
       const bodyText = triggerLineMatch[2].trim();
       const bodyClauses = splitIntoClauses(bodyText);
       const clauseTotal = Math.max(1, bodyClauses.length);
-      totalSentences += clauseTotal;
 
+      let actions: CompiledEffectAction[] = [];
+      let matchedBodyClauses = 0;
+      const localUnrecognized: string[] = [];
+
+      if (headerSpec) {
+        for (const cl of bodyClauses) {
+          if (isRecognizedBoilerplateLine(cl, card)) {
+            matchedBodyClauses++;
+            continue;
+          }
+          const acts = parseClauseWithV4(cl, card);
+          if (acts.length > 0 && !acts.some((a) => a.type === 'manual_fallback')) {
+            actions.push(...acts);
+            matchedBodyClauses++;
+          } else {
+            localUnrecognized.push(cl);
+          }
+        }
+        // Fallback for paired whole-body clauses (e.g. "you may X. If you do, Y.")
+        if (matchedBodyClauses < clauseTotal) {
+          const wholeBodyActs = parseV4EffectClause(bodyText, card);
+          if (wholeBodyActs.length > 0 && !wholeBodyActs.some((a) => a.type === 'manual_fallback')) {
+            actions = wholeBodyActs;
+            matchedBodyClauses = clauseTotal;
+            localUnrecognized.length = 0;
+          }
+        }
+      }
+
+      // If standard trigger split couldn't fully parse (e.g. intervening-if or reflexive "When you do"), try parseV4FullLine!
+      if (!headerSpec || matchedBodyClauses < clauseTotal) {
+        const v4FullTrig = parseV4FullLine(line, card, effectIdxRef);
+        if (v4FullTrig?.recognized) {
+          totalSentences++;
+          recognizedSentences++;
+          effects.push(...v4FullTrig.effects);
+          continue;
+        }
+      }
+
+      totalSentences += clauseTotal;
       if (!headerSpec) {
         unrecognizedClauses.push(line);
         continue;
       }
 
-      const actions: CompiledEffectAction[] = [];
-      let matchedBodyClauses = 0;
-      for (const cl of bodyClauses) {
-        if (isRecognizedBoilerplateLine(cl, card)) {
-          matchedBodyClauses++;
-          continue;
-        }
-        const acts = parseSingleEffectClause(cl, card);
-        if (acts.length > 0 && !acts.some((a) => a.type === 'manual_fallback')) {
-          actions.push(...acts);
-          matchedBodyClauses++;
-        } else {
-          unrecognizedClauses.push(cl);
-        }
-      }
-
       recognizedSentences += matchedBodyClauses;
+      unrecognizedClauses.push(...localUnrecognized);
       if (actions.length > 0) {
         effects.push({
           id: `ext_trig:${headerSpec.kind}:${++effectIdxRef.n}`,
@@ -4263,29 +4314,41 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
       if (parsedCost) {
         const bodyClauses = splitIntoClauses(effectPart);
         const clauseTotal = Math.max(1, bodyClauses.length);
-        totalSentences += clauseTotal;
 
-        const actions: CompiledEffectAction[] = [];
+        let actions: CompiledEffectAction[] = [];
         let matchedBodyClauses = 0;
+        const localUnrecognized: string[] = [];
         for (const cl of bodyClauses) {
           if (isRecognizedBoilerplateLine(cl, card)) {
             matchedBodyClauses++;
             continue;
           }
-          const acts = parseSingleEffectClause(cl, card);
+          const acts = parseClauseWithV4(cl, card);
           if (acts.length > 0 && !acts.some((a) => a.type === 'manual_fallback')) {
             actions.push(...acts);
             matchedBodyClauses++;
           } else {
-            unrecognizedClauses.push(cl);
+            localUnrecognized.push(cl);
           }
         }
 
         const costFullyParsed = parsedCost.unrecognizedParts.length === 0;
+        if (!costFullyParsed || matchedBodyClauses < clauseTotal) {
+          const v4FullAct = parseV4FullLine(line, card, effectIdxRef);
+          if (v4FullAct?.recognized) {
+            totalSentences++;
+            recognizedSentences++;
+            effects.push(...v4FullAct.effects);
+            continue;
+          }
+        }
+
+        totalSentences += clauseTotal;
         if (costFullyParsed) {
           recognizedSentences += matchedBodyClauses;
+          unrecognizedClauses.push(...localUnrecognized);
         } else {
-          unrecognizedClauses.push(`cost:${costPart}`);
+          unrecognizedClauses.push(`cost:${costPart}`, ...localUnrecognized);
         }
 
         if (actions.length > 0 && costFullyParsed) {
@@ -4330,31 +4393,58 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
         }
         continue;
       }
+
+      // If standard activation cost parser couldn't parse (e.g. "Channel — ...", "Bloodrush — ...", "{T}, Mill a card: ..."), try parseV4FullLine!
+      const v4FullActFallback = parseV4FullLine(line, card, effectIdxRef);
+      if (v4FullActFallback?.recognized) {
+        totalSentences++;
+        recognizedSentences++;
+        effects.push(...v4FullActFallback.effects);
+        continue;
+      }
     }
 
     // 8. Spell resolution lines (Instant / Sorcery)
     if (isInstant(card) || isSorcery(card)) {
       const clauses = splitIntoClauses(line);
       const clauseTotal = Math.max(1, clauses.length);
-      totalSentences += clauseTotal;
 
-      const actions: CompiledEffectAction[] = [];
+      let actions: CompiledEffectAction[] = [];
       let matched = 0;
+      const localUnrecognized: string[] = [];
       for (const cl of clauses) {
         if (isRecognizedBoilerplateLine(cl, card)) {
           matched++;
           continue;
         }
-        const acts = parseSingleEffectClause(cl, card);
+        const acts = parseClauseWithV4(cl, card);
         if (acts.length > 0 && !acts.some((a) => a.type === 'manual_fallback')) {
           actions.push(...acts);
           matched++;
         } else {
-          unrecognizedClauses.push(cl);
+          localUnrecognized.push(cl);
         }
       }
 
+      if (matched < clauseTotal) {
+        const v4WholeSpell = parseV4FullLine(line, card, effectIdxRef);
+        if (v4WholeSpell?.recognized) {
+          totalSentences++;
+          recognizedSentences++;
+          effects.push(...v4WholeSpell.effects);
+          continue;
+        }
+        const wholeClauseActs = parseV4EffectClause(line, card);
+        if (wholeClauseActs.length > 0 && !wholeClauseActs.some((a) => a.type === 'manual_fallback')) {
+          actions = wholeClauseActs;
+          matched = clauseTotal;
+          localUnrecognized.length = 0;
+        }
+      }
+
+      totalSentences += clauseTotal;
       recognizedSentences += matched;
+      unrecognizedClauses.push(...localUnrecognized);
       if (actions.length > 0) {
         effects.push({
           id: `ext_spell_${++effectIdxRef.n}`,
@@ -4367,7 +4457,16 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
       continue;
     }
 
-    // 9. Any remaining permanent line (replacement effect, prohibition, exotic static rule)
+    // 9. Compiler v4 full-line permanent fallback (Eminence, Level up, multi-sentence permanent abilities)
+    const v4FullLine = parseV4FullLine(line, card, effectIdxRef);
+    if (v4FullLine?.recognized) {
+      totalSentences++;
+      recognizedSentences++;
+      effects.push(...v4FullLine.effects);
+      continue;
+    }
+
+    // 10. Any remaining permanent line (replacement effect, prohibition, exotic static rule)
     totalSentences++;
     unrecognizedClauses.push(line);
   }

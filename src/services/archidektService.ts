@@ -8,8 +8,53 @@ const STRICT_ARCHIDEKT_URL_REGEX =
   /^https?:\/\/(?:www\.)?archidekt\.com\/decks\/(\d{1,12})(?:\/[A-Za-z0-9._~-]*)?\/?(?:\?[^#\s]*)?(?:#[^\s]*)?$/i;
 const STRICT_DECK_PATH_REGEX = /^\/decks\/(\d{1,12})(?:\/[A-Za-z0-9._~-]*)?\/?$/;
 
-const EXCLUDED_CATEGORIES = new Set(['maybeboard', 'sideboard', 'considering']);
-const COMMANDER_CATEGORIES = new Set(['commander', 'commanders']);
+const EXCLUDED_CATEGORIES = new Set([
+  'maybeboard',
+  'sideboard',
+  'considering',
+  'companion',
+  'companions',
+  'tokens',
+  'token',
+  'outside the game',
+]);
+const COMMANDER_CATEGORIES = new Set(['commander', 'commanders', 'command zone']);
+const MAINBOARD_SECTION_NAMES = new Set(['deck', 'mainboard', 'main', 'maindeck']);
+const RECOGNIZED_BARE_SECTIONS = new Set([
+  'deck',
+  'mainboard',
+  'main',
+  'maindeck',
+  'about',
+  'creatures',
+  'creature',
+  'lands',
+  'land',
+  'ramp',
+  'removal',
+  'draw',
+  'card draw',
+  'board wipes',
+  'artifacts',
+  'artifact',
+  'enchantments',
+  'enchantment',
+  'instants',
+  'instant',
+  'sorceries',
+  'sorcery',
+  'planeswalkers',
+  'planeswalker',
+  'battles',
+  'battle',
+  'spells',
+  'tutors',
+  'interaction',
+  'protection',
+  'synergy',
+  'combo',
+  'finishers',
+]);
 
 /** Strip control characters, collapse whitespace, and cap length for untrusted deck/category strings. */
 export function sanitizeImportText(value: string, maxLength = 80): string {
@@ -117,7 +162,7 @@ interface ArchidektApiDeckResponse {
 function buildFallbackCardFromArchidekt(item: ArchidektApiCardItem): CardData | undefined {
   const oracle = item.card?.oracleCard;
   if (!oracle?.name) return undefined;
-  const name = sanitizeImportText(oracle.name, 120);
+  const name = normalizeCardLookupName(sanitizeImportText(oracle.name, 120));
   const superTypes = oracle.superTypes ?? [];
   const types = oracle.types ?? [];
   const subTypes = oracle.subTypes ?? [];
@@ -144,6 +189,22 @@ function buildFallbackCardFromArchidekt(item: ArchidektApiCardItem): CardData | 
       )
     );
 
+  const frontTypeLower = typeLine.split(/\s*\/\/\s*/)[0].toLowerCase();
+  const oracleText = oracle.text ?? '';
+  const hasPT =
+    typeof oracle.power === 'string' &&
+    oracle.power.trim() !== '' &&
+    typeof oracle.toughness === 'string' &&
+    oracle.toughness.trim() !== '';
+  const isBackground = frontTypeLower.includes('legendary') && frontTypeLower.includes('background');
+  const isVehicleOrSpacecraftCommander =
+    frontTypeLower.includes('legendary') &&
+    (/\bvehicle\b/.test(frontTypeLower) || /\bspacecraft\b/.test(frontTypeLower)) &&
+    hasPT;
+  const isOffBattlefieldCreature =
+    frontTypeLower.includes('legendary') &&
+    /isn't on the battlefield, it's a [^\n.]*\bcreature\b/i.test(oracleText);
+
   return {
     id: item.card?.uid ?? `archidekt-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
     oracleId: oracle.uid ?? `archidekt-oracle-${name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
@@ -151,7 +212,7 @@ function buildFallbackCardFromArchidekt(item: ArchidektApiCardItem): CardData | 
     manaCost: oracle.manaCost ?? '',
     cmc: typeof oracle.cmc === 'number' ? oracle.cmc : 0,
     typeLine,
-    oracleText: oracle.text ?? '',
+    oracleText,
     colors: mapColors(oracle.colors),
     colorIdentity: mapColors(oracle.colorIdentity),
     keywords: [],
@@ -164,7 +225,11 @@ function buildFallbackCardFromArchidekt(item: ArchidektApiCardItem): CardData | 
     collectorNumber: item.card?.collectorNumber ?? '',
     layout: 'normal',
     canBeCommander:
-      typeLine.toLowerCase().includes('legendary') && typeLine.toLowerCase().includes('creature'),
+      (frontTypeLower.includes('legendary') && frontTypeLower.includes('creature')) ||
+      isVehicleOrSpacecraftCommander ||
+      isOffBattlefieldCreature ||
+      /\bcan be your commander\b/i.test(oracleText),
+    isBackground: isBackground || undefined,
   };
 }
 
@@ -186,10 +251,11 @@ function parseCategoryBracketList(bracketContents: string[]): {
   for (const group of bracketContents) {
     const parts = group.split(',');
     for (const part of parts) {
+      const hasNoDeckModifier = /\{noDeck\}/i.test(part);
       const clean = normalizeCategoryName(part);
       if (!clean) continue;
       const lower = clean.toLowerCase();
-      if (EXCLUDED_CATEGORIES.has(lower)) {
+      if (EXCLUDED_CATEGORIES.has(lower) || hasNoDeckModifier) {
         isExcluded = true;
         continue;
       }
@@ -223,6 +289,7 @@ function parseDeckTextLines(text: string): {
   parsedLines: ParsedLine[];
   skippedMaybeboardCount: number;
   unparsedLines: string[];
+  detectedDeckName?: string;
 } {
   const rawLines = text.split(/\r?\n/);
   const parsedLines: ParsedLine[] = [];
@@ -232,46 +299,64 @@ function parseDeckTextLines(text: string): {
   let activeSectionCategory: string | null = null;
   let activeSectionIsCommander = false;
   let activeSectionIsExcluded = false;
+  let inAboutSection = false;
+  let detectedDeckName: string | undefined;
 
   for (const rawLine of rawLines) {
     const line = rawLine.trim();
     if (!line) continue;
 
-    // Comment or section header starting with `//` (e.g. `// Ramp` or `// Commander`)
+    // Comment or section header starting with `//` (e.g. `// Ramp`, `// Commander (1)`, `// Companion`)
     if (line.startsWith('//')) {
-      const header = sanitizeImportText(line.replace(/^\/+\s*/, '').replace(/:$/, ''), 40);
+      const stripped = line
+        .replace(/^\/+\s*/, '')
+        .replace(/\s*\(\d+\)\s*$/, '')
+        .replace(/:$/, '');
+      const header = sanitizeImportText(stripped, 40);
       if (header) {
         const lower = header.toLowerCase();
+        inAboutSection = lower === 'about';
         activeSectionIsExcluded = EXCLUDED_CATEGORIES.has(lower);
         activeSectionIsCommander = COMMANDER_CATEGORIES.has(lower);
         activeSectionCategory =
-          lower === 'deck' || lower === 'mainboard' || lower === 'main' ? null : header;
+          MAINBOARD_SECTION_NAMES.has(lower) || inAboutSection ? null : header;
       }
       continue;
     }
 
-    // Section headers without a leading quantity (e.g. `COMMANDER:`, `Ramp:`, `Maybeboard`)
+    // Section headers without a leading quantity (e.g. `COMMANDER:`, `Commander (1)`, `Companion`, `Sideboard`, `Ramp:`)
     if (!/^\d+\s*x?\s+/i.test(line)) {
-      const headerMatch = line.match(/^([A-Za-z][A-Za-z0-9 _&-]{0,39}):?$/);
+      if (inAboutSection && /^name\s+(.+)$/i.test(line)) {
+        const nameMatch = line.match(/^name\s+(.+)$/i);
+        if (nameMatch?.[1]) {
+          detectedDeckName = sanitizeImportText(nameMatch[1], 100);
+        }
+        continue;
+      }
+      const headerMatch = line.match(/^([A-Za-z][A-Za-z0-9 _&-]{0,39}?)(?:\s*\(\d+\))?:?$/);
       if (headerMatch) {
         const header = sanitizeImportText(headerMatch[1], 40);
         const lower = header.toLowerCase();
         if (
           line.endsWith(':') ||
+          /\(\d+\)$/.test(line) ||
           COMMANDER_CATEGORIES.has(lower) ||
           EXCLUDED_CATEGORIES.has(lower) ||
-          ['deck', 'mainboard', 'main', 'creatures', 'lands', 'ramp', 'removal', 'draw', 'artifacts', 'enchantments', 'instants', 'sorceries'].includes(lower)
+          RECOGNIZED_BARE_SECTIONS.has(lower)
         ) {
+          inAboutSection = lower === 'about';
           activeSectionIsExcluded = EXCLUDED_CATEGORIES.has(lower);
           activeSectionIsCommander = COMMANDER_CATEGORIES.has(lower);
           activeSectionCategory =
-            lower === 'deck' || lower === 'mainboard' || lower === 'main' ? null : header;
+            MAINBOARD_SECTION_NAMES.has(lower) || inAboutSection ? null : header;
           continue;
         }
       }
       unparsedLines.push(sanitizeImportText(line, 60));
       continue;
     }
+
+    inAboutSection = false;
 
     // Extract quantity prefix (`1x `, `1 `, `12x `)
     const qtyMatch = line.match(/^(\d{1,3})\s*x?\s+(.+)$/i);
@@ -295,17 +380,25 @@ function parseDeckTextLines(text: string): {
       })
       .trim();
 
-    // Remove foil / etched / finish markers (`*F*`, `*E*`, `*CMDR*`)
-    const hasCmdrMarker = /\*CMDR\*/i.test(remainder);
-    remainder = remainder.replace(/\*[A-Za-z]+\*/g, '').trim();
+    // Remove foil / etched / commander markers (`*F*`, `*E*`, `*F-E*`, `*CMDR*`, `#!Commander`, `<F>`, trailing `(F)`)
+    const hasCmdrMarker = /\*CMDR\*/i.test(remainder) || /\s#!?commander\b/i.test(remainder);
+    remainder = remainder
+      .replace(/\*[A-Za-z0-9-]+\*/g, '')
+      .replace(/\s#!?commander\b/gi, '')
+      .replace(/\s<(?:F|E|Foil|Etched)>/gi, '')
+      .replace(/\s\((?:F|E|Foil|Etched)\)\s*$/i, '')
+      .trim();
 
-    // Extract optional trailing set code & collector number before stripping: `(cmm) 410`, `(CMR) 332a`, `(PLST) C19-123`
+    // Extract optional trailing set code & collector number before stripping:
+    // `(cmm) 410`, `(CMR) 332a`, `(KHM) 168★`, `(STA) 10†`, `(PLST) ELD-303`, `(C19) 123/302`
     let setCode: string | undefined;
     let collectorNumber: string | undefined;
-    const printMatch = remainder.match(/\s+\(([A-Za-z0-9_-]{2,8})\)(?:\s+([A-Za-z0-9★†-]+))?\s*$/);
+    const printMatch = remainder.match(
+      /\s+\(([A-Za-z0-9_-]{2,8})\)(?:\s+([A-Za-z0-9★☆†‡Φφ*-]+)(?:\/\d+)?)?\s*$/
+    );
     if (printMatch) {
       setCode = printMatch[1].toLowerCase();
-      collectorNumber = printMatch[2] || undefined;
+      collectorNumber = printMatch[2] ? printMatch[2].replace(/\*$/, '★') : undefined;
       remainder = remainder.slice(0, printMatch.index).trim();
     }
 
@@ -342,7 +435,7 @@ function parseDeckTextLines(text: string): {
     });
   }
 
-  return { parsedLines, skippedMaybeboardCount, unparsedLines };
+  return { parsedLines, skippedMaybeboardCount, unparsedLines, detectedDeckName };
 }
 
 function mergeEntriesAndBuildResult(params: {
@@ -478,7 +571,9 @@ export const archidektService = {
     let skippedExcludedCount = 0;
 
     for (const item of rawItems) {
-      const cardName = sanitizeImportText(item.card?.oracleCard?.name ?? '', 120);
+      const cardName = normalizeCardLookupName(
+        sanitizeImportText(item.card?.oracleCard?.name ?? '', 120)
+      );
       if (!cardName) continue;
       const quantity = Math.max(1, item.quantity ?? 1);
       const rawCats = (item.categories ?? []).map(normalizeCategoryName).filter(Boolean);
@@ -543,12 +638,13 @@ export const archidektService = {
       throw new Error('Decklist text is empty.');
     }
 
-    const { parsedLines, skippedMaybeboardCount, unparsedLines } = parseDeckTextLines(text);
+    const { parsedLines, skippedMaybeboardCount, unparsedLines, detectedDeckName } =
+      parseDeckTextLines(text);
     const warnings: string[] = [];
 
     if (skippedMaybeboardCount > 0) {
       warnings.push(
-        `Skipped ${skippedMaybeboardCount} card(s) marked as Maybeboard or Sideboard.`
+        `Skipped ${skippedMaybeboardCount} card(s) marked as Maybeboard, Sideboard, or Companion.`
       );
     }
     if (unparsedLines.length > 0) {
@@ -567,6 +663,7 @@ export const archidektService = {
 
     const inferredName =
       deckName?.trim() ||
+      detectedDeckName ||
       (parsedLines.find((l) => l.isCommander)?.cardName
         ? `${parsedLines.find((l) => l.isCommander)?.cardName} — Imported`
         : 'Imported Commander Deck');

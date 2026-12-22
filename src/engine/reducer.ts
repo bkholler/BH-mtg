@@ -30,6 +30,7 @@ import {
   isLand,
   isPlaneswalker,
   isSorcery,
+  registerDynamicStaticResolvers,
   registerLayerCharacteristicsResolver,
 } from './cardUtils';
 import {
@@ -42,6 +43,11 @@ import {
   resolveCombatDamage,
 } from './combat';
 import { compileCard, compileModalModeClauses } from './compiler';
+import {
+  evaluateDynamicCostReduction,
+  evaluateDynamicStaticKeywords,
+  evaluateDynamicStaticPTBonus,
+} from './dynamicRuntime';
 import {
   drawCardsForPlayer,
   fireTriggers,
@@ -74,6 +80,7 @@ import {
   parseLoyaltyAbilities,
 } from './planeswalkers';
 import {
+  applyCounterReplacements,
   applyDamageReplacements,
   applyLifeChangeReplacements,
   evaluateEnteredTapped,
@@ -101,11 +108,16 @@ import {
   removeInternalTag,
   removePermanentFromCombat,
   runStateBasedActions,
+  setInternalTag,
   shufflePlayerLibrary,
 } from './sba';
 
-// Wire CR 613 Layer pipeline into `cardUtils` and mechanics hooks into `effects` at module load
+// Wire CR 613 Layer pipeline & dynamic static evaluators into `cardUtils`, and mechanics hooks into `effects` at module load
 registerLayerCharacteristicsResolver(evaluateCardCharacteristics);
+registerDynamicStaticResolvers({
+  evaluatePTBonus: evaluateDynamicStaticPTBonus,
+  evaluateKeywords: evaluateDynamicStaticKeywords,
+});
 registerMechanicsEffectHooks({ resolveEvokeSacrifice, exileIfFlashback });
 
 /** Check if an `ext_act:` effect ID carries an unsupported extended cost tag (cannot be activated for free!). */
@@ -307,7 +319,9 @@ function computeEffectiveSpellCost(
   }
 
   const baseCost = parseManaCost(cardInst.card.manaCost);
-  const reduction = getExtendedSpellCostReduction(state, player, cardInst);
+  const reduction =
+    getExtendedSpellCostReduction(state, player, cardInst) +
+    evaluateDynamicCostReduction(state, player, cardInst, { skipExtendedHandled: true });
   if (reduction > 0) {
     baseCost.generic = Math.max(0, baseCost.generic - reduction);
   }
@@ -953,7 +967,36 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
   );
   if (state.status === 'finished') return;
 
-  state.activePlayerIndex = getNextAlivePlayerIndex(state, state.activePlayerIndex);
+  // Check for granted extra turns (Time Warp / Nexus of Fate / v4:extra_turn)
+  let extraTurnPlayerIdx = -1;
+  const activePlayer = state.players[state.activePlayerIndex];
+  const candidatePlayers = activePlayer
+    ? [activePlayer, ...state.players.filter((p) => p.id !== activePlayer.id)]
+    : state.players;
+  for (const p of candidatePlayers) {
+    if (p.eliminated) continue;
+    const extraTurnCard = Object.values(state.cards).find(
+      (c) => c && c.ownerId === p.id && (parseInt(getInternalTagValue(c, 'player_extra_turns') ?? '0', 10) || 0) > 0
+    );
+    if (extraTurnCard) {
+      const remaining = (parseInt(getInternalTagValue(extraTurnCard, 'player_extra_turns') ?? '0', 10) || 0) - 1;
+      if (remaining > 0) {
+        setInternalTag(extraTurnCard, 'player_extra_turns', String(remaining));
+      } else {
+        removeInternalTag(extraTurnCard, 'player_extra_turns');
+      }
+      extraTurnPlayerIdx = state.players.findIndex((pl) => pl.id === p.id);
+      const msg = `${p.name} takes an extra turn!`;
+      events.push(msg);
+      appendLog(state, 'system', msg, { actorPlayerId: p.id });
+      break;
+    }
+  }
+
+  state.activePlayerIndex =
+    extraTurnPlayerIdx >= 0
+      ? extraTurnPlayerIdx
+      : getNextAlivePlayerIndex(state, state.activePlayerIndex);
   beginNewTurn(state, events);
 }
 
@@ -999,7 +1042,13 @@ function advanceToNextStep(state: GameState, events: string[]): void {
         for (const bfId of [...state.zones.battlefield]) {
           const saga = state.cards[bfId];
           if (!saga || isPhasedOut(saga) || saga.controllerId !== active.id) continue;
-          if (!saga.card.typeLine.toLowerCase().includes('saga')) continue;
+          // Skip transformed back faces (e.g. Reflection of Kiki-Jiki is no longer a Saga!)
+          if (saga.activeFaceIndex === 1) continue;
+          const activeFaceType =
+            saga.activeFaceIndex !== undefined && saga.card.cardFaces?.[saga.activeFaceIndex]?.typeLine
+              ? saga.card.cardFaces[saga.activeFaceIndex].typeLine
+              : saga.card.typeLine;
+          if (!activeFaceType.toLowerCase().includes('saga')) continue;
           const nextLore = (saga.counters['lore'] ?? 0) + 1;
           saga.counters['lore'] = nextLore;
           const compiled = compileCard(saga.card);
@@ -1028,7 +1077,7 @@ function advanceToNextStep(state: GameState, events: string[]): void {
             });
             events.push(`${saga.card.name} advances to Chapter ${nextLore}.`);
           }
-          // CR 714.4: Sacrifice Saga after final chapter (default 3)
+          // CR 714.4: Sacrifice Saga after final chapter (default 3) — UNLESS final chapter transforms it (e.g. Fable of the Mirror-Breaker)!
           const maxChapter = Math.max(
             3,
             ...compiled.effects
@@ -1037,7 +1086,17 @@ function advanceToNextStep(state: GameState, events: string[]): void {
                 return m ? parseInt(m[1], 10) : 0;
               })
           );
-          if (nextLore >= maxChapter) {
+          const transformsOnFinalChapter =
+            saga.card.layout === 'transform' ||
+            chapterEffs.some((e) =>
+              e.actions.some(
+                (a) => a.type === 'scripted_handler' && a.scriptId.includes('v4:transform_self')
+              )
+            ) ||
+            /exile\s+this\s+saga,\s*then\s+return\s+it\s+to\s+the\s+battlefield\s+transformed/i.test(
+              saga.card.oracleText ?? ''
+            );
+          if (nextLore >= maxChapter && !transformsOnFinalChapter) {
             moveCardToZone(state, bfId, 'graveyard', { events });
             events.push(`${saga.card.name} is sacrificed after its final chapter.`);
           }
@@ -1101,7 +1160,7 @@ function advanceToNextStep(state: GameState, events: string[]): void {
 
     case 'end_of_combat': {
       state.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
-      // Check for granted extra combat phase across ALL cards owned/controlled by active player (persists even if Aurelia died during combat!)
+      // Check for granted extra combat phase across ALL cards owned/controlled by active player (Aurelia & v4:extra_combat)
       const extraCombatSource = active
         ? Object.values(state.cards).find(
             (c) =>
@@ -1110,6 +1169,15 @@ function advanceToNextStep(state: GameState, events: string[]): void {
               getInternalTagValue(c, 'aurelia_extra_combat') === String(state.turnNumber)
           )
         : undefined;
+      const dynamicExtraCombatCard =
+        !extraCombatSource && active
+          ? Object.values(state.cards).find(
+              (c) =>
+                c &&
+                c.ownerId === active.id &&
+                (parseInt(getInternalTagValue(c, 'player_extra_combats') ?? '0', 10) || 0) > 0
+            )
+          : undefined;
       if (extraCombatSource) {
         removeInternalTag(extraCombatSource, 'aurelia_extra_combat');
         setStep(state, 'beginning_of_combat');
@@ -1119,6 +1187,22 @@ function advanceToNextStep(state: GameState, events: string[]): void {
         appendLog(state, 'combat', msg, {
           actorPlayerId: active?.id,
           cardName: extraCombatSource.card.name,
+        });
+      } else if (dynamicExtraCombatCard) {
+        const rem =
+          (parseInt(getInternalTagValue(dynamicExtraCombatCard, 'player_extra_combats') ?? '0', 10) || 0) - 1;
+        if (rem > 0) {
+          setInternalTag(dynamicExtraCombatCard, 'player_extra_combats', String(rem));
+        } else {
+          removeInternalTag(dynamicExtraCombatCard, 'player_extra_combats');
+        }
+        setStep(state, 'beginning_of_combat');
+        state.priorityPlayerIndex = state.activePlayerIndex;
+        const msg = `${active?.name ?? 'Active player'} begins an additional combat phase!`;
+        events.push(msg);
+        appendLog(state, 'combat', msg, {
+          actorPlayerId: active?.id,
+          cardName: dynamicExtraCombatCard.card.name,
         });
       } else {
         setStep(state, 'postcombat_main');
@@ -2160,6 +2244,29 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         tapped: entersTapped,
         events,
         onEnteredBattlefield: (enteredId) => {
+          // CR 714.3a: Land Sagas (e.g. Urza's Saga) enter with a lore counter and trigger Chapter I immediately
+          if (land.card.typeLine.toLowerCase().includes('saga')) {
+            const rep = applyCounterReplacements(next, enteredId, 'lore', 1, 'etb');
+            land.counters['lore'] = (land.counters['lore'] ?? 0) + rep.finalAmount;
+            const sagaCompiled = compileCard(land.card);
+            for (const se of sagaCompiled.effects) {
+              if (se.id.startsWith('saga_ch_1') || se.id.includes('_ch1_')) {
+                next.stack.push({
+                  id: `stk_saga_etb_${next.actionSequence}_${next.stack.length + 1}_${enteredId}`,
+                  kind: 'triggered_ability',
+                  sourceInstanceId: enteredId,
+                  controllerId: player.id,
+                  cardName: land.card.name,
+                  card: land.card,
+                  abilityText: se.description,
+                  targets: [],
+                  automationTier: se.tier,
+                  compiledEffects: [se],
+                  createdAtTurn: next.turnNumber,
+                });
+              }
+            }
+          }
           fireTriggers(next, 'etb', { sourceInstanceId: enteredId }, events);
           fireTriggers(next, 'landfall', { sourceInstanceId: enteredId }, events);
         },
@@ -2365,7 +2472,10 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         card: cardInst.card,
         targets,
         chosenModes: action.chosenModes,
-        xValue: cost.xCount > 0 ? xValue : undefined,
+        xValue:
+          cost.xCount > 0 || (action.xValue !== undefined && action.xValue > 0)
+            ? xValue
+            : undefined,
         automationTier: compiled.tier,
         compiledEffects: effectiveEffects,
         requiresManualResolution: compiled.tier === 'manual',

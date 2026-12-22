@@ -84,4 +84,15 @@ export {
 
 export { EXTRA_SCRIPTED_STAPLE_NAMES } from './staplesExtra';
 export { TOP500_STAPLE_NAMES } from './staplesTop500';
+export { TOP2000_STAPLE_NAMES } from './staplesTop2000';
+export { COMMANDERS_TOP1000_NAMES } from './commandersTop1000';
+export { COMMANDERS_TOP2000_NAMES } from './commandersTop2000';
 export { classifyCardCoverage } from './compilerPatterns';
+export {
+  executeDynamicScriptedHandler,
+  getRequiredTargetForDynamicScriptId,
+  evaluateDynamicStaticPTBonus,
+  evaluateDynamicStaticKeywords,
+  evaluateDynamicCostReduction,
+  evaluateDynamicCondition,
+} from './dynamicRuntime';
