@@ -242,8 +242,9 @@ export function ZoneViewerModal({
                 Hidden {zoneTitle} ({cards.length} cards)
               </p>
               <p className="text-xs max-w-md" style={{ color: 'var(--text-secondary)' }}>
-                Library order is hidden for multiplayer privacy. Peek Top N or Search Full Library
-                below to inspect cards privately (logged transparently to the table).
+                {zone === 'exile'
+                  ? 'These exiled cards are face-down and hidden from you for multiplayer privacy.'
+                  : 'Library order is hidden for multiplayer privacy. Peek Top N or Search Full Library below to inspect cards privately (logged transparently to the table).'}
               </p>
               {zone === 'library' && (
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">

@@ -42,21 +42,23 @@ export function ManualPeekModal({
   const targetPlayer = gameState.players.find((p) => p.id === peek.targetPlayerId);
   const viewerPlayer = gameState.players.find((p) => p.id === peek.viewerPlayerId);
 
+  const validPeekIds = useMemo(
+    () =>
+      peek.cardInstanceIds.filter((id) => {
+        const c = gameState.cards[id];
+        if (!c) return false;
+        return c.zone === peek.zone && (peek.zone === 'exile' || c.ownerId === peek.targetPlayerId);
+      }),
+    [peek.cardInstanceIds, peek.zone, peek.targetPlayerId, gameState.cards],
+  );
+  const validPeekKey = validPeekIds.join(',');
+
   // Keep local top-order state in sync whenever cards are moved out of the peeked zone
+  // or a new peek starts (works for both host state and redacted multiplayer views).
   useEffect(() => {
-    const stillInZone = peek.cardInstanceIds.filter((id) => {
-      const c = gameState.cards[id];
-      if (!c) return false;
-      if (peek.zone === 'library') {
-        return (gameState.zones.libraries[peek.targetPlayerId] ?? []).includes(id);
-      }
-      if (peek.zone === 'hand') {
-        return (gameState.zones.hands[peek.targetPlayerId] ?? []).includes(id);
-      }
-      return gameState.zones.exile.includes(id);
-    });
-    setOrderedIds(stillInZone);
-  }, [peek.id, peek.cardInstanceIds, peek.zone, peek.targetPlayerId, gameState.cards, gameState.zones]);
+    setOrderedIds(validPeekIds);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [peek.id, validPeekKey]);
 
   const cards = useMemo(() => {
     return orderedIds

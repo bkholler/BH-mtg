@@ -12,7 +12,13 @@ import type {
   PlayerState,
   UserProfile,
 } from '@/types';
-import { applyAction, createSandboxGame, DEFAULT_GAME_SETTINGS } from '@/engine';
+import {
+  applyAction,
+  createSandboxGame,
+  DEFAULT_GAME_SETTINGS,
+  mergePrivateView,
+  redactGameStateForPublic,
+} from '@/engine';
 import { roomService } from '@/services';
 import { LobbyView } from '@/ui/lobby/LobbyView';
 import { SandboxView, type SandboxLaunchConfig } from '@/ui/sandbox/SandboxView';
@@ -949,5 +955,300 @@ describe('Full Manual Tabletop UI & Controls', () => {
     expect(peekModal).toBeInTheDocument();
     fireEvent.click(within(peekModal).getByRole('button', { name: /^Done$/i }));
     expect(screen.queryByRole('dialog', { name: /Peek Forest's Library/i })).not.toBeInTheDocument();
+  });
+
+  it('renders all peeked cards in ManualPeekModal under redacted multiplayer state (redactGameStateForPublic + mergePrivateView)', () => {
+    const deck = makeTestDeck();
+    let state = createSandboxGame({
+      roomId: 'mp-peek-room',
+      players: [
+        { id: 'p1', uid: 'p1', name: 'Ben', isBot: false, deck, clearOpeningHand: false },
+        { id: 'p2', uid: 'p2', name: 'Forest', isBot: false, deck, clearOpeningHand: false },
+      ],
+      settings: { ...DEFAULT_GAME_SETTINGS, rulesMode: 'full_manual' },
+    });
+
+    const expectedTop3Ids = state.zones.libraries.p1.slice(0, 3);
+    const expectedTop3Names = expectedTop3Ids.map((id) => state.cards[id].card.name);
+
+    // Non-host player p2 peeks top 3 of opponent p1's library
+    const peekRes = applyAction(state, {
+      type: 'MANUAL_PEEK_LIBRARY',
+      playerId: 'p2',
+      targetPlayerId: 'p1',
+      zone: 'library',
+      count: 3,
+      from: 'top',
+    });
+    expect(peekRes.ok).toBe(true);
+    if (!peekRes.ok) return;
+    state = peekRes.state;
+
+    // Redact public state & merge p2's private view (exact multiplayer client pipeline)
+    const { publicState, privateViews } = redactGameStateForPublic(state);
+    const p2ClientState = mergePrivateView(publicState, privateViews.p2);
+
+    // Verify library zone array truly contains hidden placeholders, not real IDs
+    expect(p2ClientState.zones.libraries.p1.every((id) => id.startsWith('hidden_lib_'))).toBe(true);
+
+    const onDispatch = vi.fn();
+    render(
+      <GameTableView
+        room={buildManualRoom('full_manual')}
+        gameState={p2ClientState}
+        myPlayerId="p2"
+        isHost={false}
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const peekModal = screen.getByRole('dialog', { name: /Peek Ben's Library/i });
+    expect(peekModal).toBeInTheDocument();
+    expect(within(peekModal).queryByText(/No remaining cards/i)).not.toBeInTheDocument();
+    expect(within(peekModal).getByText(/Ben's Library \(3\)/i)).toBeInTheDocument();
+
+    for (const cardName of expectedTop3Names) {
+      expect(within(peekModal).getAllByText(cardName).length).toBeGreaterThanOrEqual(1);
+    }
+
+    // Clicking Field on the first peeked card dispatches MANUAL_MOVE_CARD with the real instanceId
+    fireEvent.click(within(peekModal).getAllByRole('button', { name: /^Field$/i })[0]);
+    expect(onDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'MANUAL_MOVE_CARD',
+        playerId: 'p2',
+        instanceId: expectedTop3Ids[0],
+        toZone: 'battlefield',
+        toOwnerId: 'p2',
+      }),
+    );
+  });
+
+  it('handles MDFC Spell//Land clicks, Adventure Creature drags, Full-Manual toolbar Hide/Show, hidden face-down clones, Keep Counters on command/GY, and redacted Exile copy', () => {
+    const state = buildManualState();
+
+    // Add an MDFC Spell//Land, an Adventure Creature, a pure Land, and a pure Instant to p1's hand
+    const mdfcSpellLand = makeInstance(
+      'c-hand-mdfc',
+      makeCard({
+        name: 'Malakir Rebirth // Malakir Mire',
+        manaCost: '{B}',
+        cmc: 1,
+        typeLine: 'Instant // Land',
+        layout: 'modal_dfc',
+        cardFaces: [
+          {
+            name: 'Malakir Rebirth',
+            manaCost: '{B}',
+            typeLine: 'Instant',
+            oracleText: 'Choose target creature.',
+          },
+          {
+            name: 'Malakir Mire',
+            manaCost: '',
+            typeLine: 'Land',
+            oracleText: 'Malakir Mire enters tapped.',
+          },
+        ],
+      }),
+      'p1',
+      'hand',
+    );
+
+    const adventureCreature = makeInstance(
+      'c-hand-adventure',
+      makeCard({
+        name: 'Brazen Borrower // Petty Theft',
+        manaCost: '{1}{U}{U}',
+        cmc: 3,
+        typeLine: 'Creature — Faerie Rogue // Instant — Adventure',
+        power: '3',
+        toughness: '1',
+        layout: 'adventure',
+        cardFaces: [
+          {
+            name: 'Brazen Borrower',
+            manaCost: '{1}{U}{U}',
+            typeLine: 'Creature — Faerie Rogue',
+            oracleText: 'Flash, flying',
+            power: '3',
+            toughness: '1',
+          },
+          {
+            name: 'Petty Theft',
+            manaCost: '{1}{U}',
+            typeLine: 'Instant — Adventure',
+            oracleText: 'Return target nonland permanent an opponent controls to its owner’s hand.',
+          },
+        ],
+      }),
+      'p1',
+      'hand',
+    );
+
+    const pureLand = makeInstance(
+      'c-hand-island',
+      makeCard({
+        name: 'Island',
+        typeLine: 'Basic Land — Island',
+      }),
+      'p1',
+      'hand',
+      { automationTier: 'scripted' },
+    );
+
+    const pureInstant = makeInstance(
+      'c-hand-counterspell',
+      makeCard({
+        name: 'Counterspell',
+        manaCost: '{U}{U}',
+        cmc: 2,
+        typeLine: 'Instant',
+      }),
+      'p1',
+      'hand',
+      { automationTier: 'scripted' },
+    );
+
+    // Add an opponent's hidden face-down permanent on battlefield and an all-redacted opponent exile
+    const hiddenOppMorph = makeInstance(
+      'c-opp-morph',
+      makeCard({ name: 'Hidden Card', typeLine: 'Unknown' }),
+      'p2',
+      'battlefield',
+      { faceDown: true },
+    );
+
+    const hiddenOppExile = makeInstance(
+      'c-opp-exile-fd',
+      makeCard({ name: 'Hidden Card', typeLine: 'Unknown' }),
+      'p2',
+      'exile',
+      { faceDown: true },
+    );
+
+    state.cards[mdfcSpellLand.instanceId] = mdfcSpellLand;
+    state.cards[adventureCreature.instanceId] = adventureCreature;
+    state.cards[pureLand.instanceId] = pureLand;
+    state.cards[pureInstant.instanceId] = pureInstant;
+    state.cards[hiddenOppMorph.instanceId] = hiddenOppMorph;
+    state.cards[hiddenOppExile.instanceId] = hiddenOppExile;
+    state.zones.hands.p1 = ['c-hand-mdfc', 'c-hand-adventure', 'c-hand-island', 'c-hand-counterspell'];
+    state.zones.battlefield.push('c-opp-morph');
+    state.zones.exile = ['c-opp-exile-fd'];
+
+    const onDispatch = vi.fn();
+    render(
+      <GameTableView
+        room={buildManualRoom('full_manual')}
+        gameState={state}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const handDock = screen.getByLabelText('Mana Pool and Hand');
+
+    // 1. Clicking MDFC Spell//Land in Full Manual -> CAST_SPELL (NOT PLAY_LAND)
+    fireEvent.click(within(handDock).getByText('Malakir Rebirth // Malakir Mire'));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: 'c-hand-mdfc',
+      fromZone: 'hand',
+    });
+
+    // 2. Clicking pure Land in Full Manual -> PLAY_LAND
+    fireEvent.click(within(handDock).getByText('Island'));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'PLAY_LAND',
+      playerId: 'p1',
+      instanceId: 'c-hand-island',
+    });
+
+    // 3. Dragging Adventure Creature onto Battlefield -> MANUAL_MOVE_CARD (battlefield), NOT CAST_SPELL
+    const yourBoard = screen.getByLabelText('Your Battlefield');
+    const adventurePayload = JSON.stringify({
+      source: 'hand',
+      instanceId: 'c-hand-adventure',
+      cardName: 'Brazen Borrower // Petty Theft',
+      isLand: false,
+    });
+    fireEvent.drop(yourBoard, {
+      dataTransfer: {
+        getData: (mime: string) =>
+          mime === 'application/x-bh-mtg-card' ? adventurePayload : '',
+      },
+    });
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: 'c-hand-adventure',
+      toZone: 'battlefield',
+      toOwnerId: 'p1',
+    });
+
+    // 4. Dragging pure Instant onto Battlefield -> CAST_SPELL
+    const instantPayload = JSON.stringify({
+      source: 'hand',
+      instanceId: 'c-hand-counterspell',
+      cardName: 'Counterspell',
+      isLand: false,
+    });
+    fireEvent.drop(yourBoard, {
+      dataTransfer: {
+        getData: (mime: string) =>
+          mime === 'application/x-bh-mtg-card' ? instantPayload : '',
+      },
+    });
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: 'c-hand-counterspell',
+      fromZone: 'hand',
+      targets: undefined,
+    });
+
+    // 5. Opponent's hidden face-down permanent is clonable in ManualTabletopToolbar and labeled cleanly (no raw "Hidden Card")
+    const toolbar = screen.getByTestId('manual-tabletop-toolbar');
+    fireEvent.click(within(toolbar).getByRole('button', { name: /Tokens \/ Copy/i }));
+    const cloneSelect = screen.getByLabelText('Permanent to clone');
+    expect(cloneSelect.textContent).toContain('Face-Down Creature (2/2) (Forest)');
+    expect(cloneSelect.textContent).not.toContain('Hidden Card');
+    fireEvent.change(cloneSelect, { target: { value: 'c-opp-morph' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Create Copy$/i }));
+    expect(onDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'MANUAL_CLONE_PERMANENT',
+        instanceId: 'c-opp-morph',
+      }),
+    );
+
+    // 6. Hide Bar in TabletopAssistDrawer genuinely collapses ManualTabletopToolbar in Full Manual mode, and Manual Bar re-opens it
+    fireEvent.click(screen.getByTitle(/Open Tabletop Assist manual controls/i));
+    const drawer = screen.getByLabelText('Tabletop Assist Controls');
+    fireEvent.click(within(drawer).getByRole('button', { name: /Hide Bar/i }));
+    expect(screen.queryByTestId('manual-tabletop-toolbar')).not.toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole('button', { name: /Manual Bar/i }));
+    expect(screen.getByTestId('manual-tabletop-toolbar')).toBeInTheDocument();
+
+    // 7. Keep Counters checkbox is visible in Move Card tab for Graveyard & Command Zone (Skullbriar)
+    fireEvent.click(within(drawer).getByRole('button', { name: /^Move Card$/i }));
+    fireEvent.click(within(drawer).getByRole('button', { name: /^command$/i }));
+    expect(within(drawer).getByLabelText(/Keep Counters/i)).toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole('button', { name: /^graveyard$/i }));
+    expect(within(drawer).getByLabelText(/Keep Counters/i)).toBeInTheDocument();
+    fireEvent.click(within(drawer).getByLabelText(/Keep Counters/i));
+    // Also confirm no raw "Hidden Card" string leaks in TabletopAssistDrawer dropdowns
+    expect(drawer.textContent).not.toContain('Hidden Card');
+
+    // 8. Redacted opponent Exile shows exile-specific privacy copy (never "Library order is hidden")
+    fireEvent.click(screen.getByRole('button', { name: /Ex 1/i }));
+    expect(screen.getByText(/Hidden Exile \(1 cards\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/exiled cards are face-down and hidden/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Library order is hidden/i)).not.toBeInTheDocument();
   });
 });

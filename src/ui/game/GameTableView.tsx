@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlaskConical, RotateCcw, Trophy, Users, Zap } from 'lucide-react';
-import { getLegalActions } from '@/engine';
+import { getLegalActions, isCardPermanentFace, isPureLandCard } from '@/engine';
 import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
 import type {
   CardInstance,
@@ -96,17 +96,21 @@ export function GameTableView({
   }, []);
   const [expandedOpponentId, setExpandedOpponentId] = useState<string | null>(null);
   const [fullBoardOpponentId, setFullBoardOpponentId] = useState<string | null>(null);
+  const isFullManual = gameState.settings.rulesMode === 'full_manual';
   const [assistOpen, setAssistOpen] = useState(false);
   const [assistInitialTab, setAssistInitialTab] = useState<AssistTab | undefined>(undefined);
-  const [manualToolbarOpen, setManualToolbarOpen] = useState(false);
+  const [manualToolbarOpen, setManualToolbarOpen] = useState<boolean>(isFullManual);
   const [tokenDialogTrigger, setTokenDialogTrigger] = useState(0);
   const [cardContextMenu, setCardContextMenu] = useState<CardContextMenuState | null>(null);
   const [libraryContextMenu, setLibraryContextMenu] = useState<LibraryContextMenuState | null>(null);
   const [dismissedPeekIds, setDismissedPeekIds] = useState<string[]>([]);
   const [minimizedManualChoice, setMinimizedManualChoice] = useState(false);
 
-  const isFullManual = gameState.settings.rulesMode === 'full_manual';
-  const showManualToolbar = isFullManual || manualToolbarOpen;
+  useEffect(() => {
+    setManualToolbarOpen(isFullManual);
+  }, [isFullManual]);
+
+  const showManualToolbar = manualToolbarOpen;
 
   const handleCardContextMenu = useCallback((e: React.MouseEvent, instance: CardInstance) => {
     e.preventDefault();
@@ -466,7 +470,7 @@ export function GameTableView({
       setPinnedCardId(instance.instanceId);
       if (isFullManual) {
         setClickNotice(null);
-        if (isLandType(instance.card.typeLine)) {
+        if (isPureLandCard(instance.card)) {
           onDispatchAction({
             type: 'PLAY_LAND',
             playerId: myPlayerId,
@@ -533,8 +537,7 @@ export function GameTableView({
 
       if (isFullManual) {
         setClickNotice(null);
-        const isInstantOrSorcery = /\b(instant|sorcery)\b/i.test(inst.card.typeLine);
-        if (isInstantOrSorcery) {
+        if (!isCardPermanentFace(inst.card, inst.activeFaceIndex)) {
           onDispatchAction({
             type: 'CAST_SPELL',
             playerId: myPlayerId,

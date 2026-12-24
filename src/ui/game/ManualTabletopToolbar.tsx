@@ -25,7 +25,7 @@ import { MANA_COLORS, MANA_TEXT_COLOR, MANA_TOKEN_VAR } from './helpers';
 import {
   ALL_MANUAL_STEPS,
   EXPANDED_TOKEN_PRESETS,
-  getActiveCardFaceDisplay,
+  getCardDisplayLabel,
   QUICK_PLAYER_COUNTERS,
   UNDERCITY_ROOMS,
 } from './manualPresets';
@@ -138,12 +138,12 @@ export function ManualTabletopToolbar({
     () =>
       gameState.zones.battlefield
         .map((id) => gameState.cards[id])
-        .filter((c): c is CardInstance => Boolean(c && c.card.name !== 'Hidden Card')),
+        .filter((c): c is CardInstance => Boolean(c && (c.card.name !== 'Hidden Card' || c.faceDown))),
     [gameState.zones.battlefield, gameState.cards],
   );
 
   const effectiveCloneTargetId =
-    cloneTargetId && gameState.cards[cloneTargetId]
+    cloneTargetId && battlefieldPermanents.some((p) => p.instanceId === cloneTargetId)
       ? cloneTargetId
       : battlefieldPermanents[0]?.instanceId ?? '';
 
@@ -455,10 +455,11 @@ export function ManualTabletopToolbar({
           Clear
         </button>
 
-        {onClose && !isFullManual && (
+        {onClose && (
           <button
             type="button"
             onClick={onClose}
+            aria-label="Hide Manual Tools bar"
             className="p-0.5 rounded hover:bg-white/10 cursor-pointer ml-1"
             style={{ color: 'var(--text-muted)' }}
             title="Hide Manual Tools bar"
@@ -1735,8 +1736,7 @@ export function ManualTabletopToolbar({
                 {battlefieldPermanents.length === 0 && <option value="">No permanents on battlefield</option>}
                 {battlefieldPermanents.map((p) => {
                   const ownerName = gameState.players.find((pl) => pl.id === p.controllerId)?.name ?? '';
-                  const activeFaceName = getActiveCardFaceDisplay(p).name;
-                  const label = p.faceDown ? `Face-Down (${activeFaceName})` : activeFaceName;
+                  const label = getCardDisplayLabel(p);
                   return (
                     <option key={p.instanceId} value={p.instanceId}>
                       {label} ({ownerName})

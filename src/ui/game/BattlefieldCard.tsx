@@ -970,32 +970,6 @@ export function BattlefieldCard({
               <span className="text-[10px] font-semibold uppercase" style={{ color: 'var(--text-secondary)' }}>
                 Custom Group
               </span>
-              {attachedTargetLabel && (
-                <span
-                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] leading-none truncate max-w-[116px]"
-                  style={{
-                    backgroundColor: 'rgba(59, 130, 246, 0.16)',
-                    color: '#93c5fd',
-                  }}
-                  title={`Attached to ${attachedTargetLabel}`}
-                >
-                  <Link2 className="w-2.5 h-2.5 shrink-0" />
-                  <span className="truncate">{attachedTargetLabel}</span>
-                </span>
-              )}
-              {instance.note && (
-                <span
-                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] leading-none truncate max-w-[120px]"
-                  style={{
-                    backgroundColor: 'rgba(251, 191, 36, 0.16)',
-                    color: '#fde68a',
-                  }}
-                  title={instance.note}
-                >
-                  <StickyNote className="w-2.5 h-2.5 shrink-0" />
-                  <span className="truncate">{instance.note}</span>
-                </span>
-              )}
               {instance.customGroup && (
                 <button
                   type="button"

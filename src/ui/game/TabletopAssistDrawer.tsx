@@ -38,6 +38,7 @@ import {
   ALL_MOVE_ZONES,
   EXPANDED_TOKEN_PRESETS,
   getActiveCardFaceDisplay,
+  getCardDisplayLabel,
   isPermanentPhasedOutDisplay,
   QUICK_CARD_COUNTERS,
   QUICK_CARD_NOTES,
@@ -234,7 +235,7 @@ export function TabletopAssistDrawer({
         if (c.card.name !== 'Hidden Card') return true;
         return c.zone === 'battlefield' && c.faceDown;
       })
-      .sort((a, b) => a.card.name.localeCompare(b.card.name));
+      .sort((a, b) => getCardDisplayLabel(a).localeCompare(getCardDisplayLabel(b)));
   }, [gameState.cards]);
 
   const battlefieldCards = useMemo(() => {
@@ -242,6 +243,11 @@ export function TabletopAssistDrawer({
       .map((id) => gameState.cards[id])
       .filter((c): c is CardInstance => Boolean(c));
   }, [gameState.zones.battlefield, gameState.cards]);
+
+  const effectiveCloneSourceId =
+    cloneSourceId && battlefieldCards.some((c) => c.instanceId === cloneSourceId)
+      ? cloneSourceId
+      : battlefieldCards[0]?.instanceId ?? '';
 
   const activeCardId =
     (overrideCardId && gameState.cards[overrideCardId] ? overrideCardId : null) ??
@@ -1581,7 +1587,7 @@ export function TabletopAssistDrawer({
                 {selectableCards.length === 0 && <option value="">No visible cards</option>}
                 {selectableCards.map((c) => (
                   <option key={c.instanceId} value={c.instanceId}>
-                    {c.card.name} ({c.zone})
+                    {getCardDisplayLabel(c)} ({c.zone})
                   </option>
                 ))}
               </select>
@@ -2167,7 +2173,7 @@ export function TabletopAssistDrawer({
                             .filter((c) => c.instanceId !== activeCard.instanceId)
                             .map((c) => (
                               <option key={c.instanceId} value={c.instanceId}>
-                                {c.card.name} ({gameState.players.find((p) => p.id === c.controllerId)?.name ?? ''})
+                                {getCardDisplayLabel(c)} ({gameState.players.find((p) => p.id === c.controllerId)?.name ?? ''})
                               </option>
                             ))}
                         </optgroup>
@@ -2405,7 +2411,7 @@ export function TabletopAssistDrawer({
                     }}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    Remove {activeCard.card.name} from Sandbox
+                    Remove {getCardDisplayLabel(activeCard)} from Sandbox
                   </button>
                 )}
               </>
@@ -2431,7 +2437,7 @@ export function TabletopAssistDrawer({
               </span>
               <select
                 aria-label="Select permanent to copy"
-                value={cloneSourceId || battlefieldCards[0]?.instanceId || ''}
+                value={effectiveCloneSourceId}
                 onChange={(e) => setCloneSourceId(e.target.value)}
                 className="w-full rounded px-2 py-1.5 text-xs outline-none"
                 style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
@@ -2439,7 +2445,7 @@ export function TabletopAssistDrawer({
                 {battlefieldCards.length === 0 && <option value="">No permanents on battlefield</option>}
                 {battlefieldCards.map((c) => (
                   <option key={c.instanceId} value={c.instanceId}>
-                    {c.card.name} ({gameState.players.find((p) => p.id === c.controllerId)?.name ?? ''})
+                    {getCardDisplayLabel(c)} ({gameState.players.find((p) => p.id === c.controllerId)?.name ?? ''})
                   </option>
                 ))}
               </select>
@@ -2455,14 +2461,13 @@ export function TabletopAssistDrawer({
               </div>
               <button
                 type="button"
-                disabled={!(cloneSourceId || battlefieldCards[0]?.instanceId)}
+                disabled={!effectiveCloneSourceId}
                 onClick={() => {
-                  const id = cloneSourceId || battlefieldCards[0]?.instanceId;
-                  if (!id) return;
+                  if (!effectiveCloneSourceId) return;
                   onDispatchAction({
                     type: 'MANUAL_CLONE_PERMANENT',
                     playerId: myPlayerId,
-                    instanceId: id,
+                    instanceId: effectiveCloneSourceId,
                     controllerId: targetPlayer?.id ?? myPlayerId,
                     count: Math.max(1, Math.min(20, tokenCount)),
                     tapped: tokenTapped,
@@ -2692,7 +2697,7 @@ export function TabletopAssistDrawer({
               >
                 {selectableCards.map((c) => (
                   <option key={c.instanceId} value={c.instanceId}>
-                    {c.card.name} ({c.zone})
+                    {getCardDisplayLabel(c)} ({c.zone})
                   </option>
                 ))}
               </select>
@@ -2807,14 +2812,6 @@ export function TabletopAssistDrawer({
                     />
                     Face-Down
                   </label>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={moveKeepCounters}
-                      onChange={(e) => setMoveKeepCounters(e.target.checked)}
-                    />
-                    Keep Counters
-                  </label>
                   {activeCard && getActiveCardFaceDisplay(activeCard).hasMultipleFaces && moveToZone === 'battlefield' && (
                     <label className="inline-flex items-center gap-1.5 cursor-pointer">
                       <input
@@ -2828,6 +2825,18 @@ export function TabletopAssistDrawer({
                 </div>
               </div>
             )}
+
+            <label
+              className="inline-flex items-center gap-1.5 text-xs cursor-pointer"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <input
+                type="checkbox"
+                checked={moveKeepCounters}
+                onChange={(e) => setMoveKeepCounters(e.target.checked)}
+              />
+              Keep Counters
+            </label>
 
             <button
               type="button"
@@ -2863,7 +2872,7 @@ export function TabletopAssistDrawer({
               }}
             >
               <ArrowRightLeft className="w-3.5 h-3.5" />
-              Move {activeCard ? activeCard.card.name : 'Card'} to {moveToZone}
+              Move {activeCard ? getCardDisplayLabel(activeCard) : 'Card'} to {moveToZone}
             </button>
           </div>
         )}

@@ -343,3 +343,14 @@ export function getActiveCardFaceDisplay(instance: CardInstance): {
 export function isPermanentPhasedOutDisplay(instance: CardInstance): boolean {
   return Boolean(instance.phasedOut || instance.notes?.includes('__phased_out:'));
 }
+
+/** Display-only label that masks hidden face-down permanents cleanly (never shows raw "Hidden Card"). */
+export function getCardDisplayLabel(instance: CardInstance): string {
+  if (instance.faceDown) {
+    if (instance.card.name === 'Hidden Card') {
+      return 'Face-Down Creature (2/2)';
+    }
+    return `Face-Down (${getActiveCardFaceDisplay(instance).name})`;
+  }
+  return getActiveCardFaceDisplay(instance).name;
+}
