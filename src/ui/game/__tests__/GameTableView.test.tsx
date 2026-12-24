@@ -3,6 +3,8 @@ import '@testing-library/jest-dom/vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { CardData, CardInstance, GameAction, GameRoom, GameState, PlayerState } from '@/types';
+import { goadCreature } from '@/engine';
+import { detectVfxDiff } from '@/ui/vfx';
 import { GameTableView } from '../index';
 
 beforeEach(() => {
@@ -1058,5 +1060,380 @@ describe('GameTableView', () => {
       instanceId: 'c-sol-ring',
       customGroup: null,
     });
+  });
+
+  it('allows attacking an opponent Planeswalker and splitting attackers across multiple targets in Focus layout, plus Goad warning and Spacebar confirm', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const jaceCard = makeCard({
+      name: 'Jace, the Mind Sculptor',
+      manaCost: '{2}{U}{U}',
+      cmc: 4,
+      typeLine: 'Legendary Planeswalker — Jace',
+      loyalty: '4',
+      colors: ['U'],
+      colorIdentity: ['U'],
+    });
+    const angelCard = makeCard({
+      name: 'Serra Angel',
+      manaCost: '{3}{W}{W}',
+      cmc: 5,
+      typeLine: 'Creature — Angel',
+      keywords: ['Flying', 'Vigilance'],
+      colors: ['W'],
+      power: '4',
+      toughness: '4',
+    });
+
+    const base = buildPlayingState({
+      phase: 'combat',
+      step: 'declare_attackers',
+      stack: [],
+    });
+    const stateWithPw: GameState = {
+      ...base,
+      cards: {
+        ...base.cards,
+        'c-angel': makeInstance('c-angel', angelCard, 'p1', 'battlefield'),
+        'c-p2-jace': makeInstance('c-p2-jace', jaceCard, 'p2', 'battlefield', {
+          counters: { loyalty: 4 },
+        }),
+      },
+      zones: {
+        ...base.zones,
+        battlefield: [...base.zones.battlefield, 'c-angel', 'c-p2-jace'],
+      },
+    };
+
+    const { rerender } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={stateWithPw}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // 1. Select opponent's Planeswalker via its Planeswalker pill and assign Questing Beast to it
+    fireEvent.click(screen.getByRole('button', { name: /Attack Planeswalker Jace, the Mind Sculptor/i }));
+    fireEvent.click(screen.getByText('Questing Beast'));
+
+    // 2. Also select Serra Angel, then use the split-attack dropdown to aim Serra Angel at Meren Bot (p3)
+    fireEvent.click(screen.getByText('Serra Angel'));
+    const angelTargetSelect = screen.getByLabelText('Attack target for Serra Angel');
+    fireEvent.change(angelTargetSelect, { target: { value: 'p3' } });
+
+    // 3. Pressing Space confirms drafted attackers instead of silently skipping combat!
+    fireEvent.keyDown(window, { key: ' ' });
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [
+        { attackerId: 'c-beast', defendingPlayerId: 'p2', defendingPlaneswalkerId: 'c-p2-jace' },
+        { attackerId: 'c-angel', defendingPlayerId: 'p3' },
+      ],
+    });
+
+    // 4. Verify Goad alert & TopControlBar "Must Attack (Goad)" label when a creature is goaded
+    const goadedState: GameState = structuredClone(stateWithPw);
+    goadCreature(goadedState, 'c-beast', 'p2');
+    rerender(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={goadedState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/Questing Beast must attack/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Must Attack \(Goad\)/i })).toBeInTheDocument();
+  });
+
+  it('supports full combat parity in 4-Player Quad layout: Planeswalker attacks, evasion hints, multi-blocking for Menace (#1/#2), and No Blocks', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const jaceCard = makeCard({
+      name: 'Jace, the Mind Sculptor',
+      typeLine: 'Legendary Planeswalker — Jace',
+      loyalty: '4',
+    });
+    const bearCard = makeCard({
+      name: 'Grizzly Bears',
+      typeLine: 'Creature — Bear',
+      power: '2',
+      toughness: '2',
+    });
+    const menaceCard = makeCard({
+      name: 'Boggart Brute',
+      typeLine: 'Creature — Goblin',
+      keywords: ['Menace'],
+      power: '3',
+      toughness: '2',
+    });
+
+    const base = buildPlayingState({
+      phase: 'combat',
+      step: 'declare_attackers',
+      stack: [],
+    });
+    const quadAtkState: GameState = {
+      ...base,
+      cards: {
+        ...base.cards,
+        'c-bear': makeInstance('c-bear', bearCard, 'p1', 'battlefield'),
+        'c-p2-jace': makeInstance('c-p2-jace', jaceCard, 'p2', 'battlefield', {
+          counters: { loyalty: 4 },
+        }),
+        'c-p2-menace': makeInstance('c-p2-menace', menaceCard, 'p2', 'battlefield'),
+      },
+      zones: {
+        ...base.zones,
+        battlefield: [...base.zones.battlefield, 'c-bear', 'c-p2-jace', 'c-p2-menace'],
+      },
+    };
+
+    const { rerender } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={quadAtkState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // Switch into 4-Player Full Quad layout via Settings
+    fireEvent.click(screen.getByRole('button', { name: /Settings/i }));
+    fireEvent.click(screen.getByRole('button', { name: '4-Player Full Quad' }));
+
+    // Attack Jace directly in Quad layout by clicking the Planeswalker card (must not bubble to p2 seat!)
+    fireEvent.click(screen.getByText('Jace, the Mind Sculptor'));
+    fireEvent.click(screen.getByText('Questing Beast'));
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Attackers \(1\)/i }));
+
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [
+        { attackerId: 'c-beast', defendingPlayerId: 'p2', defendingPlaneswalkerId: 'c-p2-jace' },
+      ],
+    });
+
+    // Now test Declare Blockers in Quad layout: Flying Aurelia + Menace Boggart Brute attacking p1!
+    const quadBlkState: GameState = {
+      ...quadAtkState,
+      activePlayerIndex: 1,
+      priorityPlayerIndex: 0,
+      step: 'declare_blockers',
+      combat: {
+        active: true,
+        attackers: [
+          { attackerId: 'c-p2-cmd', defendingPlayerId: 'p1', blockerIds: [], blocked: false },
+          { attackerId: 'c-p2-menace', defendingPlayerId: 'p1', blockerIds: [], blocked: false },
+        ],
+        blockers: [],
+        damageAssigned: false,
+      },
+    };
+    rerender(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={quadBlkState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // With 0 blockers drafted, "No Blocks" button is clearly available
+    expect(screen.getByRole('button', { name: /^No Blocks$/i })).toBeInTheDocument();
+
+    // Select ground Grizzly Bears -> Flying Aurelia shows Flying evasion reason; Menace Brute accepts 1st block and warns Menace (1/2)!
+    fireEvent.click(screen.getByText('Grizzly Bears'));
+    expect(screen.getAllByText(/Flying/i).length).toBeGreaterThan(0);
+
+    const bruteLabels = screen.getAllByText('Boggart Brute');
+    fireEvent.click(bruteLabels[bruteLabels.length - 1]);
+    expect(screen.getByText(/Menace \(1\/2\)/i)).toBeInTheDocument();
+
+    // Assign 2nd blocker (Questing Beast) to Boggart Brute -> #1 and #2 order badges appear and Confirm Blockers (2) dispatches both!
+    fireEvent.click(screen.getByText('Questing Beast'));
+    const bruteLabels2 = screen.getAllByText('Boggart Brute');
+    fireEvent.click(bruteLabels2[bruteLabels2.length - 1]);
+
+    expect(screen.getByText(/#1 Grizzly Bears/i)).toBeInTheDocument();
+    expect(screen.getByText(/#2 Questing Beast/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Blockers \(2\)/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'DECLARE_BLOCKERS',
+      playerId: 'p1',
+      blockers: [
+        { blockerId: 'c-bear', blockingAttackerId: 'c-p2-menace' },
+        { blockerId: 'c-beast', blockingAttackerId: 'c-p2-menace' },
+      ],
+    });
+  });
+
+  it('displays clear step labels across all 6 combat substeps, hides stale blocker banner after declaring, shows combat damage recap chips, and emits Planeswalker/Commander combat VFX', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+
+    // 1. beginning_of_combat -> "To Attackers"
+    const beginState = buildPlayingState({ phase: 'combat', step: 'beginning_of_combat', stack: [] });
+    const { rerender } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={beginState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /To Attackers/i })).toBeInTheDocument();
+
+    // 2. declare_blockers when defender has ALREADY declared blockers (logged) -> Declare Blockers confirm banner hides and TopControlBar shows "To First Strike" (when first striker in combat)
+    const fsAttacker = makeCard({
+      name: 'Silver Knight',
+      typeLine: 'Creature — Knight',
+      keywords: ['First strike'],
+      power: '2',
+      toughness: '2',
+    });
+    const postBlockState = buildPlayingState({
+      activePlayerIndex: 0,
+      priorityPlayerIndex: 0,
+      phase: 'combat',
+      step: 'declare_blockers',
+      stack: [],
+      cards: {
+        ...beginState.cards,
+        'c-fs': makeInstance('c-fs', fsAttacker, 'p1', 'battlefield'),
+      },
+      zones: {
+        ...beginState.zones,
+        battlefield: [...beginState.zones.battlefield, 'c-fs'],
+      },
+      combat: {
+        active: true,
+        attackers: [{ attackerId: 'c-fs', defendingPlayerId: 'p2', blockerIds: [], blocked: false }],
+        blockers: [],
+        damageAssigned: false,
+      },
+      log: [
+        {
+          id: 'log-blk-1',
+          turn: 4,
+          phase: 'combat',
+          step: 'declare_blockers',
+          timestamp: '2026-01-01T00:02:00.000Z',
+          category: 'combat',
+          actorPlayerId: 'p2',
+          message: 'Aurelia Bot declares no blockers.',
+        },
+      ],
+    });
+    rerender(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={postBlockState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /To First Strike/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^No Blocks$/i })).not.toBeInTheDocument();
+
+    // 3. combat_damage -> "To End Combat" + inline combat damage recap chip!
+    const dmgState = buildPlayingState({
+      phase: 'combat',
+      step: 'combat_damage',
+      stack: [],
+      combat: {
+        active: true,
+        attackers: [{ attackerId: 'c-beast', defendingPlayerId: 'p2', blockerIds: [], blocked: false }],
+        blockers: [],
+        damageAssigned: true,
+      },
+      log: [
+        {
+          id: 'log-dmg-1',
+          turn: 4,
+          phase: 'combat',
+          step: 'combat_damage',
+          timestamp: '2026-01-01T00:02:05.000Z',
+          category: 'damage',
+          actorPlayerId: 'p1',
+          message: 'Questing Beast deals 6 combat damage to Aurelia Bot.',
+        },
+      ],
+    });
+    rerender(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={dmgState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /^End Combat$/i })).toBeInTheDocument();
+    expect(screen.getByTestId('combat-damage-recap-chip')).toHaveTextContent(
+      /Questing Beast deals 6 combat damage to Aurelia Bot/i,
+    );
+
+    // 4. end_of_combat -> "To Main 2"
+    const endCombatState = buildPlayingState({
+      phase: 'combat',
+      step: 'end_of_combat',
+      stack: [],
+    });
+    rerender(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={endCombatState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /To Main 2/i })).toBeInTheDocument();
+
+    // 5. Verify VFX diff emits Planeswalker loyalty damage banner + Commander damage progress detail
+    const jaceCard = makeCard({ name: 'Jace Beleren', typeLine: 'Legendary Planeswalker — Jace', loyalty: '5' });
+    const prevVfx: GameState = {
+      ...dmgState,
+      actionSequence: 10,
+      cards: {
+        ...dmgState.cards,
+        'c-pw': makeInstance('c-pw', jaceCard, 'p2', 'battlefield', { counters: { loyalty: 5 } }),
+      },
+      zones: { ...dmgState.zones, battlefield: [...dmgState.zones.battlefield, 'c-pw'] },
+    };
+    const nextVfx: GameState = {
+      ...prevVfx,
+      actionSequence: 11,
+      cards: {
+        ...prevVfx.cards,
+        'c-pw': { ...prevVfx.cards['c-pw'], counters: { loyalty: 2 } },
+      },
+      players: prevVfx.players.map((p) =>
+        p.id === 'p2'
+          ? { ...p, life: 28, commanderDamageTaken: { 'c-p1-cmd': 20 } }
+          : p,
+      ),
+    };
+    const diff = detectVfxDiff(prevVfx, nextVfx, 1000);
+    expect(diff.cardPulses['c-pw']).toBe('damage');
+    expect(diff.events.some((e) => e.kind === 'combat_damage' && /Jace Beleren -3 Loyalty/i.test(e.label))).toBe(true);
+    expect(diff.events.some((e) => e.kind === 'combat_damage' && /Cmd dmg: 20\/21/i.test(e.detail ?? ''))).toBe(true);
   });
 });

@@ -20,7 +20,11 @@ import {
   Wrench,
   Zap,
 } from 'lucide-react';
-import { getEffectiveKeywords, getEffectivePowerToughness } from '@/engine';
+import {
+  getEffectiveKeywords,
+  getEffectivePowerToughness,
+  getGoadConstraints,
+} from '@/engine';
 import { getCardVfxClass, KeywordBadgeStrip, type CardVfxPulse } from '@/ui/vfx';
 import type { CardInstance, GameAction, GameState, ManaColor } from '@/types';
 import type { CardDisplayStyle } from './displayPrefs';
@@ -31,6 +35,7 @@ import {
   type CardDragPayload,
 } from './dragTypes';
 import {
+  formatAttackTargetName,
   getCardAccentColor,
   getCardArtUrl,
   getCardFullImageUrl,
@@ -64,6 +69,12 @@ export interface BattlefieldCardProps {
   draftBlockingName?: string;
   isActiveAttacker?: boolean;
   isActiveBlocker?: boolean;
+  blockOrderIndex?: number;
+  isAttackablePlaneswalker?: boolean;
+  isSelectedAttackTarget?: boolean;
+  draftedAttackersOnThisCount?: number;
+  isSelectableIncomingAttacker?: boolean;
+  blockIneligibilityReason?: string | null;
   isTargetable?: boolean;
   isTargeted?: boolean;
   /** Callbacks */
@@ -101,6 +112,12 @@ export function BattlefieldCard({
   draftBlockingName,
   isActiveAttacker = false,
   isActiveBlocker = false,
+  blockOrderIndex,
+  isAttackablePlaneswalker = false,
+  isSelectedAttackTarget = false,
+  draftedAttackersOnThisCount = 0,
+  isSelectableIncomingAttacker = false,
+  blockIneligibilityReason = null,
   isTargetable = false,
   isTargeted = false,
   draggableCard,
@@ -210,6 +227,39 @@ export function BattlefieldCard({
     ? gameState.players.find((p) => p.id === instance.ownerId)?.name ?? 'Opponent'
     : null;
 
+  // Live combat relationship badges (derived straight from GameState + draft labels)
+  const activeAtkEntry = gameState.combat.active
+    ? gameState.combat.attackers.find((a) => a.attackerId === instance.instanceId)
+    : undefined;
+  const resolvedAttackTargetLabel =
+    draftDefenderName ??
+    (activeAtkEntry ? formatAttackTargetName(gameState, activeAtkEntry) : undefined);
+  const activeBlockerCount = activeAtkEntry?.blockerIds.length ?? 0;
+
+  const activeBlkEntry = gameState.combat.active
+    ? gameState.combat.blockers.find((b) => b.blockerId === instance.instanceId)
+    : undefined;
+  const resolvedBlockingLabel =
+    draftBlockingName ??
+    (activeBlkEntry ? gameState.cards[activeBlkEntry.blockingAttackerId]?.card.name : undefined);
+  const resolvedBlockOrder =
+    blockOrderIndex ??
+    (activeBlkEntry
+      ? (() => {
+          const atk = gameState.combat.attackers.find(
+            (a) => a.attackerId === activeBlkEntry.blockingAttackerId,
+          );
+          if (!atk || atk.blockerIds.length < 2) return undefined;
+          const idx = atk.blockerIds.indexOf(instance.instanceId);
+          return idx >= 0 ? idx + 1 : undefined;
+        })()
+      : undefined);
+
+  const goadInfo =
+    showCreatureStats && instance.zone === 'battlefield'
+      ? getGoadConstraints(gameState, instance.instanceId)
+      : null;
+
   // Subtle matte ring highlights — never loud neon clutter
   let borderColor = 'rgba(255, 255, 255, 0.1)';
   let boxShadow: string | undefined;
@@ -220,6 +270,15 @@ export function BattlefieldCard({
   } else if (isTargetable) {
     borderColor = 'var(--accent-hover)';
     boxShadow = '0 0 0 2px rgba(96, 165, 250, 0.36)';
+  } else if (isSelectedAttackTarget || draftedAttackersOnThisCount > 0) {
+    borderColor = 'var(--status-damage)';
+    boxShadow = '0 0 0 2px rgba(248, 113, 113, 0.5)';
+  } else if (isAttackablePlaneswalker) {
+    borderColor = 'rgba(248, 113, 113, 0.65)';
+    boxShadow = '0 0 0 1px rgba(248, 113, 113, 0.32)';
+  } else if (isSelectableIncomingAttacker && !blockIneligibilityReason) {
+    borderColor = 'var(--status-warning)';
+    boxShadow = '0 0 0 2px rgba(251, 191, 36, 0.48)';
   } else if (isDraftAttacker || isActiveAttacker) {
     borderColor = 'var(--status-damage)';
     boxShadow = '0 0 0 2px rgba(248, 113, 113, 0.38)';
@@ -248,8 +307,9 @@ export function BattlefieldCard({
     }
   }
 
-  const handleCardClick = () => {
+  const handleCardClick = (e: React.MouseEvent) => {
     if (onPrimaryAction) {
+      e.stopPropagation();
       onPrimaryAction(instance);
     } else {
       onInspectPin(instance.instanceId);
@@ -658,6 +718,25 @@ export function BattlefieldCard({
                   <span className="truncate">{instance.note}</span>
                 </span>
               )}
+              {goadInfo?.isGoaded && (
+                <span
+                  className="rounded px-1 py-0.5 text-[8px] font-bold uppercase leading-none"
+                  style={{
+                    backgroundColor: 'rgba(180, 83, 9, 0.94)',
+                    color: '#fef3c7',
+                    border: '1px solid rgba(251, 191, 36, 0.6)',
+                  }}
+                  title={`Goaded — must attack if able${
+                    goadInfo.forbiddenDefendingPlayerIds.length > 0
+                      ? ` (not ${goadInfo.forbiddenDefendingPlayerIds
+                          .map((pid) => gameState.players.find((p) => p.id === pid)?.name ?? pid)
+                          .join(', ')})`
+                      : ''
+                  }`}
+                >
+                  Goaded
+                </span>
+              )}
               {instance.summoningSick && showCreatureStats && !instance.tapped && (
                 <span
                   className="rounded px-1 py-0.5 text-[8px] font-medium leading-none"
@@ -704,24 +783,87 @@ export function BattlefieldCard({
             )}
 
             {/* Combat / Target state overlay */}
-            {(isDraftAttacker || isActiveAttacker || isDraftBlocker || isActiveBlocker || isTargetable) && (
-              <div className="absolute inset-x-1 bottom-7 flex justify-center">
+            {(isDraftAttacker ||
+              isActiveAttacker ||
+              isDraftBlocker ||
+              isActiveBlocker ||
+              isAttackablePlaneswalker ||
+              isSelectableIncomingAttacker ||
+              isTargetable) && (
+              <div className="absolute inset-x-1 bottom-7 flex flex-col items-center gap-0.5">
                 {(isDraftAttacker || isActiveAttacker) && (
                   <span
-                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[8px] font-bold uppercase shadow"
-                    style={{ backgroundColor: 'rgba(225, 29, 72, 0.92)', color: '#fff' }}
+                    className="inline-flex items-center gap-0.5 max-w-full rounded px-1.5 py-0.5 text-[8px] font-bold uppercase shadow truncate"
+                    style={{ backgroundColor: 'rgba(225, 29, 72, 0.94)', color: '#fff' }}
+                    title={
+                      resolvedAttackTargetLabel
+                        ? `Attacking ${resolvedAttackTargetLabel}${
+                            activeBlockerCount > 0 ? ` (${activeBlockerCount} blocker${activeBlockerCount === 1 ? '' : 's'})` : ''
+                          }`
+                        : 'Attacking'
+                    }
                   >
-                    <Swords className="w-2.5 h-2.5" />
-                    {draftDefenderName ? `→ ${draftDefenderName}` : 'ATK'}
+                    <Swords className="w-2.5 h-2.5 shrink-0" />
+                    <span className="truncate">
+                      {resolvedAttackTargetLabel ? `→ ${resolvedAttackTargetLabel}` : 'ATK'}
+                    </span>
+                    {activeBlockerCount > 0 && (
+                      <span className="ml-0.5 rounded bg-blue-950/80 px-1 text-[7px] text-sky-200 shrink-0">
+                        {activeBlockerCount}B
+                      </span>
+                    )}
                   </span>
                 )}
                 {(isDraftBlocker || isActiveBlocker) && (
                   <span
-                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[8px] font-bold uppercase shadow"
-                    style={{ backgroundColor: 'rgba(37, 99, 235, 0.92)', color: '#fff' }}
+                    className="inline-flex items-center gap-0.5 max-w-full rounded px-1.5 py-0.5 text-[8px] font-bold uppercase shadow truncate"
+                    style={{ backgroundColor: 'rgba(37, 99, 235, 0.94)', color: '#fff' }}
+                    title={
+                      resolvedBlockingLabel
+                        ? `Blocking ${resolvedBlockingLabel}${resolvedBlockOrder ? ` (Damage order #${resolvedBlockOrder})` : ''}`
+                        : 'Blocking'
+                    }
                   >
-                    <Shield className="w-2.5 h-2.5" />
-                    {draftBlockingName ? `BLK` : 'BLK'}
+                    <Shield className="w-2.5 h-2.5 shrink-0" />
+                    <span className="truncate">
+                      {resolvedBlockOrder ? `#${resolvedBlockOrder} ` : ''}
+                      {resolvedBlockingLabel ? `→ ${resolvedBlockingLabel}` : 'BLK'}
+                    </span>
+                  </span>
+                )}
+                {isAttackablePlaneswalker && !isTargetable && (
+                  <span
+                    className="inline-flex items-center gap-0.5 max-w-full rounded px-1.5 py-0.5 text-[8px] font-bold uppercase shadow truncate"
+                    style={{
+                      backgroundColor:
+                        draftedAttackersOnThisCount > 0 || isSelectedAttackTarget
+                          ? 'rgba(225, 29, 72, 0.95)'
+                          : 'rgba(127, 29, 29, 0.9)',
+                      color: '#fff',
+                    }}
+                  >
+                    <Swords className="w-2.5 h-2.5 shrink-0" />
+                    {draftedAttackersOnThisCount > 0
+                      ? `ATK (${draftedAttackersOnThisCount})`
+                      : isSelectedAttackTarget
+                        ? 'Target PW'
+                        : 'Attack PW'}
+                  </span>
+                )}
+                {isSelectableIncomingAttacker && !isTargetable && (
+                  <span
+                    className="inline-flex items-center gap-0.5 max-w-full rounded px-1.5 py-0.5 text-[8px] font-bold uppercase shadow truncate"
+                    style={
+                      blockIneligibilityReason
+                        ? { backgroundColor: 'rgba(17, 20, 27, 0.92)', color: 'var(--text-muted)' }
+                        : { backgroundColor: 'var(--status-warning)', color: '#120909' }
+                    }
+                    title={blockIneligibilityReason ?? 'Click to block this attacker'}
+                  >
+                    <Shield className="w-2.5 h-2.5 shrink-0" />
+                    <span className="truncate">
+                      {blockIneligibilityReason ? blockIneligibilityReason : 'Block'}
+                    </span>
                   </span>
                 )}
                 {isTargetable && !isDraftAttacker && !isDraftBlocker && (
@@ -1209,6 +1351,19 @@ export function BattlefieldCard({
                 Frozen
               </span>
             )}
+            {goadInfo?.isGoaded && (
+              <span
+                className="rounded px-1 py-0.5 text-[9px] font-bold uppercase leading-none"
+                style={{
+                  backgroundColor: 'rgba(180, 83, 9, 0.94)',
+                  color: '#fef3c7',
+                  border: '1px solid rgba(251, 191, 36, 0.6)',
+                }}
+                title="Goaded — must attack if able"
+              >
+                Goaded
+              </span>
+            )}
             {instance.tapped && (
               <span
                 className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold uppercase leading-none"
@@ -1235,24 +1390,76 @@ export function BattlefieldCard({
           </div>
 
           {/* Combat / Targeting status */}
-          {(isDraftAttacker || isActiveAttacker || isDraftBlocker || isActiveBlocker || isTargetable) && (
-            <div className="absolute bottom-1 left-1 flex items-center gap-1">
+          {(isDraftAttacker ||
+            isActiveAttacker ||
+            isDraftBlocker ||
+            isActiveBlocker ||
+            isAttackablePlaneswalker ||
+            isSelectableIncomingAttacker ||
+            isTargetable) && (
+            <div className="absolute bottom-1 left-1 right-12 flex items-center gap-1 flex-wrap">
               {(isDraftAttacker || isActiveAttacker) && (
                 <span
-                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
-                  style={{ backgroundColor: 'rgba(225, 29, 72, 0.92)', color: '#fff' }}
+                  className="inline-flex items-center gap-0.5 max-w-full rounded px-1.5 py-0.5 text-[9px] font-bold uppercase truncate"
+                  style={{ backgroundColor: 'rgba(225, 29, 72, 0.94)', color: '#fff' }}
+                  title={resolvedAttackTargetLabel ? `Attacking ${resolvedAttackTargetLabel}` : 'Attacking'}
                 >
-                  <Swords className="w-2.5 h-2.5" />
-                  {draftDefenderName ? `→ ${draftDefenderName}` : 'ATK'}
+                  <Swords className="w-2.5 h-2.5 shrink-0" />
+                  <span className="truncate">
+                    {resolvedAttackTargetLabel ? `→ ${resolvedAttackTargetLabel}` : 'ATK'}
+                  </span>
+                  {activeBlockerCount > 0 && (
+                    <span className="ml-0.5 rounded bg-blue-950/80 px-1 text-[8px] text-sky-200 shrink-0">
+                      {activeBlockerCount}B
+                    </span>
+                  )}
                 </span>
               )}
               {(isDraftBlocker || isActiveBlocker) && (
                 <span
-                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
-                  style={{ backgroundColor: 'rgba(37, 99, 235, 0.92)', color: '#fff' }}
+                  className="inline-flex items-center gap-0.5 max-w-full rounded px-1.5 py-0.5 text-[9px] font-bold uppercase truncate"
+                  style={{ backgroundColor: 'rgba(37, 99, 235, 0.94)', color: '#fff' }}
+                  title={resolvedBlockingLabel ? `Blocking ${resolvedBlockingLabel}` : 'Blocking'}
                 >
-                  <Shield className="w-2.5 h-2.5" />
-                  {draftBlockingName ? `Blocks ${draftBlockingName}` : 'BLK'}
+                  <Shield className="w-2.5 h-2.5 shrink-0" />
+                  <span className="truncate">
+                    {resolvedBlockOrder ? `#${resolvedBlockOrder} ` : ''}
+                    {resolvedBlockingLabel ? `→ ${resolvedBlockingLabel}` : 'BLK'}
+                  </span>
+                </span>
+              )}
+              {isAttackablePlaneswalker && !isTargetable && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
+                  style={{
+                    backgroundColor:
+                      draftedAttackersOnThisCount > 0 || isSelectedAttackTarget
+                        ? 'rgba(225, 29, 72, 0.95)'
+                        : 'rgba(127, 29, 29, 0.9)',
+                    color: '#fff',
+                  }}
+                >
+                  <Swords className="w-2.5 h-2.5 shrink-0" />
+                  {draftedAttackersOnThisCount > 0
+                    ? `ATK (${draftedAttackersOnThisCount})`
+                    : isSelectedAttackTarget
+                      ? 'Target PW'
+                      : 'Attack PW'}
+                </span>
+              )}
+              {isSelectableIncomingAttacker && !isTargetable && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase truncate"
+                  style={
+                    blockIneligibilityReason
+                      ? { backgroundColor: 'rgba(17, 20, 27, 0.92)', color: 'var(--text-muted)' }
+                      : { backgroundColor: 'var(--status-warning)', color: '#120909' }
+                  }
+                >
+                  <Shield className="w-2.5 h-2.5 shrink-0" />
+                  <span className="truncate">
+                    {blockIneligibilityReason ? blockIneligibilityReason : 'Block'}
+                  </span>
                 </span>
               )}
               {isTargetable && !isDraftAttacker && !isDraftBlocker && (

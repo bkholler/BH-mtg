@@ -17,7 +17,7 @@ interface Point {
 
 interface BezierArc {
   id: string;
-  kind: 'steal' | 'combat';
+  kind: 'steal' | 'combat' | 'block';
   d: string;
   endX: number;
   endY: number;
@@ -172,7 +172,12 @@ function getAnchorCenter(
   };
 }
 
-function buildQuadraticArc(id: string, kind: 'steal' | 'combat', from: Point, to: Point): BezierArc {
+function buildQuadraticArc(
+  id: string,
+  kind: 'steal' | 'combat' | 'block',
+  from: Point,
+  to: Point,
+): BezierArc {
   const midX = (from.x + to.x) / 2;
   const midY = (from.y + to.y) / 2;
   const dist = Math.hypot(to.x - from.x, to.y - from.y);
@@ -516,6 +521,9 @@ export interface TableVfxLayerProps {
   gameState: GameState;
   vfx: GameVfxState;
   enabled: boolean;
+  /** Optional live combat draft overlays for red attack arcs & blue block arcs */
+  draftAttackers?: Record<string, { defendingPlayerId: string; defendingPlaneswalkerId?: string }>;
+  draftBlockers?: Record<string, string>;
 }
 
 /**
@@ -523,13 +531,15 @@ export interface TableVfxLayerProps {
  * so banners never overlap the RightSidebar LIFO Stack).
  *
  * Progressively enhances with DOM anchors (`[data-vfx-player]` & `[data-vfx-card]`)
- * when present to anchor floating life popups and quadratic Bézier steal/combat arcs
+ * when present to anchor floating life popups and quadratic Bézier steal/combat/block arcs
  * directly onto exact seats and cards, while falling back cleanly to center-stage bursts.
  */
 export function TableVfxLayer({
   gameState,
   vfx,
   enabled,
+  draftAttackers,
+  draftBlockers,
 }: TableVfxLayerProps): JSX.Element | null {
   const layerRef = useRef<HTMLDivElement | null>(null);
   const [anchoredLifeCoords, setAnchoredLifeCoords] = useState<Record<string, Point>>({});
@@ -576,29 +586,87 @@ export function TableVfxLayer({
     }
 
     if (gameState.combat.active && gameState.combat.attackers.length > 0) {
-      for (const atk of gameState.combat.attackers.slice(0, 8)) {
+      for (const atk of gameState.combat.attackers.slice(0, 12)) {
         const fromPt = getAnchorCenter(
           layerRect,
           `[data-vfx-card="${escapeAttr(atk.attackerId)}"]`,
         );
         if (!fromPt) continue;
-        const blockerId = atk.blockerIds[0];
-        const toPt =
-          (blockerId
-            ? getAnchorCenter(layerRect, `[data-vfx-card="${escapeAttr(blockerId)}"]`)
+
+        // Attack arc: points to targeted Planeswalker if present, otherwise defending player seat
+        const targetPt =
+          (atk.defendingPlaneswalkerId
+            ? getAnchorCenter(
+                layerRect,
+                `[data-vfx-card="${escapeAttr(atk.defendingPlaneswalkerId)}"]`,
+              )
             : null) ??
           getAnchorCenter(
             layerRect,
             `[data-vfx-player="${escapeAttr(atk.defendingPlayerId)}"]`,
           );
-        if (toPt) {
-          arcs.push(buildQuadraticArc(`combat-${atk.attackerId}`, 'combat', fromPt, toPt));
+        if (targetPt) {
+          arcs.push(buildQuadraticArc(`combat-${atk.attackerId}`, 'combat', fromPt, targetPt));
+        }
+
+        // Blue dashed blocking arcs from EVERY assigned blocker to this attacker
+        for (const blockerId of atk.blockerIds) {
+          const blkPt = getAnchorCenter(
+            layerRect,
+            `[data-vfx-card="${escapeAttr(blockerId)}"]`,
+          );
+          if (blkPt) {
+            arcs.push(
+              buildQuadraticArc(`block-${blockerId}-${atk.attackerId}`, 'block', blkPt, fromPt),
+            );
+          }
+        }
+      }
+    } else if (draftAttackers) {
+      // Live preview arcs while selecting attackers (including Planeswalker targets)
+      for (const [attackerId, target] of Object.entries(draftAttackers).slice(0, 12)) {
+        const fromPt = getAnchorCenter(
+          layerRect,
+          `[data-vfx-card="${escapeAttr(attackerId)}"]`,
+        );
+        if (!fromPt) continue;
+        const targetPt =
+          (target.defendingPlaneswalkerId
+            ? getAnchorCenter(
+                layerRect,
+                `[data-vfx-card="${escapeAttr(target.defendingPlaneswalkerId)}"]`,
+              )
+            : null) ??
+          getAnchorCenter(
+            layerRect,
+            `[data-vfx-player="${escapeAttr(target.defendingPlayerId)}"]`,
+          );
+        if (targetPt) {
+          arcs.push(buildQuadraticArc(`draft-combat-${attackerId}`, 'combat', fromPt, targetPt));
+        }
+      }
+    }
+
+    if (draftBlockers) {
+      for (const [blockerId, attackerId] of Object.entries(draftBlockers).slice(0, 12)) {
+        const blkPt = getAnchorCenter(
+          layerRect,
+          `[data-vfx-card="${escapeAttr(blockerId)}"]`,
+        );
+        const atkPt = getAnchorCenter(
+          layerRect,
+          `[data-vfx-card="${escapeAttr(attackerId)}"]`,
+        );
+        if (blkPt && atkPt) {
+          arcs.push(
+            buildQuadraticArc(`draft-block-${blockerId}-${attackerId}`, 'block', blkPt, atkPt),
+          );
         }
       }
     }
 
     setBezierArcs(arcs);
-  }, [enabled, vfx.events, vfx.playerLifeDeltas, gameState.combat]);
+  }, [enabled, vfx.events, vfx.playerLifeDeltas, gameState.combat, draftAttackers, draftBlockers]);
 
   if (!enabled) return null;
 
@@ -634,23 +702,38 @@ export function TableVfxLayer({
               <stop offset="100%" stopColor="#a78bfa" stopOpacity="0.95" />
             </linearGradient>
           </defs>
-          {bezierArcs.map((arc) => (
-            <g key={arc.id} data-vfx-arc={arc.kind}>
-              <path
-                d={arc.d}
-                fill="none"
-                stroke={arc.kind === 'steal' ? 'url(#vfx-steal-grad)' : 'rgba(248, 113, 113, 0.72)'}
-                strokeWidth={arc.kind === 'steal' ? 2.4 : 1.8}
-                strokeLinecap="round"
-                className={arc.kind === 'steal' ? 'vfx-svg-bezier-arc' : 'vfx-svg-combat-arc'}
-              />
-              <polygon
-                points="0,-4.5 9,0 0,4.5"
-                fill={arc.kind === 'steal' ? '#a78bfa' : '#f87171'}
-                transform={`translate(${arc.endX.toFixed(1)}, ${arc.endY.toFixed(1)}) rotate(${arc.angleDeg.toFixed(1)})`}
-              />
-            </g>
-          ))}
+          {bezierArcs.map((arc) => {
+            const strokeColor =
+              arc.kind === 'steal'
+                ? 'url(#vfx-steal-grad)'
+                : arc.kind === 'block'
+                  ? 'rgba(96, 165, 250, 0.85)'
+                  : 'rgba(248, 113, 113, 0.78)';
+            const arrowColor =
+              arc.kind === 'steal'
+                ? '#a78bfa'
+                : arc.kind === 'block'
+                  ? '#60a5fa'
+                  : '#f87171';
+            return (
+              <g key={arc.id} data-vfx-arc={arc.kind}>
+                <path
+                  d={arc.d}
+                  fill="none"
+                  stroke={strokeColor}
+                  strokeWidth={arc.kind === 'steal' ? 2.4 : arc.kind === 'block' ? 2.0 : 1.8}
+                  strokeDasharray={arc.kind === 'block' ? '5 4' : undefined}
+                  strokeLinecap="round"
+                  className={arc.kind === 'steal' ? 'vfx-svg-bezier-arc' : 'vfx-svg-combat-arc'}
+                />
+                <polygon
+                  points="0,-4.5 9,0 0,4.5"
+                  fill={arrowColor}
+                  transform={`translate(${arc.endX.toFixed(1)}, ${arc.endY.toFixed(1)}) rotate(${arc.angleDeg.toFixed(1)})`}
+                />
+              </g>
+            );
+          })}
         </svg>
       )}
 

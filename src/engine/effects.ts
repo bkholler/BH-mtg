@@ -390,6 +390,12 @@ function matchesTriggerByKind(
     case 'deals_combat_damage_to_player': {
       const source = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!source) return false;
+      if (perm.card.name.toLowerCase() === 'edric, spymaster of trest') {
+        return (
+          isCreature(source.card) &&
+          Boolean(context.targetPlayerId && context.targetPlayerId !== perm.controllerId)
+        );
+      }
       if (kind === 'self_combat_damage_player') {
         return context.sourceInstanceId === perm.instanceId;
       }
@@ -689,6 +695,13 @@ function matchesScriptedV4Trigger(
     case 'deals_combat_damage_to_player': {
       const src = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!src) return false;
+      // Edric, Spymaster of Trest: triggers whenever ANY creature deals combat damage to one of your opponents
+      if (perm.card.name.toLowerCase() === 'edric, spymaster of trest') {
+        return (
+          isCreature(src.card) &&
+          Boolean(context.targetPlayerId && context.targetPlayerId !== perm.controllerId)
+        );
+      }
       if (/\bequipped\b|\benchanted\b/.test(desc)) return perm.attachedTo === src.instanceId;
       if (/\bwhenever\s+(?:one\s+or\s+more|a\s+|an\s+|another\s+)/.test(desc)) {
         return isCreature(src.card) && src.controllerId === perm.controllerId;
@@ -792,7 +805,13 @@ function computeTriggerCopies(
     ) {
       copies += 1;
     } else if (
-      (bName === 'isshin, two heavens as one' || bName === 'wulfgar of icewind dale') &&
+      bName === 'isshin, two heavens as one' &&
+      condition === 'attacks' &&
+      srcCard
+    ) {
+      copies += 1;
+    } else if (
+      bName === 'wulfgar of icewind dale' &&
       condition === 'attacks' &&
       srcCard &&
       srcCard.controllerId === perm.controllerId
@@ -864,6 +883,9 @@ export function fireTriggers(
     sourceInstanceId?: string;
     actorPlayerId?: string;
     targetPlayerId?: string;
+    damageAmount?: number;
+    attackingPlaneswalker?: boolean;
+    batchedTriggerKeys?: Set<string>;
     spellCard?: CardInstance;
     spellTargets?: TargetRef[];
   },
@@ -960,7 +982,12 @@ export function fireTriggers(
               nameLower === 'sword of fire and ice'
             ) {
               if (perm.attachedTo !== context.sourceInstanceId) continue;
-            } else if (nameLower === 'edric, spymaster of trest' || nameLower === 'toski, bearer of secrets' || nameLower === 'ohran frostfang') {
+            } else if (nameLower === 'edric, spymaster of trest') {
+              const src = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
+              if (!src || !isCreature(src.card) || !context.targetPlayerId || context.targetPlayerId === perm.controllerId) {
+                continue;
+              }
+            } else if (nameLower === 'toski, bearer of secrets' || nameLower === 'ohran frostfang') {
               const src = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
               if (!src || !isCreature(src.card) || src.controllerId !== perm.controllerId) continue;
             } else if (context.sourceInstanceId !== perm.instanceId) {
@@ -1075,6 +1102,28 @@ export function fireTriggers(
           if (condition === 'gain_life' && context.actorPlayerId !== perm.controllerId) continue;
         }
 
+        // Aurelia, the Warleader: "attacks for the first time each turn" — checked at trigger time so Isshin doubles
+        // the first combat's trigger into 2 extra combats while blocking re-triggering in Combat 2+!
+        if (
+          condition === 'attacks' &&
+          eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'aurelia_attacks')
+        ) {
+          if (getInternalTagValue(perm, 'aurelia_triggered_turn') === String(state.turnNumber)) {
+            continue;
+          }
+          setInternalTag(perm, 'aurelia_triggered_turn', String(state.turnNumber));
+        }
+
+        // Kaalia of the Vast: "Whenever Kaalia of the Vast attacks an opponent" — does not trigger when attacking a Planeswalker
+        const isKaaliaAttackTrigger =
+          condition === 'attacks' &&
+          eff.actions.some(
+            (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:static:ability:kaalia_cheat_hand'
+          );
+        if (isKaaliaAttackTrigger && context.attackingPlaneswalker) {
+          continue;
+        }
+
         // Enforce "This ability triggers only once each turn." guard cleanly
         if (/triggers?\s+only\s+once\s+each\s+turn/i.test(eff.description)) {
           const onceKey = `trig_once_${eff.id.replace(/[^a-z0-9_]/gi, '').slice(0, 24)}`;
@@ -1086,16 +1135,61 @@ export function fireTriggers(
 
         if (state.stack.length > 40) continue;
 
+        // Batch "Whenever one or more ..." combat triggers per damaged player (or per attack event)
+        if (
+          context.batchedTriggerKeys &&
+          (condition === 'deals_combat_damage_to_player' || condition === 'attacks')
+        ) {
+          const descForBatch = `${eff.description || ''} ${perm.card.oracleText || ''}`.toLowerCase();
+          if (
+            condition === 'deals_combat_damage_to_player' &&
+            /\bwhenever\s+(?:one\s+or\s+more\b|modified\s+creatures\b)/.test(descForBatch)
+          ) {
+            const perStepOnly = /\bto\s+one\s+or\s+more\s+(?:players|opponents)\b/.test(descForBatch);
+            const batchKey = `${perm.instanceId}::${eff.id}::${perStepOnly ? 'any' : (context.targetPlayerId ?? 'any')}`;
+            if (context.batchedTriggerKeys.has(batchKey)) {
+              continue;
+            }
+            context.batchedTriggerKeys.add(batchKey);
+          } else if (condition === 'attacks' && /\bwhenever\s+one\s+or\s+more\b/.test(descForBatch)) {
+            const perDefendingPlayer =
+              /\battack(?:s|ing)?\s+(?:a\s+player|an\s+opponent|that\s+player|the\s+same\s+player)\b/.test(
+                descForBatch
+              );
+            const batchKey = `${perm.instanceId}::${eff.id}::${perDefendingPlayer ? (context.targetPlayerId ?? 'any') : 'any'}`;
+            if (context.batchedTriggerKeys.has(batchKey)) {
+              continue;
+            }
+            context.batchedTriggerKeys.add(batchKey);
+          }
+        }
+
         // Check CR 603.2d trigger doublers & Elesh Norn suppression
         const triggerCopies = computeTriggerCopies(state, perm, condition, context, false);
         if (triggerCopies <= 0) continue;
+        const isEdricTrigger =
+          condition === 'deals_combat_damage_to_player' &&
+          perm.card.name.toLowerCase() === 'edric, spymaster of trest';
+        const edricDrawerId = isEdricTrigger
+          ? state.cards[context.sourceInstanceId ?? '']?.controllerId ?? perm.controllerId
+          : null;
+
         for (let tc = 0; tc < triggerCopies; tc++) {
           if (state.stack.length > 40) break;
 
-          const inheritedTargets: TargetRef[] =
+          let inheritedTargets: TargetRef[] =
             condition === 'etb' && context.spellTargets && context.spellTargets.length > 0
               ? context.spellTargets.map((t) => ({ ...t }))
               : [];
+          if (isKaaliaAttackTrigger && context.targetPlayerId) {
+            inheritedTargets = [{ type: 'player', playerId: context.targetPlayerId }];
+          } else if (isEdricTrigger && edricDrawerId) {
+            inheritedTargets = [{ type: 'player', playerId: edricDrawerId }];
+          }
+
+          const effectiveCompiled = isEdricTrigger
+            ? [{ ...eff, actions: [{ type: 'draw' as const, amount: 1, target: 'target_player' as const }] }]
+            : [eff];
 
           const stackItem: StackItem = {
             id: `stk_${state.actionSequence}_${state.stack.length + 1}_${perm.instanceId}${tc > 0 ? `_d${tc}` : ''}`,
@@ -1106,8 +1200,12 @@ export function fireTriggers(
             card: perm.card,
             abilityText: eff.description,
             targets: inheritedTargets,
+            xValue:
+              condition === 'deals_combat_damage_to_player' && context.damageAmount !== undefined
+                ? context.damageAmount
+                : undefined,
             automationTier: eff.tier,
-            compiledEffects: [eff],
+            compiledEffects: effectiveCompiled,
             createdAtTurn: state.turnNumber,
           };
           state.stack.push(stackItem);
@@ -1621,16 +1719,21 @@ function executeScriptedHandler(
 
     case 'aurelia_attacks': {
       const aurelia = state.cards[stackItem.sourceInstanceId];
-      if (aurelia && getInternalTagValue(aurelia, 'aurelia_triggered_turn') === String(state.turnNumber)) {
-        break;
-      }
       if (aurelia) {
         setInternalTag(aurelia, 'aurelia_triggered_turn', String(state.turnNumber));
-        setInternalTag(aurelia, 'aurelia_extra_combat', String(state.turnNumber));
+        const prevRaw = getInternalTagValue(aurelia, 'aurelia_extra_combat');
+        const turnPrefix = `${state.turnNumber}:`;
+        const prevCount =
+          prevRaw === String(state.turnNumber)
+            ? 1
+            : prevRaw && prevRaw.startsWith(turnPrefix)
+              ? parseInt(prevRaw.slice(turnPrefix.length), 10) || 0
+              : 0;
+        setInternalTag(aurelia, 'aurelia_extra_combat', `${state.turnNumber}:${prevCount + 1}`);
       }
       for (const bfId of state.zones.battlefield) {
         const perm = state.cards[bfId];
-        if (perm && perm.controllerId === controllerId && isCreature(perm.card)) {
+        if (perm && !isPhasedOut(perm) && perm.controllerId === controllerId && isCreature(perm.card)) {
           perm.tapped = false;
         }
       }

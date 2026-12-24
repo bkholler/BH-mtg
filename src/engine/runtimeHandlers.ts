@@ -2158,7 +2158,10 @@ export function executeExtendedScriptedHandler(
   if (scriptId.startsWith('commander_effect:')) {
     const slug = scriptId.slice('commander_effect:'.length);
     if (slug === 'lathril_elves') {
-      const dmg = Math.max(1, getEffectivePowerToughness(state, stackItem.sourceInstanceId)?.power ?? 2);
+      const dmg = Math.max(
+        1,
+        stackItem.xValue ?? getEffectivePowerToughness(state, stackItem.sourceInstanceId)?.power ?? 2
+      );
       spawnTokens(state, controllerId, { count: dmg, name: 'Elf Warrior', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Elf Warrior' }, events, cb);
     } else if (slug === 'lathril_drain_10') {
       for (const opp of state.players) {
