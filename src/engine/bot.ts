@@ -28,6 +28,7 @@ import {
   computeEffectiveSpellCost,
   getLegalActions,
   getLegalModalModeIndices,
+  getLegalTargetsForCardSpell,
   getLegalTargetsForKind,
 } from './reducer';
 import { applyLifeChangeReplacements } from './replacements';
@@ -209,8 +210,8 @@ function chooseTargetForBotSpell(
   const reqKind = getRequiredTargetKindForCard(card.card, compiled.effects);
   if (!reqKind) return [];
 
-  // Single source of truth: draw STRICTLY from `getLegalTargetsForKind` so bot NEVER submits illegal targets!
-  const legalTargets = getLegalTargetsForKind(state, botId, reqKind, boardLayerMap);
+  // Single source of truth: draw STRICTLY from `getLegalTargetsForCardSpell` (includes exact Aura host checks)
+  const legalTargets = getLegalTargetsForCardSpell(state, botId, card, reqKind, boardLayerMap);
   if (legalTargets.length === 0) return null;
 
   if (
@@ -357,7 +358,12 @@ function computeMaxAffordableX(
     const c = state.cards[id];
     if (!c) continue;
     const info = getManaSourceInfo(state, c, bot.id, boardLayerMap);
-    if (info) upperMana += Math.max(0, info.amount - info.requiresGenericInput);
+    if (info) {
+      upperMana +=
+        Math.max(0, info.amount - info.requiresGenericInput) +
+        (info.highTideBonusBlue ?? 0) +
+        (info.bonusMana?.length ?? 0);
+    }
   }
 
   let lo = 1;
@@ -465,7 +471,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
         let candidateOpts = choice.options;
         if (stackItem?.card) {
           const legalOpts = choice.options.filter((opt) => {
-            const m = opt.id.match(/(\d+)$/);
+            const m = opt.id.match(/^mode_(\d+)/) ?? opt.id.match(/(\d+)$/);
             if (!m) return true;
             const idx = parseInt(m[1], 10);
             const clauses = getSelectedModeClauses(stackItem.card!.oracleText ?? '', [idx]);
@@ -479,6 +485,10 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
           }
         }
         const picked = candidateOpts.slice(0, choice.minSelections).map((o) => o.id);
+        // Defensive fallback: if a manually-constructed allowDuplicates choice had fewer options than minSelections
+        while (picked.length < choice.minSelections && candidateOpts.length > 0) {
+          picked.push(candidateOpts[picked.length % candidateOpts.length].id);
+        }
         return {
           type: 'RESOLVE_CHOICE',
           playerId: botPlayerId,

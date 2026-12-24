@@ -313,6 +313,26 @@ export function buildModalPendingChoice(params: {
     ? spec.maxSelections
     : Math.min(spec.maxSelections, exposedModes.length);
 
+  // When `allowDuplicates` is true (e.g. Mystic Confluence / Fiery Confluence), expand each legal mode into
+  // `maxSelections` distinct selectable IDs (`mode_2`, `mode_2_rep2`, `mode_2_rep3`) so both human checkbox UIs
+  // and AI bots can legally pick the same mode multiple times even when only 1 mode has legal targets!
+  const options = spec.allowDuplicates
+    ? exposedModes.flatMap((m) =>
+        Array.from({ length: maxSelections }, (_, slot) => ({
+          id: slot === 0 ? `mode_${m.index}` : `mode_${m.index}_rep${slot + 1}`,
+          label:
+            slot === 0
+              ? `Mode ${m.index + 1}: ${m.text}`
+              : `Mode ${m.index + 1} (${slot + 1}x): ${m.text}`,
+          description: m.text,
+        }))
+      )
+    : exposedModes.map((m) => ({
+        id: `mode_${m.index}`,
+        label: `Mode ${m.index + 1}: ${m.text}`,
+        description: m.text,
+      }));
+
   return {
     id: `choice_modal_${params.state.actionSequence}_${params.state.stack.length}`,
     kind: 'modal',
@@ -323,11 +343,7 @@ export function buildModalPendingChoice(params: {
     cardName: params.cardName,
     minSelections: spec.minSelections,
     maxSelections,
-    options: exposedModes.map((m) => ({
-      id: `mode_${m.index}`,
-      label: `Mode ${m.index + 1}: ${m.text}`,
-      description: m.text,
-    })),
+    options,
     oracleText: params.oracleText,
   };
 }

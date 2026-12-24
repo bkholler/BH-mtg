@@ -1414,6 +1414,20 @@ function matchesScriptedTrigger(
       }
       return claimAttackBatchOnce(state, perm, eff.id);
     }
+    if (nameLower === 'curse of opulence' || /\benchanted\s+player\s+is\s+attacked\b/.test(desc)) {
+      const enchantedPlayerId =
+        getInternalTagValue(perm, 'enchanted_player') ??
+        (perm.attachedTo && state.players.some((p) => p.id === perm.attachedTo) ? perm.attachedTo : null);
+      if (!enchantedPlayerId) return false;
+      const attacksEnchanted = state.combat.attackers.some(
+        (a) =>
+          !a.defendingPlaneswalkerId &&
+          a.defendingPlayerId === enchantedPlayerId &&
+          a.attackerId === attacker.instanceId
+      );
+      if (!attacksEnchanted) return false;
+      return claimAttackBatchOnce(state, perm, eff.id);
+    }
     if (nameLower === 'aurelia, the law above') {
       const reqCount = /\bfive\b/.test(desc) ? 5 : 3;
       const atkCount =
@@ -1684,6 +1698,20 @@ function matchesScriptedTrigger(
     case 'attacks': {
       const attacker = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!attacker) return false;
+      if (/\benchanted\s+player\s+is\s+attacked\b/.test(desc)) {
+        const enchantedPlayerId =
+          getInternalTagValue(perm, 'enchanted_player') ??
+          (perm.attachedTo && state.players.some((p) => p.id === perm.attachedTo) ? perm.attachedTo : null);
+        if (!enchantedPlayerId) return false;
+        const attacksEnchanted = state.combat.attackers.some(
+          (a) =>
+            !a.defendingPlaneswalkerId &&
+            a.defendingPlayerId === enchantedPlayerId &&
+            a.attackerId === attacker.instanceId
+        );
+        if (!attacksEnchanted) return false;
+        return claimAttackBatchOnce(state, perm, eff.id);
+      }
       if (/\bequipped\b|\benchanted\b/.test(desc)) return perm.attachedTo === attacker.instanceId;
       if (/\bwhenever\s+(?:you\s+attack|one\s+or\s+more|a\s+|an\s+|another\s+)/.test(desc)) {
         if (/\bopponent/.test(desc) && !/\battack(?:s|ing)?\s+an\s+opponent/.test(desc)) {
@@ -4337,7 +4365,16 @@ function hasAnyLegalTargetOnResolution(
       if (reqKind === 'artifact_or_enchantment' && !isArtifact(card.card) && !isEnchantment(card.card)) continue;
       if (reqKind === 'land' && !isLand(card.card)) continue;
       if (reqKind === 'own_land' && (!isLand(card.card) || card.controllerId !== stackItem.controllerId)) continue;
-      if (reqKind === 'forest' && !card.card.typeLine.toLowerCase().includes('forest')) continue;
+      if (reqKind === 'forest') {
+        const layerMap = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+        const chars = layerMap?.[card.instanceId];
+        const isForest = chars
+          ? chars.subtypes.some((s) => s.toLowerCase() === 'forest')
+          : card.card.typeLine.toLowerCase().includes('forest');
+        if (!isForest) continue;
+      }
       if (reqKind === 'own_permanent' && card.controllerId !== stackItem.controllerId) continue;
       if (reqKind === 'nonland_permanent' && isLand(card.card)) continue;
       if (reqKind === 'creature_or_planeswalker' && !isCreature(card.card) && !isPlaneswalker(card.card)) continue;
@@ -4422,8 +4459,11 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
       } else if (isAura(cardInst.card) && !isGraveyardReanimationAura) {
         // Set controller BEFORE host check so "Enchant creature you control" checks against caster!
         cardInst.controllerId = item.controllerId;
+        const auraLayerMap = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
         auraTarget = getTargetPermanentFromRefs(state, item.targets, item.controllerId, (host) =>
-          isLegalAuraHost(cardInst, host)
+          isLegalAuraHost(cardInst, host, auraLayerMap)
         );
         if (!auraTarget) {
           moveCardToZone(state, cardInst.instanceId, 'graveyard', { events });
@@ -4505,16 +4545,22 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
           // zone-resettable via internal counter/tags — NEVER mutates CardData; runs BEFORE SBA so 0/0 clones survive!)
           const enteredNameLow = cardInst.card.name.trim().toLowerCase();
           if (
-            enteredNameLow === 'glasspool mimic' ||
-            enteredNameLow === 'glasspool mimic // glasspool shore' ||
-            enteredNameLow === 'mirror image'
+            cardInst.activeFaceIndex !== 1 &&
+            (enteredNameLow === 'glasspool mimic' ||
+              enteredNameLow === 'glasspool mimic // glasspool shore' ||
+              enteredNameLow === 'mirror image')
           ) {
             let bestHost: CardInstance | null = null;
             let bestScore = -1;
             for (const bid of state.zones.battlefield) {
               if (bid === enteredId) continue;
               const cand = state.cards[bid];
-              if (!cand || isPhasedOut(cand) || cand.controllerId !== item.controllerId || !isCreature(cand.card)) {
+              if (
+                !cand ||
+                isPhasedOut(cand) ||
+                cand.controllerId !== item.controllerId ||
+                (!isCreature(cand.card) && !cand.faceDown)
+              ) {
                 continue;
               }
               const pt = getEffectivePowerToughness(state, bid);
@@ -4525,24 +4571,34 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
               }
             }
             if (bestHost) {
-              const hostFace =
-                bestHost.activeFaceIndex !== undefined && bestHost.card.cardFaces?.[bestHost.activeFaceIndex]
-                  ? bestHost.card.cardFaces[bestHost.activeFaceIndex]
-                  : bestHost.card;
-              const hostPt = getEffectivePowerToughness(state, bestHost.instanceId);
-              const copiedPow = parseInt(hostFace.power ?? '', 10);
-              const copiedTgh = parseInt(hostFace.toughness ?? '', 10);
-              const finalPow = Number.isNaN(copiedPow) ? (hostPt?.basePower ?? hostPt?.power ?? 0) : copiedPow;
-              const finalTgh = Number.isNaN(copiedTgh) ? (hostPt?.baseToughness ?? hostPt?.toughness ?? 0) : copiedTgh;
-              const copiedKws = Array.from(new Set([...(bestHost.card.keywords ?? [])]));
-              cardInst.counters['__sakashima_clone_active'] = 1;
-              setInternalTag(cardInst, 'sakashima_copy_pow', String(finalPow));
-              setInternalTag(cardInst, 'sakashima_copy_tgh', String(finalTgh));
-              if (copiedKws.length > 0) {
-                setInternalTag(cardInst, 'sakashima_copy_kws', copiedKws.join('|'));
+              // CR 708.2a: Copying a face-down creature copies a 2/2 colorless nameless creature with NO abilities
+              // (NEVER leak hidden face-up P/T, name, or keywords!).
+              if (bestHost.faceDown) {
+                cardInst.counters['__sakashima_clone_active'] = 1;
+                setInternalTag(cardInst, 'sakashima_copy_pow', '2');
+                setInternalTag(cardInst, 'sakashima_copy_tgh', '2');
+                setInternalTag(cardInst, 'sakashima_copy_name', 'Face-down creature');
+                events.push(`${cardInst.card.name} enters as a copy of a face-down creature (2/2).`);
+              } else {
+                const hostFace =
+                  bestHost.activeFaceIndex !== undefined && bestHost.card.cardFaces?.[bestHost.activeFaceIndex]
+                    ? bestHost.card.cardFaces[bestHost.activeFaceIndex]
+                    : bestHost.card;
+                const hostPt = getEffectivePowerToughness(state, bestHost.instanceId);
+                const copiedPow = parseInt(hostFace.power ?? '', 10);
+                const copiedTgh = parseInt(hostFace.toughness ?? '', 10);
+                const finalPow = Number.isNaN(copiedPow) ? (hostPt?.basePower ?? hostPt?.power ?? 0) : copiedPow;
+                const finalTgh = Number.isNaN(copiedTgh) ? (hostPt?.baseToughness ?? hostPt?.toughness ?? 0) : copiedTgh;
+                const copiedKws = Array.from(new Set([...(bestHost.card.keywords ?? [])]));
+                cardInst.counters['__sakashima_clone_active'] = 1;
+                setInternalTag(cardInst, 'sakashima_copy_pow', String(finalPow));
+                setInternalTag(cardInst, 'sakashima_copy_tgh', String(finalTgh));
+                if (copiedKws.length > 0) {
+                  setInternalTag(cardInst, 'sakashima_copy_kws', copiedKws.join('|'));
+                }
+                setInternalTag(cardInst, 'sakashima_copy_name', hostFace.name);
+                events.push(`${cardInst.card.name} enters as a copy of ${hostFace.name} (${finalPow}/${finalTgh}).`);
               }
-              setInternalTag(cardInst, 'sakashima_copy_name', hostFace.name);
-              events.push(`${cardInst.card.name} enters as a copy of ${hostFace.name} (${finalPow}/${finalTgh}).`);
             }
           }
 

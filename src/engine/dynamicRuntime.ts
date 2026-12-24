@@ -3010,6 +3010,7 @@ export function getRequiredTargetForDynamicScriptId(
     scriptId.startsWith('add_counters:') ||
     scriptId.startsWith('dynamic:add_counters:') ||
     scriptId.startsWith('goad:') ||
+    scriptId.startsWith('explore:') ||
     scriptId.startsWith('blink:') ||
     scriptId.startsWith('phase_out:')
   ) {
@@ -6387,7 +6388,12 @@ function executeDynamicInternal(
       }
 
       case 'curse_of_opulence_attack': {
-        const enchantedPlayerId = sourceInst ? getInternalTagValue(sourceInst, 'enchanted_player') : null;
+        const enchantedPlayerId = sourceInst
+          ? (getInternalTagValue(sourceInst, 'enchanted_player') ??
+            (sourceInst.attachedTo && state.players.some((p) => p.id === sourceInst.attachedTo)
+              ? sourceInst.attachedTo
+              : null))
+          : null;
         const matchingAtks = state.combat.attackers.filter(
           (a) =>
             !a.defendingPlaneswalkerId &&
@@ -7593,9 +7599,10 @@ function executeDynamicInternal(
     return true;
   }
   if (scriptId.startsWith('explore:')) {
-    const subj = scriptId.slice('explore:'.length);
+    const [, subj = 'self', countStr = '1'] = scriptId.split(':');
+    const count = Math.max(1, evaluateDynamicMetric(state, controllerId, countStr, stackItem));
     const affected = collectAffectedPermanentsForScope(state, controllerId, stackItem, subj, false);
-    executeExplore(state, controllerId, affected[0] ?? sourceInst ?? null, 1, stackItem, events);
+    executeExplore(state, controllerId, affected[0] ?? sourceInst ?? null, count, stackItem, events);
     return true;
   }
   if (scriptId.startsWith('connive:')) {

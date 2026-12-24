@@ -30,6 +30,7 @@ import {
   hasLandBackFace,
   isActiveCreature,
   isArtifact,
+  isAura,
   isCreature,
   isEnchantment,
   isInstant,
@@ -129,6 +130,7 @@ import {
   checkWinCondition,
   eliminatePlayer,
   getInternalTagValue,
+  isLegalAuraHost,
   moveCardToZone,
   removeInternalTag,
   removePermanentFromCombat,
@@ -929,6 +931,13 @@ export function getLegalTargetsForKind(
     return refs;
   }
 
+  const resolvedLayerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : kind === 'forest' && hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || !canTargetPermanent(state, id, controllerId, precomputedLayerMap)) continue;
@@ -943,7 +952,13 @@ export function getLegalTargetsForKind(
       continue;
     if (kind === 'land' && !isLand(inst.card)) continue;
     if (kind === 'own_land' && (!isLand(inst.card) || inst.controllerId !== controllerId)) continue;
-    if (kind === 'forest' && !inst.card.typeLine.toLowerCase().includes('forest')) continue;
+    if (kind === 'forest') {
+      const chars = resolvedLayerMap?.[id];
+      const isForest = chars
+        ? chars.subtypes.some((s) => s.toLowerCase() === 'forest')
+        : inst.card.typeLine.toLowerCase().includes('forest');
+      if (!isForest) continue;
+    }
     if (kind === 'own_permanent' && inst.controllerId !== controllerId) continue;
     if (kind === 'nonland_permanent' && isLand(inst.card)) continue;
     if (kind === 'creature_or_planeswalker' && !isCreature(inst.card) && !isPlaneswalker(inst.card))
@@ -971,12 +986,51 @@ export function getLegalTargetsForKind(
   return refs;
 }
 
+/**
+ * Card-aware target list: delegates to `getLegalTargetsForKind` and enforces exact `isLegalAuraHost`
+ * (including basic land subtypes like `Enchant Mountain you control` and CR 613 Layer 4 subtypes like
+ * `Yavimaya, Cradle of Growth` / `Blood Moon`) so cast-time legality and resolution attachment NEVER disagree!
+ */
+export function getLegalTargetsForCardSpell(
+  state: GameState,
+  controllerId: string,
+  cardInst: CardInstance,
+  kind: RequiredTargetKind,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+): TargetRef[] {
+  const baseTargets = getLegalTargetsForKind(state, controllerId, kind, precomputedLayerMap);
+  if (
+    !isAura(cardInst.card) ||
+    kind === 'player' ||
+    kind === 'any_graveyard_creature' ||
+    kind === 'own_graveyard_creature' ||
+    kind === 'graveyard_card'
+  ) {
+    return baseTargets;
+  }
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const auraWithCaster: CardInstance =
+    cardInst.controllerId === controllerId ? cardInst : { ...cardInst, controllerId };
+  return baseTargets.filter((ref) => {
+    if (ref.type !== 'card') return false;
+    const host = state.cards[ref.instanceId];
+    return Boolean(host && isLegalAuraHost(auraWithCaster, host, layerMap));
+  });
+}
+
 /** Validate an explicit `TargetRef` against a spell's required target kind (CR 601.2c). */
 function isValidExplicitTarget(
   state: GameState,
   controllerId: string,
   ref: TargetRef,
-  reqKind: RequiredTargetKind | null
+  reqKind: RequiredTargetKind | null,
+  sourceCardInst?: CardInstance,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
 ): boolean {
   if (ref.type === 'player') {
     if (reqKind && reqKind !== 'any' && reqKind !== 'player') return false;
@@ -1023,7 +1077,26 @@ function isValidExplicitTarget(
     return true;
   }
 
-  if (!canTargetPermanent(state, ref.instanceId, controllerId)) return false;
+  if (!canTargetPermanent(state, ref.instanceId, controllerId, precomputedLayerMap)) return false;
+
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : (sourceCardInst && isAura(sourceCardInst.card)) || reqKind === 'forest'
+        ? hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null
+        : null;
+
+  // Enforce exact `isLegalAuraHost` parity for battlefield Aura spells (Chained to the Rocks, Utopia Sprawl + Yavimaya, etc.)
+  if (sourceCardInst && isAura(sourceCardInst.card)) {
+    const auraWithCaster: CardInstance =
+      sourceCardInst.controllerId === controllerId
+        ? sourceCardInst
+        : { ...sourceCardInst, controllerId };
+    if (!isLegalAuraHost(auraWithCaster, card, layerMap)) return false;
+  }
+
   if (!reqKind) return true;
 
   switch (reqKind) {
@@ -1045,8 +1118,12 @@ function isValidExplicitTarget(
       return isLand(card.card);
     case 'own_land':
       return isLand(card.card) && card.controllerId === controllerId;
-    case 'forest':
-      return card.card.typeLine.toLowerCase().includes('forest');
+    case 'forest': {
+      const chars = layerMap?.[card.instanceId];
+      return chars
+        ? chars.subtypes.some((s) => s.toLowerCase() === 'forest')
+        : card.card.typeLine.toLowerCase().includes('forest');
+    }
     case 'own_permanent':
       return card.controllerId === controllerId;
     case 'creature_or_planeswalker':
@@ -1418,7 +1495,10 @@ export function getLegalActions(
         }
       } else {
         const reqTarget = getRequiredTargetKindForCard(c.card, compiled.effects);
-        if (reqTarget && getLegalTargetsForKind(state, playerId, reqTarget, boardLayerMap).length === 0) {
+        if (
+          reqTarget &&
+          getLegalTargetsForCardSpell(state, playerId, c, reqTarget, boardLayerMap).length === 0
+        ) {
           continue;
         }
       }
@@ -2861,7 +2941,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
         const chosenIndices = selected
           .map((sid) => {
-            const m = sid.match(/(\d+)$/);
+            const m = sid.match(/^mode_(\d+)/) ?? sid.match(/(\d+)$/);
             return m ? parseInt(m[1], 10) : NaN;
           })
           .filter((n) => !Number.isNaN(n));
@@ -3725,14 +3805,14 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
       if (targets.length > 0) {
         for (const ref of targets) {
-          if (!isValidExplicitTarget(next, player.id, ref, reqTarget)) {
+          if (!isValidExplicitTarget(next, player.id, ref, reqTarget, cardInst)) {
             return fail(
               `Invalid target for ${cardInst.card.name} (wrong type, wrong zone, or protected by Hexproof/Shroud).`
             );
           }
         }
       } else if (reqTarget) {
-        const legalTargets = getLegalTargetsForKind(next, player.id, reqTarget);
+        const legalTargets = getLegalTargetsForCardSpell(next, player.id, cardInst, reqTarget);
         if (legalTargets.length === 0) {
           return fail(`No legal targets available for ${cardInst.card.name}.`);
         }
@@ -3842,7 +3922,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
       // Open targeting choice if spell needed a target and none was supplied
       if (reqTarget && targets.length === 0) {
-        const legalTargets = getLegalTargetsForKind(next, player.id, reqTarget);
+        const legalTargets = getLegalTargetsForCardSpell(next, player.id, cardInst, reqTarget);
         next.pendingChoice = {
           id: `choice_target_${next.actionSequence}`,
           kind: 'targeting',

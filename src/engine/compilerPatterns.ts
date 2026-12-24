@@ -1508,12 +1508,25 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     return [{ type: 'scripted_handler', scriptId: `fight:${leftId}_vs_${rightId}` }];
   }
 
-  // B7. Explore (strict target validation!)
-  const exploreMatch = text.match(/^(.+?)\s+explores?$/i);
+  // B7. Explore (strict target validation + optional repeat suffix like "twice" / "three times" / "2 times"!)
+  const exploreMatch = text.match(
+    /^(.+?)\s+explores?(?:\s+(twice|(\d+|one|two|three|four|five)\s+times))?$/i
+  );
   if (exploreMatch) {
     const subjId = resolveStrictTargetOrSelf(exploreMatch[1], card, { allowOwnBoard: true });
     if (!subjId) return [];
-    return [{ type: 'scripted_handler', scriptId: `explore:${subjId}` }];
+    const repeatRaw = exploreMatch[2]?.toLowerCase();
+    const repeatCount = !repeatRaw
+      ? 1
+      : repeatRaw === 'twice'
+        ? 2
+        : (parseFixedAmount(exploreMatch[3]) ?? 1);
+    return [
+      {
+        type: 'scripted_handler',
+        scriptId: repeatCount > 1 ? `explore:${subjId}:${repeatCount}` : `explore:${subjId}`,
+      },
+    ];
   }
 
   // B8. Connive (strict target validation!)

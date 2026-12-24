@@ -1336,4 +1336,326 @@ describe('Playtest Marathon P0/P1 Bug Fixes (All 11 Verified Clusters)', () => {
       expect(applyAction(state, gooseAct!).ok).toBe(true);
     });
   });
+
+  // =========================================================================
+  // 12. Auditor Follow-Up Edge Cases (#220, #221, #222)
+  // =========================================================================
+  describe('12. Auditor follow-up edge cases (Confluence duplicates, Ivy Reprieve purge, Aura subtype/layer parity, Face-down clone, Curse attack, Over the Edge explore twice)', () => {
+    it('resolves Mystic Confluence (allowDuplicates: true) on an empty board/stack with 3 distinct selectable options and draws 3 cards via runBotLoop', () => {
+      const mysticConfluence = makeCard({
+        name: 'Mystic Confluence',
+        manaCost: '{3}{U}{U}',
+        cmc: 5,
+        typeLine: 'Instant',
+        oracleText:
+          "Choose three. You may choose the same mode more than once.\n• Counter target spell unless its controller pays {3}.\n• Return target creature to its owner's hand.\n• Draw a card.",
+        colors: ['U'],
+      });
+      let state = makePod([mysticConfluence], [], { p1Bot: true, p2Bot: true });
+      const mcId = findCard(state, 'p1', 'Mystic Confluence');
+      for (const hid of [...state.zones.hands.p1]) moveCardToZone(state, hid, 'library');
+      moveCardToZone(state, mcId, 'hand');
+      state.players[0].manaPool.U = 5;
+
+      // Cast on completely empty board & empty stack -> ONLY Mode 3 ("Draw a card.") is legal,
+      // expanded into 3 distinct selectable options so BOTH human UI and bot can select 3!
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: mcId });
+      expect(state.pendingChoice?.kind).toBe('modal');
+      expect(state.pendingChoice!.minSelections).toBe(3);
+      expect(state.pendingChoice!.options.map((o) => o.id)).toEqual([
+        'mode_2',
+        'mode_2_rep2',
+        'mode_2_rep3',
+      ]);
+
+      const handBeforeResolve = state.zones.hands.p1.length;
+      const libBeforeResolve = state.zones.libraries.p1.length;
+      // 1 step resolves modal choice, 2 steps pass priority to resolve Mystic Confluence (draws all 3 cards!)
+      const loop = runBotLoop(state, 3);
+      expect(loop.actionsExecuted).toBe(3);
+      expect(loop.state.pendingChoice).toBeNull();
+      expect(loop.state.stack.length).toBe(0);
+      expect(loop.state.zones.hands.p1.length).toBe(handBeforeResolve + 3);
+      expect(loop.state.zones.libraries.p1.length).toBe(libBeforeResolve - 3);
+    });
+
+    it('purges orphaned Ivy permanent-spell copy token from state.cards when bounced off the stack by Reprieve', () => {
+      const ivy = makeCard({
+        name: 'Ivy, Gleeful Spellthief',
+        manaCost: '{G}{U}',
+        cmc: 2,
+        typeLine: 'Legendary Creature — Faerie Wizard',
+        oracleText:
+          'Flying\nWhenever a player casts a spell that targets only a single creature other than Ivy, Gleeful Spellthief, you may copy that spell. The copy targets Ivy.',
+        colors: ['G', 'U'],
+        keywords: ['Flying'],
+        power: '2',
+        toughness: '1',
+      });
+      const rancor = makeCard({
+        name: 'Rancor',
+        manaCost: '{G}',
+        cmc: 1,
+        typeLine: 'Enchantment — Aura',
+        oracleText: 'Enchant creature\nEnchanted creature gets +2/+0 and has trample.',
+        colors: ['G'],
+      });
+      const reprieve = makeCard({
+        name: 'Reprieve',
+        manaCost: '{1}{W}',
+        cmc: 2,
+        typeLine: 'Instant',
+        oracleText: "Return target spell to its owner's hand.\nDraw a card.",
+        colors: ['W'],
+      });
+
+      let state = makePod([ivy, rancor, reprieve]);
+      const ivyId = findCard(state, 'p1', 'Ivy, Gleeful Spellthief');
+      const bearId = findCard(state, 'p1', 'Grizzly Bears');
+      const rancorId = findCard(state, 'p1', 'Rancor');
+      const repId = findCard(state, 'p1', 'Reprieve');
+
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: ivyId, toZone: 'battlefield' });
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: bearId, toZone: 'battlefield' });
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: rancorId, toZone: 'hand' });
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: repId, toZone: 'hand' });
+      state.players[0].manaPool.G = 2;
+      state.players[0].manaPool.W = 2;
+
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: rancorId,
+        targets: [{ type: 'card', instanceId: bearId }],
+      });
+      // Resolve Ivy's trigger -> creates token Rancor copy on stack
+      state = passAllPriority(state);
+      const ivyCopyItem = state.stack[state.stack.length - 1];
+      const tokenCopySourceId = ivyCopyItem.sourceInstanceId;
+      expect(state.cards[tokenCopySourceId]).toBeDefined();
+      expect(state.cards[tokenCopySourceId].zone).toBe('stack');
+
+      // Cast Reprieve targeting Ivy's token Rancor copy and resolve -> SBA MUST purge orphaned token from state.cards!
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: repId,
+        targets: [{ type: 'stack', stackItemId: ivyCopyItem.id }],
+      });
+      state = passAllPriority(state); // resolves Reprieve + runs SBA
+      expect(state.cards[tokenCopySourceId]).toBeUndefined();
+    });
+
+    it('enforces Aura cast-time subtype parity for Chained to the Rocks and Layer 4 Yavimaya + Utopia Sprawl', () => {
+      const chained = makeCard({
+        name: 'Chained to the Rocks',
+        manaCost: '{W}',
+        cmc: 1,
+        typeLine: 'Enchantment — Aura',
+        oracleText: 'Enchant Mountain you control',
+        colors: ['W'],
+      });
+      const utopiaSprawl = makeCard({
+        name: 'Utopia Sprawl',
+        manaCost: '{G}',
+        cmc: 1,
+        typeLine: 'Enchantment — Aura',
+        oracleText: 'Enchant Forest',
+        colors: ['G'],
+      });
+      const yavimaya = makeCard({
+        name: 'Yavimaya, Cradle of Growth',
+        typeLine: 'Legendary Land',
+        oracleText: 'Each land is a Forest in addition to its other land types.',
+      });
+
+      let state = makePod([chained, utopiaSprawl, yavimaya]);
+      const chainedId = findCard(state, 'p1', 'Chained to the Rocks');
+      const sprawlId = findCard(state, 'p1', 'Utopia Sprawl');
+      const yavId = findCard(state, 'p1', 'Yavimaya, Cradle of Growth');
+      const ownPlains = findCard(state, 'p1', 'Plains');
+      const ownMountain = findCard(state, 'p1', 'Mountain');
+      const oppMountain = findCard(state, 'p2', 'Mountain');
+
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: chainedId, toZone: 'hand' });
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: sprawlId, toZone: 'hand' });
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: ownPlains, toZone: 'battlefield' });
+      moveCardToZone(state, oppMountain, 'battlefield', { toOwnerId: 'p2' });
+      state.players[0].manaPool.W = 2;
+      state.players[0].manaPool.G = 2;
+
+      // Own Plains & opponent Mountain are BOTH illegal for "Enchant Mountain you control"!
+      expect(getLegalActions(state, 'p1').castableSpellIds).not.toContain(chainedId);
+      expect(
+        applyAction(state, {
+          type: 'CAST_SPELL',
+          playerId: 'p1',
+          instanceId: chainedId,
+          targets: [{ type: 'card', instanceId: ownPlains }],
+        }).ok
+      ).toBe(false);
+      expect(
+        applyAction(state, {
+          type: 'CAST_SPELL',
+          playerId: 'p1',
+          instanceId: chainedId,
+          targets: [{ type: 'card', instanceId: oppMountain }],
+        }).ok
+      ).toBe(false);
+
+      // Put own Mountain on board -> Chained to the Rocks casts & attaches cleanly!
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: ownMountain, toZone: 'battlefield' });
+      expect(getLegalActions(state, 'p1').castableSpellIds).toContain(chainedId);
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: chainedId,
+        targets: [{ type: 'card', instanceId: ownMountain }],
+      });
+      state = resolveAllStack(state);
+      expect(state.cards[chainedId].attachedTo).toBe(ownMountain);
+
+      // Utopia Sprawl without Forest -> not castable; add Yavimaya -> Plains becomes Forest in Layer 4 -> casts & attaches!
+      expect(getLegalActions(state, 'p1').castableSpellIds).not.toContain(sprawlId);
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: yavId, toZone: 'battlefield' });
+      expect(getLegalActions(state, 'p1').castableSpellIds).toContain(sprawlId);
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: sprawlId,
+        targets: [{ type: 'card', instanceId: ownPlains }],
+      });
+      state = resolveAllStack(state);
+      expect(state.zones.battlefield).toContain(sprawlId);
+      expect(state.cards[sprawlId].attachedTo).toBe(ownPlains);
+    });
+
+    it('Glasspool Mimic copies a face-down creature as a 2/2 with no keywords (CR 708.2a)', () => {
+      const glasspool = makeCard({
+        name: 'Glasspool Mimic // Glasspool Shore',
+        manaCost: '{2}{U}',
+        cmc: 3,
+        typeLine: 'Creature — Shapeshifter Rogue // Land',
+        oracleText:
+          "You may have Glasspool Mimic enter as a copy of a creature you control, except it's a Shapeshifter Rogue in addition to its other types.",
+        colors: ['U'],
+        power: '0',
+        toughness: '0',
+      });
+      let state = makePod([glasspool]);
+      const mimicId = findCard(state, 'p1', 'Glasspool Mimic // Glasspool Shore');
+      const angelId = findCard(state, 'p1', 'Serra Angel');
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: angelId, toZone: 'battlefield' });
+      state.cards[angelId].faceDown = true;
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: mimicId, toZone: 'hand' });
+      state.players[0].manaPool.U = 3;
+
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: mimicId });
+      state = resolveAllStack(state);
+      expect(state.zones.battlefield).toContain(mimicId);
+      const pt = getEffectivePowerToughness(state, mimicId)!;
+      expect(pt.power).toBe(2);
+      expect(pt.toughness).toBe(2);
+      expect(getEffectiveKeywords(state, mimicId).map((k) => k.toLowerCase())).not.toContain('flying');
+    });
+
+    it('Curse of Opulence triggers ONLY when the enchanted player is attacked (not other opponents)', () => {
+      const curse = makeCard({
+        name: 'Curse of Opulence',
+        manaCost: '{R}',
+        cmc: 1,
+        typeLine: 'Enchantment — Aura Curse',
+        oracleText:
+          'Enchant player\nWhenever enchanted player is attacked, create a Gold token. Each opponent attacking that player does the same.',
+        colors: ['R'],
+      });
+      let state = makePod([curse], [], { fourPlayers: true });
+      const curseId = findCard(state, 'p1', 'Curse of Opulence');
+      const bearId = findCard(state, 'p1', 'Grizzly Bears');
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: curseId, toZone: 'hand' });
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: bearId, toZone: 'battlefield' });
+      state.cards[bearId].summoningSick = false;
+      state.players[0].manaPool.R = 1;
+
+      // Cast Curse of Opulence targeting p2
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: curseId,
+        targets: [{ type: 'player', playerId: 'p2' }],
+      });
+      state = resolveAllStack(state);
+      expect(state.cards[curseId].attachedTo).toBe('p2');
+
+      // Attack UNENCHANTED opponent p3 -> 0 Gold tokens!
+      state.combat.active = true;
+      state.combat.attackers = [{ attackerId: bearId, defendingPlayerId: 'p3', blocked: false, blockerIds: [] }];
+      fireTriggers(state, 'attacks', { sourceInstanceId: bearId, actorPlayerId: 'p1' }, []);
+      expect(state.stack.length).toBe(0);
+
+      // Attack ENCHANTED opponent p2 -> Curse of Opulence triggers & creates Gold token!
+      state.combat.attackers = [{ attackerId: bearId, defendingPlayerId: 'p2', blocked: false, blockerIds: [] }];
+      fireTriggers(state, 'attacks', { sourceInstanceId: bearId, actorPlayerId: 'p1' }, []);
+      expect(state.stack.length).toBe(1);
+      expect(state.stack[0].cardName).toBe('Curse of Opulence');
+      resolveTopOfStack(state);
+      const golds = state.zones.battlefield.filter((id) => state.cards[id]?.card.name === 'Gold');
+      expect(golds.length).toBe(1);
+    });
+
+    it('Over the Edge blocks empty-board casting, exposes Mode 2 with own creature, prompts target, and explores twice', () => {
+      const overTheEdge = makeCard({
+        name: 'Over the Edge',
+        manaCost: '{1}{G}',
+        cmc: 2,
+        typeLine: 'Sorcery',
+        oracleText:
+          'Choose one —\n• Destroy target artifact or enchantment.\n• Target creature you control explores twice.',
+        colors: ['G'],
+      });
+      let state = makePod([overTheEdge]);
+      const oteId = findCard(state, 'p1', 'Over the Edge');
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: oteId, toZone: 'hand' });
+      state.players[0].manaPool.G = 2;
+
+      // Completely empty board (0 artifacts, 0 enchantments, 0 creatures): MUST NOT be castable!
+      expect(getLegalActions(state, 'p1').castableSpellIds).not.toContain(oteId);
+      expect(applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: oteId }).ok).toBe(false);
+
+      // Put own Bear on board -> ONLY Mode 2 (`mode_1`) is exposed, prompts for own-creature target, and explores twice!
+      const bearId = findCard(state, 'p1', 'Grizzly Bears');
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: bearId, toZone: 'battlefield' });
+      // Seed top 2 library cards as nonland Grizzly Bears so both explores add +1/+1 counters deterministically!
+      const topBears = Object.keys(state.cards)
+        .filter((id) => state.cards[id].ownerId === 'p1' && state.cards[id].zone === 'library' && state.cards[id].card.name === 'Grizzly Bears')
+        .slice(0, 2);
+      state.zones.libraries.p1 = [
+        ...topBears,
+        ...state.zones.libraries.p1.filter((id) => !topBears.includes(id)),
+      ];
+
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: oteId });
+      expect(state.pendingChoice?.kind).toBe('modal');
+      expect(state.pendingChoice!.options.map((o) => o.id)).toEqual(['mode_1']);
+
+      state = mustApply(state, {
+        type: 'RESOLVE_CHOICE',
+        playerId: 'p1',
+        choiceId: state.pendingChoice!.id,
+        selectedIds: ['mode_1'],
+      });
+      expect(state.pendingChoice?.kind).toBe('targeting');
+      expect(state.pendingChoice!.options.map((o) => o.instanceId)).toEqual([bearId]);
+
+      state = mustApply(state, {
+        type: 'RESOLVE_CHOICE',
+        playerId: 'p1',
+        choiceId: state.pendingChoice!.id,
+        selectedIds: [state.pendingChoice!.options[0].id],
+      });
+      state = resolveAllStack(state);
+      // Explored twice on nonlands -> Bear received +2 +1/+1 counters!
+      expect(state.cards[bearId].counters['+1/+1']).toBe(2);
+    });
+  });
 });

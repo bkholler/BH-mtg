@@ -126,7 +126,22 @@ export function removePermanentFromCombat(state: GameState, instanceId: string):
 }
 
 /** Check whether an Aura can legally enchant `host` according to its "Enchant <type>" clause (CR 704.5m). */
-export function isLegalAuraHost(auraCard: CardInstance, host: CardInstance): boolean {
+export function isLegalAuraHost(
+  auraCard: CardInstance,
+  host: CardInstance,
+  precomputedLayerMap?: Record<
+    string,
+    {
+      typeLine: string;
+      subtypes: string[];
+      isCreature: boolean;
+      isLand: boolean;
+      isArtifact: boolean;
+      isEnchantment: boolean;
+      isPlaneswalker: boolean;
+    }
+  > | null
+): boolean {
   if (host.zone !== 'battlefield') return false;
   const oracle = auraCard.card.oracleText ?? '';
   const match = oracle.match(/^Enchant\s+([^\n.(]+)/im);
@@ -146,30 +161,42 @@ export function isLegalAuraHost(auraCard: CardInstance, host: CardInstance): boo
     return false;
   }
 
+  const hostLayer = precomputedLayerMap?.[host.instanceId];
+  const hostIsCreature = hostLayer ? hostLayer.isCreature : isCreature(host.card);
+  const hostIsLand = hostLayer ? hostLayer.isLand : isLand(host.card);
+  const hostIsArtifact = hostLayer ? hostLayer.isArtifact : isArtifact(host.card);
+  const hostIsEnchantment = hostLayer ? hostLayer.isEnchantment : isEnchantment(host.card);
+  const hostIsPlaneswalker = hostLayer ? hostLayer.isPlaneswalker : isPlaneswalker(host.card);
+
   // Handle "nonland permanent" before generic land/permanent checks!
   if (/\bnonland\s+permanent\b/.test(targetDesc)) {
-    return !isLand(host.card);
+    return !hostIsLand;
   }
   if (/^permanent\b/.test(targetDesc) && !/\b(?:creature|land|artifact|enchantment|planeswalker)\b/.test(targetDesc)) {
     return true;
   }
 
-  // Basic land subtype Auras (e.g. Utopia Sprawl -> "Enchant Forest")
-  const hostTypeLower = host.card.typeLine.toLowerCase();
+  // Basic land subtype Auras (e.g. Utopia Sprawl -> "Enchant Forest", Chained to the Rocks -> "Enchant Mountain you control")
+  // Honor CR 613 Layer 4 subtypes when available (e.g. Yavimaya, Cradle of Growth / Blood Moon)!
+  const hostTypeLower = (hostLayer?.typeLine ?? host.card.typeLine).toLowerCase();
+  const hostSubtypesLower = hostLayer ? hostLayer.subtypes.map((s) => s.toLowerCase()) : null;
+  const hasLandSubtype = (sub: string) =>
+    hostSubtypesLower ? hostSubtypesLower.includes(sub) : hostTypeLower.includes(sub);
+
   const landSubtypeChecks: boolean[] = [];
-  if (/\bforest\b/.test(targetDesc)) landSubtypeChecks.push(hostTypeLower.includes('forest'));
-  if (/\bisland\b/.test(targetDesc)) landSubtypeChecks.push(hostTypeLower.includes('island'));
-  if (/\bplains\b/.test(targetDesc)) landSubtypeChecks.push(hostTypeLower.includes('plains'));
-  if (/\bswamp\b/.test(targetDesc)) landSubtypeChecks.push(hostTypeLower.includes('swamp'));
-  if (/\bmountain\b/.test(targetDesc)) landSubtypeChecks.push(hostTypeLower.includes('mountain'));
+  if (/\bforest\b/.test(targetDesc)) landSubtypeChecks.push(hasLandSubtype('forest'));
+  if (/\bisland\b/.test(targetDesc)) landSubtypeChecks.push(hasLandSubtype('island'));
+  if (/\bplains\b/.test(targetDesc)) landSubtypeChecks.push(hasLandSubtype('plains'));
+  if (/\bswamp\b/.test(targetDesc)) landSubtypeChecks.push(hasLandSubtype('swamp'));
+  if (/\bmountain\b/.test(targetDesc)) landSubtypeChecks.push(hasLandSubtype('mountain'));
 
   // Collect ALL type predicates for multi-type Auras (e.g. "Enchant creature, land, or planeswalker")
   const checks: boolean[] = [...landSubtypeChecks];
-  if (/\bcreature\b/.test(targetDesc)) checks.push(isCreature(host.card));
-  if (/\bland\b/.test(targetDesc)) checks.push(isLand(host.card));
-  if (/\bartifact\b/.test(targetDesc)) checks.push(isArtifact(host.card));
-  if (/\benchantment\b/.test(targetDesc)) checks.push(isEnchantment(host.card));
-  if (/\bplaneswalker\b/.test(targetDesc)) checks.push(isPlaneswalker(host.card));
+  if (/\bcreature\b/.test(targetDesc)) checks.push(hostIsCreature);
+  if (/\bland\b/.test(targetDesc)) checks.push(hostIsLand);
+  if (/\bartifact\b/.test(targetDesc)) checks.push(hostIsArtifact);
+  if (/\benchantment\b/.test(targetDesc)) checks.push(hostIsEnchantment);
+  if (/\bplaneswalker\b/.test(targetDesc)) checks.push(hostIsPlaneswalker);
 
   return checks.length > 0 ? checks.some(Boolean) : true;
 }
@@ -955,6 +982,7 @@ export function runStateBasedActions(
     }
 
     // 4. CR 704.5m / 704.5n: Unattached/illegally-attached Auras go to graveyard; Equipment detaches from non-creatures
+    let auraLayerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
     for (const id of [...state.zones.battlefield]) {
       const inst = state.cards[id];
       if (!inst || isPhasedOut(inst)) continue;
@@ -969,7 +997,12 @@ export function runStateBasedActions(
           continue;
         }
         const host = inst.attachedTo ? state.cards[inst.attachedTo] : undefined;
-        if (!host || !isLegalAuraHost(inst, host)) {
+        if (host && auraLayerMap === undefined) {
+          auraLayerMap = hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
+        }
+        if (!host || !isLegalAuraHost(inst, host, auraLayerMap)) {
           const auraNameLower = inst.card.name.trim().toLowerCase();
           const isGyReanimateAura =
             auraNameLower === 'animate dead' ||
@@ -998,10 +1031,17 @@ export function runStateBasedActions(
       }
     }
 
-    // 5. CR 704.5d / CR 707.10f: Remove stray tokens in graveyard/exile/hand/library/command,
-    //    NEVER deleting permanent-spell copy tokens while `inst.zone === 'stack'`!
+    // 5. CR 704.5d / CR 707.10f: Remove stray tokens outside battlefield, preserving ONLY
+    //    permanent-spell copy tokens that are STILL actively referenced by a live StackItem!
+    const activeStackSourceIds = new Set(
+      state.stack.map((s) => s.sourceInstanceId).filter((sid) => Boolean(sid))
+    );
     for (const [id, inst] of Object.entries(state.cards)) {
-      if (inst.isToken && inst.zone !== 'battlefield' && inst.zone !== 'stack') {
+      if (
+        inst.isToken &&
+        inst.zone !== 'battlefield' &&
+        !(inst.zone === 'stack' && activeStackSourceIds.has(id))
+      ) {
         removeCardFromAllZones(state, id);
         delete state.cards[id];
         changed = true;
