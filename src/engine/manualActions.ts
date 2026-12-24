@@ -103,13 +103,27 @@ export function isPureLandCard(card: CardData): boolean {
   return isLand(card);
 }
 
+/** Check whether a card's specified face (defaulting to front face 0, supporting Adventures & MDFCs) is a permanent. */
+export function isCardPermanentFace(card: CardData, activeFaceIndex?: number): boolean {
+  const faceIdx = activeFaceIndex ?? 0;
+  if (card.cardFaces && card.cardFaces.length > 0) {
+    const face = card.cardFaces[faceIdx] ?? card.cardFaces[0];
+    if (face?.typeLine) {
+      const tl = face.typeLine.toLowerCase();
+      return !tl.includes('instant') && !tl.includes('sorcery');
+    }
+  }
+  const halves = card.typeLine.split(/\s*\/\/\s*/).filter(Boolean);
+  if (halves.length > 1) {
+    const half = (halves[faceIdx] ?? halves[0]).toLowerCase();
+    return !half.includes('instant') && !half.includes('sorcery');
+  }
+  return isPermanentCard(card);
+}
+
 /** Check whether the active face of `cardInst` is a permanent (not an Instant or Sorcery). */
 function isActiveFacePermanent(cardInst: CardInstance): boolean {
-  if (cardInst.activeFaceIndex !== undefined && cardInst.card.cardFaces?.[cardInst.activeFaceIndex]) {
-    const faceType = cardInst.card.cardFaces[cardInst.activeFaceIndex].typeLine.toLowerCase();
-    return !faceType.includes('instant') && !faceType.includes('sorcery');
-  }
-  return isPermanentCard(cardInst.card);
+  return isCardPermanentFace(cardInst.card, cardInst.activeFaceIndex);
 }
 
 /** Get the user-friendly display name for a card's currently active face. */
@@ -122,6 +136,19 @@ function getActiveFaceName(cardInst: CardInstance): string {
     if (parts[cardInst.activeFaceIndex]) return parts[cardInst.activeFaceIndex];
   }
   return cardInst.card.name;
+}
+
+/** Privacy-safe display label for public log/event messages (masks face-down cards!). */
+function getPublicCardLabel(card: CardInstance): string {
+  if (card.faceDown) {
+    return card.zone === 'battlefield' ? 'Face-down permanent' : 'Face-down card';
+  }
+  return getActiveFaceName(card);
+}
+
+/** Privacy-safe `cardName` metadata for public GameLogEntry (undefined when face-down). */
+function getPublicLogCardName(card: CardInstance): string | undefined {
+  return card.faceDown ? undefined : getActiveFaceName(card);
 }
 
 /** Remove `instanceId` from any open `activePeeks` once the card leaves that peeked zone (privacy safeguard). */
@@ -522,15 +549,15 @@ export function handleFullManualActivateAbility(
   const perm = next.cards[action.instanceId];
   if (!perm) return { ok: false, error: 'Card not found.' };
 
-  const activeFaceName = getActiveFaceName(perm);
+  const permLabel = getPublicCardLabel(perm);
   const stackItem: StackItem = {
     id: `stk_${next.actionSequence}_${perm.instanceId}_${next.stack.length + 1}`,
     kind: 'activated_ability',
     sourceInstanceId: perm.instanceId,
     controllerId: player.id,
-    cardName: activeFaceName,
-    card: perm.card,
-    abilityText: `Activated ability of ${activeFaceName}`,
+    cardName: permLabel,
+    card: perm.faceDown ? undefined : perm.card,
+    abilityText: `Activated ability of ${permLabel}`,
     targets: action.targets ? action.targets.map((t) => ({ ...t })) : [],
     automationTier: 'manual',
     compiledEffects: [],
@@ -540,11 +567,11 @@ export function handleFullManualActivateAbility(
   next.stack.push(stackItem);
   next.passedPriorityPlayerIds = [];
 
-  const msg = `${player.name} activates an ability of ${activeFaceName}.`;
+  const msg = `${player.name} activates an ability of ${permLabel}.`;
   events.push(msg);
   appendLog(next, 'ability', msg, {
     actorPlayerId: player.id,
-    cardName: activeFaceName,
+    cardName: getPublicLogCardName(perm),
     instanceId: perm.instanceId,
   });
   return { ok: true };
@@ -560,10 +587,13 @@ export function handleFullManualTapForMana(
 
   const perm = next.cards[action.instanceId];
   if (!perm || perm.zone !== 'battlefield') return { ok: false, error: 'Permanent not found on battlefield.' };
-  if (perm.tapped) return { ok: false, error: `${perm.card.name} is already tapped.` };
+  const permLabel = getPublicCardLabel(perm);
+  if (perm.tapped) return { ok: false, error: `${permLabel} is already tapped.` };
 
-  // Inspect mana output while bypassing summoning sickness and controller checks
-  const info = getManaSourceInfo(next, { ...perm, summoningSick: false }, perm.controllerId);
+  // Inspect mana output while bypassing summoning sickness (do not leak printed abilities of face-down permanents)
+  const info = perm.faceDown
+    ? null
+    : getManaSourceInfo(next, { ...perm, summoningSick: false }, perm.controllerId);
 
   perm.tapped = true;
 
@@ -571,26 +601,26 @@ export function handleFullManualTapForMana(
     for (const c of info.producesMultiBundle) {
       player.manaPool[c] += 1;
     }
-    const msg = `${player.name} taps ${perm.card.name} for ${info.producesMultiBundle.map((c) => `{${c}}`).join('')}.`;
+    const msg = `${player.name} taps ${permLabel} for ${info.producesMultiBundle.map((c) => `{${c}}`).join('')}.`;
     events.push(msg);
     appendLog(next, 'ability', msg, {
       actorPlayerId: player.id,
-      cardName: perm.card.name,
+      cardName: getPublicLogCardName(perm),
       instanceId: perm.instanceId,
     });
     return { ok: true };
   }
 
   const chosenColor: ManaColor =
-    action.color ?? info?.colors[0] ?? perm.card.producedMana?.[0] ?? 'C';
+    action.color ?? info?.colors[0] ?? (perm.faceDown ? 'C' : perm.card.producedMana?.[0]) ?? 'C';
   const amount = info?.amount ?? 1;
   player.manaPool[chosenColor] += amount;
 
-  const msg = `${player.name} taps ${perm.card.name} for ${amount} {${chosenColor}}.`;
+  const msg = `${player.name} taps ${permLabel} for ${amount} {${chosenColor}}.`;
   events.push(msg);
   appendLog(next, 'ability', msg, {
     actorPlayerId: player.id,
-    cardName: perm.card.name,
+    cardName: getPublicLogCardName(perm),
     instanceId: perm.instanceId,
   });
   return { ok: true };
@@ -667,9 +697,13 @@ export function handleFullManualDeclareAttackers(
   if (combatAttackers.length > 0) {
     const summary = combatAttackers
       .map((a) => {
-        const name = next.cards[a.attackerId]?.card.name ?? a.attackerId;
+        const atkInst = next.cards[a.attackerId];
+        const name = atkInst ? getPublicCardLabel(atkInst) : a.attackerId;
+        const pwInst = a.defendingPlaneswalkerId ? next.cards[a.defendingPlaneswalkerId] : undefined;
         const defName = a.defendingPlaneswalkerId
-          ? next.cards[a.defendingPlaneswalkerId]?.card.name ?? a.defendingPlaneswalkerId
+          ? pwInst
+            ? getPublicCardLabel(pwInst)
+            : a.defendingPlaneswalkerId
           : next.players.find((p) => p.id === a.defendingPlayerId)?.name ?? a.defendingPlayerId;
         return `${name} -> ${defName}`;
       })
@@ -744,8 +778,10 @@ export function handleFullManualDeclareBlockers(
   if (action.blockers.length > 0) {
     const summary = action.blockers
       .map((d) => {
-        const bName = next.cards[d.blockerId]?.card.name ?? d.blockerId;
-        const aName = next.cards[d.blockingAttackerId]?.card.name ?? d.blockingAttackerId;
+        const bInst = next.cards[d.blockerId];
+        const aInst = next.cards[d.blockingAttackerId];
+        const bName = bInst ? getPublicCardLabel(bInst) : d.blockerId;
+        const aName = aInst ? getPublicCardLabel(aInst) : d.blockingAttackerId;
         return `${bName} blocks ${aName}`;
       })
       .join(', ');
@@ -791,8 +827,8 @@ export function resolveFullManualStackItem(
   const prefix = options.isManualOverride ? '[Tabletop Assist] ' : '';
 
   if (options.mode === 'resolve') {
-    if (item.isCopy && item.card && isPermanentCard(item.card)) {
-      // CR 707.10f: A copy of a permanent spell resolves into a Token copy on the battlefield!
+    if (item.kind === 'spell' && item.isCopy && item.card && isCardPermanentFace(item.card)) {
+      // CR 707.10f: A copy of a permanent SPELL (never an ability!) resolves into a Token copy on the battlefield!
       const tokenCopy = spawnTokenCopyFromCardData(next, item.card, item.controllerId, {
         prefix: 'tok_spellcopy',
       });
@@ -1031,8 +1067,12 @@ export function executeManualTabletopAction(
     case 'MANUAL_MOVE_CARD': {
       const card = next.cards[action.instanceId];
       if (!card) return { ok: false, error: 'Card not found.' };
+      if (action.toOwnerId !== undefined && !next.players.some((p) => p.id === action.toOwnerId)) {
+        return { ok: false, error: 'Target player (toOwnerId) not found.' };
+      }
       const fromZone = card.zone;
       const wasOnBattlefield = fromZone === 'battlefield';
+      const wasFaceDown = Boolean(card.faceDown);
       const prevControllerId = card.controllerId;
       const targetControllerId =
         action.toZone === 'battlefield' && wasOnBattlefield
@@ -1070,8 +1110,8 @@ export function executeManualTabletopAction(
           kind: 'spell',
           sourceInstanceId: card.instanceId,
           controllerId: stackCtrl,
-          cardName: getActiveFaceName(card),
-          card: card.card,
+          cardName: getPublicCardLabel(card),
+          card: card.faceDown ? undefined : card.card,
           targets: [],
           automationTier: 'manual',
           compiledEffects: [],
@@ -1096,14 +1136,19 @@ export function executeManualTabletopAction(
       const isHiddenToHidden =
         (fromZone === 'hand' || fromZone === 'library') &&
         (action.toZone === 'hand' || action.toZone === 'library');
-      const hideCardIdentity = isHiddenToHidden || action.faceDown === true || Boolean(card.faceDown);
+      const toHiddenZone = action.toZone === 'hand' || action.toZone === 'library';
+      const hideCardIdentity =
+        isHiddenToHidden ||
+        action.faceDown === true ||
+        Boolean(card.faceDown) ||
+        (wasFaceDown && toHiddenZone);
       const newControllerName =
         next.players.find((p) => p.id === targetControllerId)?.name ?? targetControllerId;
       const msg = isControllerSteal
         ? `[Tabletop Assist] ${newControllerName} gained control of ${card.faceDown ? 'a face-down permanent' : card.card.name}.`
         : action.faceDown === true
         ? `[Tabletop Assist] Moved a card face-down to ${action.toZone}.`
-        : isHiddenToHidden
+        : hideCardIdentity
         ? `[Tabletop Assist] Moved a hidden card to ${action.toZone}.`
         : `[Tabletop Assist] Moved ${card.card.name} to ${action.toZone}.`;
       events.push(msg);
@@ -1120,12 +1165,12 @@ export function executeManualTabletopAction(
       const card = next.cards[action.instanceId];
       if (!card) return { ok: false, error: 'Card not found.' };
       card.tapped = action.tapped !== undefined ? action.tapped : !card.tapped;
-      const label = card.faceDown ? 'Face-down permanent' : card.card.name;
+      const label = getPublicCardLabel(card);
       const msg = `[Tabletop Assist] ${label} ${card.tapped ? 'tapped' : 'untapped'}.`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: card.faceDown ? undefined : card.card.name,
+        cardName: getPublicLogCardName(card),
         instanceId: card.instanceId,
         isManualOverride: true,
       });
@@ -1146,12 +1191,12 @@ export function executeManualTabletopAction(
       } else {
         card.counters[counterType] = updated;
       }
-      const label = card.faceDown ? 'Face-down card' : card.card.name;
+      const label = getPublicCardLabel(card);
       const msg = `[Tabletop Assist] ${label} ${counterType} counters: ${Math.max(0, updated)}.`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: card.faceDown ? undefined : card.card.name,
+        cardName: getPublicLogCardName(card),
         instanceId: card.instanceId,
         isManualOverride: true,
       });
@@ -1200,11 +1245,12 @@ export function executeManualTabletopAction(
         );
       }
 
-      const msg = `[Tabletop Assist] ${card.card.name} ${parts.join(', ') || 'P/T updated'}.`;
+      const label = getPublicCardLabel(card);
+      const msg = `[Tabletop Assist] ${label} ${parts.join(', ') || 'P/T updated'}.`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: card.card.name,
+        cardName: getPublicLogCardName(card),
         instanceId: card.instanceId,
         isManualOverride: true,
       });
@@ -1273,7 +1319,12 @@ export function executeManualTabletopAction(
         isFullManualMode(next) ||
         action.mode !== 'resolve' ||
         Boolean(targetItem.requiresManualResolution) ||
-        Boolean(targetItem.isCopy && targetItem.card && isPermanentCard(targetItem.card));
+        Boolean(
+          targetItem.kind === 'spell' &&
+            targetItem.isCopy &&
+            targetItem.card &&
+            isCardPermanentFace(targetItem.card)
+        );
 
       if (useManualResolver) {
         return resolveFullManualStackItem(
@@ -1335,12 +1386,13 @@ export function executeManualTabletopAction(
           ? Math.max(0, Math.min(faceCount - 1, safeInt(action.faceIndex, 0)))
           : (current + 1) % faceCount;
       card.activeFaceIndex = nextIndex;
-      const activeName = getActiveFaceName(card);
-      const msg = `[Tabletop Assist] ${card.card.name} flipped/transformed to face ${nextIndex + 1} (${activeName}).`;
+      const msg = card.faceDown
+        ? `[Tabletop Assist] ${getPublicCardLabel(card)} toggled face.`
+        : `[Tabletop Assist] ${card.card.name} flipped/transformed to face ${nextIndex + 1} (${getActiveFaceName(card)}).`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: activeName,
+        cardName: getPublicLogCardName(card),
         instanceId: card.instanceId,
         isManualOverride: true,
       });
@@ -1387,13 +1439,14 @@ export function executeManualTabletopAction(
     case 'MANUAL_ATTACH_CARD': {
       const card = next.cards[action.instanceId];
       if (!card) return { ok: false, error: 'Card not found.' };
+      const cardLabel = getPublicCardLabel(card);
       if (action.targetId === null) {
         card.attachedTo = undefined;
-        const msg = `[Tabletop Assist] Detached ${card.card.name}.`;
+        const msg = `[Tabletop Assist] Detached ${cardLabel}.`;
         events.push(msg);
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
-          cardName: card.card.name,
+          cardName: getPublicLogCardName(card),
           instanceId: card.instanceId,
           isManualOverride: true,
         });
@@ -1410,12 +1463,12 @@ export function executeManualTabletopAction(
       }
 
       card.attachedTo = action.targetId;
-      const targetLabel = targetCard ? targetCard.card.name : targetPlayer!.name;
-      const msg = `[Tabletop Assist] Attached ${card.card.name} to ${targetLabel}.`;
+      const targetLabel = targetCard ? getPublicCardLabel(targetCard) : targetPlayer!.name;
+      const msg = `[Tabletop Assist] Attached ${cardLabel} to ${targetLabel}.`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: card.card.name,
+        cardName: getPublicLogCardName(card),
         instanceId: card.instanceId,
         isManualOverride: true,
       });
@@ -1489,6 +1542,7 @@ export function executeManualTabletopAction(
       if (!card || card.zone !== 'battlefield') {
         return { ok: false, error: 'Permanent not found on battlefield.' };
       }
+      const cardLabel = getPublicCardLabel(card);
       const wantPhasedOut = action.phasedOut !== undefined ? action.phasedOut : !isPhasedOut(card);
       if (wantPhasedOut) {
         if (!isPhasedOut(card)) {
@@ -1499,11 +1553,11 @@ export function executeManualTabletopAction(
         } else {
           card.phasedOut = true;
         }
-        const msg = `[Tabletop Assist] ${card.card.name} phased out.`;
+        const msg = `[Tabletop Assist] ${cardLabel} phased out.`;
         events.push(msg);
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
-          cardName: card.card.name,
+          cardName: getPublicLogCardName(card),
           instanceId: card.instanceId,
           isManualOverride: true,
         });
@@ -1532,11 +1586,11 @@ export function executeManualTabletopAction(
             }
           }
         }
-        const msg = `[Tabletop Assist] ${card.card.name} phased in.`;
+        const msg = `[Tabletop Assist] ${cardLabel} phased in.`;
         events.push(msg);
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
-          cardName: card.card.name,
+          cardName: getPublicLogCardName(card),
           instanceId: card.instanceId,
           isManualOverride: true,
         });
@@ -1552,7 +1606,7 @@ export function executeManualTabletopAction(
       if (action.stackItemId) {
         const orig = next.stack.find((s) => s.id === action.stackItemId);
         if (!orig) return { ok: false, error: 'Target stack item not found.' };
-        const count = Math.max(1, Math.min(25, Math.floor(action.count ?? 1)));
+        const count = Math.max(1, Math.min(25, safeInt(action.count, 1)));
         for (let i = 0; i < count; i++) {
           const copyId = `${orig.id}_copy_${next.actionSequence}_${i + 1}`;
           const clonedCard = orig.card
@@ -1599,6 +1653,40 @@ export function executeManualTabletopAction(
       if (!orig) return { ok: false, error: 'Card to clone not found.' };
       const count = Math.max(1, Math.min(50, safeInt(action.count, 1)));
 
+      // CR 707.2: Cloning a face-down permanent spawns a generic colorless 2/2 nameless Creature token
+      // with no abilities and NEVER exposes the hidden card's identity!
+      if (orig.faceDown) {
+        const cloneP = action.basePowerOverride ?? 2;
+        const cloneT = action.baseToughnessOverride ?? 2;
+        for (let i = 0; i < count; i++) {
+          const tokId = nextManualInstanceId(next, 'tok_facedown_clone', i);
+          const inst = createTokenCardInstance({
+            instanceId: tokId,
+            controllerId: ctrlId,
+            name: 'Face-down Copy',
+            power: cloneP,
+            toughness: cloneT,
+            colors: [],
+            typeLine: 'Token Creature',
+            keywords: [],
+            tapped: action.tapped,
+            turnNumber: next.turnNumber,
+          });
+          inst.card.oracleText = '';
+          inst.basePowerOverride = action.basePowerOverride;
+          inst.baseToughnessOverride = action.baseToughnessOverride;
+          next.cards[tokId] = inst;
+          next.zones.battlefield.push(tokId);
+        }
+        const msg = `[Tabletop Assist] Created ${count} ${cloneP}/${cloneT} copy token(s) of a face-down permanent for ${ctrl.name}.`;
+        events.push(msg);
+        appendLog(next, 'manual', msg, {
+          actorPlayerId: action.playerId,
+          isManualOverride: true,
+        });
+        return { ok: true };
+      }
+
       for (let i = 0; i < count; i++) {
         spawnTokenCopyFromCardData(next, orig.card, ctrlId, {
           prefix: 'tok_clone',
@@ -1630,16 +1718,18 @@ export function executeManualTabletopAction(
     case 'MANUAL_MODIFY_KEYWORDS': {
       const card = next.cards[action.instanceId];
       if (!card) return { ok: false, error: 'Card not found.' };
+      const cardLabel = getPublicCardLabel(card);
+      const logCardName = getPublicLogCardName(card);
 
       if (action.mode === 'clear_overrides') {
         card.grantedKeywords = [];
         card.tempGrantedKeywords = [];
         card.removedKeywords = undefined;
-        const msg = `[Tabletop Assist] Cleared keyword overrides on ${card.card.name}.`;
+        const msg = `[Tabletop Assist] Cleared keyword overrides on ${cardLabel}.`;
         events.push(msg);
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
-          cardName: card.card.name,
+          cardName: logCardName,
           instanceId: card.instanceId,
           isManualOverride: true,
         });
@@ -1661,11 +1751,11 @@ export function executeManualTabletopAction(
         if (!targetArr.some((k) => k.trim().toLowerCase() === kwLower)) {
           targetArr.push(kw);
         }
-        const msg = `[Tabletop Assist] Granted "${kw}" to ${card.card.name}${action.untilEndOfTurn ? ' until end of turn' : ''}.`;
+        const msg = `[Tabletop Assist] Granted "${kw}" to ${cardLabel}${action.untilEndOfTurn ? ' until end of turn' : ''}.`;
         events.push(msg);
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
-          cardName: card.card.name,
+          cardName: logCardName,
           instanceId: card.instanceId,
           isManualOverride: true,
         });
@@ -1683,11 +1773,11 @@ export function executeManualTabletopAction(
         if (!removed.some((k) => k.trim().toLowerCase() === kwLower)) {
           removed.push(kw);
         }
-        const msg = `[Tabletop Assist] Removed "${kw}" from ${card.card.name}.`;
+        const msg = `[Tabletop Assist] Removed "${kw}" from ${cardLabel}.`;
         events.push(msg);
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
-          cardName: card.card.name,
+          cardName: logCardName,
           instanceId: card.instanceId,
           isManualOverride: true,
         });
@@ -1700,14 +1790,16 @@ export function executeManualTabletopAction(
     case 'MANUAL_SET_BASE_PT': {
       const card = next.cards[action.instanceId];
       if (!card) return { ok: false, error: 'Card not found.' };
+      const cardLabel = getPublicCardLabel(card);
+      const logCardName = getPublicLogCardName(card);
       if (action.power === null && action.toughness === null) {
         card.basePowerOverride = undefined;
         card.baseToughnessOverride = undefined;
-        const msg = `[Tabletop Assist] Reset ${card.card.name}'s base P/T to printed values.`;
+        const msg = `[Tabletop Assist] Reset ${cardLabel}'s base P/T to printed values.`;
         events.push(msg);
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
-          cardName: card.card.name,
+          cardName: logCardName,
           instanceId: card.instanceId,
           isManualOverride: true,
         });
@@ -1721,11 +1813,11 @@ export function executeManualTabletopAction(
       }
       card.basePowerOverride = action.power === null ? undefined : Math.trunc(action.power);
       card.baseToughnessOverride = action.toughness === null ? undefined : Math.trunc(action.toughness);
-      const msg = `[Tabletop Assist] Set ${card.card.name}'s base P/T to ${card.basePowerOverride ?? '?'}/${card.baseToughnessOverride ?? '?'}.`;
+      const msg = `[Tabletop Assist] Set ${cardLabel}'s base P/T to ${card.basePowerOverride ?? '?'}/${card.baseToughnessOverride ?? '?'}.`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: card.card.name,
+        cardName: logCardName,
         instanceId: card.instanceId,
         isManualOverride: true,
       });
@@ -1744,11 +1836,11 @@ export function executeManualTabletopAction(
       } else {
         card.damageMarked = 0;
       }
-      const msg = `[Tabletop Assist] ${card.card.name} marked damage set to ${card.damageMarked}.`;
+      const msg = `[Tabletop Assist] ${getPublicCardLabel(card)} marked damage set to ${card.damageMarked}.`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: card.card.name,
+        cardName: getPublicLogCardName(card),
         instanceId: card.instanceId,
         isManualOverride: true,
       });
@@ -1764,13 +1856,14 @@ export function executeManualTabletopAction(
           ? ''
           : action.note.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 120);
       card.note = cleaned ? cleaned : undefined;
+      const cardLabel = getPublicCardLabel(card);
       const msg = card.note
-        ? `[Tabletop Assist] Note set on ${card.card.name}: "${card.note}".`
-        : `[Tabletop Assist] Cleared note on ${card.card.name}.`;
+        ? `[Tabletop Assist] Note set on ${cardLabel}: "${card.note}".`
+        : `[Tabletop Assist] Cleared note on ${cardLabel}.`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: card.card.name,
+        cardName: getPublicLogCardName(card),
         instanceId: card.instanceId,
         isManualOverride: true,
       });
@@ -2014,9 +2107,9 @@ export function executeManualTabletopAction(
           collected.add(id);
         }
       }
-      if (action.revealTopLibrary && action.revealTopLibrary > 0) {
+      if (action.revealTopLibrary && Number.isFinite(action.revealTopLibrary) && action.revealTopLibrary > 0) {
         const lib = next.zones.libraries[targetId] ?? [];
-        const n = Math.min(Math.floor(action.revealTopLibrary), lib.length);
+        const n = Math.min(Math.max(0, safeInt(action.revealTopLibrary, 0)), lib.length);
         for (let i = 0; i < n; i++) {
           collected.add(lib[i]);
         }
@@ -2092,7 +2185,7 @@ export function executeManualTabletopAction(
       if (action.count === 'all') {
         picked = [...sourceIds];
       } else {
-        const n = Math.max(0, Math.min(sourceIds.length, Math.floor(action.count)));
+        const n = Math.max(0, Math.min(sourceIds.length, safeInt(action.count, 0)));
         picked = from === 'bottom' ? sourceIds.slice(sourceIds.length - n) : sourceIds.slice(0, n);
       }
 
@@ -2181,7 +2274,7 @@ export function executeManualTabletopAction(
       if (!Number.isFinite(action.sides) || action.sides < 2) {
         return { ok: false, error: 'Die must have at least 2 sides.' };
       }
-      const sides = Math.max(2, Math.min(1000, Math.floor(action.sides)));
+      const sides = Math.max(2, Math.min(1000, safeInt(action.sides, 20)));
       const rolls: number[] = [];
       let total = 0;
       for (let i = 0; i < count; i++) {
@@ -2411,13 +2504,13 @@ export function executeManualTabletopAction(
       if (!card) return { ok: false, error: 'Card not found.' };
       card.cantUntapNextUntap =
         action.cantUntap !== undefined ? action.cantUntap : !card.cantUntapNextUntap;
-      const msg = `[Tabletop Assist] ${card.card.name} ${
+      const msg = `[Tabletop Assist] ${getPublicCardLabel(card)} ${
         card.cantUntapNextUntap ? "won't untap during next untap step" : 'will untap normally'
       }.`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: card.card.name,
+        cardName: getPublicLogCardName(card),
         instanceId: card.instanceId,
         isManualOverride: true,
       });
@@ -2596,15 +2689,25 @@ export function executeManualTabletopAction(
         pruneActivePeeksForCard(next, id);
       }
 
-      // Update any open library peeks targeting `targetId` to reflect exact new top order & drop moved/bottomed cards
+      // Update ONLY the acting viewer's (or public) library peeks; close other players' private
+      // library peeks on `targetId` so reordered unpeeked cards NEVER leak across players!
       if (next.activePeeks) {
         const updatedPeeks: PeekSession[] = [];
         for (const pk of next.activePeeks) {
-          if (pk.targetPlayerId === targetId && pk.zone === 'library' && pk.from !== 'bottom') {
-            const untouched = pk.cardInstanceIds.filter((id) => !uniqueIds.has(id));
-            const reorderedTop = [...topIds, ...untouched];
-            if (reorderedTop.length > 0) {
-              updatedPeeks.push({ ...pk, cardInstanceIds: reorderedTop, count: reorderedTop.length });
+          if (pk.targetPlayerId === targetId && pk.zone === 'library') {
+            if (pk.viewerPlayerId === action.playerId || pk.revealToAll) {
+              if (pk.from !== 'bottom') {
+                const untouched = pk.cardInstanceIds.filter((id) => !uniqueIds.has(id));
+                const reorderedTop = [...topIds, ...untouched];
+                if (reorderedTop.length > 0) {
+                  updatedPeeks.push({ ...pk, cardInstanceIds: reorderedTop, count: reorderedTop.length });
+                }
+              } else {
+                const kept = pk.cardInstanceIds.filter((id) => !uniqueIds.has(id));
+                if (kept.length > 0) {
+                  updatedPeeks.push({ ...pk, cardInstanceIds: kept, count: kept.length });
+                }
+              }
             }
           } else {
             updatedPeeks.push(pk);

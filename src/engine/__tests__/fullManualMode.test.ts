@@ -13,6 +13,7 @@ import {
   isFullManualMode,
   isPhasedOut,
   mergePrivateView,
+  phaseInPlayerBoard,
   redactGameStateForPublic,
   runBotLoop,
 } from '../index';
@@ -1228,5 +1229,300 @@ describe('Complete Suite of MANUAL_* Tabletop Primitives (100% MTG Coverage)', (
     state = mustApply(state, { type: 'MANUAL_ADJUST_LIFE', playerId: 'p1', targetPlayerId: 'p2', delta: -1 });
     expect(state.cards[curseId].zone).toBe('battlefield');
     expect(state.cards[curseId].attachedTo).toBe('p2');
+  });
+
+  it('prevents Scry/Tutor PendingChoice corruption by Morphs/Exile/Peeks, blocks cross-player peek leakage on library reorder, and syncs phasedOut on Auto untap phase-in', () => {
+    let state = makeManualGame({ rulesMode: 'auto' });
+
+    // Regression 1: Scry/Tutor PendingChoice MUST NOT be polluted by controller's Morphs, face-down exile, or activePeeks!
+    const angelId = findCardByName(state, 'p1', 'Serra Angel');
+    state = mustApply(state, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: angelId,
+      toZone: 'battlefield',
+      faceDown: true,
+    });
+    const p2ExileId = state.zones.libraries.p2[0];
+    state = mustApply(state, {
+      type: 'MANUAL_EXILE_TOP',
+      playerId: 'p1',
+      targetPlayerId: 'p2',
+      count: 1,
+      faceDown: true,
+      visibleToPlayerIds: ['p1'],
+    });
+    const p2PeekId = state.zones.libraries.p2[0];
+    state = mustApply(state, {
+      type: 'MANUAL_PEEK_LIBRARY',
+      playerId: 'p1',
+      targetPlayerId: 'p2',
+      zone: 'library',
+      count: 1,
+    });
+
+    // Open a Scry 2 PendingChoice for p1 over ONLY top 2 cards of p1's library
+    const scryIds = state.zones.libraries.p1.slice(0, 2);
+    const stateWithScry: GameState = {
+      ...state,
+      pendingChoice: {
+        id: 'choice_scry_reg_1',
+        kind: 'scry',
+        playerId: 'p1',
+        prompt: 'Scry 2',
+        minSelections: 0,
+        maxSelections: 2,
+        candidateInstanceIds: scryIds,
+        options: scryIds.map((id) => ({
+          id,
+          label: state.cards[id].card.name,
+          description: state.cards[id].card.typeLine,
+          instanceId: id,
+        })),
+      },
+    };
+
+    const redacted = redactGameStateForPublic(stateWithScry);
+    const p1Merged = mergePrivateView(redacted.publicState, redacted.privateViews.p1);
+    expect(p1Merged.pendingChoice?.candidateInstanceIds).toEqual(scryIds);
+    expect(p1Merged.pendingChoice?.options.map((o) => o.instanceId)).toEqual(scryIds);
+    expect(p1Merged.pendingChoice?.candidateInstanceIds).not.toContain(angelId);
+    expect(p1Merged.pendingChoice?.candidateInstanceIds).not.toContain(p2ExileId);
+    expect(p1Merged.pendingChoice?.candidateInstanceIds).not.toContain(p2PeekId);
+    // And controller STILL sees their Morph, face-down exile, and peek cards in merged.cards!
+    expect(p1Merged.cards[angelId].card.name).toBe('Serra Angel');
+    expect(p1Merged.cards[p2ExileId].card.name).toBe(state.cards[p2ExileId].card.name);
+    expect(p1Merged.cards[p2PeekId].card.name).toBe(state.cards[p2PeekId].card.name);
+
+    // Regression 2: Cross-player privacy leak on MANUAL_REORDER_LIBRARY_TOP!
+    // p2 peeks top 1 [c0] of p1's library; then p1 peeks top 3 [c0,c1,c2] and reorders [c2,c1,c0].
+    // p2 MUST NOT receive unpeeked c1 or c2 in activePeeks or privateViews.p2.revealedCards!
+    const [c0, c1, c2] = state.zones.libraries.p1.slice(0, 3);
+    state = mustApply(state, {
+      type: 'MANUAL_PEEK_LIBRARY',
+      playerId: 'p2',
+      targetPlayerId: 'p1',
+      zone: 'library',
+      count: 1,
+    });
+    state = mustApply(state, {
+      type: 'MANUAL_PEEK_LIBRARY',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      zone: 'library',
+      count: 3,
+    });
+    state = mustApply(state, {
+      type: 'MANUAL_REORDER_LIBRARY_TOP',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      topOrderIds: [c2, c1, c0],
+    });
+    const afterReorderRedacted = redactGameStateForPublic(state);
+    const p2AfterReorder = mergePrivateView(
+      afterReorderRedacted.publicState,
+      afterReorderRedacted.privateViews.p2
+    );
+    expect(p2AfterReorder.cards[c1]).toBeUndefined();
+    expect(p2AfterReorder.cards[c2]).toBeUndefined();
+    expect(
+      (afterReorderRedacted.privateViews.p2.activePeeks ?? []).filter(
+        (pk) => pk.viewerPlayerId === 'p2' && pk.targetPlayerId === 'p1'
+      )
+    ).toHaveLength(0);
+    // Meanwhile p1's own peek reflects the exact new order [c2, c1, c0]!
+    const p1OwnPeek = afterReorderRedacted.privateViews.p1.activePeeks?.find(
+      (pk) => pk.viewerPlayerId === 'p1' && pk.targetPlayerId === 'p1'
+    );
+    expect(p1OwnPeek?.cardInstanceIds).toEqual([c2, c1, c0]);
+
+    // Regression 3: Auto-mode untap phase-in (`phaseInPlayerBoard`) clears BOTH `__phased_out` tag AND `card.phasedOut`!
+    const greavesId = findCardByName(state, 'p1', 'Lightning Greaves');
+    state = mustApply(state, { type: 'MANUAL_TOGGLE_FACE_DOWN', playerId: 'p1', instanceId: angelId, faceDown: false });
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: greavesId, toZone: 'battlefield' });
+    state = mustApply(state, { type: 'MANUAL_ATTACH_CARD', playerId: 'p1', instanceId: greavesId, targetId: angelId });
+    state = mustApply(state, { type: 'MANUAL_TOGGLE_PHASE_OUT', playerId: 'p1', instanceId: angelId });
+    expect(state.cards[angelId].phasedOut).toBe(true);
+    expect(state.cards[greavesId].phasedOut).toBe(true);
+    expect(isPhasedOut(state.cards[angelId])).toBe(true);
+    expect(isPhasedOut(state.cards[greavesId])).toBe(true);
+
+    // Run Auto-mode untap phase-in (as called by `beginNewTurn`!)
+    const phaseInRes = phaseInPlayerBoard(state, 'p1');
+    expect(phaseInRes.phasedInIds).toEqual(expect.arrayContaining([angelId, greavesId]));
+    expect(state.cards[angelId].phasedOut).toBeUndefined();
+    expect(state.cards[greavesId].phasedOut).toBeUndefined();
+    expect(isPhasedOut(state.cards[angelId])).toBe(false);
+    expect(isPhasedOut(state.cards[greavesId])).toBe(false);
+  });
+
+  it('prevents ability-copy token spawning, resolves Adventure creatures to battlefield, masks ALL face-down public logs/clones, and validates toOwnerId', () => {
+    const adventureCard: CardData = {
+      ...makeCard({
+        name: 'Bonecrusher Giant // Stomp',
+        manaCost: '{2}{R}',
+        cmc: 3,
+        typeLine: 'Creature — Giant // Instant — Adventure',
+        oracleText: 'Whenever Bonecrusher Giant becomes the target of a spell, it deals 2 damage to that spell\'s controller.',
+        colors: ['R'],
+        colorIdentity: ['R'],
+        power: '4',
+        toughness: '3',
+        layout: 'adventure',
+      }),
+      cardFaces: [
+        {
+          name: 'Bonecrusher Giant',
+          manaCost: '{2}{R}',
+          typeLine: 'Creature — Giant',
+          oracleText: 'Whenever Bonecrusher Giant becomes the target of a spell, it deals 2 damage to that spell\'s controller.',
+          colors: ['R'],
+          power: '4',
+          toughness: '3',
+        },
+        {
+          name: 'Stomp',
+          manaCost: '{1}{R}',
+          typeLine: 'Instant — Adventure',
+          oracleText: 'Damage can\'t be prevented this turn. Stomp deals 2 damage to any target.',
+          colors: ['R'],
+        },
+      ],
+    };
+
+    let state = createSandboxGame({
+      players: [
+        {
+          id: 'p1',
+          uid: 'u1',
+          name: 'Alice',
+          deck: makeSimpleDeck('RegDeckA', CARDS.aurelia, [
+            { card: CARDS.llanowarElves, quantity: 1 },
+            { card: CARDS.serraAngel, quantity: 1 },
+            { card: CARDS.lightningGreaves, quantity: 1 },
+            { card: adventureCard, quantity: 1 },
+            { card: CARDS.plains, quantity: 6 },
+          ]),
+        },
+        {
+          id: 'p2',
+          uid: 'u2',
+          name: 'Bob',
+          deck: makeSimpleDeck('RegDeckB', CARDS.aesi, [
+            { card: CARDS.grizzlyBears, quantity: 2 },
+            { card: CARDS.island, quantity: 8 },
+          ]),
+        },
+      ],
+      settings: { rulesMode: 'full_manual', allowUndo: true },
+      rngSeed: 555,
+    });
+
+    // Regression A1: Copying & resolving an activated/triggered ability on the stack MUST NOT spawn a Token copy!
+    const elfId = findCardByName(state, 'p1', 'Llanowar Elves');
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: elfId, toZone: 'battlefield' });
+    state = mustApply(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: elfId });
+    const abStackId = state.stack[0].id;
+    state = mustApply(state, { type: 'MANUAL_CLONE_PERMANENT', playerId: 'p1', stackItemId: abStackId });
+    expect(state.stack).toHaveLength(2);
+    const bfCountBefore = state.zones.battlefield.length;
+    state = mustApply(state, { type: 'MANUAL_RESOLVE_TOP_STACK', playerId: 'p1', mode: 'resolve' });
+    expect(state.stack).toHaveLength(1);
+    expect(state.zones.battlefield.length).toBe(bfCountBefore); // ZERO token spawned for ability copy!
+    // Clear original ability
+    state = mustApply(state, { type: 'MANUAL_RESOLVE_TOP_STACK', playerId: 'p1', mode: 'resolve' });
+
+    // Regression A2: Adventure creature (Creature // Instant) resolves onto BATTLEFIELD (not graveyard!)
+    const giantId = findCardByName(state, 'p1', 'Bonecrusher Giant // Stomp');
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: giantId });
+    state = passAllPriority(state);
+    expect(state.cards[giantId].zone).toBe('battlefield');
+
+    // Regression B: Face-down card identities NEVER leak into public state.log OR when cloned (CR 707.2)!
+    const angelId = findCardByName(state, 'p1', 'Serra Angel');
+    const greavesId = findCardByName(state, 'p1', 'Lightning Greaves');
+    const bearId = findCardByName(state, 'p2', 'Grizzly Bears');
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: greavesId, toZone: 'battlefield' });
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p2', instanceId: bearId, toZone: 'battlefield', toOwnerId: 'p2' });
+    const logStart = state.log.length;
+
+    // Place Serra Angel face-down on battlefield
+    state = mustApply(state, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: angelId,
+      toZone: 'battlefield',
+      faceDown: true,
+    });
+    // Exercise EVERY manual action on the face-down permanent
+    state = mustApply(state, { type: 'MANUAL_MODIFY_PT', playerId: 'p1', instanceId: angelId, powerDelta: 1, toughnessDelta: 1 });
+    state = mustApply(state, { type: 'MANUAL_MODIFY_KEYWORDS', playerId: 'p1', instanceId: angelId, mode: 'add', keyword: 'Deathtouch' });
+    state = mustApply(state, { type: 'MANUAL_MODIFY_KEYWORDS', playerId: 'p1', instanceId: angelId, mode: 'remove', keyword: 'Deathtouch' });
+    state = mustApply(state, { type: 'MANUAL_MODIFY_KEYWORDS', playerId: 'p1', instanceId: angelId, mode: 'clear_overrides' });
+    state = mustApply(state, { type: 'MANUAL_SET_BASE_PT', playerId: 'p1', instanceId: angelId, power: 3, toughness: 3 });
+    state = mustApply(state, { type: 'MANUAL_SET_BASE_PT', playerId: 'p1', instanceId: angelId, power: null, toughness: null });
+    state = mustApply(state, { type: 'MANUAL_SET_DAMAGE', playerId: 'p1', instanceId: angelId, amount: 1 });
+    state = mustApply(state, { type: 'MANUAL_SET_NOTE', playerId: 'p1', instanceId: angelId, note: 'Manifested' });
+    state = mustApply(state, { type: 'MANUAL_TOGGLE_CANT_UNTAP', playerId: 'p1', instanceId: angelId });
+    state = mustApply(state, { type: 'MANUAL_ATTACH_CARD', playerId: 'p1', instanceId: greavesId, targetId: angelId });
+    state = mustApply(state, { type: 'MANUAL_TOGGLE_PHASE_OUT', playerId: 'p1', instanceId: angelId });
+    state = mustApply(state, { type: 'MANUAL_TOGGLE_PHASE_OUT', playerId: 'p1', instanceId: angelId });
+    state = mustApply(state, { type: 'MANUAL_SET_STEP', playerId: 'p1', step: 'declare_attackers' });
+    state = mustApply(state, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: angelId, defendingPlayerId: 'p2' }],
+    });
+    state = mustApply(state, { type: 'ADVANCE_STEP', playerId: 'p1' });
+    state = mustApply(state, {
+      type: 'DECLARE_BLOCKERS',
+      playerId: 'p2',
+      blockers: [{ blockerId: bearId, blockingAttackerId: angelId }],
+    });
+
+    // Clone the face-down permanent -> CR 707.2 generic 2/2 colorless nameless creature token (NOT Serra Angel!)
+    state = mustApply(state, { type: 'MANUAL_CLONE_PERMANENT', playerId: 'p1', instanceId: angelId });
+    const fdClone = state.zones.battlefield
+      .map((id) => state.cards[id])
+      .find((c) => c.isToken && c.instanceId.startsWith('tok_facedown_clone_'));
+    expect(fdClone).toBeDefined();
+    expect(fdClone!.card.name).toBe('Face-down Copy');
+    expect(fdClone!.card.name).not.toContain('Serra Angel');
+    expect(fdClone!.card.keywords).toEqual([]);
+    expect(getEffectivePowerToughness(state, fdClone!.instanceId)).toMatchObject({ power: 2, toughness: 2 });
+
+    // Move face-down permanent to hand (wasFaceDown -> non-public zone MUST NOT leak name!)
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: angelId, toZone: 'hand' });
+    expect(state.cards[angelId].faceDown).toBe(false);
+
+    // Assert ZERO public log entries emitted after placing face-down EVER mentioned "Serra Angel"!
+    const newLogs = state.log.slice(logStart);
+    for (const entry of newLogs) {
+      expect(entry.message).not.toContain('Serra Angel');
+      expect(entry.cardName).not.toBe('Serra Angel');
+    }
+
+    // Regression C: MANUAL_MOVE_CARD rejects invalid `toOwnerId` so no card can strand in a ghost zone!
+    const badMove = applyAction(state, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: angelId,
+      toZone: 'hand',
+      toOwnerId: 'ghost_player_999',
+    });
+    expect(badMove.ok).toBe(false);
+    expect(badMove.error).toContain('toOwnerId');
+
+    // Regression D: NaN count on stack copy does NOT skip or log NaN!
+    state = mustApply(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: elfId });
+    const stackBeforeNan = state.stack.length;
+    state = mustApply(state, {
+      type: 'MANUAL_CLONE_PERMANENT',
+      playerId: 'p1',
+      stackItemId: state.stack[state.stack.length - 1].id,
+      count: Number.NaN,
+    });
+    expect(state.stack.length).toBe(stackBeforeNan + 1);
+    expect(state.log[state.log.length - 1].message).not.toContain('NaN');
   });
 });

@@ -68,6 +68,8 @@ export interface PlayerPrivateView {
   handCards: CardInstance[];
   handOrder: string[];
   revealedCards?: CardInstance[];
+  /** Exact card instanceIds belonging to a private scry/tutor PendingChoice (isolated from Morph/Exile/Peek reveals). */
+  pendingChoiceCardIds?: string[];
   activePeeks?: PeekSession[];
   updatedAt: string;
 }

@@ -156,14 +156,31 @@ export function redactGameStateForPublic(state: GameState): {
       revealedCards.push(deepClone(c));
     };
 
+    const pendingChoiceCardIds: string[] = [];
+    const isPrivateChoice = Boolean(
+      state.pendingChoice &&
+        state.pendingChoice.playerId === pid &&
+        (state.pendingChoice.kind === 'scry' ||
+          state.pendingChoice.kind === 'tutor' ||
+          state.pendingChoice.kind === 'discard' ||
+          state.pendingChoice.kind === 'mulligan_bottom')
+    );
+
     if (state.pendingChoice && state.pendingChoice.playerId === pid) {
+      const choiceIdSet = new Set<string>();
+      const pushChoiceId = (cid: string) => {
+        if (!state.cards[cid] || choiceIdSet.has(cid)) return;
+        choiceIdSet.add(cid);
+        pendingChoiceCardIds.push(cid);
+        pushRevealed(cid);
+      };
       const candidateIds = state.pendingChoice.candidateInstanceIds ?? [];
       for (const cid of candidateIds) {
-        pushRevealed(cid);
+        pushChoiceId(cid);
       }
       for (const opt of state.pendingChoice.options) {
         if (opt.instanceId) {
-          pushRevealed(opt.instanceId);
+          pushChoiceId(opt.instanceId);
         }
       }
     }
@@ -193,6 +210,7 @@ export function redactGameStateForPublic(state: GameState): {
       handCards,
       handOrder: [...realHandIds],
       revealedCards: revealedCards.length > 0 ? revealedCards : undefined,
+      pendingChoiceCardIds: isPrivateChoice ? pendingChoiceCardIds : undefined,
       activePeeks: playerActivePeeks.length > 0 ? playerActivePeeks : undefined,
       updatedAt: timestamp,
     };
@@ -291,16 +309,20 @@ export function mergePrivateView(
   // Restore private choice labels and real IDs if the pendingChoice belongs to this player
   if (merged.pendingChoice && merged.pendingChoice.playerId === pid) {
     if (merged.pendingChoice.kind === 'scry' || merged.pendingChoice.kind === 'tutor') {
-      const revealed = view.revealedCards ?? [];
-      if (revealed.length > 0) {
-        merged.pendingChoice.candidateInstanceIds = revealed.map((c) => c.instanceId);
-        merged.pendingChoice.options = revealed.map((c) => ({
-          id: c.instanceId,
-          label: c.card.name,
-          description: c.card.typeLine,
-          instanceId: c.instanceId,
-        }));
-      }
+      const choiceIds =
+        view.pendingChoiceCardIds !== undefined
+          ? view.pendingChoiceCardIds
+          : (view.revealedCards ?? []).map((c) => c.instanceId);
+      const choiceCards = choiceIds
+        .map((id) => merged.cards[id])
+        .filter((c): c is CardInstance => Boolean(c));
+      merged.pendingChoice.candidateInstanceIds = choiceCards.map((c) => c.instanceId);
+      merged.pendingChoice.options = choiceCards.map((c) => ({
+        id: c.instanceId,
+        label: c.card.name,
+        description: c.card.typeLine,
+        instanceId: c.instanceId,
+      }));
     } else if (
       merged.pendingChoice.kind === 'discard' ||
       merged.pendingChoice.kind === 'mulligan_bottom'

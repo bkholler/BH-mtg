@@ -1674,6 +1674,7 @@ export function phaseOutPermanent(
   }
 
   setInternalTag(card, PHASED_OUT_TAG, PHASED_OUT_DIRECT);
+  card.phasedOut = true;
   removeFromCombat(state, instanceId);
 
   const phasedOutIds = [instanceId];
@@ -1689,6 +1690,7 @@ export function phaseOutPermanent(
       if (!other || phasedSet.has(bfId) || isPhasedOut(other)) continue;
       if (other.attachedTo && phasedSet.has(other.attachedTo)) {
         setInternalTag(other, PHASED_OUT_TAG, PHASED_OUT_INDIRECT);
+        other.phasedOut = true;
         phasedSet.add(bfId);
         indirectlyPhasedOutIds.push(bfId);
         foundNew = true;
@@ -1696,11 +1698,12 @@ export function phaseOutPermanent(
     }
   }
 
-  const msg = `${card.card.name} phases out${indirectlyPhasedOutIds.length > 0 ? ` (with ${indirectlyPhasedOutIds.length} attached permanent(s))` : ''}.`;
+  const publicLabel = card.faceDown ? 'Face-down permanent' : card.card.name;
+  const msg = `${publicLabel} phases out${indirectlyPhasedOutIds.length > 0 ? ` (with ${indirectlyPhasedOutIds.length} attached permanent(s))` : ''}.`;
   events.push(msg);
   appendLog(state, 'ability', msg, {
     actorPlayerId: card.controllerId,
-    cardName: card.card.name,
+    cardName: card.faceDown ? undefined : card.card.name,
     instanceId,
   });
 
@@ -1736,6 +1739,7 @@ export function phaseOutPlayerBoard(
     const inst = state.cards[id];
     if (!inst) continue;
     setInternalTag(inst, PHASED_OUT_TAG, PHASED_OUT_DIRECT);
+    inst.phasedOut = true;
     removeFromCombat(state, id);
     phasedOutIds.push(id);
   }
@@ -1750,6 +1754,7 @@ export function phaseOutPlayerBoard(
       if (!inst || isPhasedOut(inst)) continue;
       if (inst.attachedTo && targetSet.has(inst.attachedTo)) {
         setInternalTag(inst, PHASED_OUT_TAG, PHASED_OUT_INDIRECT);
+        inst.phasedOut = true;
         targetSet.add(id);
         indirectlyPhasedOutIds.push(id);
         foundIndirect = true;
@@ -1793,7 +1798,10 @@ export function phaseInPlayerBoard(
       if (hasKeyword(kws, 'phasing')) {
         toPhaseOut.push(id);
       }
-    } else if (getInternalTagValue(inst, PHASED_OUT_TAG) === PHASED_OUT_DIRECT) {
+    } else if (
+      getInternalTagValue(inst, PHASED_OUT_TAG) === PHASED_OUT_DIRECT ||
+      (inst.phasedOut === true && getInternalTagValue(inst, PHASED_OUT_TAG) !== PHASED_OUT_INDIRECT)
+    ) {
       toPhaseInDirect.push(id);
     }
     // Note: INDIRECTly phased-out permanents do NOT phase in on their own!
@@ -1808,6 +1816,9 @@ export function phaseInPlayerBoard(
     const inst = state.cards[id];
     if (!inst) continue;
     removeInternalTag(inst, PHASED_OUT_TAG);
+    delete inst.counters['__phased_out'];
+    delete inst.counters['phased_out'];
+    inst.phasedOut = undefined;
     phasedInIds.push(id);
   }
 
@@ -1820,6 +1831,9 @@ export function phaseInPlayerBoard(
       if (!inst || !isIndirectlyPhasedOut(inst)) continue;
       if (inst.attachedTo && phasedInHostSet.has(inst.attachedTo)) {
         removeInternalTag(inst, PHASED_OUT_TAG);
+        delete inst.counters['__phased_out'];
+        delete inst.counters['phased_out'];
+        inst.phasedOut = undefined;
         phasedInHostSet.add(id);
         phasedInIds.push(id);
         foundAttached = true;

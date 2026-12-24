@@ -95,6 +95,7 @@ export {
   closePeeksForZone,
   hasLandFace,
   isPureLandCard,
+  isCardPermanentFace,
   MANUAL_STEP_TO_PHASE,
 } from './manualActions';
 

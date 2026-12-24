@@ -68,6 +68,7 @@ import {
   handleFullManualDeclareBlockers,
   handleFullManualPlayLand,
   handleFullManualTapForMana,
+  isCardPermanentFace,
   isFullManualMode,
   resolveFullManualStackItem,
 } from './manualActions';
@@ -1389,7 +1390,10 @@ function processPassPriority(
         const topItem = state.stack[state.stack.length - 1];
         if (
           isFullManualMode(state) ||
-          (topItem?.isCopy && topItem.card && !isInstant(topItem.card) && !isSorcery(topItem.card))
+          (topItem?.kind === 'spell' &&
+            topItem.isCopy &&
+            topItem.card &&
+            isCardPermanentFace(topItem.card))
         ) {
           resolveFullManualStackItem(state, { mode: 'resolve' }, events);
         } else {
