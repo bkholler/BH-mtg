@@ -3,13 +3,16 @@ import {
   FastForward,
   LayoutGrid,
   Monitor,
+  OctagonAlert,
   Palette,
   RotateCcw,
   Settings,
   Sparkles,
   Trees,
   X,
+  Zap,
 } from 'lucide-react';
+import { togglePhaseStop, type PhaseStopKey } from '@/engine';
 import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
 
 export interface TableSettingsPopoverProps {
@@ -391,6 +394,135 @@ export function TableSettingsPopover({
               Never skips Main 1/2, Combat with creatures, End Step with instants/triggers, or stack responses.
             </p>
           </div>
+
+          {/* 7. Smart Auto-Yield When Tapped Out (MTGO F8) */}
+          <div className="space-y-1">
+            <span
+              className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <Zap className="w-3 h-3" />
+              Smart Auto-Yield When Tapped Out (F8)
+            </span>
+            <div
+              role="group"
+              aria-label="Smart Auto-Yield When Tapped Out (F8)"
+              className="grid grid-cols-2 gap-1 rounded-[var(--radius-sm)] p-0.5"
+              style={segTrackStyle}
+            >
+              <button
+                type="button"
+                aria-pressed={!prefs.autoYieldWhenTappedOut}
+                onClick={() => onUpdatePrefs({ autoYieldWhenTappedOut: false })}
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
+                style={segOptionStyle(!prefs.autoYieldWhenTappedOut)}
+                title="Require manual priority passes on opponents' turns unless Yield or Auto is active"
+              >
+                Off
+              </button>
+              <button
+                type="button"
+                aria-pressed={prefs.autoYieldWhenTappedOut}
+                onClick={() => onUpdatePrefs({ autoYieldWhenTappedOut: true })}
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
+                style={segOptionStyle(prefs.autoYieldWhenTappedOut)}
+                title="Automatically pass on opponents' turns when tapped out with zero legal casts, activations, or floating mana"
+              >
+                Auto-Yield (F8)
+              </button>
+            </div>
+            <p className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+              Auto-passes opponents&apos; turns when you have zero instant plays, abilities, or floating mana (respects Phase Stops &amp; blockers).
+            </p>
+          </div>
+
+          {/* 8. Persistent Phase Stops */}
+          {(() => {
+            const activeStopCount = Object.values(prefs.defaultPhaseStops ?? {}).filter(Boolean).length;
+            const quickStops: Array<{ key: PhaseStopKey; label: string }> = [
+              { key: 'my:upkeep', label: 'My Upkeep' },
+              { key: 'my:beginning_of_combat', label: 'My Beg. Combat' },
+              { key: 'opp:end_step', label: 'Opp End Step' },
+            ];
+            return (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    <OctagonAlert className="w-3 h-3" />
+                    Phase Stops{activeStopCount > 0 ? ` (${activeStopCount})` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={activeStopCount === 0}
+                    onClick={() => onUpdatePrefs({ defaultPhaseStops: {} })}
+                    className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hover:brightness-110"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      color: 'var(--status-warning)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    Clear All Stops
+                  </button>
+                </div>
+                <div
+                  role="group"
+                  aria-label="Persistent Phase Stops"
+                  className="grid grid-cols-1 gap-1"
+                >
+                  {quickStops.map((stop) => {
+                    const checked = Boolean(prefs.defaultPhaseStops?.[stop.key]);
+                    return (
+                      <label
+                        key={stop.key}
+                        className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[11px] font-medium cursor-pointer border transition-colors"
+                        style={
+                          checked
+                            ? {
+                                backgroundColor: 'rgba(251, 191, 36, 0.14)',
+                                borderColor: 'rgba(251, 191, 36, 0.45)',
+                                color: 'var(--text-primary)',
+                              }
+                            : {
+                                backgroundColor: 'var(--bg-canvas)',
+                                borderColor: 'var(--border-subtle)',
+                                color: 'var(--text-secondary)',
+                              }
+                        }
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{
+                              backgroundColor: checked ? 'var(--status-warning)' : 'rgba(255,255,255,0.16)',
+                              boxShadow: checked ? '0 0 6px rgba(251, 191, 36, 0.8)' : undefined,
+                            }}
+                          />
+                          {stop.label}
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            onUpdatePrefs({
+                              defaultPhaseStops: togglePhaseStop(prefs.defaultPhaseStops ?? {}, stop.key),
+                            })
+                          }
+                          className="accent-[var(--status-warning)] cursor-pointer"
+                        />
+                      </label>
+                    );
+                  })}
+                </div>
+                <p className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                  Tip: Right-click (or Shift+Click / long-press) any phase pill in the top bar to toggle a stop.
+                </p>
+              </div>
+            );
+          })()}
 
           {/* Footer: Reset Defaults */}
           {onResetPrefs && (

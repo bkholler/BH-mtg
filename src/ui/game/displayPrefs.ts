@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { VALID_PHASE_STOP_KEYS, type PhaseStopKey } from '@/engine';
 import { localStore } from '@/services/localStore';
 
 export type CardDisplayStyle = 'full' | 'arena';
@@ -19,6 +20,10 @@ export interface TableDisplayPrefs {
   animations: boolean;
   /** Skip empty Upkeep & Draw steps automatically when stack is empty and you have no responses/triggers. */
   autoSkipEmptyUpkeepDraw: boolean;
+  /** Optional MTGO F8: auto-yield on opponents' turns when tapped out with zero legal casts/activations/floating mana. */
+  autoYieldWhenTappedOut: boolean;
+  /** Persistent phase stops applied across matches (e.g., { 'opp:end_step': true, 'my:upkeep': true }). */
+  defaultPhaseStops: Partial<Record<PhaseStopKey, boolean>>;
 }
 
 export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
@@ -29,6 +34,8 @@ export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
   tableTheme: 'obsidian',
   animations: true,
   autoSkipEmptyUpkeepDraw: true,
+  autoYieldWhenTappedOut: false,
+  defaultPhaseStops: {},
 };
 
 /** Derives which of the 3 named HUD presets is currently active (or null for flat 2D focus). */
@@ -53,6 +60,21 @@ export function getPresetPatch(preset: TableViewPreset): Partial<TableDisplayPre
 const STORAGE_KEY = 'bh-mtg:table-display-prefs:v1';
 const PREFS_SYNC_EVENT = 'bh-mtg:display-prefs-changed';
 
+function sanitizeStoredPhaseStops(
+  raw: unknown,
+): Partial<Record<PhaseStopKey, boolean>> {
+  const clean: Partial<Record<PhaseStopKey, boolean>> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return clean;
+  }
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value === true && VALID_PHASE_STOP_KEYS.has(key as PhaseStopKey)) {
+      clean[key as PhaseStopKey] = true;
+    }
+  }
+  return clean;
+}
+
 function readStoredPrefs(): TableDisplayPrefs {
   try {
     const raw = localStore.getItem(STORAGE_KEY);
@@ -69,6 +91,11 @@ function readStoredPrefs(): TableDisplayPrefs {
         typeof parsed.autoSkipEmptyUpkeepDraw === 'boolean'
           ? parsed.autoSkipEmptyUpkeepDraw
           : true,
+      autoYieldWhenTappedOut:
+        typeof parsed.autoYieldWhenTappedOut === 'boolean'
+          ? parsed.autoYieldWhenTappedOut
+          : false,
+      defaultPhaseStops: sanitizeStoredPhaseStops(parsed.defaultPhaseStops),
     };
   } catch {
     return DEFAULT_DISPLAY_PREFS;
@@ -133,9 +160,13 @@ export function useTableDisplayPrefs(): {
   }, []);
 
   const resetPrefs = useCallback(() => {
-    prefsRef.current = DEFAULT_DISPLAY_PREFS;
-    setPrefs(DEFAULT_DISPLAY_PREFS);
-    broadcast(DEFAULT_DISPLAY_PREFS);
+    const defaults: TableDisplayPrefs = {
+      ...DEFAULT_DISPLAY_PREFS,
+      defaultPhaseStops: {},
+    };
+    prefsRef.current = defaults;
+    setPrefs(defaults);
+    broadcast(defaults);
   }, []);
 
   return { prefs, updatePrefs, applyPreset, resetPrefs };

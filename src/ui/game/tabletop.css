@@ -419,6 +419,25 @@
   animation: mtgOpponentFocusIn 170ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+/* Crisp Amber / Sky Auto-Tap Preview Pulse when hovering a castable spell */
+@keyframes mtgAutoTapPulse {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 2px rgba(251, 191, 36, 0.85),
+      0 0 12px rgba(56, 189, 248, 0.4);
+  }
+  50% {
+    box-shadow:
+      0 0 0 2.5px rgba(125, 211, 252, 0.92),
+      0 0 18px rgba(251, 191, 36, 0.6);
+  }
+}
+
+.mtg-auto-tap-preview {
+  animation: mtgAutoTapPulse 1.25s ease-in-out infinite;
+}
+
 /* Reduced motion respects OS preference and animations toggle */
 .mtg-reduced-motion .mtg-board-plane,
 .mtg-reduced-motion .mtg-table-card,
@@ -426,7 +445,8 @@
 .mtg-reduced-motion .mtg-card-tapped-frame,
 .mtg-reduced-motion .mtg-card-tapped-arena,
 .mtg-reduced-motion .mtg-card-untapped-frame,
-.mtg-reduced-motion .mtg-opponent-focus-panel {
+.mtg-reduced-motion .mtg-opponent-focus-panel,
+.mtg-reduced-motion .mtg-auto-tap-preview {
   transition: none !important;
   animation: none !important;
 }
@@ -438,7 +458,8 @@
   .mtg-card-tapped-frame,
   .mtg-card-tapped-arena,
   .mtg-card-untapped-frame,
-  .mtg-opponent-focus-panel {
+  .mtg-opponent-focus-panel,
+  .mtg-auto-tap-preview {
     transition: none !important;
     animation: none !important;
   }

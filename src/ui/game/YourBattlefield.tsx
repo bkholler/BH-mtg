@@ -88,6 +88,7 @@ export interface YourBattlefieldProps {
   animationsEnabled: boolean;
   pinnedCardId: string | null;
   canTapForManaIds: Set<string>;
+  autoTapPreviewIds?: Set<string>;
   activatablePermanentIds: Set<string>;
   castableSpellIds: Set<string>;
   canAttackIds: Set<string>;
@@ -145,6 +146,7 @@ export function YourBattlefield({
   animationsEnabled,
   pinnedCardId,
   canTapForManaIds,
+  autoTapPreviewIds,
   activatablePermanentIds,
   castableSpellIds,
   canAttackIds,
@@ -581,6 +583,7 @@ export function YourBattlefield({
         blockOrderIndex={blockOrderIndex}
         isTargetable={isCardTargetable(inst)}
         isTargeted={isCardTargeted(inst.instanceId)}
+        isAutoTapPreview={Boolean(autoTapPreviewIds?.has(inst.instanceId))}
         draggableCard
         onCardDragChange={onCardDragChange}
         onDropOnCard={handleDropOnCard}
@@ -1716,6 +1719,8 @@ export function YourBattlefield({
                         key={stack[0].card.name}
                         instances={stack}
                         canTapForManaIds={canTapForManaIds}
+                        autoTapPreviewIds={autoTapPreviewIds}
+                        animationsEnabled={animationsEnabled}
                         myPlayerId={myPlayerId}
                         cardStyle={cardStyle}
                         size="sm"

@@ -1,11 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Flag, FlaskConical, LogOut, RotateCcw, Trophy, UserCheck, Users, WifiOff, X, Zap } from 'lucide-react';
 import {
+  addYieldedTriggerName,
+  arePriorityFlowStatesEqual,
+  cancelYieldMode,
+  createDefaultPriorityFlowState,
+  evaluatePriorityAutoYield,
   getAttackablePlaneswalkers,
+  getAutoTapPreviewForCard,
   getLegalActions,
   hasDefenderDeclaredBlockers,
   isCardPermanentFace,
   isPureLandCard,
+  removeYieldedTriggerName,
+  startYieldMode,
+  togglePhaseStop,
+  type PhaseStopKey,
+  type PriorityFlowState,
+  type YieldMode,
 } from '@/engine';
 import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
 import { TutorialOverlay, useTutorial } from '@/ui/tutorial';
@@ -16,6 +28,7 @@ import type {
   GameState,
   RoomSeat,
   StackItem,
+  Step,
   TargetRef,
 } from '@/types';
 import './tabletop.css';
@@ -88,11 +101,50 @@ export function GameTableView({
 
   // Pure UI interaction state (never mutates GameState!)
   const [hoveredCardId, setHoveredCardId] = useState<string | null>(null);
+  const [autoTapHoverCardId, setAutoTapHoverCardId] = useState<string | null>(null);
   const [pinnedCardId, setPinnedCardId] = useState<string | null>(null);
   const [hoveredStackItem, setHoveredStackItem] = useState<StackItem | null>(null);
   const hoverIntentTimerRef = useRef<number | null>(null);
 
-  // Anti-flicker 65ms enter / 85ms leave hover-intent for Card Inspector (suppressed on coarse touchscreens so taps don't stick hover!)
+  // Priority & Phase-Flow QoL state (Skip to Phase, F4/Shift+Enter/F6 yields, Resolve All, Trigger Yields, Phase Stops)
+  const [priorityFlow, setPriorityFlow] = useState<PriorityFlowState>(() =>
+    createDefaultPriorityFlowState({
+      autoYieldWhenTappedOut: prefs.autoYieldWhenTappedOut,
+      phaseStops: { ...prefs.defaultPhaseStops },
+    }),
+  );
+  const lastYieldPassKeyRef = useRef<string | null>(null);
+
+  // Keep persisted F8 & Phase Stops synced into live PriorityFlowState
+  useEffect(() => {
+    setPriorityFlow((prev) => {
+      const next: PriorityFlowState = {
+        ...prev,
+        autoYieldWhenTappedOut: prefs.autoYieldWhenTappedOut,
+        phaseStops: { ...prefs.defaultPhaseStops },
+      };
+      return arePriorityFlowStatesEqual(prev, next) ? prev : next;
+    });
+  }, [prefs.autoYieldWhenTappedOut, prefs.defaultPhaseStops]);
+
+  // Reset per-match yield mode & muted triggers when starting a new game
+  useEffect(() => {
+    lastYieldPassKeyRef.current = null;
+    setPriorityFlow((prev) =>
+      createDefaultPriorityFlowState({
+        autoYieldWhenTappedOut: prev.autoYieldWhenTappedOut,
+        phaseStops: prev.phaseStops,
+      }),
+    );
+  }, [gameState.gameId]);
+
+  // Cancel active yield mode when switching controlled seat (e.g. Sandbox seat switcher)
+  useEffect(() => {
+    lastYieldPassKeyRef.current = null;
+    setPriorityFlow((prev) => cancelYieldMode(prev));
+  }, [myPlayerId]);
+
+  // Anti-flicker 65ms enter / 85ms leave hover-intent for Card Inspector (instant auto-tap land preview on desktop!)
   const handleInspectHover = useCallback((instanceId: string | null) => {
     if (
       typeof window !== 'undefined' &&
@@ -101,6 +153,7 @@ export function GameTableView({
     ) {
       return;
     }
+    setAutoTapHoverCardId(instanceId);
     if (hoverIntentTimerRef.current !== null) {
       window.clearTimeout(hoverIntentTimerRef.current);
       hoverIntentTimerRef.current = null;
@@ -342,6 +395,116 @@ export function GameTableView({
   const canAttackSet = useMemo(() => new Set(legalActions.canAttackIds), [legalActions.canAttackIds]);
   const canBlockSet = useMemo(() => new Set(legalActions.canBlockIds), [legalActions.canBlockIds]);
 
+  const handleStartYieldMode = useCallback(
+    (mode: YieldMode, targetStep?: Step) => {
+      if (isFullManual || gameState.status !== 'playing') return;
+      lastYieldPassKeyRef.current = null;
+      setPriorityFlow((prev) => startYieldMode(gameState, myPlayerId, prev, mode, targetStep));
+    },
+    [gameState, isFullManual, myPlayerId],
+  );
+
+  const handleCancelYield = useCallback(() => {
+    lastYieldPassKeyRef.current = null;
+    setPriorityFlow((prev) => cancelYieldMode(prev));
+  }, []);
+
+  const handleTogglePhaseStop = useCallback(
+    (key: PhaseStopKey) => {
+      const nextStops = togglePhaseStop(prefs.defaultPhaseStops ?? {}, key);
+      updatePrefs({ defaultPhaseStops: nextStops });
+      setPriorityFlow((prev) => ({
+        ...prev,
+        phaseStops: nextStops,
+      }));
+    },
+    [prefs.defaultPhaseStops, updatePrefs],
+  );
+
+  const handleYieldTriggerName = useCallback((cardName: string) => {
+    lastYieldPassKeyRef.current = null;
+    setPriorityFlow((prev) => addYieldedTriggerName(prev, cardName));
+  }, []);
+
+  const handleRemoveYieldTriggerName = useCallback((cardName: string) => {
+    setPriorityFlow((prev) => removeYieldedTriggerName(prev, cardName));
+  }, []);
+
+  // Hover / Pin / PendingCast Auto-Tap Land Preview (100% engine-backed via getAutoTapPreviewForCard!)
+  const autoTapPreviewSource = useMemo<{ instanceId: string; xValue: number } | null>(() => {
+    if (isFullManual || gameState.status !== 'playing') return null;
+    if (pendingCast) {
+      return { instanceId: pendingCast.instanceId, xValue: pendingCast.xValue };
+    }
+    if (autoTapHoverCardId && castableSpellSet.has(autoTapHoverCardId)) {
+      return { instanceId: autoTapHoverCardId, xValue: 0 };
+    }
+    if (!autoTapHoverCardId && pinnedCardId && castableSpellSet.has(pinnedCardId)) {
+      return { instanceId: pinnedCardId, xValue: 0 };
+    }
+    return null;
+  }, [autoTapHoverCardId, castableSpellSet, gameState.status, isFullManual, pendingCast, pinnedCardId]);
+
+  const autoTapPreviewIds = useMemo<Set<string>>(() => {
+    if (!autoTapPreviewSource) return new Set<string>();
+    return new Set(
+      getAutoTapPreviewForCard(
+        gameState,
+        myPlayerId,
+        autoTapPreviewSource.instanceId,
+        autoTapPreviewSource.xValue,
+      ),
+    );
+  }, [autoTapPreviewSource, gameState, myPlayerId]);
+
+  // Live Engine-Driven Priority Auto-Yield Loop (110ms visual glide tick, strict non-host freshness & dedupe)
+  useEffect(() => {
+    if (isFullManual || gameState.status !== 'playing') return;
+
+    // Non-host freshness guard: never auto-yield if publicState outpaced merged privateView
+    if (!isHost) {
+      const handIds = gameState.zones.hands[myPlayerId] ?? [];
+      const hasRedactedHand = handIds.some(
+        (id) =>
+          id.startsWith(`hidden_hand_${myPlayerId}_`) ||
+          gameState.cards[id]?.card.name === 'Hidden Card',
+      );
+      if (room.actionSequence > gameState.actionSequence || hasRedactedHand) {
+        return;
+      }
+    }
+
+    const { shouldPass, nextFlow } = evaluatePriorityAutoYield(
+      gameState,
+      myPlayerId,
+      priorityFlow,
+    );
+
+    if (!arePriorityFlowStatesEqual(priorityFlow, nextFlow)) {
+      setPriorityFlow(nextFlow);
+    }
+
+    if (!shouldPass) return;
+
+    const passKey = `${gameState.gameId}:${gameState.actionSequence}:${gameState.step}:${gameState.priorityPlayerIndex}:${gameState.stack.length}`;
+    if (lastYieldPassKeyRef.current === passKey) return;
+
+    const timer = window.setTimeout(() => {
+      lastYieldPassKeyRef.current = passKey;
+      onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
+    }, 110);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    gameState,
+    isFullManual,
+    isHost,
+    myPlayerId,
+    onDispatchAction,
+    priorityFlow,
+    room.actionSequence,
+  ]);
+
   const livingOpponents = useMemo(
     () => gameState.players.filter((p) => p.id !== myPlayerId && !p.eliminated),
     [gameState.players, myPlayerId],
@@ -437,8 +600,39 @@ export function GameTableView({
           setAssistOpen(false);
         } else if (mobileSidebarTab !== null) {
           setMobileSidebarTab(null);
+        } else if (priorityFlow.yieldMode !== 'none') {
+          handleCancelYield();
         }
         return;
+      }
+
+      // Auto-Mode Priority Yield Hotkeys (Shift+Enter = Pass Rest of Turn, F4 = Pass Until Response, F6 = Yield Until My Turn)
+      if (
+        !isFullManual &&
+        gameState.status === 'playing' &&
+        !gameState.pendingChoice &&
+        !zoneViewer &&
+        !fullBoardOpponentId &&
+        !pendingCast &&
+        !cardContextMenu &&
+        !libraryContextMenu &&
+        !assistOpen
+      ) {
+        if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          handleStartYieldMode('end_of_turn');
+          return;
+        }
+        if (e.key === 'F4' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          handleStartYieldMode('until_response');
+          return;
+        }
+        if (e.key === 'F6' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          handleStartYieldMode('until_my_turn');
+          return;
+        }
       }
 
       // Cockatrice-style Full Manual Tabletop hotkeys (Ctrl+D/S/U/I/F/T/M/Enter)
@@ -572,6 +766,8 @@ export function GameTableView({
     fullBoardOpponentId,
     gameState.pendingChoice,
     gameState.status,
+    handleCancelYield,
+    handleStartYieldMode,
     isDeclareAttackersActive,
     isDeclareBlockersActive,
     isFullManual,
@@ -581,6 +777,7 @@ export function GameTableView({
     myPlayerId,
     onDispatchAction,
     pendingCast,
+    priorityFlow.yieldMode,
     selectedBlockerId,
     tutorial.isOpen,
     zoneViewer,
@@ -651,10 +848,10 @@ export function GameTableView({
         /\binstant\b/i.test(instance.card.typeLine) ||
         instance.card.keywords.some((k) => k.toLowerCase() === 'flash');
       if (!isInstantOrFlash && (!isMyTurn || !isMain || gameState.stack.length > 0)) {
-        return `${instance.card.name} is sorcery-speed — advance to your Main Phase with an empty stack (currently ${STEP_LABELS[gameState.step]}).`;
+        return `${instance.card.name} is sorcery-speed â€” advance to your Main Phase with an empty stack (currently ${STEP_LABELS[gameState.step]}).`;
       }
       const costText = instance.card.manaCost ? ` (${instance.card.manaCost})` : '';
-      return `Cannot cast ${instance.card.name}${costText} right now — check available mana/lands or legal targets.`;
+      return `Cannot cast ${instance.card.name}${costText} right now â€” check available mana/lands or legal targets.`;
     },
     [
       activePlayer?.id,
@@ -1089,6 +1286,10 @@ export function GameTableView({
         onToggleManualToolbar={() => setManualToolbarOpen((prev) => !prev)}
         guideOpen={tutorial.isOpen}
         onOpenGuide={() => tutorial.openTour('table')}
+        priorityFlow={priorityFlow}
+        onStartYieldMode={handleStartYieldMode}
+        onCancelYield={handleCancelYield}
+        onTogglePhaseStop={handleTogglePhaseStop}
         onDispatchAction={onDispatchAction}
         onExitGame={onExitGame}
       />
@@ -1336,7 +1537,7 @@ export function GameTableView({
         >
           <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: 'var(--status-warning)' }}>
             <Trophy className="w-3.5 h-3.5" />
-            Match finished — inspecting final board state.
+            Match finished â€” inspecting final board state.
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -1438,6 +1639,7 @@ export function GameTableView({
                   canPassPriority={legalActions.canPassPriority}
                   hasPriority={legalActions.hasPriority}
                   canTapForManaIds={tapForManaSet}
+                  autoTapPreviewIds={autoTapPreviewIds}
                   activatablePermanentIds={activatableSet}
                   castableSpellIds={castableSpellSet}
                   canAttackIds={canAttackSet}
@@ -1497,6 +1699,7 @@ export function GameTableView({
                   animationsEnabled={prefs.animations}
                   pinnedCardId={pinnedCardId}
                   canTapForManaIds={tapForManaSet}
+                  autoTapPreviewIds={autoTapPreviewIds}
                   activatablePermanentIds={activatableSet}
                   castableSpellIds={castableSpellSet}
                   canAttackIds={canAttackSet}
@@ -1568,7 +1771,7 @@ export function GameTableView({
                     (gameState.step === 'upkeep' || gameState.step === 'draw')
                   ? {
                       tone: 'info',
-                      text: `${STEP_LABELS[gameState.step]} step — press Space or click "${gameState.step === 'upkeep' ? 'To Draw' : 'To Main 1'}" to reach Main 1 and play cards.`,
+                      text: `${STEP_LABELS[gameState.step]} step â€” press Space or click "${gameState.step === 'upkeep' ? 'To Draw' : 'To Main 1'}" to reach Main 1 and play cards.`,
                     }
                   : gameState.status === 'playing' &&
                       legalActions.hasPriority &&
@@ -1576,7 +1779,7 @@ export function GameTableView({
                       gameState.turnNumber <= 2
                     ? {
                         tone: 'info',
-                        text: 'Your Main Phase — click or drag any highlighted card in your hand (or Commander) onto the board to play it.',
+                        text: 'Your Main Phase â€” click or drag any highlighted card in your hand (or Commander) onto the board to play it.',
                       }
                     : null
             }
@@ -1622,6 +1825,11 @@ export function GameTableView({
             setMobileSidebarTab(null);
             setAssistOpen(true);
           }}
+          priorityFlow={priorityFlow}
+          onResolveAllStack={() => handleStartYieldMode('resolve_stack')}
+          onCancelYield={handleCancelYield}
+          onYieldTriggerName={handleYieldTriggerName}
+          onRemoveYieldTriggerName={handleRemoveYieldTriggerName}
           onDispatchAction={onDispatchAction}
         />
       </div>

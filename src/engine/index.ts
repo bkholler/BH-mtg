@@ -124,3 +124,27 @@ export {
   evaluateDynamicCostReduction,
   evaluateDynamicCondition,
 } from './dynamicRuntime';
+
+export {
+  ALL_STEPS_ORDER,
+  PHASE_STOP_STEPS,
+  VALID_PHASE_STOP_KEYS,
+  createDefaultPriorityFlowState,
+  cancelYieldMode,
+  startYieldMode,
+  togglePhaseStop,
+  addYieldedTriggerName,
+  removeYieldedTriggerName,
+  arePriorityFlowStatesEqual,
+  getPhaseStopKeyForState,
+  hasActivePhaseStop,
+  isFutureStepInCurrentTurn,
+  evaluatePriorityAutoYield,
+  getAutoTapPreviewForCard,
+  type PhaseStopScope,
+  type PhaseStopStep,
+  type PhaseStopKey,
+  type YieldMode,
+  type PriorityFlowState,
+  type PriorityAutoYieldResult,
+} from './priorityFlow';

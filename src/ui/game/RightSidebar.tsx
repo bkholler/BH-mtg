@@ -6,6 +6,7 @@ import {
   Copy,
   Crosshair,
   Eye,
+  FastForward,
   GripHorizontal,
   GripVertical,
   Layers,
@@ -14,10 +15,15 @@ import {
   Pin,
   PinOff,
   Send,
+  VolumeX,
   Wrench,
   X,
 } from 'lucide-react';
-import { getEffectiveKeywords, getEffectivePowerToughness } from '@/engine';
+import {
+  getEffectiveKeywords,
+  getEffectivePowerToughness,
+  type PriorityFlowState,
+} from '@/engine';
 import { KeywordBadgeStrip } from '@/ui/vfx';
 import type { GameAction, GameLogCategory, GameState, StackItem } from '@/types';
 import {
@@ -48,6 +54,11 @@ export interface RightSidebarProps {
   isStackItemTargeted: (stackItemId: string) => boolean;
   onTargetStackItem: (item: StackItem) => void;
   onOpenTabletopAssist: () => void;
+  priorityFlow?: PriorityFlowState;
+  onResolveAllStack?: () => void;
+  onCancelYield?: () => void;
+  onYieldTriggerName?: (cardName: string) => void;
+  onRemoveYieldTriggerName?: (cardName: string) => void;
   onDispatchAction: (action: GameAction) => void;
 }
 
@@ -116,6 +127,10 @@ const LOG_CATEGORY_COLORS: Record<GameLogCategory, string> = {
   undo: 'var(--status-warning)',
 };
 
+function formatMutedTriggerLabel(normalizedName: string): string {
+  return normalizedName.replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
 export function RightSidebar({
   gameState,
   myPlayerId,
@@ -132,6 +147,11 @@ export function RightSidebar({
   isStackItemTargeted,
   onTargetStackItem,
   onOpenTabletopAssist,
+  priorityFlow,
+  onResolveAllStack,
+  onCancelYield,
+  onYieldTriggerName,
+  onRemoveYieldTriggerName,
   onDispatchAction,
 }: RightSidebarProps): React.JSX.Element {
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
@@ -397,20 +417,99 @@ export function RightSidebar({
             )}
           </div>
           {gameState.stack.length > 0 && canPassPriority && (
-            <button
-              type="button"
-              onClick={() => onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId })}
-              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
-              style={{
-                backgroundColor: 'var(--accent-primary)',
-                color: '#fff',
-              }}
-            >
-              <Check className="w-3 h-3" />
-              Pass / Resolve
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              {gameState.settings.rulesMode !== 'full_manual' && onResolveAllStack && (
+                <button
+                  type="button"
+                  data-testid="stack-resolve-all-btn"
+                  onClick={() => {
+                    if (priorityFlow?.yieldMode === 'resolve_stack') {
+                      onCancelYield?.();
+                    } else {
+                      onResolveAllStack();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer transition-colors hover:brightness-110"
+                  style={
+                    priorityFlow?.yieldMode === 'resolve_stack'
+                      ? {
+                          backgroundColor: 'rgba(251, 191, 36, 0.22)',
+                          color: 'var(--status-warning)',
+                          border: '1px solid rgba(251, 191, 36, 0.5)',
+                        }
+                      : {
+                          backgroundColor: 'var(--bg-surface)',
+                          color: 'var(--text-primary)',
+                          border: '1px solid var(--border-strong)',
+                        }
+                  }
+                  title={
+                    priorityFlow?.yieldMode === 'resolve_stack'
+                      ? 'Cancel Resolve All (Esc)'
+                      : 'Pass priority repeatedly until the current stack empties (cancels if an opponent responds)'
+                  }
+                >
+                  <FastForward className="w-3 h-3" />
+                  {priorityFlow?.yieldMode === 'resolve_stack' ? 'Resolving…' : 'Resolve All'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId })}
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--accent-primary)',
+                  color: '#fff',
+                }}
+              >
+                <Check className="w-3 h-3" />
+                Pass / Resolve
+              </button>
+            </div>
           )}
         </div>
+
+        {/* Removable Always-Yield Trigger Chips (bottom of Stack header) */}
+        {priorityFlow && priorityFlow.yieldedTriggerNames.length > 0 && (
+          <div
+            data-testid="yielded-triggers-bar"
+            className="flex flex-wrap items-center gap-1 px-2.5 py-1 border-b"
+            style={{
+              backgroundColor: 'rgba(251, 191, 36, 0.08)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            {priorityFlow.yieldedTriggerNames.map((name) => {
+              const display = formatMutedTriggerLabel(name);
+              return (
+                <span
+                  key={name}
+                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium border"
+                  style={{
+                    backgroundColor: 'rgba(251, 191, 36, 0.14)',
+                    borderColor: 'rgba(251, 191, 36, 0.4)',
+                    color: 'var(--status-warning)',
+                  }}
+                >
+                  <VolumeX className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                  <span>Muted: {display}</span>
+                  {onRemoveYieldTriggerName && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveYieldTriggerName(name)}
+                      aria-label={`Remove muted trigger ${display}`}
+                      className="rounded-full p-0.2 hover:bg-white/15 cursor-pointer"
+                      style={{ color: 'inherit' }}
+                      title={`Stop automatically yielding to ${display} triggers`}
+                    >
+                      <X className="w-2.5 h-2.5" />
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+          </div>
+        )}
 
         {lifoStack.length === 0 && showMobileStack && (
           <div className="lg:hidden flex-1 flex items-center justify-center px-4 py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -507,6 +606,54 @@ export function RightSidebar({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
+                      {item.kind === 'triggered_ability' &&
+                        gameState.settings.rulesMode !== 'full_manual' &&
+                        onYieldTriggerName && (() => {
+                          const normalized = item.cardName.trim().toLowerCase();
+                          const isYielded = Boolean(
+                            priorityFlow?.yieldedTriggerNames.includes(normalized),
+                          );
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (isYielded) {
+                                  onRemoveYieldTriggerName?.(item.cardName);
+                                } else {
+                                  onYieldTriggerName(item.cardName);
+                                }
+                              }}
+                              aria-label={
+                                isYielded
+                                  ? `Stop yielding to ${item.cardName}`
+                                  : `Always yield to ${item.cardName}`
+                              }
+                              title={
+                                isYielded
+                                  ? `Currently auto-yielding to ${item.cardName} — click to stop`
+                                  : `Always yield to ${item.cardName} triggers for this match`
+                              }
+                              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-semibold cursor-pointer transition-colors hover:brightness-115"
+                              style={
+                                isYielded
+                                  ? {
+                                      backgroundColor: 'rgba(251, 191, 36, 0.24)',
+                                      color: 'var(--status-warning)',
+                                      border: '1px solid rgba(251, 191, 36, 0.55)',
+                                    }
+                                  : {
+                                      backgroundColor: 'var(--bg-surface)',
+                                      color: 'var(--text-secondary)',
+                                      border: '1px solid var(--border-subtle)',
+                                    }
+                              }
+                            >
+                              <VolumeX className="w-2.5 h-2.5" aria-hidden="true" />
+                              {isYielded ? 'Yielded' : 'Yield'}
+                            </button>
+                          );
+                        })()}
                       {targetable && (
                         <span
                           className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold uppercase"
