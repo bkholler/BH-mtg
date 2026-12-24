@@ -3535,4 +3535,52 @@ describe('Round 3 Delta Regressions — Reviewers 1 & 2 Final 10 Items', () => {
     expect(itNext.cards[balothLand].tempPowerMod).toBe(0);
     expect(itNext.cards[evEnch].tempPowerMod).toBe(0);
   });
+
+  it('[Reviewer 3 Final] Same-turn non-attached Humility (actionSequence=25) overrides earlier same-turn Kenriths Transformation + Lightning Greaves (actionSequence=20)', () => {
+    const HUMILITY_CARD = makeCard({
+      name: 'Humility',
+      manaCost: '{2}{W}{W}',
+      cmc: 4,
+      typeLine: 'Enchantment',
+      oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+    });
+    const GREAVES_CARD = makeCard({
+      name: 'Lightning Greaves',
+      manaCost: '{2}',
+      cmc: 2,
+      typeLine: 'Artifact — Equipment',
+      oracleText: 'Equipped creature has haste and shroud.\nEquip {0}',
+      colors: [],
+      colorIdentity: [],
+    });
+
+    const state = setupGame(RADAGAST, [BIG_BEAST, KENRITHS_TRANSFORMATION, GREAVES_CARD, HUMILITY_CARD]);
+    state.turnNumber = 4;
+    state.actionSequence = 10;
+    const bearId = putOnBF(state, 'p1', 'Rumbling Baloth');
+
+    // Earlier on Turn 4 (actionSequence=20): Kenrith's Transformation (3/3 Elk) + Lightning Greaves (Haste, Shroud) attach
+    state.actionSequence = 20;
+    const ktId = putOnBF(state, 'p1', "Kenrith's Transformation");
+    state.cards[ktId].attachedTo = bearId;
+    setInternalTag(state.cards[ktId], 'attached_turn', '4');
+    setInternalTag(state.cards[ktId], 'attached_seq', '20');
+    const greavesId = putOnBF(state, 'p1', 'Lightning Greaves');
+    state.cards[greavesId].attachedTo = bearId;
+    setInternalTag(state.cards[greavesId], 'attached_turn', '4');
+    setInternalTag(state.cards[greavesId], 'attached_seq', '20');
+
+    // Later on the SAME Turn 4 (actionSequence=25): Humility enters battlefield (non-attached permanent with __etb_seq=25!)
+    state.actionSequence = 25;
+    putOnBF(state, 'p1', 'Humility');
+
+    const chars = evaluateContinuousEffects(state)[bearId];
+    // Later same-turn Humility MUST beat earlier Kenrith's Transformation (3/3 -> 1/1) AND Lightning Greaves (strips Haste & Shroud!)
+    expect(chars.power).toBe(1);
+    expect(chars.toughness).toBe(1);
+    expect(chars.keywords.map((k) => k.toLowerCase())).not.toContain('haste');
+    expect(chars.keywords.map((k) => k.toLowerCase())).not.toContain('shroud');
+  });
 });

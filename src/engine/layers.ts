@@ -24,6 +24,7 @@ export type LayerCode = '1' | '2' | '3' | '4' | '5' | '6' | '7a' | '7b' | '7c' |
 export interface LayerTimestamp {
   turn: number;
   order: number;
+  subOrder?: number;
 }
 
 export interface AppliedLayerEffect {
@@ -490,43 +491,48 @@ function getNumericNoteTag(notes: string | undefined, tag: string): number | und
 function getPermanentTimestamp(instance: CardInstance, bfIndex: number): LayerTimestamp {
   const noteTs = getNumericNoteTag(instance.notes, '__timestamp');
   if (noteTs !== undefined) {
-    return { turn: noteTs, order: bfIndex };
+    return { turn: noteTs, order: bfIndex, subOrder: bfIndex };
   }
   if (instance.counters?.['__timestamp'] !== undefined) {
-    return { turn: instance.counters['__timestamp'], order: bfIndex };
+    return { turn: instance.counters['__timestamp'], order: bfIndex, subOrder: bfIndex };
   }
+  const etbSeq = getNumericNoteTag(instance.notes, '__etb_seq');
   // CR 613.7d: An Aura or Equipment receives a new timestamp when it becomes attached
   if (instance.attachedTo) {
     const noteAttachedTurn = getNumericNoteTag(instance.notes, '__attached_turn');
     if (noteAttachedTurn !== undefined) {
       return {
         turn: noteAttachedTurn,
-        order: getNumericNoteTag(instance.notes, '__attached_seq') ?? getNumericNoteTag(instance.notes, '__etb_seq') ?? bfIndex,
+        order: getNumericNoteTag(instance.notes, '__attached_seq') ?? etbSeq ?? bfIndex,
+        subOrder: bfIndex,
       };
     }
     if (instance.counters?.['__attached_turn'] !== undefined) {
       return {
         turn: instance.counters['__attached_turn'],
-        order: instance.counters['__attached_seq'] ?? bfIndex,
+        order: instance.counters['__attached_seq'] ?? etbSeq ?? bfIndex,
+        subOrder: bfIndex,
       };
     }
-    const etbSeq = getNumericNoteTag(instance.notes, '__etb_seq');
-    if (etbSeq !== undefined) {
-      return {
-        turn: instance.enteredBattlefieldTurn ?? 0,
-        order: etbSeq,
-      };
-    }
+  }
+  if (etbSeq !== undefined) {
+    return {
+      turn: instance.enteredBattlefieldTurn ?? 0,
+      order: etbSeq,
+      subOrder: bfIndex,
+    };
   }
   return {
     turn: instance.enteredBattlefieldTurn ?? 0,
     order: bfIndex,
+    subOrder: bfIndex,
   };
 }
 
 function compareTimestamps(a: LayerTimestamp, b: LayerTimestamp): number {
   if (a.turn !== b.turn) return a.turn - b.turn;
-  return a.order - b.order;
+  if (a.order !== b.order) return a.order - b.order;
+  return (a.subOrder ?? 0) - (b.subOrder ?? 0);
 }
 
 function addUnique<T>(arr: T[], item: T): void {
@@ -1447,7 +1453,10 @@ function collectLayer4Effects(
         sourceInstanceId: bfId,
         sourceName: w.activeName,
         description: `Becomes a ${animSub} creature until end of turn (still a land).`,
-        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + w.bfIndex + 1 },
+        timestamp: {
+          turn: state.turnNumber,
+          order: Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 1,
+        },
         requiresSourceAbilities: false,
         canCauseDependency: false,
         getAffectedIds: () => [bfId],
@@ -2350,7 +2359,10 @@ function collectLayer6Effects(
               turn: w.instance.counters['__temp_kw_turn'],
               order: w.instance.counters['__temp_kw_seq'] ?? state.zones.battlefield.length + w.bfIndex,
             }
-          : { turn: state.turnNumber, order: state.zones.battlefield.length + w.bfIndex };
+          : {
+              turn: state.turnNumber,
+              order: Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex,
+            };
       effects.push({
         id: `L6_temp_granted_${bfId}`,
         layer: '6',
@@ -3128,7 +3140,10 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
       setters.push({
         sourceInstanceId: bfId,
         sourceName: w.activeName,
-        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + w.bfIndex + 1 },
+        timestamp: {
+          turn: state.turnNumber,
+          order: Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 1,
+        },
         setPower: pVal,
         setToughness: tVal,
         matches: (t) => t.instance.instanceId === bfId,
