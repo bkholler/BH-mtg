@@ -24,10 +24,11 @@ export function TurnTrackerPill({
   const isExpanded = open || hoverOpen;
 
   useEffect(() => {
-    if (!open) return;
+    if (!isExpanded) return;
     const onPointerDown = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setOpen(false);
+        setHoverOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -42,7 +43,7 @@ export function TurnTrackerPill({
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open]);
+  }, [isExpanded]);
 
   const stats = gameState.turnStats;
   const activePlayer = gameState.players[gameState.activePlayerIndex];
@@ -95,7 +96,14 @@ export function TurnTrackerPill({
         aria-expanded={isExpanded}
         aria-haspopup="dialog"
         aria-label={`Turn ${gameState.turnNumber} tracker: Storm ${stormCount}, Died ${diedTotal}, Lands ${activeLandsPlayed}/${activeLandLimit}`}
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() => {
+          if (open || hoverOpen) {
+            setOpen(false);
+            setHoverOpen(false);
+          } else {
+            setOpen(true);
+          }
+        }}
         className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 min-h-[26px] text-[10px] sm:text-[11px] font-mono font-semibold whitespace-nowrap transition-colors cursor-pointer"
         style={{
           backgroundColor: isExpanded
@@ -119,7 +127,7 @@ export function TurnTrackerPill({
           style={{ color: stormCount > 0 ? 'var(--accent-hover)' : 'var(--text-muted)' }}
         >
           <Zap className="w-3 h-3 shrink-0" aria-hidden="true" />
-          <span className="hidden md:inline">Storm:</span>
+          <span className="hidden 2xl:inline">Storm:</span>
           <span>{stormCount}</span>
         </span>
 
@@ -133,7 +141,7 @@ export function TurnTrackerPill({
               style={{ color: 'var(--status-damage)' }}
             >
               <Skull className="w-3 h-3 shrink-0" aria-hidden="true" />
-              <span className="hidden md:inline">Died:</span>
+              <span className="hidden 2xl:inline">Died:</span>
               <span>{diedTotal}</span>
             </span>
           </>
@@ -142,10 +150,10 @@ export function TurnTrackerPill({
         {/* Focus Player Life Gained / Lost */}
         {hasAnyNonZeroLife && (
           <>
-            <span aria-hidden="true" className="hidden sm:inline" style={{ color: 'var(--border-strong)' }}>·</span>
+            <span aria-hidden="true" className="hidden xl:inline" style={{ color: 'var(--border-strong)' }}>·</span>
             <span
               data-testid="turn-tracker-life"
-              className="hidden sm:inline-flex items-center gap-0.5"
+              className="hidden xl:inline-flex items-center gap-0.5"
             >
               <Heart className="w-3 h-3 shrink-0" style={{ color: 'var(--status-buff)' }} aria-hidden="true" />
               <span style={{ color: focusLifeGained > 0 ? 'var(--status-buff)' : 'var(--text-muted)' }}>
@@ -179,13 +187,13 @@ export function TurnTrackerPill({
         />
       </button>
 
-      {/* Expandable Per-Player Breakdown Popover (Viewport-Clamped on Mobile) */}
+      {/* Expandable Per-Player Breakdown Popover (Viewport-Clamped across 375px–1023px) */}
       {isExpanded && (
         <div
           role="dialog"
           aria-label="Turn Tracker Breakdown"
           data-testid="turn-tracker-popover"
-          className="fixed left-2 right-2 top-[48px] sm:absolute sm:left-0 sm:right-auto sm:top-full sm:mt-1.5 w-auto sm:w-[336px] max-w-[calc(100vw-1rem)] rounded-[var(--radius-md)] border p-3 shadow-2xl z-50 space-y-2.5 mtg-popover-panel"
+          className="fixed left-2 right-2 top-[48px] lg:absolute lg:left-0 lg:right-auto lg:top-full lg:mt-1.5 w-auto lg:w-[336px] max-w-[calc(100vw-1rem)] rounded-[var(--radius-md)] border p-3 shadow-2xl z-50 space-y-2.5 mtg-popover-panel"
           style={{
             backgroundColor: 'var(--mtg-popover-bg, var(--bg-surface))',
             borderColor: 'var(--border-strong)',

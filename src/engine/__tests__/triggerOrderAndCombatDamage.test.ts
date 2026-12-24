@@ -1189,3 +1189,735 @@ describe('Pack B — Feature 3: Live Turn-Tracker Counters (Storm, Died, Life +/
     expect(state.players[1].creaturesDiedThisTurn).toBe(1);
   });
 });
+
+describe('Pack B — Round 1 Review Regressions (Findings 1–9)', () => {
+  const SAKURA_TRIBE_ELDER = makeCard({
+    name: 'Sakura-Tribe Elder',
+    manaCost: '{1}{G}',
+    cmc: 2,
+    typeLine: 'Creature — Snake Shaman',
+    oracleText:
+      'Sacrifice Sakura-Tribe Elder: Search your library for a basic land card, put that card onto the battlefield tapped, then shuffle.',
+    colors: ['G'],
+    colorIdentity: ['G'],
+    power: '1',
+    toughness: '1',
+  });
+
+  const CYCLING_CARD = makeCard({
+    name: 'Barren Moor',
+    manaCost: '',
+    cmc: 0,
+    typeLine: 'Land',
+    oracleText: 'Barren Moor enters the battlefield tapped.\n{T}: Add {B}.\nCycling {B}',
+    colorIdentity: ['B'],
+  });
+
+  const DISCARD_WATCHER_A = makeCard({
+    name: 'Bone Miser',
+    manaCost: '{4}{B}',
+    cmc: 5,
+    typeLine: 'Creature — Zombie Wizard',
+    oracleText: 'Whenever you discard a card, draw a card.',
+    colors: ['B'],
+    colorIdentity: ['B'],
+    power: '4',
+    toughness: '4',
+  });
+
+  const DISCARD_WATCHER_B = makeCard({
+    name: 'Faith of the Devoted',
+    manaCost: '{2}{B}',
+    cmc: 3,
+    typeLine: 'Enchantment',
+    oracleText: 'Whenever you discard a card, each opponent loses 2 life and you gain 2 life.',
+    colors: ['B'],
+    colorIdentity: ['B'],
+  });
+
+  const AGENT_OF_TREACHERY = makeCard({
+    name: 'Agent of Treachery',
+    manaCost: '{5}{U}{U}',
+    cmc: 7,
+    typeLine: 'Creature — Human Rogue',
+    oracleText: 'When Agent of Treachery enters the battlefield, gain control of target permanent.',
+    colors: ['U'],
+    colorIdentity: ['U'],
+    power: '2',
+    toughness: '3',
+  });
+
+  const SOUL_WARDEN = makeCard({
+    name: 'Soul Warden',
+    manaCost: '{W}',
+    cmc: 1,
+    typeLine: 'Creature — Human Cleric',
+    oracleText: 'Whenever another creature enters the battlefield, you gain 1 life.',
+    colors: ['W'],
+    colorIdentity: ['W'],
+    power: '1',
+    toughness: '1',
+  });
+
+  it('Finding 1: bot.ts resolves bot-owned pendingTriggerOrder & pendingDamageAssignment even when a human holds priority, and reducer chains without fall-through', () => {
+    let state = createSandboxGame({
+      startingStep: 'precombat_main',
+      players: [
+        {
+          id: 'p1',
+          uid: 'p1',
+          name: 'Human Alice',
+          isBot: false,
+          deck: makeEmptyDeck('P1'),
+          clearOpeningHand: true,
+        },
+        {
+          id: 'p2',
+          uid: 'p2',
+          name: 'Bot Bob',
+          isBot: true,
+          deck: makeEmptyDeck('P2'),
+          clearOpeningHand: true,
+        },
+      ],
+    });
+    state = mustApply(state, {
+      type: 'SET_PLAYER_PREFERENCES',
+      playerId: 'p1',
+      manualTriggerOrdering: true,
+    });
+
+    // Human holds priority (priorityPlayerIndex === 0), while Bot Bob owns pendingTriggerOrder
+    const injectedBotTrig: GameState = {
+      ...state,
+      priorityPlayerIndex: 0,
+      pendingTriggerOrder: {
+        id: 'bot-trig-1',
+        controllerId: 'p2',
+        items: [
+          {
+            id: 'stk_b1',
+            kind: 'triggered_ability',
+            sourceInstanceId: 'c_1',
+            controllerId: 'p2',
+            cardName: 'Blood Artist',
+            abilityText: 'Drain 1.',
+            targets: [],
+            automationTier: 'scripted',
+            createdAtTurn: 1,
+          },
+          {
+            id: 'stk_b2',
+            kind: 'triggered_ability',
+            sourceInstanceId: 'c_2',
+            controllerId: 'p2',
+            cardName: 'Zulaport Cutthroat',
+            abilityText: 'Drain 1.',
+            targets: [],
+            automationTier: 'scripted',
+            createdAtTurn: 1,
+          },
+        ],
+        remainingQueue: [
+          {
+            id: 'stk_h1',
+            kind: 'triggered_ability',
+            sourceInstanceId: 'c_3',
+            controllerId: 'p1',
+            cardName: 'Soul Warden',
+            abilityText: 'Gain 1.',
+            targets: [],
+            automationTier: 'scripted',
+            createdAtTurn: 1,
+          },
+          {
+            id: 'stk_h2',
+            kind: 'triggered_ability',
+            sourceInstanceId: 'c_4',
+            controllerId: 'p1',
+            cardName: 'Soul Warden',
+            abilityText: 'Gain 1.',
+            targets: [],
+            automationTier: 'scripted',
+            createdAtTurn: 1,
+          },
+        ],
+      },
+    };
+
+    // runBotLoop selects Bot Bob despite Human holding priority, flushes Bot Bob's batch, and stops cleanly on Human's batch!
+    const botRun = runBotLoop(injectedBotTrig, 5);
+    expect(botRun.actionsExecuted).toBe(1);
+    expect(botRun.state.stack.map((s) => s.id)).toEqual(['stk_b1', 'stk_b2']);
+    expect(botRun.state.pendingTriggerOrder?.controllerId).toBe('p1');
+    expect(botRun.state.pendingTriggerOrder?.items.map((i) => i.id)).toEqual(['stk_h1', 'stk_h2']);
+
+    // Also verify reducer safety fallback does NOT fall through or double-increment actionSequence when called directly!
+    const seqBefore = injectedBotTrig.actionSequence;
+    const directRes = applyAction(injectedBotTrig, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    expect(directRes.ok).toBe(true);
+    expect(directRes.state.actionSequence).toBe(seqBefore + 1);
+    expect(directRes.state.pendingTriggerOrder?.controllerId).toBe('p1');
+    expect(directRes.state.passedPriorityPlayerIds).toEqual([]); // Did NOT fall through to PASS_PRIORITY!
+
+    // Bot-owned pendingDamageAssignment while human holds priority resolves cleanly in runBotLoop
+    let dmgState = createSandboxGame({
+      startingStep: 'declare_attackers',
+      players: [
+        {
+          id: 'p1',
+          uid: 'p1',
+          name: 'Human Alice',
+          isBot: false,
+          deck: makeEmptyDeck('P1'),
+          clearOpeningHand: true,
+          placements: [{ card: HILL_GIANT_3_3, zone: 'battlefield', count: 2 }],
+        },
+        {
+          id: 'p2',
+          uid: 'p2',
+          name: 'Bot Bob',
+          isBot: true,
+          deck: makeEmptyDeck('P2'),
+          clearOpeningHand: true,
+          placements: [{ card: BIG_BEAST, zone: 'battlefield' }],
+        },
+      ],
+    });
+    const atkId = findCardIdByName(dmgState, 'Scaled Wurm', 'p2', 'battlefield');
+    const [b1, b2] = findCardIdsByName(dmgState, 'Centaur Courser', 'p1');
+    dmgState = {
+      ...dmgState,
+      activePlayerIndex: 1,
+      priorityPlayerIndex: 0,
+      step: 'combat_damage',
+      phase: 'combat',
+      combat: {
+        active: true,
+        damageAssigned: false,
+        attackers: [{ attackerId: atkId, defendingPlayerId: 'p1', blockerIds: [b1, b2], blocked: true }],
+        blockers: [
+          { blockerId: b1, blockingAttackerId: atkId },
+          { blockerId: b2, blockingAttackerId: atkId },
+        ],
+      },
+      pendingDamageAssignment: {
+        id: 'bot-dmg-1',
+        playerId: 'p2',
+        isFirstStrikeStep: false,
+        attackers: [
+          {
+            attackerId: atkId,
+            cardName: 'Scaled Wurm',
+            power: 5,
+            toughness: 5,
+            hasTrample: false,
+            hasDeathtouch: false,
+            hasFirstStrike: false,
+            hasDoubleStrike: false,
+            hasLifelink: false,
+            defendingPlayerId: 'p1',
+            defendingPlayerName: 'Human Alice',
+            blockers: [
+              { blockerId: b1, cardName: 'Centaur Courser', power: 3, toughness: 3, damageMarked: 0, remainingToughness: 3, lethalNeeded: 3, keywords: [] },
+              { blockerId: b2, cardName: 'Centaur Courser', power: 3, toughness: 3, damageMarked: 0, remainingToughness: 3, lethalNeeded: 3, keywords: [] },
+            ],
+            defaultAssignment: { attackerId: atkId, blockerOrder: [b1, b2], blockerDamage: { [b1]: 3, [b2]: 2 } },
+          },
+        ],
+      },
+    };
+    const dmgBotRun = runBotLoop(dmgState, 1);
+    expect(dmgBotRun.actionsExecuted).toBe(1);
+    expect(dmgBotRun.state.pendingDamageAssignment).toBeUndefined();
+    expect(dmgBotRun.state.cards[b1].zone).toBe('graveyard');
+  });
+
+  it('Finding 2: blocks ORDER_TRIGGERS and ASSIGN_COMBAT_DAMAGE while undo_approval pendingChoice is active', () => {
+    let state = createSandboxGame({
+      players: [
+        {
+          id: 'p1',
+          uid: 'p1',
+          name: 'Alice',
+          deck: makeEmptyDeck('P1'),
+          startingMana: { W: 4 },
+          clearOpeningHand: true,
+          placements: [
+            { card: BLOOD_ARTIST, zone: 'battlefield' },
+            { card: ZULAPORT_CUTTHROAT, zone: 'battlefield' },
+            { card: WRATH_OF_GOD, zone: 'hand' },
+          ],
+        },
+        {
+          id: 'p2',
+          uid: 'p2',
+          name: 'Bob',
+          deck: makeEmptyDeck('P2'),
+          clearOpeningHand: true,
+        },
+      ],
+    });
+    state = mustApply(state, {
+      type: 'SET_PLAYER_PREFERENCES',
+      playerId: 'p1',
+      manualTriggerOrdering: true,
+    });
+    const wrathId = findCardIdByName(state, 'Wrath of God', 'p1', 'hand');
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: wrathId });
+    state = passAllPriority(state);
+    expect(state.pendingTriggerOrder).toBeDefined();
+
+    // Request undo -> undo_approval PendingChoice opens
+    state = mustApply(state, { type: 'REQUEST_UNDO', playerId: 'p2', reason: 'Oops' });
+    expect(state.pendingChoice?.kind).toBe('undo_approval');
+
+    // ORDER_TRIGGERS MUST be rejected while undo_approval is active!
+    const blockedOrder = applyAction(state, {
+      type: 'ORDER_TRIGGERS',
+      playerId: 'p1',
+      orderedItemIds: state.pendingTriggerOrder!.items.map((i) => i.id),
+    });
+    expect(blockedOrder.ok).toBe(false);
+
+    // Denying undo clears pendingChoice so ORDER_TRIGGERS works again!
+    state = mustApply(state, {
+      type: 'RESPOND_UNDO',
+      playerId: 'p1',
+      choiceId: state.pendingChoice!.id,
+      approved: false,
+    });
+    expect(state.pendingChoice).toBeNull();
+    const okOrder = applyAction(state, {
+      type: 'ORDER_TRIGGERS',
+      playerId: 'p1',
+      orderedItemIds: state.pendingTriggerOrder!.items.map((i) => i.id),
+    });
+    expect(okOrder.ok).toBe(true);
+  });
+
+  it('Finding 3: defers pendingTriggerOrder while pendingChoice (ETB targeting) is active so targets are NEVER dropped', () => {
+    let state = createSandboxGame({
+      players: [
+        {
+          id: 'p1',
+          uid: 'p1',
+          name: 'Alice',
+          deck: makeEmptyDeck('P1'),
+          startingMana: { U: 7 },
+          clearOpeningHand: true,
+          placements: [
+            { card: SOUL_WARDEN, zone: 'battlefield' },
+            { card: AGENT_OF_TREACHERY, zone: 'hand' },
+          ],
+        },
+        {
+          id: 'p2',
+          uid: 'p2',
+          name: 'Bob',
+          deck: makeEmptyDeck('P2'),
+          clearOpeningHand: true,
+          placements: [{ card: CARDS.grizzlyBears, zone: 'battlefield' }],
+        },
+      ],
+    });
+    state = mustApply(state, {
+      type: 'SET_PLAYER_PREFERENCES',
+      playerId: 'p1',
+      manualTriggerOrdering: true,
+    });
+
+    const agentId = findCardIdByName(state, 'Agent of Treachery', 'p1', 'hand');
+    const bobBearId = findCardIdByName(state, 'Grizzly Bears', 'p2', 'battlefield');
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: agentId });
+    state = passAllPriority(state); // Agent ETB + Soul Warden ETB both fire -> Agent opens targeting PendingChoice!
+
+    // Strict mutual exclusion: pendingChoice is active and pendingTriggerOrder is deferred!
+    expect(state.pendingChoice?.kind).toBe('targeting');
+    expect(state.pendingTriggerOrder).toBeUndefined();
+    expect(state.stack.some((s) => s.id === state.pendingChoice!.stackItemId)).toBe(true);
+
+    // Choose Bob's Bear as the steal target -> NOW deferred triggers open pendingTriggerOrder with target intact!
+    const bearOpt = state.pendingChoice!.options.find((o) => o.instanceId === bobBearId)!;
+    state = mustApply(state, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: state.pendingChoice!.id,
+      selectedIds: [bearOpt.id],
+    });
+
+    expect(state.pendingChoice).toBeNull();
+    expect(state.pendingTriggerOrder).toBeDefined();
+    expect(state.pendingTriggerOrder!.items.length).toBe(2);
+    const agentTrig = state.pendingTriggerOrder!.items.find((i) => i.cardName === 'Agent of Treachery')!;
+    expect(agentTrig.targets).toEqual([{ type: 'card', instanceId: bobBearId }]);
+  });
+
+  it('Finding 4: CONCEDE chains remainingQueue via APNAP for living players and cleans up old-turn prompts when active player concedes', () => {
+    let state = createSandboxGame({
+      players: [
+        {
+          id: 'p1',
+          uid: 'p1',
+          name: 'Alice',
+          deck: makeEmptyDeck('P1'),
+          startingMana: { W: 4 },
+          clearOpeningHand: true,
+          placements: [
+            { card: BLOOD_ARTIST, zone: 'battlefield' },
+            { card: ZULAPORT_CUTTHROAT, zone: 'battlefield' },
+            { card: WRATH_OF_GOD, zone: 'hand' },
+          ],
+        },
+        {
+          id: 'p2',
+          uid: 'p2',
+          name: 'Bob',
+          deck: makeEmptyDeck('P2'),
+          clearOpeningHand: true,
+          placements: [
+            { card: BLOOD_ARTIST, zone: 'battlefield' },
+            { card: ZULAPORT_CUTTHROAT, zone: 'battlefield' },
+          ],
+        },
+        {
+          id: 'p3',
+          uid: 'p3',
+          name: 'Carol',
+          deck: makeEmptyDeck('P3'),
+          clearOpeningHand: true,
+          placements: [
+            { card: BLOOD_ARTIST, zone: 'battlefield' },
+            { card: ZULAPORT_CUTTHROAT, zone: 'battlefield' },
+          ],
+        },
+      ],
+    });
+    for (const pid of ['p1', 'p2', 'p3']) {
+      state = mustApply(state, {
+        type: 'SET_PLAYER_PREFERENCES',
+        playerId: pid,
+        manualTriggerOrdering: true,
+      });
+    }
+
+    const wrathId = findCardIdByName(state, 'Wrath of God', 'p1', 'hand');
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: wrathId });
+    state = passAllPriority(state);
+    expect(state.pendingTriggerOrder?.controllerId).toBe('p1');
+
+    // P1 finishes ordering -> now P2 (non-active) holds pendingTriggerOrder with P3 in remainingQueue!
+    state = mustApply(state, {
+      type: 'ORDER_TRIGGERS',
+      playerId: 'p1',
+      orderedItemIds: state.pendingTriggerOrder!.items.map((i) => i.id),
+    });
+    expect(state.pendingTriggerOrder?.controllerId).toBe('p2');
+
+    // Non-active P2 concedes -> remainingQueue MUST chain to P3's manual pendingTriggerOrder (NOT dump onto stack)!
+    state = mustApply(state, { type: 'CONCEDE', playerId: 'p2' });
+    expect(state.status).toBe('playing');
+    expect(state.pendingTriggerOrder?.controllerId).toBe('p3');
+    expect(state.pendingTriggerOrder!.items.every((i) => i.controllerId === 'p3')).toBe(true);
+
+    // Active player P1 concedes while P3 still holds previous-turn pendingTriggerOrder -> flushes old turn & starts P3's turn cleanly!
+    const state2 = mustApply(
+      { ...state, players: [...state.players, { ...state.players[2], id: 'p4', uid: 'p4', name: 'Dave', seatIndex: 3 }] },
+      { type: 'CONCEDE', playerId: 'p1' },
+    );
+    expect(state2.status).toBe('playing');
+    expect(state2.players[state2.activePlayerIndex].id).toBe('p3');
+    expect(state2.pendingTriggerOrder).toBeUndefined();
+  });
+
+  it('Finding 5: clears pending prompts in MANUAL_PASS_TURN, MANUAL_SET_STEP, SANDBOX_SET_PHASE, and full_manual sync', () => {
+    let state = createSandboxGame({
+      startingStep: 'declare_attackers',
+      players: [
+        {
+          id: 'p1',
+          uid: 'p1',
+          name: 'Alice',
+          deck: makeEmptyDeck('P1'),
+          clearOpeningHand: true,
+          placements: [{ card: BIG_BEAST, zone: 'battlefield' }],
+        },
+        {
+          id: 'p2',
+          uid: 'p2',
+          name: 'Bob',
+          deck: makeEmptyDeck('P2'),
+          clearOpeningHand: true,
+          placements: [{ card: HILL_GIANT_3_3, zone: 'battlefield', count: 2 }],
+        },
+      ],
+    });
+    state = mustApply(state, {
+      type: 'SET_PLAYER_PREFERENCES',
+      playerId: 'p1',
+      manualCombatDamageAssignment: true,
+    });
+    const atkId = findCardIdByName(state, 'Scaled Wurm', 'p1', 'battlefield');
+    const [b1, b2] = findCardIdsByName(state, 'Centaur Courser', 'p2');
+    state = mustApply(state, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: atkId, defendingPlayerId: 'p2' }],
+    });
+    state = passAllPriority(state);
+    state = mustApply(state, {
+      type: 'DECLARE_BLOCKERS',
+      playerId: 'p2',
+      blockers: [
+        { blockerId: b1, blockingAttackerId: atkId },
+        { blockerId: b2, blockingAttackerId: atkId },
+      ],
+    });
+    state = passAllPriority(state);
+    expect(state.pendingDamageAssignment).toBeDefined();
+
+    // SANDBOX_SET_PHASE leaving combat_damage clears pendingDamageAssignment
+    const afterSandboxStep = mustApply(state, {
+      type: 'SANDBOX_SET_PHASE',
+      playerId: 'p1',
+      step: 'postcombat_main',
+    });
+    expect(afterSandboxStep.pendingDamageAssignment).toBeUndefined();
+
+    // MANUAL_SET_STEP leaving combat_damage clears pendingDamageAssignment
+    const afterManualStep = mustApply(state, {
+      type: 'MANUAL_SET_STEP',
+      playerId: 'p1',
+      step: 'end_step',
+    });
+    expect(afterManualStep.pendingDamageAssignment).toBeUndefined();
+
+    // MANUAL_PASS_TURN clears both pendingDamageAssignment and pendingTriggerOrder
+    const afterManualTurn = mustApply(state, {
+      type: 'MANUAL_PASS_TURN',
+      playerId: 'p1',
+    });
+    expect(afterManualTurn.pendingDamageAssignment).toBeUndefined();
+    expect(afterManualTurn.pendingTriggerOrder).toBeUndefined();
+
+    // Switching to full_manual auto-clears lingering pendingDamageAssignment instead of deadlocking
+    const fullManualState: GameState = {
+      ...state,
+      settings: { ...state.settings, rulesMode: 'full_manual' },
+    };
+    const fmRes = applyAction(fullManualState, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    expect(fmRes.ok).toBe(true);
+    expect(fmRes.state.pendingDamageAssignment).toBeUndefined();
+  });
+
+  it('Finding 6: captures simultaneous activation-cost triggers (Sakura-Tribe Elder) and Cycling discard triggers into pendingTriggerOrder', () => {
+    let state = createSandboxGame({
+      players: [
+        {
+          id: 'p1',
+          uid: 'p1',
+          name: 'Alice',
+          deck: makeEmptyDeck('P1'),
+          startingMana: { B: 4 },
+          clearOpeningHand: true,
+          placements: [
+            { card: SAKURA_TRIBE_ELDER, zone: 'battlefield' },
+            { card: BLOOD_ARTIST, zone: 'battlefield' },
+            { card: ZULAPORT_CUTTHROAT, zone: 'battlefield' },
+            { card: DISCARD_WATCHER_A, zone: 'battlefield' },
+            { card: DISCARD_WATCHER_B, zone: 'battlefield' },
+            { card: CYCLING_CARD, zone: 'hand' },
+          ],
+        },
+        {
+          id: 'p2',
+          uid: 'p2',
+          name: 'Bob',
+          deck: makeEmptyDeck('P2'),
+          clearOpeningHand: true,
+        },
+      ],
+    });
+    state = mustApply(state, {
+      type: 'SET_PLAYER_PREFERENCES',
+      playerId: 'p1',
+      manualTriggerOrdering: true,
+    });
+
+    // Activate Sakura-Tribe Elder -> activated ability pushed FIRST, Blood Artist + Zulaport dies triggers captured in pendingTriggerOrder!
+    const steId = findCardIdByName(state, 'Sakura-Tribe Elder', 'p1', 'battlefield');
+    state = mustApply(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: steId,
+    });
+    expect(state.stack.some((s) => s.kind === 'activated_ability' && s.cardName === 'Sakura-Tribe Elder')).toBe(true);
+    expect(state.pendingTriggerOrder).toBeDefined();
+    expect(state.pendingTriggerOrder!.items.map((i) => i.cardName)).toEqual(
+      expect.arrayContaining(['Blood Artist', 'Zulaport Cutthroat']),
+    );
+
+    // Resolve trigger order and clear stack
+    state = mustApply(state, {
+      type: 'ORDER_TRIGGERS',
+      playerId: 'p1',
+      orderedItemIds: state.pendingTriggerOrder!.items.map((i) => i.id),
+      autoOrder: true,
+    });
+    while (state.stack.length > 0) {
+      state = passAllPriority(state);
+    }
+
+    // Cycle Barren Moor -> Bone Miser + Faith of the Devoted discard triggers captured into pendingTriggerOrder!
+    const moorId = findCardIdByName(state, 'Barren Moor', 'p1', 'hand');
+    state = mustApply(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: moorId,
+    });
+    expect(state.pendingTriggerOrder).toBeDefined();
+    expect(state.pendingTriggerOrder!.items.length).toBeGreaterThanOrEqual(2);
+    expect(state.pendingTriggerOrder!.items.map((i) => i.cardName)).toEqual(
+      expect.arrayContaining(['Bone Miser', 'Faith of the Devoted']),
+    );
+  });
+
+  it('Finding 7 & 9: reconciles pendingDamageAssignment when defender concedes or blocker leaves, prevents phantom Lifelink, and rejects stray blockerDamage keys', () => {
+    let state = createSandboxGame({
+      startingStep: 'declare_attackers',
+      players: [
+        {
+          id: 'p1',
+          uid: 'p1',
+          name: 'Alice',
+          deck: makeEmptyDeck('P1'),
+          clearOpeningHand: true,
+          placements: [
+            { card: BIG_BEAST, zone: 'battlefield' },
+            { card: LIFELINKER, zone: 'battlefield' },
+          ],
+        },
+        {
+          id: 'p2',
+          uid: 'p2',
+          name: 'Bob',
+          deck: makeEmptyDeck('P2'),
+          clearOpeningHand: true,
+          placements: [{ card: HILL_GIANT_3_3, zone: 'battlefield', count: 2 }],
+        },
+        {
+          id: 'p3',
+          uid: 'p3',
+          name: 'Carol',
+          deck: makeEmptyDeck('P3'),
+          clearOpeningHand: true,
+        },
+      ],
+    });
+    state = mustApply(state, {
+      type: 'SET_PLAYER_PREFERENCES',
+      playerId: 'p1',
+      manualCombatDamageAssignment: true,
+    });
+
+    const wurmId = findCardIdByName(state, 'Scaled Wurm', 'p1', 'battlefield');
+    const hawkId = findCardIdByName(state, 'Vampire Nighthawk', 'p1', 'battlefield');
+    const [b1, b2] = findCardIdsByName(state, 'Centaur Courser', 'p2');
+
+    state = mustApply(state, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [
+        { attackerId: wurmId, defendingPlayerId: 'p2' },
+        { attackerId: hawkId, defendingPlayerId: 'p3' },
+      ],
+    });
+    state = passAllPriority(state);
+    state = mustApply(state, {
+      type: 'DECLARE_BLOCKERS',
+      playerId: 'p2',
+      blockers: [
+        { blockerId: b1, blockingAttackerId: wurmId },
+        { blockerId: b2, blockingAttackerId: wurmId },
+      ],
+    });
+    state = passAllPriority(state);
+    expect(state.pendingDamageAssignment).toBeDefined();
+
+    // Finding 9: Reject unknown key in blockerDamage EVEN with value 0, and reject null/array blockerDamage!
+    const strayZero = validateCombatDamageAssignment(state, state.pendingDamageAssignment!, [
+      {
+        attackerId: wurmId,
+        blockerOrder: [b1, b2],
+        blockerDamage: { [b1]: 3, [b2]: 2, bogus_key: 0 },
+      },
+    ]);
+    expect(strayZero.ok).toBe(false);
+
+    const nullDamage = validateCombatDamageAssignment(state, state.pendingDamageAssignment!, [
+      {
+        attackerId: wurmId,
+        blockerOrder: [b1, b2],
+        blockerDamage: null as unknown as Record<string, number>,
+      },
+    ]);
+    expect(nullDamage.ok).toBe(false);
+
+    const arrayDamage = validateCombatDamageAssignment(state, state.pendingDamageAssignment!, [
+      {
+        attackerId: wurmId,
+        blockerOrder: [b1, b2],
+        blockerDamage: [] as unknown as Record<string, number>,
+      },
+    ]);
+    expect(arrayDamage.ok).toBe(false);
+
+    // Finding 7a: Defending player P2 concedes during pendingDamageAssignment -> reconciles and immediately resolves Hawk damage to Carol!
+    const afterConcede = mustApply(state, { type: 'CONCEDE', playerId: 'p2' });
+    expect(afterConcede.pendingDamageAssignment).toBeUndefined();
+    expect(afterConcede.players[2].life).toBe(38); // Carol took 2 combat damage from Vampire Nighthawk
+    expect(afterConcede.players[0].life).toBe(42); // Alice gained 2 lifelink
+
+    // Finding 7b: Removing one of the 2 blockers via MANUAL_MOVE_CARD reconciles pendingDamageAssignment & resolves combat damage!
+    const afterManualExile = mustApply(state, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: b2,
+      toZone: 'exile',
+    });
+    expect(afterManualExile.pendingDamageAssignment).toBeUndefined();
+    expect(afterManualExile.cards[b1].zone).toBe('graveyard');
+    expect(afterManualExile.players[2].life).toBe(38);
+  });
+
+  it('Finding 8: avoids double-counting Storm on legacy snapshots without turnStats', () => {
+    let state = createSandboxGame({
+      players: [
+        {
+          id: 'p1',
+          uid: 'p1',
+          name: 'Alice',
+          deck: makeEmptyDeck('P1'),
+          startingMana: { G: 4 },
+          clearOpeningHand: true,
+          placements: [{ card: ELVISH_VISIONARY, zone: 'hand' }],
+        },
+        {
+          id: 'p2',
+          uid: 'p2',
+          name: 'Bob',
+          deck: makeEmptyDeck('P2'),
+          clearOpeningHand: true,
+        },
+      ],
+    });
+    // Simulate a legacy saved snapshot with `turnStats === undefined`
+    const legacyState: GameState = { ...state, turnStats: undefined };
+    const visId = findCardIdByName(legacyState, 'Elvish Visionary', 'p1', 'hand');
+    const next = mustApply(legacyState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: visId });
+
+    expect(next.turnStats?.spellsCastThisTurn).toBe(1); // MUST be 1, NOT 2!
+    expect(next.players[0].cardsCastThisTurn).toBe(1);
+    expect(next.players[0].spellsCastThisTurn).toBe(1);
+  });
+});

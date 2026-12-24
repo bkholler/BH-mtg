@@ -433,6 +433,8 @@ export interface PendingChoice {
     approvals: Record<string, boolean>;
   };
   oracleText?: string;
+  /** Simultaneous trigger stack item IDs deferred until this PendingChoice resolves (CR 601.2c -> 603.3). */
+  deferredTriggerOrderIds?: string[];
 }
 
 /** Pending MTG Arena-style APNAP simultaneous trigger ordering prompt. */

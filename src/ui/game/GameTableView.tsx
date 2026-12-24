@@ -454,7 +454,14 @@ export function GameTableView({
   }, [gameState.pendingChoice?.id]);
 
   const syncedPlayerPrefsGameIdRef = useRef<string | null>(null);
+  const prevActionSequenceRef = useRef<number>(gameState.actionSequence);
   useEffect(() => {
+    // Reset sync guard on Sandbox Reset Scenario / Undo rollback so preferences re-sync cleanly
+    if (gameState.actionSequence < prevActionSequenceRef.current) {
+      syncedPlayerPrefsGameIdRef.current = null;
+    }
+    prevActionSequenceRef.current = gameState.actionSequence;
+
     if (gameState.status !== 'playing') return;
     const syncKey = `${gameState.gameId}:${myPlayerId}`;
     if (syncedPlayerPrefsGameIdRef.current === syncKey) return;
@@ -462,8 +469,8 @@ export function GameTableView({
     const me = gameState.players.find((p) => p.id === myPlayerId);
     if (!me || me.isBot) return;
     if (
-      (prefs.manualTriggerOrdering && !me.manualTriggerOrdering) ||
-      (prefs.manualCombatDamageAssignment && !me.manualCombatDamageAssignment)
+      Boolean(me.manualTriggerOrdering) !== prefs.manualTriggerOrdering ||
+      Boolean(me.manualCombatDamageAssignment) !== prefs.manualCombatDamageAssignment
     ) {
       onDispatchAction({
         type: 'SET_PLAYER_PREFERENCES',
@@ -473,6 +480,7 @@ export function GameTableView({
       });
     }
   }, [
+    gameState.actionSequence,
     gameState.gameId,
     gameState.players,
     gameState.status,
@@ -2096,38 +2104,38 @@ export function GameTableView({
         />
       )}
 
-      {gameState.pendingTriggerOrder && gameState.status === 'playing' && (
-        <TriggerOrderModal
+      {gameState.pendingChoice && gameState.status === 'playing' && (
+        <PendingChoiceModal
           gameState={gameState}
-          pending={gameState.pendingTriggerOrder}
+          choice={gameState.pendingChoice}
           myPlayerId={myPlayerId}
+          isHost={isHost}
+          minimized={minimizedManualChoice}
+          onSetMinimized={setMinimizedManualChoice}
+          onOpenTabletopAssist={() => setAssistOpen(true)}
           onDispatchAction={onDispatchAction}
         />
       )}
 
+      {gameState.pendingTriggerOrder &&
+        !gameState.pendingChoice &&
+        gameState.status === 'playing' && (
+          <TriggerOrderModal
+            gameState={gameState}
+            pending={gameState.pendingTriggerOrder}
+            myPlayerId={myPlayerId}
+            onDispatchAction={onDispatchAction}
+          />
+        )}
+
       {gameState.pendingDamageAssignment &&
+        !gameState.pendingChoice &&
         !gameState.pendingTriggerOrder &&
         gameState.status === 'playing' && (
           <CombatDamageAssignModal
             gameState={gameState}
             pending={gameState.pendingDamageAssignment}
             myPlayerId={myPlayerId}
-            onDispatchAction={onDispatchAction}
-          />
-        )}
-
-      {gameState.pendingChoice &&
-        !gameState.pendingTriggerOrder &&
-        !gameState.pendingDamageAssignment &&
-        gameState.status === 'playing' && (
-          <PendingChoiceModal
-            gameState={gameState}
-            choice={gameState.pendingChoice}
-            myPlayerId={myPlayerId}
-            isHost={isHost}
-            minimized={minimizedManualChoice}
-            onSetMinimized={setMinimizedManualChoice}
-            onOpenTabletopAssist={() => setAssistOpen(true)}
             onDispatchAction={onDispatchAction}
           />
         )}

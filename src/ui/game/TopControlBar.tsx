@@ -174,10 +174,10 @@ export function TopControlBar({
 
   return (
     <header
-      className="relative z-30 flex flex-wrap xl:flex-nowrap items-center justify-between gap-1.5 lg:gap-2 px-2 py-1 lg:px-3 lg:py-1.5 min-h-[44px] border-b shrink-0 mtg-chrome-bar"
+      className="relative z-30 flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-1.5 lg:gap-2 px-2 py-1 lg:px-3 lg:py-1.5 min-h-[44px] border-b shrink-0 mtg-chrome-bar"
     >
       {/* Left: Room Title, Turn #, Active Player & Priority */}
-      <div className="order-1 lg:order-1 flex items-center gap-1.5 lg:gap-2 min-w-0 shrink">
+      <div className="order-1 lg:order-1 flex flex-wrap sm:flex-nowrap items-center gap-1.5 lg:gap-2 min-w-0 shrink">
         <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
           <span
             className="hidden sm:inline text-xs font-semibold tracking-tight truncate max-w-[128px]"

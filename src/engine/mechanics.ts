@@ -553,7 +553,6 @@ export function resolveCascade(
       state.passedPriorityPlayerIds = [];
 
       // Casting via Cascade counts as casting a spell (e.g. for Storm and cast triggers).
-      player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
       recordTurnSpellCast(state, player.id);
       player.cardsCastThisGame[hitCard.card.name] =
         (player.cardsCastThisGame[hitCard.card.name] ?? 0) + 1;
@@ -1128,7 +1127,6 @@ export function castWithFlashback(
 
   state.stack.push(stackItem);
   state.passedPriorityPlayerIds = [];
-  player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
   recordTurnSpellCast(state, player.id);
   player.cardsCastThisGame[card.card.name] =
     (player.cardsCastThisGame[card.card.name] ?? 0) + 1;

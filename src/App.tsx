@@ -92,6 +92,10 @@ function needsBotStep(state: GameState): boolean {
   if (state.status === 'mulligan') {
     return state.players.some((p) => p.isBot && !p.hasKeptHand);
   }
+  if (state.pendingChoice) {
+    const chooser = state.players.find((p) => p.id === state.pendingChoice?.playerId);
+    return Boolean(chooser?.isBot && !chooser.eliminated);
+  }
   if (state.pendingTriggerOrder) {
     const ctrl = state.players.find((p) => p.id === state.pendingTriggerOrder?.controllerId);
     return Boolean(ctrl?.isBot && !ctrl.eliminated);
@@ -99,10 +103,6 @@ function needsBotStep(state: GameState): boolean {
   if (state.pendingDamageAssignment) {
     const ctrl = state.players.find((p) => p.id === state.pendingDamageAssignment?.playerId);
     return Boolean(ctrl?.isBot && !ctrl.eliminated);
-  }
-  if (state.pendingChoice) {
-    const chooser = state.players.find((p) => p.id === state.pendingChoice?.playerId);
-    return Boolean(chooser?.isBot && !chooser.eliminated);
   }
   const priorityPlayer = state.players[state.priorityPlayerIndex];
   if (priorityPlayer?.isBot && !priorityPlayer.eliminated) {

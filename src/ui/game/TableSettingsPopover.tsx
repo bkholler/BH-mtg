@@ -96,6 +96,18 @@ export function TableSettingsPopover({
     }
   };
 
+  const handleResetDefaults = () => {
+    onResetPrefs?.();
+    if (onDispatchAction && myPlayerId) {
+      onDispatchAction({
+        type: 'SET_PLAYER_PREFERENCES',
+        playerId: myPlayerId,
+        manualTriggerOrdering: false,
+        manualCombatDamageAssignment: false,
+      });
+    }
+  };
+
   // Bespoke recessed segmented control thumb styling (adapts seamlessly to Obsidian & Rustic themes)
   const segTrackStyle: React.CSSProperties = {
     backgroundColor: 'var(--bg-canvas)',
@@ -522,7 +534,7 @@ export function TableSettingsPopover({
               </span>
               <button
                 type="button"
-                onClick={onResetPrefs}
+                onClick={handleResetDefaults}
                 className="inline-flex items-center gap-1 rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[11px] sm:text-[10px] font-medium cursor-pointer hover:brightness-110"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',

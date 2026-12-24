@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -38,12 +38,20 @@ export function TriggerOrderModal({
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [peekingBoard, setPeekingBoard] = useState(false);
 
+  const latestPendingItemsRef = useRef(pending.items);
+  latestPendingItemsRef.current = pending.items;
+  const lastResetPendingIdRef = useRef(pending.id);
+
+  // Key resets strictly on `pending.id` so unrelated room updates (chat, presence, auto-pass)
+  // never wipe in-progress reordering or force-close "Peek Board".
   useEffect(() => {
-    setVisualIds([...pending.items].reverse().map((i) => i.id));
+    if (lastResetPendingIdRef.current === pending.id) return;
+    lastResetPendingIdRef.current = pending.id;
+    setVisualIds([...latestPendingItemsRef.current].reverse().map((i) => i.id));
     setDraggingId(null);
     setDragOverId(null);
     setPeekingBoard(false);
-  }, [pending.id, pending.items]);
+  }, [pending.id]);
 
   const canAct = pending.controllerId === myPlayerId;
   const controllerName =

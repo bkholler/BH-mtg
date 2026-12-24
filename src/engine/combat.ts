@@ -1238,10 +1238,20 @@ export function validateCombatDamageAssignment(
       continue;
     }
 
-    const damageRecord = asgn.blockerDamage ?? {};
+    if (
+      !asgn.blockerDamage ||
+      typeof asgn.blockerDamage !== 'object' ||
+      Array.isArray(asgn.blockerDamage)
+    ) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} must provide a valid blockerDamage map.`;
+      continue;
+    }
+
+    const damageRecord = asgn.blockerDamage;
     let damageValuesValid = true;
     for (const [k, v] of Object.entries(damageRecord)) {
-      if (!blockerMap.has(k) && v !== 0) {
+      if (!blockerMap.has(k)) {
         damageValuesValid = false;
         break;
       }
@@ -1351,6 +1361,8 @@ export function resolveCombatDamage(
     sourceId: string
   ): number => {
     if (amount <= 0) return 0;
+    const tgt = state.cards[id];
+    if (!tgt || tgt.zone !== 'battlefield' || isPhasedOut(tgt)) return 0;
     const rep = applyDamageReplacements(state, sourceId, { kind: 'creature', id }, amount, true);
     if (rep.prevented || rep.finalAmount <= 0) return 0;
     const prev = damageToCreatures.get(id) ?? { amount: 0, deathtouch: false, sourceId };

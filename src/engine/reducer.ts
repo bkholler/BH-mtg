@@ -136,6 +136,7 @@ import {
   checkWinCondition,
   createEmptyTurnStats,
   eliminatePlayer,
+  flushTriggerQueueAPNAP,
   getInternalTagValue,
   isLegalAuraHost,
   moveCardToZone,
@@ -349,6 +350,9 @@ function deepCloneState(state: GameState): GameState {
           })),
           candidateInstanceIds: state.pendingChoice.candidateInstanceIds
             ? state.pendingChoice.candidateInstanceIds.slice()
+            : undefined,
+          deferredTriggerOrderIds: state.pendingChoice.deferredTriggerOrderIds
+            ? state.pendingChoice.deferredTriggerOrderIds.slice()
             : undefined,
           undoRequest: state.pendingChoice.undoRequest
             ? {
@@ -2748,58 +2752,14 @@ function executeAutoTap(
 }
 
 /**
- * Flush a queue of simultaneous triggered abilities onto `state.stack` in APNAP order.
- * Pauses with `state.pendingTriggerOrder` whenever a living, non-bot player who opted into
- * `manualTriggerOrdering === true` controls 2+ consecutive triggers in the queue.
- */
-function flushTriggerQueueAPNAP(
-  state: GameState,
-  queue: StackItem[],
-  events: string[]
-): void {
-  if (queue.length === 0) return;
-
-  let cursor = 0;
-  while (cursor < queue.length) {
-    const controllerId = queue[cursor].controllerId;
-    let end = cursor + 1;
-    while (end < queue.length && queue[end].controllerId === controllerId) {
-      end += 1;
-    }
-
-    const batch = queue.slice(cursor, end);
-    const remaining = queue.slice(end);
-    const ctrl = state.players.find((p) => p.id === controllerId);
-
-    if (!ctrl || ctrl.eliminated) {
-      cursor = end;
-      continue;
-    }
-
-    if (batch.length >= 2 && ctrl.manualTriggerOrdering && !ctrl.isBot) {
-      state.pendingTriggerOrder = {
-        id: `trig_order_${state.actionSequence}_${state.stack.length}_${controllerId}`,
-        controllerId: ctrl.id,
-        items: batch,
-        remainingQueue: remaining.length > 0 ? remaining : undefined,
-      };
-      const msg = `${ctrl.name} has ${batch.length} simultaneous triggers to order on the stack.`;
-      events.push(msg);
-      return;
-    }
-
-    for (const item of batch) {
-      state.stack.push(item);
-    }
-    cursor = end;
-  }
-}
-
-/**
  * Inspect newly-added simultaneous triggered abilities at the top of `state.stack` after an action
  * (CR 117.5 / CR 603.3b). If NO living non-bot player with `manualTriggerOrdering === true` controls
  * 2+ triggers in the batch, leaves `state.stack` 100% untouched (zero regression for default/bot games).
- * Otherwise re-groups the batch in true APNAP order and pauses for `ORDER_TRIGGERS`.
+ *
+ * Strict mutual exclusion with `state.pendingChoice`: if a `PendingChoice` (e.g. cast-time modal/target
+ * or ETB target choice like Agent of Treachery + Panharmonicon) is active, defers trigger ordering via
+ * `state.pendingChoice.deferredTriggerOrderIds` until `RESOLVE_CHOICE` clears `pendingChoice` so stack
+ * items are NEVER spliced away from an active targeting choice!
  */
 function finalizePendingTriggerOrder(
   state: GameState,
@@ -2834,6 +2794,14 @@ function finalizePendingTriggerOrder(
     return Boolean(player && !player.eliminated && !player.isBot && player.manualTriggerOrdering);
   });
   if (!needsPrompt) return;
+
+  // Mutual exclusion: keep items on `state.stack` while a PendingChoice is active (CR 601.2c -> 603.3)
+  if (state.pendingChoice !== null) {
+    const existing = state.pendingChoice.deferredTriggerOrderIds ?? [];
+    const merged = Array.from(new Set([...existing, ...newTriggers.map((t) => t.id)]));
+    state.pendingChoice.deferredTriggerOrderIds = merged;
+    return;
+  }
 
   // Remove the newly-added trigger tail and re-flush in strict APNAP order
   state.stack.splice(tailStart);
@@ -2876,6 +2844,29 @@ function autoFlushPendingTriggerOrder(state: GameState, events: string[]): void 
   }
 }
 
+/** Drain ALL pending simultaneous triggers (including remainingQueue) onto the stack without prompting again. */
+function flushAllPendingTriggerOrders(state: GameState, events: string[]): void {
+  while (state.pendingTriggerOrder) {
+    const pending = state.pendingTriggerOrder;
+    state.pendingTriggerOrder = undefined;
+    const ctrl = state.players.find((p) => p.id === pending.controllerId);
+    if (ctrl && !ctrl.eliminated) {
+      for (const item of pending.items) {
+        state.stack.push(item);
+      }
+    }
+    if (pending.remainingQueue && pending.remainingQueue.length > 0) {
+      for (const item of pending.remainingQueue) {
+        const owner = state.players.find((p) => p.id === item.controllerId);
+        if (owner && !owner.eliminated) {
+          state.stack.push(item);
+        }
+      }
+    }
+  }
+  if (events.length < 0) return;
+}
+
 /** Auto-resolve `state.pendingDamageAssignment` using engine default assignments (bot / preference fallback). */
 function autoResolvePendingDamageAssignment(state: GameState, events: string[]): void {
   const pending = state.pendingDamageAssignment;
@@ -2894,6 +2885,41 @@ function autoResolvePendingDamageAssignment(state: GameState, events: string[]):
       state.priorityPlayerIndex = state.activePlayerIndex;
     }
     state.passedPriorityPlayerIds = [];
+  }
+}
+
+/**
+ * Reconcile an active `pendingDamageAssignment` after a defender concedes or a manual/sandbox board mutation
+ * removes/changes blockers or attackers. Replaces with recomputed metadata if multi-blocked attackers remain,
+ * or clears and immediately resolves remaining combat damage if none remain!
+ */
+function reconcilePendingDamageAssignment(state: GameState, events: string[]): void {
+  if (state.status !== 'playing' || !state.pendingDamageAssignment) return;
+  const wasFS = state.pendingDamageAssignment.isFirstStrikeStep;
+  const recomputed = buildPendingDamageAssignment(state, wasFS);
+  if (recomputed) {
+    state.pendingDamageAssignment = recomputed;
+    return;
+  }
+  state.pendingDamageAssignment = undefined;
+  const inDamageStep = state.step === 'first_strike_damage' || state.step === 'combat_damage';
+  const damageAlreadyDoneForThisStep = wasFS && state.combat.damageAssigned;
+  if (
+    inDamageStep &&
+    state.combat.active &&
+    state.combat.attackers.length > 0 &&
+    !damageAlreadyDoneForThisStep
+  ) {
+    resolveCombatDamage(state, wasFS, events);
+    if (state.status === 'playing') {
+      if (state.players[state.activePlayerIndex]?.eliminated) {
+        state.activePlayerIndex = getNextAlivePlayerIndex(state, state.activePlayerIndex);
+        beginNewTurn(state, events);
+      } else {
+        state.priorityPlayerIndex = state.activePlayerIndex;
+      }
+      state.passedPriorityPlayerIds = [];
+    }
   }
 }
 
@@ -3105,6 +3131,9 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
   // Handle ORDER_TRIGGERS (MTG Arena APNAP simultaneous trigger ordering)
   if (action.type === 'ORDER_TRIGGERS') {
+    if (next.pendingChoice !== null) {
+      return fail(`Pending choice (${next.pendingChoice.kind}) must be resolved before ordering triggers.`);
+    }
     const pending = next.pendingTriggerOrder;
     if (!pending) {
       return fail('No pending simultaneous trigger ordering to resolve.');
@@ -3162,6 +3191,9 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
   // Handle ASSIGN_COMBAT_DAMAGE (MTG Arena multi-blocker combat damage assignment stepper)
   if (action.type === 'ASSIGN_COMBAT_DAMAGE') {
+    if (next.pendingChoice !== null) {
+      return fail(`Pending choice (${next.pendingChoice.kind}) must be resolved before assigning combat damage.`);
+    }
     const pending = next.pendingDamageAssignment;
     if (!pending) {
       return fail('No pending combat damage assignment to resolve.');
@@ -3230,6 +3262,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     recordUndoSnapshot(next, `Resolve choice: ${choice.kind}`);
     next.actionSequence += 1;
     const selected = action.selectedIds ?? [];
+    const deferredTriggerOrderIds = choice.deferredTriggerOrderIds ?? [];
 
     switch (choice.kind) {
       case 'targeting': {
@@ -3542,6 +3575,9 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
               target: t,
               instanceId: t.type === 'card' ? t.instanceId : undefined,
             })),
+            ...(deferredTriggerOrderIds.length > 0
+              ? { deferredTriggerOrderIds }
+              : {}),
           };
         }
         break;
@@ -3557,6 +3593,12 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     runStateBasedActions(next, events, (deadId, deadCtrl) =>
       fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
     );
+    // If all chained PendingChoices have now cleared, release any deferred simultaneous triggers for APNAP ordering
+    if (next.pendingChoice === null && deferredTriggerOrderIds.length > 0) {
+      for (const id of deferredTriggerOrderIds) {
+        preActionStackIds.delete(id);
+      }
+    }
     return finish();
   }
 
@@ -3572,13 +3614,23 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     checkWinCondition(next, events);
     if (next.status === 'playing') {
       if (next.players[next.activePlayerIndex]?.id === p.id) {
+        // Flush/clear stale prompts from the conceding active player's turn before starting the next turn
+        flushAllPendingTriggerOrders(next, events);
+        // Mark flushed old-turn stack items as pre-existing so `finish()` only captures new-turn upkeep triggers
+        for (const existing of next.stack) {
+          preActionStackIds.add(existing.id);
+        }
+        next.pendingDamageAssignment = undefined;
         next.activePlayerIndex = getNextAlivePlayerIndex(next, next.activePlayerIndex);
         beginNewTurn(next, events);
-      } else if (next.players[next.priorityPlayerIndex]?.id === p.id) {
-        next.priorityPlayerIndex = getNextAlivePlayerIndex(next, next.priorityPlayerIndex);
+      } else {
+        if (next.players[next.priorityPlayerIndex]?.id === p.id) {
+          next.priorityPlayerIndex = getNextAlivePlayerIndex(next, next.priorityPlayerIndex);
+        }
+        reconcilePendingDamageAssignment(next, events);
       }
     }
-    return { state: next, ok: true, events };
+    return finish();
   }
 
   // Tabletop Assist & Rules Sandbox Manual Actions (always available!)
@@ -3599,8 +3651,9 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         runStateBasedActions(next, events, (deadId, deadCtrl) =>
           fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
         );
+        reconcilePendingDamageAssignment(next, events);
       }
-      return { state: next, ok: true, events };
+      return finish();
     }
 
     switch (action.type) {
@@ -3714,6 +3767,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         for (const p of next.players) {
           p.hasKeptHand = true;
         }
+        const prevActiveIdx = next.activePlayerIndex;
         if (action.activePlayerId) {
           const idx = next.players.findIndex((p) => p.id === action.activePlayerId);
           if (idx >= 0) {
@@ -3731,6 +3785,14 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           }
         }
         setStep(next, action.step);
+        if (
+          next.pendingDamageAssignment &&
+          ((action.step !== 'first_strike_damage' && action.step !== 'combat_damage') ||
+            next.activePlayerIndex !== prevActiveIdx ||
+            (action.step === 'first_strike_damage') !== next.pendingDamageAssignment.isFirstStrikeStep)
+        ) {
+          next.pendingDamageAssignment = undefined;
+        }
         if (action.priorityPlayerId) {
           const pIdx = next.players.findIndex((p) => p.id === action.priorityPlayerId);
           next.priorityPlayerIndex = pIdx >= 0 ? pIdx : next.activePlayerIndex;
@@ -3869,22 +3931,43 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
       );
+      reconcilePendingDamageAssignment(next, events);
     }
     return finish();
   }
 
+  // Full-Manual sync: auto-flush any lingering auto-mode prompts so full_manual never desyncs
+  if (isFullManualMode(next)) {
+    if (next.pendingTriggerOrder) {
+      flushAllPendingTriggerOrders(next, events);
+    }
+    if (next.pendingDamageAssignment) {
+      next.pendingDamageAssignment = undefined;
+    }
+  }
+
+  // Block regular gameplay actions while a pending choice must be resolved (top precedence)
+  if (next.pendingChoice !== null) {
+    return fail(`Pending choice (${next.pendingChoice.kind}) must be resolved first.`);
+  }
+
   // Bot / eliminated safety fallback: never allow AI bots or eliminated seats to soft-lock on pending manual prompts
   if (next.pendingTriggerOrder) {
-    const trigCtrl = next.players.find((p) => p.id === next.pendingTriggerOrder!.controllerId);
-    if (!trigCtrl || trigCtrl.eliminated || trigCtrl.isBot) {
-      next.actionSequence += 1;
-      autoFlushPendingTriggerOrder(next, events);
-      if (action.type === 'PASS_PRIORITY' && action.playerId === trigCtrl?.id) {
-        return { state: next, ok: true, events };
+    let flushedAny = false;
+    while (next.pendingTriggerOrder) {
+      const trigCtrl = next.players.find((p) => p.id === next.pendingTriggerOrder!.controllerId);
+      if (!trigCtrl || trigCtrl.eliminated || trigCtrl.isBot) {
+        autoFlushPendingTriggerOrder(next, events);
+        flushedAny = true;
+      } else {
+        break;
       }
-    } else {
-      return fail('Pending simultaneous trigger ordering must be resolved first.');
     }
+    if (flushedAny) {
+      next.actionSequence += 1;
+      return { state: next, ok: true, events };
+    }
+    return fail('Pending simultaneous trigger ordering must be resolved first.');
   }
 
   if (next.pendingDamageAssignment) {
@@ -3892,17 +3975,9 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     if (!dmgCtrl || dmgCtrl.eliminated || dmgCtrl.isBot) {
       next.actionSequence += 1;
       autoResolvePendingDamageAssignment(next, events);
-      if (action.type === 'PASS_PRIORITY' && action.playerId === dmgCtrl?.id) {
-        return finish();
-      }
-    } else {
-      return fail('Pending combat damage assignment must be resolved first.');
+      return finish();
     }
-  }
-
-  // Block regular gameplay actions while a pending choice must be resolved
-  if (next.pendingChoice !== null) {
-    return fail(`Pending choice (${next.pendingChoice.kind}) must be resolved first.`);
+    return fail('Pending combat damage assignment must be resolved first.');
   }
 
   // Mulligan phase handling
@@ -4451,7 +4526,6 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       // Track casts for pod stats
       player.cardsCastThisGame[cardInst.card.name] =
         (player.cardsCastThisGame[cardInst.card.name] ?? 0) + 1;
-      player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
       recordTurnSpellCast(next, player.id);
 
       // Reset passed priority so everyone gets a chance to respond
@@ -4603,7 +4677,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         runStateBasedActions(next, events, (deadId, deadCtrl) =>
           fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
         );
-        return { state: next, ok: true, events };
+        return finish();
       }
 
       if (perm.zone !== 'battlefield' || perm.controllerId !== player.id || isPhasedOut(perm)) {
@@ -4645,7 +4719,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           runStateBasedActions(next, events, (deadId, deadCtrl) =>
             fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
           );
-          return { state: next, ok: true, events };
+          return finish();
         }
       }
 
@@ -4744,6 +4818,25 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       recordUndoSnapshot(next, `${player.name} activates ${perm.card.name}`);
       next.actionSequence += 1;
 
+      // CR 602.2a / 603.3: Put the activated ability onto the stack BEFORE paying costs so triggers
+      // fired during cost payment (e.g. Sakura-Tribe Elder sacrifice + Blood Artist + Zulaport Cutthroat)
+      // go on top of the activated ability and are captured cleanly by simultaneous trigger ordering!
+      const stackItem: StackItem = {
+        id: `stk_${next.actionSequence}_${perm.instanceId}`,
+        kind: 'activated_ability',
+        sourceInstanceId: perm.instanceId,
+        controllerId: player.id,
+        cardName: perm.card.name,
+        card: perm.card,
+        abilityText: chosen.description,
+        targets: actTargets,
+        automationTier: chosen.tier,
+        compiledEffects: [chosen],
+        createdAtTurn: next.turnNumber,
+      };
+      next.stack.push(stackItem);
+      next.passedPriorityPlayerIds = [];
+
       if (manaCost && tapPlan) {
         executeAutoTap(next, player, tapPlan.taps, events);
         const rem = payManaCost(player.manaPool, manaCost, 0, 0);
@@ -4784,22 +4877,6 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         });
         fireTriggers(next, 'sacrifice', { sourceInstanceId: perm.instanceId, actorPlayerId: player.id }, events);
       }
-
-      const stackItem: StackItem = {
-        id: `stk_${next.actionSequence}_${perm.instanceId}`,
-        kind: 'activated_ability',
-        sourceInstanceId: perm.instanceId,
-        controllerId: player.id,
-        cardName: perm.card.name,
-        card: perm.card,
-        abilityText: chosen.description,
-        targets: actTargets,
-        automationTier: chosen.tier,
-        compiledEffects: [chosen],
-        createdAtTurn: next.turnNumber,
-      };
-      next.stack.push(stackItem);
-      next.passedPriorityPlayerIds = [];
 
       for (const ref of actTargets) {
         if (ref.type === 'card' && next.cards[ref.instanceId]?.zone === 'battlefield') {

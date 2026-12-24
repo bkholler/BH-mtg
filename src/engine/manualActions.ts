@@ -528,7 +528,6 @@ export function handleFullManualCastSpell(
   // Track casts for pod stats & storm count
   player.cardsCastThisGame[cardInst.card.name] =
     (player.cardsCastThisGame[cardInst.card.name] ?? 0) + 1;
-  player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
   recordTurnSpellCast(next, player.id);
   next.passedPriorityPlayerIds = [];
 
@@ -2339,6 +2338,7 @@ export function executeManualTabletopAction(
       for (const p of next.players) {
         p.hasKeptHand = true;
       }
+      const prevActiveIdx = next.activePlayerIndex;
       if (action.activePlayerId) {
         const idx = next.players.findIndex((p) => p.id === action.activePlayerId);
         if (idx === -1) return { ok: false, error: 'Active player not found.' };
@@ -2347,6 +2347,15 @@ export function executeManualTabletopAction(
       next.step = action.step;
       next.phase = MANUAL_STEP_TO_PHASE[action.step];
       next.passedPriorityPlayerIds = [];
+
+      if (
+        next.pendingDamageAssignment &&
+        ((action.step !== 'first_strike_damage' && action.step !== 'combat_damage') ||
+          next.activePlayerIndex !== prevActiveIdx ||
+          (action.step === 'first_strike_damage') !== next.pendingDamageAssignment.isFirstStrikeStep)
+      ) {
+        next.pendingDamageAssignment = undefined;
+      }
 
       if (action.priorityPlayerId) {
         const pIdx = next.players.findIndex((p) => p.id === action.priorityPlayerId);
@@ -2420,6 +2429,8 @@ export function executeManualTabletopAction(
         }
       }
       next.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
+      next.pendingDamageAssignment = undefined;
+      next.pendingTriggerOrder = undefined;
 
       let nextIdx = next.activePlayerIndex;
       if (action.extraTurn) {

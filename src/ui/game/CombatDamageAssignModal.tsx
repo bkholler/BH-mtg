@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -66,10 +66,19 @@ export function CombatDamageAssignModal({
   >(() => buildInitialAssignmentMap(gameState, pending));
   const [peekingBoard, setPeekingBoard] = useState(false);
 
+  const latestInputsRef = useRef({ gameState, pending });
+  latestInputsRef.current = { gameState, pending };
+  const lastResetPendingIdRef = useRef(pending.id);
+
+  // Key resets strictly on `pending.id` so unrelated room updates (chat, presence, auto-pass)
+  // never wipe in-progress damage stepper edits or force-close "Peek Board".
   useEffect(() => {
-    setAssignmentsByAttacker(buildInitialAssignmentMap(gameState, pending));
+    if (lastResetPendingIdRef.current === pending.id) return;
+    lastResetPendingIdRef.current = pending.id;
+    const latest = latestInputsRef.current;
+    setAssignmentsByAttacker(buildInitialAssignmentMap(latest.gameState, latest.pending));
     setPeekingBoard(false);
-  }, [gameState, pending]);
+  }, [pending.id]);
 
   const canAct = pending.playerId === myPlayerId;
   const attackerPlayerName =

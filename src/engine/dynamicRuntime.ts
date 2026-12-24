@@ -4214,7 +4214,6 @@ function executeDiscover(
       };
       state.stack.push(castItem);
       state.passedPriorityPlayerIds = [];
-      player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
       recordTurnSpellCast(state, player.id);
       player.cardsCastThisGame[hitCard.card.name] =
         (player.cardsCastThisGame[hitCard.card.name] ?? 0) + 1;
@@ -6072,6 +6071,9 @@ function executeDynamicInternal(
             compiledEffects: compiled.effects,
             createdAtTurn: state.turnNumber,
           });
+          controller.cardsCastThisGame[c.card.name] =
+            (controller.cardsCastThisGame[c.card.name] ?? 0) + 1;
+          recordTurnSpellCast(state, controllerId);
           events.push(`${controller.name} casts ${c.card.name} without paying its mana cost.`);
         }
         return true;

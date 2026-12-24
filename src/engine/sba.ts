@@ -3,6 +3,7 @@ import type {
   GameLogCategory,
   GameState,
   PlayerState,
+  StackItem,
   TurnStats,
   ZoneType,
 } from '@/types';
@@ -157,13 +158,63 @@ export function resetTurnStats(state: GameState): void {
   }
 }
 
-/** Increment Storm count (total spells cast this turn across all players) and per-player spell counter. */
+/** Increment Storm count (total spells cast this turn across all players) and per-player spell counters cleanly. */
 export function recordTurnSpellCast(state: GameState, playerId: string): void {
+  // Always ensure turnStats BEFORE mutating `cardsCastThisTurn` so legacy snapshots never double-count!
   const stats = ensureTurnStats(state);
   stats.spellsCastThisTurn += 1;
   const player = state.players.find((p) => p.id === playerId);
   if (player) {
-    player.spellsCastThisTurn = (player.spellsCastThisTurn ?? 0) + 1;
+    player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+    player.spellsCastThisTurn = player.cardsCastThisTurn;
+  }
+}
+
+/**
+ * Flush a queue of simultaneous triggered abilities onto `state.stack` in APNAP order.
+ * Pauses with `state.pendingTriggerOrder` whenever a living, non-bot player who opted into
+ * `manualTriggerOrdering === true` controls 2+ consecutive triggers in the queue.
+ */
+export function flushTriggerQueueAPNAP(
+  state: GameState,
+  queue: StackItem[],
+  events: string[]
+): void {
+  if (queue.length === 0) return;
+
+  let cursor = 0;
+  while (cursor < queue.length) {
+    const controllerId = queue[cursor].controllerId;
+    let end = cursor + 1;
+    while (end < queue.length && queue[end].controllerId === controllerId) {
+      end += 1;
+    }
+
+    const batch = queue.slice(cursor, end);
+    const remaining = queue.slice(end);
+    const ctrl = state.players.find((p) => p.id === controllerId);
+
+    if (!ctrl || ctrl.eliminated) {
+      cursor = end;
+      continue;
+    }
+
+    if (batch.length >= 2 && ctrl.manualTriggerOrdering && !ctrl.isBot) {
+      state.pendingTriggerOrder = {
+        id: `trig_order_${state.actionSequence}_${state.stack.length}_${controllerId}`,
+        controllerId: ctrl.id,
+        items: batch,
+        remainingQueue: remaining.length > 0 ? remaining : undefined,
+      };
+      const msg = `${ctrl.name} has ${batch.length} simultaneous triggers to order on the stack.`;
+      events.push(msg);
+      return;
+    }
+
+    for (const item of batch) {
+      state.stack.push(item);
+    }
+    cursor = end;
   }
 }
 
@@ -780,18 +831,20 @@ export function eliminatePlayer(
 
   // Clean up pending trigger ordering / combat damage assignment owned by the eliminated player (CR 800.4a)
   if (state.pendingTriggerOrder) {
+    const filterLiving = (items: StackItem[]) =>
+      items.filter((item) => {
+        if (item.controllerId === player.id) return false;
+        const owner = state.players.find((pl) => pl.id === item.controllerId);
+        return Boolean(owner && !owner.eliminated);
+      });
     if (state.pendingTriggerOrder.controllerId === player.id) {
-      const rem = (state.pendingTriggerOrder.remainingQueue ?? []).filter(
-        (item) => item.controllerId !== player.id
-      );
+      const rem = filterLiving(state.pendingTriggerOrder.remainingQueue ?? []);
       state.pendingTriggerOrder = undefined;
-      for (const item of rem) {
-        state.stack.push(item);
+      if (rem.length > 0) {
+        flushTriggerQueueAPNAP(state, rem, events);
       }
     } else if (state.pendingTriggerOrder.remainingQueue) {
-      const rem = state.pendingTriggerOrder.remainingQueue.filter(
-        (item) => item.controllerId !== player.id
-      );
+      const rem = filterLiving(state.pendingTriggerOrder.remainingQueue);
       state.pendingTriggerOrder.remainingQueue = rem.length > 0 ? rem : undefined;
     }
   }

@@ -15,6 +15,7 @@ import type {
   PendingTriggerOrder,
   StackItem,
 } from '@/types';
+import { localStore } from '@/services/localStore';
 import {
   CombatDamageAssignModal,
   GameTableView,
@@ -41,6 +42,7 @@ function setViewport(width: number, height: number): void {
 
 beforeEach(() => {
   try {
+    localStore.clear();
     window.localStorage?.clear();
   } catch {
     // ignore storage errors
@@ -494,5 +496,273 @@ describe('Pack B UI — TurnTrackerPill & HUD Settings Integration', () => {
       playerId: 'p1',
       manualCombatDamageAssignment: true,
     });
+
+    // Finding 11: Reset Defaults dispatches SET_PLAYER_PREFERENCES false to sync engine
+    fireEvent.click(screen.getByRole('button', { name: /Reset Defaults/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'SET_PLAYER_PREFERENCES',
+      playerId: 'p1',
+      manualTriggerOrdering: false,
+      manualCombatDamageAssignment: false,
+    });
+  });
+});
+
+describe('Pack B UI — Round 1 Review Regressions (Findings 2, 10, 11, 12)', () => {
+  it('Finding 2: renders PendingChoiceModal (undo_approval) with top precedence over TriggerOrderModal', () => {
+    const state = createSandboxGame({
+      players: [
+        { id: 'p1', uid: 'p1', name: 'Alice', deck: makeDeck('Alice'), clearOpeningHand: true },
+        { id: 'p2', uid: 'p2', name: 'Bob', deck: makeDeck('Bob'), clearOpeningHand: true },
+      ],
+    });
+    state.pendingTriggerOrder = {
+      id: 'trig_1',
+      controllerId: 'p1',
+      items: [
+        {
+          id: 't1',
+          kind: 'triggered_ability',
+          sourceInstanceId: 'c_1',
+          controllerId: 'p1',
+          cardName: 'Blood Artist',
+          abilityText: 'Drain 1.',
+          targets: [],
+          automationTier: 'scripted',
+          createdAtTurn: 1,
+        },
+        {
+          id: 't2',
+          kind: 'triggered_ability',
+          sourceInstanceId: 'c_2',
+          controllerId: 'p1',
+          cardName: 'Skullclamp',
+          abilityText: 'Draw 2.',
+          targets: [],
+          automationTier: 'scripted',
+          createdAtTurn: 1,
+        },
+      ],
+    };
+    state.pendingChoice = {
+      id: 'choice_undo_1',
+      kind: 'undo_approval',
+      playerId: 'p1',
+      prompt: 'Bob requested Undo.',
+      minSelections: 1,
+      maxSelections: 1,
+      options: [
+        { id: 'approve', label: 'Approve Undo' },
+        { id: 'deny', label: 'Deny Undo' },
+      ],
+      undoRequest: {
+        requestedByPlayerId: 'p2',
+        targetSequence: 1,
+        reason: 'Misclick',
+        approvals: {},
+      },
+    };
+
+    render(
+      <GameTableView
+        room={makeRoom(state)}
+        gameState={state}
+        myPlayerId="p1"
+        isHost={true}
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: /Approve Undo/i })).toBeInTheDocument();
+    expect(screen.queryByTestId('trigger-order-modal')).not.toBeInTheDocument();
+  });
+
+  it('Finding 10: preserves in-progress TriggerOrderModal and CombatDamageAssignModal edits and Peek Board across unrelated room updates', () => {
+    const state = createSandboxGame({
+      players: [
+        { id: 'p1', uid: 'p1', name: 'Alice', deck: makeDeck('Alice'), clearOpeningHand: true },
+        { id: 'p2', uid: 'p2', name: 'Bob', deck: makeDeck('Bob'), clearOpeningHand: true },
+      ],
+    });
+    const makePending = (id: string): PendingTriggerOrder => ({
+      id,
+      controllerId: 'p1',
+      items: [
+        {
+          id: 't1',
+          kind: 'triggered_ability',
+          sourceInstanceId: 'c_1',
+          controllerId: 'p1',
+          cardName: 'Blood Artist',
+          abilityText: 'Drain 1.',
+          targets: [],
+          automationTier: 'scripted',
+          createdAtTurn: 1,
+        },
+        {
+          id: 't2',
+          kind: 'triggered_ability',
+          sourceInstanceId: 'c_2',
+          controllerId: 'p1',
+          cardName: 'Skullclamp',
+          abilityText: 'Draw 2.',
+          targets: [],
+          automationTier: 'scripted',
+          createdAtTurn: 1,
+        },
+      ],
+    });
+
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const { rerender } = render(
+      <TriggerOrderModal
+        gameState={state}
+        pending={makePending('trig_same_id')}
+        myPlayerId="p1"
+        onDispatchAction={onDispatch}
+      />,
+    );
+
+    // Reorder Blood Artist to Top AND enter Peek Board
+    fireEvent.click(screen.getByLabelText('Move Blood Artist up (resolve earlier)'));
+    fireEvent.click(screen.getByRole('button', { name: /Peek Board/i }));
+    expect(screen.getByRole('button', { name: /Return to Triggers/i })).toBeInTheDocument();
+
+    // Simulate unrelated SEND_CHAT / deepCloneState update (new object references, SAME pending.id!)
+    const clonedState: GameState = { ...state, actionSequence: state.actionSequence + 1 };
+    rerender(
+      <TriggerOrderModal
+        gameState={clonedState}
+        pending={makePending('trig_same_id')}
+        myPlayerId="p1"
+        onDispatchAction={onDispatch}
+      />,
+    );
+
+    // Peek Board MUST stay open!
+    expect(screen.getByRole('button', { name: /Return to Triggers/i })).toBeInTheDocument();
+    // Return from Peek Board and confirm -> in-progress Blood Artist reorder MUST still be preserved!
+    fireEvent.click(screen.getByRole('button', { name: /Return to Triggers/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Stack Order/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'ORDER_TRIGGERS',
+      playerId: 'p1',
+      orderedItemIds: ['t2', 't1'],
+    });
+  });
+
+  it('Finding 11: re-syncs preferences bidirectionally when actionSequence rolls back (Undo / Sandbox Reset)', () => {
+    localStore.setItem(
+      'bh-mtg:table-display-prefs:v1',
+      JSON.stringify({
+        cardStyle: 'full',
+        layout: 'focus',
+        perspective: 'tilt3d',
+        playmatTint: 'subtle',
+        tableTheme: 'obsidian',
+        animations: true,
+        autoSkipEmptyUpkeepDraw: true,
+        manualTriggerOrdering: true,
+        manualCombatDamageAssignment: false,
+      }),
+    );
+
+    const state1 = createSandboxGame({
+      players: [
+        { id: 'p1', uid: 'p1', name: 'Alice', deck: makeDeck('Alice'), clearOpeningHand: true },
+        { id: 'p2', uid: 'p2', name: 'Bob', deck: makeDeck('Bob'), clearOpeningHand: true },
+      ],
+    });
+    state1.actionSequence = 5;
+    state1.players[0].manualTriggerOrdering = true;
+    state1.players[0].manualCombatDamageAssignment = false;
+
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const { rerender } = render(
+      <GameTableView
+        room={makeRoom(state1)}
+        gameState={state1}
+        myPlayerId="p1"
+        isHost={true}
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    expect(onDispatch).not.toHaveBeenCalled();
+
+    // Simulate Sandbox Reset / Undo rollback with lower actionSequence and diverged flags
+    const rolledBack = createSandboxGame({
+      players: [
+        { id: 'p1', uid: 'p1', name: 'Alice', deck: makeDeck('Alice'), clearOpeningHand: true },
+        { id: 'p2', uid: 'p2', name: 'Bob', deck: makeDeck('Bob'), clearOpeningHand: true },
+      ],
+    });
+    rolledBack.gameId = state1.gameId;
+    rolledBack.actionSequence = 0;
+    rolledBack.players[0].manualTriggerOrdering = false;
+    rolledBack.players[0].manualCombatDamageAssignment = true;
+
+    rerender(
+      <GameTableView
+        room={makeRoom(rolledBack)}
+        gameState={rolledBack}
+        myPlayerId="p1"
+        isHost={true}
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'SET_PLAYER_PREFERENCES',
+      playerId: 'p1',
+      manualTriggerOrdering: true,
+      manualCombatDamageAssignment: false,
+    });
+  });
+
+  it('Finding 12: TurnTrackerPill Escape and pill click dismiss hover-opened popover and use lg viewport clamping', () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('hover: hover'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    try {
+      const state = createSandboxGame({
+        players: [
+          { id: 'p1', uid: 'p1', name: 'Alice', deck: makeDeck('Alice'), clearOpeningHand: true },
+          { id: 'p2', uid: 'p2', name: 'Bob', deck: makeDeck('Bob'), clearOpeningHand: true },
+        ],
+      });
+
+      render(<TurnTrackerPill gameState={state} myPlayerId="p1" />);
+      const pill = screen.getByTestId('turn-tracker-pill');
+
+      // Open via desktop hover -> press Escape -> closes cleanly!
+      fireEvent.mouseEnter(pill.parentElement!);
+      const popover = screen.getByTestId('turn-tracker-popover');
+      expect(popover).toBeInTheDocument();
+      expect(popover.className).toContain('fixed left-2 right-2');
+      expect(popover.className).toContain('lg:absolute');
+
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(screen.queryByTestId('turn-tracker-popover')).not.toBeInTheDocument();
+
+      // Re-open via hover -> click pill -> closes cleanly instead of sticking open!
+      fireEvent.mouseEnter(pill.parentElement!);
+      expect(screen.getByTestId('turn-tracker-popover')).toBeInTheDocument();
+      fireEvent.click(pill);
+      expect(screen.queryByTestId('turn-tracker-popover')).not.toBeInTheDocument();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 });
