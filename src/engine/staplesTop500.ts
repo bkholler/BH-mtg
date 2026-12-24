@@ -579,7 +579,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Black Market Connections',
     () => [
-      trigEff('t5_black_market_connections', 'upkeep', [sh('black_market_connections')], 'At the beginning of your precombat main phase, choose one or more — Treasure (-1 life), Draw (-2 life), 3/2 Shapeshifter (-3 life).'),
+      trigEff('t5_black_market_connections', 'precombat_main', [sh('black_market_connections')], 'At the beginning of your precombat main phase, choose one or more — Treasure (-1 life), Draw (-2 life), 3/2 Shapeshifter (-3 life).'),
     ],
   ],
   [
@@ -643,7 +643,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Bident of Thassa',
     () => [
       trigEff('t5_bident_thassa_draw', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever a creature you control deals combat damage to a player, you may draw a card.'),
-      actEff('t5_bident_thassa_force', { mana: '{1}{U}', tap: true }, [sh('commander_effect:bident_force_attack')], '{1}{U}, {T}: Creatures your opponents control attack this turn if able.'),
+      manualStaticEff('t5_bident_thassa_force', '{1}{U}, {T}: Creatures your opponents control attack this turn if able.'),
     ],
   ],
   [
@@ -663,7 +663,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Ripples of Undeath',
     () => [
-      trigEff('t5_ripples_undeath_main', 'upkeep', [{ type: 'mill', amount: 3, target: 'self' }], 'At the beginning of your first main phase, mill three cards.'),
+      trigEff('t5_ripples_undeath_main', 'precombat_main', [{ type: 'mill', amount: 3, target: 'self' }], 'At the beginning of your first main phase, mill three cards.'),
     ],
   ],
   [

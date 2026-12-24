@@ -1692,7 +1692,8 @@ describe('Top-2,000 Commander Archetype End-to-End Gameplay & Multi-Pod Stress S
       state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: id, toZone: 'battlefield' });
     }
     state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p2', instanceId: bobAngelId, toZone: 'battlefield' });
-    state.cards[bobAngelId].grantedKeywords.push('Hexproof', 'Indestructible');
+    state.cards[bobAngelId].counters['hexproof'] = 1;
+    state.cards[bobAngelId].counters['indestructible'] = 1;
 
     // Attach Shadowspear (+1/+1, Trample, Lifelink), Blackblade Reforged (+5/+5 for 5 lands), Sword of the Animist (+1/+1), Mithril Coat (Indestructible)
     state.cards[spearId].attachedTo = cmdId;

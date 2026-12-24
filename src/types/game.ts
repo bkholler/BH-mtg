@@ -93,7 +93,9 @@ export type TriggerCondition =
   | 'becomes_target'
   | 'tap_for_mana'
   | 'counters_put'
-  | 'lose_life';
+  | 'lose_life'
+  | 'precombat_main'
+  | 'postcombat_main';
 
 export type CompiledEffectAction =
   | { type: 'draw'; amount: number; target?: 'self' | 'each_player' | 'target_player' }

@@ -5,6 +5,7 @@ import type {
   PlayerState,
   StackItem,
   TargetRef,
+  TriggerCondition,
 } from '@/types';
 import {
   createTokenCardInstance,
@@ -23,7 +24,7 @@ import {
   isPlaneswalker,
   isSorcery,
 } from './cardUtils';
-import { evaluateCardCharacteristics } from './layers';
+import { evaluateCardCharacteristics, evaluateContinuousEffects } from './layers';
 import { parseManaCost } from './mana';
 import {
   applyCounterReplacements,
@@ -50,6 +51,27 @@ export interface ExtendedRuntimeCallbacks {
     context: { sourceInstanceId?: string; actorPlayerId?: string },
     events: string[]
   ) => void;
+}
+
+/**
+ * Safely emit any `TriggerCondition` (including `'sacrifice'` and `'discard'`) while keeping
+ * `ExtendedRuntimeCallbacks['fireTrigger']` structurally compatible with `effects.ts`.
+ */
+function emitTrigger(
+  cb: ExtendedRuntimeCallbacks,
+  state: GameState,
+  condition: TriggerCondition,
+  context: { sourceInstanceId?: string; actorPlayerId?: string },
+  events: string[]
+): void {
+  (
+    cb.fireTrigger as (
+      st: GameState,
+      cond: TriggerCondition,
+      ctx: { sourceInstanceId?: string; actorPlayerId?: string },
+      evs: string[]
+    ) => void
+  )(state, condition, context, events);
 }
 
 const WUBRG: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G'];
@@ -256,10 +278,11 @@ function countMetric(
     }).length;
   }
   if (m === 'swamps_you_control') {
+    const evalMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
     return state.zones.battlefield.filter((id) => {
       const c = state.cards[id];
       if (!c || isPhasedOut(c) || c.controllerId !== controllerId) return false;
-      const chars = hasActiveLayerEffects(state) ? evaluateCardCharacteristics(state, id) : null;
+      const chars = evalMap ? evalMap[id] : null;
       return (
         c.card.typeLine.toLowerCase().includes('swamp') ||
         Boolean(chars?.subtypes.some((s) => s.toLowerCase() === 'swamp'))
@@ -397,11 +420,11 @@ export function getExtendedSpellCostReduction(
   }
 
   // Battlefield static cost reducers controlled by player (or global like Helm of Awakening)
-  const boardHasLayers = hasActiveLayerEffects(state);
+  const evalMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
   for (const id of state.zones.battlefield) {
     const perm = state.cards[id];
-    if (!perm || isPhasedOut(perm)) continue;
-    if (boardHasLayers && evaluateCardCharacteristics(state, id)?.abilitiesRemoved) continue;
+    if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
+    if (evalMap?.[id]?.abilitiesRemoved) continue;
     const pName = perm.card.name.toLowerCase();
     const pOracle = (perm.card.oracleText ?? '').toLowerCase();
     const isOwn = perm.controllerId === player.id;
@@ -552,9 +575,10 @@ export function isFreeWithCommander(
     const boardHasLayers = hasActiveLayerEffects(state);
     const hasOmniscience = state.zones.battlefield.some((id) => {
       const perm = state.cards[id];
-      if (!perm || isPhasedOut(perm) || perm.controllerId !== player.id) return false;
+      if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== player.id) return false;
+      if (perm.card.name.trim().toLowerCase() !== 'omniscience') return false;
       if (boardHasLayers && evaluateCardCharacteristics(state, id)?.abilitiesRemoved) return false;
-      return perm.card.name.trim().toLowerCase() === 'omniscience';
+      return true;
     });
     if (hasOmniscience) return true;
   }
@@ -1123,6 +1147,7 @@ export function executeExtendedScriptedHandler(
       if (hand.length > maxDiscarded) maxDiscarded = hand.length;
       for (const id of hand) {
         moveCardToZone(state, id, 'graveyard', { events });
+        emitTrigger(cb, state, 'discard', { sourceInstanceId: id, actorPlayerId: p.id }, events);
       }
     }
     const drawCount = mode === 'windfall' ? maxDiscarded : 7;
@@ -1360,7 +1385,13 @@ export function executeExtendedScriptedHandler(
     for (const id of [...state.zones.battlefield]) {
       const c = state.cards[id];
       if (c && !isPhasedOut(c) && isCreature(c.card)) {
-        moveCardToZone(state, id, 'graveyard', { events });
+        const sacCtrl = c.controllerId;
+        moveCardToZone(state, id, 'graveyard', {
+          events,
+          onDied: (deadId, deadCtrl) =>
+            cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
+        });
+        emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: id, actorPlayerId: sacCtrl }, events);
       }
     }
     for (const p of state.players) {
@@ -1378,7 +1409,12 @@ export function executeExtendedScriptedHandler(
       return c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card);
     });
     if (!sacId) return true;
-    moveCardToZone(state, sacId, 'graveyard', { events });
+    moveCardToZone(state, sacId, 'graveyard', {
+      events,
+      onDied: (deadId, deadCtrl) =>
+        cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
+    });
+    emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: sacId, actorPlayerId: controllerId }, events);
     const gy = [...(state.zones.graveyards[controllerId] ?? [])]
       .reverse()
       .filter((id) => id !== sacId && state.cards[id] && isCreature(state.cards[id].card))
@@ -1668,6 +1704,7 @@ export function executeExtendedScriptedHandler(
       onDied: (deadId, deadCtrl) =>
         cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
     });
+    emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: sacTarget.instanceId, actorPlayerId: controllerId }, events);
     if (mode === 'cc') {
       controller.manaPool.C += 2;
     } else if (mode === 'any') {
@@ -1719,6 +1756,7 @@ export function executeExtendedScriptedHandler(
       onDied: (deadId, deadCtrl) =>
         cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
     });
+    emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: sacTarget.instanceId, actorPlayerId: controllerId }, events);
     if (kind === 'sac_creature_scry') {
       const lib = state.zones.libraries[controllerId] ?? [];
       const topCards = lib.slice(0, Math.min(n, lib.length));
@@ -2525,7 +2563,10 @@ export function executeExtendedScriptedHandler(
       const hand = state.zones.hands[controllerId] ?? [];
       for (let i = 0; i < Math.min(2, hand.length); i++) {
         const cid = state.zones.hands[controllerId]?.[state.zones.hands[controllerId].length - 1];
-        if (cid) moveCardToZone(state, cid, 'graveyard', { events });
+        if (cid) {
+          moveCardToZone(state, cid, 'graveyard', { events });
+          emitTrigger(cb, state, 'discard', { sourceInstanceId: cid, actorPlayerId: controllerId }, events);
+        }
       }
       if (mode === 'prismari_command') {
         spawnTokens(state, controllerId, { count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }, events, cb);
@@ -2619,6 +2660,7 @@ export function executeExtendedScriptedHandler(
           onDied: (deadId, deadCtrl) =>
             cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
         });
+        emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: perm.instanceId, actorPlayerId: controllerId }, events);
       }
       for (const opp of state.players) {
         if (opp.id !== controllerId && !opp.eliminated) {
@@ -2661,6 +2703,7 @@ export function executeExtendedScriptedHandler(
           events,
           onDied: (deadId, deadCtrl) => cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
         });
+        emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: other.instanceId, actorPlayerId: controllerId }, events);
         const self = state.cards[stackItem.sourceInstanceId];
         if (self) {
           const rep = applyCounterReplacements(state, self.instanceId, '+1/+1', 1, 'effect');
@@ -2779,6 +2822,7 @@ export function executeExtendedScriptedHandler(
             events,
             onDied: (deadId, deadCtrl) => cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
           });
+          emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: victim.instanceId, actorPlayerId: p.id }, events);
         }
       }
     } else if (slug === 'thassas_oracle') {
@@ -2796,33 +2840,32 @@ export function executeExtendedScriptedHandler(
       }
       cb.drawCards(state, controllerId, hand.length + 1, events);
     } else if (slug === 'shadowspear_strip') {
+      // Non-destructive EOT strip: NEVER mutate `c.card` or `c.grantedKeywords`!
+      // Tag `shadowspear_stripped_turn` so dynamic & effective keyword evaluators suppress Hexproof + Indestructible
+      // for the remainder of this turn only (restoring them intact on turnNumber + 1).
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && c.controllerId !== controllerId) {
-          c.grantedKeywords = c.grantedKeywords.filter((k) => k.toLowerCase() !== 'hexproof' && k.toLowerCase() !== 'indestructible');
           if (c.tempGrantedKeywords) {
-            c.tempGrantedKeywords = c.tempGrantedKeywords.filter((k) => k.toLowerCase() !== 'hexproof' && k.toLowerCase() !== 'indestructible');
+            c.tempGrantedKeywords = c.tempGrantedKeywords.filter(
+              (k) => k.toLowerCase() !== 'hexproof' && k.toLowerCase() !== 'indestructible'
+            );
           }
-          // Also strip printed Hexproof & Indestructible on the card instance & tag for dynamic keyword suppression
-          const cleanedKws = c.card.keywords.filter(
-            (k) => k.toLowerCase() !== 'hexproof' && k.toLowerCase() !== 'indestructible'
-          );
-          const cleanedOracle = (c.card.oracleText ?? '')
-            .split('\n')
-            .map((line) => {
-              const trimmed = line.trim();
-              if (/^(?:hexproof|indestructible)(?:,\s*(?:hexproof|indestructible|flying|trample|vigilance|lifelink|haste|first strike|double strike|deathtouch|menace|reach|defender|flash|shroud))*$/i.test(trimmed)) {
-                return trimmed
-                  .split(/,\s*/)
-                  .filter((k) => !/^(?:hexproof|indestructible)$/i.test(k.trim()))
-                  .join(', ');
-              }
-              return line;
-            })
-            .filter((l) => l.trim().length > 0)
-            .join('\n');
-          c.card = { ...c.card, keywords: cleanedKws, oracleText: cleanedOracle };
           setInternalTag(c, 'shadowspear_stripped_turn', String(state.turnNumber));
+        }
+      }
+    } else if (slug === 'arcane_lighthouse_strip') {
+      // Arcane Lighthouse: Until end of turn, creatures your opponents control lose hexproof and shroud
+      // (NEVER strips Indestructible, NEVER touches noncreature permanents, NEVER mutates `c.card` or `c.grantedKeywords`!).
+      for (const id of state.zones.battlefield) {
+        const c = state.cards[id];
+        if (c && !isPhasedOut(c) && c.controllerId !== controllerId && isCreature(c.card)) {
+          if (c.tempGrantedKeywords) {
+            c.tempGrantedKeywords = c.tempGrantedKeywords.filter(
+              (k) => k.toLowerCase() !== 'hexproof' && k.toLowerCase() !== 'shroud'
+            );
+          }
+          setInternalTag(c, 'arcane_lighthouse_stripped_turn', String(state.turnNumber));
         }
       }
     } else if (slug === 'cabal_ritual') {
@@ -2842,7 +2885,10 @@ export function executeExtendedScriptedHandler(
       }
     } else if (slug === 'entish_restoration') {
       const land = state.zones.battlefield.map((id) => state.cards[id]).find((c) => c && !isPhasedOut(c) && c.controllerId === controllerId && isLand(c.card));
-      if (land) moveCardToZone(state, land.instanceId, 'graveyard', { events });
+      if (land) {
+        moveCardToZone(state, land.instanceId, 'graveyard', { events });
+        emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: land.instanceId, actorPlayerId: controllerId }, events);
+      }
       const has4 = state.zones.battlefield.some((id) => {
         const c = state.cards[id];
         return c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card) && (getEffectivePowerToughness(state, id)?.power ?? 0) >= 4;
@@ -2954,14 +3000,23 @@ export function executeExtendedScriptedHandler(
       let treasureCount = 0;
       for (const opp of state.players) {
         if (opp.id === controllerId || opp.eliminated) continue;
-        let oppDraws = 0;
+        let logDraws = 0;
         for (const entry of state.log) {
           if (entry.turn !== state.turnNumber || entry.actorPlayerId !== opp.id) continue;
           const m = entry.message.match(/draws?\s+(\d+)\s+card/i);
-          if (m) oppDraws += parseInt(m[1], 10);
-          else if (/draws?\s+a\s+card|drew\s+a\s+card/i.test(entry.message)) oppDraws += 1;
+          if (m) logDraws += parseInt(m[1], 10);
+          else if (/draws?\s+a\s+card|drew\s+a\s+card/i.test(entry.message)) logDraws += 1;
         }
-        // Also check per-turn draw tag on commander/cards if set by engine
+        // Check per-turn draw tag `draws_t${turnNumber}` on opponent's anchor card (commander or first owned card)
+        let tagDraws = 0;
+        const anchorId =
+          opp.commanders[0] ?? Object.keys(state.cards).find((cid) => state.cards[cid]?.ownerId === opp.id);
+        const anchorCard = anchorId ? state.cards[anchorId] : undefined;
+        if (anchorCard) {
+          const rawTag = getInternalTagValue(anchorCard, `draws_t${state.turnNumber}`);
+          if (rawTag !== null) tagDraws = parseInt(rawTag, 10) || 0;
+        }
+        const oppDraws = Math.max(logDraws, tagDraws);
         const oppLandsThisTurn = state.zones.battlefield.filter((id) => {
           const c = state.cards[id];
           return Boolean(
@@ -2998,7 +3053,11 @@ export function executeExtendedScriptedHandler(
     } else if (slug === 'baral_loot') {
       cb.drawCards(state, controllerId, 1, events);
       const hand = state.zones.hands[controllerId] ?? [];
-      if (hand.length > 0) moveCardToZone(state, hand[hand.length - 1], 'graveyard', { events });
+      if (hand.length > 0) {
+        const discId = hand[hand.length - 1];
+        moveCardToZone(state, discId, 'graveyard', { events });
+        emitTrigger(cb, state, 'discard', { sourceInstanceId: discId, actorPlayerId: controllerId }, events);
+      }
     } else if (slug === 'veil_of_summer') {
       cb.drawCards(state, controllerId, 1, events);
       for (const id of state.zones.battlefield) {

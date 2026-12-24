@@ -20,7 +20,7 @@ import {
   IMPLEMENTED_STATIC_ENGINE_IDS,
   isFreeWithCommander,
 } from '../runtimeHandlers';
-import { getInternalTagValue, moveCardToZone } from '../sba';
+import { getInternalTagValue, moveCardToZone, setInternalTag } from '../sba';
 import { getScriptedStapleEffects, getScriptedStapleNames } from '../staples';
 import { EXTRA_SCRIPTED_STAPLE_NAMES, getExtraScriptedStapleEffects } from '../staplesExtra';
 import { getTop500StapleEffects, TOP500_STAPLE_NAMES } from '../staplesTop500';
@@ -671,12 +671,19 @@ describe('2. Maralen, Fae Ascendant & All Broken fdtomlin Commanders (#128, #129
     runScript(state, 'v4:momo_flying_etb', { sourceInstanceId: momoId, targets: [{ type: 'card', instanceId: bearId }] });
     expect(state.cards[momoId].tempPowerMod).toBe(1);
 
-    // Sokka: creates 1/1 Ally token AND gives existing Ally (Momo) prowess +1/+1 EOT!
+    // Sokka: registry splits static Ally Menace+Prowess, self Prowess, and 1/1 Ally token (no double-prowess on Allies!)
     const sokkaId = putOnBattlefield(state, 'p1', 'Sokka, Tenacious Tactician');
     const momoTempBefore = state.cards[momoId].tempPowerMod;
+    const sokkaEffs = getCommandersTop1000Effects(sokka)!;
+    expect(sokkaEffs).toHaveLength(3);
+    expect(sokkaEffs[0].timing).toBe('static');
+    expect(sokkaEffs[1].trigger).toBe('cast_spell');
+    expect(sokkaEffs[2].trigger).toBe('cast_spell');
+    expect(evaluateDynamicStaticKeywords(state, momoId)).toEqual(expect.arrayContaining(['Menace', 'Prowess']));
     runScript(state, 'v4:sokka_prowess_and_ally', { sourceInstanceId: sokkaId });
     expect(state.zones.battlefield.some((id) => state.cards[id].isToken && state.cards[id].card.name === 'Ally')).toBe(true);
-    expect(state.cards[momoId].tempPowerMod).toBe(momoTempBefore + 1);
+    expect(state.cards[sokkaId].tempPowerMod).toBe(1);
+    expect(state.cards[momoId].tempPowerMod).toBe(momoTempBefore); // Never double-pumps other Allies!
 
     // Jin Sakai: solo attacker gets Double Strike / unblockable; 2 attackers to same player do NOT
     const jinId = putOnBattlefield(state, 'p1', 'Jin Sakai, Ghost of Tsushima');
@@ -867,11 +874,15 @@ describe('3. Runtime Handler Fixes (runtimeHandlers.ts)', () => {
     const hawkId = putOnBattlefield(state, 'p1', 'Vampire Nighthawk');
     const tyrantId = putOnBattlefield(state, 'p2', 'Carnage Tyrant');
 
-    // Shadowspear strips printed Hexproof & Indestructible from opponent's Carnage Tyrant
+    // Shadowspear tags EOT strip WITHOUT permanently mutating printed CardData or grantedKeywords!
+    state.cards[tyrantId].counters['hexproof'] = 1;
+    state.cards[tyrantId].counters['indestructible'] = 1;
     runScript(state, 'commander_effect:shadowspear_strip', { controllerId: 'p1', cardName: 'Shadowspear' });
-    const kwsAfterStrip = getEffectiveKeywords(state, tyrantId).map((k) => k.toLowerCase());
-    expect(kwsAfterStrip).not.toContain('hexproof');
-    expect(kwsAfterStrip).not.toContain('indestructible');
+    expect(getInternalTagValue(state.cards[tyrantId], 'shadowspear_stripped_turn')).toBe(String(state.turnNumber));
+    expect(state.cards[tyrantId].card.keywords).toEqual(expect.arrayContaining(['Hexproof', 'Indestructible'])); // Never mutated!
+    const dynKwsAfterStrip = evaluateDynamicStaticKeywords(state, tyrantId).map((k) => k.toLowerCase());
+    expect(dynKwsAfterStrip).not.toContain('hexproof');
+    expect(dynKwsAfterStrip).not.toContain('indestructible');
 
     // Chandra's Ignition on Vampire Nighthawk: marks deathtouch_damaged on Carnage Tyrant, hits opponents, AND gains Lifelink life!
     runScript(state, 'chandras_ignition', {
@@ -903,30 +914,66 @@ describe('3. Runtime Handler Fixes (runtimeHandlers.ts)', () => {
     expect(state.zones.hands.p1.length).toBe(hBeforeGP + 1); // Duplicate name -> NO draw!
   });
 
-  it('Brainstorm puts 2 cards on TOP of library (not GY), Scroll Rack swaps hand/top, Sylvan Library enforces life/put-back, Bident sets must_attack_eot', () => {
-    const state = makePodGame();
+  it('Brainstorm, Scroll Rack, and Sylvan Library resolve RESOLVE_CHOICE onto TOP of library (not GY), and Bident is honest partial', () => {
+    let state = makePodGame();
     const allIds = Object.keys(state.cards);
 
-    // Brainstorm opens mulligan_bottom choice with choice_brainstorm_top_ prefix (puts on top, never discards!)
+    // 1. Brainstorm opens choice_brainstorm_top_ and RESOLVE_CHOICE puts 2 cards on TOP of library (never GY!)
+    const gyBeforeBS = state.zones.graveyards.p1.length;
     runScript(state, 'brainstorm_effect', { controllerId: 'p1', cardName: 'Brainstorm' });
     expect(state.pendingChoice?.kind).toBe('mulligan_bottom');
     expect(state.pendingChoice?.id).toContain('choice_brainstorm_top_');
-    state.pendingChoice = null;
+    const bsPicks = state.pendingChoice!.candidateInstanceIds!.slice(0, 2);
+    state = mustApply(state, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: state.pendingChoice!.id,
+      selectedIds: bsPicks,
+    });
+    expect(state.pendingChoice).toBeNull();
+    expect(state.zones.graveyards.p1.length).toBe(gyBeforeBS);
+    expect(state.zones.libraries.p1.slice(0, 2)).toEqual(expect.arrayContaining(bsPicks));
+    assertCardConservationInvariants(state, allIds);
 
-    // Scroll Rack swaps cards cleanly preserving card conservation
+    // 2. Scroll Rack swaps hand/top and resolves its own fresh pendingChoice cleanly onto TOP of library!
     runScript(state, 'scroll_rack_effect', { controllerId: 'p1', cardName: 'Scroll Rack' });
+    expect(state.pendingChoice?.id).toContain('choice_brainstorm_top_');
+    const srNeed = state.pendingChoice!.minSelections;
+    const srPicks = state.pendingChoice!.candidateInstanceIds!.slice(0, srNeed);
+    state = mustApply(state, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: state.pendingChoice!.id,
+      selectedIds: srPicks,
+    });
+    expect(state.pendingChoice).toBeNull();
+    expect(state.zones.libraries.p1.slice(0, srNeed)).toEqual(expect.arrayContaining(srPicks));
     assertCardConservationInvariants(state, allIds);
 
-    // Sylvan Library draws 2 extra and costs life / puts back cleanly
-    const lifeBeforeSL = state.players[0].life;
+    // 3. Sylvan Library creates its OWN fresh pendingChoice (NOT masked by stale choice!) and puts 2 cards on TOP!
+    const handBeforeSL = state.zones.hands.p1.length;
     runScript(state, 'sylvan_library_draw', { controllerId: 'p1', cardName: 'Sylvan Library' });
-    expect(state.players[0].life).toBeLessThanOrEqual(lifeBeforeSL);
+    expect(state.zones.hands.p1.length).toBe(handBeforeSL + 2);
+    expect(state.pendingChoice?.cardName).toBe('Sylvan Library');
+    expect(state.pendingChoice?.id).toContain('choice_brainstorm_top_');
+    const slPicks = state.pendingChoice!.candidateInstanceIds!.slice(0, 2);
+    state = mustApply(state, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: state.pendingChoice!.id,
+      selectedIds: slPicks,
+    });
+    expect(state.pendingChoice).toBeNull();
+    expect(state.zones.hands.p1.length).toBe(handBeforeSL);
+    expect(state.zones.libraries.p1.slice(0, 2)).toEqual(expect.arrayContaining(slPicks));
     assertCardConservationInvariants(state, allIds);
 
-    // Bident of Thassa marks opponent creatures must_attack_eot
-    const bobBear = putOnBattlefield(state, 'p2', 'Grizzly Bears');
-    runScript(state, 'commander_effect:bident_force_attack', { controllerId: 'p1', cardName: 'Bident of Thassa' });
-    expect(getInternalTagValue(state.cards[bobBear], 'must_attack_eot')).toBe(String(state.turnNumber));
+    // 4. Bident of Thassa: combat-damage draw trigger is 'scripted', force-attack clause is honest 'manual' (no unread dead tag!)
+    const bidentEffs = getTop500StapleEffects(makeCard({ name: 'Bident of Thassa', typeLine: 'Legendary Enchantment Artifact' }))!;
+    expect(bidentEffs[0].tier).toBe('scripted');
+    expect(bidentEffs[0].trigger).toBe('deals_combat_damage_to_player');
+    expect(bidentEffs[1].tier).toBe('manual');
+    expect(bidentEffs[1].timing).toBe('static');
   });
 });
 
@@ -1414,5 +1461,432 @@ describe('4. Dynamic Runtime & Top-2000 Staple Fixes', () => {
       effects: [etaliEffs[2]],
     });
     expect(sEtali.players[1].poison).toBe(7); // Transformed back face!
+  });
+});
+
+// ============================================================================
+// 5. VERIFIER AUDIT REGRESSION SUITE (#185 / #187 / #188 / #190)
+// ============================================================================
+describe('5. Verifier Audit Regressions (#185/#187/#188/#190)', () => {
+  it('City of Brass deals exactly 1 pain damage on mana tap (never 2) and Forest tap deals 0', () => {
+    const cityCard = makeCard({
+      name: 'City of Brass',
+      typeLine: 'Land',
+      oracleText: 'Whenever City of Brass becomes tapped, it deals 1 damage to you.\n{T}: Add one mana of any color.',
+    });
+    const cityEffs = getExtraScriptedStapleEffects(cityCard)!;
+    expect(cityEffs[0].timing).toBe('mana_ability');
+    expect(cityEffs[1].tier).toBe('manual');
+    expect(cityEffs.some((e) => e.trigger === 'tap_for_mana')).toBe(false);
+
+    let state = makePodGame([cityCard]);
+    const cityId = putOnBattlefield(state, 'p1', 'City of Brass');
+    const forestId = putOnBattlefield(state, 'p1', 'Forest');
+    const lifeBefore = state.players[0].life;
+
+    state = mustApply(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: cityId, color: 'U' });
+    expect(state.players[0].life).toBe(lifeBefore - 1); // Exactly 1 damage, NOT 2!
+
+    state = mustApply(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: forestId });
+    expect(state.players[0].life).toBe(lifeBefore - 1); // Forest tap deals 0!
+  });
+
+  it('Shadowspear & Arcane Lighthouse strip non-destructively for current turn only and restore on turnNumber + 1', () => {
+    const tyrant = makeCard({
+      name: 'Carnage Tyrant',
+      typeLine: 'Creature — Dinosaur',
+      power: '7',
+      toughness: '6',
+      keywords: ['Hexproof', 'Indestructible', 'Shroud'],
+      oracleText: 'Hexproof, Indestructible, Shroud',
+    });
+    const state = makePodGame([], [tyrant]);
+    const tyrantId = putOnBattlefield(state, 'p2', 'Carnage Tyrant');
+    const bobSol = putOnBattlefield(state, 'p2', 'Sol Ring');
+    state.cards[tyrantId].grantedKeywords.push('Hexproof', 'Indestructible');
+    state.cards[tyrantId].counters['hexproof'] = 1;
+    state.cards[tyrantId].counters['indestructible'] = 1;
+    state.cards[tyrantId].counters['shroud'] = 1;
+    state.cards[bobSol].counters['hexproof'] = 1;
+    state.cards[bobSol].counters['indestructible'] = 1;
+
+    // 1. Arcane Lighthouse strips ONLY Hexproof & Shroud from opponent CREATURES (leaves Indestructible & noncreature Sol Ring untouched!)
+    const alEffs = getTop2000StapleEffects(makeCard({ name: 'Arcane Lighthouse', typeLine: 'Land' }))!;
+    expect(JSON.stringify(alEffs)).toContain('commander_effect:arcane_lighthouse_strip');
+    runScript(state, 'commander_effect:arcane_lighthouse_strip', { controllerId: 'p1', cardName: 'Arcane Lighthouse' });
+
+    expect(state.cards[tyrantId].card.keywords).toEqual(['Hexproof', 'Indestructible', 'Shroud']); // NEVER mutated!
+    expect(state.cards[tyrantId].grantedKeywords).toEqual(['Hexproof', 'Indestructible']); // NEVER mutated!
+    const alKws = evaluateDynamicStaticKeywords(state, tyrantId).map((k) => k.toLowerCase());
+    expect(alKws).not.toContain('hexproof');
+    expect(alKws).not.toContain('shroud');
+    expect(alKws).toContain('indestructible'); // Arcane Lighthouse must NOT strip Indestructible!
+    expect(getInternalTagValue(state.cards[bobSol], 'arcane_lighthouse_stripped_turn')).toBeNull(); // Noncreature untouched!
+
+    // Advance turn -> Arcane Lighthouse strip expires cleanly, keywords restored intact!
+    state.turnNumber += 1;
+    const alRestored = evaluateDynamicStaticKeywords(state, tyrantId).map((k) => k.toLowerCase());
+    expect(alRestored).toContain('hexproof');
+    expect(alRestored).toContain('shroud');
+    expect(alRestored).toContain('indestructible');
+
+    // 2. Shadowspear strips Hexproof & Indestructible from ALL opponent permanents (including Sol Ring!), leaves Shroud, restores on turn + 1!
+    runScript(state, 'commander_effect:shadowspear_strip', { controllerId: 'p1', cardName: 'Shadowspear' });
+    expect(state.cards[tyrantId].card.keywords).toEqual(['Hexproof', 'Indestructible', 'Shroud']); // NEVER mutated!
+    expect(state.cards[tyrantId].grantedKeywords).toEqual(['Hexproof', 'Indestructible']); // NEVER mutated!
+    const ssCreatureKws = evaluateDynamicStaticKeywords(state, tyrantId).map((k) => k.toLowerCase());
+    expect(ssCreatureKws).not.toContain('hexproof');
+    expect(ssCreatureKws).not.toContain('indestructible');
+    expect(ssCreatureKws).toContain('shroud');
+    const ssArtifactKws = evaluateDynamicStaticKeywords(state, bobSol).map((k) => k.toLowerCase());
+    expect(ssArtifactKws).not.toContain('hexproof');
+    expect(ssArtifactKws).not.toContain('indestructible');
+
+    state.turnNumber += 1;
+    const ssRestored = evaluateDynamicStaticKeywords(state, tyrantId).map((k) => k.toLowerCase());
+    expect(ssRestored).toContain('hexproof');
+    expect(ssRestored).toContain('indestructible');
+    const ssArtRestored = evaluateDynamicStaticKeywords(state, bobSol).map((k) => k.toLowerCase());
+    expect(ssArtRestored).toContain('hexproof');
+    expect(ssArtRestored).toContain('indestructible');
+  });
+
+  it('Rosie Cotton of South Lane NEVER puts a +1/+1 counter on herself (only another own creature)', () => {
+    const rosie = makeCard({ name: 'Rosie Cotton of South Lane', typeLine: 'Legendary Creature — Halfling Peasant', power: '1', toughness: '1' });
+    const state = makePodGame([rosie]);
+    const rosieId = putOnBattlefield(state, 'p1', 'Rosie Cotton of South Lane');
+    const rosieEffs = getCommandersTop1000Effects(rosie)!;
+    expect(JSON.stringify(rosieEffs[1])).toContain('v4:counters:other_own_creature:+1/+1:1');
+
+    // Sole creature -> untargeted Rosie trigger puts 0 counters on Rosie!
+    runScript(state, 'v4:counters:other_own_creature:+1/+1:1', { sourceInstanceId: rosieId, cardName: rosie.name });
+    expect(state.cards[rosieId].counters['+1/+1'] ?? 0).toBe(0);
+
+    // With another own creature -> puts +1/+1 counter on the Bear, NOT Rosie!
+    const bearId = putOnBattlefield(state, 'p1', 'Grizzly Bears');
+    runScript(state, 'v4:counters:other_own_creature:+1/+1:1', { sourceInstanceId: rosieId, cardName: rosie.name });
+    expect(state.cards[rosieId].counters['+1/+1'] ?? 0).toBe(0);
+    expect(state.cards[bearId].counters['+1/+1']).toBe(1);
+  });
+
+  it('Ivy, Gleeful Spellthief copies an Aura spell into a real token Aura attached to Ivy on resolution', () => {
+    const ivy = makeCard({ name: 'Ivy, Gleeful Spellthief', typeLine: 'Legendary Creature — Faerie Wizard', power: '2', toughness: '1' });
+    const rancor = makeCard({
+      name: 'Rancor',
+      typeLine: 'Enchantment — Aura',
+      manaCost: '{G}',
+      cmc: 1,
+      colors: ['G'],
+      oracleText: 'Enchant creature\nEnchanted creature gets +2/+0 and has trample.',
+    });
+    const state = makePodGame([ivy], [rancor]);
+    const ivyId = putOnBattlefield(state, 'p1', 'Ivy, Gleeful Spellthief');
+    const bobBear = putOnBattlefield(state, 'p2', 'Grizzly Bears');
+    const rancorId = findCard(state, 'p2', 'Rancor');
+    moveCardToZone(state, rancorId, 'stack');
+
+    state.stack.push({
+      id: 'stk_rancor',
+      kind: 'spell',
+      sourceInstanceId: rancorId,
+      controllerId: 'p2',
+      cardName: 'Rancor',
+      card: rancor,
+      targets: [{ type: 'card', instanceId: bobBear }],
+      automationTier: 'scripted',
+      createdAtTurn: state.turnNumber,
+    });
+
+    runScript(state, 'v4:ivy_copy_spell', { controllerId: 'p1', sourceInstanceId: ivyId, cardName: ivy.name });
+    expect(state.stack.length).toBe(2);
+    const copyStackItem = state.stack[1];
+    expect(state.cards[copyStackItem.sourceInstanceId]).toBeDefined();
+    expect(state.cards[copyStackItem.sourceInstanceId].isToken).toBe(true);
+
+    // Resolve top of stack (Ivy's copy of Rancor) -> token Aura enters battlefield attached to Ivy!
+    resolveTopOfStack(state);
+    const tokenAura = state.cards[copyStackItem.sourceInstanceId];
+    expect(tokenAura.zone).toBe('battlefield');
+    expect(tokenAura.isToken).toBe(true);
+    expect(tokenAura.attachedTo).toBe(ivyId);
+    expect(getEffectivePowerToughness(state, ivyId)!.power).toBe(4); // 2 + 2 from token Rancor!
+  });
+
+  it('Terror of the Peaks honors stackItem.xValue LKI power (deals 6 to opponent 1/1 instead of 1)', () => {
+    const elf = makeCard({ name: 'Elvish Mystic', typeLine: 'Creature — Elf Druid', power: '1', toughness: '1' });
+    const state = makePodGame([], [elf]);
+    const bobElf = putOnBattlefield(state, 'p2', 'Elvish Mystic');
+
+    runScript(state, 'v4:damage:target_any:target_power', {
+      controllerId: 'p1',
+      cardName: 'Terror of the Peaks',
+      xValue: 6,
+      targets: [{ type: 'card', instanceId: bobElf }],
+    });
+    expect(state.cards[bobElf].damageMarked).toBe(6);
+  });
+
+  it('Sakashima the Impostor copies non-destructively (never mutates card) and reverts to 3/1 when leaving battlefield', () => {
+    const sakashima = makeCard({
+      name: 'Sakashima the Impostor',
+      typeLine: 'Legendary Creature — Human Rogue',
+      power: '3',
+      toughness: '1',
+      colors: ['U'],
+      keywords: [],
+    });
+    const dragon = makeCard({
+      name: 'Shivan Dragon',
+      typeLine: 'Creature — Dragon',
+      power: '5',
+      toughness: '5',
+      colors: ['R'],
+      keywords: ['Flying', 'Trample'],
+    });
+    const state = makePodGame([sakashima, dragon]);
+    const sakaId = putOnBattlefield(state, 'p1', 'Sakashima the Impostor');
+    const dragonId = putOnBattlefield(state, 'p1', 'Shivan Dragon');
+
+    runScript(state, 'v4:sakashima_clone', {
+      controllerId: 'p1',
+      sourceInstanceId: sakaId,
+      cardName: sakashima.name,
+      targets: [{ type: 'card', instanceId: dragonId }],
+    });
+    // Effective stats reflect 5/5 Flying Trample while printed CardData remains 3/1!
+    expect(state.cards[sakaId].card.power).toBe('3');
+    expect(state.cards[sakaId].card.toughness).toBe('1');
+    expect(state.cards[sakaId].card.keywords).toEqual([]);
+    expect(getEffectivePowerToughness(state, sakaId)).toMatchObject({ power: 5, toughness: 5 });
+    expect(getEffectiveKeywords(state, sakaId)).toEqual(expect.arrayContaining(['Flying', 'Trample']));
+
+    // Bounce Sakashima to hand and re-enter -> CR 400.7 resets copy cleanly to 3/1 with no Flying/Trample!
+    moveCardToZone(state, sakaId, 'hand');
+    moveCardToZone(state, sakaId, 'battlefield', { toOwnerId: 'p1' });
+    expect(getEffectivePowerToughness(state, sakaId)).toMatchObject({ power: 3, toughness: 1 });
+    expect(getEffectiveKeywords(state, sakaId)).not.toContain('Flying');
+    expect(getEffectiveKeywords(state, sakaId)).not.toContain('Trample');
+  });
+
+  it('Zinnia does NOT eat {2} mana on noncreature spells; face-down Omniscience does NOT make hand free', () => {
+    const zinnia = makeCard({ name: "Zinnia, Valley's Voice", typeLine: 'Legendary Creature — Bird Bard', power: '1', toughness: '3' });
+    const omni = makeCard({ name: 'Omniscience', typeLine: 'Enchantment', manaCost: '{7}{U}{U}{U}', cmc: 10 });
+    const state = makePodGame([zinnia, omni]);
+
+    const zEffs = getCommandersTop2000Effects(zinnia)!;
+    expect(zEffs[1].description.toLowerCase()).toContain('whenever you cast a creature spell');
+
+    const zinniaId = putOnBattlefield(state, 'p1', "Zinnia, Valley's Voice");
+    const solId = findCard(state, 'p1', 'Sol Ring');
+    state.stack.push({
+      id: 'stk_sol',
+      kind: 'spell',
+      sourceInstanceId: solId,
+      controllerId: 'p1',
+      cardName: 'Sol Ring',
+      card: CARDS.solRing,
+      targets: [],
+      automationTier: 'scripted',
+      createdAtTurn: state.turnNumber,
+    });
+    state.players[0].manaPool.C = 2;
+    const bfBefore = state.zones.battlefield.length;
+    runScript(state, 'optional_do:pay_{2}->v4:zinnia_offspring', { sourceInstanceId: zinniaId, cardName: zinnia.name });
+    expect(state.players[0].manaPool.C).toBe(2); // Noncreature Sol Ring MUST NOT eat {2}!
+    expect(state.zones.battlefield.length).toBe(bfBefore);
+
+    // Face-down Omniscience must NOT grant free hand casting
+    const omniId = putOnBattlefield(state, 'p1', 'Omniscience');
+    state.cards[omniId].faceDown = true;
+    const handCardId = state.zones.hands.p1[0];
+    expect(isFreeWithCommander(state, state.players[0], state.cards[handCardId])).toBe(false);
+    state.cards[omniId].faceDown = false;
+    expect(isFreeWithCommander(state, state.players[0], state.cards[handCardId])).toBe(true);
+  });
+
+  it('Urza Construct & Living Weapon apply oracleText/attachment BEFORE firing ETB triggers', () => {
+    const nettlecyst = makeCard({ name: 'Nettlecyst', typeLine: 'Artifact — Equipment' });
+    const state = makePodGame([nettlecyst]);
+    putOnBattlefield(state, 'p1', 'Sol Ring');
+    const netId = putOnBattlefield(state, 'p1', 'Nettlecyst');
+
+    let observedConstructPowerAtEtb = -1;
+    let observedGermPowerAtEtb = -1;
+    let observedNetAttachedAtEtb: string | undefined;
+
+    const spyCb = {
+      drawCards: drawCardsForPlayer,
+      fireTrigger: (
+        st: GameState,
+        cond: 'etb' | 'dies' | 'landfall' | 'gain_life',
+        ctx: { sourceInstanceId?: string; actorPlayerId?: string },
+        evs: string[]
+      ) => {
+        if (cond === 'etb' && ctx.sourceInstanceId) {
+          const inst = st.cards[ctx.sourceInstanceId];
+          if (inst?.card.name === 'Construct') {
+            observedConstructPowerAtEtb = getEffectivePowerToughness(st, ctx.sourceInstanceId)?.power ?? -1;
+          }
+          if (inst?.card.name === 'Phyrexian Germ') {
+            observedNetAttachedAtEtb = st.cards[netId].attachedTo;
+            observedGermPowerAtEtb = getEffectivePowerToughness(st, ctx.sourceInstanceId)?.power ?? -1;
+          }
+        }
+        fireTriggers(st, cond, ctx, evs);
+      },
+    };
+
+    const events: string[] = [];
+    const baseItem: StackItem = {
+      id: 'pre_etb_probe',
+      kind: 'triggered_ability',
+      sourceInstanceId: netId,
+      controllerId: 'p1',
+      cardName: 'Urza',
+      targets: [],
+      automationTier: 'scripted',
+      createdAtTurn: state.turnNumber,
+    };
+    executeDynamicScriptedHandler(state, 'v4:tokens:Construct_Artifacts:0/0:C:1', baseItem, events, spyCb);
+    // Sol Ring + Nettlecyst + Construct itself = 3 artifacts -> power 3 AT ETB time!
+    expect(observedConstructPowerAtEtb).toBe(3);
+
+    executeDynamicScriptedHandler(state, 'v4:living_weapon', { ...baseItem, cardName: 'Nettlecyst' }, events, spyCb);
+    expect(observedNetAttachedAtEtb).toBeDefined();
+    expect(observedGermPowerAtEtb).toBeGreaterThanOrEqual(3); // Attached BEFORE ETB fires!
+  });
+
+  it('Sacrifice and discard runtime handlers emit real sacrifice/discard triggers + Smuggler Share reads draws_t tag', () => {
+    const state = makePodGame();
+    const emitted: Array<{ cond: string; actor?: string }> = [];
+    const spyCb = {
+      drawCards: drawCardsForPlayer,
+      fireTrigger: (
+        st: GameState,
+        cond: 'etb' | 'dies' | 'landfall' | 'gain_life',
+        ctx: { sourceInstanceId?: string; actorPlayerId?: string },
+        evs: string[]
+      ) => {
+        emitted.push({ cond: String(cond), actor: ctx.actorPlayerId });
+        fireTriggers(st, cond, ctx, evs);
+      },
+    };
+    const mkItem = (sourceInstanceId = '', cardName = 'Test'): StackItem => ({
+      id: `spy_${emitted.length}`,
+      kind: 'activated_ability',
+      sourceInstanceId,
+      controllerId: 'p1',
+      cardName,
+      targets: [],
+      automationTier: 'scripted',
+      createdAtTurn: state.turnNumber,
+    });
+    const events: string[] = [];
+
+    // Sacrifice handlers in runtimeHandlers & dynamicRuntime
+    putOnBattlefield(state, 'p1', 'Grizzly Bears');
+    executeExtendedScriptedHandler(state, 'sac_artifact_or_creature_draw_treasure:2', mkItem('', 'Deadly Dispute'), events, spyCb);
+    expect(emitted.some((e) => e.cond === 'sacrifice' && e.actor === 'p1')).toBe(true);
+
+    emitted.length = 0;
+    putOnBattlefield(state, 'p1', 'Grizzly Bears');
+    executeDynamicScriptedHandler(state, 'v4:disciple_of_bolas', mkItem('', 'Disciple of Bolas'), events, spyCb);
+    expect(emitted.some((e) => e.cond === 'sacrifice' && e.actor === 'p1')).toBe(true);
+
+    emitted.length = 0;
+    putOnBattlefield(state, 'p1', 'Grizzly Bears');
+    executeDynamicScriptedHandler(state, 'optional_do:sacrifice_creature->v4:draw:self:1', mkItem('', 'OptSac'), events, spyCb);
+    expect(emitted.some((e) => e.cond === 'sacrifice' && e.actor === 'p1')).toBe(true);
+
+    // Discard handlers in runtimeHandlers & dynamicRuntime
+    emitted.length = 0;
+    executeExtendedScriptedHandler(state, 'commander_effect:baral_loot', mkItem('', 'Baral'), events, spyCb);
+    expect(emitted.some((e) => e.cond === 'discard' && e.actor === 'p1')).toBe(true);
+
+    emitted.length = 0;
+    executeDynamicScriptedHandler(state, 'v4:dark_deal', mkItem('', 'Dark Deal'), events, spyCb);
+    expect(emitted.some((e) => e.cond === 'discard' && e.actor === 'p1')).toBe(true);
+
+    emitted.length = 0;
+    executeDynamicScriptedHandler(state, 'v4:rankle_combat', { ...mkItem('', 'Rankle'), chosenModes: [0] }, events, spyCb);
+    expect(emitted.some((e) => e.cond === 'discard')).toBe(true);
+
+    // Smuggler's Share reads `draws_t${turnNumber}` anchor tag even when state.log has zero draw lines!
+    state.log = [];
+    const p2Anchor = state.cards[state.players[1].commanders[0]];
+    setInternalTag(p2Anchor, `draws_t${state.turnNumber}`, '2');
+    const handBeforeSS = state.zones.hands.p1.length;
+    runScript(state, 'commander_effect:smugglers_share', { controllerId: 'p1', cardName: "Smuggler's Share" });
+    expect(state.zones.hands.p1.length).toBe(handBeforeSS + 1);
+  });
+
+  it("Phase triggers match real phases, Tymna uses exact actorPlayerId, and Artist's/Innkeeper's Talent have zero no-op v4:static actEffs", () => {
+    // 1. Phase trigger verification
+    expect(getCommandersTop1000Effects(makeCard({ name: 'Tymna the Weaver' }))![0].trigger).toBe('postcombat_main');
+    expect(getCommandersTop1000Effects(makeCard({ name: 'Sorin of House Markov // Sorin, Ravenous Neonate' }))![1].trigger).toBe('postcombat_main');
+    expect(getCommandersTop1000Effects(makeCard({ name: 'Omnath, Locus of All' }))![1].trigger).toBe('precombat_main');
+    expect(getTop500StapleEffects(makeCard({ name: 'Black Market Connections' }))![0].trigger).toBe('precombat_main');
+    expect(getTop500StapleEffects(makeCard({ name: 'Ripples of Undeath' }))![0].trigger).toBe('precombat_main');
+    expect(getTop2000StapleEffects(makeCard({ name: 'Rites of Flourishing' }))![0].trigger).toBe('draw_step');
+    expect(getCommandersTop2000Effects(makeCard({ name: 'Sam, Loyal Attendant' }))![1].trigger).toBe('beginning_of_combat');
+    expect(getCommandersTop2000Effects(makeCard({ name: 'Iroh, Tea Master' }))![1].trigger).toBe('beginning_of_combat');
+    expect(getCommandersTop2000Effects(makeCard({ name: 'Rootha, Mastering the Moment' }))![0].trigger).toBe('beginning_of_combat');
+    expect(getCommandersTop2000Effects(makeCard({ name: 'The Dalek Emperor' }))![1].trigger).toBe('beginning_of_combat');
+
+    // 2. Tymna uses exact actorPlayerId (creature name containing short player name 'Al' must NOT false-hit!)
+    const state = makePodGame();
+    state.players[1].name = 'Al';
+    state.players[2].name = 'Charlie';
+    state.log.push({
+      id: 'dmg_test_1',
+      turn: state.turnNumber,
+      phase: 'combat',
+      step: 'combat_damage',
+      timestamp: '2026-01-01T00:00:00.000Z',
+      category: 'damage',
+      actorPlayerId: 'p3',
+      message: 'Alabaster Host deals 3 combat damage to Charlie (life: 37).',
+    });
+    const handBeforeTymna = state.zones.hands.p1.length;
+    const lifeBeforeTymna = state.players[0].life;
+    runScript(state, 'v4:tymma_draw', { controllerId: 'p1', cardName: 'Tymna the Weaver' });
+    expect(state.zones.hands.p1.length).toBe(handBeforeTymna + 1); // ONLY p3 (NOT false-hit on 'Al' in 'Alabaster'!)
+    expect(state.players[0].life).toBe(lifeBeforeTymna - 1);
+
+    // 3. Innkeeper's Talent L2 is honest manual; Artist's Talent L2 actually gates cost reduction on class_level >= 2!
+    const innkeeperEffs = getTop2000StapleEffects(makeCard({ name: "Innkeeper's Talent", typeLine: 'Enchantment — Class' }))!;
+    expect(innkeeperEffs[1].tier).toBe('manual');
+
+    const artistCard = makeCard({ name: "Artist's Talent", typeLine: 'Enchantment — Class' });
+    const optCard = makeCard({ name: 'Opt', typeLine: 'Instant', manaCost: '{U}', cmc: 1, colors: ['U'] });
+    const sArtist = makePodGame([artistCard, optCard]);
+    const artistId = putOnBattlefield(sArtist, 'p1', "Artist's Talent");
+    const optId = findCard(sArtist, 'p1', 'Opt');
+    const bearId = findCard(sArtist, 'p1', 'Grizzly Bears');
+    expect(evaluateDynamicCostReduction(sArtist, sArtist.players[0], sArtist.cards[optId])).toBe(0); // Level 1 -> 0!
+    runScript(sArtist, 'v4:class_level_up:2', { controllerId: 'p1', sourceInstanceId: artistId, cardName: "Artist's Talent" });
+    expect(evaluateDynamicCostReduction(sArtist, sArtist.players[0], sArtist.cards[optId])).toBe(1); // Level 2 -> {1} less!
+    expect(evaluateDynamicCostReduction(sArtist, sArtist.players[0], sArtist.cards[bearId])).toBe(0); // Creature unaffected!
+
+    // 4. Global invariant: ZERO activated/triggered effects across ALL 6 registries execute v4:static:* no-ops!
+    const allLookups = [
+      ...getScriptedStapleNames().map((n) => getScriptedStapleEffects(makeCard({ name: n })) ?? []),
+      ...EXTRA_SCRIPTED_STAPLE_NAMES.map((n) => getExtraScriptedStapleEffects(makeCard({ name: n })) ?? []),
+      ...TOP500_STAPLE_NAMES.map((n) => getTop500StapleEffects(makeCard({ name: n })) ?? []),
+      ...TOP2000_STAPLE_NAMES.map((n) => getTop2000StapleEffects(makeCard({ name: n })) ?? []),
+      ...COMMANDERS_TOP1000_NAMES.map((n) => getCommandersTop1000Effects(makeCard({ name: n })) ?? []),
+      ...COMMANDERS_TOP2000_NAMES.map((n) => getCommandersTop2000Effects(makeCard({ name: n })) ?? []),
+    ];
+    for (const effs of allLookups) {
+      for (const eff of effs) {
+        if (eff.timing === 'activated' || eff.timing === 'triggered') {
+          for (const act of eff.actions) {
+            if (act.type === 'scripted_handler') {
+              expect(act.scriptId.startsWith('v4:static:'), `No-op v4:static on ${eff.id}`).toBe(false);
+            }
+          }
+        }
+      }
+    }
   });
 });

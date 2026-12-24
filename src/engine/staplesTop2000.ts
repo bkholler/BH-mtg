@@ -515,7 +515,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Arcane Lighthouse',
     () => [
       manaEff('t2k_arcane_lighthouse_c', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
-      actEff('t2k_arcane_lighthouse_strip', { mana: '{1}', tap: true }, [sh('commander_effect:shadowspear_strip')], '{1}, {T}: Opponents creatures lose hexproof and shroud until end of turn.'),
+      actEff('t2k_arcane_lighthouse_strip', { mana: '{1}', tap: true }, [sh('commander_effect:arcane_lighthouse_strip')], '{1}, {T}: Opponents creatures lose hexproof and shroud until end of turn.'),
     ],
   ],
   [
@@ -2684,7 +2684,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     "Innkeeper's Talent",
     () => [
       trigEff('t2k_innkeepers_talent_l1', 'beginning_of_combat', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }], 'At the beginning of combat on your turn, put a +1/+1 counter on target creature you control.'),
-      actEff('t2k_innkeepers_talent_l2', { mana: '{G}' }, [sh('v4:static:anthem_kw:own_creatures:Ward')], '{G}: Level 2 — Permanents with counters have ward {1}.'),
+      manualStaticEff('t2k_innkeepers_talent_l2', '{G}: Level 2 — Permanents you control with counters on them have ward {1}.'),
       manualStaticEff('t2k_innkeepers_talent_l3', '{3}{G}: Level 3 — Double all counters you place on permanents or players.'),
     ],
   ],
@@ -3052,14 +3052,15 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     "Artist's Talent",
     () => [
       trigEff('t2k_artists_talent_l1', 'cast_spell', [sh('v4:multi:v4:discard:self:1;;v4:draw:self:1')], 'Level 1 — Whenever you cast a noncreature spell, rummage 1.'),
-      actEff('t2k_artists_talent_l2', { mana: '{2}{R}' }, [sh('v4:static:cost_reduce:noncreature:1')], '{2}{R}: Level 2 — Noncreature spells you cast cost {1} less.'),
+      actEff('t2k_artists_talent_l2', { mana: '{2}{R}' }, [sh('v4:class_level_up:2')], '{2}{R}: Level 2 — Noncreature spells you cast cost {1} less to cast.'),
+      staticEff('t2k_artists_talent_l2_reduce', [sh('v4:static:cost_reduce:noncreature_if_level2:1')], 'Level 2 — Noncreature spells you cast cost {1} less to cast.'),
       manualStaticEff('t2k_artists_talent_l3', '{2}{R}: Level 3 — Noncombat damage you deal to opponents/permanents deals +2.'),
     ],
   ],
   [
     'Rites of Flourishing',
     () => [
-      trigEff('t2k_rites_flourishing_draw', 'upkeep', [{ type: 'draw', amount: 1, target: 'each_player' }], "At each player's draw step, draw an additional card."),
+      trigEff('t2k_rites_flourishing_draw', 'draw_step', [sh('v4:draw:active_player:1')], "At the beginning of each player's draw step, that player draws an additional card."),
       staticEff('t2k_rites_flourishing_land', [{ type: 'extra_land_drop', amount: 1 }], 'Each player may play an additional land each turn.'),
     ],
   ],
@@ -3151,7 +3152,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     () => [
       trigEff('t2k_profts_memory_etb', 'etb', [{ type: 'draw', amount: 1, target: 'self' }], "When Proft's Eidetic Memory enters, draw a card."),
       staticEff('t2k_profts_memory_hand', [sh('v4:static:ability:no_max_hand')], 'You have no maximum hand size.'),
-      trigEff('t2k_profts_memory_combat', 'attacks', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }], 'At beginning of combat, put +1/+1 counters equal to extra cards drawn this turn.'),
+      trigEff('t2k_profts_memory_combat', 'beginning_of_combat', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }], 'At beginning of combat, put +1/+1 counters equal to extra cards drawn this turn.'),
     ],
   ],
   [
@@ -3474,7 +3475,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Loyal Apprentice',
-    () => [trigEff('t2k_loyal_apprentice_combat', 'attacks', [sh('v4:cond:control_commander:v4:tokens:Thopter:1/1:C:1:Flying+Haste')], 'Haste. Lieutenant — At beginning of combat, if you control your commander, create a 1/1 flying haste Thopter.')],
+    () => [trigEff('t2k_loyal_apprentice_combat', 'beginning_of_combat', [sh('v4:cond:control_commander:v4:tokens:Thopter:1/1:C:1:Flying+Haste')], 'Haste. Lieutenant — At beginning of combat, if you control your commander, create a 1/1 flying haste Thopter.')],
   ],
   [
     'Steel Overseer',
@@ -3935,7 +3936,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Ouroboroid',
-    () => [trigEff('t2k_ouroboroid_combat', 'attacks', [sh('v4:counters:own_creatures:+1/+1:self_power')], 'At beginning of combat on your turn, put X +1/+1 counters on each creature you control (X = power).')],
+    () => [trigEff('t2k_ouroboroid_combat', 'beginning_of_combat', [sh('v4:counters:own_creatures:+1/+1:self_power')], 'At beginning of combat on your turn, put X +1/+1 counters on each creature you control (X = power).')],
   ],
   [
     'Abzan Falconer',
@@ -4385,7 +4386,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Legion Warboss',
     () => [
-      trigEff('t2k_legion_warboss_combat', 'attacks', [{ type: 'create_token', count: 1, name: 'Goblin', power: 1, toughness: 1, colors: ['R'], typeLine: 'Token Creature — Goblin', keywords: ['Haste'] }, { type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }], 'Mentor. At beginning of combat, create a 1/1 red Goblin token with haste.'),
+      trigEff('t2k_legion_warboss_combat', 'beginning_of_combat', [{ type: 'create_token', count: 1, name: 'Goblin', power: 1, toughness: 1, colors: ['R'], typeLine: 'Token Creature — Goblin', keywords: ['Haste'] }, { type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }], 'Mentor. At beginning of combat, create a 1/1 red Goblin token with haste.'),
     ],
   ],
   [
@@ -4521,7 +4522,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Hulking Raptor',
-    () => [trigEff('t2k_hulking_raptor_main', 'upkeep', [{ type: 'add_mana', colors: ['G'], amount: 2 }], 'Ward {2}. At the beginning of your first main phase, add {G}{G}.')],
+    () => [trigEff('t2k_hulking_raptor_main', 'precombat_main', [{ type: 'add_mana', colors: ['G'], amount: 2 }], 'Ward {2}. At the beginning of your first main phase, add {G}{G}.')],
   ],
   [
     'Hellkite Courser',

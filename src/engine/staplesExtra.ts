@@ -179,11 +179,9 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
         [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }],
         '{T}: Add one mana of any color.'
       ),
-      trigEff(
+      manualStaticEff(
         'city_of_brass_tapped_damage',
-        'tap_for_mana',
-        [{ type: 'lose_life', amount: 1, target: 'self' }],
-        'Whenever City of Brass becomes tapped, it deals 1 damage to you.'
+        'Whenever City of Brass becomes tapped (non-mana tap; tapping for mana deals 1 damage automatically via mana.ts), it deals 1 damage to you.'
       ),
     ],
   },

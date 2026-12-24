@@ -6,6 +6,7 @@ import type {
   PlayerState,
   StackItem,
   TargetRef,
+  TriggerCondition,
 } from '@/types';
 import {
   createTokenCardInstance,
@@ -56,6 +57,27 @@ import {
 // ============================================================================
 
 export type DynamicRuntimeCallbacks = ExtendedRuntimeCallbacks;
+
+/**
+ * Safely emit any `TriggerCondition` (including `'sacrifice'` and `'discard'`) while keeping
+ * `DynamicRuntimeCallbacks['fireTrigger']` structurally compatible with `effects.ts`.
+ */
+function emitTrigger(
+  cb: DynamicRuntimeCallbacks,
+  state: GameState,
+  condition: TriggerCondition,
+  context: { sourceInstanceId?: string; actorPlayerId?: string },
+  events: string[]
+): void {
+  (
+    cb.fireTrigger as (
+      st: GameState,
+      cond: TriggerCondition,
+      ctx: { sourceInstanceId?: string; actorPlayerId?: string },
+      evs: string[]
+    ) => void
+  )(state, condition, context, events);
+}
 
 export type DynamicRequiredTargetKind =
   | 'creature'
@@ -469,6 +491,7 @@ const VALID_V4_COMMANDS = new Set<string>([
   'for_mirrodin',
   'caretakers_talent_l2',
   'caretakers_talent_l3',
+  'class_level_up',
   'curse_of_opulence_attack',
   'senu_exile_activate',
   'jitte_add_charge',
@@ -1309,6 +1332,10 @@ export function evaluateDynamicMetric(
     return total;
   }
   if (m === 'target_power') {
+    // Honor CR 608.2h LKI captured by trigger creation (e.g. Terror of the Peaks sets entering creature's power in xValue!)
+    if (typeof stackItem?.xValue === 'number') {
+      return Math.max(0, stackItem.xValue);
+    }
     for (const ref of stackItem?.targets ?? []) {
       if (ref.type === 'card') {
         const tc = state.cards[ref.instanceId];
@@ -1908,6 +1935,19 @@ export function evaluateDynamicStaticPTBonus(
     }
   }
 
+  // 1b. Non-destructive Sakashima clone P/T override (gated by internal sentinel counter auto-cleared by moveCardToZone per CR 400.7)
+  if ((target.counters?.['__sakashima_clone_active'] ?? 0) > 0) {
+    const copyPowRaw = getInternalTagValue(target, 'sakashima_copy_pow');
+    const copyTghRaw = getInternalTagValue(target, 'sakashima_copy_tgh');
+    if (copyPowRaw !== null && copyTghRaw !== null) {
+      const tFace = getEffectiveFaceData(target);
+      const copiedPow = parseInt(copyPowRaw, 10);
+      const copiedTgh = parseInt(copyTghRaw, 10);
+      if (!Number.isNaN(copiedPow)) power += copiedPow - parseStatNumber(tFace.power);
+      if (!Number.isNaN(copiedTgh)) toughness += copiedTgh - parseStatNumber(tFace.toughness);
+    }
+  }
+
   // 2. Battlefield sources (scripted static IDs + Oracle scaling & tribal fallbacks)
   for (const bfId of state.zones.battlefield) {
     const src = state.cards[bfId];
@@ -2204,9 +2244,20 @@ export function evaluateDynamicStaticKeywords(state: GameState, instanceId: stri
     }
   }
 
+  // 1b. Non-destructive Sakashima clone keywords (gated by internal sentinel counter auto-cleared by moveCardToZone per CR 400.7)
+  if ((target.counters?.['__sakashima_clone_active'] ?? 0) > 0) {
+    const copyKwsRaw = getInternalTagValue(target, 'sakashima_copy_kws');
+    if (copyKwsRaw) {
+      for (const kw of copyKwsRaw.split('|')) {
+        if (kw.trim()) addKw(kw);
+      }
+    }
+  }
+
   const targetFace = getEffectiveFaceData(target);
   const targetIsCreature = target.faceDown || targetFace.typeLine.toLowerCase().includes('creature');
   const shadowspearStripped = getInternalTagValue(target, 'shadowspear_stripped_turn') === String(state.turnNumber);
+  const arcaneLighthouseStripped = getInternalTagValue(target, 'arcane_lighthouse_stripped_turn') === String(state.turnNumber);
 
   const isNonCreatureAllowedScope = (scope: string): boolean => {
     const sc = scope.toLowerCase();
@@ -2436,6 +2487,10 @@ export function evaluateDynamicStaticKeywords(state: GameState, instanceId: stri
     seen.delete('hexproof');
     seen.delete('indestructible');
   }
+  if (arcaneLighthouseStripped) {
+    seen.delete('hexproof');
+    seen.delete('shroud');
+  }
 
   return Array.from(seen.values());
 }
@@ -2652,7 +2707,19 @@ export function evaluateDynamicCostReduction(
           continue;
         }
         if (!isOwn) continue;
-        if (matchesSpellCostFilter(cardInst, filter)) {
+        // Support Class level-gated cost reducers (`noncreature_if_level2`, `any_if_level3`, etc.)
+        let effectiveFilter = filter;
+        const lvlGate = filter.match(/^(.*)_if_level([23])$/);
+        if (lvlGate) {
+          const reqLvl = parseInt(lvlGate[2], 10);
+          const curLvl = parseInt(getInternalTagValue(src, 'class_level') ?? '1', 10) || 1;
+          if (curLvl < reqLvl) {
+            matchedStructured = true;
+            continue;
+          }
+          effectiveFilter = lvlGate[1] || 'any';
+        }
+        if (matchesSpellCostFilter(cardInst, effectiveFilter)) {
           const fakeItem: StackItem = {
             id: 'cost_probe',
             kind: 'ability' as unknown as 'activated_ability',
@@ -3332,6 +3399,8 @@ function spawnDynamicTokens(
     typeLine: string;
     keywords?: string[];
     tapped?: boolean;
+    oracleText?: string;
+    attachSourceId?: string;
   },
   events: string[],
   cb: DynamicRuntimeCallbacks
@@ -3356,8 +3425,17 @@ function spawnDynamicTokens(
       tapped: spec.tapped,
       turnNumber: state.turnNumber,
     });
+    if (spec.oracleText) {
+      inst.card = { ...inst.card, oracleText: spec.oracleText };
+    }
     state.cards[id] = inst;
     state.zones.battlefield.push(id);
+    if (i === 0 && spec.attachSourceId) {
+      const attachSrc = state.cards[spec.attachSourceId];
+      if (attachSrc && attachSrc.zone === 'battlefield') {
+        attachSrc.attachedTo = id;
+      }
+    }
     createdIds.push(id);
     cb.fireTrigger(state, 'etb', { sourceInstanceId: id, actorPlayerId: controllerId }, events);
   }
@@ -4021,7 +4099,9 @@ function executeRingTempts(
     cb.drawCards(state, controllerId, 1, events);
     const hand = state.zones.hands[controllerId] ?? [];
     if (hand.length > 0) {
-      moveCardToZone(state, hand[hand.length - 1], 'graveyard', { events });
+      const discId = hand[hand.length - 1];
+      moveCardToZone(state, discId, 'graveyard', { events });
+      emitTrigger(cb, state, 'discard', { sourceInstanceId: discId, actorPlayerId: controllerId }, events);
     }
   }
 
@@ -4495,6 +4575,7 @@ function executeConnive(
     const discCard = state.cards[discId];
     if (discCard && !isLand(discCard.card)) nonlandDiscarded++;
     moveCardToZone(state, discId, 'graveyard', { events });
+    emitTrigger(cb, state, 'discard', { sourceInstanceId: discId, actorPlayerId: controllerId }, events);
   }
   if (target && target.zone === 'battlefield' && nonlandDiscarded > 0) {
     applyCountersToPermanent(state, target, '+1/+1', nonlandDiscarded, controllerId);
@@ -4913,7 +4994,9 @@ function executeDynamicInternal(
         const kind = (parts[2] ?? '+1/+1').replace(/_/g, ' ');
         const count = Math.max(1, evaluateDynamicMetric(state, controllerId, parts[3] ?? '1', stackItem));
         const fromInst =
-          (sourceInst && sourceInst.zone === 'battlefield' && Object.values(sourceInst.counters).some((v) => v > 0)
+          (sourceInst &&
+          sourceInst.zone === 'battlefield' &&
+          Object.entries(sourceInst.counters).some(([k, v]) => !isInternalCounter(k) && v > 0)
             ? sourceInst
             : state.zones.battlefield
                 .map((id) => state.cards[id])
@@ -5181,7 +5264,8 @@ function executeDynamicInternal(
           );
         } else if (rawName.toLowerCase() === 'construct artifacts') {
           // Urza Construct token: 0/0 Artifact Creature — Construct with "This creature gets +1/+1 for each artifact you control."
-          const created = spawnDynamicTokens(
+          // Set oracleText BEFORE ETB triggers fire so power-checking triggers (Garruk's Uprising, Elemental Bond) see real power!
+          spawnDynamicTokens(
             state,
             controllerId,
             {
@@ -5193,19 +5277,11 @@ function executeDynamicInternal(
               typeLine: 'Token Artifact Creature — Construct',
               keywords: kws,
               tapped,
+              oracleText: 'This creature gets +1/+1 for each artifact you control.',
             },
             events,
             cb
           );
-          for (const tid of created) {
-            const inst = state.cards[tid];
-            if (inst) {
-              inst.card = {
-                ...inst.card,
-                oracleText: 'This creature gets +1/+1 for each artifact you control.',
-              };
-            }
-          }
         } else {
           const pt = parseSignedPT(ptStr, state, controllerId, stackItem);
           const colors = parseColorsCode(colorsRaw);
@@ -5213,7 +5289,7 @@ function executeDynamicInternal(
             .split(' ')
             .map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : ''))
             .join(' ');
-          const created = spawnDynamicTokens(
+          spawnDynamicTokens(
             state,
             controllerId,
             {
@@ -5225,13 +5301,12 @@ function executeDynamicInternal(
               typeLine: `Token Creature — ${displayName}`,
               keywords: kws,
               tapped,
+              attachSourceId:
+                attachSelf && sourceInst && sourceInst.zone === 'battlefield' ? sourceInst.instanceId : undefined,
             },
             events,
             cb
           );
-          if (attachSelf && sourceInst && sourceInst.zone === 'battlefield' && created.length > 0) {
-            sourceInst.attachedTo = created[0];
-          }
         }
         return true;
       }
@@ -5240,10 +5315,16 @@ function executeDynamicInternal(
         const scope = parts[2] ?? 'target_any';
         const metricSpec = parts[3] ?? '1';
         const amount = Math.max(0, evaluateDynamicMetric(state, controllerId, metricSpec, stackItem));
-        // When measuring an entering creature's power (e.g. Terror of the Peaks `target_power`),
+        // When measuring an entering creature's power without LKI xValue,
         // targets[0] is the entering own creature whose power is measured — never deal that damage to it!
+        // When `stackItem.xValue` is populated (CR 608.2h LKI from trigger creation), targets[0] IS the chosen damage target.
         let dmgStackItem = stackItem;
-        if (metricSpec === 'target_power' && stackItem.targets.length > 0 && stackItem.targets[0].type === 'card') {
+        if (
+          metricSpec === 'target_power' &&
+          stackItem.xValue === undefined &&
+          stackItem.targets.length > 0 &&
+          stackItem.targets[0].type === 'card'
+        ) {
           const firstCard = state.cards[stackItem.targets[0].instanceId];
           if (firstCard && firstCard.controllerId === controllerId) {
             dmgStackItem = { ...stackItem, targets: stackItem.targets.slice(1) };
@@ -5314,6 +5395,7 @@ function executeDynamicInternal(
             if (p.eliminated) continue;
             for (const id of [...(state.zones.hands[p.id] ?? [])]) {
               moveCardToZone(state, id, 'graveyard', { events });
+              emitTrigger(cb, state, 'discard', { sourceInstanceId: id, actorPlayerId: p.id }, events);
             }
             cb.drawCards(state, p.id, drawCount, events);
           }
@@ -5332,6 +5414,7 @@ function executeDynamicInternal(
           if (p.eliminated) continue;
           for (const id of [...(state.zones.hands[p.id] ?? [])]) {
             moveCardToZone(state, id, 'graveyard', { events });
+            emitTrigger(cb, state, 'discard', { sourceInstanceId: id, actorPlayerId: p.id }, events);
           }
           cb.drawCards(state, p.id, drawCount, events);
         }
@@ -5350,7 +5433,10 @@ function executeDynamicInternal(
               : Math.min(hand.length, Math.max(0, evaluateDynamicMetric(state, controllerId, amtRaw, stackItem)));
           for (let i = 0; i < n; i++) {
             const discId = hand[hand.length - 1];
-            if (discId) moveCardToZone(state, discId, 'graveyard', { events });
+            if (discId) {
+              moveCardToZone(state, discId, 'graveyard', { events });
+              emitTrigger(cb, state, 'discard', { sourceInstanceId: discId, actorPlayerId: p.id }, events);
+            }
           }
         }
         return true;
@@ -5772,10 +5858,44 @@ function executeDynamicInternal(
         const srcEffects =
           targetSpell.compiledEffects ?? (targetSpell.card ? compileCard(targetSpell.card).effects : []);
         const resolutionEffects = srcEffects.filter((e) => e.timing === 'spell_resolution');
+        // CR 707.10f: If copying a permanent spell (e.g. Aura like Rancor / Ethereal Armor), create a real `isToken: true`
+        // CardInstance in `state.cards` (`zone: 'stack'`) so `resolveTopOfStack` puts the token Aura onto the battlefield
+        // attached directly to Ivy (and cleans it up via SBA if it fizzles).
+        let copySourceId = `${targetSpell.id}_ivycopy_src_${state.actionSequence}`;
+        if (targetSpell.card && isPermanentCard(targetSpell.card)) {
+          copySourceId = nextDynId(state, 'ivy_tok_spell', state.stack.length + 1);
+          const clonedCard: CardData = {
+            ...targetSpell.card,
+            colors: [...targetSpell.card.colors],
+            colorIdentity: [...targetSpell.card.colorIdentity],
+            keywords: [...targetSpell.card.keywords],
+          };
+          state.cards[copySourceId] = {
+            instanceId: copySourceId,
+            card: clonedCard,
+            ownerId: controllerId,
+            controllerId,
+            zone: 'stack',
+            tapped: false,
+            summoningSick: isCreature(clonedCard),
+            damageMarked: 0,
+            counters: {},
+            powerMod: 0,
+            toughnessMod: 0,
+            tempPowerMod: 0,
+            tempToughnessMod: 0,
+            isCommander: false,
+            isToken: true,
+            automationTier: targetSpell.automationTier,
+            grantedKeywords: [],
+            tempGrantedKeywords: [],
+            enteredBattlefieldTurn: state.turnNumber,
+          };
+        }
         const copyItem: StackItem = {
           id: `${targetSpell.id}_ivycopy_${state.actionSequence}_${state.stack.length + 1}`,
           kind: 'spell',
-          sourceInstanceId: `${targetSpell.id}_ivycopy_src_${state.actionSequence}`,
+          sourceInstanceId: copySourceId,
           controllerId,
           cardName: targetSpell.cardName,
           card: targetSpell.card,
@@ -5840,20 +5960,11 @@ function executeDynamicInternal(
       }
 
       case 'sokka_prowess_and_ally': {
-        // Sokka, Tenacious Tactician: Sokka's own prowess + granted prowess on existing Allies you control -> +1/+1 EOT,
-        // PLUS create a 1/1 white Ally creature token!
+        // Legacy fallback handler: Sokka's own prowess + create 1/1 white Ally token.
+        // Never manually pump OTHER Allies here — static `Menace+Prowess` triggers `granted_prowess` in effects.ts!
         if (sourceInst && sourceInst.zone === 'battlefield' && !isPhasedOut(sourceInst)) {
           sourceInst.tempPowerMod += 1;
           sourceInst.tempToughnessMod += 1;
-        }
-        for (const id of state.zones.battlefield) {
-          const c = state.cards[id];
-          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isCreature(c.card)) continue;
-          if (c.instanceId === stackItem.sourceInstanceId) continue;
-          if (hasSubtype(c.card, 'ally', state, controllerId)) {
-            c.tempPowerMod += 1;
-            c.tempToughnessMod += 1;
-          }
         }
         spawnDynamicTokens(
           state,
@@ -6053,8 +6164,8 @@ function executeDynamicInternal(
       }
 
       case 'living_weapon': {
-        // CR 702.92: Create a 0/0 black Phyrexian Germ token and immediately attach this Equipment to it!
-        const created = spawnDynamicTokens(
+        // CR 702.92: Create a 0/0 black Phyrexian Germ token and attach this Equipment BEFORE ETB triggers fire!
+        spawnDynamicTokens(
           state,
           controllerId,
           {
@@ -6064,19 +6175,17 @@ function executeDynamicInternal(
             toughness: 0,
             colors: ['B'],
             typeLine: 'Token Creature — Phyrexian Germ',
+            attachSourceId: sourceInst && sourceInst.zone === 'battlefield' ? sourceInst.instanceId : undefined,
           },
           events,
           cb
         );
-        if (sourceInst && sourceInst.zone === 'battlefield' && created.length > 0) {
-          sourceInst.attachedTo = created[0];
-        }
         return true;
       }
 
       case 'for_mirrodin': {
-        // CR 702.163: Create a 2/2 red Rebel creature token and immediately attach this Equipment to it!
-        const created = spawnDynamicTokens(
+        // CR 702.163: Create a 2/2 red Rebel creature token and attach this Equipment BEFORE ETB triggers fire!
+        spawnDynamicTokens(
           state,
           controllerId,
           {
@@ -6086,13 +6195,11 @@ function executeDynamicInternal(
             toughness: 2,
             colors: ['R'],
             typeLine: 'Token Creature — Rebel',
+            attachSourceId: sourceInst && sourceInst.zone === 'battlefield' ? sourceInst.instanceId : undefined,
           },
           events,
           cb
         );
-        if (sourceInst && sourceInst.zone === 'battlefield' && created.length > 0) {
-          sourceInst.attachedTo = created[0];
-        }
         return true;
       }
 
@@ -6139,6 +6246,23 @@ function executeDynamicInternal(
         if (curLvl >= 3) return true;
         setInternalTag(sourceInst, 'class_level', '3');
         events.push("Caretaker's Talent advances to Level 3 (creature tokens you control get +2/+2).");
+        return true;
+      }
+
+      case 'class_level_up': {
+        if (!sourceInst || sourceInst.zone !== 'battlefield') return true;
+        const targetLvl = Math.max(2, parseInt(parts[2] ?? '2', 10) || 2);
+        const curLvl = parseInt(getInternalTagValue(sourceInst, 'class_level') ?? '1', 10) || 1;
+        if (curLvl < targetLvl - 1) {
+          events.push(`${sourceInst.card.name} must be Level ${targetLvl - 1} before advancing to Level ${targetLvl}.`);
+          return true;
+        }
+        if (curLvl >= targetLvl) {
+          events.push(`${sourceInst.card.name} is already Level ${curLvl}.`);
+          return true;
+        }
+        setInternalTag(sourceInst, 'class_level', String(targetLvl));
+        events.push(`${sourceInst.card.name} advances to Level ${targetLvl}.`);
         return true;
       }
 
@@ -6372,7 +6496,9 @@ function executeDynamicInternal(
           for (const p of alive) {
             const hand = state.zones.hands[p.id] ?? [];
             if (hand.length > 0) {
-              moveCardToZone(state, hand[hand.length - 1], 'graveyard', { events });
+              const discId = hand[hand.length - 1];
+              moveCardToZone(state, discId, 'graveyard', { events });
+              emitTrigger(cb, state, 'discard', { sourceInstanceId: discId, actorPlayerId: p.id }, events);
             }
           }
         }
@@ -6396,6 +6522,7 @@ function executeDynamicInternal(
                 onDied: (deadId, deadCtrl) =>
                   cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
               });
+              emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: pick.instanceId, actorPlayerId: p.id }, events);
             }
           }
         }
@@ -6562,7 +6689,8 @@ function executeDynamicInternal(
       }
 
       case 'sakashima_clone': {
-        // Sakashima the Impostor: copies target other creature's stats/keywords/types while retaining name & Legendary
+        // Sakashima the Impostor: copies target other creature's stats/keywords non-destructively via zone-resettable tags!
+        // NEVER overwrites `sourceInst.card` so CR 400.7 reverts Sakashima cleanly to printed 3/1 when leaving battlefield.
         if (!sourceInst || sourceInst.zone !== 'battlefield') return true;
         const other = findTargetPermanentForFilter(
           state,
@@ -6574,15 +6702,18 @@ function executeDynamicInternal(
         );
         if (!other || other.instanceId === sourceInst.instanceId) return true;
         const face = getEffectiveFaceData(other);
-        const typeLine = face.typeLine.includes('Legendary') ? face.typeLine : `Legendary ${face.typeLine}`;
-        sourceInst.card = {
-          ...sourceInst.card,
-          typeLine,
-          power: face.power ?? sourceInst.card.power,
-          toughness: face.toughness ?? sourceInst.card.toughness,
-          colors: [...face.colors],
-          keywords: Array.from(new Set([...other.card.keywords])),
-        };
+        const copiedPow = parseStatNumber(face.power);
+        const copiedTgh = parseStatNumber(face.toughness);
+        const copiedKws = Array.from(new Set([...other.card.keywords]));
+        sourceInst.counters['__sakashima_clone_active'] = 1;
+        setInternalTag(sourceInst, 'sakashima_copy_pow', String(copiedPow));
+        setInternalTag(sourceInst, 'sakashima_copy_tgh', String(copiedTgh));
+        if (copiedKws.length > 0) {
+          setInternalTag(sourceInst, 'sakashima_copy_kws', copiedKws.join('|'));
+        } else {
+          removeInternalTag(sourceInst, 'sakashima_copy_kws');
+        }
+        setInternalTag(sourceInst, 'sakashima_copy_name', face.name);
         events.push(`Sakashima the Impostor enters as a copy of ${face.name}.`);
         return true;
       }
@@ -6631,6 +6762,7 @@ function executeDynamicInternal(
           const count = hand.length;
           for (const id of hand) {
             moveCardToZone(state, id, 'graveyard', { events });
+            emitTrigger(cb, state, 'discard', { sourceInstanceId: id, actorPlayerId: p.id }, events);
           }
           if (count > 1) {
             cb.drawCards(state, p.id, count - 1, events);
@@ -6669,13 +6801,16 @@ function executeDynamicInternal(
                 .map((id) => state.cards[id])
                 .find((c) => c && !isPhasedOut(c) && c.controllerId === opp.id && !isLand(c.card));
               if (oppHand.length > 0) {
-                moveCardToZone(state, oppHand[oppHand.length - 1], 'graveyard', { events });
+                const discId = oppHand[oppHand.length - 1];
+                moveCardToZone(state, discId, 'graveyard', { events });
+                emitTrigger(cb, state, 'discard', { sourceInstanceId: discId, actorPlayerId: opp.id }, events);
               } else if (oppNonland) {
                 moveCardToZone(state, oppNonland.instanceId, 'graveyard', {
                   events,
                   onDied: (deadId, deadCtrl) =>
                     cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
                 });
+                emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: oppNonland.instanceId, actorPlayerId: opp.id }, events);
               } else {
                 applyLifeDelta(state, opp.id, -3, events, cb);
               }
@@ -6737,6 +6872,7 @@ function executeDynamicInternal(
           onDied: (deadId, deadCtrl) =>
             cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
         });
+        emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: victim.instanceId, actorPlayerId: controllerId }, events);
         if (pow > 0) {
           applyLifeDelta(state, controllerId, pow, events, cb);
           cb.drawCards(state, controllerId, pow, events);
@@ -6791,13 +6927,25 @@ function executeDynamicInternal(
 
       case 'tymma_draw': {
         // Tymna the Weaver: pay X life & draw X cards where X = opponents dealt combat damage this turn (0 if none!)
+        // Match exact `entry.actorPlayerId` set by `combat.ts` (never substring-match short player names in creature names!).
         const damagedOpps = new Set<string>();
+        const oppIds = new Set(
+          state.players.filter((p) => p.id !== controllerId && !p.eliminated).map((p) => p.id)
+        );
         for (const entry of state.log) {
           if (entry.turn !== state.turnNumber || entry.category !== 'damage') continue;
           if (!/combat damage/i.test(entry.message)) continue;
+          if (entry.actorPlayerId) {
+            if (oppIds.has(entry.actorPlayerId)) {
+              damagedOpps.add(entry.actorPlayerId);
+            }
+            continue;
+          }
+          // Fallback only if a synthetic log entry omitted `actorPlayerId`: match exact `to <playerName>` clause!
           for (const opp of state.players) {
-            if (opp.id === controllerId || opp.eliminated) continue;
-            if (entry.message.toLowerCase().includes(opp.name.toLowerCase())) {
+            if (!oppIds.has(opp.id)) continue;
+            const escaped = opp.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            if (new RegExp(`\\bto\\s+${escaped}(?:\\b|\\s|\\(|\\.)`, 'i').test(entry.message)) {
               damagedOpps.add(opp.id);
             }
           }
@@ -6830,6 +6978,7 @@ function executeDynamicInternal(
           onDied: (deadId, deadCtrl) =>
             cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
         });
+        emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: sac.instanceId, actorPlayerId: controllerId }, events);
         for (const opp of state.players) {
           if (opp.id === controllerId || opp.eliminated) continue;
           const topId = state.zones.libraries[controllerId]?.[0];
@@ -6861,6 +7010,7 @@ function executeDynamicInternal(
           onDied: (deadId, deadCtrl) =>
             cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
         });
+        emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: serpent.instanceId, actorPlayerId: controllerId }, events);
         if (sourceInst && sourceInst.zone === 'battlefield') {
           sourceInst.tempGrantedKeywords = Array.from(new Set([...(sourceInst.tempGrantedKeywords ?? []), 'Indestructible']));
         }
@@ -7026,6 +7176,7 @@ function executeDynamicInternal(
     for (const p of resolvePlayersForScope(state, controllerId, subj, stackItem.targets, true)) {
       for (const id of [...(state.zones.hands[p.id] ?? [])]) {
         moveCardToZone(state, id, 'graveyard', { events });
+        emitTrigger(cb, state, 'discard', { sourceInstanceId: id, actorPlayerId: p.id }, events);
       }
     }
     return true;
@@ -7039,7 +7190,10 @@ function executeDynamicInternal(
       const n = Math.min(amt, hand.length);
       for (let i = 0; i < n; i++) {
         const discId = hand[hand.length - 1];
-        if (discId) moveCardToZone(state, discId, 'graveyard', { events });
+        if (discId) {
+          moveCardToZone(state, discId, 'graveyard', { events });
+          emitTrigger(cb, state, 'discard', { sourceInstanceId: discId, actorPlayerId: p.id }, events);
+        }
       }
     }
     return true;
@@ -7487,6 +7641,20 @@ function executeDynamicInternal(
     if (arrowIdx > 0) {
       const costSlug = rest.slice(0, arrowIdx);
       const effList = rest.slice(arrowIdx + 2);
+      // Guard Zinnia Offspring: NEVER spend {2} unless an eligible creature spell/target actually exists!
+      if (effList.trim() === 'v4:zinnia_offspring') {
+        const hasCreatureSpellOnStack = state.stack.some(
+          (s) => s.kind === 'spell' && s.id !== stackItem.id && s.controllerId === controllerId && s.card && isCreature(s.card)
+        );
+        const hasCreatureTarget = stackItem.targets.some((t) => {
+          if (t.type !== 'card') return false;
+          const inst = state.cards[t.instanceId];
+          return Boolean(inst && isCreature(inst.card));
+        });
+        if (!hasCreatureSpellOnStack && !hasCreatureTarget) {
+          return true;
+        }
+      }
       const paid = tryPayOptionalCost(state, controller, costSlug, stackItem, events, cb);
       if (paid) {
         for (const trimmed of splitPlusActions(effList)) {
@@ -7642,11 +7810,13 @@ function executeScopedSacrifice(
   if (scope === 'self_card') {
     const self = state.cards[stackItem.sourceInstanceId];
     if (self && self.zone === 'battlefield') {
+      const sacCtrl = self.controllerId;
       moveCardToZone(state, self.instanceId, 'graveyard', {
         events,
         onDied: (deadId, deadCtrl) =>
           cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
       });
+      emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: self.instanceId, actorPlayerId: sacCtrl }, events);
     }
     return;
   }
@@ -7678,6 +7848,7 @@ function executeScopedSacrifice(
           onDied: (deadId, deadCtrl) =>
             cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
         });
+        emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: id, actorPlayerId: p.id }, events);
         sacced++;
       }
     }
@@ -7915,7 +8086,9 @@ function tryPayOptionalCost(
   if (c.includes('discard')) {
     const hand = state.zones.hands[controller.id] ?? [];
     if (hand.length > 0) {
-      moveCardToZone(state, hand[hand.length - 1], 'graveyard', { events });
+      const discId = hand[hand.length - 1];
+      moveCardToZone(state, discId, 'graveyard', { events });
+      emitTrigger(cb, state, 'discard', { sourceInstanceId: discId, actorPlayerId: controller.id }, events);
       return true;
     }
     return false;
@@ -7944,6 +8117,7 @@ function tryPayOptionalCost(
         onDied: (deadId, deadCtrl) =>
           cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
       });
+      emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: own.instanceId, actorPlayerId: controller.id }, events);
       return true;
     }
     return false;

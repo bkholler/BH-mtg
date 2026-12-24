@@ -82,6 +82,8 @@ const VALID_TRIGGERS = new Set<TriggerCondition>([
   'tap_for_mana',
   'counters_put',
   'lose_life',
+  'precombat_main',
+  'postcombat_main',
 ]);
 
 interface RegistrySpec {
