@@ -56,6 +56,8 @@ import {
   evaluateDynamicCostReduction,
   evaluateDynamicStaticKeywords,
   evaluateDynamicStaticPTBonus,
+  hasCastMatchingSpellThisTurn,
+  matchesSpellCostFilter,
 } from './dynamicRuntime';
 import {
   drawCardsForPlayer,
@@ -524,6 +526,14 @@ function getTopOfLibraryPlayPermission(
     }
     if (resolvedLayers?.[id]?.abilitiesRemoved) continue;
 
+    if (pName === 'ranger class') {
+      const curLvl = parseInt(getInternalTagValue(perm, 'class_level') ?? '1', 10) || 1;
+      if (curLvl >= 3 && mode === 'spell' && isCreature(cardInst.card)) {
+        return true;
+      }
+      continue;
+    }
+
     const compiled = compileCard(perm.card);
     const staticScripts = compiled.effects
       .filter((e) => e.timing === 'static')
@@ -667,15 +677,19 @@ const GLOBAL_FLASH_GRANTOR_NAMES = new Set<string>([
   "raff capashen, ship's mage",
   'valley floodcaller',
   'elsha of the infinite',
+  'radagast of rhosgobel',
+  'vivien, champion of the wilds',
 ]);
 
 interface FlashGrantorEntry {
   pName: string;
   oracle: string;
   grantsAll: boolean;
+  /** If set, grants flash ONLY to the first matching spell the player casts each turn (e.g. Radagast of Rhosgobel). */
+  firstSpellFilter?: string;
 }
 
-/** Collect all active flash-granting permanents for `playerId` ONCE per `getLegalActions` call! */
+/** Collect all active flash-granting permanents & turn-scoped flash effects for `playerId` ONCE per `getLegalActions` call! */
 function collectGlobalFlashGrantors(
   state: GameState,
   playerId: string,
@@ -684,6 +698,14 @@ function collectGlobalFlashGrantors(
   const grantors: FlashGrantorEntry[] = [];
   let resolvedLayers = layerMap;
 
+  // Check turn-scoped flash markers (e.g. Alchemist's Refuge "{G}{U}, {T}: You may cast spells this turn as though they had flash.")
+  const flashTurnTag = `${state.turnNumber}:${playerId}`;
+  for (const inst of Object.values(state.cards)) {
+    if (inst.notes && getInternalTagValue(inst, 'flash_until_eot') === flashTurnTag) {
+      return [{ pName: inst.card.name.toLowerCase(), oracle: '', grantsAll: true }];
+    }
+  }
+
   for (const id of state.zones.battlefield) {
     const perm = state.cards[id];
     if (!perm || perm.faceDown) continue;
@@ -691,7 +713,11 @@ function collectGlobalFlashGrantors(
     if (pName !== 'tidal barracuda' && perm.controllerId !== playerId) continue;
 
     const oracle = (perm.card.oracleText ?? '').toLowerCase();
-    if (!GLOBAL_FLASH_GRANTOR_NAMES.has(pName) && !oracle.includes('as though they had flash')) {
+    if (
+      !GLOBAL_FLASH_GRANTOR_NAMES.has(pName) &&
+      !oracle.includes('as though they had flash') &&
+      !oracle.includes('as though it had flash')
+    ) {
       continue;
     }
     if (isPhasedOut(perm)) continue;
@@ -709,7 +735,20 @@ function collectGlobalFlashGrantors(
       pName === 'vedalken orrery' ||
       /you\s+may\s+cast\s+spells\s+as\s+though\s+they\s+had\s+flash/.test(oracle);
 
-    if (!grantsAll && !GLOBAL_FLASH_GRANTOR_NAMES.has(pName)) {
+    let firstSpellFilter: string | undefined;
+    if (pName === 'radagast of rhosgobel') {
+      firstSpellFilter = 'creature';
+    } else {
+      const firstFlashMatch = oracle.match(
+        /the\s+first\s+([a-z\s]*?)spell\s+you\s+cast\s+each\s+turn[^.\n]*as\s+though\s+it\s+had\s+flash/
+      );
+      if (firstFlashMatch) {
+        const raw = firstFlashMatch[1].trim();
+        firstSpellFilter = raw === '' ? 'any' : raw === 'instant or sorcery' ? 'instant_sorcery' : raw;
+      }
+    }
+
+    if (!grantsAll && !firstSpellFilter && !GLOBAL_FLASH_GRANTOR_NAMES.has(pName)) {
       const compiled = compileCard(perm.card);
       grantsAll = compiled.effects.some(
         (e) =>
@@ -722,9 +761,21 @@ function collectGlobalFlashGrantors(
                 a.scriptId === 'static_engine:grant_flash')
           )
       );
+      if (
+        !grantsAll &&
+        compiled.effects.some(
+          (e) =>
+            e.timing === 'static' &&
+            e.actions.some(
+              (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:static:ability:first_creature_flash'
+            )
+        )
+      ) {
+        firstSpellFilter = 'creature';
+      }
     }
 
-    grantors.push({ pName, oracle, grantsAll });
+    grantors.push({ pName, oracle, grantsAll, firstSpellFilter });
     if (grantsAll) return grantors; // Short-circuit: unrestricted flash applies to all spells!
   }
   return grantors;
@@ -737,11 +788,22 @@ function matchesGlobalFlashGrantors(
   grantors: FlashGrantorEntry[]
 ): boolean {
   if (grantors.length === 0) return false;
+  const player = state.players.find((p) => p.id === playerId);
   const isFromTop = (state.zones.libraries[playerId]?.[0] ?? null) === cardInst.instanceId;
-  for (const { pName, oracle, grantsAll } of grantors) {
+  for (const { pName, oracle, grantsAll, firstSpellFilter } of grantors) {
     if (grantsAll) return true;
+    if (firstSpellFilter && player) {
+      if (
+        matchesSpellCostFilter(cardInst, firstSpellFilter) &&
+        !hasCastMatchingSpellThisTurn(state, player, firstSpellFilter)
+      ) {
+        return true;
+      }
+      continue;
+    }
     if (
       (pName === 'teferi, mage of zhalfir' ||
+        pName === 'vivien, champion of the wilds' ||
         /you\s+may\s+cast\s+creature\s+spells\s+as\s+though\s+they\s+had\s+flash/.test(oracle)) &&
       isCreature(cardInst.card)
     ) {
@@ -789,10 +851,25 @@ function matchesGlobalFlashGrantors(
 function playerHasGlobalFlash(
   state: GameState,
   playerId: string,
-  cardInst: CardInstance
+  cardInst: CardInstance,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
 ): boolean {
-  const grantors = collectGlobalFlashGrantors(state, playerId);
+  const grantors = collectGlobalFlashGrantors(state, playerId, precomputedLayerMap);
   return matchesGlobalFlashGrantors(state, playerId, cardInst, grantors);
+}
+
+/** Public pure helper: returns true if `playerId` may currently cast `cardInst` at instant speed (Instant, Flash, or active flash grantor like Radagast/Alchemist's Refuge). */
+export function canCastSpellAtInstantSpeed(
+  state: GameState,
+  playerId: string,
+  cardInst: CardInstance,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+): boolean {
+  return (
+    isInstant(cardInst.card) ||
+    hasFlash(cardInst.card, getEffectiveKeywords(state, cardInst.instanceId, precomputedLayerMap)) ||
+    playerHasGlobalFlash(state, playerId, cardInst, precomputedLayerMap)
+  );
 }
 
 /** Sum the total mana value of an effective (already-reduced) `ManaCost` for `any_mana_exile` generic payment. */
@@ -837,7 +914,10 @@ export function computeEffectiveSpellCost(
   const baseCost = parseManaCost(activeFaceMana ?? cardInst.card.manaCost);
   const reduction =
     getExtendedSpellCostReduction(state, player, cardInst, precomputedLayerMap) +
-    evaluateDynamicCostReduction(state, player, cardInst, { skipExtendedHandled: true });
+    evaluateDynamicCostReduction(state, player, cardInst, {
+      skipExtendedHandled: true,
+      precomputedLayerMap,
+    });
   let remainingTax = tax;
   if (reduction > 0) {
     // CR 601.2f: Cost reductions apply to total cost = base generic + additional costs (including Commander tax!)
@@ -1293,6 +1373,7 @@ export function createGame(options: {
       holdFullControl: false,
       cardsCastThisGame: {},
       cardsCastThisTurn: 0,
+      castSpellIdsThisTurn: [],
       deckCardNames,
     });
   });
@@ -1558,6 +1639,27 @@ export function getLegalActions(
           });
           if (!hasOwnCreature) return false;
         }
+        // Squirrel Nest: requires attached untapped land on battlefield
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:squirrel_nest_token')) {
+          const attachedLand = c.attachedTo ? state.cards[c.attachedTo] : undefined;
+          if (!attachedLand || attachedLand.zone !== 'battlefield' || attachedLand.tapped) return false;
+        }
+        // The Odd Acorn Gang: sorcery-speed & requires an untapped Squirrel
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:odd_acorn_gang_pump')) {
+          if (!sorceryTiming) return false;
+          const hasUntappedSq = state.zones.battlefield.some((bid) => {
+            const b = state.cards[bid];
+            return Boolean(
+              b &&
+                !isPhasedOut(b) &&
+                b.controllerId === playerId &&
+                !b.tapped &&
+                b.card.typeLine.toLowerCase().includes('squirrel') &&
+                (!b.summoningSick || hasKeyword(getEffectiveKeywords(state, bid, boardLayerMap), 'haste'))
+            );
+          });
+          if (!hasUntappedSq) return false;
+        }
         if (eff.activationCost?.tap) {
           if (c.tapped) return false;
           if (
@@ -1592,7 +1694,7 @@ export function getLegalActions(
   }
 
   const canAttackIds = hasPriority ? getEligibleAttackers(state, playerId) : [];
-  const canBlockIds = getEligibleBlockers(state, playerId);
+  const canBlockIds = getEligibleBlockers(state, playerId, boardLayerMap);
 
   return {
     canPlayLand: playableLandIds.length > 0,
@@ -1678,23 +1780,41 @@ function beginNewTurn(state: GameState, events: string[]): void {
   }
 
   // Untap step (no priority in MTG): untap non-phased permanents, clear summoning sickness, reset land plays
+  const untapLayerMap = !fullManual && hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || inst.controllerId !== active.id || isPhasedOut(inst)) continue;
+    if (!inst || isPhasedOut(inst)) continue;
+    const isOwnPerm = inst.controllerId === active.id;
+    const untapsOnOtherTurn =
+      !isOwnPerm &&
+      !fullManual &&
+      !inst.faceDown &&
+      !untapLayerMap?.[id]?.abilitiesRemoved &&
+      (inst.card.name.trim().toLowerCase() === "bender's waterskin" ||
+        /untap\s+(?:this\s+artifact|~)\s+during\s+each\s+other\s+player's\s+untap\s+step/i.test(
+          inst.card.oracleText ?? ''
+        ));
+    if (!isOwnPerm && !untapsOnOtherTurn) continue;
     if (inst.cantUntapNextUntap) {
       inst.cantUntapNextUntap = false;
     } else {
       inst.tapped = false;
     }
-    inst.summoningSick = false;
+    if (isOwnPerm) {
+      inst.summoningSick = false;
+    }
   }
 
   const extraLands = fullManual ? 0 : getExtraLandDropsForPlayer(state, active.id);
   active.landPlaysPerTurn = 1 + extraLands;
   active.landPlaysRemaining = active.landPlaysPerTurn;
-  // CR 702.40 (Storm): Reset cardsCastThisTurn = 0 for ALL players at the start of every turn!
+  // CR 702.40 (Storm) & First-Spell-Each-Turn (Radagast): Reset per-turn cast & death trackers for ALL players!
+  state.creaturesDiedThisTurn = 0;
   for (const p of state.players) {
     p.cardsCastThisTurn = 0;
+    p.castSpellIdsThisTurn = [];
   }
 
   // Immediately advance from Untap -> Upkeep
@@ -1712,17 +1832,28 @@ function beginNewTurn(state: GameState, events: string[]): void {
 function completeCleanupAndStartNextTurn(state: GameState, events: string[]): void {
   const fullManual = isFullManualMode(state);
 
-  // Clear marked damage, until-end-of-turn buffs/keywords, and (in auto mode) temporary control steals
+  // Clear marked damage (except Ancient Adamantoise!), until-end-of-turn buffs/keywords, and (in auto mode) temporary control steals
+  const cleanupLayerMap = !fullManual && hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst) continue;
-    inst.damageMarked = 0;
+    const keepsDamageThroughCleanup =
+      !fullManual &&
+      !inst.faceDown &&
+      !cleanupLayerMap?.[id]?.abilitiesRemoved &&
+      inst.card.name.trim().toLowerCase() === 'ancient adamantoise';
+    if (!keepsDamageThroughCleanup) {
+      inst.damageMarked = 0;
+    }
     inst.tempPowerMod = 0;
     inst.tempToughnessMod = 0;
     inst.tempGrantedKeywords = [];
     removeInternalTag(inst, 'deathtouch_damaged');
     removeInternalTag(inst, 'unblockable_eot');
     removeInternalTag(inst, 'dealt_first_strike_damage');
+    removeInternalTag(inst, 'animated_land_eot');
 
     if (!fullManual) {
       const prevCtrl = getInternalTagValue(inst, 'return_control_eot');
@@ -3305,7 +3436,9 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           p.landPlaysRemaining = 1;
           p.landPlaysPerTurn = 1;
           p.cardsCastThisTurn = 0;
+          p.castSpellIdsThisTurn = [];
         }
+        next.creaturesDiedThisTurn = 0;
         for (const rid of removedIds) {
           const inst = next.cards[rid];
           if (inst?.isCommander) {
@@ -3897,10 +4030,11 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       };
       next.stack.push(stackItem);
 
-      // Track casts for pod stats
+      // Track casts for pod stats & first-spell-each-turn rules (Radagast of Rhosgobel, etc.)
       player.cardsCastThisGame[cardInst.card.name] =
         (player.cardsCastThisGame[cardInst.card.name] ?? 0) + 1;
       player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+      player.castSpellIdsThisTurn = [...(player.castSpellIdsThisTurn ?? []), cardInst.instanceId];
 
       // Reset passed priority so everyone gets a chance to respond
       next.passedPriorityPlayerIds = [];
@@ -4153,6 +4287,22 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         }
       }
 
+      const isOddAcornPump = chosen.actions.some(
+        (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:odd_acorn_gang_pump'
+      );
+      if (isOddAcornPump && (!isActive || !isMainPhase || next.stack.length > 0)) {
+        return fail("The Odd Acorn Gang's ability can only be activated as a sorcery.");
+      }
+      const isSquirrelNestAct = chosen.actions.some(
+        (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:squirrel_nest_token'
+      );
+      if (isSquirrelNestAct) {
+        const attachedLand = perm.attachedTo ? next.cards[perm.attachedTo] : undefined;
+        if (!attachedLand || attachedLand.zone !== 'battlefield' || attachedLand.tapped) {
+          return fail('Squirrel Nest requires an untapped enchanted land.');
+        }
+      }
+
       const cost = chosen.activationCost;
       if (cost?.tap) {
         if (perm.tapped) return fail(`${perm.card.name} is already tapped.`);
@@ -4182,8 +4332,12 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         resultingPool: player.manaPool,
       };
       const manaCost = cost?.mana ? parseManaCost(cost.mana) : null;
+      const actXValue =
+        manaCost && manaCost.xCount > 0
+          ? Math.max(1, action.xValue ?? 1)
+          : action.xValue;
       if (manaCost) {
-        tapPlan = computeAutoTapPlan(next, player.id, manaCost, 0, 0);
+        tapPlan = computeAutoTapPlan(next, player.id, manaCost, 0, actXValue ?? 0);
         if (!tapPlan) {
           return fail(`Not enough mana to activate ${perm.card.name}.`);
         }
@@ -4194,7 +4348,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
       if (manaCost && tapPlan) {
         executeAutoTap(next, player, tapPlan.taps, events);
-        const rem = payManaCost(player.manaPool, manaCost, 0, 0);
+        const rem = payManaCost(player.manaPool, manaCost, 0, actXValue ?? 0);
         if (!rem) return fail('Failed to pay activation mana cost.');
         player.manaPool = rem;
       }
@@ -4241,6 +4395,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         card: perm.card,
         abilityText: chosen.description,
         targets: actTargets,
+        xValue: actXValue,
         automationTier: chosen.tier,
         compiledEffects: [chosen],
         createdAtTurn: next.turnNumber,

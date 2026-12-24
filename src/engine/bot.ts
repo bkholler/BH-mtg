@@ -605,28 +605,28 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     const incoming = state.combat.attackers.filter((a) => a.defendingPlayerId === botPlayerId);
     const alreadyDeclared = hasDefenderDeclaredBlockers(state, botPlayerId);
     if (incoming.length > 0 && !alreadyDeclared) {
-      const availableBlockers = getEligibleBlockers(state, botPlayerId);
+      const availableBlockers = getEligibleBlockers(state, botPlayerId, boardLayerMap);
       if (availableBlockers.length > 0) {
         const blocks: Array<{ blockerId: string; blockingAttackerId: string }> = [];
         const usedBlockers = new Set<string>();
 
         const totalIncomingPower = incoming.reduce((sum, a) => {
-          const pt = getEffectivePowerToughness(state, a.attackerId);
+          const pt = getEffectivePowerToughness(state, a.attackerId, boardLayerMap);
           return sum + Math.max(0, pt?.power ?? 0);
         }, 0);
         const isLethalIncoming = totalIncomingPower >= bot.life;
 
         // Sort attackers by highest threat first
         const sortedIncoming = [...incoming].sort(
-          (a, b) => scoreCreatureThreat(state, b.attackerId) - scoreCreatureThreat(state, a.attackerId)
+          (a, b) => scoreCreatureThreat(state, b.attackerId, boardLayerMap) - scoreCreatureThreat(state, a.attackerId, boardLayerMap)
         );
 
         for (const atk of sortedIncoming) {
-          const atkPt = getEffectivePowerToughness(state, atk.attackerId);
-          const atkKws = getEffectiveKeywords(state, atk.attackerId);
+          const atkPt = getEffectivePowerToughness(state, atk.attackerId, boardLayerMap);
+          const atkKws = getEffectiveKeywords(state, atk.attackerId, boardLayerMap);
           const needsTwo = hasKeyword(atkKws, 'menace');
           const candidates = availableBlockers.filter(
-            (bid) => !usedBlockers.has(bid) && canCreatureBlockAttacker(state, bid, atk.attackerId)
+            (bid) => !usedBlockers.has(bid) && canCreatureBlockAttacker(state, bid, atk.attackerId, boardLayerMap)
           );
           if (candidates.length === 0) continue;
           if (needsTwo && candidates.length < 2) continue;
@@ -645,18 +645,26 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
 
           // Prefer a blocker that survives combat or trades favorably; chump block if lethal incoming
           const favorable = candidates.find((bid) => {
-            const bPt = getEffectivePowerToughness(state, bid);
+            const bPt = getEffectivePowerToughness(state, bid, boardLayerMap);
             if (!bPt || !atkPt) return false;
             const survives = bPt.toughness > atkPt.power && !hasKeyword(atkKws, 'deathtouch');
             const killsAttacker =
-              bPt.power >= atkPt.toughness || hasKeyword(getEffectiveKeywords(state, bid), 'deathtouch');
-            return survives || (killsAttacker && scoreCreatureThreat(state, atk.attackerId) >= scoreCreatureThreat(state, bid));
+              bPt.power >= atkPt.toughness ||
+              hasKeyword(getEffectiveKeywords(state, bid, boardLayerMap), 'deathtouch');
+            return (
+              survives ||
+              (killsAttacker &&
+                scoreCreatureThreat(state, atk.attackerId, boardLayerMap) >=
+                  scoreCreatureThreat(state, bid, boardLayerMap))
+            );
           });
 
           const chosenBlocker =
             favorable ??
             (isLethalIncoming || (state.cards[atk.attackerId]?.isCommander && (atkPt?.power ?? 0) >= 5)
-              ? [...candidates].sort((a, b) => scoreCreatureThreat(state, a) - scoreCreatureThreat(state, b))[0]
+              ? [...candidates].sort(
+                  (a, b) => scoreCreatureThreat(state, a, boardLayerMap) - scoreCreatureThreat(state, b, boardLayerMap)
+                )[0]
               : undefined);
 
           if (chosenBlocker) {
@@ -704,7 +712,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       const oppMaxBlockerPower = state.zones.battlefield.reduce((max, id) => {
         const c = state.cards[id];
         if (!c || c.controllerId !== targetOpp.id || !isCreature(c.card) || c.tapped) return max;
-        const pt = getEffectivePowerToughness(state, id);
+        const pt = getEffectivePowerToughness(state, id, boardLayerMap);
         return Math.max(max, pt?.power ?? 0);
       }, 0);
 
@@ -720,9 +728,9 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
             continue;
           }
         }
-        const pt = getEffectivePowerToughness(state, atkId);
+        const pt = getEffectivePowerToughness(state, atkId, boardLayerMap);
         if (!pt || pt.power <= 0) continue;
-        const kws = getEffectiveKeywords(state, atkId);
+        const kws = getEffectiveKeywords(state, atkId, boardLayerMap);
         const safe =
           oppMaxBlockerPower === 0 ||
           hasKeyword(kws, 'flying') ||

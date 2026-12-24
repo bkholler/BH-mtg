@@ -17,11 +17,12 @@ import {
 } from './mechanics';
 import { damagePlaneswalker } from './planeswalkers';
 import {
+  applyCounterReplacements,
   applyDamageReplacements,
   applyLifeChangeReplacements,
   isPhasedOut,
 } from './replacements';
-import { appendLog, hasInternalTag, runStateBasedActions, setInternalTag } from './sba';
+import { appendLog, getInternalTagValue, hasInternalTag, runStateBasedActions, setInternalTag } from './sba';
 
 /** Check whether a battlefield permanent is currently an active Planeswalker (respecting DFC active faces). */
 export function isActivePlaneswalker(inst: CardInstance): boolean {
@@ -88,13 +89,18 @@ export function getEligibleAttackers(state: GameState, playerId: string): string
   const hasOpponent = state.players.some((p) => p.id !== playerId && !p.eliminated);
   if (!hasOpponent) return [];
 
+  const layerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
   const eligible: string[] = [];
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId || !isActiveCreature(inst, state.turnNumber)) continue;
+    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId) continue;
+    const isCrea = layerMap?.[id] ? layerMap[id].isCreature : isActiveCreature(inst, state.turnNumber);
+    if (!isCrea) continue;
     if (inst.tapped) continue;
 
-    const kws = getEffectiveKeywords(state, id);
+    const kws = getEffectiveKeywords(state, id, layerMap);
     if (hasKeyword(kws, 'defender')) continue;
     if (inst.summoningSick && !hasKeyword(kws, 'haste')) continue;
 
@@ -104,7 +110,11 @@ export function getEligibleAttackers(state: GameState, playerId: string): string
 }
 
 /** Return all creature instanceIds controlled by `playerId` legally able to block an incoming attacker. */
-export function getEligibleBlockers(state: GameState, playerId: string): string[] {
+export function getEligibleBlockers(
+  state: GameState,
+  playerId: string,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+): string[] {
   if (state.status !== 'playing') return [];
   if (state.step !== 'declare_blockers') return [];
   if (hasDefenderDeclaredBlockers(state, playerId)) return [];
@@ -114,10 +124,18 @@ export function getEligibleBlockers(state: GameState, playerId: string): string[
   );
   if (incomingAttackers.length === 0) return [];
 
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
   const candidateBlockers: string[] = [];
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId || !isActiveCreature(inst, state.turnNumber)) continue;
+    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId) continue;
+    const isCrea = layerMap?.[id] ? layerMap[id].isCreature : isActiveCreature(inst, state.turnNumber);
+    if (!isCrea) continue;
     if (inst.tapped) continue;
     candidateBlockers.push(id);
   }
@@ -125,9 +143,9 @@ export function getEligibleBlockers(state: GameState, playerId: string): string[
   // Respect Menace (CR 702.110): a lone blocker cannot legally block a Menace attacker alone
   const legallyBlockableAttackers = incomingAttackers.filter((atk) => {
     const legalForAtk = candidateBlockers.filter((bid) =>
-      canCreatureBlockAttacker(state, bid, atk.attackerId)
+      canCreatureBlockAttacker(state, bid, atk.attackerId, layerMap)
     );
-    const atkKws = getEffectiveKeywords(state, atk.attackerId);
+    const atkKws = getEffectiveKeywords(state, atk.attackerId, layerMap);
     if (hasKeyword(atkKws, 'menace')) {
       return legalForAtk.length >= 2;
     }
@@ -137,7 +155,7 @@ export function getEligibleBlockers(state: GameState, playerId: string): string[
   if (legallyBlockableAttackers.length === 0) return [];
 
   return candidateBlockers.filter((id) =>
-    legallyBlockableAttackers.some((atk) => canCreatureBlockAttacker(state, id, atk.attackerId))
+    legallyBlockableAttackers.some((atk) => canCreatureBlockAttacker(state, id, atk.attackerId, layerMap))
   );
 }
 
@@ -177,7 +195,8 @@ function escapeRegexLiteral(text: string): string {
 export function getBlockIneligibilityReason(
   state: GameState,
   blockerId: string,
-  attackerId: string
+  attackerId: string,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
 ): string | null {
   const blocker = state.cards[blockerId];
   const attacker = state.cards[attackerId];
@@ -189,9 +208,12 @@ export function getBlockIneligibilityReason(
   }
   if (blocker.tapped) return 'Tapped';
 
-  const layerMap = hasActiveLayerEffects(state)
-    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-    : null;
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
   const atkChars = layerMap?.[attackerId] ?? null;
   const blkChars = layerMap?.[blockerId] ?? null;
 
@@ -222,6 +244,22 @@ export function getBlockIneligibilityReason(
       ).test(blkOracle)
     ) {
       return 'Cannot block';
+    }
+    if (/can block only creatures with flying/i.test(blkOracle) && !hasKeyword(atkKws, 'flying')) {
+      return 'Can block only creatures with flying';
+    }
+  }
+
+  // Champion of Lambholt: "Creatures with power less than Champion of Lambholt's power can't block creatures you control."
+  for (const bfId of state.zones.battlefield) {
+    const perm = state.cards[bfId];
+    if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== attacker.controllerId) continue;
+    if (perm.card.name.trim().toLowerCase() !== 'champion of lambholt') continue;
+    if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+    const champPt = getEffectivePowerToughness(state, bfId, layerMap);
+    const blkPt = getEffectivePowerToughness(state, blockerId, layerMap);
+    if (champPt && blkPt && blkPt.power < champPt.power) {
+      return `Champion of Lambholt (power < ${champPt.power})`;
     }
   }
 
@@ -421,9 +459,10 @@ export function getBlockIneligibilityReason(
 export function canCreatureBlockAttacker(
   state: GameState,
   blockerId: string,
-  attackerId: string
+  attackerId: string,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
 ): boolean {
-  return getBlockIneligibilityReason(state, blockerId, attackerId) === null;
+  return getBlockIneligibilityReason(state, blockerId, attackerId, precomputedLayerMap) === null;
 }
 
 /** Validate and execute `DECLARE_ATTACKERS` on mutable draft `state` (CR 508.1). */
@@ -582,6 +621,10 @@ export function executeDeclareBlockers(
 
   const seenBlockers = new Set<string>();
   const blockersPerAttacker = new Map<string, string[]>();
+  const blkLayerMap =
+    declarations.length > 0 && hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
 
   for (const decl of declarations) {
     if (seenBlockers.has(decl.blockerId)) {
@@ -597,7 +640,12 @@ export function executeDeclareBlockers(
       return { ok: false, error: 'Target attacker is not attacking you.' };
     }
 
-    const blockReason = getBlockIneligibilityReason(state, decl.blockerId, decl.blockingAttackerId);
+    const blockReason = getBlockIneligibilityReason(
+      state,
+      decl.blockerId,
+      decl.blockingAttackerId,
+      blkLayerMap
+    );
     if (blockReason !== null) {
       const bName = blocker.card.name;
       const aName = state.cards[decl.blockingAttackerId]?.card.name ?? decl.blockingAttackerId;
@@ -612,7 +660,7 @@ export function executeDeclareBlockers(
 
   // Enforce Menace: an attacker with Menace must be blocked by 0 or >= 2 creatures!
   for (const [attackerId, blkIds] of blockersPerAttacker) {
-    const atkKws = getEffectiveKeywords(state, attackerId);
+    const atkKws = getEffectiveKeywords(state, attackerId, blkLayerMap);
     if (hasKeyword(atkKws, 'menace') && blkIds.length === 1) {
       const aName = state.cards[attackerId]?.card.name ?? attackerId;
       return {
@@ -637,21 +685,25 @@ export function executeDeclareBlockers(
   state.combat.blockers = allBlockers;
 
   const defender = state.players.find((p) => p.id === playerId);
-  if (declarations.length > 0) {
-    const summary = declarations
-      .map((d) => {
-        const bName = state.cards[d.blockerId]?.card.name ?? d.blockerId;
-        const aName = state.cards[d.blockingAttackerId]?.card.name ?? d.blockingAttackerId;
-        return `${bName} blocks ${aName}`;
-      })
-      .join(', ');
-    const msg = `${defender?.name ?? playerId} declares blockers: ${summary}.`;
-    events.push(msg);
-    appendLog(state, 'combat', msg, { actorPlayerId: playerId });
-  } else {
-    const msg = `${defender?.name ?? playerId} declares no blockers.`;
-    events.push(msg);
-    appendLog(state, 'combat', msg, { actorPlayerId: playerId });
+  const msg =
+    declarations.length > 0
+      ? `${defender?.name ?? playerId} declares blockers: ${declarations
+          .map((d) => {
+            const bName = state.cards[d.blockerId]?.card.name ?? d.blockerId;
+            const aName = state.cards[d.blockingAttackerId]?.card.name ?? d.blockingAttackerId;
+            return `${bName} blocks ${aName}`;
+          })
+          .join(', ')}.`
+      : `${defender?.name ?? playerId} declares no blockers.`;
+  events.push(msg);
+  appendLog(state, 'combat', msg, { actorPlayerId: playerId });
+
+  // Fire block triggers for creatures with "Whenever this creature attacks or blocks" (e.g. Elder Gargaroth)
+  for (const decl of declarations) {
+    const blk = state.cards[decl.blockerId];
+    if (blk && blk.card.name.trim().toLowerCase() === 'elder gargaroth') {
+      fireTriggers(state, 'attacks', { sourceInstanceId: blk.instanceId, actorPlayerId: playerId }, events);
+    }
   }
 
   return { ok: true };
@@ -660,10 +712,13 @@ export function executeDeclareBlockers(
 /** Check if any creature currently in combat has First Strike or Double Strike. */
 export function hasFirstStrikeDamageStep(state: GameState): boolean {
   if (!state.combat.active || state.combat.attackers.length === 0) return false;
+  const fsLayerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
   for (const atk of state.combat.attackers) {
     const atkCard = state.cards[atk.attackerId];
     if (atkCard && atkCard.zone === 'battlefield') {
-      const kws = getEffectiveKeywords(state, atk.attackerId);
+      const kws = getEffectiveKeywords(state, atk.attackerId, fsLayerMap);
       if (hasKeyword(kws, 'first strike') || hasKeyword(kws, 'double strike')) {
         return true;
       }
@@ -671,7 +726,7 @@ export function hasFirstStrikeDamageStep(state: GameState): boolean {
     for (const blkId of atk.blockerIds) {
       const blkCard = state.cards[blkId];
       if (blkCard && blkCard.zone === 'battlefield') {
-        const kws = getEffectiveKeywords(state, blkId);
+        const kws = getEffectiveKeywords(state, blkId, fsLayerMap);
         if (hasKeyword(kws, 'first strike') || hasKeyword(kws, 'double strike')) {
           return true;
         }
@@ -714,6 +769,13 @@ export function resolveCombatDamage(
   }> = [];
   const lifeGainedByPlayer = new Map<string, number>();
 
+  const vigorCountersToAdd = new Map<string, number>();
+
+  const recordVigorCounters = (targetId: string, count: number) => {
+    if (count <= 0) return;
+    vigorCountersToAdd.set(targetId, (vigorCountersToAdd.get(targetId) ?? 0) + count);
+  };
+
   const addCreatureDamage = (
     id: string,
     amount: number,
@@ -722,11 +784,16 @@ export function resolveCombatDamage(
   ): number => {
     if (amount <= 0) return 0;
     const rep = applyDamageReplacements(state, sourceId, { kind: 'creature', id }, amount, true);
+    if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
+      recordVigorCounters(rep.vigorTargetId, rep.vigorCounterCount);
+      return 0;
+    }
     if (rep.prevented || rep.finalAmount <= 0) return 0;
-    const prev = damageToCreatures.get(id) ?? { amount: 0, deathtouch: false, sourceId };
+    const actualTargetId = rep.redirectToCreatureId ?? id;
+    const prev = damageToCreatures.get(actualTargetId) ?? { amount: 0, deathtouch: false, sourceId };
     prev.amount += rep.finalAmount;
     prev.deathtouch = prev.deathtouch || deathtouch;
-    damageToCreatures.set(id, prev);
+    damageToCreatures.set(actualTargetId, prev);
     return rep.finalAmount;
   };
 
@@ -738,7 +805,17 @@ export function resolveCombatDamage(
   ): number => {
     if (amount <= 0) return 0;
     const rep = applyDamageReplacements(state, sourceId, { kind: 'creature', id }, amount, true);
+    if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
+      recordVigorCounters(rep.vigorTargetId, rep.vigorCounterCount);
+      return 0;
+    }
     if (rep.prevented || rep.finalAmount <= 0) return 0;
+    if (rep.redirectToCreatureId) {
+      const prev = damageToCreatures.get(rep.redirectToCreatureId) ?? { amount: 0, deathtouch: false, sourceId };
+      prev.amount += rep.finalAmount;
+      damageToCreatures.set(rep.redirectToCreatureId, prev);
+      return rep.finalAmount;
+    }
     const prev = damageToPlaneswalkers.get(id) ?? { amount: 0, sourceName, sourceId };
     prev.amount += rep.finalAmount;
     damageToPlaneswalkers.set(id, prev);
@@ -798,7 +875,22 @@ export function resolveCombatDamage(
           amount,
           true
         );
+        if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
+          recordVigorCounters(rep.vigorTargetId, rep.vigorCounterCount);
+          return 0;
+        }
         if (rep.prevented || rep.finalAmount <= 0) return 0;
+        if (rep.redirectToCreatureId) {
+          const prev = damageToCreatures.get(rep.redirectToCreatureId) ?? {
+            amount: 0,
+            deathtouch: atkHasDeathtouch,
+            sourceId: atk.attackerId,
+          };
+          prev.amount += rep.finalAmount;
+          prev.deathtouch = prev.deathtouch || atkHasDeathtouch;
+          damageToCreatures.set(rep.redirectToCreatureId, prev);
+          return rep.finalAmount;
+        }
         damageToPlayers.push({
           playerId: atk.defendingPlayerId,
           amount: rep.finalAmount,
@@ -890,7 +982,20 @@ export function resolveCombatDamage(
     }
   }
 
-  // 1. Apply ALL combat damage AND Lifelink simultaneously (CR 510.2)
+  // 1. Apply ALL combat damage, Vigor prevention counters, AND Lifelink simultaneously (CR 510.2)
+  for (const [id, count] of vigorCountersToAdd) {
+    const inst = state.cards[id];
+    if (!inst || inst.zone !== 'battlefield') continue;
+    const cRep = applyCounterReplacements(state, id, '+1/+1', count, 'effect');
+    if (cRep.finalAmount > 0) {
+      inst.counters['+1/+1'] = (inst.counters['+1/+1'] ?? 0) + cRep.finalAmount;
+      const vMsg = `Vigor prevents ${count} combat damage to ${inst.card.name} and puts ${cRep.finalAmount} +1/+1 counter(s) on it.`;
+      events.push(vMsg);
+      appendLog(state, 'ability', vMsg, { actorPlayerId: inst.controllerId, cardName: inst.card.name, instanceId: id });
+      fireTriggers(state, 'counters_put', { sourceInstanceId: id, actorPlayerId: inst.controllerId }, events);
+    }
+  }
+
   for (const [id, dmg] of damageToCreatures) {
     const inst = state.cards[id];
     if (!inst || inst.zone !== 'battlefield') continue;
@@ -901,6 +1006,57 @@ export function resolveCombatDamage(
     const msg = `${inst.card.name} takes ${dmg.amount} combat damage.`;
     events.push(msg);
     appendLog(state, 'damage', msg, { cardName: inst.card.name, instanceId: id });
+
+    // Stuffy Doll: Whenever dealt damage, deals that much damage to the chosen player
+    const instLow = inst.card.name.trim().toLowerCase();
+    if (instLow === 'stuffy doll' && dmg.amount > 0) {
+      const chosenPid =
+        getInternalTagValue(inst, 'chosen_player') ??
+        state.players.find((p) => p.id !== inst.controllerId && !p.eliminated)?.id;
+      const chosenPlayer = chosenPid ? state.players.find((p) => p.id === chosenPid && !p.eliminated) : null;
+      if (chosenPlayer) {
+        const sdRep = applyDamageReplacements(state, id, { kind: 'player', id: chosenPlayer.id }, dmg.amount, false);
+        if (!sdRep.prevented && sdRep.finalAmount > 0) {
+          const lr = applyLifeChangeReplacements(state, chosenPlayer.id, -sdRep.finalAmount);
+          if (!lr.blocked && lr.finalDelta !== 0) {
+            chosenPlayer.life += lr.finalDelta;
+          }
+          const sdMsg = `Stuffy Doll deals ${sdRep.finalAmount} damage to ${chosenPlayer.name} (life: ${chosenPlayer.life}).`;
+          events.push(sdMsg);
+          appendLog(state, 'damage', sdMsg, { actorPlayerId: inst.controllerId, cardName: 'Stuffy Doll', instanceId: id });
+        }
+      }
+    }
+
+    // Apex Altisaur Enrage: Whenever dealt damage, fights up to one target opposing creature (capped at 3/turn)
+    if (instLow === 'apex altisaur' && dmg.amount > 0) {
+      const enrageKey = `enrage_t${state.turnNumber}`;
+      const used = parseInt(getInternalTagValue(inst, enrageKey) ?? '0', 10) || 0;
+      if (used < 3 && state.stack.length <= 40) {
+        setInternalTag(inst, enrageKey, String(used + 1));
+        state.stack.push({
+          id: `stk_enrage_${state.actionSequence}_${state.stack.length + 1}_${id}`,
+          kind: 'triggered_ability',
+          sourceInstanceId: id,
+          controllerId: inst.controllerId,
+          cardName: inst.card.name,
+          card: inst.card,
+          abilityText: 'Enrage — Whenever Apex Altisaur is dealt damage, it fights up to one target creature you don\'t control.',
+          targets: [],
+          automationTier: 'scripted',
+          compiledEffects: [
+            {
+              id: 'enrage_apex_fight',
+              timing: 'triggered',
+              actions: [{ type: 'scripted_handler', scriptId: 'v4:fight' }],
+              description: 'Enrage — Apex Altisaur fights up to one target opposing creature.',
+              tier: 'scripted',
+            },
+          ],
+          createdAtTurn: state.turnNumber,
+        });
+      }
+    }
   }
 
   for (const [pwId, dmg] of damageToPlaneswalkers) {

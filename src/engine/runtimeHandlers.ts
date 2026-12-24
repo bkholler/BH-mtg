@@ -546,7 +546,7 @@ export function getExtendedSpellCostReduction(
       (pName === "herald's horn" ||
         pName === "urza's incubator" ||
         pName === 'goreclaw, terror of qal sisma' ||
-        /\bcreature spells you cast cost \{(\d+)\} less/i.test(pOracle)) &&
+        /(?:^|[\n.])\s*creature spells you cast cost \{(\d+)\} less/i.test(pOracle)) &&
       isCreature(cardInst.card)
     ) {
       if (pName === "urza's incubator") reduction += 2;
@@ -554,7 +554,7 @@ export function getExtendedSpellCostReduction(
         const basePow = parseInt(cardInst.card.power ?? '0', 10) || 0;
         if (basePow >= 4) reduction += 2;
       } else {
-        const m = pOracle.match(/\bcreature spells you cast cost \{(\d+)\} less/i);
+        const m = pOracle.match(/(?:^|[\n.])\s*creature spells you cast cost \{(\d+)\} less/i);
         reduction += m ? parseInt(m[1], 10) : 1;
       }
     } else if (
@@ -896,6 +896,22 @@ export function executeExtendedScriptedHandler(
         : state.stack.length - 1;
     if (idx < 0) return true;
     const countered = state.stack[idx];
+    if (countered.kind === 'spell' && countered.card) {
+      const cOracle = (countered.card.oracleText ?? '').toLowerCase();
+      const uncounterableSelf = /this\s+spell\s+can't\s+be\s+countered/i.test(cOracle);
+      const uncounterableByBoard =
+        isCreature(countered.card) &&
+        state.zones.battlefield.some((bfId) => {
+          const perm = state.cards[bfId];
+          if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== countered.controllerId) return false;
+          const pn = perm.card.name.trim().toLowerCase();
+          return pn === 'frenzied baloth' || pn === 'rhythm of the wild' || pn === 'destiny spinner' || pn === 'prowling serpopard';
+        });
+      if (uncounterableSelf || uncounterableByBoard) {
+        events.push(`${countered.cardName} cannot be countered.`);
+        return true;
+      }
+    }
     if (filter === 'noncreature' && countered.card && isCreature(countered.card)) return true;
     if (filter === 'instant' && countered.card && !isInstant(countered.card)) return true;
     if (
@@ -1457,7 +1473,7 @@ export function executeExtendedScriptedHandler(
       if (countMetric(state, controllerId, 'own_lands') >= 5) controller.manaPool.C += 2;
     } else if (kind === 'cabal_coffers') {
       controller.manaPool.B += countMetric(state, controllerId, 'swamps_you_control');
-    } else if (kind === 'nykthos' || kind === 'three_tree_city') {
+    } else if (kind === 'nykthos') {
       let bestColor: ManaColor = 'G';
       let bestVal = 0;
       for (const c of WUBRG) {
@@ -1468,6 +1484,44 @@ export function executeExtendedScriptedHandler(
         }
       }
       controller.manaPool[bestColor] += Math.max(1, bestVal);
+    } else if (kind === 'three_tree_city') {
+      // Count largest creature subtype (or chosen_type) among creatures you control
+      const src = state.cards[stackItem.sourceInstanceId];
+      const chosen = src ? getInternalTagValue(src, 'chosen_type') : null;
+      let count = 0;
+      if (chosen) {
+        count = state.zones.battlefield.filter((id) => {
+          const c = state.cards[id];
+          return Boolean(c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card) && c.card.typeLine.toLowerCase().includes(chosen.toLowerCase()));
+        }).length;
+      } else {
+        const subCounts = new Map<string, number>();
+        for (const id of state.zones.battlefield) {
+          const c = state.cards[id];
+          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isCreature(c.card)) continue;
+          const dash = c.card.typeLine.indexOf('—');
+          if (dash === -1) continue;
+          for (const sub of c.card.typeLine.slice(dash + 1).split(/\s+/)) {
+            const s = sub.trim().toLowerCase();
+            if (s) subCounts.set(s, (subCounts.get(s) ?? 0) + 1);
+          }
+        }
+        for (const v of subCounts.values()) if (v > count) count = v;
+      }
+      const cmdColors = controller.commanders.flatMap((cid) => state.cards[cid]?.card.colorIdentity ?? []);
+      const pick = (cmdColors.find((c) => c !== 'C') as ManaColor | undefined) ?? 'G';
+      controller.manaPool[pick] += Math.max(1, count);
+    } else if (kind === 'selvala') {
+      let maxPow = 0;
+      for (const id of state.zones.battlefield) {
+        const c = state.cards[id];
+        if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isCreature(c.card)) continue;
+        const pt = getEffectivePowerToughness(state, id);
+        if (pt && pt.power > maxPow) maxPow = pt.power;
+      }
+      const cmdColors = controller.commanders.flatMap((cid) => state.cards[cid]?.card.colorIdentity ?? []);
+      const pick = (cmdColors.find((c) => c !== 'C') as ManaColor | undefined) ?? 'G';
+      controller.manaPool[pick] += Math.max(0, maxPow);
     } else if (kind === 'exotic_orchard' || kind === 'reflecting_pool' || kind === 'any_color') {
       const cmdColors = controller.commanders.flatMap((cid) => state.cards[cid]?.card.colorIdentity ?? []);
       const pick = (cmdColors.find((c) => c !== 'C') as ManaColor | undefined) ?? 'C';

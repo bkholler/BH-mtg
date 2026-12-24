@@ -47,6 +47,11 @@ export interface DamageReplacementResult {
   finalAmount: number;
   prevented: boolean;
   appliedSources: string[];
+  /** If set (e.g. Ancient Adamantoise), damage is redirected to this creature on the battlefield. */
+  redirectToCreatureId?: string;
+  /** If set (Vigor), prevented damage is converted into this many +1/+1 counters on `vigorTargetId`. */
+  vigorTargetId?: string;
+  vigorCounterCount?: number;
 }
 
 export interface LifeChangeReplacementResult {
@@ -242,7 +247,8 @@ export function getActiveCombatFogSource(state: GameState): string | null {
  */
 function isDamageUnpreventable(
   state: GameState,
-  computed: Record<string, ComputedCardCharacteristics>
+  computed: Record<string, ComputedCardCharacteristics>,
+  isCombat = false
 ): boolean {
   const extended = state as GameState & { damageCantBePreventedThisTurn?: boolean };
   if (extended.damageCantBePreventedThisTurn === true) return true;
@@ -253,6 +259,7 @@ function isDamageUnpreventable(
     if (!inst || !c || isPhasedOut(inst) || c.abilitiesRemoved) continue;
     const lower = inst.card.name.trim().toLowerCase();
     if (lower === 'leyline of punishment') return true;
+    if (isCombat && (lower === 'frenzied baloth' || lower === 'questing beast')) return true;
   }
   return false;
 }
@@ -600,6 +607,7 @@ const ELDRAZI_GRAVEYARD_SHUFFLERS = new Set([
   'emrakul, the aeons torn',
   'kozilek, butcher of truth',
   'ulamog, the infinite gyre',
+  'vigor',
 ]);
 
 /**
@@ -791,7 +799,7 @@ export function applyDamageReplacements(
     includeInstanceIds: sourceInstanceId ? [sourceInstanceId] : undefined,
   });
   const activePerms = getActiveBattlefieldPermanents(state, computed);
-  const unpreventable = isDamageUnpreventable(state, computed);
+  const unpreventable = isDamageUnpreventable(state, computed, isCombat);
 
   // 0. Phased-out creatures are treated as though they do not exist (CR 702.26b)
   if (target.kind === 'creature') {
@@ -805,10 +813,29 @@ export function applyDamageReplacements(
     }
   }
 
+  // 0b. Ancient Adamantoise: "All damage that would be dealt to you and other permanents you control is dealt to this creature instead."
+  let effectiveTarget = target;
+  let redirectToCreatureId: string | undefined;
+  const origAffectedPlayerId =
+    target.kind === 'player' ? target.id : state.cards[target.id]?.controllerId ?? null;
+  if (origAffectedPlayerId) {
+    const adamantoise = activePerms.find(
+      ({ inst, comp, lowerName }) =>
+        lowerName === 'ancient adamantoise' &&
+        inst.controllerId === origAffectedPlayerId &&
+        comp.isCreature &&
+        !(target.kind === 'creature' && target.id === inst.instanceId)
+    );
+    if (adamantoise) {
+      redirectToCreatureId = adamantoise.inst.instanceId;
+      effectiveTarget = { kind: 'creature', id: adamantoise.inst.instanceId };
+    }
+  }
+
   // 1. Prevention effects (CR 615) — skipped only if damage can't be prevented
   if (!unpreventable) {
-    if (target.kind === 'player') {
-      const prot = hasProtectionFromEverything(state, target.id);
+    if (effectiveTarget.kind === 'player') {
+      const prot = hasProtectionFromEverything(state, effectiveTarget.id);
       if (prot.active) {
         return {
           finalAmount: 0,
@@ -829,10 +856,10 @@ export function applyDamageReplacements(
       }
     }
 
-    if (target.kind === 'player') {
+    if (effectiveTarget.kind === 'player') {
       for (const { inst, lowerName } of activePerms) {
         if (
-          inst.controllerId === target.id &&
+          inst.controllerId === effectiveTarget.id &&
           (lowerName === 'glacial chasm' || lowerName === 'solitary confinement')
         ) {
           return {
@@ -857,7 +884,7 @@ export function applyDamageReplacements(
     : Boolean(sourceInst && parseCardTypeLine(sourceInst.card).cardTypes.includes('Creature'));
 
   const affectedPlayerId =
-    target.kind === 'player' ? target.id : state.cards[target.id]?.controllerId ?? null;
+    effectiveTarget.kind === 'player' ? effectiveTarget.id : state.cards[effectiveTarget.id]?.controllerId ?? null;
 
   const multipliers: Array<{ factor: number; source: string }> = [];
   const additives: Array<{ bonus: number; source: string }> = [];
@@ -919,10 +946,42 @@ export function applyDamageReplacements(
     appliedSources.push(a.source);
   }
 
+  if (redirectToCreatureId) {
+    appliedSources.push('Ancient Adamantoise');
+  }
+
+  // Vigor (CR 615): "If damage would be dealt to another creature you control, prevent that damage.
+  // Put a +1/+1 counter on that creature for each 1 damage prevented this way."
+  if (!unpreventable && effectiveTarget.kind === 'creature' && finalAmount > 0 && affectedPlayerId) {
+    const targetComp = computed[effectiveTarget.id];
+    const targetIsActualCreature =
+      targetComp ? targetComp.isCreature : Boolean(state.cards[effectiveTarget.id] && parseCardTypeLine(state.cards[effectiveTarget.id].card).cardTypes.includes('Creature'));
+    if (targetIsActualCreature) {
+      const vigor = activePerms.find(
+        ({ inst, lowerName }) =>
+          lowerName === 'vigor' &&
+          inst.controllerId === affectedPlayerId &&
+          inst.instanceId !== effectiveTarget.id
+      );
+      if (vigor) {
+        appliedSources.push(vigor.inst.card.name);
+        return {
+          finalAmount: 0,
+          prevented: true,
+          appliedSources,
+          redirectToCreatureId,
+          vigorTargetId: effectiveTarget.id,
+          vigorCounterCount: finalAmount,
+        };
+      }
+    }
+  }
+
   return {
     finalAmount,
     prevented: false,
     appliedSources,
+    redirectToCreatureId,
   };
 }
 
@@ -1133,6 +1192,10 @@ export function evaluateEnteredTapped(
       `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+fewer\\s+other\\s+lands`,
       'i'
     );
+    const dndFastlandRegex = new RegExp(
+      `^if\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands,\\s*${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
+      'i'
+    );
     const slowlandRegex = new RegExp(
       `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands`,
       'i'
@@ -1218,6 +1281,25 @@ export function evaluateEnteredTapped(
           );
         }).length;
         if (otherLands > 2) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+
+      if (dndFastlandRegex.test(line)) {
+        const otherLands = state.zones.battlefield.filter((bfId) => {
+          if (bfId === instanceId) return false;
+          const other = state.cards[bfId];
+          const otherComp = computed[bfId];
+          return Boolean(
+            other &&
+              otherComp &&
+              !isPhasedOut(other) &&
+              other.controllerId === inst.controllerId &&
+              otherComp.isLand
+          );
+        }).length;
+        if (otherLands >= 2) {
           appliedSources.push(inst.card.name);
         }
         break;

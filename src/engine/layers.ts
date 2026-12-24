@@ -174,6 +174,9 @@ const NAMED_LAYER_6_OR_7_SOURCES = new Set([
   'elesh norn, grand cenobite',
   "mirari's wake",
   "night of souls' betrayal",
+  'lignify',
+  "kenrith's transformation",
+  'song of the dryads',
 ]);
 
 interface ParsedTypeLine {
@@ -946,6 +949,208 @@ function collectLayer4Effects(
           }
         },
       });
+      continue;
+    }
+
+    // Lignify (Layer 4): Enchanted creature is a Treefolk
+    if (lowerName === 'lignify' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L4_lignify_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted creature is a Treefolk.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        getAffectedIds: (wMap) => {
+          const h = wMap.get(hostId);
+          return h && !h.phasedOut && h.instance.zone === 'battlefield' && isWorkingCreature(h) ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const h = wMap.get(hostId);
+          if (!h || h.phasedOut || h.instance.zone !== 'battlefield' || !isWorkingCreature(h)) return;
+          // Preserve land subtypes if any, replace creature subtypes with Treefolk
+          const preservedLandSubs = h.subtypes.filter((s) => ALL_LAND_SUBTYPES.has(s));
+          h.subtypes = [...preservedLandSubs, 'Treefolk'];
+          if (recordLog) {
+            h.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Becomes a Treefolk.',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
+    // Kenrith's Transformation (Layer 4): Enchanted creature is an Elk creature (loses all other card/creature types)
+    if (lowerName === "kenrith's transformation" && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L4_kenriths_transform_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted creature is an Elk creature.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        getAffectedIds: (wMap) => {
+          const h = wMap.get(hostId);
+          return h && !h.phasedOut && h.instance.zone === 'battlefield' ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const h = wMap.get(hostId);
+          if (!h || h.phasedOut || h.instance.zone !== 'battlefield') return;
+          h.cardTypes = ['Creature'];
+          h.subtypes = ['Elk'];
+          if (recordLog) {
+            h.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Becomes an Elk Creature (loses other card and creature types).',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
+    // Song of the Dryads (Layer 4): Enchanted permanent is a colorless Forest land (loses all other card types & rules text abilities, gains {T}: Add {G})
+    if (lowerName === 'song of the dryads' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L4_song_of_the_dryads_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted permanent is a Forest land.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        getAffectedIds: (wMap) => {
+          const h = wMap.get(hostId);
+          return h && !h.phasedOut && h.instance.zone === 'battlefield' ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const h = wMap.get(hostId);
+          if (!h || h.phasedOut || h.instance.zone !== 'battlefield') return;
+          h.cardTypes = ['Land'];
+          h.subtypes = ['Forest'];
+          h.abilitiesRemoved = true;
+          h.keywords.clear();
+          h.producedMana = ['G'];
+          if (recordLog) {
+            h.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Becomes a Forest Land (loses abilities; gains {T}: Add {G}).',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+    }
+  }
+
+  // Instance-local Layer 4 effects: Enduring Vitality returned as Enchantment-only, Beorn's Bear subtype grant, animated creature lands
+  for (const bfId of state.zones.battlefield) {
+    const w = working.get(bfId);
+    if (!w || w.phasedOut || !w.instance.notes) continue;
+    const notes = w.instance.notes;
+
+    if (notes.includes('__enduring_enchantment_only:1')) {
+      effects.push({
+        id: `L4_enduring_ench_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: w.activeName,
+        description: "It's an enchantment (not a creature).",
+        timestamp: w.timestamp,
+        requiresSourceAbilities: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const t = wMap.get(bfId);
+          if (!t) return;
+          t.cardTypes = ['Enchantment'];
+          t.subtypes = [];
+          t.power = null;
+          t.toughness = null;
+          if (recordLog) {
+            t.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: t.activeName,
+              description: "It's an enchantment (not a creature).",
+              timestamp: t.timestamp,
+            });
+          }
+        },
+      });
+    }
+
+    if (notes.includes('__added_subtype_bear:1')) {
+      effects.push({
+        id: `L4_beorn_bear_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: 'Beorn the Fierce',
+        description: 'Becomes a Bear in addition to its other types.',
+        timestamp: w.timestamp,
+        requiresSourceAbilities: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const t = wMap.get(bfId);
+          if (!t) return;
+          addUnique(t.subtypes, 'Bear');
+          if (recordLog) {
+            t.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: 'Beorn the Fierce',
+              description: 'Gains Bear creature type.',
+              timestamp: t.timestamp,
+            });
+          }
+        },
+      });
+    }
+
+    const animMatch = notes.match(
+      new RegExp(`__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`)
+    );
+    if (animMatch) {
+      const animSub = animMatch[4];
+      effects.push({
+        id: `L4_anim_land_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: w.activeName,
+        description: `Becomes a ${animSub} creature until end of turn (still a land).`,
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + w.bfIndex + 1 },
+        requiresSourceAbilities: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const t = wMap.get(bfId);
+          if (!t) return;
+          addUnique(t.cardTypes, 'Creature');
+          addUnique(t.subtypes, animSub);
+          if (recordLog) {
+            t.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: t.activeName,
+              description: `Animated as ${animSub} Creature until EOT.`,
+              timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + t.bfIndex + 1 },
+            });
+          }
+        },
+      });
     }
   }
 
@@ -956,13 +1161,21 @@ function collectLayer4Effects(
  * Apply Layer 5 (Color-Changing) continuous effects (e.g. Mycosynth Lattice).
  */
 function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardState>): void {
-  const colorChangers: Array<{ src: WorkingCardState; kind: 'mycosynth_lattice' }> = [];
+  const colorChangers: Array<{
+    src: WorkingCardState;
+    kind: 'mycosynth_lattice' | 'kenriths_transformation' | 'song_of_the_dryads';
+  }> = [];
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
     if (!src || src.phasedOut || src.abilitiesRemoved) continue;
-    if (src.activeName.trim().toLowerCase() === 'mycosynth lattice') {
+    const low = src.activeName.trim().toLowerCase();
+    if (low === 'mycosynth lattice') {
       colorChangers.push({ src, kind: 'mycosynth_lattice' });
+    } else if (low === "kenrith's transformation" && src.instance.attachedTo) {
+      colorChangers.push({ src, kind: 'kenriths_transformation' });
+    } else if (low === 'song of the dryads' && src.instance.attachedTo) {
+      colorChangers.push({ src, kind: 'song_of_the_dryads' });
     }
   }
 
@@ -982,6 +1195,42 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
           timestamp: eff.src.timestamp,
         });
       }
+    } else if (eff.kind === 'kenriths_transformation') {
+      const host = eff.src.instance.attachedTo ? working.get(eff.src.instance.attachedTo) : undefined;
+      if (host && !host.phasedOut && host.instance.zone === 'battlefield') {
+        host.colors = ['G'];
+        host.appliedEffects.push({
+          layer: '5',
+          sourceInstanceId: eff.src.instance.instanceId,
+          sourceName: eff.src.activeName,
+          description: 'Becomes green.',
+          timestamp: eff.src.timestamp,
+        });
+      }
+    } else if (eff.kind === 'song_of_the_dryads') {
+      const host = eff.src.instance.attachedTo ? working.get(eff.src.instance.attachedTo) : undefined;
+      if (host && !host.phasedOut && host.instance.zone === 'battlefield') {
+        host.colors = [];
+        host.appliedEffects.push({
+          layer: '5',
+          sourceInstanceId: eff.src.instance.instanceId,
+          sourceName: eff.src.activeName,
+          description: 'Becomes colorless.',
+          timestamp: eff.src.timestamp,
+        });
+      }
+    }
+  }
+
+  // Animated creature lands color (Layer 5)
+  for (const bfId of state.zones.battlefield) {
+    const w = working.get(bfId);
+    if (!w || w.phasedOut || !w.instance.notes) continue;
+    const animMatch = w.instance.notes.match(
+      new RegExp(`__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`)
+    );
+    if (animMatch && animMatch[3] !== 'C') {
+      w.colors = [animMatch[3] as ManaColor];
     }
   }
 }
@@ -1032,6 +1281,41 @@ function collectLayer6Effects(
                 timestamp: src.timestamp,
               });
             }
+          }
+        },
+      });
+      continue;
+    }
+
+    // Lignify & Kenrith's Transformation (Layer 6): Enchanted creature loses all abilities
+    if ((lowerName === 'lignify' || lowerName === "kenrith's transformation") && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L6_aura_strip_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted creature loses all abilities.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        getAffectedIds: (wMap) => {
+          const h = wMap.get(hostId);
+          return h && !h.phasedOut && h.instance.zone === 'battlefield' ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const h = wMap.get(hostId);
+          if (!h || h.phasedOut || h.instance.zone !== 'battlefield') return;
+          h.abilitiesRemoved = true;
+          h.keywords.clear();
+          h.producedMana = [];
+          if (recordLog) {
+            h.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Loses all abilities.',
+              timestamp: src.timestamp,
+            });
           }
         },
       });
@@ -1402,7 +1686,7 @@ function collectLayer6Effects(
     }
 
     // Generic compiled static_anthem keyword grants (e.g. Levitation, Fervor, custom Equipment/Auras/Lords)
-    if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName)) {
+    if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName) && src.activeOracleText.length > 0) {
       const compiled = compileCard(src.instance.card);
       for (let eIdx = 0; eIdx < compiled.effects.length; eIdx++) {
         const eff = compiled.effects[eIdx];
@@ -1888,6 +2172,23 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
       continue;
     }
 
+    // Lignify (0/4) & Kenrith's Transformation (3/3) Layer 7b base P/T
+    if ((lowerName === 'lignify' || lowerName === "kenrith's transformation") && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      const setP = lowerName === 'lignify' ? 0 : 3;
+      const setT = lowerName === 'lignify' ? 4 : 3;
+      setters.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        setPower: setP,
+        setToughness: setT,
+        matches: (t) => !t.phasedOut && t.instance.instanceId === hostId && isWorkingCreature(t),
+        description: `Sets base power and toughness to ${setP}/${setT}.`,
+      });
+      continue;
+    }
+
     // Generic Oracle-text base P/T setting static abilities
     const basePtMatch = src.activeOracleText.match(
       /(all creatures|other creatures|creatures you control|creatures your opponents control|equipped creature|enchanted creature)\s+(?:have|has)\s+base power and toughness\s+(\d+)\/(\d+)/i
@@ -1918,6 +2219,28 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
           return false;
         },
         description: `Sets base power and toughness to ${setP}/${setT}.`,
+      });
+    }
+  }
+
+  // Animated creature lands Layer 7b base P/T
+  for (const bfId of state.zones.battlefield) {
+    const w = working.get(bfId);
+    if (!w || w.phasedOut || !w.instance.notes) continue;
+    const animMatch = w.instance.notes.match(
+      new RegExp(`__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`)
+    );
+    if (animMatch) {
+      const pVal = parseInt(animMatch[1], 10);
+      const tVal = parseInt(animMatch[2], 10);
+      setters.push({
+        sourceInstanceId: bfId,
+        sourceName: w.activeName,
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + w.bfIndex + 1 },
+        setPower: pVal,
+        setToughness: tVal,
+        matches: (t) => t.instance.instanceId === bfId,
+        description: `Sets base power and toughness to ${pVal}/${tVal} until end of turn.`,
       });
     }
   }
@@ -2055,7 +2378,7 @@ function applyLayer7cModifiersAndCounters(
       continue;
     }
 
-    if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName)) {
+    if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName) && src.activeOracleText.length > 0) {
       const compiled = compileCard(src.instance.card);
       let foundCompiledPt = false;
       for (const eff of compiled.effects) {
@@ -2270,11 +2593,23 @@ function applyLayer7dSwitches(state: GameState, working: Map<string, WorkingCard
  * Determine whether `target` has an entered-tapped replacement override active from battlefield stax
  * (Blind Obedience, Kismet, Frozen Aether, Authority of the Consuls, Thalia, Root Maze).
  */
+const ENTERED_TAPPED_STAX_NAMES = new Set([
+  'blind obedience',
+  'kismet',
+  'frozen aether',
+  'loxodon gatekeeper',
+  'authority of the consuls',
+  'thalia, heretic cathar',
+  'root maze',
+]);
+
 function computeEnteredTappedOverride(
   state: GameState,
   target: WorkingCardState,
-  working: Map<string, WorkingCardState>
+  working: Map<string, WorkingCardState>,
+  staxIds?: readonly string[]
 ): boolean {
+  if (staxIds && staxIds.length === 0) return false;
   let isArt = isWorkingArtifact(target);
   const isCrea = isWorkingCreature(target);
   let isLnd = isWorkingLand(target);
@@ -2298,7 +2633,8 @@ function computeEnteredTappedOverride(
     }
   }
 
-  for (const bfId of state.zones.battlefield) {
+  const scanIds = staxIds ?? state.zones.battlefield;
+  for (const bfId of scanIds) {
     if (bfId === target.instance.instanceId) continue;
     const stax = working.get(bfId);
     if (!stax || stax.phasedOut || stax.abilitiesRemoved) continue;
@@ -2523,6 +2859,16 @@ export function evaluateContinuousEffects(
   // Layer 7d: P/T switching effects
   applyLayer7dSwitches(state, working);
 
+  // Pre-collect entered-tapped stax sources ONCE so finalize loop stays O(B) instead of O(B^2)!
+  const enteredTappedStaxIds: string[] = [];
+  for (const bfId of state.zones.battlefield) {
+    const stax = working.get(bfId);
+    if (!stax || stax.phasedOut || stax.abilitiesRemoved) continue;
+    if (ENTERED_TAPPED_STAX_NAMES.has(stax.activeName.trim().toLowerCase())) {
+      enteredTappedStaxIds.push(bfId);
+    }
+  }
+
   // Finalize immutable ComputedCardCharacteristics records
   const results: Record<string, ComputedCardCharacteristics> = {};
   for (const [instanceId, w] of working) {
@@ -2563,7 +2909,7 @@ export function evaluateContinuousEffects(
       abilitiesRemoved: w.abilitiesRemoved,
       colors: sortManaColors(w.colors, false),
       producedMana: sortManaColors(w.producedMana, true),
-      enteredTappedOverride: computeEnteredTappedOverride(state, w, working),
+      enteredTappedOverride: computeEnteredTappedOverride(state, w, working, enteredTappedStaxIds),
       isCreature: isCrea,
       isLand: isLnd,
       isBasicLand: isBasic,

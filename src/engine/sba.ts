@@ -308,8 +308,30 @@ export function moveCardToZone(
   // Remove from all zone arrays so a card can NEVER appear in two zones
   removeCardFromAllZones(state, instanceId);
 
+  // Track creatures dying this turn for Morbid / Purple Worm
+  if (fromZone === 'battlefield' && replacedZone === 'graveyard' && isActiveCreature(card, state.turnNumber)) {
+    state.creaturesDiedThisTurn = (state.creaturesDiedThisTurn ?? 0) + 1;
+  }
+
   // If moving off the battlefield, clear transient battlefield state and detach any equipment/auras
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield') {
+    // Return control of any permanent stolen "for as long as you control this creature" (e.g. Mind Flayer)
+    const stealPrefix = `__control_while_source_controlled:${instanceId}:`;
+    for (const bfId of state.zones.battlefield) {
+      const stolen = state.cards[bfId];
+      if (!stolen || !stolen.notes || !stolen.notes.includes(stealPrefix)) continue;
+      const tagVal = getInternalTagValue(stolen, 'control_while_source_controlled');
+      if (tagVal && tagVal.startsWith(`${instanceId}:`)) {
+        const origCtrl = tagVal.slice(instanceId.length + 1);
+        removeInternalTag(stolen, 'control_while_source_controlled');
+        if (origCtrl && stolen.controllerId !== origCtrl) {
+          stolen.controllerId = origCtrl;
+          stolen.summoningSick = isCreature(stolen.card);
+          removePermanentFromCombat(state, stolen.instanceId);
+        }
+      }
+    }
+
     // If this was a control-changing Aura leaving the battlefield, return host control to owner (CR 302.6 / 506.4)
     if (
       card.attachedTo &&
@@ -365,6 +387,21 @@ export function moveCardToZone(
     removeInternalTag(card, 'sakashima_copy_tgh');
     removeInternalTag(card, 'sakashima_copy_kws');
     removeInternalTag(card, 'sakashima_copy_name');
+    removeInternalTag(card, 'sakashima_copy_source_id');
+    // Preserve whether Enduring Vitality died while already an enchantment-only (so its dies trigger won't loop!)
+    if (
+      card.card.name.trim().toLowerCase() === 'enduring vitality' &&
+      getInternalTagValue(card, 'enduring_enchantment_only') === '1'
+    ) {
+      setInternalTag(card, 'died_as_enchantment_only', '1');
+    }
+    removeInternalTag(card, 'enduring_enchantment_only');
+    removeInternalTag(card, 'added_subtype_bear');
+    removeInternalTag(card, 'chosen_player');
+    removeInternalTag(card, 'animated_land_eot');
+    removeInternalTag(card, 'noted_types');
+    removeInternalTag(card, 'echo_pending');
+    removeInternalTag(card, 'control_while_source_controlled');
 
     // Detach any attachments pointing to this permanent (preserve LKI tag for "equipped/enchanted creature dies" triggers!)
     for (const bfId of state.zones.battlefield) {
@@ -804,6 +841,7 @@ export function runStateBasedActions(
     // Snapshot battlefield BEFORE simultaneous SBA deaths so Blood Artist / Zulaport see all dying creatures (CR 603.10a)!
     const bfSnapshot = [...state.zones.battlefield];
     const sbaDyingIds: Array<{ id: string; msg: string; cardName: string; prevCtrl: string }> = [];
+    let sbaLayerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined = undefined;
 
     for (const id of bfSnapshot) {
       const inst = state.cards[id];
@@ -835,10 +873,15 @@ export function runStateBasedActions(
       // CR 708.2 / 702.122: Check active creatures (face-down 2/2s, crewed Vehicles, active DFC creature faces)
       if (!isActiveCreature(inst, state.turnNumber)) continue;
 
-      const pt = getEffectivePowerToughness(state, id);
+      if (sbaLayerMap === undefined) {
+        sbaLayerMap = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+      }
+      const pt = getEffectivePowerToughness(state, id, sbaLayerMap);
       if (!pt) continue;
 
-      const keywords = getEffectiveKeywords(state, id);
+      const keywords = getEffectiveKeywords(state, id, sbaLayerMap);
       const isIndestructible = hasKeyword(keywords, 'indestructible');
       const tookDeathtouchDamage = hasInternalTag(inst, 'deathtouch_damaged');
 
@@ -873,9 +916,12 @@ export function runStateBasedActions(
 
     if (sbaDyingIds.length > 0) {
       changed = true;
-      const layerMap = hasActiveLayerEffects(state)
-        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-        : null;
+      const layerMap =
+        sbaLayerMap !== undefined
+          ? sbaLayerMap
+          : hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
       if (sbaDyingIds.length === 1) {
         const d = sbaDyingIds[0];
         const deadInst = state.cards[d.id];

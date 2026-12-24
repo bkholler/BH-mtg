@@ -510,6 +510,37 @@ export function getManaSourceInfo(
     }
   }
 
+  // Jaheira, Friend of the Forest: Tokens you control (creature AND noncreature tokens like Food/Treasure!) have "{T}: Add {G}."
+  if (instance.isToken) {
+    const hasJaheira = state.zones.battlefield.some((id) => {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) return false;
+      if (precomputedLayerMap?.[id]?.abilitiesRemoved) return false;
+      return c.card.name.trim().toLowerCase() === 'jaheira, friend of the forest';
+    });
+    if (hasJaheira) {
+      if (!afterLayer) {
+        return applyHighTideIfIsland({
+          instanceId: instance.instanceId,
+          colors: ['G'],
+          amount: 1,
+          anyColor: false,
+          requiresGenericInput: 0,
+          priority: isCreatureCard ? 35 : 27,
+        });
+      }
+      const mergedColors = Array.from(new Set([...afterLayer.colors, 'G' as ManaColor]));
+      const preserveBase =
+        afterLayer.baseColors ??
+        (afterLayer.amount > 1 || afterLayer.producesMultiBundle ? [...afterLayer.colors] : undefined);
+      return applyHighTideIfIsland({
+        ...afterLayer,
+        colors: mergedColors,
+        baseColors: preserveBase,
+      });
+    }
+  }
+
   // Creature mana-granting permanents (Springleaf Parade for creature tokens; Cryptolith Rite / Enduring Vitality / Elven Chorus for all creatures)
   if (isCreatureCard) {
     let grantsAnyColorToCreature = false;
@@ -925,6 +956,76 @@ function getPrintedManaSourceInfo(
       anyColor: false,
       requiresGenericInput: 0,
       priority: hasPower4 ? 29 : 34,
+    };
+  }
+
+  if (nameLower === 'ilysian caryatid') {
+    let hasPower4 = false;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      const pt = getEffectivePowerToughness(state, id, precomputedLayerMap);
+      if (pt && pt.power >= 4) {
+        hasPower4 = true;
+        break;
+      }
+    }
+    return {
+      instanceId: instance.instanceId,
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      amount: hasPower4 ? 2 : 1,
+      anyColor: true,
+      requiresGenericInput: 0,
+      priority: hasPower4 ? 30 : 35,
+    };
+  }
+
+  if (nameLower === 'gwenna, eyes of gaea') {
+    return {
+      instanceId: instance.instanceId,
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      amount: 2,
+      anyColor: true,
+      requiresGenericInput: 0,
+      priority: 31,
+    };
+  }
+
+  if (nameLower === 'selvala, heart of the wilds') {
+    let maxPow = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      const pt = getEffectivePowerToughness(state, id, precomputedLayerMap);
+      if (pt && pt.power > maxPow) maxPow = pt.power;
+    }
+    if (maxPow < 2) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      amount: maxPow,
+      anyColor: true,
+      requiresGenericInput: 1,
+      priority: 44,
+    };
+  }
+
+  if (nameLower.startsWith('growing rites of itlimoc')) {
+    if (instance.activeFaceIndex !== 1) return null;
+    let creatureCount = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (c && !isPhasedOut(c) && c.controllerId === playerId && c.card.typeLine.toLowerCase().includes('creature')) {
+        creatureCount++;
+      }
+    }
+    return {
+      instanceId: instance.instanceId,
+      colors: ['G'],
+      amount: Math.max(1, creatureCount),
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: 19,
     };
   }
 

@@ -98,11 +98,17 @@ export function isCrewedVehicle(instance: CardInstance, turnNumber: number): boo
 /** Return true when `instance` is currently a creature on the battlefield (including crewed Vehicles, face-down creatures, base P/T animated permanents & transformed back faces). */
 export function isActiveCreature(instance: CardInstance, turnNumber: number): boolean {
   if (instance.zone === 'battlefield' && instance.faceDown) return true;
+  if (instance.zone === 'battlefield' && instance.notes?.includes('__enduring_enchantment_only:1')) {
+    return false;
+  }
   if (
     instance.zone === 'battlefield' &&
     instance.basePowerOverride !== undefined &&
     instance.baseToughnessOverride !== undefined
   ) {
+    return true;
+  }
+  if (instance.zone === 'battlefield' && instance.notes?.includes(`__animated_land_eot:${turnNumber}:`)) {
     return true;
   }
   if (instance.activeFaceIndex !== undefined && instance.card.cardFaces?.[instance.activeFaceIndex]) {
@@ -276,7 +282,12 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
         inst.card.toughness?.includes('*') ||
         (inst.counters['__switch_pt'] ?? 0) > 0 ||
         (inst.counters['__phased_out'] ?? 0) > 0 ||
-        (inst.notes && (inst.notes.includes('__switch_pt') || inst.notes.includes('phased_out')))
+        (inst.notes &&
+          (inst.notes.includes('__switch_pt') ||
+            inst.notes.includes('phased_out') ||
+            inst.notes.includes('__enduring_enchantment_only') ||
+            inst.notes.includes('__added_subtype_bear') ||
+            inst.notes.includes('__animated_land_eot')))
       ) {
         return true;
       }
@@ -286,7 +297,21 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
     const bf = state.cards[bfId];
     if (!bf) continue;
     if (instanceId && bf.attachedTo === instanceId) return true;
+    if (bf.isToken && !bf.card.oracleText && !bf.notes) continue;
     const lower = bf.card.name.trim().toLowerCase();
+    if (!instanceId) {
+      if (
+        bf.notes &&
+        (bf.notes.includes('__enduring_enchantment_only') ||
+          bf.notes.includes('__added_subtype_bear') ||
+          bf.notes.includes('__animated_land_eot'))
+      ) {
+        return true;
+      }
+      if (lower === 'lignify' || lower === "kenrith's transformation" || lower === 'song of the dryads') {
+        return true;
+      }
+    }
     if (GLOBAL_LAYER_EFFECT_NAMES.has(lower)) return true;
     const oracle = bf.card.oracleText ?? '';
     if (
@@ -318,7 +343,7 @@ const staticEffectsCache = new Map<string, CompiledCardEffect[]>();
 
 function getStaticEffectsForCard(card: CardData): CompiledCardEffect[] {
   if (!staticEffectsResolver) return [];
-  const key = `${card.id}::${card.name}::${card.oracleText ?? ''}`;
+  const key = `${card.name}::${card.typeLine}::${card.oracleText ?? ''}`;
   const cached = staticEffectsCache.get(key);
   if (cached) return cached;
   const effects = staticEffectsResolver(card).effects;
@@ -378,11 +403,22 @@ function boardMayHaveAbilityRemoval(state: GameState): boolean {
  * `dynamicStaticPTResolver` / `dynamicStaticKeywordsResolver` never apply buffs from
  * ability-less creatures (like Kaheera under Humility) while preserving types/subtypes.
  */
+const filteredStateByLayerMap = new WeakMap<object, { baseCards: GameState['cards']; filtered: GameState }>();
+
 function buildAbilitiesFilteredState(
   state: GameState,
   precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
 ): GameState {
+  if (precomputedLayerMap) {
+    const cached = filteredStateByLayerMap.get(precomputedLayerMap);
+    if (cached && cached.baseCards === state.cards) {
+      return cached.filtered;
+    }
+  }
   if ((!layerBatchResolver && !layerCharacteristicsResolver) || !boardMayHaveAbilityRemoval(state)) {
+    if (precomputedLayerMap) {
+      filteredStateByLayerMap.set(precomputedLayerMap, { baseCards: state.cards, filtered: state });
+    }
     return state;
   }
   const batchMap =
@@ -412,7 +448,11 @@ function buildAbilitiesFilteredState(
       mutated = true;
     }
   }
-  return mutated && nextCards ? { ...state, cards: nextCards } : state;
+  const result = mutated && nextCards ? { ...state, cards: nextCards } : state;
+  if (precomputedLayerMap) {
+    filteredStateByLayerMap.set(precomputedLayerMap, { baseCards: state.cards, filtered: result });
+  }
+  return result;
 }
 
 function formatStaticKeywordName(raw: string): string {
@@ -451,7 +491,7 @@ const EMPTY_NC_KW_RULES: NonCreatureKeywordRule[] = [];
 const nonCreatureKeywordRulesCache = new Map<string, NonCreatureKeywordRule[]>();
 
 function getNonCreatureKeywordRules(card: CardData): NonCreatureKeywordRule[] {
-  const key = `${card.id}::${card.name}::${card.oracleText ?? ''}`;
+  const key = `${card.name}::${card.typeLine}::${card.oracleText ?? ''}`;
   const cached = nonCreatureKeywordRulesCache.get(key);
   if (cached) return cached;
 
@@ -526,7 +566,7 @@ function collectNonCreatureAndTribalStaticKeywords(
 
   for (const bfId of state.zones.battlefield) {
     const src = state.cards[bfId];
-    if (!src || src.faceDown) continue;
+    if (!src || src.faceDown || (src.isToken && !src.card.oracleText)) continue;
     const rules = getNonCreatureKeywordRules(src.card);
     if (rules.length === 0) continue;
 
@@ -954,7 +994,7 @@ export function getEffectiveKeywords(
   if (!isFullManual && instance.zone === 'battlefield' && isCreature(instance.card)) {
     for (const bfId of state.zones.battlefield) {
       const other = state.cards[bfId];
-      if (!other) continue;
+      if (!other || (other.isToken && !other.card.oracleText)) continue;
       const effects = getStaticEffectsForCard(other.card);
       for (const eff of effects) {
         if (eff.timing !== 'static') continue;
