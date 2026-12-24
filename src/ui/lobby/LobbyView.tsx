@@ -673,11 +673,11 @@ export function LobbyView({
                         {seat.isBot ? <Bot className="w-3.5 h-3.5" /> : seat.seatIndex + 1}
                       </span>
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="text-sm font-semibold truncate">{seat.displayName}</span>
                           {isSeatHost && (
                             <span
-                              className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 border"
+                              className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 border shrink-0 whitespace-nowrap"
                               style={{
                                 color: 'var(--status-warning)',
                                 borderColor: 'var(--border-strong)',
@@ -693,7 +693,7 @@ export function LobbyView({
                             return (
                               <>
                                 <span
-                                  className="text-[10px] px-1.5 py-0.5 border"
+                                  className="text-[10px] px-1.5 py-0.5 border shrink-0 whitespace-nowrap"
                                   style={{
                                     color: 'var(--accent-hover)',
                                     borderColor: 'var(--border-subtle)',
@@ -705,7 +705,7 @@ export function LobbyView({
                                 <span
                                   data-testid={`bot-difficulty-chip-${seat.playerId}`}
                                   title={`Bot Difficulty: ${chip.fullLabel}`}
-                                  className="text-[10px] px-1.5 py-0.5 font-medium border"
+                                  className="text-[10px] px-1.5 py-0.5 font-medium border shrink-0 whitespace-nowrap"
                                   style={{
                                     backgroundColor: chip.bg,
                                     color: chip.color,

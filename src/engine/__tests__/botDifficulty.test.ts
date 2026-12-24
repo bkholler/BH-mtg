@@ -1408,4 +1408,748 @@ describe('AI Bot Difficulty Tiers (casual | standard | competitive)', () => {
       assertCardConservationInvariants(state, originalCardIds);
     });
   });
+
+  describe('7. Adversarial Review Round 1 Hardening Regressions (P0 & P1 Fixes)', () => {
+    it('P0 #1: skips {0} and {X} untap-free activated abilities to prevent infinite loops', () => {
+      const deck = makeBlankDeck();
+      const zeroScryArtifact = makeCard({
+        name: 'Zero Cost Scry Orb',
+        manaCost: '{1}',
+        cmc: 1,
+        typeLine: 'Artifact',
+        oracleText: '{0}: Scry 1.',
+      });
+      const xCounterArtifact = makeCard({
+        name: 'X Cost Counter Engine',
+        manaCost: '{2}',
+        cmc: 2,
+        typeLine: 'Artifact',
+        oracleText: '{X}: Put a +1/+1 counter on target creature.',
+      });
+
+      const state = createSandboxGame({
+        startingStep: 'precombat_main',
+        players: [
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: zeroScryArtifact, zone: 'battlefield' },
+              { card: xCounterArtifact, zone: 'battlefield' },
+              { card: CARDS.grizzlyBears, zone: 'battlefield' },
+              { card: CARDS.plains, zone: 'battlefield', count: 4 },
+            ],
+          },
+          { id: 'opp', uid: 'opp', name: 'Opp', isBot: false, deck, clearOpeningHand: true },
+        ],
+      });
+
+      // Neither {0}: Scry 1 nor {X}: Put a +1/+1 counter should be activated!
+      expect(computeBotAction(state, 'bot')?.type).toBe('PASS_PRIORITY');
+    });
+
+    it('P0 #2: evaluates 40-creature boards (20 attackers vs 20 blockers + Glorious Anthem) in < 200ms', () => {
+      const deck = makeBlankDeck();
+      const gloriousAnthem = makeCard({
+        name: 'Glorious Anthem',
+        manaCost: '{1}{W}{W}',
+        cmc: 3,
+        typeLine: 'Enchantment',
+        oracleText: 'Creatures you control get +1/+1.',
+        colors: ['W'],
+        colorIdentity: ['W'],
+      });
+
+      let state = createSandboxGame({
+        startingStep: 'declare_attackers',
+        players: [
+          {
+            id: 'opp',
+            uid: 'opp',
+            name: 'Swarm Opp',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            life: 40,
+            clearOpeningHand: true,
+            placements: [
+              { card: gloriousAnthem, zone: 'battlefield' },
+              { card: EXTRA_CARDS.hillGiant, zone: 'battlefield', count: 10 },
+              { card: CARDS.serraAngel, zone: 'battlefield', count: 10 },
+            ],
+          },
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Defender',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            life: 25,
+            clearOpeningHand: true,
+            placements: [
+              { card: gloriousAnthem, zone: 'battlefield' },
+              { card: CARDS.grizzlyBears, zone: 'battlefield', count: 10 },
+              { card: CARDS.giantSpider, zone: 'battlefield', count: 10 },
+            ],
+          },
+        ],
+      });
+
+      // Benchmark 20-vs-20 declare_attackers with active layer effects
+      const atkStart = performance.now();
+      const atkAction = computeBotAction(state, 'opp');
+      const atkElapsed = performance.now() - atkStart;
+      expect(atkElapsed).toBeLessThan(200);
+      expect(atkAction?.type).toBe('DECLARE_ATTACKERS');
+
+      // Force all 20 attackers at bot to benchmark worst-case 20-vs-20 declare_blockers with Glorious Anthem!
+      const allOppCreatures = state.zones.battlefield.filter(
+        (id) => state.cards[id]?.controllerId === 'opp' && state.cards[id].card.typeLine.includes('Creature')
+      );
+      expect(allOppCreatures.length).toBe(20);
+      state = mustApply(state, {
+        type: 'DECLARE_ATTACKERS',
+        playerId: 'opp',
+        attackers: allOppCreatures.map((attackerId) => ({ attackerId, defendingPlayerId: 'bot' })),
+      });
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'opp' });
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'bot' });
+      expect(state.step).toBe('declare_blockers');
+
+      const blkStart = performance.now();
+      const blkAction = computeBotAction(state, 'bot');
+      const blkElapsed = performance.now() - blkStart;
+      expect(blkElapsed).toBeLessThan(200);
+      expect(blkAction?.type).toBe('DECLARE_BLOCKERS');
+      expect(applyAction(state, blkAction!).ok).toBe(true);
+    });
+
+    it('P0 #3: passes legal targets for targeted activated abilities (Simic Ascendancy) and skips when no legal targets exist', () => {
+      const deck = makeBlankDeck();
+      const simicAscendancy = makeCard({
+        name: 'Simic Ascendancy',
+        manaCost: '{G}{U}',
+        cmc: 2,
+        typeLine: 'Enchantment',
+        oracleText: '{1}{G}{U}: Put a +1/+1 counter on target creature you control.',
+        colors: ['G', 'U'],
+        colorIdentity: ['G', 'U'],
+      });
+
+      // Empty board (no creature to target): MUST NOT activate illegally!
+      const emptyBoardState = createSandboxGame({
+        startingStep: 'precombat_main',
+        players: [
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: simicAscendancy, zone: 'battlefield' },
+              { card: CARDS.forest, zone: 'battlefield', count: 2 },
+              { card: CARDS.island, zone: 'battlefield', count: 2 },
+            ],
+          },
+          { id: 'opp', uid: 'opp', name: 'Opp', isBot: false, deck, clearOpeningHand: true },
+        ],
+      });
+      expect(computeBotAction(emptyBoardState, 'bot')?.type).toBe('PASS_PRIORITY');
+
+      // With a legal own creature: activates WITH explicit target!
+      const withCreatureState = createSandboxGame({
+        startingStep: 'precombat_main',
+        players: [
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: simicAscendancy, zone: 'battlefield' },
+              { card: CARDS.grizzlyBears, zone: 'battlefield' },
+              { card: CARDS.forest, zone: 'battlefield', count: 2 },
+              { card: CARDS.island, zone: 'battlefield', count: 2 },
+            ],
+          },
+          { id: 'opp', uid: 'opp', name: 'Opp', isBot: false, deck, clearOpeningHand: true },
+        ],
+      });
+      const bearsId = findCardId(withCreatureState, 'bot', 'Grizzly Bears', 'battlefield');
+      const act = computeBotAction(withCreatureState, 'bot');
+      expect(act?.type).toBe('ACTIVATE_ABILITY');
+      if (act?.type === 'ACTIVATE_ABILITY') {
+        expect(act.targets).toEqual([{ type: 'card', instanceId: bearsId }]);
+      }
+      expect(applyAction(withCreatureState, act!).ok).toBe(true);
+    });
+
+    it('P0 #4: never attempts illegal Equip or fizzling Rogue\'s Passage onto face-down non-creatures', () => {
+      const deck = makeBlankDeck();
+      const base = createSandboxGame({
+        startingStep: 'precombat_main',
+        players: [
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: CARDS.swiftfootBoots, zone: 'battlefield' },
+              { card: EXTRA_CARDS.roguesPassage, zone: 'battlefield' },
+              { card: CARDS.forest, zone: 'battlefield', count: 5 },
+              { card: CARDS.plains, zone: 'battlefield', count: 1 },
+            ],
+          },
+          {
+            id: 'opp',
+            uid: 'opp',
+            name: 'Opp',
+            isBot: false,
+            deck,
+            clearOpeningHand: true,
+            placements: [{ card: EXTRA_CARDS.rumblingBaloth, zone: 'battlefield' }],
+          },
+        ],
+      });
+      // Turn bot's Plains face-down (manifested 2/2 whose underlying CardData is a Land, NOT isCreature!)
+      const plainsId = findCardId(base, 'bot', 'Plains', 'battlefield');
+      const faceDownState: GameState = {
+        ...base,
+        cards: {
+          ...base.cards,
+          [plainsId]: { ...base.cards[plainsId], faceDown: true, powerMod: 1 },
+        },
+      };
+
+      expect(computeBotAction(faceDownState, 'bot')?.type).toBe('PASS_PRIORITY');
+    });
+
+    it('P1 #5: Ashnod\'s Altar does not dump tokens for untargetable spells, and activates when +2C unlocks a real cast', () => {
+      const deck = makeBlankDeck();
+      const reanimate = makeCard({
+        name: 'Reanimate',
+        manaCost: '{B}',
+        cmc: 1,
+        typeLine: 'Sorcery',
+        oracleText: 'Put target creature card from a graveyard onto the battlefield under your control. You lose life equal to its mana value.',
+        colors: ['B'],
+        colorIdentity: ['B'],
+      });
+
+      // Untargetable Reanimate (empty graveyard) + 0 black mana -> MUST NOT sac token!
+      let badAltarState = createSandboxGame({
+        startingStep: 'precombat_main',
+        players: [
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: EXTRA_CARDS.ashnodsAltar, zone: 'battlefield' },
+              { card: CARDS.swamp, zone: 'battlefield', count: 1 },
+              { card: reanimate, zone: 'hand' },
+            ],
+          },
+          { id: 'opp', uid: 'opp', name: 'Opp', isBot: false, deck, clearOpeningHand: true },
+        ],
+      });
+      badAltarState = mustApply(badAltarState, {
+        type: 'MANUAL_CREATE_TOKEN',
+        playerId: 'bot',
+        name: 'Saproling',
+        power: 1,
+        toughness: 1,
+        colors: ['G'],
+        count: 1,
+      });
+      expect(computeBotAction(badAltarState, 'bot')?.type).toBe('PASS_PRIORITY');
+
+      // Serra Angel ({3}{W}{W}) with 3 Plains (needs +2 generic!) + 1/1 token -> unlocks Serra Angel!
+      let goodAltarState = createSandboxGame({
+        startingStep: 'precombat_main',
+        players: [
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: EXTRA_CARDS.ashnodsAltar, zone: 'battlefield' },
+              { card: CARDS.plains, zone: 'battlefield', count: 3 },
+              { card: CARDS.serraAngel, zone: 'hand' },
+            ],
+          },
+          { id: 'opp', uid: 'opp', name: 'Opp', isBot: false, deck, clearOpeningHand: true },
+        ],
+      });
+      goodAltarState = mustApply(goodAltarState, {
+        type: 'MANUAL_CREATE_TOKEN',
+        playerId: 'bot',
+        name: 'Saproling',
+        power: 1,
+        toughness: 1,
+        colors: ['G'],
+        count: 1,
+      });
+      const sacAct = computeBotAction(goodAltarState, 'bot');
+      expect(sacAct?.type).toBe('ACTIVATE_ABILITY');
+      expect(applyAction(goodAltarState, sacAct!).ok).toBe(true);
+    });
+
+    it('P1 #6: Skullclamp refuses 1-toughness clamp when library has < 2 cards and protects sole creature in standard', () => {
+      const deck = makeBlankDeck();
+      const buildLowLibClamp = (difficulty: BotDifficulty, libSize: number) => {
+        let s = createSandboxGame({
+          startingStep: 'precombat_main',
+          players: [
+            {
+              id: 'bot',
+              uid: 'bot',
+              name: 'Bot',
+              isBot: true,
+              botDifficulty: difficulty,
+              deck,
+              clearOpeningHand: true,
+              placements: [
+                { card: EXTRA_CARDS.skullclamp, zone: 'battlefield' },
+                { card: CARDS.plains, zone: 'battlefield', count: 2 },
+                { card: CARDS.llanowarElves, zone: 'battlefield' },
+              ],
+            },
+            { id: 'opp', uid: 'opp', name: 'Opp', isBot: false, deck, clearOpeningHand: true },
+          ],
+        });
+        s = {
+          ...s,
+          zones: {
+            ...s.zones,
+            libraries: {
+              ...s.zones.libraries,
+              bot: s.zones.libraries.bot.slice(0, libSize),
+            },
+          },
+        };
+        return s;
+      };
+
+      // libCount === 1 -> ALL tiers refuse to self-deckout!
+      expect(computeBotAction(buildLowLibClamp('casual', 1), 'bot')?.type).toBe('PASS_PRIORITY');
+      expect(computeBotAction(buildLowLibClamp('standard', 1), 'bot')?.type).toBe('PASS_PRIORITY');
+      expect(computeBotAction(buildLowLibClamp('competitive', 1), 'bot')?.type).toBe('PASS_PRIORITY');
+
+      // libCount === 10 -> Standard refuses to kill its sole creature (Llanowar Elves)!
+      expect(computeBotAction(buildLowLibClamp('standard', 10), 'bot')?.type).toBe('PASS_PRIORITY');
+    });
+
+    it('P1 #7: Abrade modal avoids self-harming own creature when opponent has Sol Ring, and stack targeting picks opponent spell', () => {
+      const deck = makeBlankDeck();
+      const abrade = makeCard({
+        name: 'Abrade',
+        manaCost: '{1}{R}',
+        cmc: 2,
+        typeLine: 'Instant',
+        oracleText: 'Choose one —\n• Abrade deals 3 damage to target creature.\n• Destroy target artifact.',
+        colors: ['R'],
+        colorIdentity: ['R'],
+      });
+
+      let state = createSandboxGame({
+        startingStep: 'precombat_main',
+        players: [
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: CARDS.mountain, zone: 'battlefield', count: 2 },
+              { card: CARDS.grizzlyBears, zone: 'battlefield' },
+              { card: abrade, zone: 'hand' },
+            ],
+          },
+          {
+            id: 'opp',
+            uid: 'opp',
+            name: 'Opp',
+            isBot: false,
+            deck,
+            clearOpeningHand: true,
+            placements: [{ card: CARDS.solRing, zone: 'battlefield' }],
+          },
+        ],
+      });
+
+      // Cast Abrade -> creates modal pendingChoice
+      const abradeId = findCardId(state, 'bot', 'Abrade', 'hand');
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'bot', instanceId: abradeId });
+      expect(state.pendingChoice?.kind).toBe('modal');
+
+      const modalChoice = computeBotAction(state, 'bot');
+      expect(modalChoice?.type).toBe('RESOLVE_CHOICE');
+      if (modalChoice?.type === 'RESOLVE_CHOICE') {
+        // Must pick mode_1 (Destroy target artifact -> opponent's Sol Ring), NOT mode_0 (shoot own Bears)!
+        expect(modalChoice.selectedIds).toEqual(['mode_1']);
+      }
+
+      // Stack targeting choice: never targets own spell when opponent's spell is on stack!
+      const targetingState: GameState = {
+        ...state,
+        stack: [
+          {
+            id: 'stk_own',
+            kind: 'spell',
+            sourceInstanceId: abradeId,
+            controllerId: 'bot',
+            cardName: 'Abrade',
+            card: abrade,
+            targets: [],
+            automationTier: 'compiled',
+            createdAtTurn: 1,
+          },
+          {
+            id: 'stk_opp',
+            kind: 'spell',
+            sourceInstanceId: abradeId,
+            controllerId: 'opp',
+            cardName: 'Serra Angel',
+            card: CARDS.serraAngel,
+            targets: [],
+            automationTier: 'compiled',
+            createdAtTurn: 1,
+          },
+        ],
+        pendingChoice: {
+          id: 'tgt_stk_1',
+          kind: 'targeting',
+          playerId: 'bot',
+          prompt: 'Choose target spell',
+          minSelections: 1,
+          maxSelections: 1,
+          options: [
+            { id: 'opt_own', label: 'Abrade', target: { type: 'stack', stackItemId: 'stk_own' } },
+            { id: 'opt_opp', label: 'Serra Angel', target: { type: 'stack', stackItemId: 'stk_opp' } },
+          ],
+        },
+      };
+      expect(computeBotAction(targetingState, 'bot')).toEqual({
+        type: 'RESOLVE_CHOICE',
+        playerId: 'bot',
+        choiceId: 'tgt_stk_1',
+        selectedIds: ['opt_opp'],
+      });
+    });
+
+    it('P1 #8: computes X for Syncopate, skips uncounterable Supreme Verdict, and recognizes destroy_bonus/exile_bonus removal', () => {
+      const deck = makeBlankDeck();
+      const syncopate = makeCard({
+        name: 'Syncopate',
+        manaCost: '{X}{U}',
+        cmc: 1,
+        typeLine: 'Instant',
+        oracleText: 'Counter target spell unless its controller pays {X}. If that spell is countered this way, exile it instead of putting it into its owner\'s graveyard.',
+        colors: ['U'],
+        colorIdentity: ['U'],
+      });
+      const supremeVerdict = makeCard({
+        name: 'Supreme Verdict',
+        manaCost: '{1}{W}{W}{U}',
+        cmc: 4,
+        typeLine: 'Sorcery',
+        oracleText: "This spell can't be countered.\nDestroy all creatures.",
+        colors: ['W', 'U'],
+        colorIdentity: ['W', 'U'],
+      });
+      const realityShift = makeCard({
+        name: 'Reality Shift',
+        manaCost: '{1}{U}',
+        cmc: 2,
+        typeLine: 'Instant',
+        oracleText: 'Exile target creature. Its controller manifests the top card of their library.',
+        colors: ['U'],
+        colorIdentity: ['U'],
+      });
+
+      // 8a. Syncopate with 3 Islands casts with xValue === 2 (and skips with only 1 Island where X would be 0!)
+      const buildSyncopate = (islandCount: number) => {
+        let s = createSandboxGame({
+          players: [
+            {
+              id: 'opp',
+              uid: 'opp',
+              name: 'Opp',
+              isBot: false,
+              deck,
+              startingMana: { W: 10 },
+              clearOpeningHand: true,
+              placements: [{ card: CARDS.serraAngel, zone: 'hand' }],
+            },
+            {
+              id: 'bot',
+              uid: 'bot',
+              name: 'Competitive Bot',
+              isBot: true,
+              botDifficulty: 'competitive',
+              deck,
+              clearOpeningHand: true,
+              placements: [
+                { card: CARDS.island, zone: 'battlefield', count: islandCount },
+                { card: syncopate, zone: 'hand' },
+              ],
+            },
+          ],
+        });
+        const angelId = findCardId(s, 'opp', 'Serra Angel', 'hand');
+        s = mustApply(s, { type: 'CAST_SPELL', playerId: 'opp', instanceId: angelId });
+        s = mustApply(s, { type: 'PASS_PRIORITY', playerId: 'opp' });
+        return s;
+      };
+
+      const sync3 = buildSyncopate(3);
+      const sync3Act = computeBotAction(sync3, 'bot');
+      expect(sync3Act?.type).toBe('CAST_SPELL');
+      if (sync3Act?.type === 'CAST_SPELL') {
+        expect(sync3Act.xValue).toBe(2);
+      }
+      expect(applyAction(sync3, sync3Act!).ok).toBe(true);
+
+      const sync1 = buildSyncopate(1);
+      expect(computeBotAction(sync1, 'bot')?.type).toBe('PASS_PRIORITY');
+
+      // 8b. Supreme Verdict ("can't be countered"): competitive does NOT waste Counterspell!
+      let verdictState = createSandboxGame({
+        players: [
+          {
+            id: 'opp',
+            uid: 'opp',
+            name: 'Opp',
+            isBot: false,
+            deck,
+            startingMana: { W: 5, U: 5 },
+            clearOpeningHand: true,
+            placements: [{ card: supremeVerdict, zone: 'hand' }],
+          },
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: CARDS.island, zone: 'battlefield', count: 2 },
+              { card: CARDS.grizzlyBears, zone: 'battlefield', count: 3 },
+              { card: CARDS.counterspell, zone: 'hand' },
+            ],
+          },
+        ],
+      });
+      const verdictId = findCardId(verdictState, 'opp', 'Supreme Verdict', 'hand');
+      verdictState = mustApply(verdictState, { type: 'CAST_SPELL', playerId: 'opp', instanceId: verdictId });
+      verdictState = mustApply(verdictState, { type: 'PASS_PRIORITY', playerId: 'opp' });
+      expect(computeBotAction(verdictState, 'bot')?.type).toBe('PASS_PRIORITY');
+
+      // 8c. Reality Shift (`exile_bonus:creature:manifest`) exiles incoming Indestructible titan!
+      let shiftState = createSandboxGame({
+        startingStep: 'declare_attackers',
+        players: [
+          {
+            id: 'opp',
+            uid: 'opp',
+            name: 'Opp',
+            isBot: false,
+            deck,
+            clearOpeningHand: true,
+            placements: [{ card: EXTRA_CARDS.indestructibleTitan, zone: 'battlefield' }],
+          },
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            life: 11,
+            clearOpeningHand: true,
+            placements: [
+              { card: CARDS.island, zone: 'battlefield', count: 2 },
+              { card: realityShift, zone: 'hand' },
+            ],
+          },
+        ],
+      });
+      const titanId = findCardId(shiftState, 'opp', 'Darksteel Colossus', 'battlefield');
+      shiftState = mustApply(shiftState, {
+        type: 'DECLARE_ATTACKERS',
+        playerId: 'opp',
+        attackers: [{ attackerId: titanId, defendingPlayerId: 'bot' }],
+      });
+      shiftState = mustApply(shiftState, { type: 'PASS_PRIORITY', playerId: 'opp' });
+      const shiftAct = computeBotAction(shiftState, 'bot');
+      expect(shiftAct?.type).toBe('CAST_SPELL');
+      if (shiftAct?.type === 'CAST_SPELL') {
+        expect(shiftAct.targets).toEqual([{ type: 'card', instanceId: titanId }]);
+      }
+      expect(applyAction(shiftState, shiftAct!).ok).toBe(true);
+    });
+
+    it('P1 #9: competitive does NOT sacrifice Turn-2 Mind Stone on opponent end step with only 2 lands', () => {
+      const deck = makeBlankDeck();
+      const mindStone = makeCard({
+        name: 'Mind Stone',
+        manaCost: '{2}',
+        cmc: 2,
+        typeLine: 'Artifact',
+        oracleText: '{T}: Add {C}.\n{1}, {T}, Sacrifice Mind Stone: Draw a card.',
+        producedMana: ['C'],
+      });
+      let state = createSandboxGame({
+        startingStep: 'end_step',
+        players: [
+          { id: 'opp', uid: 'opp', name: 'Opp', isBot: false, deck, clearOpeningHand: true },
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: CARDS.plains, zone: 'battlefield', count: 2 },
+              { card: mindStone, zone: 'battlefield' },
+              { card: CARDS.grizzlyBears, zone: 'hand', count: 5 },
+            ],
+          },
+        ],
+      });
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'opp' });
+      expect(computeBotAction(state, 'bot')?.type).toBe('PASS_PRIORITY');
+    });
+
+    it('P1 #10: does not misattribute attackers aimed at a Planeswalker as lethal player damage', () => {
+      const deck = makeBlankDeck();
+      let state = createSandboxGame({
+        startingStep: 'declare_attackers',
+        players: [
+          {
+            id: 'opp',
+            uid: 'opp',
+            name: 'Opp',
+            isBot: false,
+            deck,
+            clearOpeningHand: true,
+            placements: [{ card: EXTRA_CARDS.colossalDreadmaw, zone: 'battlefield' }], // 6/6
+          },
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Casual Bot',
+            isBot: true,
+            botDifficulty: 'casual',
+            deck,
+            life: 6, // Would be lethal ONLY if attacking the player!
+            clearOpeningHand: true,
+            placements: [
+              { card: EXTRA_CARDS.jace, zone: 'battlefield' },
+              { card: CARDS.llanowarElves, zone: 'battlefield' },
+            ],
+          },
+        ],
+      });
+      const dreadmawId = findCardId(state, 'opp', 'Colossal Dreadmaw', 'battlefield');
+      const jaceId = findCardId(state, 'bot', 'Jace, the Mind Sculptor', 'battlefield');
+      state = mustApply(state, {
+        type: 'DECLARE_ATTACKERS',
+        playerId: 'opp',
+        attackers: [{ attackerId: dreadmawId, defendingPlayerId: 'bot', defendingPlaneswalkerId: jaceId }],
+      });
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'opp' });
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'bot' });
+
+      // Attacking Jace is NOT lethal to Casual Bot's 6 life -> Casual declares 0 blockers!
+      expect(computeBotAction(state, 'bot')).toEqual({
+        type: 'DECLARE_BLOCKERS',
+        playerId: 'bot',
+        blockers: [],
+      });
+    });
+
+    it('P1 #11: does not leak hidden identity of face-down permanents when targeting removal', () => {
+      const deck = makeBlankDeck();
+      const base = createSandboxGame({
+        startingStep: 'end_step',
+        players: [
+          {
+            id: 'opp',
+            uid: 'opp',
+            name: 'Opp',
+            isBot: false,
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: CARDS.rhysticStudy, zone: 'battlefield' }, // Will be flipped face-down (generic 2/2)
+              { card: EXTRA_CARDS.colossalDreadmaw, zone: 'battlefield' }, // Visible 6/6 threat
+            ],
+          },
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: CARDS.forest, zone: 'battlefield', count: 3 },
+              { card: CARDS.beastWithin, zone: 'hand' },
+            ],
+          },
+        ],
+      });
+      const rhysticId = findCardId(base, 'opp', 'Rhystic Study', 'battlefield');
+      const dreadmawId = findCardId(base, 'opp', 'Colossal Dreadmaw', 'battlefield');
+      let state: GameState = {
+        ...base,
+        cards: {
+          ...base.cards,
+          [rhysticId]: { ...base.cards[rhysticId], faceDown: true },
+        },
+      };
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'opp' });
+
+      // Must target visible 6/6 Dreadmaw, NOT peek at face-down Rhystic Study!
+      const act = computeBotAction(state, 'bot');
+      expect(act?.type).toBe('CAST_SPELL');
+      if (act?.type === 'CAST_SPELL') {
+        expect(act.targets).toEqual([{ type: 'card', instanceId: dreadmawId }]);
+      }
+    });
+  });
 });

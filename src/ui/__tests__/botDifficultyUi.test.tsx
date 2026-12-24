@@ -8,6 +8,7 @@ import { App } from '@/App';
 import { LobbyView } from '@/ui/lobby/LobbyView';
 import { SandboxView, type SandboxLaunchConfig } from '@/ui/sandbox/SandboxView';
 import { OpponentsStrip } from '@/ui/game/OpponentsStrip';
+import { OpponentBoardModal } from '@/ui/game/OpponentBoardModal';
 
 const TEST_USER: UserProfile = {
   uid: 'local-ben',
@@ -181,9 +182,15 @@ describe('AI Bot Difficulty Tiers UI & Room Service Threading', () => {
       />
     );
 
-    // Seat rows display difficulty chips: Casual & Sharp
-    expect(screen.getByTestId(`bot-difficulty-chip-${populatedRoom.seats[1].playerId}`)).toHaveTextContent('Casual');
-    expect(screen.getByTestId(`bot-difficulty-chip-${populatedRoom.seats[2].playerId}`)).toHaveTextContent('Sharp');
+    // Seat rows display difficulty chips: Casual & Sharp (with shrink-0 whitespace-nowrap polish)
+    const casualChip = screen.getByTestId(`bot-difficulty-chip-${populatedRoom.seats[1].playerId}`);
+    const sharpChip = screen.getByTestId(`bot-difficulty-chip-${populatedRoom.seats[2].playerId}`);
+    expect(casualChip).toHaveTextContent('Casual');
+    expect(casualChip.className).toContain('shrink-0');
+    expect(casualChip.className).toContain('whitespace-nowrap');
+    expect(sharpChip).toHaveTextContent('Sharp');
+    expect(sharpChip.className).toContain('shrink-0');
+    expect(sharpChip.className).toContain('whitespace-nowrap');
 
     // Selecting Competitive in Waiting Room dropdown passes 'competitive' to addBotToRoom
     const diffSelect = screen.getByLabelText('Bot difficulty selection');
@@ -318,6 +325,31 @@ describe('AI Bot Difficulty Tiers UI & Room Service Threading', () => {
     expect(screen.getByTestId('opponent-bot-badge-p3')).toHaveTextContent('Bot · Standard');
     expect(screen.getByTestId('opponent-bot-badge-p4')).toHaveAttribute('title', 'Bot · Competitive');
     expect(screen.getByTestId('opponent-bot-badge-p4')).toHaveTextContent('Bot · Competitive');
+
+    // OpponentBoardModal also renders the subtle difficulty chip for mobile players!
+    render(
+      <OpponentBoardModal
+        gameState={state}
+        opponentId="p4"
+        myPlayerId="p1"
+        cardStyle="full"
+        playmatTint="subtle"
+        vfxCardPulses={{}}
+        animationsEnabled={false}
+        isCardTargetable={() => false}
+        isCardTargeted={() => false}
+        onTargetCard={vi.fn()}
+        onInspectHover={vi.fn()}
+        onInspectPin={vi.fn()}
+        onDispatchAction={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId('modal-bot-difficulty-chip-p4')).toHaveTextContent('Sharp');
+    expect(screen.getByTestId('modal-bot-difficulty-chip-p4')).toHaveAttribute(
+      'title',
+      'Bot Difficulty: Competitive'
+    );
   });
 
   it('end-to-end App flow: selecting Competitive in Lobby Quick Launch threads botDifficulty into live GameTableView bot badges', async () => {
