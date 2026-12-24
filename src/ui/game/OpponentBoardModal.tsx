@@ -16,7 +16,7 @@ import {
   getPlayerBoardPower,
 } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
-import type { CardInstance, GameAction, GameState } from '@/types';
+import type { BotDifficulty, CardInstance, GameAction, GameState } from '@/types';
 import { BattlefieldCard } from './BattlefieldCard';
 import type { CardDisplayStyle, PlaymatTintMode, TableTheme } from './displayPrefs';
 import {
@@ -243,15 +243,38 @@ export function OpponentBoardModal({
               <h2 className="text-sm sm:text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
                 {opp.name}&apos;s Full Board
               </h2>
-              {opp.isBot && (
-                <span
-                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
-                  style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
-                >
-                  <Bot className="w-3 h-3" />
-                  Bot
-                </span>
-              )}
+              {opp.isBot && (() => {
+                const resolved: BotDifficulty = opp.botDifficulty ?? 'standard';
+                const chip =
+                  resolved === 'casual'
+                    ? { label: 'Casual', full: 'Casual', color: 'var(--status-success)', bg: 'rgba(52, 211, 153, 0.12)', border: 'rgba(52, 211, 153, 0.35)' }
+                    : resolved === 'competitive'
+                      ? { label: 'Sharp', full: 'Competitive', color: 'var(--status-damage)', bg: 'rgba(248, 113, 113, 0.14)', border: 'rgba(248, 113, 113, 0.42)' }
+                      : { label: 'Standard', full: 'Standard', color: 'var(--accent-hover)', bg: 'var(--bg-canvas)', border: 'var(--border-subtle)' };
+                return (
+                  <>
+                    <span
+                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase shrink-0 whitespace-nowrap"
+                      style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+                    >
+                      <Bot className="w-3 h-3" />
+                      Bot
+                    </span>
+                    <span
+                      data-testid={`modal-bot-difficulty-chip-${opp.id}`}
+                      title={`Bot Difficulty: ${chip.full}`}
+                      className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium border shrink-0 whitespace-nowrap"
+                      style={{
+                        backgroundColor: chip.bg,
+                        color: chip.color,
+                        borderColor: chip.border,
+                      }}
+                    >
+                      {chip.label}
+                    </span>
+                  </>
+                );
+              })()}
             </div>
 
             <span className="inline-flex items-center gap-1 font-mono text-sm font-bold" style={{ color: 'var(--text-primary)' }}>

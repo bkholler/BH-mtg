@@ -1,4 +1,4 @@
-import type { CardInstance, GameAction, GameSettings, GameState, PeekSession } from './game';
+import type { BotDifficulty, CardInstance, GameAction, GameSettings, GameState, PeekSession } from './game';
 
 /** Authenticated user profile stored in Firestore `users/{uid}` or Local Dev Mode. */
 export interface UserProfile {
@@ -18,7 +18,7 @@ export interface RoomSeat {
   displayName: string;
   photoURL?: string;
   isBot: boolean;
-  botDifficulty?: 'casual' | 'standard';
+  botDifficulty?: BotDifficulty;
   deckId?: string;
   deckName?: string;
   commanderNames?: string[];

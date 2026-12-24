@@ -11,6 +11,7 @@ import {
   where,
 } from 'firebase/firestore';
 import type {
+  BotDifficulty,
   Deck,
   GameAction,
   GameRoom,
@@ -648,7 +649,12 @@ export const roomService = {
   },
 
   /** Add a local AI bot seat to an open lobby slot. */
-  async addBotToRoom(roomId: string, botName?: string, deck?: Deck): Promise<void> {
+  async addBotToRoom(
+    roomId: string,
+    botName?: string,
+    deck?: Deck,
+    botDifficulty: BotDifficulty = 'standard'
+  ): Promise<void> {
     const room = await getRoomInternal(roomId);
     if (!room) throw new Error('Room not found.');
     if (room.seats.length >= room.maxPlayers) {
@@ -666,7 +672,7 @@ export const roomService = {
       uid: botId,
       displayName: sanitizeImportText(botName ?? `AI Bot ${botIndex}`, 50) || `AI Bot ${botIndex}`,
       isBot: true,
-      botDifficulty: 'standard',
+      botDifficulty,
       ready: true,
       connected: true,
       ...summary,
