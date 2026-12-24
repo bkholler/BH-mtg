@@ -20,14 +20,14 @@ import {
   shouldAutoPassPriority,
   shouldAutoSkipEmptyBeginningStep,
 } from '@/engine';
-import { deckService, roomService, statsService } from '@/services';
+import { applyTableArrowMutation, deckService, roomService, statsService } from '@/services';
 import { AuthGate } from '@/ui/auth/AuthGate';
 import { AppShell, type AppTab } from '@/ui/layout/AppShell';
 import { DeckbuilderView } from '@/ui/deckbuilder/DeckbuilderView';
 import { LobbyView, type LobbyRoomNotice } from '@/ui/lobby/LobbyView';
 import { SandboxView, type SandboxLaunchConfig } from '@/ui/sandbox/SandboxView';
 import { StatsView } from '@/ui/stats/StatsView';
-import { GameTableView } from '@/ui/game';
+import { GameTableView, hasActivePhaseReminderForStep } from '@/ui/game';
 import { useTableDisplayPrefs } from '@/ui/game/displayPrefs';
 
 const BOT_NAMES = ['Aurelia Bot', 'Aesi Bot', 'Meren Bot', 'Niv-Mizzet Bot', 'Pod Bot'];
@@ -332,6 +332,14 @@ function AuthenticatedApp({
             void roomService.markActionProcessed(currentRoom.id, intent.id, authCheck.error);
             continue;
           }
+          if (intent.action.type === 'TABLE_ARROW') {
+            void roomService
+              .applyHostTableArrowAction(currentRoom.id, intent.action)
+              .finally(() => {
+                void roomService.markActionProcessed(currentRoom.id, intent.id);
+              });
+            continue;
+          }
           const result = applyAction(currentState, intent.action);
           if (result.ok) {
             currentState = result.state;
@@ -617,6 +625,11 @@ function AuthenticatedApp({
       const currentRoom = activeRoomRef.current;
       if (!currentRoom) return;
 
+      if (action.type === 'TABLE_ARROW') {
+        void roomService.sendTableArrowAction(currentRoom, user.uid, myPlayerId, action);
+        return;
+      }
+
       if (currentRoom.hostUid === user.uid) {
         const currentState = hostStateRef.current;
         if (!currentState) return;
@@ -685,6 +698,12 @@ function AuthenticatedApp({
 
     const myPlayer = playableGameState.players.find((p) => p.id === myPlayerId);
     if (!myPlayer || myPlayer.isBot || myPlayer.eliminated || myPlayer.holdFullControl) return;
+
+    const isMyActiveTurn =
+      playableGameState.players[playableGameState.activePlayerIndex]?.id === myPlayerId;
+    if (hasActivePhaseReminderForStep(playableGameState.step, isMyActiveTurn)) {
+      return;
+    }
 
     const shouldAdvance = myPlayer.autoPass
       ? shouldAutoPassPriority(playableGameState, myPlayerId, {
@@ -810,6 +829,22 @@ function AuthenticatedApp({
   const handleDispatchSandboxAction = useCallback((action: GameAction) => {
     setSandboxSession((prev) => {
       if (!prev) return prev;
+      if (action.type === 'TABLE_ARROW') {
+        const seat = prev.room.seats.find((s) => s.playerId === action.playerId);
+        const nextArrows = applyTableArrowMutation(
+          prev.room.tableArrows,
+          action,
+          seat?.displayName ?? 'Player',
+          seat?.seatIndex ?? 0
+        );
+        return {
+          ...prev,
+          room: {
+            ...prev.room,
+            tableArrows: nextArrows,
+          },
+        };
+      }
       const result = applyAction(prev.state, action);
       if (!result.ok) {
         if (result.error) setActionError(result.error);

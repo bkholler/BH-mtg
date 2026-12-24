@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Bell,
   FastForward,
   LayoutGrid,
   Monitor,
@@ -8,9 +9,12 @@ import {
   Settings,
   Sparkles,
   Trees,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
-import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
+import { soundService } from '@/services/soundService';
+import { getAudioSettingsFromPrefs, type TableDisplayPrefs, type TableViewPreset } from './displayPrefs';
 
 export interface TableSettingsPopoverProps {
   prefs: TableDisplayPrefs;
@@ -390,6 +394,139 @@ export function TableSettingsPopover({
             <p className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
               Never skips Main 1/2, Combat with creatures, End Step with instants/triggers, or stack responses.
             </p>
+          </div>
+
+          {/* 7. Audio & Turn Chime */}
+          <div
+            className="space-y-2 pt-2 border-t"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {prefs.audioMuted ? (
+                  <VolumeX className="w-3 h-3" style={{ color: 'var(--status-damage)' }} />
+                ) : (
+                  <Volume2 className="w-3 h-3" style={{ color: 'var(--status-buff)' }} />
+                )}
+                Audio &amp; Alerts
+              </span>
+              <button
+                type="button"
+                aria-pressed={prefs.audioMuted}
+                onClick={() => {
+                  const nextMuted = !prefs.audioMuted;
+                  onUpdatePrefs({ audioMuted: nextMuted });
+                  if (!nextMuted) {
+                    soundService.unlock();
+                    soundService.play('turn_priority', {
+                      ...getAudioSettingsFromPrefs(prefs),
+                      muted: false,
+                    });
+                  }
+                }}
+                className="rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
+                style={
+                  prefs.audioMuted
+                    ? {
+                        backgroundColor: 'rgba(248, 113, 113, 0.16)',
+                        color: 'var(--status-damage)',
+                        border: '1px solid rgba(248, 113, 113, 0.4)',
+                      }
+                    : {
+                        backgroundColor: 'rgba(52, 211, 153, 0.14)',
+                        color: 'var(--status-buff)',
+                        border: '1px solid rgba(52, 211, 153, 0.35)',
+                      }
+                }
+              >
+                {prefs.audioMuted ? 'Muted' : 'Sound On'}
+              </button>
+            </div>
+
+            {/* Master Volume Slider */}
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="settings-audio-volume"
+                className="text-[10px] font-medium shrink-0"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                Volume
+              </label>
+              <input
+                id="settings-audio-volume"
+                type="range"
+                min={0}
+                max={100}
+                step={5}
+                value={prefs.audioVolume}
+                disabled={prefs.audioMuted}
+                onChange={(e) => {
+                  const vol = Number(e.target.value);
+                  onUpdatePrefs({ audioVolume: vol });
+                }}
+                onMouseUp={() => {
+                  if (!prefs.audioMuted && prefs.audioVolume > 0) {
+                    soundService.play('turn_priority', getAudioSettingsFromPrefs(prefs));
+                  }
+                }}
+                className="flex-1 accent-[var(--accent-primary)] cursor-pointer disabled:opacity-40"
+              />
+              <span
+                className="font-mono text-[10px] w-8 text-right shrink-0"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {prefs.audioMuted ? '0%' : `${prefs.audioVolume}%`}
+              </span>
+            </div>
+
+            {/* Individual Category Toggles */}
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                aria-pressed={prefs.audioTurnChime}
+                disabled={prefs.audioMuted}
+                onClick={() => {
+                  const next = !prefs.audioTurnChime;
+                  onUpdatePrefs({ audioTurnChime: next });
+                  if (next && !prefs.audioMuted) {
+                    soundService.play('turn_priority', {
+                      ...getAudioSettingsFromPrefs(prefs),
+                      turnPriorityChime: true,
+                    });
+                  }
+                }}
+                className="inline-flex items-center justify-center gap-1 rounded px-2 py-1.5 sm:py-1 text-[10px] font-medium cursor-pointer disabled:opacity-40"
+                style={segOptionStyle(prefs.audioTurnChime && !prefs.audioMuted)}
+                title="Gentle 2-note chime when priority or active turn transfers to you"
+              >
+                <Bell className="w-3 h-3 shrink-0" />
+                <span>Turn/Priority</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={prefs.audioGameplaySfx}
+                disabled={prefs.audioMuted}
+                onClick={() => {
+                  const next = !prefs.audioGameplaySfx;
+                  onUpdatePrefs({ audioGameplaySfx: next });
+                  if (next && !prefs.audioMuted) {
+                    soundService.play('spell_cast', {
+                      ...getAudioSettingsFromPrefs(prefs),
+                      gameplaySfx: true,
+                    });
+                  }
+                }}
+                className="inline-flex items-center justify-center gap-1 rounded px-2 py-1.5 sm:py-1 text-[10px] font-medium cursor-pointer disabled:opacity-40"
+                style={segOptionStyle(prefs.audioGameplaySfx && !prefs.audioMuted)}
+                title="Subtle SFX for spells, combat, card draws, damage hits, and victory"
+              >
+                <Volume2 className="w-3 h-3 shrink-0" />
+                <span>Gameplay SFX</span>
+              </button>
+            </div>
           </div>
 
           {/* Footer: Reset Defaults */}

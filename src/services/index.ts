@@ -3,5 +3,21 @@ export { authService, type AuthSnapshot, type AuthActionResult } from './authSer
 export { scryfallService } from './scryfallService';
 export { archidektService } from './archidektService';
 export { deckService, getDeckVisibility } from './deckService';
-export { roomService } from './roomService';
+export {
+  roomService,
+  MAX_ACTIVE_TABLE_ARROWS,
+  DEFAULT_TABLE_ARROW_TTL_MS,
+  SEAT_ARROW_COLORS,
+  getSeatArrowColor,
+  pruneTableArrows,
+  applyTableArrowMutation,
+} from './roomService';
+export {
+  soundService,
+  SoundService,
+  DEFAULT_AUDIO_SETTINGS,
+  detectGameAudioCues,
+  type SoundCue,
+  type AudioSettings,
+} from './soundService';
 export { statsService, computePodStats } from './statsService';

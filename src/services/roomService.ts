@@ -19,6 +19,8 @@ import type {
   PlayerPrivateView,
   RoomActionIntent,
   RoomSeat,
+  TableArrow,
+  TableArrowAnchor,
   UserProfile,
 } from '@/types';
 import { DEFAULT_GAME_SETTINGS, redactGameStateForPublic } from '@/engine';
@@ -34,6 +36,113 @@ const LOCAL_ACTIONS_PREFIX = 'bh-mtg:roomActions:';
 const ROOM_CHANNEL_NAME = 'bh-mtg-rooms';
 
 const JOIN_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export const MAX_ACTIVE_TABLE_ARROWS = 12;
+export const DEFAULT_TABLE_ARROW_TTL_MS = 12_000;
+
+/** Distinct high-contrast player seat palette for Cockatrice-style pointing arrows. */
+export const SEAT_ARROW_COLORS = [
+  '#38bdf8', // Sky
+  '#fbbf24', // Amber
+  '#34d399', // Emerald
+  '#fb7185', // Rose
+  '#a78bfa', // Violet
+  '#fb923c', // Orange
+] as const;
+
+export function getSeatArrowColor(seatIndex: number): string {
+  const safe = Number.isFinite(seatIndex) ? Math.abs(Math.trunc(seatIndex)) : 0;
+  return SEAT_ARROW_COLORS[safe % SEAT_ARROW_COLORS.length];
+}
+
+function sanitizeArrowAnchor(raw: unknown): TableArrowAnchor | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as { kind?: unknown; id?: unknown };
+  if (rec.kind !== 'card' && rec.kind !== 'player' && rec.kind !== 'stack') return null;
+  if (typeof rec.id !== 'string') return null;
+  const id = sanitizeImportText(rec.id, 120);
+  if (!id) return null;
+  return { kind: rec.kind, id };
+}
+
+function sanitizeArrowColor(raw: unknown, fallbackSeatIndex: number): string {
+  if (typeof raw === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.trim())) {
+    return raw.trim();
+  }
+  return getSeatArrowColor(fallbackSeatIndex);
+}
+
+/** Drop expired non-pinned arrows and enforce the strict 12-arrow cap. */
+export function pruneTableArrows(arrows: TableArrow[] | undefined, now = Date.now()): TableArrow[] {
+  if (!Array.isArray(arrows) || arrows.length === 0) return [];
+  const active = arrows.filter(
+    (a) =>
+      Boolean(a && a.id && a.from?.id && a.to?.id) &&
+      (Boolean(a.pinned) || typeof a.expiresAt !== 'number' || a.expiresAt > now)
+  );
+  return active.slice(-MAX_ACTIVE_TABLE_ARROWS);
+}
+
+/** Pure, sanitized mutation helper applying a `TABLE_ARROW` op onto an existing arrow list. */
+export function applyTableArrowMutation(
+  existing: TableArrow[] | undefined,
+  action: Extract<GameAction, { type: 'TABLE_ARROW' }>,
+  authorName: string,
+  seatIndex: number,
+  now = Date.now()
+): TableArrow[] {
+  const current = pruneTableArrows(existing, now);
+
+  if (action.op === 'clear') {
+    return [];
+  }
+
+  if (action.op === 'remove') {
+    const removeId = typeof action.arrowId === 'string' ? action.arrowId.trim() : '';
+    if (!removeId) return current;
+    return current.filter((a) => a.id !== removeId);
+  }
+
+  if (action.op === 'add' && action.arrow) {
+    const from = sanitizeArrowAnchor(action.arrow.from);
+    const to = sanitizeArrowAnchor(action.arrow.to);
+    if (!from || !to) return current;
+    if (from.kind === to.kind && from.id === to.id) return current;
+
+    const arrowId =
+      sanitizeImportText(action.arrow.id, 80) || generateId('arr');
+    const label = action.arrow.label ? sanitizeImportText(action.arrow.label, 48) : undefined;
+    const pinned = Boolean(action.arrow.pinned);
+    const arrow: TableArrow = {
+      id: arrowId,
+      authorPlayerId: sanitizeImportText(action.playerId, 80) || 'player',
+      authorName: sanitizeImportText(authorName, 40) || 'Player',
+      color: sanitizeArrowColor(action.arrow.color, seatIndex),
+      from,
+      to,
+      label: label || undefined,
+      pinned,
+      createdAt: now,
+      expiresAt: pinned ? null : now + DEFAULT_TABLE_ARROW_TTL_MS,
+    };
+
+    // Deduplicate identical from->to by the same author (refreshing timestamp/pin cleanly)
+    const deduped = current.filter(
+      (a) =>
+        a.id !== arrow.id &&
+        !(
+          a.authorPlayerId === arrow.authorPlayerId &&
+          a.from.kind === arrow.from.kind &&
+          a.from.id === arrow.from.id &&
+          a.to.kind === arrow.to.kind &&
+          a.to.id === arrow.to.id
+        )
+    );
+    return [...deduped, arrow].slice(-MAX_ACTIVE_TABLE_ARROWS);
+  }
+
+  return current;
+}
 
 type LocalSyncMessage =
   | { kind: 'room'; roomId: string }
@@ -635,6 +744,7 @@ export const roomService = {
         ...room,
         status: nextStatus,
         publicState,
+        tableArrows: pruneTableArrows(room.tableArrows),
         actionSequence: fullState.actionSequence,
         updatedAt: now,
       };
@@ -655,6 +765,7 @@ export const roomService = {
       ...room,
       status: nextStatus,
       publicState,
+      tableArrows: pruneTableArrows(room.tableArrows),
       actionSequence: fullState.actionSequence,
       updatedAt: now,
     };
@@ -732,6 +843,61 @@ export const roomService = {
     );
     writeLocalRoomActions(roomId, updated);
     broadcastLocalUpdate({ kind: 'actions', roomId });
+  },
+
+  /**
+   * Host-side update of ephemeral Cockatrice-style table arrows on `rooms/{roomId}`.
+   * Enforces strict sanitization, TTL pruning, and the max-12 active arrows cap without touching `firestore.rules`.
+   */
+  async applyHostTableArrowAction(
+    roomId: string,
+    action: Extract<GameAction, { type: 'TABLE_ARROW' }>
+  ): Promise<TableArrow[]> {
+    const room = await getRoomInternal(roomId);
+    if (!room) return [];
+
+    const seat = room.seats.find((s) => s.playerId === action.playerId);
+    const authorName = seat?.displayName ?? 'Player';
+    const seatIndex = seat?.seatIndex ?? 0;
+    const nextArrows = applyTableArrowMutation(room.tableArrows, action, authorName, seatIndex);
+    const nowIso = new Date().toISOString();
+
+    if (isFirebaseConfigured()) {
+      const db = getFirebaseDb();
+      if (!db) return nextArrows;
+      await updateDoc(
+        doc(db, 'rooms', roomId),
+        stripUndefinedDeep({ tableArrows: nextArrows, updatedAt: nowIso })
+      );
+      return nextArrows;
+    }
+
+    const rooms = readLocalRooms();
+    const latest = rooms[roomId];
+    if (!latest) return nextArrows;
+    rooms[roomId] = { ...latest, tableArrows: nextArrows, updatedAt: nowIso };
+    writeLocalRooms(rooms);
+    broadcastLocalUpdate({ kind: 'room', roomId });
+    return nextArrows;
+  },
+
+  /**
+   * Sync a table arrow operation (`add` / `remove` / `clear`) for both hosts and non-hosts.
+   * - Host (or Local Dev Mode): updates `rooms/{roomId}.tableArrows` directly.
+   * - Non-host in Firebase Mode: writes a sanitized `TABLE_ARROW` intent to `rooms/{roomId}/actions/{actionId}`
+   *   so existing `firestore.rules` remain 100% untouched.
+   */
+  async sendTableArrowAction(
+    room: GameRoom,
+    senderUid: string,
+    playerId: string,
+    action: Extract<GameAction, { type: 'TABLE_ARROW' }>
+  ): Promise<void> {
+    if (!isFirebaseConfigured() || room.hostUid === senderUid) {
+      await this.applyHostTableArrowAction(room.id, action);
+      return;
+    }
+    await this.submitPlayerAction(room.id, senderUid, playerId, action);
   },
 
   /** Leave a room, or close/delete it if the host leaves an unstarted/empty room. */

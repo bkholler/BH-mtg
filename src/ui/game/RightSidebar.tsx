@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronUp,
@@ -47,6 +48,7 @@ export interface RightSidebarProps {
   isStackItemTargetable: (item: StackItem) => boolean;
   isStackItemTargeted: (stackItemId: string) => boolean;
   onTargetStackItem: (item: StackItem) => void;
+  onStartPointArrowFromStack?: (item: StackItem) => void;
   onOpenTabletopAssist: () => void;
   onDispatchAction: (action: GameAction) => void;
 }
@@ -131,6 +133,7 @@ export function RightSidebar({
   isStackItemTargetable,
   isStackItemTargeted,
   onTargetStackItem,
+  onStartPointArrowFromStack,
   onOpenTabletopAssist,
   onDispatchAction,
 }: RightSidebarProps): React.JSX.Element {
@@ -439,6 +442,8 @@ export function RightSidebar({
               return (
                 <div
                   key={item.id}
+                  data-stack-id={item.id}
+                  data-card-id={item.sourceInstanceId}
                   onMouseEnter={() => {
                     onInspectHover(item.sourceInstanceId);
                     onHoverStackItem?.(item);
@@ -520,6 +525,21 @@ export function RightSidebar({
                         </span>
                       )}
                       <AutomationBadge tier={item.automationTier} compact />
+                      {onStartPointArrowFromStack && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onStartPointArrowFromStack(item);
+                          }}
+                          className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                          style={{ color: 'var(--accent-hover)' }}
+                          title={`Point arrow from ${item.cardName}`}
+                          aria-label={`Point arrow from ${item.cardName}`}
+                        >
+                          <ArrowUpRight className="w-3 h-3" />
+                        </button>
+                      )}
                     </div>
                   </div>
 

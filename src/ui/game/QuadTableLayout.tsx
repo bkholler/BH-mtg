@@ -5,6 +5,7 @@ import {
   Check,
   Crosshair,
   Crown,
+  Eye,
   Heart,
   Layers,
   Maximize2,
@@ -20,6 +21,8 @@ import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
   getGoadConstraints,
+  getKnownHandCardsForViewer,
+  getKnownTopLibraryCardForViewer,
   getPlayerBoardPower,
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
@@ -340,6 +343,10 @@ export function QuadTableLayout({
     const libCount = gameState.zones.libraries[player.id]?.length ?? 0;
     const handCount = gameState.zones.hands[player.id]?.length ?? 0;
     const cmdZoneIds = gameState.zones.command[player.id] ?? [];
+    const quadKnownHandCards = !isMe
+      ? getKnownHandCardsForViewer(gameState, player.id, myPlayerId)
+      : [];
+    const quadKnownTopLib = getKnownTopLibraryCardForViewer(gameState, player.id, myPlayerId);
 
     const relevantCmdDamage = allCommanders
       .filter((c) => c.ownerId !== player.id)
@@ -659,6 +666,8 @@ export function QuadTableLayout({
 
     const seatHeader = (
       <div
+        data-player-id={player.id}
+        data-arrow-player={player.id}
         className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 border-b cursor-pointer"
         style={{
           backgroundColor: isActive
@@ -889,6 +898,72 @@ export function QuadTableLayout({
           </div>
         )}
         {seatHeader}
+
+        {/* Known Opponent Hand & Revealed Top Library Bar (Quad View) */}
+        {(quadKnownHandCards.length > 0 || quadKnownTopLib) && (
+          <div
+            data-testid={`quad-known-cards-${player.id}`}
+            className="px-2 py-1 border-b flex items-center gap-1 flex-wrap text-[9px]"
+            style={{
+              backgroundColor: 'rgba(251, 191, 36, 0.06)',
+              borderColor: 'rgba(251, 191, 36, 0.2)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span
+              className="inline-flex items-center gap-0.5 font-semibold uppercase shrink-0"
+              style={{ color: 'var(--status-warning)' }}
+            >
+              <Eye className="w-2.5 h-2.5" aria-hidden="true" />
+              Known
+            </span>
+            {quadKnownHandCards.map((card) => (
+              <button
+                key={card.instanceId}
+                type="button"
+                data-card-id={card.instanceId}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onInspectPin(card.instanceId);
+                }}
+                onMouseEnter={() => onInspectHover(card.instanceId)}
+                onMouseLeave={() => onInspectHover(null)}
+                onContextMenu={(e) => onCardContextMenu?.(e, card)}
+                className="rounded px-1.5 py-0.5 max-w-[120px] truncate font-medium cursor-pointer hover:brightness-115"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid rgba(251, 191, 36, 0.35)',
+                }}
+                title={`${card.card.name} (Known in ${player.name}'s hand)`}
+              >
+                {card.card.name}
+              </button>
+            ))}
+            {quadKnownTopLib && (
+              <button
+                type="button"
+                data-card-id={quadKnownTopLib.instanceId}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onInspectPin(quadKnownTopLib.instanceId);
+                }}
+                onMouseEnter={() => onInspectHover(quadKnownTopLib.instanceId)}
+                onMouseLeave={() => onInspectHover(null)}
+                onContextMenu={(e) => onCardContextMenu?.(e, quadKnownTopLib)}
+                className="rounded px-1.5 py-0.5 max-w-[130px] truncate font-medium cursor-pointer hover:brightness-115"
+                style={{
+                  backgroundColor: 'rgba(59, 130, 246, 0.14)',
+                  color: 'var(--accent-hover)',
+                  border: '1px solid rgba(59, 130, 246, 0.35)',
+                }}
+                title={`Top of ${player.name}'s library: ${quadKnownTopLib.card.name}`}
+              >
+                Top: {quadKnownTopLib.card.name}
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Command Zone + Commander Damage Matrix + Player Markers bar */}
         {(player.commanders.length > 0 ||

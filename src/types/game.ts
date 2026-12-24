@@ -77,6 +77,12 @@ export interface CardInstance {
   revealedToAll?: boolean;
   /** Privately visible to these specific playerIds (e.g. face-down exile, face-down battlefield, private reveal). */
   visibleToPlayerIds?: string[];
+  /**
+   * Known/revealed hand or library card memory (MTG Arena style):
+   * `['all']` when publicly known to the table, or specific viewer playerIds.
+   * Automatically cleared whenever the card leaves `hand` / `library` or the library is shuffled.
+   */
+  revealedTo?: string[];
 }
 
 export type TargetRef =
@@ -418,6 +424,8 @@ export interface PendingChoice {
     approvals: Record<string, boolean>;
   };
   oracleText?: string;
+  /** True when a tutor choice must reveal the chosen card to all players (e.g. Worldly Tutor, Cultivate). */
+  revealTutoredCard?: boolean;
 }
 
 export interface GameStateSnapshot {
@@ -881,6 +889,22 @@ export type GameAction =
       playerId: string;
       clearHands?: boolean;
       resetLife?: number;
+    }
+
+  // Ephemeral Table Politics / Pointing Arrows (synced via room annotations; zero GameState mutation)
+  | {
+      type: 'TABLE_ARROW';
+      playerId: string;
+      op: 'add' | 'remove' | 'clear';
+      arrow?: {
+        id: string;
+        from: { kind: 'card' | 'player' | 'stack'; id: string };
+        to: { kind: 'card' | 'player' | 'stack'; id: string };
+        label?: string;
+        pinned?: boolean;
+        color?: string;
+      };
+      arrowId?: string;
     };
 
 /** Result of executing a single GameAction in the deterministic rules engine. */

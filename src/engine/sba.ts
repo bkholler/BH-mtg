@@ -43,6 +43,8 @@ export interface MoveCardOptions {
   activeFaceIndex?: number;
   /** Explicit private viewer list when entering a zone face-down. */
   visibleToPlayerIds?: string[];
+  /** Explicit known-card viewers when entering `hand` or `library` (e.g. `['all']` on revealed tutors). */
+  revealTo?: string[];
   events?: string[];
   onDied?: (instanceId: string, controllerId: string) => void;
   onEnteredBattlefield?: (instanceId: string) => void;
@@ -485,9 +487,13 @@ export function moveCardToZone(
     card.activeFaceIndex = options.activeFaceIndex;
   }
 
-  // TRAP 2.2: Cleanly manage faceDown / visibility flags on zone transitions so a face-down card
-  // leaving battlefield/exile NEVER stays stuck invisible in graveyard/hand/library!
+  // TRAP 2.2: Cleanly manage faceDown / visibility / revealedTo flags on zone transitions so a face-down card
+  // leaving battlefield/exile NEVER stays stuck invisible AND stale `revealedTo` NEVER leaks across zones!
+  const wasFaceDown = Boolean(card.faceDown);
   if (fromZone !== finalZone) {
+    removeInternalTag(card, 'static_top_reveal');
+    card.revealedTo = undefined;
+
     if (options.faceDown === true) {
       card.faceDown = true;
       card.revealedToAll = false;
@@ -499,6 +505,25 @@ export function moveCardToZone(
       card.revealedToAll = false;
       card.visibleToPlayerIds = undefined;
     }
+
+    // Known-card memory (MTG Arena):
+    // 1. Explicit revealTo (e.g. tutor effects with "reveal") applies when entering hand/library.
+    // 2. Any face-up card returned/bounced from a public zone (battlefield, stack, graveyard, exile, command)
+    //    into a player's hand is automatically known to the entire table (`revealedTo: ['all']`).
+    if (options.revealTo && options.revealTo.length > 0 && (finalZone === 'hand' || finalZone === 'library')) {
+      card.revealedTo = Array.from(new Set(options.revealTo));
+    } else if (
+      finalZone === 'hand' &&
+      !wasFaceDown &&
+      options.faceDown !== true &&
+      (fromZone === 'battlefield' ||
+        fromZone === 'stack' ||
+        fromZone === 'graveyard' ||
+        fromZone === 'exile' ||
+        fromZone === 'command')
+    ) {
+      card.revealedTo = ['all'];
+    }
   } else {
     if (options.faceDown !== undefined) {
       card.faceDown = options.faceDown;
@@ -507,6 +532,9 @@ export function moveCardToZone(
       } else if (options.visibleToPlayerIds) {
         card.visibleToPlayerIds = Array.from(new Set(options.visibleToPlayerIds));
       }
+    }
+    if (options.revealTo && options.revealTo.length > 0 && (finalZone === 'hand' || finalZone === 'library')) {
+      card.revealedTo = Array.from(new Set(options.revealTo));
     }
   }
 
@@ -623,10 +651,22 @@ export function moveCardToZone(
   }
 }
 
-/** Deterministically shuffle `playerId`'s library using `state.rngSeed`. */
+/** Deterministically shuffle `playerId`'s library using `state.rngSeed` and clear all library known-card reveals. */
 export function shufflePlayerLibrary(state: GameState, playerId: string): void {
   const lib = state.zones.libraries[playerId];
-  if (!lib || lib.length <= 1) return;
+  if (!lib || lib.length === 0) return;
+
+  // CRITICAL PRIVACY INVARIANT: Shuffling a library ALWAYS clears known/revealed memory for every card in it!
+  for (const cid of lib) {
+    const c = state.cards[cid];
+    if (!c) continue;
+    c.revealedTo = undefined;
+    c.revealedToAll = false;
+    c.visibleToPlayerIds = undefined;
+    removeInternalTag(c, 'static_top_reveal');
+  }
+
+  if (lib.length <= 1) return;
   const { value, nextSeed } = shuffleArray(lib, state.rngSeed);
   state.zones.libraries[playerId] = value;
   state.rngSeed = nextSeed;

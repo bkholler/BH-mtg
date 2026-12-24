@@ -1408,6 +1408,7 @@ export function executeManualTabletopAction(
 
       if (nextFaceDown) {
         card.revealedToAll = false;
+        card.revealedTo = undefined;
         card.visibleToPlayerIds = action.visibleToPlayerIds
           ? Array.from(new Set(action.visibleToPlayerIds))
           : [card.controllerId || action.playerId];
@@ -2126,6 +2127,7 @@ export function executeManualTabletopAction(
       if (action.hide) {
         for (const c of cards) {
           c.revealedToAll = false;
+          c.revealedTo = undefined;
           c.visibleToPlayerIds = c.faceDown ? [c.controllerId || c.ownerId] : undefined;
         }
         const msg = `[Tabletop Assist] ${actorName} hid ${cards.length} revealed card(s).`;
@@ -2138,6 +2140,7 @@ export function executeManualTabletopAction(
       if (toPlayers === 'all') {
         for (const c of cards) {
           c.revealedToAll = true;
+          c.revealedTo = ['all'];
         }
         const names = cards.map((c) => c.card.name).join(', ');
         const msg = `[Tabletop Assist] ${actorName} revealed ${cards.length} card(s) to the table: ${names}.`;
@@ -2154,6 +2157,7 @@ export function executeManualTabletopAction(
           c.visibleToPlayerIds = Array.from(
             new Set([...(c.visibleToPlayerIds ?? []), ...validViewers])
           );
+          c.revealedTo = Array.from(new Set([...(c.revealedTo ?? []), ...validViewers]));
         }
         const viewerNames = validViewers
           .map((pid) => next.players.find((p) => p.id === pid)?.name ?? pid)
@@ -2629,6 +2633,7 @@ export function executeManualTabletopAction(
           pruneActivePeeksForCard(next, id);
         } else if (action.mode === 'reveal') {
           card.revealedToAll = true;
+          card.revealedTo = ['all'];
         }
       }
 

@@ -312,6 +312,10 @@ export function BattlefieldCard({
   const canDragThisCard = Boolean(draggableCard ?? isOwnPermanent);
 
   const handleDragStart = (e: React.DragEvent) => {
+    if (e.shiftKey) {
+      e.preventDefault();
+      return;
+    }
     if (!canDragThisCard) return;
     const payload: CardDragPayload = {
       source: 'battlefield',
@@ -716,6 +720,7 @@ export function BattlefieldCard({
         onMouseLeave={() => onInspectHover(null)}
         onContextMenu={(e) => onCardContextMenu?.(e, instance)}
         {...longPress.handlers}
+        data-card-id={instance.instanceId}
         data-card-style="full"
         data-tapped={instance.tapped ? 'true' : 'false'}
         data-face-down={isFaceDown ? 'true' : 'false'}
@@ -1416,6 +1421,7 @@ export function BattlefieldCard({
       onMouseLeave={() => onInspectHover(null)}
       onContextMenu={(e) => onCardContextMenu?.(e, instance)}
       {...longPress.handlers}
+      data-card-id={instance.instanceId}
       data-card-style="arena"
       data-tapped={instance.tapped ? 'true' : 'false'}
       data-face-down={isFaceDown ? 'true' : 'false'}
@@ -2160,6 +2166,10 @@ export function StackedLandTile({
         className={`relative inline-flex flex-col items-center select-none ${tappedMargin}`}
         draggable={!readOnly}
         onDragStart={(e) => {
+          if (e.shiftKey) {
+            e.preventDefault();
+            return;
+          }
           if (readOnly) return;
           const payload: CardDragPayload = {
             source: 'battlefield',
@@ -2178,6 +2188,7 @@ export function StackedLandTile({
         onMouseLeave={() => onInspectHover(null)}
         onContextMenu={(e) => onCardContextMenu?.(e, sample)}
         {...longPress.handlers}
+        data-card-id={sample.instanceId}
         data-card-style="full"
       >
         <div className={`relative ${widthClass} aspect-[5/7]`}>
@@ -2280,6 +2291,10 @@ export function StackedLandTile({
       className={`relative ${widthClass} rounded-[var(--radius-md)] border transition-all select-none mtg-table-card`}
       draggable={!readOnly}
       onDragStart={(e) => {
+        if (e.shiftKey) {
+          e.preventDefault();
+          return;
+        }
         if (readOnly) return;
         const payload: CardDragPayload = {
           source: 'battlefield',
@@ -2310,6 +2325,7 @@ export function StackedLandTile({
       onMouseLeave={() => onInspectHover(null)}
       onContextMenu={(e) => onCardContextMenu?.(e, sample)}
       {...longPress.handlers}
+      data-card-id={sample.instanceId}
       data-card-style="arena"
     >
       <div

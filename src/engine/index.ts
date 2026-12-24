@@ -39,7 +39,17 @@ export { compileCard, getCardAutomationTier } from './compiler';
 
 export { computeBotAction, runBotLoop } from './bot';
 
-export { redactGameStateForPublic, mergePrivateView } from './privacy';
+export {
+  redactGameStateForPublic,
+  mergePrivateView,
+  syncStaticRevealState,
+  computeStaticRevealExposure,
+  isCardRevealedToAll,
+  isCardRevealedToPlayer,
+  isCardKnownToOpponents,
+  getKnownHandCardsForViewer,
+  getKnownTopLibraryCardForViewer,
+} from './privacy';
 
 export { validateDeck } from './deckValidator';
 

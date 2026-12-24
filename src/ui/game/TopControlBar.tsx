@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Bell,
   Bot,
   ChevronRight,
   Eye,
@@ -16,6 +17,8 @@ import {
   SlidersHorizontal,
   Sun,
   Undo2,
+  Volume2,
+  VolumeX,
   Wrench,
 } from 'lucide-react';
 import {
@@ -23,6 +26,7 @@ import {
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
 } from '@/engine';
+import { soundService } from '@/services/soundService';
 import type { GameAction, GameRoom, GameState } from '@/types';
 import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
 import { COMBAT_SUBSTEP_SHORT, PHASE_RAIL, STEP_LABELS } from './helpers';
@@ -48,6 +52,9 @@ export interface TopControlBarProps {
   onToggleManualToolbar?: () => void;
   guideOpen?: boolean;
   onOpenGuide?: () => void;
+  reminderCount?: number;
+  remindersOpen?: boolean;
+  onOpenReminders?: () => void;
   onDispatchAction: (action: GameAction) => void;
   onExitGame: () => void;
 }
@@ -71,6 +78,9 @@ export function TopControlBar({
   onToggleManualToolbar,
   guideOpen = false,
   onOpenGuide,
+  reminderCount = 0,
+  remindersOpen = false,
+  onOpenReminders,
   onDispatchAction,
   onExitGame,
 }: TopControlBarProps): React.JSX.Element {
@@ -546,6 +556,87 @@ export function TopControlBar({
               {primaryPassLabel}
             </button>
           </div>
+        )}
+
+        {/* Quick Audio Mute Toggle */}
+        <button
+          type="button"
+          onClick={() => {
+            const nextMuted = !prefs.audioMuted;
+            onUpdatePrefs({ audioMuted: nextMuted });
+            if (!nextMuted) {
+              soundService.unlock();
+            }
+          }}
+          aria-label={prefs.audioMuted ? 'Unmute tabletop audio' : 'Mute tabletop audio'}
+          aria-pressed={prefs.audioMuted}
+          data-testid="topbar-mute-btn"
+          className="lg:order-4 inline-flex items-center justify-center rounded-[var(--radius-sm)] px-1.5 py-1 min-h-[30px] lg:min-h-0 cursor-pointer transition-colors"
+          style={
+            prefs.audioMuted
+              ? {
+                  backgroundColor: 'rgba(248, 113, 113, 0.14)',
+                  color: 'var(--status-damage)',
+                  border: '1px solid rgba(248, 113, 113, 0.35)',
+                }
+              : {
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-secondary)',
+                  border: '1px solid var(--border-subtle)',
+                }
+          }
+          title={prefs.audioMuted ? 'Audio Muted (click to unmute)' : `Audio On (${prefs.audioVolume}%) — click to mute`}
+        >
+          {prefs.audioMuted ? (
+            <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+          ) : (
+            <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+          )}
+        </button>
+
+        {/* Personal Phase Reminders Toggle */}
+        {onOpenReminders && (
+          <button
+            type="button"
+            onClick={onOpenReminders}
+            aria-label={
+              reminderCount > 0
+                ? `Phase Reminders (${reminderCount} active)`
+                : 'Phase Reminders'
+            }
+            aria-expanded={remindersOpen}
+            data-testid="topbar-reminders-btn"
+            className="lg:order-4 relative inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 sm:px-2 py-1 min-h-[30px] lg:min-h-0 text-[11px] font-semibold cursor-pointer transition-colors"
+            style={
+              remindersOpen || reminderCount > 0
+                ? {
+                    backgroundColor: 'rgba(251, 191, 36, 0.16)',
+                    color: 'var(--status-warning)',
+                    border: '1px solid rgba(251, 191, 36, 0.45)',
+                  }
+                : {
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-secondary)',
+                    border: '1px solid var(--border-subtle)',
+                  }
+            }
+            title="Pin personal phase reminder notes"
+          >
+            <Bell className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="hidden 2xl:inline">Notes</span>
+            {reminderCount > 0 && (
+              <span
+                data-testid="topbar-reminders-badge"
+                className="inline-flex items-center justify-center h-4 min-w-4 rounded-full px-1 font-mono text-[9px] font-bold"
+                style={{
+                  backgroundColor: 'var(--status-warning)',
+                  color: '#0c0e12',
+                }}
+              >
+                {reminderCount}
+              </span>
+            )}
+          </button>
         )}
 
         {/* Consolidated Visual & Tabletop Settings Popover */}

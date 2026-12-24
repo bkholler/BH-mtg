@@ -3972,7 +3972,7 @@ function executeVenture(
       const lib = state.zones.libraries[controllerId] ?? [];
       const foundId = lib.find((id) => state.cards[id] && isBasicLand(state.cards[id].card));
       if (foundId) {
-        moveCardToZone(state, foundId, 'hand', { events });
+        moveCardToZone(state, foundId, 'hand', { revealTo: ['all'], events });
         payoffSummary = `Secret Entrance: searches for ${state.cards[foundId].card.name} to hand`;
       } else {
         payoffSummary = 'Secret Entrance: no basic land found';
@@ -4415,6 +4415,12 @@ function executeTutor(
             ? 'exile'
             : 'hand';
 
+  const sourceCard = state.cards[stackItem.sourceInstanceId]?.card ?? stackItem.card;
+  const oracleSaysReveal = Boolean(
+    sourceCard?.oracleText && /\breveal\b/i.test(sourceCard.oracleText)
+  );
+  const shouldRevealTutor = oracleSaysReveal || (f !== '' && f !== 'any' && f !== 'card');
+
   if (dest === 'library') {
     // CR 701.20: Shuffle library first, then put tutored card(s) on top!
     shufflePlayerLibrary(state, controllerId);
@@ -4434,9 +4440,16 @@ function executeTutor(
         },
       });
     } else if (dest === 'library') {
-      moveCardToZone(state, id, 'library', { position: 'top', events });
+      moveCardToZone(state, id, 'library', {
+        position: 'top',
+        revealTo: shouldRevealTutor ? ['all'] : undefined,
+        events,
+      });
     } else {
-      moveCardToZone(state, id, dest, { events });
+      moveCardToZone(state, id, dest, {
+        revealTo: shouldRevealTutor && dest === 'hand' ? ['all'] : undefined,
+        events,
+      });
     }
   }
 
@@ -4584,7 +4597,7 @@ function executeExplore(
     }
     const topCard = state.cards[topId];
     if (isLand(topCard.card)) {
-      moveCardToZone(state, topId, 'hand', { events });
+      moveCardToZone(state, topId, 'hand', { revealTo: ['all'], events });
     } else {
       if (target && target.zone === 'battlefield') {
         applyCountersToPermanent(state, target, '+1/+1', 1, controllerId);
@@ -4592,6 +4605,8 @@ function executeExplore(
       // Put nonland into graveyard if high MV or keep on top (deterministic heuristic: bin if cmc >= 5)
       if (topCard.card.cmc >= 5) {
         moveCardToZone(state, topId, 'graveyard', { events });
+      } else {
+        topCard.revealedTo = ['all'];
       }
     }
   }
@@ -5131,6 +5146,10 @@ function executeDynamicInternal(
             hasSubtype(c.card, f, state, controllerId);
           if (ok) taken.push(id);
         }
+        const lookSrcCard = state.cards[stackItem.sourceInstanceId]?.card ?? stackItem.card;
+        const lookSaysReveal = Boolean(
+          lookSrcCard?.oracleText && /\breveal\b/i.test(lookSrcCard.oracleText)
+        );
         for (const id of taken) {
           if (toZone === 'battlefield') {
             moveCardToZone(state, id, 'battlefield', {
@@ -5140,9 +5159,16 @@ function executeDynamicInternal(
                 cb.fireTrigger(state, 'etb', { sourceInstanceId: enteredId, actorPlayerId: controllerId }, events),
             });
           } else if (toZone === 'top') {
-            moveCardToZone(state, id, 'library', { position: 'top', events });
+            moveCardToZone(state, id, 'library', {
+              position: 'top',
+              revealTo: lookSaysReveal ? ['all'] : undefined,
+              events,
+            });
           } else {
-            moveCardToZone(state, id, 'hand', { events });
+            moveCardToZone(state, id, 'hand', {
+              revealTo: lookSaysReveal ? ['all'] : undefined,
+              events,
+            });
           }
         }
         for (const id of topSlice) {

@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Sparkles,
 } from 'lucide-react';
+import { isCardKnownToOpponents } from '@/engine';
 import type { CardInstance, GameAction, GameState } from '@/types';
 import {
   createTouchContextEvent,
@@ -200,8 +201,13 @@ export function HandAndZonesDock({
                 <button
                   key={cmdId}
                   type="button"
+                  data-card-id={cmdId}
                   draggable={inCmd}
                   onDragStart={(e) => {
+                    if (e.shiftKey) {
+                      e.preventDefault();
+                      return;
+                    }
                     if (!inCmd) return;
                     const payload: CardDragPayload = {
                       source: 'command',
@@ -386,12 +392,22 @@ export function HandAndZonesDock({
                         ? 'ml-1.5 sm:ml-0 lg:-ml-1.5'
                         : 'ml-1.5 lg:ml-2';
 
+              const isKnownToOpps = isCardKnownToOpponents(gameState, inst);
+              const isPubliclyRevealed = Boolean(
+                inst.revealedToAll || inst.revealedTo?.includes('all')
+              );
+
               return (
                 <div key={instanceId} className={`group/hand mtg-hand-slot ${overlapClass}`}>
                   <button
                     type="button"
+                    data-card-id={instanceId}
                     draggable
                     onDragStart={(e) => {
+                      if (e.shiftKey) {
+                        e.preventDefault();
+                        return;
+                      }
                       const payload: CardDragPayload = {
                         source: 'hand',
                         instanceId: inst.instanceId,
@@ -434,17 +450,19 @@ export function HandAndZonesDock({
                       transform: `translateY(${dropY + liftY}px) rotate(${angle.toFixed(2)}deg)`,
                     }}
                   >
-                    {inst.revealedToAll && (
+                    {isKnownToOpps && (
                       <span
-                        className="absolute top-1 left-1 z-20 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase"
+                        data-testid={`known-card-badge-${inst.instanceId}`}
+                        className="absolute top-1 left-1 z-20 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase shadow"
                         style={{
-                          backgroundColor: 'rgba(11, 13, 17, 0.9)',
+                          backgroundColor: 'rgba(11, 13, 17, 0.92)',
                           color: 'var(--status-warning)',
-                          border: '1px solid rgba(251, 191, 36, 0.45)',
+                          border: '1px solid rgba(251, 191, 36, 0.55)',
                         }}
+                        title="Known to opponents"
                       >
-                        <Eye className="w-2.5 h-2.5" />
-                        Shown
+                        <Eye className="w-2.5 h-2.5" aria-hidden="true" />
+                        Known
                       </span>
                     )}
                     {cardStyle === 'full' ? (
@@ -718,14 +736,14 @@ export function HandAndZonesDock({
                                 playerId: myPlayerId,
                                 instanceIds: [inst.instanceId],
                                 toPlayers: 'all',
-                                hide: Boolean(inst.revealedToAll),
+                                hide: isPubliclyRevealed,
                               });
                               setOpenHandMenuId(null);
                             }}
                             className="rounded px-1 py-0.5 cursor-pointer"
                             style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--accent-hover)' }}
                           >
-                            {inst.revealedToAll ? 'Hide Card' : 'Reveal Card'}
+                            {isPubliclyRevealed ? 'Hide Card' : 'Reveal Card'}
                           </button>
                         </div>
                       )}

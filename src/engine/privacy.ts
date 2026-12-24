@@ -1,4 +1,8 @@
 import type { CardData, CardInstance, GameState, PeekSession, PlayerPrivateView } from '@/types';
+import { hasActiveLayerEffects } from './cardUtils';
+import { evaluateContinuousEffects } from './layers';
+import { isPhasedOut } from './replacements';
+import { hasInternalTag, removeInternalTag, setInternalTag } from './sba';
 
 const HIDDEN_CARD_DATA: CardData = {
   id: 'hidden',
@@ -16,6 +20,46 @@ const HIDDEN_CARD_DATA: CardData = {
   collectorNumber: '',
   layout: 'normal',
 };
+
+const OPPONENTS_REVEAL_HAND_NAMES = new Set<string>([
+  'telepathy',
+  "seer's vision",
+  'wandering eye',
+]);
+
+const ALL_PLAYERS_REVEAL_HAND_NAMES = new Set<string>([
+  'revelation',
+  "zur's weirding",
+]);
+
+const OWN_TOP_LIB_REVEALED_NAMES = new Set<string>([
+  'courser of kruphix',
+  'oracle of mul daya',
+  'future sight',
+  'magus of the future',
+  "garruk's horde",
+  'melek, izzet paragon',
+]);
+
+const ALL_TOP_LIB_REVEALED_NAMES = new Set<string>([
+  'lantern of insight',
+  'field of dreams',
+  'wizened snitches',
+]);
+
+const OWN_TOP_LIB_LOOK_NAMES = new Set<string>([
+  "bolas's citadel",
+  'experimental frenzy',
+  'vizier of the menagerie',
+  'realmwalker',
+  'mystic forge',
+  'augur of autumn',
+  'elsha of the infinite',
+  'radha, heart of keld',
+  'case of the locked hothouse',
+  'galea, kindler of hope',
+  'the reality chip',
+]);
 
 function makeRedactedInstance(
   instanceId: string,
@@ -49,6 +93,271 @@ function deepClone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+export interface StaticRevealExposure {
+  /** Hand cards currently exposed to all players via active battlefield permanents (e.g. Telepathy, Revelation). */
+  publicHandCardIds: Set<string>;
+  /** Top-of-library cards currently exposed to all players via active battlefield permanents (e.g. Courser of Kruphix). */
+  publicTopLibraryCardIds: Set<string>;
+  /** Top-of-library cards viewable ONLY by their controller (e.g. Bolas's Citadel, Mystic Forge). */
+  privateLibraryByPlayer: Map<string, Set<string>>;
+}
+
+/**
+ * Inspect active battlefield permanents (honoring phased-out, face-down, and Layer 6 ability removal)
+ * to determine which hand/top-of-library cards are currently exposed by static abilities such as
+ * *Telepathy*, *Revelation*, *Courser of Kruphix*, *Future Sight*, or *Lantern of Insight*.
+ */
+export function computeStaticRevealExposure(state: GameState): StaticRevealExposure {
+  const publicHandCardIds = new Set<string>();
+  const publicTopLibraryCardIds = new Set<string>();
+  const privateLibraryByPlayer = new Map<string, Set<string>>();
+
+  let layerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
+  const hasAbilitiesRemoved = (permId: string): boolean => {
+    if (layerMap === undefined) {
+      layerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+    }
+    return Boolean(layerMap?.[permId]?.abilitiesRemoved);
+  };
+
+  for (const bfId of state.zones.battlefield) {
+    const perm = state.cards[bfId];
+    if (!perm || perm.faceDown || isPhasedOut(perm)) continue;
+
+    const pName = perm.card.name.toLowerCase();
+    const oracle = (perm.card.oracleText ?? '').toLowerCase();
+
+    const maybeRevealsHands =
+      OPPONENTS_REVEAL_HAND_NAMES.has(pName) ||
+      ALL_PLAYERS_REVEAL_HAND_NAMES.has(pName) ||
+      oracle.includes('hands revealed') ||
+      oracle.includes('hand revealed');
+    const maybeRevealsTop =
+      OWN_TOP_LIB_REVEALED_NAMES.has(pName) ||
+      ALL_TOP_LIB_REVEALED_NAMES.has(pName) ||
+      OWN_TOP_LIB_LOOK_NAMES.has(pName) ||
+      oracle.includes('top card of');
+
+    if (!maybeRevealsHands && !maybeRevealsTop) continue;
+    if (hasAbilitiesRemoved(bfId)) continue;
+
+    // 1. All players play with hands revealed (Revelation, Zur's Weirding)
+    if (
+      ALL_PLAYERS_REVEAL_HAND_NAMES.has(pName) ||
+      /(?:each\s+player|all\s+players|players)\s+plays?\s+with\s+(?:their|his\s+or\s+her)\s+hands?\s+revealed/.test(
+        oracle
+      )
+    ) {
+      for (const p of state.players) {
+        for (const hid of state.zones.hands[p.id] ?? []) {
+          publicHandCardIds.add(hid);
+        }
+      }
+    } else if (
+      // 2. Opponents play with hands revealed (Telepathy, Seer's Vision)
+      OPPONENTS_REVEAL_HAND_NAMES.has(pName) ||
+      /opponents\s+play\s+with\s+their\s+hands?\s+revealed/.test(oracle)
+    ) {
+      for (const p of state.players) {
+        if (p.id === perm.controllerId) continue;
+        for (const hid of state.zones.hands[p.id] ?? []) {
+          publicHandCardIds.add(hid);
+        }
+      }
+    }
+
+    // 3. All players play with the top card of their libraries revealed (Lantern of Insight)
+    if (
+      ALL_TOP_LIB_REVEALED_NAMES.has(pName) ||
+      /(?:each\s+player|players)\s+plays?\s+with\s+the\s+top\s+card\s+of\s+(?:their|each\s+player's|his\s+or\s+her)\s+librar(?:y|ies)\s+revealed/.test(
+        oracle
+      )
+    ) {
+      for (const p of state.players) {
+        const topId = state.zones.libraries[p.id]?.[0];
+        if (topId) publicTopLibraryCardIds.add(topId);
+      }
+    } else if (
+      // 4. Controller plays with the top card of their library revealed (Courser of Kruphix, Future Sight, Oracle of Mul Daya)
+      OWN_TOP_LIB_REVEALED_NAMES.has(pName) ||
+      /play\s+with\s+the\s+top\s+card\s+of\s+your\s+library\s+revealed/.test(oracle)
+    ) {
+      const topId = state.zones.libraries[perm.controllerId]?.[0];
+      if (topId) publicTopLibraryCardIds.add(topId);
+    } else if (
+      // 5. Controller may look at top card of their library any time (private to controller only!)
+      OWN_TOP_LIB_LOOK_NAMES.has(pName) ||
+      /you\s+may\s+look\s+at\s+the\s+top\s+card\s+of\s+your\s+library\s+any\s+time/.test(oracle)
+    ) {
+      const topId = state.zones.libraries[perm.controllerId]?.[0];
+      if (topId) {
+        let set = privateLibraryByPlayer.get(perm.controllerId);
+        if (!set) {
+          set = new Set<string>();
+          privateLibraryByPlayer.set(perm.controllerId, set);
+        }
+        set.add(topId);
+      }
+    }
+  }
+
+  return { publicHandCardIds, publicTopLibraryCardIds, privateLibraryByPlayer };
+}
+
+/**
+ * Synchronize `card.revealedTo` on hand & top-of-library cards for static continuous reveal
+ * permanents (*Telepathy*, *Courser of Kruphix*, *Future Sight*, *Lantern of Insight*).
+ *
+ * - Cards seen in an opponent's hand under *Telepathy* get `revealedTo: ['all']` (and remain
+ *   remembered in hand until they leave hand, just like MTG Arena).
+ * - Top-of-library cards exposed purely by *Courser of Kruphix* are tagged internally so if
+ *   the card moves deeper into the library or *Courser* leaves the battlefield, the static
+ *   top-library reveal is cleanly cleared without ever leaking unrevealed library slots.
+ */
+export function syncStaticRevealState(state: GameState): void {
+  const exposure = computeStaticRevealExposure(state);
+
+  // Clear expired static-only top-of-library reveals (e.g. buried card or Courser removed)
+  for (const libIds of Object.values(state.zones.libraries)) {
+    for (const cid of libIds) {
+      const card = state.cards[cid];
+      if (!card) continue;
+      if (hasInternalTag(card, 'static_top_reveal') && !exposure.publicTopLibraryCardIds.has(cid)) {
+        removeInternalTag(card, 'static_top_reveal');
+        card.revealedTo = undefined;
+        card.revealedToAll = false;
+      }
+    }
+  }
+
+  // Apply active public hand reveals (Telepathy / Revelation)
+  for (const hid of exposure.publicHandCardIds) {
+    const card = state.cards[hid];
+    if (!card || card.zone !== 'hand') continue;
+    if (!card.revealedTo?.includes('all')) {
+      card.revealedTo = ['all'];
+    }
+  }
+
+  // Apply active public top-of-library reveals (Courser of Kruphix / Future Sight / Lantern)
+  for (const tid of exposure.publicTopLibraryCardIds) {
+    const card = state.cards[tid];
+    if (!card || card.zone !== 'library') continue;
+    const alreadyExplicit =
+      Boolean(card.revealedToAll || card.revealedTo?.includes('all')) &&
+      !hasInternalTag(card, 'static_top_reveal');
+    if (!alreadyExplicit) {
+      card.revealedTo = ['all'];
+      setInternalTag(card, 'static_top_reveal', '1');
+    }
+  }
+}
+
+/** Return true when `card` is publicly revealed to every player at the table. */
+export function isCardRevealedToAll(state: GameState, card: CardInstance): boolean {
+  if (card.revealedToAll || card.revealedTo?.includes('all')) return true;
+  if (card.zone === 'hand' || card.zone === 'library') {
+    const exposure = computeStaticRevealExposure(state);
+    if (card.zone === 'hand' && exposure.publicHandCardIds.has(card.instanceId)) return true;
+    if (card.zone === 'library' && exposure.publicTopLibraryCardIds.has(card.instanceId)) return true;
+    const peeks = state.activePeeks ?? [];
+    for (const pk of peeks) {
+      if (pk.revealToAll && pk.cardInstanceIds.includes(card.instanceId)) return true;
+    }
+  }
+  return false;
+}
+
+/** Return true when `viewerPlayerId` has genuine visibility of hidden card `card` (hand/library/face-down). */
+export function isCardRevealedToPlayer(
+  state: GameState,
+  card: CardInstance,
+  viewerPlayerId: string
+): boolean {
+  if (isCardRevealedToAll(state, card)) return true;
+  if (card.revealedTo?.includes(viewerPlayerId)) return true;
+  if (card.visibleToPlayerIds?.includes(viewerPlayerId)) return true;
+
+  if (card.zone === 'library') {
+    const exposure = computeStaticRevealExposure(state);
+    if (exposure.privateLibraryByPlayer.get(viewerPlayerId)?.has(card.instanceId)) {
+      return true;
+    }
+  }
+
+  const peeks = state.activePeeks ?? [];
+  for (const pk of peeks) {
+    if (
+      (pk.viewerPlayerId === viewerPlayerId || pk.revealToAll) &&
+      pk.cardInstanceIds.includes(card.instanceId)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Return true when at least one player OTHER than `card.ownerId` currently knows/sees this card
+ * (used to display the `👁 Known` badge on your own hand/library cards).
+ */
+export function isCardKnownToOpponents(state: GameState, card: CardInstance): boolean {
+  if (isCardRevealedToAll(state, card)) return true;
+  if (card.revealedTo?.some((id) => id === 'all' || id !== card.ownerId)) return true;
+  if (card.visibleToPlayerIds?.some((id) => id !== card.ownerId)) return true;
+  const peeks = state.activePeeks ?? [];
+  for (const pk of peeks) {
+    if (pk.viewerPlayerId !== card.ownerId && pk.cardInstanceIds.includes(card.instanceId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Return all genuinely known/revealed hand cards of `targetPlayerId` visible to `viewerPlayerId`.
+ * Safe even on the host client (where `hostFullState` contains unredacted opponent hands) because
+ * it strictly filters through `isCardRevealedToPlayer` and never returns unrevealed cards!
+ */
+export function getKnownHandCardsForViewer(
+  state: GameState,
+  targetPlayerId: string,
+  viewerPlayerId: string
+): CardInstance[] {
+  const handIds = state.zones.hands[targetPlayerId] ?? [];
+  const known: CardInstance[] = [];
+  for (const cid of handIds) {
+    const card = state.cards[cid];
+    if (!card || card.card.name === 'Hidden Card') continue;
+    if (targetPlayerId === viewerPlayerId || isCardRevealedToPlayer(state, card, viewerPlayerId)) {
+      known.push(card);
+    }
+  }
+  return known;
+}
+
+/**
+ * Return the top card of `targetPlayerId`'s library ONLY if it is genuinely revealed to `viewerPlayerId`
+ * (e.g. *Courser of Kruphix*, *Future Sight*, revealed tutor to top, or manual top reveal).
+ */
+export function getKnownTopLibraryCardForViewer(
+  state: GameState,
+  targetPlayerId: string,
+  viewerPlayerId: string
+): CardInstance | null {
+  const topId = state.zones.libraries[targetPlayerId]?.[0];
+  if (!topId) return null;
+  const card = state.cards[topId];
+  if (!card || card.card.name === 'Hidden Card') return null;
+  if (isCardRevealedToPlayer(state, card, viewerPlayerId)) {
+    return card;
+  }
+  return null;
+}
+
 /**
  * Redact hidden zones (every player's hand and library, decklists, PRNG seed,
  * undo snapshots, and private pending-choice details) before publishing `publicState`
@@ -71,12 +380,22 @@ export function redactGameStateForPublic(state: GameState): {
     delete p.deckCardNames;
   }
 
-  // Collect cards publicly visible via `revealedToAll` or an active public peek session
+  // Evaluate live static reveal permanents (Telepathy, Courser of Kruphix, Bolas's Citadel, etc.)
+  const staticExposure = computeStaticRevealExposure(state);
+
+  // Collect cards publicly visible via `revealedToAll`, `revealedTo: ['all']`, static reveal permanents,
+  // or an active public peek session.
   const publiclyRevealedIds = new Set<string>();
   for (const [cid, inst] of Object.entries(state.cards)) {
-    if (inst.revealedToAll) {
+    if (inst.revealedToAll || inst.revealedTo?.includes('all')) {
       publiclyRevealedIds.add(cid);
     }
+  }
+  for (const hid of staticExposure.publicHandCardIds) {
+    publiclyRevealedIds.add(hid);
+  }
+  for (const tid of staticExposure.publicTopLibraryCardIds) {
+    publiclyRevealedIds.add(tid);
   }
   const allPeeks = state.activePeeks ?? [];
   for (const pk of allPeeks) {
@@ -94,29 +413,35 @@ export function redactGameStateForPublic(state: GameState): {
     );
   }
 
+  // Track placeholder IDs assigned to redacted hand & library slots so private reveals
+  // (`revealedTo: ['p2']` or `visibleToPlayerIds: ['p2']`) can be mapped cleanly into ONLY `p2`'s view!
+  const handSlotPlaceholderByCardId = new Map<string, string>();
+  const libSlotPlaceholderByCardId = new Map<string, string>();
+
+  // Pass 1: Redact hands & libraries in `publicState`
   for (const player of state.players) {
     const pid = player.id;
     const realHandIds = state.zones.hands[pid] ?? [];
     const realLibIds = state.zones.libraries[pid] ?? [];
 
-    const handCards: CardInstance[] = [];
     const redactedHandIds: string[] = [];
-
     for (let i = 0; i < realHandIds.length; i++) {
       const realId = realHandIds[i];
       const realCard = state.cards[realId];
-      if (realCard) {
-        handCards.push(deepClone(realCard));
-      }
       if (publiclyRevealedIds.has(realId) && realCard) {
-        // Publicly revealed hand card (e.g. Telepathy / MANUAL_REVEAL_CARDS to all) stays unredacted!
+        // Publicly revealed hand card (bounced, revealed tutor, Telepathy, MANUAL_REVEAL_CARDS to all) stays unredacted!
+        const cloned = deepClone(realCard);
+        if (!cloned.revealedTo?.includes('all')) {
+          cloned.revealedTo = ['all'];
+        }
         redactedHandIds.push(realId);
-        publicState.cards[realId] = deepClone(realCard);
+        publicState.cards[realId] = cloned;
       } else {
         // Remove real hand card from publicState and substitute opaque redacted placeholder
         delete publicState.cards[realId];
         const placeholderId = `hidden_hand_${pid}_${i}`;
         redactedHandIds.push(placeholderId);
+        handSlotPlaceholderByCardId.set(realId, placeholderId);
         publicState.cards[placeholderId] = makeRedactedInstance(placeholderId, pid, 'hand');
       }
     }
@@ -128,30 +453,66 @@ export function redactGameStateForPublic(state: GameState): {
       const realId = realLibIds[i];
       const realCard = state.cards[realId];
       if (publiclyRevealedIds.has(realId) && realCard) {
-        // Publicly revealed library card (e.g. Courser of Kruphix / Future Sight / public peek) stays unredacted!
+        // Publicly revealed library card (Courser of Kruphix, Future Sight, revealed top tutor, public peek) stays unredacted!
+        const cloned = deepClone(realCard);
+        if (!cloned.revealedTo?.includes('all')) {
+          cloned.revealedTo = ['all'];
+        }
         redactedLibIds.push(realId);
-        publicState.cards[realId] = deepClone(realCard);
+        publicState.cards[realId] = cloned;
       } else {
         delete publicState.cards[realId];
         const placeholderId = `hidden_lib_${pid}_${i}`;
         redactedLibIds.push(placeholderId);
+        libSlotPlaceholderByCardId.set(realId, placeholderId);
         publicState.cards[placeholderId] = makeRedactedInstance(placeholderId, pid, 'library');
       }
     }
     publicState.zones.libraries[pid] = redactedLibIds;
+  }
+
+  // Pass 2: Build exact per-player `PlayerPrivateView` slices
+  for (const player of state.players) {
+    const pid = player.id;
+    const realHandIds = state.zones.hands[pid] ?? [];
+
+    const handCards: CardInstance[] = [];
+    for (const realId of realHandIds) {
+      const realCard = state.cards[realId];
+      if (!realCard) continue;
+      const cloned = deepClone(realCard);
+      // Reflect live static public exposure (e.g. opponent's Telepathy) on owner's hand card so they see `👁 Known`!
+      if (staticExposure.publicHandCardIds.has(realId) && !cloned.revealedTo?.includes('all')) {
+        cloned.revealedTo = ['all'];
+      }
+      handCards.push(cloned);
+    }
 
     // Collect privately revealed cards for `pid`:
     // 1. Private pending choices (scry / tutor / discard)
     // 2. Face-down permanents on the battlefield controlled by `pid` (CR 708.5: Morph/Disguise/Manifest/Cloak)
-    // 3. Cards explicitly visible to `pid` via `visibleToPlayerIds` (face-down exile like Evelyn/Gonti, private hand reveals)
-    // 4. Cards inside active peek sessions owned by `pid` (or public peeks)
+    // 3. Cards explicitly visible to `pid` via `revealedTo` or `visibleToPlayerIds`
+    // 4. Cards viewable privately via static "look at top of your library" (e.g. Bolas's Citadel)
+    // 5. Cards inside active peek sessions owned by `pid` (or public peeks)
     const revealedCards: CardInstance[] = [];
+    const knownHandSlotMap: Record<string, string> = {};
+    const knownLibrarySlotMap: Record<string, string> = {};
     const handIdSet = new Set(handCards.map((hc) => hc.instanceId));
     const revealedIdSet = new Set<string>();
-    const pushRevealed = (cid: string) => {
-      if (handIdSet.has(cid) || revealedIdSet.has(cid)) return;
+    const pushRevealed = (cid: string, mapZoneSlot = false) => {
       const c = state.cards[cid];
       if (!c) return;
+      if (mapZoneSlot) {
+        const handPh = handSlotPlaceholderByCardId.get(cid);
+        if (handPh && c.ownerId !== pid) {
+          knownHandSlotMap[handPh] = cid;
+        }
+        const libPh = libSlotPlaceholderByCardId.get(cid);
+        if (libPh) {
+          knownLibrarySlotMap[libPh] = cid;
+        }
+      }
+      if (handIdSet.has(cid) || revealedIdSet.has(cid)) return;
       revealedIdSet.add(cid);
       revealedCards.push(deepClone(c));
     };
@@ -172,7 +533,7 @@ export function redactGameStateForPublic(state: GameState): {
         if (!state.cards[cid] || choiceIdSet.has(cid)) return;
         choiceIdSet.add(cid);
         pendingChoiceCardIds.push(cid);
-        pushRevealed(cid);
+        pushRevealed(cid, false);
       };
       const candidateIds = state.pendingChoice.candidateInstanceIds ?? [];
       for (const cid of candidateIds) {
@@ -187,9 +548,19 @@ export function redactGameStateForPublic(state: GameState): {
 
     for (const [cid, c] of Object.entries(state.cards)) {
       if (c.zone === 'battlefield' && c.faceDown && c.controllerId === pid) {
-        pushRevealed(cid);
-      } else if (c.visibleToPlayerIds && c.visibleToPlayerIds.includes(pid)) {
-        pushRevealed(cid);
+        pushRevealed(cid, false);
+      } else if (
+        (c.revealedTo && c.revealedTo.includes(pid)) ||
+        (c.visibleToPlayerIds && c.visibleToPlayerIds.includes(pid))
+      ) {
+        pushRevealed(cid, true);
+      }
+    }
+
+    const privateTopLib = staticExposure.privateLibraryByPlayer.get(pid);
+    if (privateTopLib) {
+      for (const cid of privateTopLib) {
+        pushRevealed(cid, true);
       }
     }
 
@@ -198,7 +569,7 @@ export function redactGameStateForPublic(state: GameState): {
       if (pk.viewerPlayerId === pid || pk.revealToAll) {
         playerActivePeeks.push(deepClone(pk));
         for (const cid of pk.cardInstanceIds) {
-          pushRevealed(cid);
+          pushRevealed(cid, false);
         }
       }
     }
@@ -210,6 +581,8 @@ export function redactGameStateForPublic(state: GameState): {
       handCards,
       handOrder: [...realHandIds],
       revealedCards: revealedCards.length > 0 ? revealedCards : undefined,
+      knownHandSlotMap: Object.keys(knownHandSlotMap).length > 0 ? knownHandSlotMap : undefined,
+      knownLibrarySlotMap: Object.keys(knownLibrarySlotMap).length > 0 ? knownLibrarySlotMap : undefined,
       pendingChoiceCardIds: isPrivateChoice ? pendingChoiceCardIds : undefined,
       activePeeks: playerActivePeeks.length > 0 ? playerActivePeeks : undefined,
       updatedAt: timestamp,
@@ -260,7 +633,7 @@ export function redactGameStateForPublic(state: GameState): {
 /**
  * Merge a single player's `PlayerPrivateView` back into a redacted `publicState`
  * so that player sees their real hand and any privately revealed cards while
- * opponents' hands and all libraries remain redacted.
+ * opponents' unrevealed hand cards and all unrevealed library cards remain redacted.
  */
 export function mergePrivateView(
   publicState: GameState,
@@ -285,10 +658,39 @@ export function mergePrivateView(
   }
   merged.zones.hands[pid] = [...view.handOrder];
 
-  // Restore privately revealed cards (scry / tutor / controller's face-down permanents / face-down exile / active peeks)
+  // Restore privately revealed cards (scry / tutor / controller's face-down permanents / face-down exile / active peeks / private hand reveals)
   if (view.revealedCards) {
     for (const card of view.revealedCards) {
       merged.cards[card.instanceId] = deepClone(card);
+    }
+  }
+
+  // Swap privately revealed opponent hand slots into `merged.zones.hands` ONLY for this viewer
+  if (view.knownHandSlotMap) {
+    for (const [ownerId, slotIds] of Object.entries(merged.zones.hands)) {
+      if (ownerId === pid) continue;
+      merged.zones.hands[ownerId] = slotIds.map((slotId) => {
+        const realId = view.knownHandSlotMap?.[slotId];
+        if (realId && merged.cards[realId]) {
+          delete merged.cards[slotId];
+          return realId;
+        }
+        return slotId;
+      });
+    }
+  }
+
+  // Swap privately revealed library slots (e.g. Bolas's Citadel top card or private top reveal) ONLY for this viewer
+  if (view.knownLibrarySlotMap) {
+    for (const [ownerId, slotIds] of Object.entries(merged.zones.libraries)) {
+      merged.zones.libraries[ownerId] = slotIds.map((slotId) => {
+        const realId = view.knownLibrarySlotMap?.[slotId];
+        if (realId && merged.cards[realId]) {
+          delete merged.cards[slotId];
+          return realId;
+        }
+        return slotId;
+      });
     }
   }
 

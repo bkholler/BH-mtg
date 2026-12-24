@@ -1,5 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Flag, FlaskConical, LogOut, RotateCcw, Trophy, UserCheck, Users, WifiOff, X, Zap } from 'lucide-react';
+import {
+  ArrowUpRight,
+  Flag,
+  FlaskConical,
+  LogOut,
+  Pin,
+  PinOff,
+  RotateCcw,
+  Trophy,
+  UserCheck,
+  Users,
+  WifiOff,
+  X,
+  Zap,
+} from 'lucide-react';
 import {
   getAttackablePlaneswalkers,
   getLegalActions,
@@ -7,6 +21,13 @@ import {
   isCardPermanentFace,
   isPureLandCard,
 } from '@/engine';
+import {
+  applyTableArrowMutation,
+  detectGameAudioCues,
+  getSeatArrowColor,
+  pruneTableArrows,
+  soundService,
+} from '@/services';
 import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
 import { TutorialOverlay, useTutorial } from '@/ui/tutorial';
 import type {
@@ -16,10 +37,12 @@ import type {
   GameState,
   RoomSeat,
   StackItem,
+  TableArrow,
+  TableArrowAnchor,
   TargetRef,
 } from '@/types';
 import './tabletop.css';
-import { useTableDisplayPrefs } from './displayPrefs';
+import { getAudioSettingsFromPrefs, useTableDisplayPrefs } from './displayPrefs';
 import type { CardDragPayload } from './dragTypes';
 import { CardContextMenu, type CardContextMenuState } from './CardContextMenu';
 import { HandAndZonesDock } from './HandAndZonesDock';
@@ -38,8 +61,16 @@ import { MulliganOverlay } from './MulliganOverlay';
 import { OpponentBoardModal } from './OpponentBoardModal';
 import { OpponentsStrip } from './OpponentsStrip';
 import { PendingChoiceModal } from './PendingChoiceModal';
+import {
+  evaluateTriggeredReminders,
+  PhaseReminderBanners,
+  PhaseRemindersModal,
+  usePhaseReminders,
+  type ActiveReminderBanner,
+} from './PhaseRemindersModal';
 import { QuadTableLayout } from './QuadTableLayout';
 import { RightSidebar, type MobileSidebarTab } from './RightSidebar';
+import { TableArrowsOverlay, type TableArrowPreview } from './TableArrowsOverlay';
 import { TabletopAssistDrawer, type AssistTab } from './TabletopAssistDrawer';
 import { TopControlBar } from './TopControlBar';
 import { VictoryOverlay } from './VictoryOverlay';
@@ -85,6 +116,275 @@ export function GameTableView({
   // Client-side mechanic & keyword VFX diff hook
   const vfx = useGameVfx(gameState, prefs.animations);
   const tutorial = useTutorial('table');
+
+  // Persisted Personal Phase Reminders (Cockatrice / Tabletop)
+  const {
+    reminders,
+    activeCount: reminderCount,
+    addReminder,
+    toggleReminder,
+    removeReminder,
+    clearReminders,
+    replaceReminders,
+  } = usePhaseReminders();
+  const [remindersOpen, setRemindersOpen] = useState(false);
+  const [activeReminderBanners, setActiveReminderBanners] = useState<ActiveReminderBanner[]>([]);
+  const remindersRef = useRef(reminders);
+  remindersRef.current = reminders;
+  const lastReminderPhaseKeyRef = useRef<string | null>(null);
+
+  // Ephemeral Cockatrice-style Pointing & Politics Arrows (synced via room.tableArrows + optimistic local state)
+  const [localArrows, setLocalArrows] = useState<TableArrow[]>(() =>
+    pruneTableArrows(room.tableArrows)
+  );
+  const [pinNewArrows, setPinNewArrows] = useState(false);
+  const [pointingSource, setPointingSource] = useState<{
+    anchor: TableArrowAnchor;
+    sourceName: string;
+  } | null>(null);
+  const [pointingLabel, setPointingLabel] = useState('');
+  const [shiftDragPreview, setShiftDragPreview] = useState<TableArrowPreview | null>(null);
+  const shiftDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      shiftDragCleanupRef.current?.();
+      shiftDragCleanupRef.current = null;
+    };
+  }, []);
+
+  const myPlayerSeat = useMemo(
+    () => gameState.players.find((p) => p.id === myPlayerId),
+    [gameState.players, myPlayerId],
+  );
+  const mySeatIndex = myPlayerSeat?.seatIndex ?? 0;
+  const myAuthorName = myPlayerSeat?.name ?? 'Player';
+  const myArrowColor = getSeatArrowColor(mySeatIndex);
+
+  useEffect(() => {
+    if (room.tableArrows !== undefined) {
+      setLocalArrows(pruneTableArrows(room.tableArrows));
+    }
+  }, [room.tableArrows]);
+
+  const emitArrowAction = useCallback(
+    (
+      action: Extract<GameAction, { type: 'TABLE_ARROW' }>
+    ) => {
+      setLocalArrows((prev) =>
+        applyTableArrowMutation(prev, action, myAuthorName, mySeatIndex)
+      );
+      onDispatchAction(action);
+    },
+    [myAuthorName, mySeatIndex, onDispatchAction],
+  );
+
+  const createTableArrow = useCallback(
+    (from: TableArrowAnchor, to: TableArrowAnchor, customLabel?: string) => {
+      if (from.kind === to.kind && from.id === to.id) return;
+      const arrowId = `arr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+      emitArrowAction({
+        type: 'TABLE_ARROW',
+        playerId: myPlayerId,
+        op: 'add',
+        arrow: {
+          id: arrowId,
+          from,
+          to,
+          label: customLabel?.trim() || undefined,
+          pinned: pinNewArrows,
+          color: myArrowColor,
+        },
+      });
+    },
+    [emitArrowAction, myArrowColor, myPlayerId, pinNewArrows],
+  );
+
+  const handleRemoveArrow = useCallback(
+    (arrowId: string) => {
+      emitArrowAction({
+        type: 'TABLE_ARROW',
+        playerId: myPlayerId,
+        op: 'remove',
+        arrowId,
+      });
+    },
+    [emitArrowAction, myPlayerId],
+  );
+
+  const handleClearArrows = useCallback(() => {
+    emitArrowAction({
+      type: 'TABLE_ARROW',
+      playerId: myPlayerId,
+      op: 'clear',
+    });
+  }, [emitArrowAction, myPlayerId]);
+
+  const resolveDomArrowAnchor = useCallback(
+    (target: EventTarget | null, allowPlayers: boolean): TableArrowAnchor | null => {
+      if (!(target instanceof HTMLElement)) return null;
+      const stackEl = target.closest<HTMLElement>('[data-stack-id]');
+      if (stackEl?.dataset.stackId) {
+        return { kind: 'stack', id: stackEl.dataset.stackId };
+      }
+      const cardEl = target.closest<HTMLElement>('[data-card-id]');
+      if (cardEl?.dataset.cardId) {
+        return { kind: 'card', id: cardEl.dataset.cardId };
+      }
+      if (allowPlayers) {
+        const arrowPlayerEl = target.closest<HTMLElement>('[data-arrow-player]');
+        if (arrowPlayerEl?.dataset.arrowPlayer) {
+          return { kind: 'player', id: arrowPlayerEl.dataset.arrowPlayer };
+        }
+        const playerEl = target.closest<HTMLElement>('[data-player-id]');
+        if (
+          playerEl?.dataset.playerId &&
+          playerEl.getAttribute('data-testid') !== 'vfx-life-delta'
+        ) {
+          return { kind: 'player', id: playerEl.dataset.playerId };
+        }
+      }
+      return null;
+    },
+    [],
+  );
+
+  const handleTableMouseDownForShiftArrow = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!e.shiftKey || e.button !== 0) return;
+      const sourceAnchor = resolveDomArrowAnchor(e.target, false);
+      if (!sourceAnchor) return;
+
+      e.preventDefault();
+      setShiftDragPreview({
+        from: sourceAnchor,
+        toPoint: { x: e.clientX, y: e.clientY },
+        color: myArrowColor,
+      });
+
+      const onMouseMove = (moveEvent: MouseEvent) => {
+        setShiftDragPreview({
+          from: sourceAnchor,
+          toPoint: { x: moveEvent.clientX, y: moveEvent.clientY },
+          color: myArrowColor,
+        });
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', onMouseUp);
+        shiftDragCleanupRef.current = null;
+      };
+
+      const onMouseUp = (upEvent: MouseEvent) => {
+        cleanup();
+        setShiftDragPreview(null);
+
+        const hitEl =
+          typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
+            ? document.elementFromPoint(upEvent.clientX, upEvent.clientY) ?? upEvent.target
+            : upEvent.target;
+        const targetAnchor = resolveDomArrowAnchor(hitEl, true);
+        if (targetAnchor) {
+          createTableArrow(sourceAnchor, targetAnchor);
+        }
+      };
+
+      shiftDragCleanupRef.current?.();
+      shiftDragCleanupRef.current = cleanup;
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', onMouseUp);
+    },
+    [createTableArrow, myArrowColor, resolveDomArrowAnchor],
+  );
+
+  const handleTableClickCaptureForPointing = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!pointingSource) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest('[data-testid="pointing-arrow-banner"]')) return;
+
+      const destAnchor = resolveDomArrowAnchor(targetEl, true);
+      if (!destAnchor) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      createTableArrow(pointingSource.anchor, destAnchor, pointingLabel);
+      setPointingSource(null);
+      setPointingLabel('');
+    },
+    [createTableArrow, pointingLabel, pointingSource, resolveDomArrowAnchor],
+  );
+
+  // Audio SFX & Turn/Priority Chime + Hidden Tab Title Pulse
+  const audioSettings = useMemo(() => getAudioSettingsFromPrefs(prefs), [prefs]);
+  const audioSettingsRef = useRef(audioSettings);
+  audioSettingsRef.current = audioSettings;
+  const prevAudioStateRef = useRef<GameState | null>(null);
+
+  useEffect(() => {
+    soundService.ensureUnlockedOnGesture();
+  }, []);
+
+  useEffect(() => {
+    const prev = prevAudioStateRef.current;
+    prevAudioStateRef.current = gameState;
+    if (!prev || prev === gameState) return;
+    const cues = detectGameAudioCues(prev, gameState, myPlayerId);
+    for (const cue of cues) {
+      soundService.play(cue, audioSettingsRef.current);
+    }
+  }, [gameState, myPlayerId]);
+
+  // Phase Reminder triggering on every step transition
+  useEffect(() => {
+    if (gameState.status !== 'playing') return;
+    const phaseKey = `${gameState.gameId}:${gameState.turnNumber}:${gameState.activePlayerIndex}:${gameState.step}`;
+    if (lastReminderPhaseKeyRef.current === phaseKey) return;
+    lastReminderPhaseKeyRef.current = phaseKey;
+
+    const currentActive = gameState.players[gameState.activePlayerIndex];
+    const isMyActiveTurn = currentActive?.id === myPlayerId;
+    const { triggered, remaining } = evaluateTriggeredReminders(
+      remindersRef.current,
+      gameState.step,
+      isMyActiveTurn,
+    );
+    if (triggered.length === 0) return;
+
+    const hasOneShot = triggered.some((r) => r.frequency === 'one_shot');
+    if (hasOneShot) {
+      replaceReminders(remaining);
+    }
+
+    setActiveReminderBanners((prev) => {
+      const next = [...prev];
+      for (const rem of triggered) {
+        const bannerId = `${phaseKey}:${rem.id}`;
+        if (!next.some((b) => b.id === bannerId)) {
+          next.push({
+            id: bannerId,
+            reminderId: rem.id,
+            step: rem.step,
+            note: rem.note,
+            turnNumber: gameState.turnNumber,
+          });
+        }
+      }
+      return next.slice(-4);
+    });
+
+    soundService.play('phase_reminder', audioSettingsRef.current);
+  }, [
+    gameState.gameId,
+    gameState.status,
+    gameState.turnNumber,
+    gameState.activePlayerIndex,
+    gameState.step,
+    gameState.players,
+    myPlayerId,
+    replaceReminders,
+  ]);
 
   // Pure UI interaction state (never mutates GameState!)
   const [hoveredCardId, setHoveredCardId] = useState<string | null>(null);
@@ -353,6 +653,72 @@ export function GameTableView({
   );
 
   const activePlayer = gameState.players[gameState.activePlayerIndex];
+
+  // Subtle browser tab title pulse when `document.hidden` and it's your turn or priority
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const isPlayingNow = gameState.status === 'playing';
+    const isMyTurnNow = activePlayer?.id === myPlayerId;
+    const shouldAlertTitle =
+      isPlayingNow &&
+      (isMyTurnNow || legalActions.hasPriority) &&
+      !prefs.audioMuted &&
+      prefs.audioTurnChime;
+
+    const baseTitle = document.title.startsWith('🔔 ') ? 'BH-MTG' : document.title || 'BH-MTG';
+    if (!shouldAlertTitle) {
+      if (document.title.startsWith('🔔 ')) {
+        document.title = baseTitle;
+      }
+      return;
+    }
+
+    const alertTitle = isMyTurnNow ? '🔔 Your Turn — BH-MTG' : '🔔 Your Priority — BH-MTG';
+    let pulseTimer: number | null = null;
+    let showingAlert = false;
+
+    const stopPulse = () => {
+      if (pulseTimer !== null) {
+        window.clearInterval(pulseTimer);
+        pulseTimer = null;
+      }
+      document.title = baseTitle;
+      showingAlert = false;
+    };
+
+    const syncVisibility = () => {
+      if (document.hidden) {
+        if (pulseTimer === null) {
+          document.title = alertTitle;
+          showingAlert = true;
+          pulseTimer = window.setInterval(() => {
+            if (!document.hidden) {
+              stopPulse();
+              return;
+            }
+            showingAlert = !showingAlert;
+            document.title = showingAlert ? alertTitle : baseTitle;
+          }, 1500);
+        }
+      } else {
+        stopPulse();
+      }
+    };
+
+    syncVisibility();
+    document.addEventListener('visibilitychange', syncVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', syncVisibility);
+      stopPulse();
+    };
+  }, [
+    activePlayer?.id,
+    gameState.status,
+    legalActions.hasPriority,
+    myPlayerId,
+    prefs.audioMuted,
+    prefs.audioTurnChime,
+  ]);
   const isDeclareAttackersActive =
     gameState.status === 'playing' &&
     gameState.step === 'declare_attackers' &&
@@ -419,7 +785,12 @@ export function GameTableView({
       if (isFormControl || tutorial.isOpen) return;
 
       if (e.key === 'Escape') {
-        if (cardContextMenu) {
+        if (remindersOpen) {
+          setRemindersOpen(false);
+        } else if (pointingSource) {
+          setPointingSource(null);
+          setPointingLabel('');
+        } else if (cardContextMenu) {
           setCardContextMenu(null);
         } else if (libraryContextMenu) {
           setLibraryContextMenu(null);
@@ -437,6 +808,8 @@ export function GameTableView({
           setAssistOpen(false);
         } else if (mobileSidebarTab !== null) {
           setMobileSidebarTab(null);
+        } else if (localArrows.length > 0) {
+          handleClearArrows();
         }
         return;
       }
@@ -572,15 +945,19 @@ export function GameTableView({
     fullBoardOpponentId,
     gameState.pendingChoice,
     gameState.status,
+    handleClearArrows,
     isDeclareAttackersActive,
     isDeclareBlockersActive,
     isFullManual,
     legalActions.canPassPriority,
     libraryContextMenu,
+    localArrows.length,
     mobileSidebarTab,
     myPlayerId,
     onDispatchAction,
     pendingCast,
+    pointingSource,
+    remindersOpen,
     selectedBlockerId,
     tutorial.isOpen,
     zoneViewer,
@@ -1057,6 +1434,8 @@ export function GameTableView({
         !prefs.animations ? 'mtg-reduced-motion' : ''
       }`}
       style={{ color: 'var(--text-primary)' }}
+      onMouseDown={handleTableMouseDownForShiftArrow}
+      onClickCapture={handleTableClickCaptureForPointing}
       data-table-theme={prefs.tableTheme}
       data-table-perspective={prefs.perspective}
       data-table-layout={prefs.layout}
@@ -1089,9 +1468,87 @@ export function GameTableView({
         onToggleManualToolbar={() => setManualToolbarOpen((prev) => !prev)}
         guideOpen={tutorial.isOpen}
         onOpenGuide={() => tutorial.openTour('table')}
+        reminderCount={reminderCount}
+        remindersOpen={remindersOpen}
+        onOpenReminders={() => setRemindersOpen((prev) => !prev)}
         onDispatchAction={onDispatchAction}
         onExitGame={onExitGame}
       />
+
+      {/* 1.1 Personal Phase Reminder Banners (non-blocking, dismissible) */}
+      <PhaseReminderBanners
+        banners={activeReminderBanners}
+        onDismiss={(bannerId) =>
+          setActiveReminderBanners((prev) => prev.filter((b) => b.id !== bannerId))
+        }
+        onOpenManage={() => setRemindersOpen(true)}
+      />
+
+      {/* 1.15 Active Pointing Arrow Target-Picker Banner (Context Menu / Mobile flow) */}
+      {pointingSource && (
+        <div
+          data-testid="pointing-arrow-banner"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b text-xs shrink-0 z-30"
+          style={{
+            backgroundColor: 'rgba(56, 189, 248, 0.14)',
+            borderColor: 'rgba(56, 189, 248, 0.45)',
+            color: 'var(--text-primary)',
+          }}
+        >
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            <ArrowUpRight className="w-3.5 h-3.5 shrink-0" style={{ color: myArrowColor }} />
+            <span className="font-semibold truncate">
+              Pointing from {pointingSource.sourceName} — click any card or player
+            </span>
+            <input
+              type="text"
+              value={pointingLabel}
+              onChange={(e) => setPointingLabel(e.target.value)}
+              maxLength={40}
+              placeholder="Optional label (e.g. Threat!)"
+              aria-label="Optional arrow label"
+              className="rounded px-2 py-0.5 text-[11px] w-40 outline-none border"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-subtle)',
+                color: 'var(--text-primary)',
+              }}
+            />
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setPinNewArrows((prev) => !prev)}
+              aria-pressed={pinNewArrows}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+              style={{
+                backgroundColor: pinNewArrows ? 'rgba(251, 191, 36, 0.2)' : 'var(--bg-elevated)',
+                color: pinNewArrows ? 'var(--status-warning)' : 'var(--text-secondary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              {pinNewArrows ? <Pin className="w-3 h-3" /> : <PinOff className="w-3 h-3" />}
+              {pinNewArrows ? 'Pinned' : 'Auto-fade 12s'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPointingSource(null);
+                setPointingLabel('');
+              }}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--text-secondary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <X className="w-3 h-3" />
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 1.25 Full Manual Tabletop Toolbar (always visible in Full Manual mode; toggleable anytime in Auto mode) */}
       {showManualToolbar && gameState.status === 'playing' && (
@@ -1618,6 +2075,13 @@ export function GameTableView({
           isStackItemTargetable={isStackItemTargetable}
           isStackItemTargeted={isStackItemTargeted}
           onTargetStackItem={(item) => applyPendingTarget({ type: 'stack', stackItemId: item.id })}
+          onStartPointArrowFromStack={(item) => {
+            setMobileSidebarTab(null);
+            setPointingSource({
+              anchor: { kind: 'stack', id: item.id },
+              sourceName: item.cardName,
+            });
+          }}
           onOpenTabletopAssist={() => {
             setMobileSidebarTab(null);
             setAssistOpen(true);
@@ -1696,6 +2160,12 @@ export function GameTableView({
           myPlayerId={myPlayerId}
           onClose={() => setCardContextMenu(null)}
           onOpenCardMods={handleOpenCardMods}
+          onStartPointArrow={(inst) => {
+            setPointingSource({
+              anchor: { kind: 'card', id: inst.instanceId },
+              sourceName: inst.card.name,
+            });
+          }}
           onDispatchAction={onDispatchAction}
         />
       )}
@@ -1748,6 +2218,26 @@ export function GameTableView({
           onExitGame={onExitGame}
         />
       )}
+
+      <TableArrowsOverlay
+        arrows={localArrows}
+        preview={shiftDragPreview}
+        pinNewArrows={pinNewArrows}
+        onTogglePinNewArrows={() => setPinNewArrows((prev) => !prev)}
+        onRemoveArrow={handleRemoveArrow}
+        onClearAll={handleClearArrows}
+      />
+
+      <PhaseRemindersModal
+        open={remindersOpen}
+        reminders={reminders}
+        currentStep={gameState.step}
+        onAddReminder={addReminder}
+        onToggleReminder={toggleReminder}
+        onRemoveReminder={removeReminder}
+        onClearReminders={clearReminders}
+        onClose={() => setRemindersOpen(false)}
+      />
 
       <TutorialOverlay
         controller={tutorial}

@@ -2724,6 +2724,7 @@ function rampBasicLandForPlayer(
     moveCardToZone(state, foundId, toZone, {
       toOwnerId: playerId,
       tapped,
+      revealTo: toZone === 'hand' ? ['all'] : undefined,
       events,
       onEnteredBattlefield: (enteredId) => {
         fireTriggers(state, 'etb', { sourceInstanceId: enteredId }, events);
@@ -3950,6 +3951,12 @@ function executeAction(
         };
       });
 
+      const sourceCard = state.cards[stackItem.sourceInstanceId]?.card ?? stackItem.card;
+      const oracleSaysReveal = Boolean(
+        sourceCard?.oracleText && /\breveal\b/i.test(sourceCard.oracleText)
+      );
+      const revealTutoredCard = Boolean(act.reveal || oracleSaysReveal || act.filter !== 'any');
+
       state.pendingChoice = {
         id: `choice_tutor_${state.actionSequence}_${state.log.length}`,
         kind: 'tutor',
@@ -3961,6 +3968,7 @@ function executeAction(
         maxSelections: 1,
         options,
         candidateInstanceIds: matches.slice(0, 60),
+        revealTutoredCard,
       };
       return undefined;
     }

@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Crosshair,
   Crown,
+  Eye,
   Flame,
   Folder,
   FolderPlus,
@@ -24,6 +25,7 @@ import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
   getGoadConstraints,
+  getKnownTopLibraryCardForViewer,
   getPlayerBoardPower,
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
@@ -614,6 +616,7 @@ export function YourBattlefield({
   // Right-flank zone piles
   const cmdZoneIds = gameState.zones.command[myPlayerId] ?? [];
   const libraryCount = gameState.zones.libraries[myPlayerId]?.length ?? 0;
+  const knownOwnTopLib = getKnownTopLibraryCardForViewer(gameState, myPlayerId, myPlayerId);
   const graveyardIds = gameState.zones.graveyards[myPlayerId] ?? [];
   const topGraveyardCard =
     graveyardIds.length > 0 ? gameState.cards[graveyardIds[graveyardIds.length - 1]] : undefined;
@@ -670,6 +673,8 @@ export function YourBattlefield({
       {/* Your Seat HUD Bar */}
       {myPlayer && (
         <div
+          data-player-id={myPlayerId}
+          data-arrow-player={myPlayerId}
           className="flex flex-wrap items-center justify-between gap-1.5 md:gap-2 px-2 py-1 md:px-3 md:py-1.5 border-b shrink-0"
           style={{
             backgroundColor: 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.72))',
@@ -741,6 +746,27 @@ export function YourBattlefield({
             <span className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
               Land Drops: <strong style={{ color: 'var(--text-secondary)' }}>{myPlayer.landPlaysRemaining}</strong>
             </span>
+
+            {knownOwnTopLib && (
+              <button
+                type="button"
+                data-card-id={knownOwnTopLib.instanceId}
+                data-testid={`own-known-top-lib-${knownOwnTopLib.instanceId}`}
+                onClick={() => onInspectPin(knownOwnTopLib.instanceId)}
+                onMouseEnter={() => onInspectHover(knownOwnTopLib.instanceId)}
+                onMouseLeave={() => onInspectHover(null)}
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer hover:brightness-115 max-w-[180px]"
+                style={{
+                  backgroundColor: 'rgba(59, 130, 246, 0.16)',
+                  color: 'var(--accent-hover)',
+                  border: '1px solid rgba(59, 130, 246, 0.42)',
+                }}
+                title={`Revealed top card of your library: ${knownOwnTopLib.card.name}`}
+              >
+                <Eye className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">Top: {knownOwnTopLib.card.name}</span>
+              </button>
+            )}
 
             <PlayerMarkersBar gameState={gameState} player={myPlayer} />
 

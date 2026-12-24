@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { localStore } from '@/services/localStore';
+import type { AudioSettings } from '@/services/soundService';
 
 export type CardDisplayStyle = 'full' | 'arena';
 export type TableLayoutMode = 'focus' | 'quad';
@@ -19,6 +20,14 @@ export interface TableDisplayPrefs {
   animations: boolean;
   /** Skip empty Upkeep & Draw steps automatically when stack is empty and you have no responses/triggers. */
   autoSkipEmptyUpkeepDraw: boolean;
+  /** Master audio mute toggle. */
+  audioMuted: boolean;
+  /** Master audio volume (0–100). */
+  audioVolume: number;
+  /** Subtle 2-note chime when priority/turn transfers to you (and phase reminders). */
+  audioTurnChime: boolean;
+  /** Gameplay SFX (spell cast, combat, card draw, damage, victory). */
+  audioGameplaySfx: boolean;
 }
 
 export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
@@ -29,7 +38,21 @@ export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
   tableTheme: 'obsidian',
   animations: true,
   autoSkipEmptyUpkeepDraw: true,
+  audioMuted: false,
+  audioVolume: 65,
+  audioTurnChime: true,
+  audioGameplaySfx: true,
 };
+
+/** Extract normalized `AudioSettings` for `soundService` from `TableDisplayPrefs`. */
+export function getAudioSettingsFromPrefs(prefs: TableDisplayPrefs): AudioSettings {
+  return {
+    muted: prefs.audioMuted,
+    volume: prefs.audioVolume,
+    turnPriorityChime: prefs.audioTurnChime,
+    gameplaySfx: prefs.audioGameplaySfx,
+  };
+}
 
 /** Derives which of the 3 named HUD presets is currently active (or null for flat 2D focus). */
 export function getActivePreset(prefs: TableDisplayPrefs): TableViewPreset | null {
@@ -69,6 +92,15 @@ function readStoredPrefs(): TableDisplayPrefs {
         typeof parsed.autoSkipEmptyUpkeepDraw === 'boolean'
           ? parsed.autoSkipEmptyUpkeepDraw
           : true,
+      audioMuted: typeof parsed.audioMuted === 'boolean' ? parsed.audioMuted : false,
+      audioVolume:
+        typeof parsed.audioVolume === 'number' && Number.isFinite(parsed.audioVolume)
+          ? Math.max(0, Math.min(100, Math.round(parsed.audioVolume)))
+          : 65,
+      audioTurnChime:
+        typeof parsed.audioTurnChime === 'boolean' ? parsed.audioTurnChime : true,
+      audioGameplaySfx:
+        typeof parsed.audioGameplaySfx === 'boolean' ? parsed.audioGameplaySfx : true,
     };
   } catch {
     return DEFAULT_DISPLAY_PREFS;

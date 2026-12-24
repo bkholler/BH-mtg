@@ -105,6 +105,7 @@ import {
   getStartingLoyalty,
   parseLoyaltyAbilities,
 } from './planeswalkers';
+import { syncStaticRevealState } from './privacy';
 import {
   applyCounterReplacements,
   applyDamageReplacements,
@@ -208,6 +209,7 @@ function deepCloneState(state: GameState): GameState {
       tempGrantedKeywords: c.tempGrantedKeywords ? [...c.tempGrantedKeywords] : undefined,
       removedKeywords: c.removedKeywords ? [...c.removedKeywords] : undefined,
       visibleToPlayerIds: c.visibleToPlayerIds ? [...c.visibleToPlayerIds] : undefined,
+      revealedTo: c.revealedTo ? [...c.revealedTo] : undefined,
     };
   }
 
@@ -2531,6 +2533,17 @@ function executeAutoTap(
  * Never mutates the input `state`; returns `{ state: nextState, ok, error?, events, manualAssistNeeded? }`.
  */
 export function applyAction(state: GameState, action: GameAction): EngineStepResult {
+  if (action.type === 'TABLE_ARROW') {
+    return { state, ok: true, events: [] };
+  }
+  const res = applyActionCore(state, action);
+  if (res.ok) {
+    syncStaticRevealState(res.state);
+  }
+  return res;
+}
+
+function applyActionCore(state: GameState, action: GameAction): EngineStepResult {
   const next = deepCloneState(state);
   const events: string[] = [];
 
@@ -2807,6 +2820,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
             moveCardToZone(next, chosenId, 'library', {
               toOwnerId: choice.playerId,
               position: 'top',
+              revealTo: choice.revealTutoredCard ? ['all'] : undefined,
               events,
             });
           } else if (toBattlefield) {
@@ -2845,6 +2859,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           } else {
             moveCardToZone(next, chosenId, 'hand', {
               toOwnerId: choice.playerId,
+              revealTo: choice.revealTutoredCard ? ['all'] : undefined,
               events,
             });
             shufflePlayerLibrary(next, choice.playerId);
@@ -4639,6 +4654,7 @@ export function createSandboxGame(options: CreateSandboxGameOptions): GameState 
   }
 
   // Clear setup undo snapshots so Undo cleanly rolls back user's own test actions
+  syncStaticRevealState(state);
   return {
     ...state,
     undoHistory: [],
