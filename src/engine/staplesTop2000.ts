@@ -4698,7 +4698,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Cybermen Squadron',
     () => [
       staticEff('t2k_cybermen_squadron_kw', [sh('v4:static:anthem_kw:own_artifact_creatures:Myriad')], 'Nonlegendary artifact creatures you control have myriad.'),
-      trigEff('t2k_cybermen_squadron_atk', 'attacks', [sh('v4:token_copy:own_creature:nonlegendary:tapped')], 'Myriad trigger for nonlegendary artifact creatures.'),
+      trigEff('t2k_cybermen_squadron_atk', 'attacks', [sh('v4:token_copy:own_creature:nonlegendary:tapped:allow_self')], 'Myriad trigger for nonlegendary artifact creatures.'),
     ],
   ],
   [

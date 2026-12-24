@@ -232,20 +232,26 @@ export function recordTurnCreatureDied(state: GameState, controllerId: string): 
 }
 
 function getStablePlayerTagAnchor(state: GameState, playerId: string): CardInstance | null {
-  const cmdIds = state.zones.command[playerId] ?? [];
-  for (const id of cmdIds) {
-    const c = state.cards[id];
-    if (c && !c.isToken) return c;
-  }
+  // Strictly zone-invariant & deterministic: NEVER consult `state.zones.command`
+  // (which drifts mid-turn when one Partner/Background commander is cast!).
+  let bestCmd: CardInstance | null = null;
+  let bestCmdId = '';
+  let bestFallback: CardInstance | null = null;
+  let bestFallbackId = '';
   for (const id in state.cards) {
     const c = state.cards[id];
-    if (c && !c.isToken && c.ownerId === playerId && c.isCommander) return c;
+    if (!c || c.isToken || c.ownerId !== playerId) continue;
+    if (c.isCommander) {
+      if (!bestCmd || id < bestCmdId) {
+        bestCmd = c;
+        bestCmdId = id;
+      }
+    } else if (!bestFallback || id < bestFallbackId) {
+      bestFallback = c;
+      bestFallbackId = id;
+    }
   }
-  for (const id in state.cards) {
-    const c = state.cards[id];
-    if (c && !c.isToken && c.ownerId === playerId) return c;
-  }
-  return null;
+  return bestCmd ?? bestFallback;
 }
 
 /**
@@ -503,11 +509,21 @@ export function moveCardToZone(
 
   const fromZone = card.zone;
   const previousControllerId = card.controllerId;
-  // Snapshot creature status BEFORE clearing battlefield overrides / activeFaceIndex (CR 700.4)
-  const wasActiveCreatureOnBf =
-    fromZone === 'battlefield' &&
-    !isPhasedOut(card) &&
-    isActiveCreature(card, state.turnNumber);
+  // Snapshot Layer-4-aware creature status BEFORE clearing battlefield overrides / activeFaceIndex (CR 700.4)
+  let wasActiveCreatureOnBf = false;
+  if (fromZone === 'battlefield' && !isPhasedOut(card)) {
+    if (state.settings.rulesMode !== 'full_manual' && hasActiveLayerEffects(state, instanceId)) {
+      const layerMap = evaluateContinuousEffects(state, {
+        battlefieldOnly: true,
+        includeInstanceIds: [instanceId],
+      });
+      wasActiveCreatureOnBf = layerMap[instanceId]
+        ? layerMap[instanceId].isCreature
+        : isActiveCreature(card, state.turnNumber);
+    } else {
+      wasActiveCreatureOnBf = isActiveCreature(card, state.turnNumber);
+    }
+  }
 
   // CR 614.4 & 614.10a: Evaluate zone-change replacements BEFORE removing card from battlefield or
   // stripping battlefield state (so Rest in Peace exiles itself on destruction, Humility suppresses
@@ -1163,13 +1179,16 @@ export function runStateBasedActions(
       return sbaLayerMap;
     };
 
+    const layerMap = bfSnapshot.length > 0 ? getSbaLayerMap() : null;
+    const sbaReadBatch = {};
     for (let i = 0; i < bfSnapshot.length; i++) {
       const id = bfSnapshot[i];
       const inst = state.cards[id];
       if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) continue;
 
-      // CR 704.5i: Planeswalker with 0 loyalty goes to owner's graveyard
-      if (isPlaneswalker(inst.card) && (inst.counters['loyalty'] ?? 0) <= 0) {
+      // CR 704.5i: Planeswalker with 0 loyalty goes to owner's graveyard (respect Layer 4 type removal like Song of the Dryads)
+      const isPwNow = layerMap?.[id] ? layerMap[id].isPlaneswalker : isPlaneswalker(inst.card);
+      if (isPwNow && (inst.counters['loyalty'] ?? 0) <= 0) {
         sbaDyingIds.push({
           id,
           msg: `${inst.card.name} is put into its owner's graveyard (0 loyalty).`,
@@ -1179,11 +1198,11 @@ export function runStateBasedActions(
         continue;
       }
 
-      // CR 708.2 / 702.122: Check active creatures (face-down 2/2s, crewed Vehicles, active DFC creature faces)
-      if (!isActiveCreature(inst, state.turnNumber)) continue;
+      // CR 708.2 / 702.122: Check active creatures (respect Layer 4 type removal like Song of the Dryads / Imprisoned in the Moon)
+      const isCreaNow = layerMap?.[id] ? layerMap[id].isCreature : isActiveCreature(inst, state.turnNumber);
+      if (!isCreaNow) continue;
 
-      const layerMap = getSbaLayerMap();
-      const pt = getEffectivePowerToughness(state, id, layerMap);
+      const pt = getEffectivePowerToughness(state, id, layerMap, sbaReadBatch);
       if (!pt) continue;
 
       const tookDeathtouchDamage = Boolean(inst.notes && hasInternalTag(inst, 'deathtouch_damaged'));
@@ -1208,7 +1227,7 @@ export function runStateBasedActions(
         removeInternalTag(inst, 'deathtouch_damaged');
       }
       if (hasLethalDamage) {
-        const keywords = getEffectiveKeywords(state, id, layerMap);
+        const keywords = getEffectiveKeywords(state, id, layerMap, sbaReadBatch);
         if (!hasKeyword(keywords, 'indestructible')) {
           sbaDyingIds.push({
             id,
@@ -1392,11 +1411,22 @@ export function runStateBasedActions(
           // Preserve inst.attachedTo into moveCardToZone so Control Magic returns host control,
           // and pass onDied so Auras like Rancor fire their dies trigger (CR 704.5m)!
           moveCardToZone(state, id, 'graveyard', { events, onDied: onCreatureDied });
+          auraLayerMap = undefined;
           changed = true;
         }
       } else if (inst.attachedTo) {
         const host = state.cards[inst.attachedTo];
-        if (!host || host.zone !== 'battlefield' || !isActiveCreature(host, state.turnNumber)) {
+        if (host && auraLayerMap === undefined) {
+          auraLayerMap = hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
+        }
+        const hostIsCreature = host
+          ? auraLayerMap?.[host.instanceId]
+            ? auraLayerMap[host.instanceId].isCreature
+            : isActiveCreature(host, state.turnNumber)
+          : false;
+        if (!host || host.zone !== 'battlefield' || !hostIsCreature) {
           inst.attachedTo = undefined;
           changed = true;
         }

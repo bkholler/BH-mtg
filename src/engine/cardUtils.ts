@@ -279,10 +279,18 @@ type LayerBatchResolver = (
 type DynamicStaticPTResolver = (
   state: GameState,
   instanceId: string,
-  options?: { skipLayerHandledCdas?: boolean; skipLayerHandledGlobalDebuffs?: boolean }
+  options?: {
+    skipLayerHandledCdas?: boolean;
+    skipLayerHandledGlobalDebuffs?: boolean;
+    batchCacheKey?: object | null;
+  }
 ) => { power: number; toughness: number };
 
-type DynamicStaticKeywordsResolver = (state: GameState, instanceId: string) => string[];
+type DynamicStaticKeywordsResolver = (
+  state: GameState,
+  instanceId: string,
+  batchCacheKey?: object | null
+) => string[];
 
 let staticEffectsResolver: StaticEffectsResolver | null = null;
 let layerCharacteristicsResolver: LayerCharacteristicsResolver | null = null;
@@ -559,7 +567,8 @@ export function boardMayHaveAbilityRemoval(state: GameState): boolean {
 interface LayerMapAuxCache {
   bfLen: number;
   cardsRef: Record<string, CardInstance>;
-  filteredState?: GameState;
+  filteredCards?: Record<string, CardInstance> | null;
+  anthemSources?: CardInstance[];
   ncKwSources?: CardInstance[];
 }
 
@@ -567,9 +576,9 @@ const layerMapAuxCache = new WeakMap<object, LayerMapAuxCache>();
 
 function getLayerMapAuxCache(
   state: GameState,
-  precomputedLayerMap: Record<string, LayerCharacteristicsView>
+  batchKey: object
 ): LayerMapAuxCache {
-  let entry = layerMapAuxCache.get(precomputedLayerMap);
+  let entry = layerMapAuxCache.get(batchKey);
   if (
     !entry ||
     entry.bfLen !== state.zones.battlefield.length ||
@@ -579,80 +588,43 @@ function getLayerMapAuxCache(
       bfLen: state.zones.battlefield.length,
       cardsRef: state.cards,
     };
-    layerMapAuxCache.set(precomputedLayerMap, entry);
+    layerMapAuxCache.set(batchKey, entry);
   }
   return entry;
 }
 
-interface BfStaticSourceIndex {
-  bfLen: number;
-  firstId: string | undefined;
-  lastId: string | undefined;
-  cardsRef: Record<string, CardInstance>;
-  actionSeq: number;
-  logLen: number;
-  anthemSources: CardInstance[];
-  ncKwSources: CardInstance[];
-}
-
-const bfStaticSourceIndexCache = new WeakMap<string[], BfStaticSourceIndex>();
-
-function getBfStaticSourceIndex(state: GameState): BfStaticSourceIndex | null {
-  const bf = state.zones.battlefield;
-  if (bf.length < 20) return null;
-  const firstId = bf[0];
-  const lastId = bf[bf.length - 1];
-  const cached = bfStaticSourceIndexCache.get(bf);
-  if (
-    cached &&
-    cached.bfLen === bf.length &&
-    cached.firstId === firstId &&
-    cached.lastId === lastId &&
-    cached.cardsRef === state.cards &&
-    cached.actionSeq === state.actionSequence &&
-    cached.logLen === state.log.length
-  ) {
-    return cached;
+function getBatchAnthemSources(state: GameState, batchKey?: object | null): CardInstance[] | null {
+  if (!batchKey) return null;
+  const aux = getLayerMapAuxCache(state, batchKey);
+  if (!aux.anthemSources) {
+    const list: CardInstance[] = [];
+    const bf = state.zones.battlefield;
+    const cards = state.cards;
+    for (let i = 0; i < bf.length; i++) {
+      const perm = cards[bf[i]];
+      if (perm && getCardStaticFlags(perm.card).staticAnthems.length > 0) list.push(perm);
+    }
+    aux.anthemSources = list;
   }
-  const anthemSources: CardInstance[] = [];
-  const ncKwSources: CardInstance[] = [];
-  const cards = state.cards;
-  for (let i = 0; i < bf.length; i++) {
-    const perm = cards[bf[i]];
-    if (!perm) continue;
-    const flags = getCardStaticFlags(perm.card);
-    if (flags.staticAnthems.length > 0) anthemSources.push(perm);
-    if (flags.nonCreatureKeywordRules.length > 0) ncKwSources.push(perm);
-  }
-  const next: BfStaticSourceIndex = {
-    bfLen: bf.length,
-    firstId,
-    lastId,
-    cardsRef: state.cards,
-    actionSeq: state.actionSequence,
-    logLen: state.log.length,
-    anthemSources,
-    ncKwSources,
-  };
-  bfStaticSourceIndexCache.set(bf, next);
-  return next;
+  return aux.anthemSources;
 }
 
 /**
  * Build a shallow view of `state` where any battlefield permanent whose abilities were
  * removed in Layer 6 (e.g. Humility / Dress Down) has its ability text blanked so
  * `dynamicStaticPTResolver` / `dynamicStaticKeywordsResolver` never apply buffs from
- * ability-less creatures (like Kaheera under Humility) while preserving types/subtypes.
+ * ability-less creatures (like Kaheera or a transformed DFC anthem under Humility) while preserving types/subtypes.
  */
 function buildAbilitiesFilteredState(
   state: GameState,
   precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
 ): GameState {
-  // Fast O(1) memoized path when a batch `precomputedLayerMap` is already active
+  // Fast O(1) memoized path when a read-only batch `precomputedLayerMap` is active.
+  // Cache ONLY `filteredCards` (never `GameState`), so live `state.combat`, `state.players`, `state.zones`, etc. are never stale!
   if (precomputedLayerMap) {
     const aux = getLayerMapAuxCache(state, precomputedLayerMap);
-    if (aux.filteredState !== undefined) {
-      return aux.filteredState;
+    if (aux.filteredCards !== undefined) {
+      return aux.filteredCards ? { ...state, cards: aux.filteredCards } : state;
     }
     let mutated = false;
     let nextCards: Record<string, CardInstance> | null = null;
@@ -663,7 +635,14 @@ function buildAbilitiesFilteredState(
       const chars = precomputedLayerMap[bfId];
       if (!chars?.abilitiesRemoved) continue;
       const perm = cards[bfId];
-      if (!perm || (!perm.card.oracleText && perm.card.keywords.length === 0)) continue;
+      if (
+        !perm ||
+        (!perm.card.oracleText &&
+          perm.card.keywords.length === 0 &&
+          !(perm.card.cardFaces && perm.card.cardFaces.length > 0))
+      ) {
+        continue;
+      }
       if (!nextCards) nextCards = { ...cards };
       nextCards[bfId] = {
         ...perm,
@@ -672,13 +651,13 @@ function buildAbilitiesFilteredState(
           name: '__abilities_removed__',
           oracleText: '',
           keywords: [],
+          cardFaces: undefined,
         },
       };
       mutated = true;
     }
-    const result = mutated && nextCards ? { ...state, cards: nextCards } : state;
-    aux.filteredState = result;
-    return result;
+    aux.filteredCards = mutated && nextCards ? nextCards : null;
+    return aux.filteredCards ? { ...state, cards: aux.filteredCards } : state;
   }
 
   if ((!layerBatchResolver && !layerCharacteristicsResolver) || !boardMayHaveAbilityRemoval(state)) {
@@ -695,7 +674,13 @@ function buildAbilitiesFilteredState(
   for (const bfId of state.zones.battlefield) {
     const bf = state.cards[bfId];
     if (!bf) continue;
-    if (!bf.card.oracleText && bf.card.keywords.length === 0) continue;
+    if (
+      !bf.card.oracleText &&
+      bf.card.keywords.length === 0 &&
+      !(bf.card.cardFaces && bf.card.cardFaces.length > 0)
+    ) {
+      continue;
+    }
     const chars = batchMap ? batchMap[bfId] : layerCharacteristicsResolver?.(state, bfId);
     if (chars?.abilitiesRemoved) {
       if (!nextCards) nextCards = { ...state.cards };
@@ -706,6 +691,7 @@ function buildAbilitiesFilteredState(
           name: '__abilities_removed__',
           oracleText: '',
           keywords: [],
+          cardFaces: undefined,
         },
       };
       mutated = true;
@@ -809,7 +795,8 @@ function collectNonCreatureAndTribalStaticKeywords(
   state: GameState,
   instance: CardInstance,
   skipAbilityRemovedSources: boolean,
-  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
+  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null,
+  readOnlyBatchKey?: object | null
 ): string[] {
   if (instance.zone !== 'battlefield') return [];
   const results: string[] = [];
@@ -823,10 +810,11 @@ function collectNonCreatureAndTribalStaticKeywords(
   let batchLayerMap: Record<string, LayerCharacteristicsView> | null =
     precomputedLayerMap !== undefined ? precomputedLayerMap : null;
 
-  // Use cached non-creature keyword source list (0-3 permanents instead of scanning 400+ permanents!)
+  // Use read-only batch-scoped non-creature keyword source list ONLY when an explicit read-only batch key is active
+  const activeBatchKey = readOnlyBatchKey ?? precomputedLayerMap ?? null;
   let sourceList: CardInstance[] | null = null;
-  if (precomputedLayerMap) {
-    const aux = getLayerMapAuxCache(state, precomputedLayerMap);
+  if (activeBatchKey) {
+    const aux = getLayerMapAuxCache(state, activeBatchKey);
     if (!aux.ncKwSources) {
       const list: CardInstance[] = [];
       const bf = state.zones.battlefield;
@@ -838,9 +826,6 @@ function collectNonCreatureAndTribalStaticKeywords(
       aux.ncKwSources = list;
     }
     sourceList = aux.ncKwSources;
-  } else {
-    const bfIdx = getBfStaticSourceIndex(state);
-    if (bfIdx) sourceList = bfIdx.ncKwSources;
   }
 
   if (sourceList && sourceList.length === 0) return results;
@@ -931,12 +916,14 @@ export interface EffectivePT {
 export function getEffectivePowerToughness(
   state: GameState,
   instanceId: string,
-  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
+  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null,
+  readOnlyBatchKey?: object | null
 ): EffectivePT | null {
   const instance = state.cards[instanceId];
   if (!instance) return null;
 
   const isFullManual = state.settings.rulesMode === 'full_manual';
+  const activeBatchKey = readOnlyBatchKey ?? precomputedLayerMap ?? undefined;
 
   // Delegate to the full CR 613 Layer 1–7 continuous-effect pipeline in auto mode when any layer effect applies
   const computedFromPre =
@@ -969,6 +956,7 @@ export function getEffectivePowerToughness(
             ? dynamicStaticPTResolver(filteredState, instanceId, {
                 skipLayerHandledCdas: true,
                 skipLayerHandledGlobalDebuffs: true,
+                batchCacheKey: activeBatchKey,
               })
             : { power: 0, toughness: 0 };
         const power = computed.power + dynBonus.power;
@@ -1051,8 +1039,7 @@ export function getEffectivePowerToughness(
   let toughness = baseToughness + counterT + instance.toughnessMod + instance.tempToughnessMod;
 
   if (!isFullManual && instance.zone === 'battlefield') {
-    const bfIdx = getBfStaticSourceIndex(state);
-    const anthemList = bfIdx ? bfIdx.anthemSources : null;
+    const anthemList = getBatchAnthemSources(state, activeBatchKey);
     const bf = state.zones.battlefield;
     const cards = state.cards;
     const loopLen = anthemList ? anthemList.length : bf.length;
@@ -1085,7 +1072,11 @@ export function getEffectivePowerToughness(
   }
 
   if (!isFullManual && dynamicStaticPTResolver) {
-    const dynBonus = dynamicStaticPTResolver(state, instanceId);
+    const dynBonus = dynamicStaticPTResolver(
+      state,
+      instanceId,
+      activeBatchKey ? { batchCacheKey: activeBatchKey } : undefined
+    );
     power += dynBonus.power;
     toughness += dynBonus.toughness;
   }
@@ -1198,12 +1189,14 @@ function applyEotKeywordStrips(
 export function getEffectiveKeywords(
   state: GameState,
   instanceId: string,
-  precomputedLayerMap?: Record<string, Pick<LayerCharacteristicsView, 'keywords' | 'abilitiesRemoved'>> | null
+  precomputedLayerMap?: Record<string, Pick<LayerCharacteristicsView, 'keywords' | 'abilitiesRemoved'>> | null,
+  readOnlyBatchKey?: object | null
 ): string[] {
   const instance = state.cards[instanceId];
   if (!instance) return [];
 
   const isFullManual = state.settings.rulesMode === 'full_manual';
+  const activeBatchKey = readOnlyBatchKey ?? precomputedLayerMap ?? undefined;
   const isFaceDownOnBf = instance.zone === 'battlefield' && Boolean(instance.faceDown);
   const removedSet = new Set(
     (instance.removedKeywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean)
@@ -1246,7 +1239,7 @@ export function getEffectiveKeywords(
             state,
             precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined
           );
-          for (const kw of dynamicStaticKeywordsResolver(filteredState, instanceId)) {
+          for (const kw of dynamicStaticKeywordsResolver(filteredState, instanceId, activeBatchKey)) {
             const trimmed = kw.trim();
             const key = trimmed.toLowerCase();
             if (trimmed && !removedSet.has(key) && !merged.has(key)) {
@@ -1258,7 +1251,8 @@ export function getEffectiveKeywords(
           state,
           instance,
           true,
-          precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined
+          precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined,
+          activeBatchKey
         )) {
           const trimmed = kw.trim();
           const key = trimmed.toLowerCase();
@@ -1290,8 +1284,7 @@ export function getEffectiveKeywords(
   for (const kw of instance.tempGrantedKeywords ?? []) addKw(kw);
 
   if (!isFullManual && instance.zone === 'battlefield' && isCreature(instance.card)) {
-    const bfIdx = getBfStaticSourceIndex(state);
-    const anthemList = bfIdx ? bfIdx.anthemSources : null;
+    const anthemList = getBatchAnthemSources(state, activeBatchKey);
     const bf = state.zones.battlefield;
     const cards = state.cards;
     const loopLen = anthemList ? anthemList.length : bf.length;
@@ -1317,13 +1310,19 @@ export function getEffectiveKeywords(
   }
 
   if (!isFullManual && dynamicStaticKeywordsResolver && instance.zone === 'battlefield') {
-    for (const kw of dynamicStaticKeywordsResolver(state, instanceId)) {
+    for (const kw of dynamicStaticKeywordsResolver(state, instanceId, activeBatchKey)) {
       addKw(kw);
     }
   }
 
   if (!isFullManual && instance.zone === 'battlefield') {
-    for (const kw of collectNonCreatureAndTribalStaticKeywords(state, instance, false)) {
+    for (const kw of collectNonCreatureAndTribalStaticKeywords(
+      state,
+      instance,
+      false,
+      undefined,
+      activeBatchKey
+    )) {
       addKw(kw);
     }
   }
@@ -1335,6 +1334,7 @@ export function getEffectiveKeywords(
 export function getPlayerBoardPower(state: GameState, playerId: string): number {
   let total = 0;
   let boardLayerMap: Record<string, LayerCharacteristicsView> | null | undefined;
+  const boardReadBatch = {};
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || inst.controllerId !== playerId || !isCreature(inst.card)) continue;
@@ -1349,7 +1349,7 @@ export function getPlayerBoardPower(state: GameState, playerId: string): number 
       boardLayerMap =
         layerBatchResolver && hasActiveLayerEffects(state) ? layerBatchResolver(state) : null;
     }
-    const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+    const pt = getEffectivePowerToughness(state, id, boardLayerMap, boardReadBatch);
     if (pt) {
       total += Math.max(0, pt.power);
     }

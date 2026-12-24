@@ -35,6 +35,7 @@ export interface AppliedLayerEffect {
 
 export interface ComputedCardCharacteristics {
   instanceId: string;
+  activeName?: string;
   typeLine: string;
   supertypes: string[];
   cardTypes: string[];
@@ -208,6 +209,7 @@ interface WorkingCardState {
   keywords: Map<string, string>; // lowercase -> canonical display casing
   cantHaveKeywords: Set<string>; // lowercase
   abilitiesRemoved: boolean;
+  layer4StrippedCreature?: boolean;
   powerSpec: StarStatSpec;
   toughnessSpec: StarStatSpec;
   power: number | null;
@@ -1102,6 +1104,7 @@ function collectLayer4Effects(
           w.subtypes = isSong ? ['Forest'] : [];
           w.colors = [];
           w.abilitiesRemoved = true;
+          w.layer4StrippedCreature = true;
           w.keywords.clear();
           w.producedMana = isSong ? ['G'] : ['C'];
           w.layerGrantedMana = isSong ? ['G'] : ['C'];
@@ -1208,7 +1211,21 @@ function buildLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
   let l7cOppDebuff: { scope: string; pMod: number; tMod: number } | null = null;
 
   if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName)) {
-    const compiled = compileCard(w.instance.card);
+    const faceIdx = w.instance.activeFaceIndex;
+    const activeFace = faceIdx !== undefined ? w.instance.card.cardFaces?.[faceIdx] : undefined;
+    const cardForCompile = activeFace
+      ? {
+          ...w.instance.card,
+          name: activeFace.name,
+          typeLine: activeFace.typeLine,
+          oracleText: activeFace.oracleText ?? '',
+          manaCost: activeFace.manaCost ?? w.instance.card.manaCost,
+          power: activeFace.power,
+          toughness: activeFace.toughness,
+          colors: activeFace.colors ?? w.instance.card.colors,
+        }
+      : w.instance.card;
+    const compiled = compileCard(cardForCompile);
     let foundCompiledPt = false;
     for (let eIdx = 0; eIdx < compiled.effects.length; eIdx++) {
       const eff = compiled.effects[eIdx];
@@ -3012,7 +3029,8 @@ export function evaluateContinuousEffects(
     if (
       w.instance.basePowerOverride !== undefined &&
       w.instance.baseToughnessOverride !== undefined &&
-      !w.cardTypes.includes('Creature')
+      !w.cardTypes.includes('Creature') &&
+      !w.layer4StrippedCreature
     ) {
       w.cardTypes.push('Creature');
       w.canonicalTypeLine = null;
@@ -3091,6 +3109,7 @@ export function evaluateContinuousEffects(
 
     results[instanceId] = {
       instanceId,
+      activeName: w.activeName,
       typeLine:
         !hadLayer4Effects && w.canonicalTypeLine !== null
           ? w.canonicalTypeLine

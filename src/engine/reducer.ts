@@ -3077,12 +3077,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       next.pendingDamageAssignment?.playerId === p.id
     ) {
       autoResolvePendingDamageAssignment(next, events);
-      finalizePendingTriggerOrder(next, preActionStackIds, events);
     }
     if (changes.length > 0) {
       events.push(`${p.name} updated preferences (${changes.join(', ')}).`);
     }
-    return { state: next, ok: true, events };
+    return finish();
   }
 
   if (action.type === 'SET_CUSTOM_GROUP') {

@@ -469,12 +469,13 @@ export function createCombatBlockContext(
     return subs.has(subtype);
   };
 
+  const blockReadBatch = {};
   return {
     layerMap,
     getKeywords(instanceId: string): string[] {
       let kws = keywordsCache.get(instanceId);
       if (kws === undefined) {
-        kws = getEffectiveKeywords(state, instanceId, layerMap);
+        kws = getEffectiveKeywords(state, instanceId, layerMap, blockReadBatch);
         keywordsCache.set(instanceId, kws);
       }
       return kws;
@@ -482,7 +483,7 @@ export function createCombatBlockContext(
     getPT(instanceId: string) {
       let pt = ptCache.get(instanceId);
       if (pt === undefined) {
-        pt = getEffectivePowerToughness(state, instanceId, layerMap);
+        pt = getEffectivePowerToughness(state, instanceId, layerMap, blockReadBatch);
         ptCache.set(instanceId, pt);
       }
       return pt;
@@ -524,6 +525,9 @@ export function getBlockIneligibilityReason(
         : null;
   const atkChars = layerMap?.[attackerId] ?? null;
   const blkChars = layerMap?.[blockerId] ?? null;
+  if ((blkChars && !blkChars.isCreature) || (atkChars && !atkChars.isCreature)) {
+    return 'Not a creature';
+  }
 
   const atkKws = ctx ? ctx.getKeywords(attackerId) : getEffectiveKeywords(state, attackerId, layerMap);
   const blkKws = ctx ? ctx.getKeywords(blockerId) : getEffectiveKeywords(state, blockerId, layerMap);
@@ -786,15 +790,25 @@ export function executeDeclareAttackers(
     damageAssigned: false,
   };
 
-  // Tap attackers (unless Vigilance) and fire attack triggers
-  const attackBatchKeys = new Set<string>();
+  // CR 508.1f: Tap declared attackers without Vigilance using post-declaration combat state
+  // (so "Attacking creatures you control have vigilance." sees live `state.combat.attackers`!).
+  const postDeclareLayerMap =
+    combatAttackers.length > 0 && hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
   for (const atk of combatAttackers) {
     const inst = state.cards[atk.attackerId];
     if (!inst) continue;
-    const kws = getEffectiveKeywords(state, atk.attackerId, atkLayerMap);
+    const kws = getEffectiveKeywords(state, atk.attackerId, postDeclareLayerMap);
     if (!hasKeyword(kws, 'vigilance')) {
       inst.tapped = true;
     }
+  }
+
+  // CR 508.1m: Fire attack triggers after attackers are declared and tapped
+  const attackBatchKeys = new Set<string>();
+  for (const atk of combatAttackers) {
+    if (!state.cards[atk.attackerId]) continue;
     fireTriggers(
       state,
       'attacks',

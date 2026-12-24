@@ -303,14 +303,14 @@ function isDamageUnpreventable(
   for (const bfId of state.zones.battlefield) {
     const inst = state.cards[bfId];
     const c = computed[bfId];
-    if (!inst || !c || isPhasedOut(inst) || c.abilitiesRemoved) continue;
-    const lower = inst.card.name.trim().toLowerCase();
+    if (!inst || !c || inst.faceDown || isPhasedOut(inst) || c.abilitiesRemoved) continue;
+    const lower = (c.activeName !== undefined ? c.activeName : inst.card.name).trim().toLowerCase();
     if (lower === 'leyline of punishment') return true;
   }
   return false;
 }
 
-/** Return active battlefield permanents (not phased out, abilities not removed by Layer 4/6). */
+/** Return active battlefield permanents (not phased out, face-up, abilities not removed by Layer 4/6). */
 function getActiveBattlefieldPermanents(
   state: GameState,
   computed: Record<string, ComputedCardCharacteristics>
@@ -320,8 +320,10 @@ function getActiveBattlefieldPermanents(
   for (const bfId of state.zones.battlefield) {
     const inst = state.cards[bfId];
     const comp = computed[bfId];
-    if (!inst || !comp || isPhasedOut(inst) || comp.abilitiesRemoved) continue;
-    result.push({ inst, comp, lowerName: inst.card.name.trim().toLowerCase() });
+    if (!inst || !comp || inst.faceDown || isPhasedOut(inst) || comp.abilitiesRemoved) continue;
+    const lowerName = (comp.activeName !== undefined ? comp.activeName : inst.card.name).trim().toLowerCase();
+    if (!lowerName) continue;
+    result.push({ inst, comp, lowerName });
   }
   return result;
 }
@@ -412,8 +414,12 @@ function battlefieldHasAnyNamed(state: GameState, names: ReadonlySet<string>): b
   const cards = state.cards;
   for (let i = 0; i < bf.length; i++) {
     const inst = cards[bf[i]];
-    if (!inst || isPhasedOut(inst)) continue;
-    if (names.has(inst.card.name.trim().toLowerCase())) return true;
+    if (!inst || inst.faceDown || isPhasedOut(inst)) continue;
+    const activeName =
+      inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]?.name
+        ? inst.card.cardFaces[inst.activeFaceIndex].name
+        : inst.card.name;
+    if (names.has(activeName.trim().toLowerCase())) return true;
   }
   return false;
 }

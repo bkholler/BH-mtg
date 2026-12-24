@@ -2324,7 +2324,14 @@ export function goadCreature(
   const outEvents = events ?? [];
   const card = state.cards[instanceId];
   const goader = state.players.find((p) => p.id === goadedByPlayerId);
-  if (!card || card.zone !== 'battlefield' || isPhasedOut(card) || !isCreature(card.card) || !goader) {
+  if (!card || card.zone !== 'battlefield' || isPhasedOut(card) || !goader) {
+    return { goaded: false, alreadyGoadedByPlayer: false, events: outEvents };
+  }
+  const layerChars = hasActiveLayerEffects(state, instanceId)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true, includeInstanceIds: [instanceId] })[instanceId]
+    : undefined;
+  const isCreatureNow = layerChars ? layerChars.isCreature : isActiveCreature(card, state.turnNumber);
+  if (!isCreatureNow) {
     return { goaded: false, alreadyGoadedByPlayer: false, events: outEvents };
   }
 

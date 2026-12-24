@@ -106,6 +106,8 @@ export interface DynamicStaticPTOptions {
   skipLayerHandledCdas?: boolean;
   /** Skip opponent-wide static debuffs already applied by `layers.ts` when layer pipeline ran. */
   skipLayerHandledGlobalDebuffs?: boolean;
+  /** Read-only batch token (e.g. `precomputedLayerMap`) scoped to a single mutation-free read pass. */
+  batchCacheKey?: object | null;
 }
 
 export interface DynamicCostReductionOptions {
@@ -1979,6 +1981,8 @@ interface CachedDynamicStaticFaces {
   name: string;
   typeLine: string;
   oracleText: string | undefined;
+  layout: string | undefined;
+  keywords: readonly string[];
   cardFaces: CardData['cardFaces'];
   defaultFace: DynamicStaticSourceMeta | null;
   extraFaces?: Map<number, DynamicStaticSourceMeta>;
@@ -2009,11 +2013,25 @@ function isNonCreatureAllowedStaticScope(scope: string): boolean {
 
 function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMeta {
   const card = src.card;
-  const compiled = compileCard(card);
+  const activeFace =
+    src.activeFaceIndex !== undefined ? card.cardFaces?.[src.activeFaceIndex] : undefined;
+  const cardForCompile = activeFace
+    ? {
+        ...card,
+        name: activeFace.name,
+        typeLine: activeFace.typeLine,
+        oracleText: activeFace.oracleText ?? '',
+        manaCost: activeFace.manaCost ?? card.manaCost,
+        power: activeFace.power,
+        toughness: activeFace.toughness,
+        colors: activeFace.colors ?? card.colors,
+      }
+    : card;
+  const compiled = compileCard(cardForCompile);
   const srcOracle = getEffectiveFaceData(src).oracleText;
-  const srcNameLower = card.name.trim().toLowerCase();
-  const srcNameShort = card.name.toLowerCase().split(',')[0];
-  const srcNameLowerExact = card.name.toLowerCase();
+  const srcNameLower = (activeFace?.name ?? card.name).trim().toLowerCase();
+  const srcNameShort = (activeFace?.name ?? card.name).toLowerCase().split(',')[0];
+  const srcNameLowerExact = (activeFace?.name ?? card.name).toLowerCase();
 
   let ptRules: PreparsedPtRule[] | null = null;
   let kwRules: PreparsedKwRule[] | null = null;
@@ -2453,22 +2471,35 @@ function getDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMeta 
     cached.name !== card.name ||
     cached.typeLine !== card.typeLine ||
     cached.oracleText !== card.oracleText ||
+    cached.layout !== card.layout ||
+    cached.keywords !== card.keywords ||
     cached.cardFaces !== card.cardFaces
   ) {
     cached = {
       name: card.name,
       typeLine: card.typeLine,
       oracleText: card.oracleText,
+      layout: card.layout,
+      keywords: card.keywords,
       cardFaces: card.cardFaces,
       defaultFace: null,
     };
     dynamicStaticMetaCache.set(card, cached);
   }
   const getOrBuildByText = (): DynamicStaticSourceMeta => {
-    const faceKey =
-      faceIdx !== undefined && card.cardFaces?.[faceIdx]
-        ? `${card.cardFaces[faceIdx].name}\0${card.cardFaces[faceIdx].typeLine}\0${card.cardFaces[faceIdx].oracleText ?? ''}`
-        : `${card.name}\0${card.typeLine}\0${card.oracleText ?? ''}`;
+    const activeFace = faceIdx !== undefined ? card.cardFaces?.[faceIdx] : undefined;
+    const faceKey = [
+      card.name,
+      card.typeLine,
+      card.oracleText ?? '',
+      card.layout ?? '',
+      (card.keywords ?? []).join(','),
+      faceIdx !== undefined ? String(faceIdx) : '',
+      activeFace?.name ?? '',
+      activeFace?.typeLine ?? '',
+      activeFace?.oracleText ?? '',
+      card.cardFaces?.[0]?.oracleText ?? '',
+    ].join('\0');
     let shared = dynamicStaticMetaByText.get(faceKey);
     if (!shared) {
       shared = buildDynamicStaticSourceMeta(src);
@@ -2496,34 +2527,23 @@ function getDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMeta 
   return faceMeta;
 }
 
-interface DynamicBfStaticSourceIndex {
+interface DynamicBatchStaticSourceIndex {
   bfLen: number;
-  firstId: string | undefined;
-  lastId: string | undefined;
   cardsRef: Record<string, CardInstance>;
-  actionSeq: number;
-  logLen: number;
   ptSources: CardInstance[];
   kwSources: CardInstance[];
 }
 
-const dynamicBfSourceIndexCache = new WeakMap<string[], DynamicBfStaticSourceIndex>();
+const dynamicBatchSourceIndexCache = new WeakMap<object, DynamicBatchStaticSourceIndex>();
 
-function getDynamicBfStaticSourceIndex(state: GameState): DynamicBfStaticSourceIndex | null {
+function getDynamicBatchStaticSourceIndex(
+  state: GameState,
+  batchCacheKey?: object | null
+): DynamicBatchStaticSourceIndex | null {
+  if (!batchCacheKey) return null;
   const bf = state.zones.battlefield;
-  if (bf.length < 16) return null;
-  const firstId = bf[0];
-  const lastId = bf[bf.length - 1];
-  const cached = dynamicBfSourceIndexCache.get(bf);
-  if (
-    cached &&
-    cached.bfLen === bf.length &&
-    cached.firstId === firstId &&
-    cached.lastId === lastId &&
-    cached.cardsRef === state.cards &&
-    cached.actionSeq === state.actionSequence &&
-    cached.logLen === state.log.length
-  ) {
+  const cached = dynamicBatchSourceIndexCache.get(batchCacheKey);
+  if (cached && cached.bfLen === bf.length && cached.cardsRef === state.cards) {
     return cached;
   }
   const ptSources: CardInstance[] = [];
@@ -2536,17 +2556,13 @@ function getDynamicBfStaticSourceIndex(state: GameState): DynamicBfStaticSourceI
     if (meta.ptRules.length > 0) ptSources.push(src);
     if (meta.kwRules.length > 0) kwSources.push(src);
   }
-  const next: DynamicBfStaticSourceIndex = {
+  const next: DynamicBatchStaticSourceIndex = {
     bfLen: bf.length,
-    firstId,
-    lastId,
     cardsRef: state.cards,
-    actionSeq: state.actionSequence,
-    logLen: state.log.length,
     ptSources,
     kwSources,
   };
-  dynamicBfSourceIndexCache.set(bf, next);
+  dynamicBatchSourceIndexCache.set(batchCacheKey, next);
   return next;
 }
 
@@ -2637,10 +2653,10 @@ export function evaluateDynamicStaticPTBonus(
     }
   }
 
-  // 2. Battlefield sources (pre-indexed O(1) skip for ~98% of permanents on large boards!)
+  // 2. Battlefield sources (read-only batch-indexed when a `batchCacheKey` is active)
   const bf = state.zones.battlefield;
   const cards = state.cards;
-  const bfIndex = getDynamicBfStaticSourceIndex(state);
+  const bfIndex = getDynamicBatchStaticSourceIndex(state, options?.batchCacheKey);
   const ptSourceList = bfIndex ? bfIndex.ptSources : null;
   const ptLoopLen = ptSourceList ? ptSourceList.length : bf.length;
   for (let bi = 0; bi < ptLoopLen; bi++) {
@@ -2805,7 +2821,11 @@ export function evaluateDynamicStaticPTBonus(
  * - CR 122.1b Keyword counters on `instanceId`
  * - Player Emblems granting keywords
  */
-export function evaluateDynamicStaticKeywords(state: GameState, instanceId: string): string[] {
+export function evaluateDynamicStaticKeywords(
+  state: GameState,
+  instanceId: string,
+  batchCacheKey?: object | null
+): string[] {
   const target = state.cards[instanceId];
   if (!target || target.zone !== 'battlefield' || isPhasedOutFast(target)) {
     return [];
@@ -2842,10 +2862,10 @@ export function evaluateDynamicStaticKeywords(state: GameState, instanceId: stri
   const targetFace = getEffectiveFaceData(target);
   const targetIsCreature = target.faceDown || targetFace.typeLine.toLowerCase().includes('creature');
 
-  // 2. Battlefield static sources (pre-indexed O(1) skip for ~98% of permanents on large boards!)
+  // 2. Battlefield static sources (read-only batch-indexed when a `batchCacheKey` is active)
   const bf = state.zones.battlefield;
   const cards = state.cards;
-  const bfIndex = getDynamicBfStaticSourceIndex(state);
+  const bfIndex = getDynamicBatchStaticSourceIndex(state, batchCacheKey);
   const kwSourceList = bfIndex ? bfIndex.kwSources : null;
   const kwLoopLen = kwSourceList ? kwSourceList.length : bf.length;
   for (let bi = 0; bi < kwLoopLen; bi++) {
@@ -3738,7 +3758,8 @@ function findTargetPermanentForFilter(
   filter: string,
   preferOpponent = true,
   xValue?: number,
-  optionalNoSelfHarm = false
+  optionalNoSelfHarm = false,
+  excludeSelf = false
 ): CardInstance | null {
   // 1. Honor explicit legal target first
   for (const ref of targets) {
@@ -3760,6 +3781,7 @@ function findTargetPermanentForFilter(
       (c): c is CardInstance =>
         Boolean(
           c &&
+            (!excludeSelf || c.instanceId !== sourceInstanceId) &&
             canTargetPermanent(state, c.instanceId, controllerId) &&
             matchesPermanentFilter(state, c, controllerId, sourceInstanceId, filter, xValue)
         )
@@ -4021,6 +4043,8 @@ function executeTokenCopy(
   const tapped = flags.includes('tapped');
   const exileEoc = flags.includes('exile_eoc');
   const toOpponent = flags.includes('to_opponent');
+  const otherPlayerDrawIfOpp = flags.includes('other_player_draw_if_opp');
+  const allowSelf = flags.includes('allow_self');
   const zombie33 = flags.includes('zombie_3_3');
   let count = 1;
   for (const fl of flags) {
@@ -4030,7 +4054,7 @@ function executeTokenCopy(
   }
 
   let recipientId = controllerId;
-  if (toOpponent) {
+  if (toOpponent && !otherPlayerDrawIfOpp) {
     const opp = state.players.find((p) => p.id !== controllerId && !p.eliminated);
     if (!opp) return;
     recipientId = opp.id;
@@ -4056,6 +4080,24 @@ function executeTokenCopy(
     source = matchCard;
   } else if (scope === 'self') {
     source = state.cards[stackItem.sourceInstanceId] ?? null;
+  } else if (scope === 'any_token') {
+    for (const ref of stackItem.targets) {
+      if (ref.type !== 'card') continue;
+      const tgt = state.cards[ref.instanceId];
+      if (tgt && tgt.zone === 'battlefield' && !isPhasedOut(tgt) && tgt.isToken) {
+        source = tgt;
+        break;
+      }
+    }
+    if (!source) {
+      for (let i = state.zones.battlefield.length - 1; i >= 0; i--) {
+        const c = state.cards[state.zones.battlefield[i]];
+        if (c && !isPhasedOut(c) && c.isToken) {
+          source = c;
+          break;
+        }
+      }
+    }
   } else if (scope === 'opp_token') {
     for (let i = state.zones.battlefield.length - 1; i >= 0; i--) {
       const c = state.cards[state.zones.battlefield[i]];
@@ -4113,37 +4155,55 @@ function executeTokenCopy(
         source =
           ownCreas.find((c) => c.instanceId !== stackItem.sourceInstanceId && !c.isToken) ??
           ownCreas.find((c) => c.instanceId !== stackItem.sourceInstanceId) ??
-          (stackItem.kind === 'triggered_ability' ? null : ownCreas[0] ?? null);
+          (stackItem.kind === 'triggered_ability' && !allowSelf ? null : ownCreas[0] ?? null);
       }
     }
   } else if (scope === 'opp_creature') {
     source = findTargetPermanentForFilter(state, stackItem.targets, controllerId, stackItem.sourceInstanceId, 'opp_creature', true);
   } else {
+    // Exclude self INSIDE fallback candidate selection for untargeted triggered abilities with non-`self` scopes
+    // (so Orvar, Miirym, Ondu Spiritdancer, Preston cleanly select another valid permanent without self-cloning!).
+    const excludeSelfFallback =
+      stackItem.kind === 'triggered_ability' && stackItem.targets.length === 0;
     source = findTargetPermanentForFilter(
       state,
       stackItem.targets,
       controllerId,
       stackItem.sourceInstanceId,
       scope,
-      false
+      false,
+      undefined,
+      false,
+      excludeSelfFallback
     );
-    // Safety guard: an untargeted triggered ability with a non-`self` scope (e.g. `target_creature`, `target_permanent`)
-    // MUST NOT fall back to cloning its own source permanent (prevents infinite ETB/Legend-rule self-clone loops!).
-    if (
-      source &&
-      stackItem.kind === 'triggered_ability' &&
-      stackItem.targets.length === 0 &&
-      source.instanceId === stackItem.sourceInstanceId
-    ) {
-      source = null;
-    }
   }
 
   if (!source) return;
+
+  if (otherPlayerDrawIfOpp) {
+    // Lucy MacLean ("target player other than its controller creates a token copy; draw a card if an opponent created a token this way"):
+    // Never copy an opponent's token FOR that same opponent!
+    if (source.controllerId !== controllerId) {
+      recipientId = controllerId;
+    } else {
+      const opp = state.players.find((p) => p.id !== source.controllerId && !p.eliminated);
+      if (!opp) return;
+      recipientId = opp.id;
+    }
+  } else if (toOpponent && scope === 'opp_token' && recipientId === source.controllerId) {
+    const otherOpp = state.players.find(
+      (p) => p.id !== controllerId && p.id !== source.controllerId && !p.eliminated
+    );
+    recipientId = otherOpp ? otherOpp.id : controllerId;
+  }
+
   const face = getEffectiveFaceData(source);
-  let rawTypeLine = nonlegendary
-    ? face.typeLine.replace(/\bLegendary\s+/gi, '')
+  const faceTypePart = face.typeLine.includes('//')
+    ? (face.typeLine.split('//')[source.activeFaceIndex ?? 0] ?? face.typeLine.split('//')[0]).trim()
     : face.typeLine;
+  let rawTypeLine = nonlegendary
+    ? faceTypePart.replace(/\bLegendary\s+/gi, '')
+    : faceTypePart;
   if (zombie33) {
     if (!/\bcreature\b/i.test(rawTypeLine)) {
       rawTypeLine = rawTypeLine.includes('—')
@@ -4171,6 +4231,7 @@ function executeTokenCopy(
       power: isCrea ? (zombie33 ? '3' : String(parseStatNumber(face.power))) : undefined,
       toughness: isCrea ? (zombie33 ? '3' : String(parseStatNumber(face.toughness))) : undefined,
       layout: 'token',
+      cardFaces: undefined,
     };
     const tokInst: CardInstance = {
       instanceId: id,
@@ -4199,6 +4260,10 @@ function executeTokenCopy(
     }
     state.zones.battlefield.push(id);
     cb.fireTrigger(state, 'etb', { sourceInstanceId: id, actorPlayerId: recipientId }, events);
+  }
+
+  if (otherPlayerDrawIfOpp && recipientId !== controllerId && rep.finalCount > 0) {
+    cb.drawCards(state, controllerId, 1, events);
   }
 
   const msg = `${stackItem.cardName} creates ${rep.finalCount} token copy/copies of ${face.name}${nonlegendary ? ' (nonlegendary)' : ''}.`;

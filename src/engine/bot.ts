@@ -343,6 +343,7 @@ function buildBotCombatContext(
   const attachedUnblockable = new Set<string>();
   const attachedProtTexts = new Map<string, string[]>();
   const untappedBlockersByPlayer = new Map<string, string[]>();
+  const botReadBatch = {};
 
   for (const id of state.zones.battlefield) {
     const c = state.cards[id];
@@ -390,8 +391,8 @@ function buildBotCombatContext(
     if (!isActiveCreature(c, state.turnNumber)) continue;
     if (chars && !chars.isCreature) continue;
 
-    const pt = blockCtx ? blockCtx.getPT(id) : getEffectivePowerToughness(state, id, boardLayerMap);
-    const kws = blockCtx ? blockCtx.getKeywords(id) : getEffectiveKeywords(state, id, boardLayerMap);
+    const pt = blockCtx ? blockCtx.getPT(id) : getEffectivePowerToughness(state, id, boardLayerMap, botReadBatch);
+    const kws = blockCtx ? blockCtx.getKeywords(id) : getEffectiveKeywords(state, id, boardLayerMap, botReadBatch);
     const rawPower = pt?.power ?? 0;
     const power = Math.max(0, rawPower);
     const toughness = pt?.toughness ?? 0;
