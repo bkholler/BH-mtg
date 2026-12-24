@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Copy,
   Crown,
+  Eye,
   Hand,
   KeyRound,
   LogOut,
@@ -339,6 +340,19 @@ export function LobbyView({
     }
   };
 
+  const handleSpectateExisting = async (roomId: string) => {
+    setLobbyError(null);
+    setJoiningRoom(true);
+    try {
+      const room = await roomService.joinRoomAsSpectator(roomId, user);
+      onRoomEntered(room);
+    } catch (err) {
+      setLobbyError(err instanceof Error ? err.message : 'Could not spectate room.');
+    } finally {
+      setJoiningRoom(false);
+    }
+  };
+
   // ROOM WAITING AREA
   if (activeRoom && activeRoom.status === 'lobby') {
     const isHost = activeRoom.hostUid === user.uid;
@@ -574,7 +588,7 @@ export function LobbyView({
               }}
             >
               <LogOut className="w-3.5 h-3.5" />
-              {isHost ? 'Close Room' : 'Leave Room'}
+              {isHost ? 'Close Room' : mySeat ? 'Leave Room' : 'Leave Spectating'}
             </button>
           </div>
         </div>
@@ -828,9 +842,22 @@ export function LobbyView({
                 </button>
               </div>
             ) : (
-              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                Spectating this waiting room.
-              </p>
+              <div
+                className="p-3 border space-y-1.5 text-xs"
+                style={{
+                  backgroundColor: 'rgba(59, 130, 246, 0.08)',
+                  borderColor: 'rgba(59, 130, 246, 0.35)',
+                  borderRadius: 'var(--radius-md)',
+                }}
+              >
+                <div className="inline-flex items-center gap-1.5 font-semibold" style={{ color: 'var(--accent-hover)' }}>
+                  <Eye className="w-3.5 h-3.5" />
+                  Spectating Waiting Room ({activeRoom.spectators?.length ?? 1} viewer{(activeRoom.spectators?.length ?? 1) === 1 ? '' : 's'})
+                </div>
+                <p style={{ color: 'var(--text-secondary)' }}>
+                  You&apos;ll enter the live read-only tabletop automatically as soon as the host launches the match.
+                </p>
+              </div>
             )}
 
             {isHost && (
@@ -1555,7 +1582,11 @@ export function LobbyView({
               </p>
             ) : (
               <div className="space-y-2">
-                {activeRooms.map((room) => (
+                {activeRooms.map((room) => {
+                  const isAlreadySeated = room.seats.some(
+                    (s) => !s.isBot && (s.uid === user.uid || s.playerId === user.uid)
+                  );
+                  return (
                   <div
                     key={room.id}
                     className="p-3 border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3"
@@ -1597,38 +1628,76 @@ export function LobbyView({
                       <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
                         Host: {room.hostName} &middot; {room.seats.length}/{room.maxPlayers} seats
                         &middot; {room.status}
+                        {(room.spectators?.length ?? 0) > 0 && (
+                          <> &middot; {room.spectators!.length} watching</>
+                        )}
                       </div>
                     </div>
 
-                    {room.status === 'lobby' ? (
-                      <button
-                        type="button"
-                        disabled={joiningRoom}
-                        onClick={() => void handleJoinExisting(room.code)}
-                        className="w-full sm:w-auto min-h-[40px] sm:min-h-0 px-3 py-2 sm:py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
-                        style={{
-                          backgroundColor: 'var(--accent-primary)',
-                          color: '#ffffff',
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                      >
-                        Join
-                      </button>
-                    ) : (
-                      <span
-                        className="px-2.5 py-1 text-[11px] font-medium border shrink-0 self-start sm:self-auto select-none"
-                        style={{
-                          backgroundColor: 'var(--bg-canvas)',
-                          borderColor: 'var(--border-subtle)',
-                          color: 'var(--text-muted)',
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                      >
-                        In Progress
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1.5 shrink-0 w-full sm:w-auto">
+                      {room.status === 'lobby' ? (
+                        <button
+                          type="button"
+                          disabled={joiningRoom}
+                          onClick={() => void handleJoinExisting(room.code)}
+                          className="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-3 py-2 sm:py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                          style={{
+                            backgroundColor: 'var(--accent-primary)',
+                            color: '#ffffff',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          {isAlreadySeated ? 'Rejoin' : 'Join'}
+                        </button>
+                      ) : isAlreadySeated ? (
+                        <button
+                          type="button"
+                          disabled={joiningRoom}
+                          onClick={() => void handleJoinExisting(room.code)}
+                          className="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-3 py-2 sm:py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                          style={{
+                            backgroundColor: 'var(--accent-primary)',
+                            color: '#ffffff',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          Rejoin
+                        </button>
+                      ) : (
+                        <span
+                          className="px-2 py-1 text-[11px] font-medium border shrink-0 select-none"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-muted)',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          In Progress
+                        </span>
+                      )}
+                      {!isAlreadySeated && (
+                        <button
+                          type="button"
+                          disabled={joiningRoom}
+                          onClick={() => void handleSpectateExisting(room.id)}
+                          className="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-2.5 py-2 sm:py-1.5 text-xs font-medium border inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 shrink-0 hover:brightness-110"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                          title={`Watch ${room.name} in read-only Spectator Mode`}
+                        >
+                          <Eye className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
+                          Watch (Spectate)
+                        </button>
+                      )}
+                    </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

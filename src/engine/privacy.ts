@@ -634,10 +634,16 @@ export function redactGameStateForPublic(state: GameState): {
  * Merge a single player's `PlayerPrivateView` back into a redacted `publicState`
  * so that player sees their real hand and any privately revealed cards while
  * opponents' unrevealed hand cards and all unrevealed library cards remain redacted.
+ *
+ * When `options.handOnly` is `true` (Spectator Mode with opt-in hand view),
+ * ONLY `handCards` and `handOrder` are merged — private scry/tutor candidates,
+ * face-down Morph/Disguise/Cloak identities, private exile cards, private hand/library
+ * known-slot maps, and active peeks remain strictly stripped/redacted.
  */
 export function mergePrivateView(
   publicState: GameState,
-  view: PlayerPrivateView | null
+  view: PlayerPrivateView | null,
+  options?: { handOnly?: boolean }
 ): GameState {
   const merged = deepClone(publicState);
   if (!view) return merged;
@@ -657,6 +663,11 @@ export function mergePrivateView(
     merged.cards[card.instanceId] = deepClone(card);
   }
   merged.zones.hands[pid] = [...view.handOrder];
+
+  // Spectator hand-only opt-in stops here: NEVER merge revealedCards, private known-slot maps, activePeeks, or private pendingChoices
+  if (options?.handOnly) {
+    return merged;
+  }
 
   // Restore privately revealed cards (scry / tutor / controller's face-down permanents / face-down exile / active peeks / private hand reveals)
   if (view.revealedCards) {

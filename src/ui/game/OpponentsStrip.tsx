@@ -21,7 +21,7 @@ import {
   getPlayerBoardPower,
 } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
-import type { BotDifficulty, CardInstance, GameAction, GameState, PlayerState, TargetRef } from '@/types';
+import type { BotDifficulty, CardInstance, GameAction, GameState, PlayerState, RoomTablePing, TargetRef } from '@/types';
 import {
   BattlefieldCard,
   createTouchContextEvent,
@@ -46,6 +46,7 @@ import {
   type DraftAttackTarget,
 } from './helpers';
 import { PlayerMarkersBar } from './PlayerMarkersBar';
+import { SeatPingBubble } from './tablePings';
 
 export interface OpponentsStripProps {
   gameState: GameState;
@@ -84,6 +85,8 @@ export interface OpponentsStripProps {
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
+  isSpectator?: boolean;
+  activePingsByPlayer?: Record<string, RoomTablePing>;
 }
 
 const EMPTY_SET = new Set<string>();
@@ -154,6 +157,8 @@ export function OpponentsStrip({
   onLibraryContextMenu,
   onOpenZoneViewer,
   onDispatchAction,
+  isSpectator = false,
+  activePingsByPlayer,
 }: OpponentsStripProps): React.JSX.Element {
   const [hoveredOpponentId, setHoveredOpponentId] = useState<string | null>(null);
   const [dragOverOppId, setDragOverOppId] = useState<string | null>(null);
@@ -474,6 +479,7 @@ export function OpponentsStrip({
           instance={perm}
           myPlayerId={myPlayerId}
           isOwnPermanent={false}
+          isSpectator={isSpectator}
           cardStyle={cardStyle}
           size="xs"
           vfxPulse={vfxCardPulses[perm.instanceId]}
@@ -503,6 +509,7 @@ export function OpponentsStrip({
     };
 
     const isDragOverSeat = dragOverOppId === opp.id;
+    const seatPing = activePingsByPlayer?.[opp.id] ?? null;
 
     return (
       <div
@@ -558,7 +565,11 @@ export function OpponentsStrip({
             onInspectFullBoard(opp.id);
           }
         }}
-        className={`relative flex flex-col min-w-[172px] max-w-[220px] shrink-0 md:min-w-0 md:max-w-none md:shrink rounded-[var(--radius-md)] border overflow-hidden transition-all ${
+        className="relative min-w-[172px] max-w-[220px] shrink-0 md:min-w-0 md:max-w-none md:shrink"
+      >
+        {seatPing && <SeatPingBubble key={seatPing.id} ping={seatPing} align="center" />}
+      <div
+        className={`relative h-full flex flex-col rounded-[var(--radius-md)] border overflow-hidden transition-all ${
           opp.eliminated ? 'opacity-55' : isDisconnected ? 'opacity-75' : ''
         } ${isAttackTarget || targetable ? 'cursor-pointer' : 'cursor-pointer md:cursor-default'} ${
           isDragOverSeat ? 'ring-2 ring-amber-400' : isDraggingCastable ? 'ring-1 ring-white/10' : ''
@@ -806,7 +817,19 @@ export function OpponentsStrip({
               B {permanents.length}
             </span>
             <span className="md:hidden opacity-40">·</span>
-            <span>H {handCount}</span>
+            <span className="inline-flex items-center gap-1" title={`${handCount} cards in ${opp.name}'s hand`}>
+              {handCount > 0 && (
+                <span className="inline-flex items-center -space-x-1" aria-hidden="true">
+                  {Array.from({ length: Math.min(4, handCount) }).map((_, i) => (
+                    <span
+                      key={i}
+                      className="inline-block w-2 h-3 rounded-[2px] border mtg-card-back"
+                    />
+                  ))}
+                </span>
+              )}
+              <span>H {handCount}</span>
+            </span>
             <span className="opacity-40">·</span>
             <button
               type="button"
@@ -1051,6 +1074,7 @@ export function OpponentsStrip({
           )}
         </div>
       </div>
+      </div>
     );
   };
 
@@ -1129,6 +1153,7 @@ export function OpponentsStrip({
               instance={perm}
               myPlayerId={myPlayerId}
               isOwnPermanent={false}
+              isSpectator={isSpectator}
               cardStyle={cardStyle}
               size="sm"
               vfxPulse={vfxCardPulses[perm.instanceId]}

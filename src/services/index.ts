@@ -21,3 +21,13 @@ export {
   type AudioSettings,
 } from './soundService';
 export { statsService, computePodStats } from './statsService';
+export {
+  replayService,
+  buildMatchReplayFromGame,
+  buildReplayFilename,
+  captureTurnCheckpoint,
+  enforceReplayPayloadBudget,
+  exportReplayAsMarkdown,
+  exportReplayAsText,
+  summarizeActionForReplay,
+} from './replayService';

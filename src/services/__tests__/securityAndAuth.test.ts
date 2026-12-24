@@ -14,7 +14,8 @@ import { roomService } from '@/services/roomService';
 import { getAppMode, isFirebaseConfigured } from '@/services/firebaseClient';
 import { localStore } from '@/services/localStore';
 import { SAMPLE_DECKS } from '@/data';
-import { createGame } from '@/engine';
+import { createGame, mergePrivateView, redactGameStateForPublic } from '@/engine';
+import { validateRoomActionIntent } from '@/App';
 
 describe('Security & Strict Email Whitelist Authentication', () => {
   beforeEach(() => {
@@ -266,6 +267,7 @@ describe('Firestore Security Rules Static Audit (firestore.rules)', () => {
       /match \/actions\/\{actionId\}\s*\{[\s\S]*?\n\s*\}/,
       /match \/matches\/\{matchId\}\s*\{[\s\S]*?\n\s*\}/,
       /match \/stats\/\{statId\}\s*\{[\s\S]*?\n\s*\}/,
+      /match \/replays\/\{replayId\}\s*\{[\s\S]*?\n\s*\}/,
     ];
 
     for (const pattern of collections) {
@@ -303,12 +305,22 @@ describe('Firestore Security Rules Static Audit (firestore.rules)', () => {
     expect(privateViewsBlock![0]).toMatch(/request\.auth\.uid == playerId \|\| isRoomHost\(roomId\)/);
     expect(privateViewsBlock![0]).toMatch(/allow write:\s*if isWhitelisted\(\) && isRoomHost\(roomId\)/);
 
-    // Actions must prevent cross-player impersonation & pre-processed forging
+    // Actions must prevent cross-player impersonation, spectator submission, & pre-processed forging
     const actionsBlock = rulesText.match(/match \/actions\/\{actionId\}\s*\{[\s\S]*?\n\s*\}/);
+    expect(actionsBlock![0]).toMatch(/isSeatedInRoom\(roomId\)/);
     expect(actionsBlock![0]).toMatch(/request\.resource\.data\.senderUid == request\.auth\.uid/);
     expect(actionsBlock![0]).toMatch(/request\.resource\.data\.playerId == request\.auth\.uid/);
     expect(actionsBlock![0]).toMatch(/request\.resource\.data\.action\.playerId == request\.auth\.uid/);
     expect(actionsBlock![0]).toMatch(/request\.resource\.data\.processed == false/);
+
+    // Spectator hand view must explicitly exclude seated opponents and guard room existence
+    expect(rulesText).toMatch(/function isSpectatorHandAllowed\(roomId, playerId\)/);
+    expect(rulesText).toMatch(/!\(request\.auth\.uid in seatUids\)/);
+
+    // Non-host live-match seat hijack prevention & hardened spectator/ping rules
+    expect(rulesText).toMatch(/resource\.data\.status == 'lobby'/);
+    expect(rulesText).toMatch(/next\.size\(\) == prev\.size\(\) \+ added\.size\(\) - removed\.size\(\)/);
+    expect(rulesText).toMatch(/isSeatedOnResource\(\)/);
 
     // Default deny catch-all
     expect(rulesText).toMatch(/match \/\{document=\*\*\}\s*\{\s*allow read, write:\s*if false;\s*\}/);
@@ -455,5 +467,110 @@ describe('Room Privacy Redaction in Local Dev Sync', () => {
     await roomService.markActionProcessed(room.id, capturedIntents[0].id);
     expect(capturedIntents[0].processed).toBe(true);
     unsubActions();
+  });
+
+  it('strips revealedCards, activePeeks, and private pendingChoice candidates when merging spectator handOnly views', () => {
+    const fullState = createGame({
+      roomId: 'room-hand-only',
+      players: [
+        { id: 'p1', uid: 'p1', name: 'Ben', deck: SAMPLE_DECKS[0] },
+        { id: 'p2', uid: 'p2', name: 'Alex', deck: SAMPLE_DECKS[1] },
+      ],
+      rngSeed: 7777,
+    });
+
+    const p1LibCardId = fullState.zones.libraries['p1'][0];
+    const p1HandCardId = fullState.zones.hands['p1'][0];
+    const p1LibCard = fullState.cards[p1LibCardId];
+    const stateWithSecrets = {
+      ...fullState,
+      activePeeks: [
+        {
+          id: 'peek-1',
+          viewerPlayerId: 'p1',
+          targetPlayerId: 'p1',
+          zone: 'library' as const,
+          count: 1,
+          cardInstanceIds: [p1LibCardId],
+          revealToAll: false,
+          createdAtSequence: 1,
+        },
+      ],
+      pendingChoice: {
+        id: 'choice-1',
+        kind: 'scry' as const,
+        playerId: 'p1',
+        prompt: 'Scry 1',
+        options: [
+          {
+            id: p1LibCardId,
+            label: p1LibCard.card.name,
+            instanceId: p1LibCardId,
+          },
+        ],
+        candidateInstanceIds: [p1LibCardId],
+        minSelections: 0,
+        maxSelections: 1,
+      },
+    };
+
+    const { publicState, privateViews } = redactGameStateForPublic(stateWithSecrets);
+    const p1View = privateViews['p1'];
+
+    // Full merge for the actual seated player restores peeks + library revealed cards
+    const playerMerged = mergePrivateView(publicState, p1View);
+    expect(playerMerged.cards[p1HandCardId]).toBeDefined();
+    expect(playerMerged.cards[p1LibCardId]).toBeDefined();
+    expect(playerMerged.activePeeks?.[0]?.cardInstanceIds).toEqual([p1LibCardId]);
+    expect(playerMerged.pendingChoice?.candidateInstanceIds).toEqual([p1LibCardId]);
+
+    // Spectator handOnly merge reveals ONLY hand cards and NEVER leaks private peeks / scry candidates
+    const spectatorMerged = mergePrivateView(publicState, p1View, { handOnly: true });
+    expect(spectatorMerged.cards[p1HandCardId]).toBeDefined();
+    expect(spectatorMerged.zones.hands['p1']).toEqual(p1View.handOrder);
+    expect(spectatorMerged.cards[p1LibCardId]).toBeUndefined();
+    expect(spectatorMerged.activePeeks?.[0]?.cardInstanceIds).toEqual([]);
+    expect(spectatorMerged.pendingChoice?.candidateInstanceIds).toBeUndefined();
+    expect(spectatorMerged.pendingChoice?.options[0]?.label).toBe('Hidden Option 1');
+  });
+
+  it('rejects room action intents whose playerId is not in the live GameState players list', async () => {
+    const hostRes = await authService.signInLocalDev('ben@pod.local');
+    const host = hostRes.user!;
+    const room = await roomService.createRoom({ host, name: 'Auth Check', maxPlayers: 4 });
+    const fullState = createGame({
+      roomId: room.id,
+      players: [{ id: host.uid, uid: host.uid, name: host.displayName, deck: SAMPLE_DECKS[0] }],
+      rngSeed: 101,
+    });
+    const ghostRoom = {
+      ...room,
+      seats: [
+        ...room.seats,
+        {
+          seatIndex: 1,
+          playerId: 'ghost-seat',
+          uid: 'ghost-seat',
+          displayName: 'Ghost',
+          isBot: false,
+          ready: true,
+          connected: true,
+        },
+      ],
+    };
+    const check = validateRoomActionIntent(
+      ghostRoom,
+      {
+        id: 'intent-ghost',
+        roomId: room.id,
+        senderUid: 'ghost-seat',
+        playerId: 'ghost-seat',
+        action: { type: 'PASS_PRIORITY', playerId: 'ghost-seat' },
+        createdAt: new Date().toISOString(),
+        processed: false,
+      },
+      fullState,
+    );
+    expect(check.ok).toBe(false);
   });
 });

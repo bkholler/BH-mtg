@@ -18,6 +18,7 @@ export interface TableArrowsOverlayProps {
   arrows: TableArrow[];
   preview?: TableArrowPreview | null;
   pinNewArrows: boolean;
+  readOnly?: boolean;
   onTogglePinNewArrows: () => void;
   onRemoveArrow: (arrowId: string) => void;
   onClearAll: () => void;
@@ -134,6 +135,7 @@ export function TableArrowsOverlay({
   arrows,
   preview = null,
   pinNewArrows,
+  readOnly = false,
   onTogglePinNewArrows,
   onRemoveArrow,
   onClearAll,
@@ -301,19 +303,23 @@ export function TableArrowsOverlay({
               data-arrow-id={arrow.id}
               style={{ opacity, transition: 'opacity 300ms linear' }}
             >
-              {/* Wide invisible hit target so clicking an arrow removes it effortlessly */}
+              {/* Wide invisible hit target so clicking an arrow removes it effortlessly (disabled in read-only spectator mode) */}
               <path
                 d={d}
                 fill="none"
                 stroke="transparent"
                 strokeWidth={18}
-                className="pointer-events-auto cursor-pointer"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRemoveArrow(arrow.id);
-                }}
+                className={readOnly ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer'}
+                onClick={
+                  readOnly
+                    ? undefined
+                    : (e) => {
+                        e.stopPropagation();
+                        onRemoveArrow(arrow.id);
+                      }
+                }
               >
-                <title>{`${pillText} — click to remove arrow`}</title>
+                <title>{readOnly ? pillText : `${pillText} — click to remove arrow`}</title>
               </path>
 
               {/* Subtle dark halo for crisp contrast over art & rustic wood */}
@@ -370,17 +376,22 @@ export function TableArrowsOverlay({
                 <div className="flex items-center justify-center w-full h-full">
                   <button
                     type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveArrow(arrow.id);
-                    }}
-                    className="pointer-events-auto inline-flex items-center gap-1 max-w-[148px] truncate rounded-full px-2 py-0.5 text-[10px] font-semibold shadow-md cursor-pointer hover:brightness-115"
+                    disabled={readOnly}
+                    onClick={
+                      readOnly
+                        ? undefined
+                        : (e) => {
+                            e.stopPropagation();
+                            onRemoveArrow(arrow.id);
+                          }
+                    }
+                    className={`${readOnly ? 'pointer-events-none' : 'pointer-events-auto cursor-pointer hover:brightness-115'} inline-flex items-center gap-1 max-w-[148px] truncate rounded-full px-2 py-0.5 text-[10px] font-semibold shadow-md`}
                     style={{
                       backgroundColor: 'rgba(12, 14, 18, 0.9)',
                       color: arrow.color,
                       border: `1px solid ${arrow.color}`,
                     }}
-                    title="Click to remove arrow"
+                    title={readOnly ? pillText : 'Click to remove arrow'}
                   >
                     {arrow.pinned && <span aria-hidden="true">📌</span>}
                     <span className="truncate">{pillText}</span>
@@ -428,8 +439,8 @@ export function TableArrowsOverlay({
         )}
       </svg>
 
-      {/* Compact floating Clear Arrows & Pin toggle badge (only interactive element besides arrows) */}
-      {hasVisibleArrows && (
+      {/* Compact floating Clear Arrows & Pin toggle badge (hidden for read-only spectators) */}
+      {hasVisibleArrows && !readOnly && (
         <div
           data-testid="table-arrows-controls"
           className="pointer-events-auto fixed bottom-[168px] lg:bottom-[max(0.75rem,env(safe-area-inset-bottom))] left-2.5 lg:left-3 z-[26] inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold shadow-xl backdrop-blur-md"

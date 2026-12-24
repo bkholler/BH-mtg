@@ -921,4 +921,169 @@ describe('Pack A: PhaseReminders firing, one-shot auto-clear & GameTableView int
       document.title = prevTitle;
     }
   });
+
+  it('pauses unified baseline autoSkipEmptyUpkeepDraw when a one_shot Phase Reminder fires in GameTableView', () => {
+    vi.useFakeTimers();
+    const dispatched: GameAction[] = [];
+    const room = buildTestRoom();
+    const mainState = buildTableState({
+      step: 'precombat_main',
+      phase: 'precombat_main',
+      turnNumber: 1,
+      actionSequence: 1,
+    });
+
+    const { rerender } = render(
+      <GameTableView
+        room={room}
+        gameState={mainState}
+        myPlayerId="p1"
+        isHost
+        enableBaselineAutoPass
+        onDispatchAction={(a) => dispatched.push(a)}
+        onExitGame={vi.fn()}
+      />
+    );
+
+    // Pin a one_shot reminder on Upkeep
+    fireEvent.click(screen.getByTestId('topbar-reminders-btn'));
+    fireEvent.change(screen.getByLabelText('Reminder phase'), { target: { value: 'upkeep' } });
+    fireEvent.change(screen.getByLabelText('Reminder frequency'), { target: { value: 'one_shot' } });
+    fireEvent.change(screen.getByPlaceholderText(/Pay for Pact of Negation/i), {
+      target: { value: 'Stop for upkeep pact!' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^Pin$/i }));
+    fireEvent.click(screen.getByLabelText('Close Phase Reminders'));
+
+    // Enter Turn 2 Upkeep with empty stack & no instants -> one_shot fires AND MUST pause autoSkipEmptyUpkeepDraw!
+    const upkeepState = buildTableState({
+      step: 'upkeep',
+      phase: 'beginning',
+      turnNumber: 2,
+      actionSequence: 2,
+      cards: {
+        c_my_beast: makeInstance(
+          'c_my_beast',
+          makeCard({ name: 'Questing Beast', typeLine: 'Legendary Creature — Beast', power: '4', toughness: '4' }),
+          'p1',
+          'battlefield'
+        ),
+      },
+      zones: {
+        libraries: { p1: [], p2: [] },
+        hands: { p1: [], p2: [] },
+        battlefield: ['c_my_beast'],
+        graveyards: { p1: [], p2: [] },
+        exile: [],
+        command: { p1: [], p2: [] },
+      },
+    });
+    act(() => {
+      rerender(
+        <GameTableView
+          room={room}
+          gameState={upkeepState}
+          myPlayerId="p1"
+          isHost
+          enableBaselineAutoPass
+          onDispatchAction={(a) => dispatched.push(a)}
+          onExitGame={vi.fn()}
+        />
+      );
+    });
+    act(() => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(screen.getByTestId('phase-reminder-banners')).toHaveTextContent('Stop for upkeep pact!');
+    expect(dispatched.filter((a) => a.type === 'PASS_PRIORITY').length).toBe(0);
+
+    // Move to Turn 2 Draw (no reminder pinned there) -> unified baseline auto-skip resumes cleanly!
+    const drawState = { ...upkeepState, step: 'draw' as const, actionSequence: 3 };
+    act(() => {
+      rerender(
+        <GameTableView
+          room={room}
+          gameState={drawState}
+          myPlayerId="p1"
+          isHost
+          enableBaselineAutoPass
+          onDispatchAction={(a) => dispatched.push(a)}
+          onExitGame={vi.fn()}
+        />
+      );
+    });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(dispatched.filter((a) => a.type === 'PASS_PRIORITY').length).toBe(1);
+  });
+
+  it('enforces strict Spectator Isolation for Table Arrows, Phase Reminders, and Hidden-Tab Title Pulse', () => {
+    const dispatched: GameAction[] = [];
+    const pinnedArrow: TableArrow = {
+      id: 'arr-spec-1',
+      authorPlayerId: 'p1',
+      authorName: 'Ben',
+      color: '#38bdf8',
+      from: { kind: 'card', id: 'c_my_beast' },
+      to: { kind: 'player', id: 'p2' },
+      label: 'Watch this!',
+      pinned: true,
+      createdAt: Date.now(),
+      expiresAt: null,
+    };
+    const room: GameRoom = { ...buildTestRoom(), tableArrows: [pinnedArrow] };
+    const state = buildTableState({ priorityPlayerIndex: 0, activePlayerIndex: 0 });
+
+    const prevTitle = document.title;
+    document.title = 'Spectator View — MTG';
+    const hiddenDesc = Object.getOwnPropertyDescriptor(document, 'hidden');
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+
+    try {
+      const { unmount } = render(
+        <GameTableView
+          room={room}
+          gameState={state}
+          myPlayerId="p1"
+          isHost={false}
+          isSpectator
+          onDispatchAction={(a) => dispatched.push(a)}
+          onExitGame={vi.fn()}
+        />
+      );
+
+      // 1. Spectators see active arrows read-only, with NO Clear/Pin controls pill
+      expect(screen.getByTestId('table-arrows-overlay')).toBeInTheDocument();
+      expect(screen.queryByTestId('table-arrows-controls')).toBeNull();
+
+      // 2. Spectators have NO Phase Reminders button
+      expect(screen.queryByTestId('topbar-reminders-btn')).toBeNull();
+
+      // 3. Hidden-tab title NEVER pulses for spectators
+      expect(document.title).toBe('Spectator View — MTG');
+
+      // 4. Shift+Drag & Escape NEVER emit TABLE_ARROW mutations for spectators
+      const beastEl = document.querySelector<HTMLElement>('[data-card-id="c_my_beast"]');
+      const oppHeader = document.querySelector<HTMLElement>('[data-arrow-player="p2"]');
+      if (beastEl && oppHeader) {
+        const prevFromPoint = document.elementFromPoint;
+        document.elementFromPoint = vi.fn(() => oppHeader);
+        try {
+          fireEvent.mouseDown(beastEl, { shiftKey: true, button: 0, clientX: 50, clientY: 50 });
+          fireEvent.mouseMove(window, { clientX: 120, clientY: 30 });
+          fireEvent.mouseUp(window, { clientX: 120, clientY: 30 });
+        } finally {
+          document.elementFromPoint = prevFromPoint;
+        }
+      }
+      fireEvent.keyDown(window, { key: 'Escape' });
+      expect(dispatched.filter((a) => a.type === 'TABLE_ARROW').length).toBe(0);
+      unmount();
+    } finally {
+      if (hiddenDesc) Object.defineProperty(document, 'hidden', hiddenDesc);
+      else delete (document as unknown as { hidden?: boolean }).hidden;
+      document.title = prevTitle;
+    }
+  });
 });

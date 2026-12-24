@@ -51,6 +51,7 @@ export interface BattlefieldCardProps {
   instance: CardInstance;
   myPlayerId: string;
   isOwnPermanent: boolean;
+  isSpectator?: boolean;
   cardStyle?: CardDisplayStyle;
   size?: 'xs' | 'sm' | 'md' | 'lg';
   compact?: boolean;
@@ -77,6 +78,8 @@ export interface BattlefieldCardProps {
   blockIneligibilityReason?: string | null;
   isTargetable?: boolean;
   isTargeted?: boolean;
+  /** True when hovering/selecting a castable spell indicates this permanent will be tapped to pay mana. */
+  isAutoTapPreview?: boolean;
   /** Callbacks */
   draggableCard?: boolean;
   onCardDragChange?: (payload: CardDragPayload | null) => void;
@@ -168,9 +171,14 @@ export function useTouchLongPress(
   const consumeLongPressClick = useCallback(() => {
     if (firedRef.current || Date.now() - firedAtRef.current < 500) {
       firedRef.current = false;
+      firedAtRef.current = 0;
       return true;
     }
     return false;
+  }, []);
+
+  const isWithinLongPressWindow = useCallback(() => {
+    return firedRef.current || (firedAtRef.current > 0 && Date.now() - firedAtRef.current < 650);
   }, []);
 
   return {
@@ -181,6 +189,7 @@ export function useTouchLongPress(
       onTouchCancel: cancel,
     },
     consumeLongPressClick,
+    isWithinLongPressWindow,
   };
 }
 
@@ -247,12 +256,17 @@ export function useItemTouchLongPress<T>(
   const consumeLongPressClick = useCallback(() => {
     if (firedRef.current || Date.now() - firedAtRef.current < 500) {
       firedRef.current = false;
+      firedAtRef.current = 0;
       return true;
     }
     return false;
   }, []);
 
-  return { bind, consumeLongPressClick };
+  const isWithinLongPressWindow = useCallback(() => {
+    return firedRef.current || (firedAtRef.current > 0 && Date.now() - firedAtRef.current < 650);
+  }, []);
+
+  return { bind, consumeLongPressClick, isWithinLongPressWindow };
 }
 
 export function BattlefieldCard({
@@ -260,6 +274,7 @@ export function BattlefieldCard({
   instance,
   myPlayerId,
   isOwnPermanent,
+  isSpectator = false,
   cardStyle = 'full',
   size,
   compact = false,
@@ -284,6 +299,7 @@ export function BattlefieldCard({
   blockIneligibilityReason = null,
   isTargetable = false,
   isTargeted = false,
+  isAutoTapPreview = false,
   draggableCard,
   onCardDragChange,
   onDropOnCard,
@@ -308,8 +324,8 @@ export function BattlefieldCard({
   );
 
   const isFullManual = gameState.settings.rulesMode === 'full_manual';
-  const showManualQuickBar = isOwnPermanent || isFullManual;
-  const canDragThisCard = Boolean(draggableCard ?? isOwnPermanent);
+  const showManualQuickBar = !isSpectator && (isOwnPermanent || isFullManual);
+  const canDragThisCard = !isSpectator && Boolean(draggableCard ?? isOwnPermanent);
 
   const handleDragStart = (e: React.DragEvent) => {
     if (e.shiftKey) {
@@ -332,7 +348,7 @@ export function BattlefieldCard({
   };
 
   const handleDragOver = (e: React.DragEvent) => {
-    if (!onDropOnCard) return;
+    if (isSpectator || !onDropOnCard) return;
     e.preventDefault();
     e.stopPropagation();
     setIsDragOverCard(true);
@@ -344,7 +360,7 @@ export function BattlefieldCard({
 
   const handleDrop = (e: React.DragEvent) => {
     setIsDragOverCard(false);
-    if (!onDropOnCard) return;
+    if (isSpectator || !onDropOnCard) return;
     const payload = decodeCardDrag(e);
     if (!payload || payload.instanceId === instance.instanceId) return;
     e.preventDefault();
@@ -446,6 +462,9 @@ export function BattlefieldCard({
   } else if (isTargetable) {
     borderColor = 'var(--accent-hover)';
     boxShadow = '0 0 0 2px rgba(96, 165, 250, 0.36)';
+  } else if (isAutoTapPreview) {
+    borderColor = 'var(--status-warning)';
+    boxShadow = '0 0 0 2px rgba(251, 191, 36, 0.85), 0 0 14px rgba(56, 189, 248, 0.45)';
   } else if (isSelectedAttackTarget || draftedAttackersOnThisCount > 0) {
     borderColor = 'var(--status-damage)';
     boxShadow = '0 0 0 2px rgba(248, 113, 113, 0.5)';
@@ -486,6 +505,10 @@ export function BattlefieldCard({
   const handleCardClick = (e: React.MouseEvent) => {
     if (longPress.consumeLongPressClick()) {
       e.stopPropagation();
+      return;
+    }
+    if (isSpectator) {
+      onInspectPin(instance.instanceId);
       return;
     }
     if (onPrimaryAction) {
@@ -725,6 +748,7 @@ export function BattlefieldCard({
         data-tapped={instance.tapped ? 'true' : 'false'}
         data-face-down={isFaceDown ? 'true' : 'false'}
         data-phased-out={isPhasedOut ? 'true' : 'false'}
+        data-auto-tap-preview={isAutoTapPreview ? 'true' : 'false'}
       >
         <div className={`relative ${widthClass} aspect-[5/7]`} data-vfx-card={instance.instanceId}>
           {/* Only the physical card frame rotates 90deg when tapped so all status badges remain upright & legible */}
@@ -733,7 +757,9 @@ export function BattlefieldCard({
             onClick={handleCardClick}
             className={`relative w-full h-full block text-left rounded-[7px] overflow-hidden border mtg-table-card cursor-pointer focus:outline-none ${
               instance.tapped ? 'mtg-card-tapped-frame opacity-85' : 'mtg-card-untapped-frame'
-            } ${isPhasedOut ? 'opacity-45 border-dashed' : ''} ${vfxClass}`}
+            } ${isPhasedOut ? 'opacity-45 border-dashed' : ''} ${
+              isAutoTapPreview && animationsEnabled ? 'mtg-auto-tap-preview' : ''
+            } ${vfxClass}`}
             style={{
               backgroundColor: isFaceDown ? '#12101a' : 'var(--mtg-card-bg, #13161d)',
               borderColor: isPhasedOut ? 'rgba(56, 189, 248, 0.72)' : borderColor,
@@ -743,22 +769,18 @@ export function BattlefieldCard({
           >
             {isFaceDown ? (
               <div
-                className="w-full h-full p-1.5 flex flex-col items-center justify-between text-center"
-                style={{
-                  background:
-                    'radial-gradient(circle at 50% 45%, rgba(139, 92, 246, 0.22) 0%, #100e17 75%)',
-                }}
+                className="w-full h-full p-1.5 flex flex-col items-center justify-between text-center mtg-card-back"
               >
-                <span className="text-[8px] font-bold uppercase tracking-wider" style={{ color: '#c4b5fd' }}>
+                <span className="text-[8px] font-bold uppercase tracking-wider px-1 rounded" style={{ backgroundColor: 'rgba(11, 13, 17, 0.72)', color: '#e9d5ff' }}>
                   Face-Down
                 </span>
-                <div className="flex flex-col items-center gap-0.5">
-                  <EyeOff className="w-5 h-5 opacity-75" style={{ color: '#a78bfa' }} />
+                <div className="flex flex-col items-center gap-0.5 rounded px-2 py-1" style={{ backgroundColor: 'rgba(11, 13, 17, 0.65)' }}>
+                  <EyeOff className="w-5 h-5 opacity-85" style={{ color: '#c4b5fd' }} />
                   <span className="font-mono text-xs font-bold" style={{ color: 'var(--text-primary)' }}>
                     2/2
                   </span>
                 </div>
-                <span className="text-[8px] truncate max-w-full px-1" style={{ color: 'var(--text-muted)' }}>
+                <span className="text-[8px] truncate max-w-full px-1 rounded" style={{ backgroundColor: 'rgba(11, 13, 17, 0.72)', color: 'var(--text-secondary)' }}>
                   {canPrivatelyPeekFaceDown ? `👁 ${faceDisplay.name}` : 'Hidden Creature'}
                 </span>
               </div>
@@ -791,8 +813,22 @@ export function BattlefieldCard({
 
           {/* Non-rotated overlay layer: counters, Commander ★, combat tags, and modified P/T ALWAYS stay horizontal */}
           <div className="pointer-events-none absolute inset-0 z-10">
-            {/* Subtle top-left badges: Commander ★ / Token / Sick */}
+            {/* Subtle top-left badges: Commander ★ / Token / Sick / Will Tap */}
             <div className="absolute top-1 left-1 flex items-center gap-0.5 flex-wrap max-w-[88%]">
+              {isAutoTapPreview && (
+                <span
+                  data-testid={`auto-tap-badge-${instance.instanceId}`}
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase leading-none shadow"
+                  style={{
+                    backgroundColor: 'rgba(245, 158, 11, 0.96)',
+                    color: '#0c0e12',
+                    border: '1px solid rgba(125, 211, 252, 0.9)',
+                  }}
+                >
+                  <Zap className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                  Will Tap
+                </span>
+              )}
               {instance.isCommander && (
                 <span
                   className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold leading-none"
@@ -1405,7 +1441,9 @@ export function BattlefieldCard({
     <div
       className={`group relative flex flex-col rounded-[var(--radius-md)] border select-none mtg-table-card ${tileWidthClass} ${
         instance.tapped ? 'mtg-card-tapped-arena opacity-80 my-1.5 sm:my-2 mx-0.5 sm:mx-1' : 'mtg-card-untapped-frame opacity-100'
-      } ${isPhasedOut ? 'opacity-45 border-dashed' : ''} ${isDragOverCard ? 'ring-2 ring-sky-400' : ''} ${vfxClass}`}
+      } ${isPhasedOut ? 'opacity-45 border-dashed' : ''} ${isDragOverCard ? 'ring-2 ring-sky-400' : ''} ${
+        isAutoTapPreview && animationsEnabled ? 'mtg-auto-tap-preview' : ''
+      } ${vfxClass}`}
       style={{
         backgroundColor: isFaceDown ? '#12101a' : 'var(--mtg-card-bg, #141821)',
         borderColor: isPhasedOut ? 'rgba(56, 189, 248, 0.72)' : borderColor,
@@ -1426,6 +1464,7 @@ export function BattlefieldCard({
       data-tapped={instance.tapped ? 'true' : 'false'}
       data-face-down={isFaceDown ? 'true' : 'false'}
       data-phased-out={isPhasedOut ? 'true' : 'false'}
+      data-auto-tap-preview={isAutoTapPreview ? 'true' : 'false'}
       data-vfx-card={instance.instanceId}
     >
       {/* Subtle mana identity top accent */}
@@ -1464,9 +1503,9 @@ export function BattlefieldCard({
           style={{ backgroundColor: '#101319' }}
         >
           {isFaceDown ? (
-            <div className="w-full h-full flex flex-col items-center justify-center gap-0.5 px-2 text-center" style={{ background: 'radial-gradient(circle, rgba(139,92,246,0.22) 0%, #100e17 75%)' }}>
-              <EyeOff className="w-4 h-4" style={{ color: '#c4b5fd' }} />
-              <span className="text-[9px] truncate max-w-full" style={{ color: '#e9d5ff' }}>
+            <div className="w-full h-full flex flex-col items-center justify-center gap-0.5 px-2 text-center mtg-card-back">
+              <EyeOff className="w-4 h-4" style={{ color: '#e9d5ff' }} />
+              <span className="text-[9px] truncate max-w-full px-1 rounded" style={{ backgroundColor: 'rgba(11, 13, 17, 0.7)', color: '#e9d5ff' }}>
                 {canPrivatelyPeekFaceDown ? `👁 ${faceDisplay.name}` : 'Face-Down 2/2'}
               </span>
             </div>
@@ -1488,6 +1527,20 @@ export function BattlefieldCard({
 
           {/* Top-left badges */}
           <div className="absolute top-1 left-1 flex items-center gap-1 flex-wrap max-w-[85%]">
+            {isAutoTapPreview && (
+              <span
+                data-testid={`auto-tap-badge-${instance.instanceId}`}
+                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold uppercase leading-none shadow"
+                style={{
+                  backgroundColor: 'rgba(245, 158, 11, 0.96)',
+                  color: '#0c0e12',
+                  border: '1px solid rgba(125, 211, 252, 0.9)',
+                }}
+              >
+                <Zap className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                Will Tap
+              </span>
+            )}
             {instance.isCommander && (
               <span
                 className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold uppercase leading-none"
@@ -2091,6 +2144,8 @@ export function BattlefieldCard({
 export function StackedLandTile({
   instances,
   canTapForManaIds,
+  autoTapPreviewIds,
+  animationsEnabled = true,
   myPlayerId,
   cardStyle = 'full',
   size = 'md',
@@ -2105,6 +2160,8 @@ export function StackedLandTile({
 }: {
   instances: CardInstance[];
   canTapForManaIds: Set<string>;
+  autoTapPreviewIds?: Set<string>;
+  animationsEnabled?: boolean;
   myPlayerId: string;
   cardStyle?: CardDisplayStyle;
   size?: 'xs' | 'sm' | 'md';
@@ -2121,6 +2178,10 @@ export function StackedLandTile({
   const untapped = instances.filter((i) => !i.tapped);
   const tappedCount = instances.length - untapped.length;
   const allTapped = untapped.length === 0;
+  const previewTapCount = autoTapPreviewIds
+    ? instances.filter((i) => autoTapPreviewIds.has(i.instanceId)).length
+    : 0;
+  const hasAutoTapPreview = previewTapCount > 0;
   const tapCandidate = untapped.find((i) => canTapForManaIds.has(i.instanceId)) ?? untapped[0];
   const artCropUrl = getCardArtUrl(sample.card);
   const fullImgUrl = getCardFullImageUrl(sample.card);
@@ -2190,6 +2251,8 @@ export function StackedLandTile({
         {...longPress.handlers}
         data-card-id={sample.instanceId}
         data-card-style="full"
+        data-auto-tap-preview={hasAutoTapPreview ? 'true' : 'false'}
+        data-auto-tap-count={previewTapCount > 0 ? String(previewTapCount) : undefined}
       >
         <div className={`relative ${widthClass} aspect-[5/7]`}>
           {/* Only the card art rotates 90deg when tapped; stack counts & open/T pills stay crisp horizontal */}
@@ -2198,16 +2261,19 @@ export function StackedLandTile({
             onClick={handleClick}
             className={`relative w-full h-full block rounded-[7px] overflow-hidden border mtg-table-card cursor-pointer focus:outline-none ${
               allTapped ? 'mtg-card-tapped-frame opacity-75' : 'mtg-card-untapped-frame'
-            }`}
+            } ${hasAutoTapPreview && animationsEnabled ? 'mtg-auto-tap-preview' : ''}`}
             style={{
               backgroundColor: 'var(--mtg-card-bg, #13161d)',
               borderColor: isTargetable
                 ? 'var(--accent-hover)'
-                : untapped.length > 0
-                  ? 'rgba(255, 255, 255, 0.16)'
-                  : 'rgba(255, 255, 255, 0.08)',
-              boxShadow:
-                instances.length > 1
+                : hasAutoTapPreview
+                  ? 'var(--status-warning)'
+                  : untapped.length > 0
+                    ? 'rgba(255, 255, 255, 0.16)'
+                    : 'rgba(255, 255, 255, 0.08)',
+              boxShadow: hasAutoTapPreview
+                ? '0 0 0 2px rgba(251, 191, 36, 0.85), 0 0 14px rgba(56, 189, 248, 0.45)'
+                : instances.length > 1
                   ? '2px 2px 0 #1c222e, 4px 4px 0 #12161e, 0 6px 16px rgba(0,0,0,0.55)'
                   : undefined,
             }}
@@ -2236,6 +2302,25 @@ export function StackedLandTile({
 
           {/* Upright horizontal stack count & mana open/tapped readability badges (hug rotated card bounds cleanly) */}
           <div className="pointer-events-none absolute inset-0 z-10">
+            {hasAutoTapPreview && (
+              <span
+                className="absolute top-6 left-1 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase leading-none shadow whitespace-nowrap"
+                style={{
+                  backgroundColor: 'rgba(245, 158, 11, 0.96)',
+                  color: '#0c0e12',
+                  border: '1px solid rgba(125, 211, 252, 0.9)',
+                }}
+              >
+                <Zap className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                {size === 'xs'
+                  ? previewTapCount > 1
+                    ? `Tap ×${previewTapCount}`
+                    : 'Tap'
+                  : previewTapCount > 1
+                    ? `Will Tap ×${previewTapCount}`
+                    : 'Will Tap'}
+              </span>
+            )}
             <span
               className={`absolute ${allTapped ? 'top-3.5 -right-1.5' : 'top-1 right-1'} rounded px-1.5 py-0.5 font-mono text-[10px] font-bold leading-none shadow whitespace-nowrap`}
               style={{
@@ -2288,7 +2373,9 @@ export function StackedLandTile({
         : 'w-[112px] sm:w-[132px] lg:w-[148px]';
   return (
     <div
-      className={`relative ${widthClass} rounded-[var(--radius-md)] border transition-all select-none mtg-table-card`}
+      className={`relative ${widthClass} rounded-[var(--radius-md)] border transition-all select-none mtg-table-card ${
+        hasAutoTapPreview && animationsEnabled ? 'mtg-auto-tap-preview' : ''
+      }`}
       draggable={!readOnly}
       onDragStart={(e) => {
         if (e.shiftKey) {
@@ -2313,11 +2400,14 @@ export function StackedLandTile({
         backgroundColor: 'var(--mtg-card-bg, #141821)',
         borderColor: isTargetable
           ? 'var(--accent-hover)'
-          : untapped.length > 0
-            ? 'rgba(255, 255, 255, 0.14)'
-            : 'rgba(255, 255, 255, 0.06)',
-        boxShadow:
-          instances.length > 1
+          : hasAutoTapPreview
+            ? 'var(--status-warning)'
+            : untapped.length > 0
+              ? 'rgba(255, 255, 255, 0.14)'
+              : 'rgba(255, 255, 255, 0.06)',
+        boxShadow: hasAutoTapPreview
+          ? '0 0 0 2px rgba(251, 191, 36, 0.85), 0 0 14px rgba(56, 189, 248, 0.45)'
+          : instances.length > 1
             ? '3px 3px 0 #1b202b, 4px 4px 0 rgba(255,255,255,0.06)'
             : undefined,
       }}
@@ -2327,6 +2417,8 @@ export function StackedLandTile({
       {...longPress.handlers}
       data-card-id={sample.instanceId}
       data-card-style="arena"
+      data-auto-tap-preview={hasAutoTapPreview ? 'true' : 'false'}
+      data-auto-tap-count={previewTapCount > 0 ? String(previewTapCount) : undefined}
     >
       <div
         className="h-0.5 w-full rounded-t-[calc(var(--radius-md)-1px)]"
@@ -2362,6 +2454,19 @@ export function StackedLandTile({
             <div className="w-full h-full flex items-center justify-center text-[10px]" style={{ color: 'var(--text-muted)' }}>
               Basic Land
             </div>
+          )}
+          {hasAutoTapPreview && (
+            <span
+              className="absolute top-1 left-1 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase leading-none shadow whitespace-nowrap"
+              style={{
+                backgroundColor: 'rgba(245, 158, 11, 0.96)',
+                color: '#0c0e12',
+                border: '1px solid rgba(125, 211, 252, 0.9)',
+              }}
+            >
+              <Zap className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+              {previewTapCount > 1 ? `Will Tap ×${previewTapCount}` : 'Will Tap'}
+            </span>
           )}
           <div className="absolute bottom-1 left-1 flex items-center gap-1">
             <span
