@@ -17,6 +17,7 @@ import {
   isActiveCreature,
   isActivePlaneswalker as isCardActivePlaneswalker,
   isArtifact,
+  isCreature,
   isLand,
   isPlaneswalker,
 } from './cardUtils';
@@ -541,7 +542,7 @@ export function getBlockIneligibilityReason(
   if (blocker.notes && hasInternalTag(blocker, 'cant_block')) {
     return 'Cannot block';
   }
-  const blkEvasion = !blkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(blocker) : null;
+  const blkEvasion = !blocker.faceDown && !blkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(blocker) : null;
   if (blkEvasion?.cannotBlockByOracle) {
     return 'Cannot block';
   }
@@ -551,7 +552,7 @@ export function getBlockIneligibilityReason(
     return 'Unblockable';
   }
 
-  const atkEvasion = !atkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(attacker) : null;
+  const atkEvasion = !attacker.faceDown && !atkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(attacker) : null;
   if (atkEvasion) {
     if (atkEvasion.unblockableByOracle) {
       return 'Unblockable';
@@ -580,7 +581,7 @@ export function getBlockIneligibilityReason(
   } else {
     for (const bfId of state.zones.battlefield) {
       const att = state.cards[bfId];
-      if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
+      if (att && !att.faceDown && !isPhasedOut(att) && att.attachedTo === attackerId) {
         if (layerMap?.[bfId]?.abilitiesRemoved) continue;
         if (getCombatCardEvasionMeta(att).isAttachedUnblockable) {
           return 'Unblockable';
@@ -779,6 +780,46 @@ export function executeDeclareAttackers(
   const goadCheck = validateGoadAttackDeclarations(state, playerId, declarations);
   if (!goadCheck.ok) {
     return { ok: false, error: goadCheck.error ?? 'Goaded creature must attack a legal opponent.' };
+  }
+
+  // Enforce CR 508.1d "attacks each combat if able" static requirement (respecting summoning sickness, defender, tapped, faceDown, abilitiesRemoved!)
+  const hasLivingOpponent = state.players.some((p) => p.id !== playerId && !p.eliminated);
+  if (hasLivingOpponent && eligibleSet.size > 0) {
+    for (const eligId of eligibleSet) {
+      if (seenAttackers.has(eligId)) continue;
+      const eligInst = state.cards[eligId];
+      if (!eligInst || isPhasedOut(eligInst)) continue;
+      let mustAttack = false;
+      if (!eligInst.faceDown && !atkLayerMap?.[eligId]?.abilitiesRemoved) {
+        const oracle = getActiveOracleText(eligInst).replace(/\([^)]*\)/g, '');
+        const lines = oracle.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        for (const line of lines) {
+          if (/^(?:enchanted|equipped)\s+creature\b/i.test(line)) continue;
+          if (/^(?:this\s+creature|[a-z0-9' ,-]+?)\s+attacks\s+each\s+combat\s+if\s+able\.?$/i.test(line)) {
+            mustAttack = true;
+            break;
+          }
+        }
+      }
+      if (!mustAttack) {
+        for (const bfId of state.zones.battlefield) {
+          const att = state.cards[bfId];
+          if (!att || att.faceDown || isPhasedOut(att) || att.attachedTo !== eligId) continue;
+          if (atkLayerMap?.[bfId]?.abilitiesRemoved) continue;
+          const attOracle = getActiveOracleText(att).replace(/\([^)]*\)/g, '');
+          if (/(?:enchanted|equipped)\s+creature[^.\n]*\battacks\s+each\s+combat\s+if\s+able\b/i.test(attOracle)) {
+            mustAttack = true;
+            break;
+          }
+        }
+      }
+      if (mustAttack) {
+        return {
+          ok: false,
+          error: `${eligInst.card.name} must attack each combat if able.`,
+        };
+      }
+    }
   }
 
   // Set active combat state BEFORE firing attack triggers so attack triggers (e.g. Kaalia, Exalted, own_attacking) see live attackers!
@@ -1374,7 +1415,7 @@ export function resolveCombatDamage(
 
   const damageToCreatures = new Map<
     string,
-    { amount: number; deathtouch: boolean; sourceId: string }
+    { amount: number; deathtouch: boolean; sourceId: string; spiderControllerId?: string }
   >();
   const damageToPlaneswalkers = new Map<
     string,
@@ -1411,6 +1452,15 @@ export function resolveCombatDamage(
     const prev = damageToCreatures.get(id) ?? { amount: 0, deathtouch: false, sourceId };
     prev.amount += rep.finalAmount;
     prev.deathtouch = prev.deathtouch || deathtouch;
+    const srcInst = state.cards[sourceId];
+    if (
+      srcInst &&
+      !srcInst.faceDown &&
+      (/\bspider\b/i.test(srcInst.card.typeLine) ||
+        (isCreature(srcInst.card) && hasKeyword(srcInst.card.keywords ?? [], 'changeling')))
+    ) {
+      prev.spiderControllerId = srcInst.controllerId;
+    }
     damageToCreatures.set(id, prev);
     return rep.finalAmount;
   };
@@ -1607,6 +1657,9 @@ export function resolveCombatDamage(
     inst.damageMarked += dmg.amount;
     if (dmg.deathtouch) {
       setInternalTag(inst, 'deathtouch_damaged', '1');
+    }
+    if (dmg.spiderControllerId) {
+      setInternalTag(inst, `damaged_by_spider_t${state.turnNumber}`, dmg.spiderControllerId);
     }
     const msg = `${inst.card.name} takes ${dmg.amount} combat damage.`;
     events.push(msg);

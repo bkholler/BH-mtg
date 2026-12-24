@@ -215,7 +215,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Mosswort Bridge',
     () => [
       manaEff('t5_mosswort_bridge_g', [{ type: 'add_mana', colors: ['G'], amount: 1 }], '{T}: Add {G}.'),
-      trigEff('t5_mosswort_bridge_etb', 'etb', [sh('look_top:4:1:bottom:any')], 'Hideaway 4.'),
+      trigEff('t5_mosswort_bridge_etb', 'etb', [sh('v4:hideaway:4')], 'Hideaway 4 — When Mosswort Bridge enters, look at the top four cards of your library, exile one face down, then put the rest on the bottom in a random order.'),
     ],
   ],
   [
@@ -650,7 +650,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Blind Obedience',
     () => [
       staticEff('t5_blind_obedience_tap', [sh('static_engine:blind_obedience')], 'Extort. Artifacts and creatures your opponents control enter tapped.'),
-      trigEff('t5_blind_obedience_extort', 'cast_spell', [sh('extort')], 'Extort.'),
+      trigEff('t5_blind_obedience_extort', 'cast_spell', [sh('extort')], 'Extort — Whenever you cast a spell, you may pay {W/B}. If you do, each opponent loses 1 life and you gain that much life.'),
     ],
   ],
   [
@@ -1089,7 +1089,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Voice of Victory',
     () => [
       manualStaticEff('t5_voice_victory_stax', "Your opponents can't cast spells during your turn."),
-      trigEff('t5_voice_victory_mob', 'attacks', [{ type: 'create_token', count: 2, name: 'Warrior', power: 1, toughness: 1, colors: ['R'], typeLine: 'Token Creature — Warrior' }], 'Mobilize 2 — Create two 1/1 red Warrior tokens when attacking.'),
+      trigEff('t5_voice_victory_mob', 'attacks', [sh('v4:mobilize:2')], 'Mobilize 2 — Whenever Voice of Victory attacks, create two tapped and attacking 1/1 red Warrior creature tokens. Sacrifice them at the beginning of the next end step.'),
     ],
   ],
   [
@@ -1118,7 +1118,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Crypt Ghast',
     () => [
-      trigEff('t5_crypt_ghast_extort', 'cast_spell', [sh('extort')], 'Extort.'),
+      trigEff('t5_crypt_ghast_extort', 'cast_spell', [sh('extort')], 'Extort — Whenever you cast a spell, you may pay {W/B}. If you do, each opponent loses 1 life and you gain that much life.'),
       manualStaticEff('t5_crypt_ghast_swamp', 'Whenever you tap a Swamp for mana, add an additional {B}.'),
     ],
   ],
@@ -1270,7 +1270,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Harmonic Prodigy',
     () => [
-      trigEff('t5_harmonic_prodigy_prowess', 'cast_spell', [{ type: 'pump_until_eot', power: 1, toughness: 1, target: 'self' }], 'Prowess.'),
+      trigEff('t5_harmonic_prodigy_prowess', 'cast_spell', [{ type: 'pump_until_eot', power: 1, toughness: 1, target: 'self' }], 'Prowess — Whenever you cast a noncreature spell, Harmonic Prodigy gets +1/+1 until end of turn.'),
       staticEff('t5_harmonic_prodigy_doubler', [sh('static_engine:wizard_shaman_doubler')], 'Triggered abilities of other Shamans and Wizards you control trigger an additional time.'),
     ],
   ],

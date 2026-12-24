@@ -732,6 +732,7 @@ const V4_TRIGGERED_KEYWORDS = new Set<string>([
   'dethrone',
   'mentor',
   'training',
+  'evolve',
   'living weapon',
   'for mirrodin!',
   'for mirrodin',
@@ -755,7 +756,7 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         timing: 'triggered',
         trigger: 'cast_spell',
         actions: [{ type: 'pump_until_eot', power: 1, toughness: 1, target: 'self' }],
-        description: 'Prowess',
+        description: 'Prowess — Whenever you cast a noncreature spell, this creature gets +1/+1 until end of turn.',
         tier: 'compiled',
       };
     case 'exalted':
@@ -773,7 +774,7 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         timing: 'triggered',
         trigger: 'cast_spell',
         actions: [{ type: 'scripted_handler', scriptId: 'extort' }],
-        description: 'Extort',
+        description: 'Extort — Whenever you cast a spell, you may pay {W/B}. If you do, each opponent loses 1 life and you gain that much life.',
         tier: 'compiled',
       };
     case 'cascade':
@@ -799,8 +800,8 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         id: 'ext_trig:self_attacks:battle_cry',
         timing: 'triggered',
         trigger: 'attacks',
-        actions: [{ type: 'scripted_handler', scriptId: 'v4:grant_eot:other_own_creatures:none:+1/+0' }],
-        description: raw,
+        actions: [{ type: 'scripted_handler', scriptId: 'v4:battle_cry' }],
+        description: 'Battle cry — Whenever this creature attacks, each other attacking creature gets +1/+0 until end of turn.',
         tier: 'compiled',
       };
     case 'melee':
@@ -808,8 +809,8 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         id: 'ext_trig:self_attacks:melee',
         timing: 'triggered',
         trigger: 'attacks',
-        actions: [{ type: 'pump_until_eot', power: 1, toughness: 1, target: 'self' }],
-        description: raw,
+        actions: [{ type: 'scripted_handler', scriptId: 'v4:melee' }],
+        description: 'Melee — Whenever this creature attacks, it gets +1/+1 until end of turn for each opponent you attacked this combat.',
         tier: 'compiled',
       };
     case 'dethrone':
@@ -818,7 +819,7 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         timing: 'triggered',
         trigger: 'attacks',
         actions: [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }],
-        description: raw,
+        description: 'Dethrone — Whenever this creature attacks the player with the most life or tied for most life, put a +1/+1 counter on it.',
         tier: 'compiled',
       };
     case 'mentor':
@@ -826,8 +827,8 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         id: 'ext_trig:self_attacks:mentor',
         timing: 'triggered',
         trigger: 'attacks',
-        actions: [{ type: 'scripted_handler', scriptId: 'v4:counters:target_creature:+1/+1:1' }],
-        description: raw,
+        actions: [{ type: 'scripted_handler', scriptId: 'v4:mentor' }],
+        description: 'Mentor — Whenever this creature attacks, put a +1/+1 counter on target attacking creature with lesser power.',
         tier: 'compiled',
       };
     case 'training':
@@ -836,7 +837,16 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         timing: 'triggered',
         trigger: 'attacks',
         actions: [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }],
-        description: raw,
+        description: 'Training — Whenever this creature attacks with another creature with greater power, put a +1/+1 counter on this creature.',
+        tier: 'compiled',
+      };
+    case 'evolve':
+      return {
+        id: 'ext_trig:v4_evolve',
+        timing: 'triggered',
+        trigger: 'etb',
+        actions: [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }],
+        description: 'Evolve — Whenever a creature you control enters, if that creature has greater power or toughness than this creature, put a +1/+1 counter on this creature.',
         tier: 'compiled',
       };
     case 'myriad':
@@ -844,8 +854,8 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         id: 'ext_trig:self_attacks:myriad',
         timing: 'triggered',
         trigger: 'attacks',
-        actions: [{ type: 'scripted_handler', scriptId: 'v4:token_copy:self:tapped' }],
-        description: raw,
+        actions: [{ type: 'scripted_handler', scriptId: 'v4:myriad' }],
+        description: "Myriad — Whenever this creature attacks, for each opponent other than defending player, you may create a token copy that's tapped and attacking that player or a planeswalker they control. Exile the tokens at end of combat.",
         tier: 'compiled',
       };
     case 'living weapon':
@@ -853,18 +863,8 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         id: 'ext_trig:self_etb:living_weapon',
         timing: 'triggered',
         trigger: 'etb',
-        actions: [
-          {
-            type: 'create_token',
-            count: 1,
-            name: 'Phyrexian Germ',
-            power: 0,
-            toughness: 0,
-            colors: ['B'],
-            typeLine: 'Token Creature — Phyrexian Germ',
-          },
-        ],
-        description: raw,
+        actions: [{ type: 'scripted_handler', scriptId: 'v4:living_weapon' }],
+        description: 'Living weapon — When this Equipment enters, create a 0/0 black Phyrexian Germ creature token, then attach this to it.',
         tier: 'compiled',
       };
     case 'for mirrodin!':
@@ -873,18 +873,8 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         id: 'ext_trig:self_etb:for_mirrodin',
         timing: 'triggered',
         trigger: 'etb',
-        actions: [
-          {
-            type: 'create_token',
-            count: 1,
-            name: 'Rebel',
-            power: 2,
-            toughness: 2,
-            colors: ['R'],
-            typeLine: 'Token Creature — Rebel',
-          },
-        ],
-        description: raw,
+        actions: [{ type: 'scripted_handler', scriptId: 'v4:for_mirrodin' }],
+        description: 'For Mirrodin! — When this Equipment enters, create a 2/2 red Rebel creature token, then attach this to it.',
         tier: 'compiled',
       };
     case 'job select':
@@ -892,21 +882,12 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         id: 'ext_trig:self_etb:job_select',
         timing: 'triggered',
         trigger: 'etb',
-        actions: [
-          {
-            type: 'create_token',
-            count: 1,
-            name: 'Hero',
-            power: 1,
-            toughness: 1,
-            colors: [],
-            typeLine: 'Token Creature — Hero',
-          },
-        ],
-        description: raw,
+        actions: [{ type: 'scripted_handler', scriptId: 'v4:job_select' }],
+        description: 'Job select — When this Equipment enters, create a 1/1 colorless Hero creature token, then attach this to it.',
         tier: 'compiled',
       };
     default:
+      void raw;
       return null;
   }
 }
@@ -1091,7 +1072,7 @@ function parseSingleV4KeywordItem(
           timing: 'triggered',
           trigger: 'attacks',
           actions: [{ type: 'scripted_handler', scriptId: `v4:sac:target_opponent:permanent:${n}` }],
-          description: cleaned,
+          description: `Annihilator ${n} — Whenever this creature attacks, defending player sacrifices ${n} permanent${n === 1 ? '' : 's'} of their choice.`,
           tier: 'compiled',
         },
       ],
@@ -1109,8 +1090,32 @@ function parseSingleV4KeywordItem(
           id: `ext_trig:self_etb:${kw}_${n}`,
           timing: 'triggered',
           trigger: 'etb',
-          actions: [{ type: 'add_counters', counterType: '+1/+1', amount: n, target: 'self' }],
-          description: cleaned,
+          actions:
+            kw === 'backup'
+              ? [{ type: 'scripted_handler', scriptId: `v4:backup:${n}` }]
+              : [{ type: 'add_counters', counterType: '+1/+1', amount: n, target: 'self' }],
+          description:
+            kw === 'backup'
+              ? `Backup ${n} — When this creature enters, put ${n} +1/+1 counter${n === 1 ? '' : 's'} on target creature.`
+              : cleaned,
+          tier: 'compiled',
+        },
+      ],
+    };
+  }
+
+  const hideawayMatch = cleaned.match(/^hideaway\s+(\d+)$/i);
+  if (hideawayMatch) {
+    const n = parseInt(hideawayMatch[1], 10);
+    return {
+      recognized: true,
+      effects: [
+        {
+          id: `ext_trig:self_etb:hideaway_${n}`,
+          timing: 'triggered',
+          trigger: 'etb',
+          actions: [{ type: 'scripted_handler', scriptId: `v4:hideaway:${n}` }],
+          description: `Hideaway ${n} — When this permanent enters, look at the top ${n} cards of your library, exile one face down, then put the rest on the bottom in a random order.`,
           tier: 'compiled',
         },
       ],
@@ -1127,19 +1132,8 @@ function parseSingleV4KeywordItem(
           id: `ext_trig:self_attacks:mobilize_${n}`,
           timing: 'triggered',
           trigger: 'attacks',
-          actions: [
-            {
-              type: 'create_token',
-              count: n,
-              name: 'Warrior',
-              power: 1,
-              toughness: 1,
-              colors: ['R'],
-              typeLine: 'Token Creature — Warrior',
-              tapped: true,
-            },
-          ],
-          description: cleaned,
+          actions: [{ type: 'scripted_handler', scriptId: `v4:mobilize:${n}` }],
+          description: `Mobilize ${n} — Whenever this creature attacks, create ${n} tapped and attacking 1/1 red Warrior creature token${n === 1 ? '' : 's'}. Sacrifice them at the beginning of the next end step.`,
           tier: 'compiled',
         },
       ],
@@ -1149,7 +1143,6 @@ function parseSingleV4KeywordItem(
   const firebendingMatch = cleaned.match(/^firebending\s+(\d+|x)$/i);
   if (firebendingMatch) {
     const rawAmt = firebendingMatch[1].toLowerCase();
-    const n = rawAmt === 'x' ? 0 : parseInt(rawAmt, 10);
     return {
       recognized: true,
       effects: [
@@ -1157,11 +1150,8 @@ function parseSingleV4KeywordItem(
           id: `ext_trig:self_attacks:firebending_${rawAmt}`,
           timing: 'triggered',
           trigger: 'attacks',
-          actions:
-            rawAmt === 'x'
-              ? [{ type: 'scripted_handler', scriptId: 'v4:mana_scaled:R:self_power' }]
-              : [{ type: 'add_mana', colors: ['R'], amount: n }],
-          description: cleaned,
+          actions: [{ type: 'scripted_handler', scriptId: `v4:firebending:${rawAmt}` }],
+          description: `Firebending ${rawAmt.toUpperCase()} — Whenever this creature attacks, add ${rawAmt === 'x' ? 'X' : rawAmt} {R}. This mana lasts until end of combat.`,
           tier: 'compiled',
         },
       ],
@@ -1532,11 +1522,12 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     };
   }
 
-  // 3. Modern Self-ETB / Transform / Leaves / Enters-or-attacks / Enters-untapped
+  // 3. Modern Self-ETB / Enters-or-attacks / Enters-untapped
+  // NOTE: Pure "When this permanent transforms into <X>" (without "enters") is NOT an ETB trigger!
   if (
-    (lower.includes('enter') || lower.includes('transform')) &&
+    lower.includes('enter') &&
     new RegExp(
-      `^when(?:ever)?\\s+${selfPat}\\s+(?:enters(?:\\s+the\\s+battlefield)?(?:\\s+untapped|\\s+tapped)?|enters(?:\\s+the\\s+battlefield)?\\s+or\\s+(?:attacks|dies|leaves\\s+the\\s+battlefield|transforms\\s+into\\s+.+?|is\\s+put\\s+into\\s+a\\s+graveyard\\s+from\\s+the\\s+battlefield)|transforms\\s+into\\s+.+?)$`,
+      `^when(?:ever)?\\s+${selfPat}\\s+(?:enters(?:\\s+the\\s+battlefield)?(?:\\s+untapped|\\s+tapped)?|enters(?:\\s+the\\s+battlefield)?\\s+or\\s+(?:attacks|dies|leaves\\s+the\\s+battlefield|transforms\\s+into\\s+.+?|is\\s+put\\s+into\\s+a\\s+graveyard\\s+from\\s+the\\s+battlefield))$`,
       'i'
     ).test(working)
   ) {
@@ -1565,12 +1556,17 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     if (/^whenever\s+(?:a|an|one\s+or\s+more)\s+(?:creature\s+)?tokens?\s+(?:you\s+control\s+enters?|enters?(?:\s+the\s+battlefield)?\s+under\s+your\s+control)$/i.test(lower)) {
       return { kind: 'v4_token_etb', baseTrigger: 'etb', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
     }
-    if (/^whenever\s+(?:a|an|another|one\s+or\s+more)\s+(?:other\s+)?(?:nontoken\s+)?(?:permanent|nonland\s+permanent|legendary\s+(?:creature|permanent)|historic\s+permanent|equipment|aura|land|artifact\s+creature|enchantment\s+creature)s?\s+(?:you\s+control\s+enters?|enters?(?:\s+the\s+battlefield)?\s+under\s+your\s+control)$/i.test(lower)) {
+    if (
+      new RegExp(
+        `^whenever\\s+(?:${selfPat}\\s+or\\s+another|a|an|another|one\\s+or\\s+more)\\s+(?:other\\s+)?(?:nontoken\\s+)?(?:permanent|nonland\\s+permanent|legendary\\s+(?:creature|permanent)|historic\\s+permanent|equipment|aura|land|artifact\\s+creature|enchantment\\s+creature|artifact|enchantment)s?\\s+(?:(?:you\\s+control|your\\s+team\\s+controls)\\s+enters?|enters?(?:\\s+the\\s+battlefield)?\\s+under\\s+your\\s+control)$`,
+        'i'
+      ).test(working)
+    ) {
       return {
         kind: 'v4_own_typed_etb',
         baseTrigger: 'etb',
         actorScope: 'you',
-        excludeSelf: /\banother\b|\bother\b/i.test(lower),
+        excludeSelf: /^whenever\s+(?:another|other)\b/i.test(lower),
         nontokenOnly: /\bnontoken\b/i.test(lower),
         subjectFilter: slugify(lower),
         conditionSlug,
@@ -1645,7 +1641,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     // Tribal ETB (supports multi-tribe "Elf or Faerie", strictly case-sensitive capitalized tribes!):
     const tribeEtb = working.match(
       new RegExp(
-        `^when(?:ever)?\\s+(?:${selfPat}\\s+or\\s+another|another|a|an|one\\s+or\\s+more)\\s+(?:nontoken\\s+)?([A-Za-z]+(?:(?:,\\s*or\\s+|\\s+or\\s+|,\\s*)[A-Za-z]+)*)\\s+(?:creatures?\\s+)?(?:you\\s+control\\s+enters?|enters?(?:\\s+the\\s+battlefield)?(?:\\s+under\\s+your\\s+control)?)$`,
+        `^when(?:ever)?\\s+(?:${selfPat}\\s+or\\s+another|another|a|an|one\\s+or\\s+more)\\s+(?:nontoken\\s+)?([A-Za-z]+(?:(?:,\\s*or\\s+|\\s+or\\s+|,\\s*)[A-Za-z]+)*)\\s+(?:creatures?\\s+)?(?:(?:you\\s+control|your\\s+team\\s+controls)\\s+enters?|enters?(?:\\s+the\\s+battlefield)?(?:\\s+under\\s+your\\s+control)?)$`,
         'i'
       )
     );
@@ -1656,7 +1652,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
         return {
           kind: `v4_tribe_etb_${tribeKey}`,
           baseTrigger: 'etb',
-          actorScope: /you\s+control|under\s+your\s+control/i.test(lower) ? 'you' : 'any',
+          actorScope: /you\s+control|your\s+team\s+controls|under\s+your\s+control/i.test(lower) ? 'you' : 'any',
           subjectFilter: tribeKey,
           excludeSelf: /^whenever\s+another\b/i.test(lower),
           nontokenOnly: /\bnontoken\b/i.test(lower),
@@ -2326,12 +2322,13 @@ export function parseV4StaticLine(
     };
   }
 
-  // 4. Generic Spell Cost Reduction ("Noncreature spells you cast cost {1} less to cast.", "Aura and Equipment spells you cast cost {1} less to cast.", "Dragon spells you cast cost {1} less to cast.", "Green creature spells you cast cost {1} less to cast.", "This spell costs {X} less to cast, where X is ...")
-  const multiCatCostRed = cleaned.match(
+  // 4. Generic Spell Cost Reduction (strip optional ability/flavor word like "Locus of Slaanesh — ")
+  const costCleaned = cleaned.replace(/^[A-Z][A-Za-z0-9'\s,-]{1,36}\s+[—–]\s+/, '').trim();
+  const multiCatCostRed = costCleaned.match(
     /^(?:aura\s+and\s+equipment|artifact\s+and\s+enchantment|instant\s+and\s+sorcery|creature\s+and\s+enchantment)\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast\.?$/i
   );
   if (multiCatCostRed) {
-    const low = cleaned.toLowerCase();
+    const low = costCleaned.toLowerCase();
     const cat = low.startsWith('aura')
       ? 'aura'
       : low.startsWith('instant')
@@ -2341,6 +2338,46 @@ export function parseV4StaticLine(
       id: `v4_static_${++effectIdxRef.n}`,
       timing: 'static',
       actions: [{ type: 'scripted_handler', scriptId: `v4:static:cost_reduce:${cat}:${multiCatCostRed[1]}` }],
+      description: cleaned,
+      tier: 'compiled',
+    };
+  }
+
+  // First-spell-each-turn cost reduction (e.g. Melek, Reforged Researcher: "The first instant or sorcery spell you cast each turn costs {3} less to cast.")
+  const firstSpellCostRed = costCleaned.match(
+    /^the\s+first\s+(?:(instant\s+or\s+sorcery|noncreature|creature|artifact|enchantment|legendary|historic|[A-Z][a-z]+)\s+)?spell\s+you\s+cast\s+each\s+turn\s+costs\s+\{(\d+)\}\s+less\s+to\s+cast\.?$/i
+  );
+  if (firstSpellCostRed) {
+    const rawCat = (firstSpellCostRed[1] ?? 'any').toLowerCase().trim();
+    const cat =
+      rawCat === 'instant or sorcery'
+        ? 'instant_sorcery'
+        : rawCat === 'any'
+          ? 'any'
+          : singularizeTribe(rawCat);
+    return {
+      id: `v4_static_${++effectIdxRef.n}`,
+      timing: 'static',
+      actions: [{ type: 'scripted_handler', scriptId: `v4:static:cost_reduce:first_${cat}:${firstSpellCostRed[2]}` }],
+      description: cleaned,
+      tier: 'compiled',
+    };
+  }
+
+  // Dual-tribe cost reduction (e.g. Gagh Slinger: "Klingon spells and Warrior spells you cast cost {1} less to cast.")
+  const dualTribeCostRed = costCleaned.match(
+    /^([A-Z][a-z]+)\s+spells\s+and\s+([A-Z][a-z]+)\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast\.?$/i
+  );
+  if (dualTribeCostRed) {
+    const c1 = singularizeTribe(dualTribeCostRed[1].toLowerCase());
+    const c2 = singularizeTribe(dualTribeCostRed[2].toLowerCase());
+    return {
+      id: `v4_static_${++effectIdxRef.n}`,
+      timing: 'static',
+      actions: [
+        { type: 'scripted_handler', scriptId: `v4:static:cost_reduce:${c1}:${dualTribeCostRed[3]}` },
+        { type: 'scripted_handler', scriptId: `v4:static:cost_reduce:${c2}:${dualTribeCostRed[3]}` },
+      ],
       description: cleaned,
       tier: 'compiled',
     };
@@ -2357,7 +2394,7 @@ export function parseV4StaticLine(
     };
   }
 
-  const costRedSimple = cleaned.match(
+  const costRedSimple = costCleaned.match(
     /^(noncreature|legendary|equipment|aura|commander|multicolored|instant|sorcery|creature|artifact|enchantment|historic|white|blue|black|red|green|colorless|[A-Z][a-z]+(?:\s+creature)?)\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast\.?$/i
   );
   if (costRedSimple) {
@@ -2438,12 +2475,18 @@ export function parseV4StaticLine(
       )
     : null;
   if (starStarMatch) {
-    const metric = normalizeV4Metric(starStarMatch[2], card);
+    const rawStarExpr = starStarMatch[2].trim();
+    const isTwiceStar = /^twice\s+/i.test(rawStarExpr);
+    const strippedStarExpr = isTwiceStar ? rawStarExpr.replace(/^twice\s+/i, '').trim() : rawStarExpr;
+    const metric = normalizeV4Metric(strippedStarExpr, card);
     if (metric) {
+      const mult = isTwiceStar ? 2 : 1;
       const mod = /power\s+is/i.test(starStarMatch[1])
-        ? ':+1/+0'
+        ? `:+${mult}/+0`
         : /toughness\s+is/i.test(starStarMatch[1])
-        ? ':+0/+1'
+        ? `:+0/+${mult}`
+        : isTwiceStar
+        ? ':+2/+2'
         : '';
       return {
         id: `v4_static_${++effectIdxRef.n}`,
@@ -2472,7 +2515,11 @@ export function parseV4StaticLine(
       : rawSubj.startsWith('creatures')
       ? 'own_creatures'
       : 'self';
-    const metric = normalizeV4Metric(forEachPtMatch[3], card);
+    const metricRaw = forEachPtMatch[3].replace(/\s+and\s+(?:has|have)\s+.+$/i, '').trim();
+    const metric =
+      (scope === 'equipped' || scope === 'enchanted') && /^counters?\s+on\s+it$/i.test(metricRaw)
+        ? 'target_counters'
+        : normalizeV4Metric(metricRaw, card);
     if (metric) {
       return {
         id: `v4_static_${++effectIdxRef.n}`,
@@ -2795,8 +2842,8 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   // Strip leading sequencing connector
   text = text.replace(/^(?:and\s+then|then)\s+/i, '').trim();
 
-  // Paired optional cost ("You may <cost>. If you do, <effect>") — strictly reject Otherwise / If you don't
-  const pairedOpt = text.match(/^you\s+may\s+([^.]+)\.\s*if\s+you\s+do,\s*([^.]+)$/i);
+  // Paired optional cost ("You may <cost>. If/When you do, <effect>") — strictly reject Otherwise / If you don't
+  const pairedOpt = text.match(/^you\s+may\s+([^.]+)\.\s*(?:if|when)\s+you\s+do,\s*([^.]+)$/i);
   if (pairedOpt && !/\b(?:otherwise|if\s+you\s+don't)\b/i.test(text)) {
     const inner = parseV4EffectClause(pairedOpt[2], card);
     if (inner.length > 0 && !inner.some((a) => a.type === 'manual_fallback')) {
@@ -3275,7 +3322,21 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
     return [{ type: 'scripted_handler', scriptId: `v4:reanimate:${rawType}:any:${tapped}:battlefield` }];
   }
 
-  const retFromGy = optSelf.match(
+  const retSelfTrimmed = optSelf.replace(/^(?:when|if)\s+you\s+do,\s*/i, '').trim();
+  const retFromGyPowerOrMv = retSelfTrimmed.match(
+    /^return\s+(any\s+number\s+of\s+(?:other\s+)?|target\s+)(creature|artifact|enchantment|permanent)\s+cards?\s+with\s+(total\s+power|power|mana\s+value)\s+(?:x\s+or\s+less|less\s+than\s+or\s+equal\s+to\s+(?:this\s+creature's|its|[a-z' ,-]+'s)\s+power)\s+from\s+your\s+graveyard\s+to\s+the\s+battlefield(?:\s+(tapped))?(?:,\s*where\s+x\s+is\s+.+)?$/i
+  );
+  if (retFromGyPowerOrMv) {
+    const isMulti = /^any\s+number/i.test(retFromGyPowerOrMv[1]);
+    const filter = retFromGyPowerOrMv[2].toLowerCase();
+    const metricKind = /power/i.test(retFromGyPowerOrMv[3])
+      ? isMulti ? 'total_power_lte_x' : 'power_lte_x'
+      : 'mv_lte_x';
+    const tapped = Boolean(retFromGyPowerOrMv[4]) ? 'tapped' : 'untapped';
+    return [{ type: 'scripted_handler', scriptId: `v4:reanimate:${filter}:${metricKind}:${tapped}:battlefield` }];
+  }
+
+  const retFromGy = retSelfTrimmed.match(
     /^return\s+(?:a|an|target|all|up\s+to\s+\w+\s+target)\s+(creature|artifact|enchantment|land|permanent|instant\s+or\s+sorcery|instant|sorcery|historic|creature\s+or\s+land)\s+cards?(?:\s+with\s+mana\s+value\s+(\d+|x)\s+or\s+less)?\s+from\s+your\s+graveyard\s+(?:to\s+your\s+hand|to\s+the\s+battlefield(?:\s+tapped)?|on\s+top\s+of\s+your\s+library)$/i
   );
   if (retFromGy) {
@@ -3286,8 +3347,8 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
       ? 'creature'
       : rawFilter;
     const maxMv = retFromGy[2]?.toLowerCase() ?? 'any';
-    const dest = /battlefield/i.test(optSelf) ? 'battlefield' : /top/i.test(optSelf) ? 'top' : 'hand';
-    const tapped = /\btapped\b/i.test(optSelf) ? 'tapped' : 'untapped';
+    const dest = /battlefield/i.test(retSelfTrimmed) ? 'battlefield' : /top/i.test(retSelfTrimmed) ? 'top' : 'hand';
+    const tapped = /\btapped\b/i.test(retSelfTrimmed) ? 'tapped' : 'untapped';
     return [{ type: 'scripted_handler', scriptId: `v4:reanimate:${filter}:${maxMv}:${tapped}:${dest}` }];
   }
 
@@ -3299,23 +3360,37 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   // 7. Named / Legendary / Artifact Tokens & Named Creature Tokens
   // -------------------------------------------------------------------------
   const namedTokenMatch = optSelf.match(
-    /^create\s+(a|an|\w+|\d+)\s+(tapped\s+)?(?:legendary\s+)?(\d+)\/(\d+)\s+([a-z\s-]+?)\s+(?:(artifact|enchantment)\s+)?creature\s+tokens?\s+named\s+([A-Za-z0-9'\s,~-]+?)(?:\s+with\s+([^.]+))?$/i
+    /^create\s+(a|an|\w+|\d+)\s+(tapped\s+)?(?:legendary\s+)?(\d+)\/(\d+)\s+([a-z\s-]+?)\s+(?:(artifact|enchantment)\s+)?creature\s+tokens?(?:\s+with\s+([a-z,\s]+?))?\s+named\s+([A-Za-z0-9'\s~-]+?)(?:\s+with\s+([^.,]+))?(?:,\s*where\s+x\s+is\s+([^.]+))?(?:\s+that(?:'s|\s+are)\s+tapped(?:\s+and\s+attacking)?)?$/i
   );
   if (namedTokenMatch) {
-    const count = parseFixedAmount(namedTokenMatch[1]) ?? 1;
-    const tapped = Boolean(namedTokenMatch[2]);
+    const rawCountTok = namedTokenMatch[1].toLowerCase();
+    const whereXRaw = namedTokenMatch[10]?.trim();
+    const countMetric =
+      rawCountTok === 'x'
+        ? (whereXRaw ? (normalizeV4Metric(whereXRaw, card) ?? 'x') : 'x')
+        : String(parseFixedAmount(namedTokenMatch[1]) ?? 1);
+    const tapped = Boolean(namedTokenMatch[2]) || /\btapped\b/i.test(optSelf);
     const pt = `${namedTokenMatch[3]}/${namedTokenMatch[4]}`;
-    const cols = parseColorsFromWords(namedTokenMatch[5]).join('') || 'C';
-    const tokName = slugify(namedTokenMatch[7]);
+    const descWords = namedTokenMatch[5].trim();
+    const cols = parseColorsFromWords(descWords).join('') || 'C';
+    const subWords = descWords
+      .split(/\s+/)
+      .filter((w) => !/^(?:white|blue|black|red|green|colorless|and)$/i.test(w));
+    const subSlug = slugify(subWords.join(' ') || namedTokenMatch[8]);
+    const displayNameSlug = slugify(namedTokenMatch[8].trim());
+    const isArtifactTok = (namedTokenMatch[6] ?? '').toLowerCase() === 'artifact';
     let kwPart = '';
-    if (namedTokenMatch[8]) {
-      const kws = parseStaticKeywordListV4(namedTokenMatch[8]);
+    const rawKwStr = namedTokenMatch[7] ?? namedTokenMatch[9];
+    if (rawKwStr) {
+      const kws = parseStaticKeywordListV4(rawKwStr);
       if (kws) kwPart = `:${kws.join('+')}`;
     }
+    const namedPart = displayNameSlug && displayNameSlug !== subSlug ? `:named=${displayNameSlug}` : '';
+    const artPart = isArtifactTok ? ':artifact' : '';
     return [
       {
         type: 'scripted_handler',
-        scriptId: `v4:tokens:${tokName}:${pt}:${cols}:${count}${kwPart}${tapped ? ':tapped' : ''}`,
+        scriptId: `v4:tokens:${subSlug}:${pt}:${cols}:${countMetric}${kwPart}${tapped ? ':tapped' : ''}${artPart}${namedPart}`,
       },
     ];
   }

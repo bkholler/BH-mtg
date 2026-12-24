@@ -106,6 +106,13 @@ export interface ZoneTriggerHooks {
     events: string[],
     previousActiveFaceIndex?: number
   ) => void;
+  /** Hook fired when a card leaves a player's graveyard for another zone (e.g. Insidious Roots, Teval's Judgment). */
+  onLeftGraveyard?: (
+    state: GameState,
+    instanceId: string,
+    ownerId: string,
+    events: string[]
+  ) => void;
   /** Hook fired when a permanent returns to the battlefield via internal zone cleanup (e.g. Sheltered by Ghosts LTB). */
   onEnteredBattlefield?: (
     state: GameState,
@@ -1871,6 +1878,14 @@ export function moveCardToZone(
       previousControllerId,
       options.events ?? [],
       previousActiveFaceIndex
+    );
+  }
+  if (fromZone === 'graveyard' && finalZone !== 'graveyard' && !options.isManualOverride) {
+    zoneTriggerHooks?.onLeftGraveyard?.(
+      state,
+      instanceId,
+      card.ownerId,
+      options.events ?? []
     );
   }
   if (diedFromBattlefield) {

@@ -1707,6 +1707,7 @@ export function createTokenCardInstance(params: {
   colors: ManaColor[];
   typeLine?: string;
   keywords?: string[];
+  oracleText?: string;
   tapped?: boolean;
   turnNumber: number;
 }): CardInstance {
@@ -1720,9 +1721,11 @@ export function createTokenCardInstance(params: {
     cmc: 0,
     typeLine,
     oracleText:
-      params.name.toLowerCase() === 'treasure'
-        ? '{T}, Sacrifice this artifact: Add one mana of any color.'
-        : (params.keywords ?? []).join(', '),
+      params.oracleText !== undefined
+        ? params.oracleText
+        : params.name.toLowerCase() === 'treasure'
+          ? '{T}, Sacrifice this artifact: Add one mana of any color.'
+          : (params.keywords ?? []).join(', '),
     colors: [...params.colors],
     colorIdentity: [...params.colors],
     keywords: [...(params.keywords ?? [])],

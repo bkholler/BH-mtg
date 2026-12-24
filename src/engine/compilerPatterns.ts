@@ -273,6 +273,11 @@ const EXACT_UNPARAMETERIZED_KEYWORDS = [
   'Shadow',
   'Horsemanship',
   'Flanking',
+  'Plainswalk',
+  'Islandwalk',
+  'Swampwalk',
+  'Mountainwalk',
+  'Forestwalk',
   'Decayed',
   'Undying',
   'Persist',
@@ -1260,13 +1265,13 @@ function splitIntoClauses(rawText: string): string[] {
     if (
       /^you\s+may\s+/i.test(cur) &&
       next &&
-      /^(?:if\s+you\s+do|if\s+you\s+don't|otherwise)\b/i.test(next)
+      /^(?:if\s+you\s+do|when\s+you\s+do|if\s+you\s+don't|otherwise)\b/i.test(next)
     ) {
       let grouped = `${cur}. ${next}`;
       i++;
       while (
         rawSentences[i + 1] &&
-        /^(?:if\s+you\s+do|if\s+you\s+don't|otherwise)\b/i.test(rawSentences[i + 1])
+        /^(?:if\s+you\s+do|when\s+you\s+do|if\s+you\s+don't|otherwise)\b/i.test(rawSentences[i + 1])
       ) {
         i++;
         grouped = `${grouped}. ${rawSentences[i]}`;
@@ -1280,7 +1285,7 @@ function splitIntoClauses(rawText: string): string[] {
   const result: string[] = [];
   for (const sentence of sentences) {
     // Keep paired optional-cost blocks intact (handled as a single unit in parseSingleEffectClause)
-    if (/^you\s+may\s+[^.]+\.\s*(?:if\s+you\s+do|if\s+you\s+don't|otherwise)\b/i.test(sentence)) {
+    if (/^you\s+may\s+[^.]+\.\s*(?:if\s+you\s+do|when\s+you\s+do|if\s+you\s+don't|otherwise)\b/i.test(sentence)) {
       result.push(restore(sentence));
       continue;
     }
@@ -1328,6 +1333,16 @@ function splitIntoClauses(rawText: string): string[] {
         : part.split(AND_SPLIT_REGEX).map((p) => p.trim()).filter(Boolean);
 
       for (const sp of subParts) {
+        // Split Oxford-comma 2-clause drain prefixes ("each opponent loses 1 life, you gain 1 life[, and you draw a card]")
+        const commaDrainMatch = sp.match(
+          /^((?:each\s+opponent|target\s+opponent|each\s+other\s+player)\s+loses?\s+.+?\s+life),\s*(you\s+gain\s+.+?\s+life)$/i
+        );
+        if (commaDrainMatch) {
+          result.push(restore(commaDrainMatch[1].trim()));
+          result.push(restore(commaDrainMatch[2].trim()));
+          partIndex++;
+          continue;
+        }
         let finalClause = sp;
         if (
           partIndex > 0 &&
@@ -1406,10 +1421,10 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     return [];
   }
 
-  // A1. Paired optional cost: "You may <cost>. If you do, <effect>" (strictly rejecting trailing "Otherwise..." branches)
-  const pairedOptionalBlock = /^you\s+may\s+[^.]+\.\s*(?:if\s+you\s+do|if\s+you\s+don't|otherwise)\b/i.test(text);
+  // A1. Paired optional cost: "You may <cost>. If/When you do, <effect>" (strictly rejecting trailing "Otherwise..." branches)
+  const pairedOptionalBlock = /^you\s+may\s+[^.]+\.\s*(?:if\s+you\s+do|when\s+you\s+do|if\s+you\s+don't|otherwise)\b/i.test(text);
   if (pairedOptionalBlock) {
-    const optCostMatch = text.match(/^you\s+may\s+([^.]+)\.\s*if\s+you\s+do,\s*([^.]+)$/i);
+    const optCostMatch = text.match(/^you\s+may\s+([^.]+)\.\s*(?:if|when)\s+you\s+do,\s*([^.]+)$/i);
     if (optCostMatch && !/\b(?:otherwise|if\s+you\s+don't)\b/i.test(text)) {
       const costSlug = slugify(optCostMatch[1]);
       const effActions = parseExtendedEffectClause(optCostMatch[2], card);
@@ -1849,9 +1864,55 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
       }
     }
 
-    const dmgMatch = text.match(
+    // Compound board+opponent sweep damage ("deals N/X damage to each opponent and [N damage to] each creature [and planeswalker] they/your opponents control")
+    // e.g. Goblin Chainwhirler, Dagger Caster, Impending Flux, Soul Immolation
+    const dmgTextNoThen = text
+      .replace(/^[A-Za-z][A-Za-z\s'-]{1,24}\s+[—–]\s+/, '')
+      .replace(/^then\s+/i, '')
+      .trim();
+    const compoundOppSweepMatch = dmgTextNoThen.match(
       new RegExp(
-        `^(?:${selfSourcePattern}\\s+)?deals?\\s+(twice\\s+x|x\\s+plus\\s+\\w+|x\\s+minus\\s+\\w+|that\\s+much|\\w+|\\d+)\\s+damage\\s+to\\s+(.+?)(?:\\s+(for\\s+each\\s+.+))?$`,
+        `^(?:${selfSourcePattern}\\s+)?deals?\\s+(twice\\s+x|x\\s+plus\\s+\\w+|x\\s+minus\\s+\\w+|that\\s+much|\\w+|\\d+)\\s+damage\\s+to\\s+each\\s+opponent\\s+and\\s+(?:(?:\\w+|\\d+)\\s+damage\\s+to\\s+)?each\\s+creature(?:\\s+and\\s+planeswalker)?\\s+(?:they|your\\s+opponents)\\s+control(?:,\\s*where\\s+x\\s+is\\s+.+)?$`,
+        'i'
+      )
+    );
+    if (compoundOppSweepMatch) {
+      const rawAmt = compoundOppSweepMatch[1];
+      const amt = parseFixedAmount(rawAmt);
+      if (amt !== null) {
+        return [
+          { type: 'deal_damage', amount: amt, target: 'each_opponent' },
+          { type: 'scripted_handler', scriptId: `deal_damage:opp_creatures:${amt}` },
+        ];
+      }
+      const formula = dynAmount?.formula ?? slugify(rawAmt);
+      return [
+        { type: 'scripted_handler', scriptId: `dynamic:deal_damage:each_opponent:${formula}` },
+        { type: 'scripted_handler', scriptId: `dynamic:deal_damage:opp_creatures:${formula}` },
+      ];
+    }
+
+    // Compound opponent + up-to-one-creature damage (Burning Sun's Avatar: "deals 3 damage to target opponent or planeswalker and 3 damage to up to one target creature")
+    const compoundOppAndCreaMatch = dmgTextNoThen.match(
+      new RegExp(
+        `^(?:${selfSourcePattern}\\s+)?deals?\\s+(\\w+|\\d+)\\s+damage\\s+to\\s+target\\s+opponent(?:\\s+or\\s+planeswalker)?\\s+and\\s+(\\w+|\\d+)\\s+damage\\s+to\\s+(?:up\\s+to\\s+one\\s+)?target\\s+creature$`,
+        'i'
+      )
+    );
+    if (compoundOppAndCreaMatch) {
+      const amt1 = parseFixedAmount(compoundOppAndCreaMatch[1]);
+      const amt2 = parseFixedAmount(compoundOppAndCreaMatch[2]);
+      if (amt1 !== null && amt2 !== null) {
+        return [
+          { type: 'scripted_handler', scriptId: `deal_damage:target_opponent:${amt1}` },
+          { type: 'deal_damage', amount: amt2, target: 'creature' },
+        ];
+      }
+    }
+
+    const dmgMatch = dmgTextNoThen.match(
+      new RegExp(
+        `^(?:${selfSourcePattern}\\s+)?deals?\\s+(twice\\s+x|x\\s+plus\\s+\\w+|x\\s+minus\\s+\\w+|that\\s+much|\\w+|\\d+)\\s+damage\\s+to\\s+(.+?)(?:\\s+(for\\s+each\\s+.+)|,\\s*(where\\s+x\\s+is\\s+.+))?$`,
         'i'
       )
     );
@@ -1860,7 +1921,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
       const rawTarget = dmgMatch[2].trim();
       const tgt = normalizeDamageTarget(rawTarget);
       if (tgt) {
-        if (dynAmount || dmgMatch[3]) {
+        if (dynAmount || dmgMatch[3] || dmgMatch[4]) {
           return [{ type: 'scripted_handler', scriptId: `dynamic:deal_damage:${tgt.id}:${dynAmount?.formula ?? slugify(rawAmt)}` }];
         }
         const amt = parseFixedAmount(rawAmt);
@@ -3617,7 +3678,43 @@ function parseKeywordAbilityLine(line: string): { effects: CompiledCardEffect[];
     };
   }
 
-  const paramKwMatch = cleaned.match(/^(fabricate|annihilator|modular|backup|ravenous|dredge|bushido|rampage|renown|tribute)\s+(\d+)$/i);
+  const backupKwMatch = cleaned.match(/^backup\s+(\d+)$/i);
+  if (backupKwMatch) {
+    const n = parseInt(backupKwMatch[1], 10);
+    return {
+      recognized: true,
+      effects: [
+        {
+          id: `ext_trig:self_etb:backup_${n}`,
+          timing: 'triggered',
+          trigger: 'etb',
+          actions: [{ type: 'scripted_handler', scriptId: `v4:backup:${n}` }],
+          description: `Backup ${n} — When this creature enters, put ${n} +1/+1 counter${n === 1 ? '' : 's'} on target creature.`,
+          tier: 'compiled',
+        },
+      ],
+    };
+  }
+
+  const annihilatorKwMatch = cleaned.match(/^annihilator\s+(\d+)$/i);
+  if (annihilatorKwMatch) {
+    const n = parseInt(annihilatorKwMatch[1], 10);
+    return {
+      recognized: true,
+      effects: [
+        {
+          id: `ext_trig:self_attacks:annihilator_${n}`,
+          timing: 'triggered',
+          trigger: 'attacks',
+          actions: [{ type: 'scripted_handler', scriptId: `v4:sac:target_opponent:permanent:${n}` }],
+          description: `Annihilator ${n} — Whenever this creature attacks, defending player sacrifices ${n} permanent${n === 1 ? '' : 's'} of their choice.`,
+          tier: 'compiled',
+        },
+      ],
+    };
+  }
+
+  const paramKwMatch = cleaned.match(/^(fabricate|modular|ravenous|dredge|bushido|rampage|renown|tribute)\s+(\d+)$/i);
   if (paramKwMatch) {
     return {
       recognized: true,
@@ -3687,7 +3784,7 @@ function parseKeywordAbilityLine(line: string): { effects: CompiledCardEffect[];
         timing: 'triggered',
         trigger: 'cast_spell',
         actions: [{ type: 'pump_until_eot', power: 1, toughness: 1, target: 'self' }],
-        description: 'Prowess (Whenever you cast a noncreature spell, this creature gets +1/+1 until end of turn.)',
+        description: 'Prowess — Whenever you cast a noncreature spell, this creature gets +1/+1 until end of turn.',
         tier: 'compiled',
       });
     } else if (lower === 'exalted') {
@@ -3705,7 +3802,7 @@ function parseKeywordAbilityLine(line: string): { effects: CompiledCardEffect[];
         timing: 'triggered',
         trigger: 'cast_spell',
         actions: [{ type: 'scripted_handler', scriptId: 'extort' }],
-        description: 'Extort',
+        description: 'Extort — Whenever you cast a spell, you may pay {W/B}. If you do, each opponent loses 1 life and you gain that much life.',
         tier: 'compiled',
       });
     } else if (lower === 'cascade') {

@@ -137,12 +137,15 @@ const WUBRG: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G'];
  */
 export const IMPLEMENTED_STATIC_ENGINE_IDS: ReadonlySet<string> = new Set<string>([
   'static_engine:artifact_power_bonus',
+  'static_engine:backup',
   'static_engine:blackblade_lands',
+  'static_engine:conditional_etb_land',
   'static_engine:creature_count_power',
   'static_engine:equipped_unblockable',
   'static_engine:faeburrow_pt',
   'static_engine:hand_size_pt',
   'static_engine:life_30_buff',
+  'static_engine:modular',
   'static_engine:teysa_tokens',
   'static_engine:urborg_swamps',
   'static_engine:yavimaya_forests',
@@ -191,6 +194,7 @@ function spawnTokens(
     colors: ManaColor[];
     typeLine: string;
     keywords?: string[];
+    oracleText?: string;
     tapped?: boolean;
   },
   events: string[],
@@ -211,6 +215,7 @@ function spawnTokens(
       colors: spec.colors,
       typeLine: spec.typeLine,
       keywords: spec.keywords,
+      oracleText: spec.oracleText,
       turnNumber: state.turnNumber,
     });
     if (spec.tapped) inst.tapped = true;
@@ -2911,13 +2916,22 @@ export function executeExtendedScriptedHandler(
   }
 
   if (scriptId === 'urzas_saga_construct') {
-    let artCount = 0;
-    for (const id of state.zones.battlefield) {
-      const c = state.cards[id];
-      if (c && !isPhasedOut(c) && c.controllerId === controllerId && isArtifact(c.card)) artCount++;
-    }
-    const size = Math.max(1, artCount + 1);
-    spawnTokens(state, controllerId, { count: 1, name: 'Construct', power: size, toughness: size, colors: [], typeLine: 'Token Artifact Creature — Construct' }, events, cb);
+    // CR-accurate 0/0 Construct artifact creature token whose static ability dynamically scales +1/+1 for each artifact you control!
+    spawnTokens(
+      state,
+      controllerId,
+      {
+        count: 1,
+        name: 'Construct',
+        power: 0,
+        toughness: 0,
+        colors: [],
+        typeLine: 'Token Artifact Creature — Construct',
+        oracleText: 'This creature gets +1/+1 for each artifact you control.',
+      },
+      events,
+      cb
+    );
     return true;
   }
 

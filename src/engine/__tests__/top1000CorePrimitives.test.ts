@@ -2127,13 +2127,14 @@ describe('Pillar 6 — Reanimate Normalization, optional_do, Aura Auto-Attach, K
       'v4:static:ability:partner_friends_forever',
       'v4:static:ability:partner_survivors',
       'v4:static:ability:look_top_of_library',
+      'v4:static:ability:self_cost_reduction',
       'v4:static:cost_reduce_first:dragon:2',
     ];
     for (const slug of backedStaticSlugs) {
       expect(executeDynamicScriptedHandler(sVeh, slug, crewItem, [], cb), slug).toBe(true);
     }
     const unbackedStaticSlugs = [
-      'v4:static:ability:self_cost_reduction',
+      'v4:static:ability:put_from_hand',
       'v4:static:ability:mana_spend_restriction',
     ];
     for (const slug of unbackedStaticSlugs) {
