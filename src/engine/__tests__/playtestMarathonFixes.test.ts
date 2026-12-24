@@ -1530,7 +1530,7 @@ describe('Playtest Marathon P0/P1 Bug Fixes (All 11 Verified Clusters)', () => {
       expect(state.cards[sprawlId].attachedTo).toBe(ownPlains);
     });
 
-    it('Glasspool Mimic copies a face-down creature as a 2/2 with no keywords (CR 708.2a)', () => {
+    it('Glasspool Mimic copies a face-down creature as a 2/2 with no keywords (CR 708.2a) and clears stale clone tags across zone changes (CR 400.7)', () => {
       const glasspool = makeCard({
         name: 'Glasspool Mimic // Glasspool Shore',
         manaCost: '{2}{U}',
@@ -1545,17 +1545,40 @@ describe('Playtest Marathon P0/P1 Bug Fixes (All 11 Verified Clusters)', () => {
       let state = makePod([glasspool]);
       const mimicId = findCard(state, 'p1', 'Glasspool Mimic // Glasspool Shore');
       const angelId = findCard(state, 'p1', 'Serra Angel');
-      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: angelId, toZone: 'battlefield' });
-      state.cards[angelId].faceDown = true;
-      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: mimicId, toZone: 'hand' });
-      state.players[0].manaPool.U = 3;
+      const bearId = findCard(state, 'p1', 'Grizzly Bears');
 
+      // Cast #1: copy face-up Serra Angel (4/4 Flying, Vigilance)
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: angelId, toZone: 'battlefield' });
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: mimicId, toZone: 'hand' });
+      state.players[0].manaPool.U = 9;
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: mimicId });
+      state = resolveAllStack(state);
+      expect(getEffectivePowerToughness(state, mimicId)!.power).toBe(4);
+      expect(getEffectiveKeywords(state, mimicId).map((k) => k.toLowerCase())).toContain('flying');
+
+      // Bounce Glasspool Mimic back to hand -> CR 400.7 clears ALL clone copy tags!
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: mimicId, toZone: 'hand' });
+      expect(state.cards[mimicId].notes ?? '').not.toContain('sakashima_copy_kws');
+
+      // Cast #2: flip Serra Angel face-down -> Glasspool Mimic MUST enter as 2/2 with NO Flying/Vigilance!
+      state.cards[angelId].faceDown = true;
       state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: mimicId });
       state = resolveAllStack(state);
       expect(state.zones.battlefield).toContain(mimicId);
       const pt = getEffectivePowerToughness(state, mimicId)!;
       expect(pt.power).toBe(2);
       expect(pt.toughness).toBe(2);
+      const fdKws = getEffectiveKeywords(state, mimicId).map((k) => k.toLowerCase());
+      expect(fdKws).not.toContain('flying');
+      expect(fdKws).not.toContain('vigilance');
+
+      // Cast #3: bounce again and copy vanilla Grizzly Bears (0 keywords) -> zero stale Flying/Vigilance!
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: mimicId, toZone: 'hand' });
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: angelId, toZone: 'exile' });
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: bearId, toZone: 'battlefield' });
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: mimicId });
+      state = resolveAllStack(state);
+      expect(getEffectivePowerToughness(state, mimicId)!.power).toBe(2);
       expect(getEffectiveKeywords(state, mimicId).map((k) => k.toLowerCase())).not.toContain('flying');
     });
 

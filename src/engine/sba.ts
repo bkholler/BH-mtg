@@ -361,6 +361,10 @@ export function moveCardToZone(
     removeInternalTag(card, 'dealt_first_strike_damage');
     removeInternalTag(card, 'just_detached_from');
     removeInternalTag(card, 'switch_pt');
+    removeInternalTag(card, 'sakashima_copy_pow');
+    removeInternalTag(card, 'sakashima_copy_tgh');
+    removeInternalTag(card, 'sakashima_copy_kws');
+    removeInternalTag(card, 'sakashima_copy_name');
 
     // Detach any attachments pointing to this permanent (preserve LKI tag for "equipped/enchanted creature dies" triggers!)
     for (const bfId of state.zones.battlefield) {

@@ -62,6 +62,7 @@ import {
   isLegalAuraHost,
   moveCardToZone,
   registerZoneTriggerHooks,
+  removeInternalTag,
   removePermanentFromCombat,
   runStateBasedActions,
   setInternalTag,
@@ -4577,6 +4578,7 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
                 cardInst.counters['__sakashima_clone_active'] = 1;
                 setInternalTag(cardInst, 'sakashima_copy_pow', '2');
                 setInternalTag(cardInst, 'sakashima_copy_tgh', '2');
+                removeInternalTag(cardInst, 'sakashima_copy_kws');
                 setInternalTag(cardInst, 'sakashima_copy_name', 'Face-down creature');
                 events.push(`${cardInst.card.name} enters as a copy of a face-down creature (2/2).`);
               } else {
@@ -4595,6 +4597,8 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
                 setInternalTag(cardInst, 'sakashima_copy_tgh', String(finalTgh));
                 if (copiedKws.length > 0) {
                   setInternalTag(cardInst, 'sakashima_copy_kws', copiedKws.join('|'));
+                } else {
+                  removeInternalTag(cardInst, 'sakashima_copy_kws');
                 }
                 setInternalTag(cardInst, 'sakashima_copy_name', hostFace.name);
                 events.push(`${cardInst.card.name} enters as a copy of ${hostFace.name} (${finalPow}/${finalTgh}).`);
