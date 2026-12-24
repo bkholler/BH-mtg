@@ -16,11 +16,17 @@ import {
   hasKeyword,
   isActiveCreature,
   isArtifact,
+  isEnchantment,
   isLand,
   isPlaneswalker,
 } from './cardUtils';
 import { fireTriggers } from './effects';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
+import {
+  computeAutoTapPlan,
+  parseManaCost,
+  payManaCost,
+} from './mana';
 import {
   handleMonarchCombatTransfer,
   validateGoadAttackDeclarations,
@@ -34,10 +40,70 @@ import {
 import {
   appendLog,
   hasInternalTag,
+  moveCardToZone,
   recordTurnLifeChange,
   runStateBasedActions,
   setInternalTag,
 } from './sba';
+
+/** Compute generic mana attack tax per creature attacking `defendingPlayerId` (Ghostly Prison, Propaganda, Windborn Muse, Sphere of Safety). */
+export function getAttackTaxPerCreature(
+  state: GameState,
+  defendingPlayerId: string,
+  attackingPlaneswalker = false,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): number {
+  let tax = 0;
+  let defenderEnchantments = -1;
+  for (const id of state.zones.battlefield) {
+    const perm = state.cards[id];
+    if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== defendingPlayerId) continue;
+    if (precomputedLayerMap?.[id]?.abilitiesRemoved) continue;
+    const nLow = perm.card.name.trim().toLowerCase();
+    if (
+      !attackingPlaneswalker &&
+      (nLow === 'ghostly prison' || nLow === 'propaganda' || nLow === 'windborn muse')
+    ) {
+      tax += 2;
+    } else if (nLow === 'sphere of safety') {
+      if (defenderEnchantments < 0) {
+        defenderEnchantments = state.zones.battlefield.filter((eid) => {
+          const e = state.cards[eid];
+          return Boolean(e && !isPhasedOut(e) && e.controllerId === defendingPlayerId && isEnchantment(e.card));
+        }).length;
+      }
+      tax += defenderEnchantments;
+    }
+  }
+  return tax;
+}
+
+/** Compute max attackers allowed globally (Silent Arbiter) and against a specific defending player (Crawlspace, tapped Mirri). */
+export function getCombatAttackerLimits(
+  state: GameState,
+  defendingPlayerId?: string,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): { globalMax: number | null; perDefenderMax: number | null } {
+  let globalMax: number | null = null;
+  let perDefenderMax: number | null = null;
+  for (const id of state.zones.battlefield) {
+    const perm = state.cards[id];
+    if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
+    if (precomputedLayerMap?.[id]?.abilitiesRemoved) continue;
+    const nLow = perm.card.name.trim().toLowerCase();
+    if (nLow === 'silent arbiter') {
+      globalMax = globalMax === null ? 1 : Math.min(globalMax, 1);
+    }
+    if (defendingPlayerId && perm.controllerId === defendingPlayerId) {
+      if (nLow === 'crawlspace') {
+        perDefenderMax = perDefenderMax === null ? 2 : Math.min(perDefenderMax, 2);
+      } else if (nLow === 'mirri, weatherlight duelist' && perm.tapped) {
+        perDefenderMax = perDefenderMax === null ? 1 : Math.min(perDefenderMax, 1);
+      }
+    }
+  }
+  return { globalMax, perDefenderMax };
+}
 
 /** Check whether a battlefield permanent is currently an active Planeswalker (respecting DFC active faces). */
 export function isActivePlaneswalker(inst: CardInstance): boolean {
@@ -540,6 +606,35 @@ export function getBlockIneligibilityReason(
     return 'Unblockable';
   }
 
+  // Tetsuko Umezawa, Fugitive: "Creatures you control with power or toughness 1 or less can't be blocked."
+  const hasTetsuko = state.zones.battlefield.some((id) => {
+    const p = state.cards[id];
+    return Boolean(
+      p &&
+        !isPhasedOut(p) &&
+        !p.faceDown &&
+        p.controllerId === attacker.controllerId &&
+        !layerMap?.[id]?.abilitiesRemoved &&
+        p.card.name.trim().toLowerCase() === 'tetsuko umezawa, fugitive'
+    );
+  });
+  if (hasTetsuko) {
+    const atkPt = ctx ? ctx.getPT(attackerId) : getEffectivePowerToughness(state, attackerId, layerMap);
+    if (atkPt && (atkPt.power <= 1 || atkPt.toughness <= 1)) {
+      return 'Unblockable (Tetsuko Umezawa)';
+    }
+  }
+
+  // Sundering Eruption: "Creatures without flying can't block this turn."
+  if (!hasKeyword(blkKws, 'flying')) {
+    const nonFlyingCantBlock = Object.values(state.cards).some((c) =>
+      Boolean(c.notes && c.notes.includes(`nonflying_cant_block_turn:${state.turnNumber}`))
+    );
+    if (nonFlyingCantBlock) {
+      return 'Creatures without flying cannot block this turn';
+    }
+  }
+
   const atkEvasion = !atkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(attacker) : null;
   if (atkEvasion) {
     if (atkEvasion.unblockableByOracle) {
@@ -764,6 +859,70 @@ export function executeDeclareAttackers(
     });
   }
 
+  // Enforce Silent Arbiter (max 1 attacker), Crawlspace (max 2 attackers at defender), tapped Mirri (max 1 attacker at defender)
+  const limits = getCombatAttackerLimits(state, undefined, atkLayerMap);
+  if (limits.globalMax !== null && combatAttackers.length > limits.globalMax) {
+    return {
+      ok: false,
+      error: `No more than ${limits.globalMax} creature(s) can attack each combat (Silent Arbiter).`,
+    };
+  }
+  const perDefenderAttackCounts = new Map<string, number>();
+  let totalAttackTax = 0;
+  for (const ca of combatAttackers) {
+    perDefenderAttackCounts.set(
+      ca.defendingPlayerId,
+      (perDefenderAttackCounts.get(ca.defendingPlayerId) ?? 0) + 1
+    );
+    totalAttackTax += getAttackTaxPerCreature(
+      state,
+      ca.defendingPlayerId,
+      Boolean(ca.defendingPlaneswalkerId),
+      atkLayerMap
+    );
+  }
+  for (const [defId, cnt] of perDefenderAttackCounts) {
+    const defLim = getCombatAttackerLimits(state, defId, atkLayerMap);
+    if (defLim.perDefenderMax !== null && cnt > defLim.perDefenderMax) {
+      return {
+        ok: false,
+        error: `No more than ${defLim.perDefenderMax} creature(s) can attack that player each combat.`,
+      };
+    }
+  }
+  if (totalAttackTax > 0) {
+    const taxCost = parseManaCost(`{${totalAttackTax}}`);
+    const plan = computeAutoTapPlan(state, playerId, taxCost, 0, 0);
+    if (!plan) {
+      return {
+        ok: false,
+        error: `Must pay {${totalAttackTax}} to attack into Ghostly Prison / Propaganda / Sphere of Safety.`,
+      };
+    }
+    for (const tap of plan.taps) {
+      const src = state.cards[tap.instanceId];
+      if (src) src.tapped = true;
+      if (tap.consumedColors) {
+        for (const col of tap.consumedColors) {
+          activePlayer.manaPool[col] = Math.max(0, (activePlayer.manaPool[col] ?? 0) - 1);
+        }
+      }
+      if (tap.bundle) {
+        for (const col of tap.bundle) {
+          activePlayer.manaPool[col] = (activePlayer.manaPool[col] ?? 0) + 1;
+        }
+      } else {
+        activePlayer.manaPool[tap.color] = (activePlayer.manaPool[tap.color] ?? 0) + tap.amount;
+      }
+    }
+    const rem = payManaCost(activePlayer.manaPool, taxCost, 0, 0);
+    if (!rem) {
+      return { ok: false, error: `Failed to pay {${totalAttackTax}} attack tax.` };
+    }
+    activePlayer.manaPool = rem;
+    events.push(`${activePlayer.name} pays {${totalAttackTax}} in attack taxes.`);
+  }
+
   // Enforce CR 701.38 Goad attack constraints if any creature controlled by active player is goaded
   const goadCheck = validateGoadAttackDeclarations(state, playerId, declarations);
   if (!goadCheck.ok) {
@@ -849,13 +1008,56 @@ export function executeDeclareBlockers(
   }
 
   const seenBlockers = new Set<string>();
+  const blockerBlockCount = new Map<string, number>();
   const blockersPerAttacker = new Map<string, string[]>();
   const blockCtx = declarations.length > 0 ? createCombatBlockContext(state) : null;
 
-  for (const decl of declarations) {
-    if (seenBlockers.has(decl.blockerId)) {
-      return { ok: false, error: 'A creature can only block one attacker.' };
+  // Enforce Silent Arbiter (max 1 blocker) & attacking Mirri, Weatherlight Duelist (max 1 blocker per opponent)
+  if (declarations.length > 0) {
+    const uniqueBlockers = new Set(declarations.map((d) => d.blockerId));
+    const hasSilentArbiter = state.zones.battlefield.some((id) => {
+      const p = state.cards[id];
+      return Boolean(
+        p &&
+          !isPhasedOut(p) &&
+          !p.faceDown &&
+          !blockCtx?.layerMap?.[id]?.abilitiesRemoved &&
+          p.card.name.trim().toLowerCase() === 'silent arbiter'
+      );
+    });
+    const mirriAttacking = state.combat.attackers.some((a) => {
+      const c = state.cards[a.attackerId];
+      return Boolean(c && c.card.name.trim().toLowerCase() === 'mirri, weatherlight duelist' && c.controllerId !== playerId);
+    });
+    if ((hasSilentArbiter || mirriAttacking) && uniqueBlockers.size > 1) {
+      return {
+        ok: false,
+        error: hasSilentArbiter
+          ? 'No more than one creature can block each combat (Silent Arbiter).'
+          : 'You cannot block with more than one creature while Mirri, Weatherlight Duelist is attacking.',
+      };
     }
+  }
+
+  const braveTheSandsCount = state.zones.battlefield.filter((id) => {
+    const p = state.cards[id];
+    return Boolean(
+      p &&
+        !isPhasedOut(p) &&
+        !p.faceDown &&
+        p.controllerId === playerId &&
+        !blockCtx?.layerMap?.[id]?.abilitiesRemoved &&
+        p.card.name.trim().toLowerCase() === 'brave the sands'
+    );
+  }).length;
+  const maxBlocksPerCreature = 1 + braveTheSandsCount;
+
+  for (const decl of declarations) {
+    const curBlocks = blockerBlockCount.get(decl.blockerId) ?? 0;
+    if (curBlocks >= maxBlocksPerCreature) {
+      return { ok: false, error: `A creature can only block ${maxBlocksPerCreature} attacker(s).` };
+    }
+    blockerBlockCount.set(decl.blockerId, curBlocks + 1);
     const blocker = state.cards[decl.blockerId];
     if (!blocker || blocker.controllerId !== playerId || blocker.zone !== 'battlefield') {
       return { ok: false, error: 'You do not control that blocker on the battlefield.' };
@@ -1435,18 +1637,23 @@ export function resolveCombatDamage(
       if (defendingPw) {
         return addPlaneswalkerDamage(defendingPw.instanceId, amount, atkCard.card.name, atk.attackerId);
       }
+      // Mirror Strike: unblocked creature's combat damage dealt to its controller instead!
+      const mirrorStrikeRedirect =
+        !atk.blocked &&
+        hasInternalTag(atkCard, 'mirror_strike_turn');
+      const targetPlayerForDmg = mirrorStrikeRedirect ? atkCard.controllerId : atk.defendingPlayerId;
       // CR 702.19d: If attacking a planeswalker that left the battlefield, only Trample carries excess damage over to the defending player
       if (!atk.defendingPlaneswalkerId || atkHasTrample) {
         const rep = applyDamageReplacements(
           state,
           atk.attackerId,
-          { kind: 'player', id: atk.defendingPlayerId },
+          { kind: 'player', id: targetPlayerForDmg },
           amount,
           true
         );
         if (rep.prevented || rep.finalAmount <= 0) return 0;
         damageToPlayers.push({
-          playerId: atk.defendingPlayerId,
+          playerId: targetPlayerForDmg,
           amount: rep.finalAmount,
           sourceInstanceId: atk.attackerId,
           sourceControllerId: atkCard.controllerId,
@@ -1562,6 +1769,10 @@ export function resolveCombatDamage(
     if (dmg.deathtouch) {
       setInternalTag(inst, 'deathtouch_damaged', '1');
     }
+    if (hasInternalTag(inst, 'strength_of_will_turn') && dmg.amount > 0) {
+      inst.counters['+1/+1'] = (inst.counters['+1/+1'] ?? 0) + dmg.amount;
+      events.push(`${inst.card.name} gets ${dmg.amount} +1/+1 counter(s) (Strength of Will).`);
+    }
     const msg = `${inst.card.name} takes ${dmg.amount} combat damage.`;
     events.push(msg);
     appendLog(state, 'damage', msg, { cardName: inst.card.name, instanceId: id });
@@ -1607,7 +1818,7 @@ export function resolveCombatDamage(
     actuallyDamagedPlayers.push(pd);
   }
 
-  const actuallyGainedLifePlayers: string[] = [];
+  const actuallyGainedLifePlayers: Array<{ controllerId: string; amount: number }> = [];
   for (const [controllerId, gain] of lifeGainedByPlayer) {
     const player = state.players.find((p) => p.id === controllerId);
     if (!player || player.eliminated) continue;
@@ -1615,7 +1826,7 @@ export function resolveCombatDamage(
     if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
       player.life += lifeRep.finalDelta;
       recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
-      actuallyGainedLifePlayers.push(controllerId);
+      actuallyGainedLifePlayers.push({ controllerId, amount: lifeRep.finalDelta });
       const msg = `${player.name} gains ${lifeRep.finalDelta} life from Lifelink (life: ${player.life}).`;
       events.push(msg);
       appendLog(state, 'damage', msg, { actorPlayerId: controllerId });
@@ -1642,9 +1853,33 @@ export function resolveCombatDamage(
       },
       events
     );
+    // No Mercy ("Whenever a creature deals damage to you, destroy it.") &
+    // Dissipation Field ("Whenever a permanent deals damage to you, return it to its owner's hand.")
+    const srcPerm = state.cards[pd.sourceInstanceId];
+    if (srcPerm && srcPerm.zone === 'battlefield' && !isPhasedOut(srcPerm)) {
+      const defPerms = state.zones.battlefield
+        .map((id) => state.cards[id])
+        .filter((p): p is CardInstance => Boolean(p && !isPhasedOut(p) && !p.faceDown && p.controllerId === pd.playerId));
+      const hasNoMercy = defPerms.some((p) => p.card.name.trim().toLowerCase() === 'no mercy');
+      const hasDissipation = defPerms.some((p) => p.card.name.trim().toLowerCase() === 'dissipation field');
+      if (hasNoMercy && isActiveCreature(srcPerm, state.turnNumber)) {
+        const kws = getEffectiveKeywords(state, srcPerm.instanceId);
+        if (!hasKeyword(kws, 'indestructible')) {
+          moveCardToZone(state, srcPerm.instanceId, 'graveyard', {
+            events,
+            onDied: (deadId, deadCtrl) =>
+              fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
+          });
+          events.push(`No Mercy destroys ${srcPerm.card.name}.`);
+        }
+      } else if (hasDissipation) {
+        moveCardToZone(state, srcPerm.instanceId, 'hand', { events });
+        events.push(`Dissipation Field returns ${srcPerm.card.name} to its owner's hand.`);
+      }
+    }
   }
-  for (const controllerId of actuallyGainedLifePlayers) {
-    fireTriggers(state, 'gain_life', { actorPlayerId: controllerId }, events);
+  for (const { controllerId, amount } of actuallyGainedLifePlayers) {
+    fireTriggers(state, 'gain_life', { actorPlayerId: controllerId, xValue: amount }, events);
   }
 
   // 3. Run State-Based Actions IMMEDIATELY after combat damage & trigger capture (CR 704.3):

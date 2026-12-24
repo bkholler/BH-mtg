@@ -1210,7 +1210,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   {
     canonicalName: 'Purphoros, God of the Forge',
     build: () => [
-      manualStaticEff('purphoros_devotion_static', "As long as your devotion to red is less than five, Purphoros isn't a creature."),
+      staticEff('purphoros_devotion_static', [sh('static_engine:devotion_not_creature')], "As long as your devotion to red is less than five, Purphoros isn't a creature."),
       trigEff('purphoros_etb_burn_trigger', 'etb', [{ type: 'deal_damage', amount: 2, target: 'each_opponent' }], 'Whenever another creature you control enters, Purphoros deals 2 damage to each opponent.'),
       actEff('purphoros_pump_activated', { mana: '{2}{R}' }, [{ type: 'pump_until_eot', power: 1, toughness: 0, target: 'all_own_creatures' }], '{2}{R}: Creatures you control get +1/+0 until end of turn.'),
     ],
@@ -1309,13 +1309,13 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   {
     canonicalName: 'Ghostly Prison',
     build: () => [
-      manualStaticEff('ghostly_prison_static', "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you."),
+      staticEff('ghostly_prison_static', [sh('static_engine:ghostly_prison')], "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you."),
     ],
   },
   {
     canonicalName: 'Propaganda',
     build: () => [
-      manualStaticEff('propaganda_static', "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you."),
+      staticEff('propaganda_static', [sh('static_engine:propaganda')], "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you."),
     ],
   },
 

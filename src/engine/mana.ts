@@ -656,6 +656,62 @@ export function getManaSourceInfo(
     }
   }
 
+  // Jaheira, Friend of the Forest ("Tokens you control have '{T}: Add {G}.'")
+  // Night of the Sweets' Revenge ("Foods you control have '{T}: Add {G}.'")
+  let grantsGreenToPermanent = false;
+  const instTypeLowerForGrant = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
+  const isFoodArtifact =
+    instTypeLowerForGrant.includes('food') ||
+    (instTypeLowerForGrant.includes('artifact') &&
+      state.zones.battlefield.some((id) => {
+        const c = state.cards[id];
+        return (
+          c &&
+          !isPhasedOut(c) &&
+          c.controllerId === playerId &&
+          c.card.name.toLowerCase() === 'ragost, deft gastronaut'
+        );
+      }));
+  if (instance.isToken || isFoodArtifact) {
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      if (precomputedLayerMap?.[id]?.abilitiesRemoved) continue;
+      const cn = c.card.name.toLowerCase();
+      if (instance.isToken && cn === 'jaheira, friend of the forest') {
+        grantsGreenToPermanent = true;
+        break;
+      }
+      if (isFoodArtifact && cn === "night of the sweets' revenge") {
+        grantsGreenToPermanent = true;
+        break;
+      }
+    }
+  }
+  if (grantsGreenToPermanent) {
+    if (!afterLayer) {
+      return applyHighTideIfIsland({
+        instanceId: instance.instanceId,
+        colors: ['G'],
+        amount: 1,
+        anyColor: false,
+        requiresGenericInput: 0,
+        priority: isCreatureCard ? 36 : 33,
+      });
+    }
+    if (!afterLayer.colors.includes('G')) {
+      const mergedColors: ManaColor[] = Array.from(new Set([...afterLayer.colors, 'G']));
+      const preserveBase =
+        afterLayer.baseColors ??
+        (afterLayer.amount > 1 || afterLayer.producesMultiBundle ? [...afterLayer.colors] : undefined);
+      return applyHighTideIfIsland({
+        ...afterLayer,
+        colors: mergedColors,
+        baseColors: preserveBase,
+      });
+    }
+  }
+
   return applyHighTideIfIsland(afterLayer);
 }
 
@@ -694,10 +750,8 @@ function getPrintedManaSourceInfo(
 ): ManaSourceInfo | null {
   const typeLine = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
   const nameLower = instance.card.name.toLowerCase();
-  const activeFaceOracle =
-    instance.activeFaceIndex !== undefined
-      ? instance.card.cardFaces?.[instance.activeFaceIndex]?.oracleText
-      : undefined;
+  const activeFaceIndex = instance.activeFaceIndex ?? 0;
+  const activeFaceOracle = instance.card.cardFaces?.[activeFaceIndex]?.oracleText;
   const oracle = activeFaceOracle ?? instance.card.oracleText ?? '';
   const isLandCard = layerChars ? layerChars.isLand : isActiveLand(instance);
 
@@ -1034,6 +1088,86 @@ function getPrintedManaSourceInfo(
     };
   }
 
+  if (nameLower === 'marwyn, the nurturer') {
+    const pt = getEffectivePowerToughness(state, instance.instanceId, precomputedLayerMap);
+    const amt = Math.max(0, pt?.power ?? 1);
+    if (amt <= 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['G'],
+      amount: amt,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: 32,
+    };
+  }
+
+  if (nameLower === 'selvala, heart of the wilds') {
+    let maxPow = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      const isCrea = precomputedLayerMap?.[id]
+        ? precomputedLayerMap[id].isCreature
+        : isActiveCreature(c, state.turnNumber);
+      if (!isCrea) continue;
+      const pt = getEffectivePowerToughness(state, id, precomputedLayerMap);
+      if (pt && pt.power > maxPow) maxPow = pt.power;
+    }
+    if (maxPow <= 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      amount: maxPow,
+      anyColor: true,
+      requiresGenericInput: 1,
+      priority: 44,
+    };
+  }
+
+  if (nameLower === "urza's saga") {
+    // Chapter I grants "{T}: Add {C}" (and Urza's Saga enters with a lore counter).
+    if ((instance.counters['lore'] ?? 0) >= 1 || instance.zone === 'battlefield') {
+      return {
+        instanceId: instance.instanceId,
+        colors: ['C'],
+        amount: 1,
+        anyColor: false,
+        requiresGenericInput: 0,
+        priority: 12,
+      };
+    }
+  }
+
+  if (nameLower === 'cabal stronghold') {
+    let basicSwamps = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      const chars = precomputedLayerMap?.[id] ?? null;
+      const tl = (chars?.typeLine ?? c.card.typeLine).toLowerCase();
+      if (tl.includes('basic') && tl.includes('swamp')) basicSwamps++;
+    }
+    if (basicSwamps >= 4) {
+      return {
+        instanceId: instance.instanceId,
+        colors: ['B'],
+        amount: basicSwamps,
+        anyColor: false,
+        requiresGenericInput: 3,
+        priority: 46,
+      };
+    }
+    return {
+      instanceId: instance.instanceId,
+      colors: ['C'],
+      amount: 1,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: 12,
+    };
+  }
+
   if (nameLower === 'cabal coffers') {
     const coffersLayerMap =
       precomputedLayerMap !== undefined
@@ -1049,14 +1183,14 @@ function getPrintedManaSourceInfo(
       const tl = (chars?.typeLine ?? c.card.typeLine).toLowerCase();
       if (tl.includes('swamp')) swamps++;
     }
-    if (swamps < 3) return null;
+    if (swamps < 1) return null;
     return {
       instanceId: instance.instanceId,
       colors: ['B'],
       amount: swamps,
       anyColor: false,
       requiresGenericInput: 2,
-      priority: 46,
+      priority: swamps >= 3 ? 46 : 60,
     };
   }
 

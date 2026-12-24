@@ -5,7 +5,7 @@ import type {
   StackItem,
   TargetRef,
 } from '@/types';
-import { isPlaneswalker } from './cardUtils';
+import { getActiveFaceTypeLine, isPlaneswalker } from './cardUtils';
 import { compileCard } from './compiler';
 import { applyCounterReplacements } from './replacements';
 import {
@@ -22,6 +22,11 @@ export const LOYALTY_ACTIVATED_TURN_KEY = 'loyalty_activated_turn';
 
 function isCardPhasedOut(card: CardInstance): boolean {
   return hasInternalTag(card, 'phased_out');
+}
+
+export function isActiveFacePlaneswalker(inst: CardInstance): boolean {
+  if (inst.faceDown) return false;
+  return getActiveFaceTypeLine(inst).toLowerCase().includes('planeswalker');
 }
 
 function getLoyaltyActivatedTurn(card: CardInstance): number | null {
@@ -220,15 +225,18 @@ export function initPlaneswalkerCounters(
   options?: InitPlaneswalkerOptions
 ): CardInstance {
   const nextCounters = { ...card.counters };
-  if (!isPlaneswalker(card.card)) {
+  if (!isActiveFacePlaneswalker(card)) {
     return { ...card, counters: nextCounters };
   }
 
-  const rawLoyalty = card.card.loyalty?.trim().toUpperCase();
+  const activeFace = card.card.cardFaces?.[card.activeFaceIndex ?? 0];
+  const rawLoyalty = (activeFace?.loyalty ?? card.card.loyalty)?.trim().toUpperCase();
   let baseLoyalty =
     rawLoyalty === 'X'
       ? Math.max(0, Math.floor(options?.xValue ?? 0))
-      : getStartingLoyalty(card.card);
+      : activeFace?.loyalty && /^\d+$/.test(activeFace.loyalty.trim())
+        ? parseInt(activeFace.loyalty.trim(), 10)
+        : getStartingLoyalty(card.card);
 
   if (options?.applyCounterReplacement) {
     baseLoyalty = Math.max(0, Math.floor(options.applyCounterReplacement(baseLoyalty, card)));
@@ -278,7 +286,7 @@ export function validateLoyaltyActivation(
   if (!inst || inst.zone !== 'battlefield') {
     return { ok: false, error: 'Planeswalker is not on the battlefield.' };
   }
-  if (!isPlaneswalker(inst.card)) {
+  if (!isActiveFacePlaneswalker(inst)) {
     return { ok: false, error: `${inst.card.name} is not a Planeswalker.` };
   }
   if (isCardPhasedOut(inst)) {
@@ -493,7 +501,7 @@ export function checkPlaneswalkerSBA(
   for (const id of bfSnapshot) {
     const inst = state.cards[id];
     if (!inst || inst.zone !== 'battlefield') continue;
-    if (!isPlaneswalker(inst.card)) continue;
+    if (!isActiveFacePlaneswalker(inst)) continue;
     if (isCardPhasedOut(inst)) continue;
 
     if (getCurrentLoyalty(inst) <= 0) {
@@ -525,7 +533,7 @@ export function damagePlaneswalker(
 ): DamagePlaneswalkerResult {
   const outEvents = events ?? [];
   const inst = state.cards[instanceId];
-  if (!inst || inst.zone !== 'battlefield' || !isPlaneswalker(inst.card) || isCardPhasedOut(inst)) {
+  if (!inst || inst.zone !== 'battlefield' || !isActiveFacePlaneswalker(inst) || isCardPhasedOut(inst)) {
     return {
       damaged: false,
       previousLoyalty: inst ? getCurrentLoyalty(inst) : 0,

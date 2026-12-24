@@ -41,6 +41,7 @@ export interface ZoneChangeReplacementResult {
   appliedSource?: string;
   libraryPosition?: 'top' | 'bottom' | 'shuffle';
   voidCounter?: boolean;
+  gisaExilerId?: string;
   extraTokens?: ExtraTokenSpec[];
 }
 
@@ -343,9 +344,13 @@ const TOKEN_REPLACEMENT_NAMES = new Set([
   'parallel lives',
   'anointed procession',
   'mondrak, glory dominus',
+  'adrix and nev, twincasters',
+  'exalted sunborn',
   'primal vigor',
   'ojer taq, deepest foundation',
   'chatterfang, squirrel general',
+  'peregrin took',
+  'academy manufactor',
 ]);
 
 const COUNTER_REPLACEMENT_NAMES = new Set([
@@ -364,6 +369,8 @@ const ZONE_REPLACEMENT_BF_NAMES = new Set([
   'leyline of the void',
   'dauthi voidwalker',
   'kalitas, traitor of ghet',
+  'liesa, forgotten archangel',
+  'gisa, glorious resurrector',
   'wheel of sun and moon',
 ]);
 
@@ -378,6 +385,12 @@ const DAMAGE_REPLACEMENT_BF_NAMES = new Set([
   'gratuitous violence',
   'solphim, mayhem dominus',
   'torbran, thane of red fell',
+  'gisela, blade of goldnight',
+  'twinflame tyrant',
+  'dolmen gate',
+  'statecraft',
+  "reidane, god of the worthy // valkmira, protector's shield",
+  "valkmira, protector's shield",
 ]);
 
 const LIFE_REPLACEMENT_BF_NAMES = new Set([
@@ -388,6 +401,7 @@ const LIFE_REPLACEMENT_BF_NAMES = new Set([
   'rhox faithmender',
   'boon reflection',
   "alhammarret's archive",
+  'angel of vitality',
 ]);
 
 const ENTERED_TAPPED_BF_NAMES = new Set([
@@ -404,6 +418,8 @@ const ENTERED_TAPPED_BF_NAMES = new Set([
   'root maze',
   'mycosynth lattice',
   'ashaya, soul of the wild',
+  "reidane, god of the worthy // valkmira, protector's shield",
+  'reidane, god of the worthy',
 ]);
 
 function battlefieldHasAnyNamed(state: GameState, names: ReadonlySet<string>): boolean {
@@ -421,7 +437,7 @@ export function applyTokenReplacements(
   state: GameState,
   controllerId: string,
   baseCount: number,
-  options?: { isCreatureToken?: boolean }
+  options?: { isCreatureToken?: boolean; tokenName?: string }
 ): TokenReplacementResult {
   if (baseCount <= 0) {
     return { finalCount: 0, appliedSources: [] };
@@ -431,12 +447,16 @@ export function applyTokenReplacements(
   }
 
   const isCreatureToken = options?.isCreatureToken ?? true;
+  const tokLower = (options?.tokenName ?? '').trim().toLowerCase();
+  const isManufactorKind = tokLower === 'clue' || tokLower === 'food' || tokLower === 'treasure';
   const computed = evaluateContinuousEffects(state, { battlefieldOnly: true });
   const activePerms = getActiveBattlefieldPermanents(state, computed);
 
   let allTokenMultiplier = 1;
   let creatureTokenMultiplier = 1;
   let chatterfangCount = 0;
+  let peregrinCount = 0;
+  let manufactorCount = 0;
   const appliedSources: string[] = [];
 
   for (const { inst, lowerName } of activePerms) {
@@ -447,7 +467,9 @@ export function applyTokenReplacements(
       (lowerName === 'doubling season' ||
         lowerName === 'parallel lives' ||
         lowerName === 'anointed procession' ||
-        lowerName === 'mondrak, glory dominus')
+        lowerName === 'mondrak, glory dominus' ||
+        lowerName === 'adrix and nev, twincasters' ||
+        lowerName === 'exalted sunborn')
     ) {
       allTokenMultiplier *= 2;
       appliedSources.push(inst.card.name);
@@ -472,6 +494,20 @@ export function applyTokenReplacements(
     if (isOwn && lowerName === 'chatterfang, squirrel general') {
       chatterfangCount += 1;
       appliedSources.push(inst.card.name);
+      continue;
+    }
+
+    if (isOwn && lowerName === 'peregrin took') {
+      peregrinCount += 1;
+      appliedSources.push(inst.card.name);
+      continue;
+    }
+
+    if (isOwn && lowerName === 'academy manufactor') {
+      manufactorCount += 1;
+      if (isManufactorKind || peregrinCount > 0) {
+        appliedSources.push(inst.card.name);
+      }
     }
   }
 
@@ -485,39 +521,101 @@ export function applyTokenReplacements(
     }
   }
 
+  // Academy Manufactor: 1st replaces Clue/Food/Treasure with 1 of each; each additional triples (3^(k-1))
+  const manufactorMult = manufactorCount > 0 && isManufactorKind ? Math.pow(3, manufactorCount - 1) : 1;
   const primaryMultiplier = isCreatureToken
     ? allTokenMultiplier * creatureTokenMultiplier
-    : allTokenMultiplier;
+    : allTokenMultiplier * manufactorMult;
   const finalCount = baseCount * primaryMultiplier;
+
+  const extraTokens: ExtraTokenSpec[] = [];
+
+  // Academy Manufactor extra Clue/Food/Treasure tokens when primary is one of the trio
+  if (manufactorCount > 0 && isManufactorKind) {
+    const eachCount = baseCount * manufactorMult * allTokenMultiplier;
+    const trio: Array<{ key: string; name: string; typeLine: string }> = [
+      { key: 'clue', name: 'Clue', typeLine: 'Token Artifact — Clue' },
+      { key: 'food', name: 'Food', typeLine: 'Token Artifact — Food' },
+      { key: 'treasure', name: 'Treasure', typeLine: 'Token Artifact — Treasure' },
+    ];
+    for (const item of trio) {
+      if (item.key === tokLower) continue;
+      extraTokens.push({
+        controllerId,
+        name: item.name,
+        count: eachCount,
+        power: 0,
+        toughness: 0,
+        colors: [],
+        typeLine: item.typeLine,
+        source: 'Academy Manufactor',
+      });
+    }
+  }
+
+  // Peregrin Took: "+1 Food" per Peregrin Took (optimal CR 616.1 applies Peregrin BEFORE doublers & Academy Manufactor!)
+  if (peregrinCount > 0) {
+    const foodBase = peregrinCount * allTokenMultiplier;
+    if (manufactorCount > 0) {
+      const mFactor = Math.pow(3, manufactorCount - 1);
+      const cnt = foodBase * mFactor;
+      for (const item of [
+        { name: 'Food', typeLine: 'Token Artifact — Food' },
+        { name: 'Clue', typeLine: 'Token Artifact — Clue' },
+        { name: 'Treasure', typeLine: 'Token Artifact — Treasure' },
+      ]) {
+        extraTokens.push({
+          controllerId,
+          name: item.name,
+          count: cnt,
+          power: 0,
+          toughness: 0,
+          colors: [],
+          typeLine: item.typeLine,
+          source: 'Peregrin Took + Academy Manufactor',
+        });
+      }
+    } else {
+      extraTokens.push({
+        controllerId,
+        name: 'Food',
+        count: foodBase,
+        power: 0,
+        toughness: 0,
+        colors: [],
+        typeLine: 'Token Artifact — Food',
+        source: 'Peregrin Took',
+      });
+    }
+  }
 
   if (chatterfangCount > 0) {
     // Under optimal CR 616.1 ordering, apply Chatterfang(s) first, then all-token multipliers,
     // then creature-token multipliers (Squirrels are always creature tokens!).
+    const basePlusExtras =
+      baseCount +
+      (manufactorCount > 0 && isManufactorKind ? baseCount * 2 * manufactorMult : 0) +
+      (peregrinCount > 0 ? peregrinCount * (manufactorCount > 0 ? 3 * Math.pow(3, manufactorCount - 1) : 1) : 0);
     let squirrelBase = 0;
     for (let i = 0; i < chatterfangCount; i++) {
-      squirrelBase += baseCount + squirrelBase;
+      squirrelBase += basePlusExtras + squirrelBase;
     }
     const squirrelCount = squirrelBase * allTokenMultiplier * creatureTokenMultiplier;
-
-    return {
-      finalCount,
-      appliedSources,
-      extraTokens: [
-        {
-          controllerId,
-          name: 'Squirrel',
-          count: squirrelCount,
-          power: 1,
-          toughness: 1,
-          colors: ['G'],
-          typeLine: 'Token Creature — Squirrel',
-          source: 'Chatterfang, Squirrel General',
-        },
-      ],
-    };
+    extraTokens.push({
+      controllerId,
+      name: 'Squirrel',
+      count: squirrelCount,
+      power: 1,
+      toughness: 1,
+      colors: ['G'],
+      typeLine: 'Token Creature — Squirrel',
+      source: 'Chatterfang, Squirrel General',
+    });
   }
 
-  return { finalCount, appliedSources };
+  return extraTokens.length > 0
+    ? { finalCount, appliedSources, extraTokens }
+    : { finalCount, appliedSources };
 }
 
 /**
@@ -855,6 +953,29 @@ export function applyZoneChangeReplacements(
       continue;
     }
 
+    // Liesa, Forgotten Archangel: "If a creature an opponent controls would die, exile it instead."
+    if (lowerName === 'liesa, forgotten archangel') {
+      if (isDying && cardIsCreature && card.controllerId !== inst.controllerId) {
+        candidates.push({
+          finalZone: 'exile',
+          appliedSource: inst.card.name,
+        });
+      }
+      continue;
+    }
+
+    // Gisa, Glorious Resurrector: "If a creature an opponent controls would die, exile it instead."
+    if (lowerName === 'gisa, glorious resurrector') {
+      if (isDying && cardIsCreature && card.controllerId !== inst.controllerId) {
+        candidates.push({
+          finalZone: 'exile',
+          appliedSource: inst.card.name,
+          gisaExilerId: inst.instanceId,
+        });
+      }
+      continue;
+    }
+
     // Wheel of Sun and Moon: Enchanted player's NONTOKEN cards go to bottom of library instead
     if (lowerName === 'wheel of sun and moon') {
       let enchantedPlayerId: string | null = null;
@@ -943,7 +1064,18 @@ export function applyDamageReplacements(
   }
 
   // Fast-path when NO damage-replacement/prevention permanent is on the battlefield (99%+ of damage events!)
-  if (!battlefieldHasAnyNamed(state, DAMAGE_REPLACEMENT_BF_NAMES)) {
+  const hasAnyStaggerOrCustomPrev = Object.values(state.cards).some((c) => {
+    const n = c.notes;
+    return Boolean(
+      n &&
+        (n.includes('stagger_double_dmg:') ||
+          n.includes('obscuring_haze_turn:') ||
+          n.includes('galadhrim_nonelf_fog_turn:') ||
+          n.includes('comeuppance_turn:') ||
+          n.includes('judgment_alex_turn:'))
+    );
+  });
+  if (!battlefieldHasAnyNamed(state, DAMAGE_REPLACEMENT_BF_NAMES) && !hasAnyStaggerOrCustomPrev) {
     const extended = state as GameState & { damageCantBePreventedThisTurn?: boolean };
     if (extended.damageCantBePreventedThisTurn !== true) {
       if (target.kind === 'player') {
@@ -1015,6 +1147,74 @@ export function applyDamageReplacements(
         }
       }
     }
+
+    // Dolmen Gate: Prevent all combat damage that would be dealt to attacking creatures you control.
+    if (isCombat && target.kind === 'creature') {
+      const targetInst = state.cards[target.id];
+      const isAttacking = Boolean(
+        state.combat.active && state.combat.attackers.some((a) => a.attackerId === target.id)
+      );
+      if (targetInst && isAttacking) {
+        const dolmen = activePerms.find(
+          (p) => p.lowerName === 'dolmen gate' && p.inst.controllerId === targetInst.controllerId
+        );
+        if (dolmen) {
+          return { finalAmount: 0, prevented: true, appliedSources: [dolmen.inst.card.name] };
+        }
+      }
+    }
+
+    // Statecraft: Prevent all combat damage that would be dealt to and dealt by creatures you control.
+    if (isCombat) {
+      const targetInst = target.kind === 'creature' ? state.cards[target.id] : null;
+      const srcInst = sourceInstanceId ? state.cards[sourceInstanceId] : null;
+      for (const { inst, lowerName } of activePerms) {
+        if (lowerName !== 'statecraft') continue;
+        if (
+          (targetInst && targetInst.controllerId === inst.controllerId) ||
+          (srcInst && srcInst.controllerId === inst.controllerId && parseCardTypeLine(srcInst.card).cardTypes.includes('Creature'))
+        ) {
+          return { finalAmount: 0, prevented: true, appliedSources: [inst.card.name] };
+        }
+      }
+    }
+
+    // Obscuring Haze / Galadhrim Ambush / Comeuppance / Judgment of Alexander turn-based preventions
+    const srcInstPrev = sourceInstanceId ? state.cards[sourceInstanceId] : null;
+    for (const c of Object.values(state.cards)) {
+      const notes = c.notes;
+      if (!notes) continue;
+      if (
+        notes.includes(`obscuring_haze_turn:${state.turnNumber}`) &&
+        srcInstPrev &&
+        srcInstPrev.controllerId !== c.controllerId &&
+        parseCardTypeLine(srcInstPrev.card).cardTypes.includes('Creature')
+      ) {
+        return { finalAmount: 0, prevented: true, appliedSources: ['Obscuring Haze'] };
+      }
+      if (
+        isCombat &&
+        notes.includes(`galadhrim_nonelf_fog_turn:${state.turnNumber}`) &&
+        srcInstPrev &&
+        !srcInstPrev.card.typeLine.toLowerCase().includes('elf')
+      ) {
+        return { finalAmount: 0, prevented: true, appliedSources: ['Galadhrim Ambush'] };
+      }
+      if (
+        target.kind === 'player' &&
+        target.id === c.controllerId &&
+        srcInstPrev &&
+        srcInstPrev.controllerId !== c.controllerId &&
+        (notes.includes(`comeuppance_turn:${state.turnNumber}`) ||
+          notes.includes(`judgment_alex_turn:${state.turnNumber}`))
+      ) {
+        return {
+          finalAmount: 0,
+          prevented: true,
+          appliedSources: [notes.includes('comeuppance') ? 'Comeuppance' : 'Judgment of Alexander'],
+        };
+      }
+    }
   }
 
   // 2. Collect applicable damage multipliers and additive modifiers
@@ -1033,11 +1233,15 @@ export function applyDamageReplacements(
 
   const multipliers: Array<{ factor: number; source: string }> = [];
   const additives: Array<{ bonus: number; source: string }> = [];
+  const halvers: string[] = [];
+  let flatPrevent = 0;
+  const flatPreventSources: string[] = [];
 
   for (const { inst, lowerName } of activePerms) {
     const controlsSource = sourceControllerId !== null && inst.controllerId === sourceControllerId;
     const targetIsOpponentSide =
       affectedPlayerId !== null && affectedPlayerId !== inst.controllerId;
+    const targetIsOwnSide = affectedPlayerId !== null && affectedPlayerId === inst.controllerId;
 
     // Fiery Emancipation & City on Fire: 3x for sources you control
     if (lowerName === 'fiery emancipation' || lowerName === 'city on fire') {
@@ -1061,6 +1265,37 @@ export function applyDamageReplacements(
       continue;
     }
 
+    // Twinflame Tyrant: 2x for sources you control dealing damage to an opponent or permanent an opponent controls
+    if (lowerName === 'twinflame tyrant') {
+      if (controlsSource && targetIsOpponentSide) {
+        multipliers.push({ factor: 2, source: inst.card.name });
+      }
+      continue;
+    }
+
+    // Gisela, Blade of Goldnight: 2x to opponents/their permanents; prevent half (rounded up) to you/your permanents
+    if (lowerName === 'gisela, blade of goldnight') {
+      if (targetIsOpponentSide) {
+        multipliers.push({ factor: 2, source: inst.card.name });
+      } else if (targetIsOwnSide && !unpreventable) {
+        halvers.push(inst.card.name);
+      }
+      continue;
+    }
+
+    // Valkmira, Protector's Shield (back face of Reidane): prevent 1 damage from opponent's source to you/your permanents
+    if (
+      (lowerName === "reidane, god of the worthy // valkmira, protector's shield" &&
+        inst.activeFaceIndex === 1) ||
+      lowerName === "valkmira, protector's shield"
+    ) {
+      if (!unpreventable && targetIsOwnSide && sourceControllerId !== null && sourceControllerId !== inst.controllerId) {
+        flatPrevent += 1;
+        flatPreventSources.push("Valkmira, Protector's Shield");
+      }
+      continue;
+    }
+
     // Solphim, Mayhem Dominus: 2x NONCOMBAT damage from your sources to opponents / their permanents
     if (lowerName === 'solphim, mayhem dominus') {
       if (!isCombat && controlsSource && targetIsOpponentSide) {
@@ -1077,8 +1312,17 @@ export function applyDamageReplacements(
     }
   }
 
+  // Lightning, Army of One Stagger: double damage to staggered player or permanents they control
+  if (affectedPlayerId) {
+    for (const c of Object.values(state.cards)) {
+      if (c.notes && c.notes.includes(`stagger_double_dmg:${affectedPlayerId}`)) {
+        multipliers.push({ factor: 2, source: 'Lightning, Army of One' });
+      }
+    }
+  }
+
   // CR 616.1: Affected player chooses ordering -> apply multipliers FIRST, then additive bonuses (+2),
-  // minimizing total damage taken (e.g. (3 * 3) + 2 = 11, NOT (3 + 2) * 3 = 15!).
+  // then halving/prevention (Gisela prevent half rounded up, Valkmira prevent 1).
   let finalAmount = amount;
   const appliedSources: string[] = [];
 
@@ -1090,10 +1334,19 @@ export function applyDamageReplacements(
     finalAmount += a.bonus;
     appliedSources.push(a.source);
   }
+  for (const h of halvers) {
+    // Prevent half, rounded up => remaining is Math.floor(finalAmount / 2)
+    finalAmount = Math.floor(finalAmount / 2);
+    appliedSources.push(h);
+  }
+  if (flatPrevent > 0) {
+    finalAmount = Math.max(0, finalAmount - flatPrevent);
+    appliedSources.push(...flatPreventSources);
+  }
 
   return {
     finalAmount,
-    prevented: false,
+    prevented: finalAmount === 0 && (halvers.length > 0 || flatPrevent > 0),
     appliedSources,
   };
 }
@@ -1163,6 +1416,14 @@ export function applyLifeChangeReplacements(
 
     let finalDelta = delta;
     const appliedSources: string[] = [];
+
+    // CR 616.1: Affected player chooses ordering -> apply Angel of Vitality (+1) BEFORE 2x multipliers to maximize life gained!
+    for (const { inst, lowerName } of activePerms) {
+      if (inst.controllerId === playerId && lowerName === 'angel of vitality') {
+        finalDelta += 1;
+        appliedSources.push(inst.card.name);
+      }
+    }
 
     for (const { inst, lowerName } of activePerms) {
       if (
@@ -1252,7 +1513,7 @@ function getSelfEntersTappedRule(card: CardData): SelfEntersTappedRule | null {
         'i'
       );
       const singleTypeCheckRegex = new RegExp(
-        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+(plains|island|swamp|mountain|forest|gate|desert|artifact|enchantment|creature|legendary\\s+creature)`,
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+(basic\\s+land|plains|island|swamp|mountain|forest|gate|desert|artifact|enchantment|creature|legendary\\s+creature)`,
         'i'
       );
       const unconditionalTapRegex = new RegExp(
@@ -1432,6 +1693,19 @@ export function evaluateEnteredTapped(
 
       if (lowerName === 'root maze' && (isArt || isLnd)) {
         appliedSources.push(perm.card.name);
+        continue;
+      }
+
+      // Reidane, God of the Worthy (front face): "Snow lands your opponents control enter tapped."
+      if (
+        (lowerName === "reidane, god of the worthy // valkmira, protector's shield" ||
+          lowerName === 'reidane, god of the worthy') &&
+        perm.activeFaceIndex !== 1 &&
+        isOpponent &&
+        isLnd &&
+        inst.card.typeLine.toLowerCase().includes('snow')
+      ) {
+        appliedSources.push('Reidane, God of the Worthy');
       }
     }
   }
@@ -1558,6 +1832,11 @@ export function evaluateEnteredTapped(
           if (bfId === instanceId) return false;
           const other = state.cards[bfId];
           if (!other || isPhasedOut(other) || other.controllerId !== inst.controllerId) return false;
+          if (wanted === 'basic land') {
+            if (computed) return Boolean(computed[bfId]?.isBasicLand);
+            const p = parseCardTypeLine(other.card);
+            return p.cardTypes.includes('Land') && p.supertypes.includes('Basic');
+          }
           if (wanted === 'legendary creature') {
             const isCreaOther = computed
               ? Boolean(computed[bfId]?.isCreature)

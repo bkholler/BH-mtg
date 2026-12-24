@@ -49,7 +49,13 @@ export interface ExtendedRuntimeCallbacks {
   fireTrigger: (
     state: GameState,
     condition: 'etb' | 'dies' | 'landfall' | 'gain_life',
-    context: { sourceInstanceId?: string; actorPlayerId?: string },
+    context: { sourceInstanceId?: string; actorPlayerId?: string; xValue?: number },
+    events: string[]
+  ) => void;
+  onTapOpponentCreature?: (
+    state: GameState,
+    actorPlayerId: string,
+    tappedInstanceId: string,
     events: string[]
   ) => void;
 }
@@ -115,6 +121,77 @@ export const IMPLEMENTED_STATIC_ENGINE_IDS: ReadonlySet<string> = new Set<string
   'static_engine:anger_haste',
   'static_engine:play_lands_top',
   'static_engine:grant_flash',
+  'static_engine:conditional_etb_land',
+  'static_engine:academy_manufactor',
+  'static_engine:adrix_nev_tokens',
+  'static_engine:exalted_sunborn_tokens',
+  'static_engine:peregrin_took_food',
+  'static_engine:alhammarrets_archive',
+  'static_engine:angel_of_vitality',
+  'static_engine:gisela_damage',
+  'static_engine:twinflame_tyrant',
+  'static_engine:dolmen_gate',
+  'static_engine:statecraft',
+  'static_engine:ghostly_prison',
+  'static_engine:propaganda',
+  'static_engine:windborn_muse',
+  'static_engine:sphere_of_safety',
+  'static_engine:crawlspace',
+  'static_engine:silent_arbiter',
+  'static_engine:mirri_combat',
+  'static_engine:tetsuko_unblockable',
+  'static_engine:no_mercy',
+  'static_engine:dissipation_field',
+  'static_engine:darksteel_mutation',
+  'static_engine:imprisoned_in_the_moon',
+  'static_engine:laboratory_maniac',
+  'static_engine:mirror_gallery',
+  'static_engine:sakashima_legend_rule',
+  'static_engine:jaheira_tokens_mana',
+  'static_engine:enduring_vitality_mana',
+  'static_engine:night_sweets_foods_mana',
+  'static_engine:wild_growth_mana',
+  'static_engine:utopia_sprawl_mana',
+  'static_engine:liesa_exile_opp_dies',
+  'static_engine:gisa_exile_opp_dies',
+  'static_engine:solitary_confinement',
+  'static_engine:reidane_static',
+  'static_engine:bad_moon',
+  'static_engine:favorable_winds',
+  'static_engine:sokkas_charge',
+  'static_engine:grand_abolisher',
+  'static_engine:drana_and_linvala',
+  'static_engine:heartstone',
+  'static_engine:crackdown',
+  'static_engine:meekstone',
+  'static_engine:smoke',
+  'static_engine:warring_triad_body',
+  'static_engine:vadmir_new_blood',
+  'static_engine:hylda_tap_trigger',
+  'static_engine:sharae_tap_draw',
+  'static_engine:rhoda_tap_counter',
+  'static_engine:glaring_spotlight',
+  'static_engine:kira_glass_spinner',
+  'static_engine:lantern_of_insight',
+  'static_engine:professor_hojo',
+  'static_engine:clan_crafter',
+  'static_engine:esix_fractal_bloom',
+  'static_engine:edgar_gy_artifact',
+  'static_engine:banon_gy_creature',
+  'static_engine:satoru_ninjutsu',
+  'static_engine:aggressive_mining',
+  'static_engine:dredge',
+  'static_engine:cyan_cost_reduce',
+  'static_engine:clone_on_etb',
+  'static_engine:kutzil_stax',
+  'static_engine:voice_victory_stax',
+  'static_engine:aven_interrupter_tax',
+  'static_engine:springleaf_parade_mana',
+  'static_engine:benders_waterskin_untap',
+  'static_engine:unbound_flourishing',
+  'static_engine:honest_work',
+  'static_engine:devotion_not_creature',
+  'static_engine:abomination_cda',
 ]);
 
 function nextDetId(state: GameState, prefix: string, salt = 0): string {
@@ -146,6 +223,7 @@ function spawnTokens(
   const isCreatureTok = spec.typeLine.toLowerCase().includes('creature');
   const rep = applyTokenReplacements(state, controllerId, spec.count, {
     isCreatureToken: isCreatureTok,
+    tokenName: spec.name,
   });
   for (let i = 0; i < rep.finalCount; i++) {
     const id = nextDetId(state, 'rtok', i);
@@ -406,6 +484,25 @@ export function getExtendedSpellCostReduction(
         reduction += Math.max(0, c.card.cmc ?? 0);
       }
     }
+  } else if (nameLower === 'cyan, vengeful samurai') {
+    const gy = state.zones.graveyards[player.id] ?? [];
+    for (const id of gy) {
+      const c = state.cards[id];
+      if (c && isCreature(c.card)) reduction += 1;
+    }
+  } else if (nameLower === 'ancient stone idol') {
+    if (state.combat.active) {
+      reduction += state.combat.attackers.length;
+    }
+  } else if (nameLower === 'hagra mauling // hagra broodpit' || nameLower === 'hagra mauling') {
+    const anyOppHasNoBasics = state.players.some((opp) => {
+      if (opp.id === player.id || opp.eliminated) return false;
+      return !state.zones.battlefield.some((id) => {
+        const c = state.cards[id];
+        return Boolean(c && !isPhasedOut(c) && c.controllerId === opp.id && isBasicLand(c.card));
+      });
+    });
+    if (anyOppHasNoBasics) reduction += 1;
   } else if (/this spell costs \{1\} less to cast for each (?:instant and sorcery|card) in your graveyard/i.test(oracleLower)) {
     const gy = state.zones.graveyards[player.id] ?? [];
     for (const id of gy) {
@@ -469,11 +566,14 @@ export function getExtendedSpellCostReduction(
       continue;
     }
     if (pName === 'momo, friendly flier') {
-      // The first creature spell with flying you cast each turn costs {1} less to cast.
+      // "The first non-Lemur creature spell with flying you cast during each of your turns costs {1} less to cast."
+      const activePlayer = state.players[state.activePlayerIndex];
+      const isOwnTurn = activePlayer?.id === player.id;
+      const isLemur = cardInst.card.typeLine.toLowerCase().includes('lemur');
       const cardKws = [...cardInst.card.keywords, ...(cardInst.grantedKeywords ?? [])];
       const hasFly = hasKeyword(cardKws, 'flying') || /\bflying\b/i.test(oracleLower);
-      if (isCreature(cardInst.card) && hasFly) {
-        const alreadyCastFlying = state.log.some(
+      if (isOwnTurn && isCreature(cardInst.card) && !isLemur && hasFly) {
+        const alreadyCastNonLemurFlying = state.log.some(
           (entry) =>
             entry.turn === state.turnNumber &&
             entry.category === 'cast' &&
@@ -481,10 +581,11 @@ export function getExtendedSpellCostReduction(
             entry.instanceId &&
             state.cards[entry.instanceId] &&
             isCreature(state.cards[entry.instanceId].card) &&
+            !state.cards[entry.instanceId].card.typeLine.toLowerCase().includes('lemur') &&
             (hasKeyword(state.cards[entry.instanceId].card.keywords, 'flying') ||
               /\bflying\b/i.test(state.cards[entry.instanceId].card.oracleText ?? ''))
         );
-        if (!alreadyCastFlying) {
+        if (!alreadyCastNonLemurFlying) {
           reduction += 1;
         }
       }
@@ -999,7 +1100,11 @@ export function executeExtendedScriptedHandler(
   if (scriptId.startsWith('destroy_bonus:') || scriptId.startsWith('exile_bonus:')) {
     const isExile = scriptId.startsWith('exile_bonus:');
     const [, filter = 'creature', bonus = 'none'] = scriptId.split(':');
+    const oppOnlyText = /\ban?\s+opponent\s+controls\b|\byou\s+don't\s+control\b/i.test(
+      `${stackItem.abilityText ?? ''} ${stackItem.card?.oracleText ?? ''}`
+    );
     const pred = (c: CardInstance) => {
+      if (oppOnlyText && c.controllerId === controllerId) return false;
       if (filter === 'creature') return isCreature(c.card);
       if (filter === 'nonartifact_creature') return isCreature(c.card) && !isArtifact(c.card);
       if (filter === 'nonblack_creature') return isCreature(c.card) && !c.card.colors.includes('B');
@@ -1306,7 +1411,7 @@ export function executeExtendedScriptedHandler(
       if (!gainRep.blocked && gainRep.finalDelta > 0) {
         controller.life += gainRep.finalDelta;
         recordTurnLifeChange(state, controllerId, gainRep.finalDelta);
-        cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
+        cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId, xValue: gainRep.finalDelta }, events);
       }
       events.push(`Gray Merchant of Asphodel drains ${n} life from each opponent (gained ${totalDrained}).`);
     } else if (kind === 'massacre_wurm') {
@@ -1516,6 +1621,13 @@ export function executeExtendedScriptedHandler(
       if (countMetric(state, controllerId, 'own_lands') >= 5) controller.manaPool.C += 2;
     } else if (kind === 'cabal_coffers') {
       controller.manaPool.B += countMetric(state, controllerId, 'swamps_you_control');
+    } else if (kind === 'selvala') {
+      const maxPow = countMetric(state, controllerId, 'greatest_power');
+      const cmdColors = controller.commanders.flatMap((cid) => state.cards[cid]?.card.colorIdentity ?? []);
+      const pick = (cmdColors.find((c) => c !== 'C') as ManaColor | undefined) ?? 'G';
+      controller.manaPool[pick] += Math.max(0, maxPow);
+    } else if (kind === 'gaeas_cradle') {
+      controller.manaPool.G += countMetric(state, controllerId, 'own_creatures');
     } else if (kind === 'nykthos' || kind === 'three_tree_city') {
       let bestColor: ManaColor = 'G';
       let bestVal = 0;
@@ -2182,13 +2294,27 @@ export function executeExtendedScriptedHandler(
   }
 
   if (scriptId === 'urzas_saga_construct') {
-    let artCount = 0;
-    for (const id of state.zones.battlefield) {
-      const c = state.cards[id];
-      if (c && !isPhasedOut(c) && c.controllerId === controllerId && isArtifact(c.card)) artCount++;
+    const rep = applyTokenReplacements(state, controllerId, 1, {
+      isCreatureToken: true,
+      tokenName: 'Construct',
+    });
+    for (let i = 0; i < rep.finalCount; i++) {
+      const id = nextDetId(state, 'rtok', i);
+      const inst = createTokenCardInstance({
+        instanceId: id,
+        controllerId,
+        name: 'Construct',
+        power: 0,
+        toughness: 0,
+        colors: [],
+        typeLine: 'Token Artifact Creature — Construct',
+        oracleText: 'This creature gets +1/+1 for each artifact you control.',
+        turnNumber: state.turnNumber,
+      });
+      state.cards[id] = inst;
+      state.zones.battlefield.push(id);
+      cb.fireTrigger(state, 'etb', { sourceInstanceId: id, actorPlayerId: controllerId }, events);
     }
-    const size = Math.max(1, artCount + 1);
-    spawnTokens(state, controllerId, { count: 1, name: 'Construct', power: size, toughness: size, colors: [], typeLine: 'Token Artifact Creature — Construct' }, events, cb);
     return true;
   }
 
@@ -2275,6 +2401,29 @@ export function executeExtendedScriptedHandler(
     );
     if (target) {
       moveCardToZone(state, target.instanceId, 'hand', { events });
+    }
+    return true;
+  }
+
+  if (scriptId === 'channel_eiganjo') {
+    const target = findTargetPermanent(
+      state,
+      stackItem.targets,
+      controllerId,
+      (c) => isCreature(c.card) && c.controllerId !== controllerId
+    );
+    if (target) {
+      const dmgRep = applyDamageReplacements(
+        state,
+        stackItem.sourceInstanceId,
+        { kind: 'creature', id: target.instanceId },
+        4,
+        false
+      );
+      if (!dmgRep.prevented && dmgRep.finalAmount > 0) {
+        target.damageMarked += dmgRep.finalAmount;
+        events.push(`Eiganjo, Seat of the Empire deals ${dmgRep.finalAmount} damage to ${target.card.name}.`);
+      }
     }
     return true;
   }
@@ -2491,7 +2640,7 @@ export function executeExtendedScriptedHandler(
           if (!gainRep.blocked && gainRep.finalDelta > 0) {
             controller.life += gainRep.finalDelta;
             recordTurnLifeChange(state, controllerId, gainRep.finalDelta);
-            cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
+            cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId, xValue: gainRep.finalDelta }, events);
           }
         }
       }
@@ -2745,7 +2894,7 @@ export function executeExtendedScriptedHandler(
       if (!gain.blocked && gain.finalDelta > 0) {
         controller.life += gain.finalDelta;
         recordTurnLifeChange(state, controllerId, gain.finalDelta);
-        cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
+        cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId, xValue: gain.finalDelta }, events);
       }
     } else if (slug === 'bolas_citadel_drain') {
       // {T}, Sacrifice ten nonland permanents: Each opponent loses 10 life.

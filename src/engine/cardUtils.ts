@@ -338,6 +338,19 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   "night of souls' betrayal",
   'chromatic lantern',
   'levitation',
+  'darksteel mutation',
+  'imprisoned in the moon',
+  'honest work',
+  'bad moon',
+  'favorable winds',
+  "sokka's charge",
+  'angel of vitality',
+  'righteous valkyrie',
+  'the warring triad',
+  'vadmir, new blood',
+  'abomination of llanowar',
+  'malignus',
+  'ragost, deft gastronaut',
 ]);
 
 const LAYER_ORACLE_PATTERN =
@@ -487,7 +500,17 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
       perm.baseToughnessOverride !== undefined ||
       (perm.removedKeywords && perm.removedKeywords.length > 0) ||
       (perm.counters['__switch_pt'] ?? 0) > 0 ||
-      Boolean(perm.notes && perm.notes.includes('__switch_pt'))
+      Boolean(
+        perm.notes &&
+          (perm.notes.includes('__switch_pt') ||
+            perm.notes.includes('polymorphists_jest_turn:') ||
+            perm.notes.includes('liquimetal_artifact_turn:') ||
+            perm.notes.includes('color_override_eot:') ||
+            perm.notes.includes('clone_is_') ||
+            perm.notes.includes('enduring_noncreature_enchantment') ||
+            perm.notes.includes('grave_betrayal_zombie') ||
+            perm.notes.includes('storm_of_souls_spirit'))
+      )
     ) {
       return true;
     }
@@ -533,6 +556,7 @@ const ABILITY_REMOVAL_SOURCE_NAMES = new Set([
   'polymorphist\'s jest',
   'turn to frog',
   'humble',
+  'honest work',
 ]);
 
 export function boardMayHaveAbilityRemoval(state: GameState): boolean {
@@ -1271,6 +1295,7 @@ export function createTokenCardInstance(params: {
   toughness: number;
   colors: ManaColor[];
   typeLine?: string;
+  oracleText?: string;
   keywords?: string[];
   tapped?: boolean;
   turnNumber: number;
@@ -1285,9 +1310,10 @@ export function createTokenCardInstance(params: {
     cmc: 0,
     typeLine,
     oracleText:
-      params.name.toLowerCase() === 'treasure'
+      params.oracleText ??
+      (params.name.toLowerCase() === 'treasure'
         ? '{T}, Sacrifice this artifact: Add one mana of any color.'
-        : (params.keywords ?? []).join(', '),
+        : (params.keywords ?? []).join(', ')),
     colors: [...params.colors],
     colorIdentity: [...params.colors],
     keywords: [...(params.keywords ?? [])],

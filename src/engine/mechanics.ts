@@ -30,6 +30,7 @@ import {
   parseManaCost,
   payManaCost,
 } from './mana';
+import { applyLifeChangeReplacements } from './replacements';
 import { initPlaneswalkerCounters, LOYALTY_ACTIVATED_TURN_KEY } from './planeswalkers';
 import { shuffleArray } from './rng';
 import {
@@ -1381,9 +1382,12 @@ export function resolveFight(
       if (aLifelink) {
         const ctrl = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
         if (ctrl) {
-          ctrl.life += totalSelfDmg;
-          recordTurnLifeChange(state, ctrl.id, totalSelfDmg);
-          fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id }, outEvents);
+          const rep = applyLifeChangeReplacements(state, ctrl.id, totalSelfDmg);
+          if (!rep.blocked && rep.finalDelta > 0) {
+            ctrl.life += rep.finalDelta;
+            recordTurnLifeChange(state, ctrl.id, rep.finalDelta);
+            fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id, xValue: rep.finalDelta }, outEvents);
+          }
         }
       }
     }
@@ -1409,23 +1413,29 @@ export function resolveFight(
     if (dmgA > 0 && aLifelink) {
       const ctrlA = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
       if (ctrlA) {
-        ctrlA.life += dmgA;
-        recordTurnLifeChange(state, ctrlA.id, dmgA);
-        const llMsg = `${ctrlA.name} gains ${dmgA} life from ${a.card.name}'s Lifelink.`;
-        outEvents.push(llMsg);
-        appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlA.id, cardName: a.card.name });
-        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlA.id }, outEvents);
+        const repA = applyLifeChangeReplacements(state, ctrlA.id, dmgA);
+        if (!repA.blocked && repA.finalDelta > 0) {
+          ctrlA.life += repA.finalDelta;
+          recordTurnLifeChange(state, ctrlA.id, repA.finalDelta);
+          const llMsg = `${ctrlA.name} gains ${repA.finalDelta} life from ${a.card.name}'s Lifelink.`;
+          outEvents.push(llMsg);
+          appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlA.id, cardName: a.card.name });
+          fireTriggers(state, 'gain_life', { actorPlayerId: ctrlA.id, xValue: repA.finalDelta }, outEvents);
+        }
       }
     }
     if (dmgB > 0 && bLifelink) {
       const ctrlB = state.players.find((p) => p.id === b.controllerId && !p.eliminated);
       if (ctrlB) {
-        ctrlB.life += dmgB;
-        recordTurnLifeChange(state, ctrlB.id, dmgB);
-        const llMsg = `${ctrlB.name} gains ${dmgB} life from ${b.card.name}'s Lifelink.`;
-        outEvents.push(llMsg);
-        appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlB.id, cardName: b.card.name });
-        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlB.id }, outEvents);
+        const repB = applyLifeChangeReplacements(state, ctrlB.id, dmgB);
+        if (!repB.blocked && repB.finalDelta > 0) {
+          ctrlB.life += repB.finalDelta;
+          recordTurnLifeChange(state, ctrlB.id, repB.finalDelta);
+          const llMsg = `${ctrlB.name} gains ${repB.finalDelta} life from ${b.card.name}'s Lifelink.`;
+          outEvents.push(llMsg);
+          appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlB.id, cardName: b.card.name });
+          fireTriggers(state, 'gain_life', { actorPlayerId: ctrlB.id, xValue: repB.finalDelta }, outEvents);
+        }
       }
     }
 
@@ -2079,7 +2089,21 @@ export function activateStandardTokenAbility(
     return { ok: false, error: `You do not control ${inst.card.name}.`, events };
   }
 
-  const kind = detectStandardTokenKind(inst.card);
+  let kind = detectStandardTokenKind(inst.card);
+  // Ragost, Deft Gastronaut: Artifacts you control are Foods and have "{2}, {T}, Sacrifice this artifact: You gain 3 life."
+  if (!kind && inst.card.typeLine.toLowerCase().includes('artifact')) {
+    const hasRagost = state.zones.battlefield.some((bfId) => {
+      const p = state.cards[bfId];
+      return Boolean(
+        p &&
+          !isPhasedOut(p) &&
+          !p.faceDown &&
+          p.controllerId === playerId &&
+          p.card.name.trim().toLowerCase() === 'ragost, deft gastronaut'
+      );
+    });
+    if (hasRagost) kind = 'food';
+  }
   if (!kind) {
     return { ok: false, error: `${inst.card.name} is not a Treasure, Clue, Food, or Blood artifact.`, events };
   }
@@ -2191,9 +2215,13 @@ export function activateStandardTokenAbility(
     inst.tapped = true;
     sacrificeToken();
 
-    player.life += 3;
-    recordTurnLifeChange(state, player.id, 3);
-    const msg = `${player.name} pays {2} and sacrifices ${inst.card.name} to gain 3 life (life: ${player.life}).`;
+    const lifeRep = applyLifeChangeReplacements(state, player.id, 3);
+    const gained = !lifeRep.blocked && lifeRep.finalDelta > 0 ? lifeRep.finalDelta : 0;
+    if (gained > 0) {
+      player.life += gained;
+      recordTurnLifeChange(state, player.id, gained);
+    }
+    const msg = `${player.name} pays {2} and sacrifices ${inst.card.name} to gain ${gained} life (life: ${player.life}).`;
     events.push(msg);
     appendLog(state, 'ability', msg, {
       actorPlayerId: playerId,
@@ -2201,9 +2229,11 @@ export function activateStandardTokenAbility(
       instanceId,
     });
 
-    fireTriggers(state, 'gain_life', { actorPlayerId: playerId }, events);
+    if (gained > 0) {
+      fireTriggers(state, 'gain_life', { actorPlayerId: playerId, xValue: gained }, events);
+    }
     runStateBasedActions(state, events);
-    return { ok: true, tokenKind: 'food', lifeGained: 3, events };
+    return { ok: true, tokenKind: 'food', lifeGained: gained, events };
   }
 
   // --- BLOOD: {1}, {T}, Discard a card, Sacrifice: Draw 1 card (CR 111.10g) ---
@@ -2442,6 +2472,30 @@ export function validateGoadAttackDeclarations(
 
     const decl = declByAttacker.get(id);
     if (!decl) {
+      // CR 508.1d: Never require attacking if all legal targets impose an attack tax (Ghostly Prison / Propaganda / Windborn Muse / Sphere of Safety)
+      // or an attacker limit (Silent Arbiter / Crawlspace / tapped Mirri) is already satisfied!
+      const hasSilentArbiter = state.zones.battlefield.some((bfId) => {
+        const p = state.cards[bfId];
+        return Boolean(p && !isPhasedOut(p) && !p.faceDown && p.card.name.trim().toLowerCase() === 'silent arbiter');
+      });
+      if (hasSilentArbiter && declarations.length >= 1) continue;
+      const anyFreeTarget = goad.requiredDefendingPlayerIds.some((defId) => {
+        const hasTaxOrCap = state.zones.battlefield.some((bfId) => {
+          const p = state.cards[bfId];
+          if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== defId) return false;
+          const n = p.card.name.trim().toLowerCase();
+          return (
+            n === 'ghostly prison' ||
+            n === 'propaganda' ||
+            n === 'windborn muse' ||
+            n === 'sphere of safety' ||
+            (n === 'crawlspace' && declarations.filter((d) => d.defendingPlayerId === defId).length >= 2) ||
+            (n === 'mirri, weatherlight duelist' && p.tapped && declarations.filter((d) => d.defendingPlayerId === defId).length >= 1)
+          );
+        });
+        return !hasTaxOrCap;
+      });
+      if (!anyFreeTarget) continue;
       return {
         ok: false,
         error: `${inst.card.name} is goaded and must attack this combat if able.`,
