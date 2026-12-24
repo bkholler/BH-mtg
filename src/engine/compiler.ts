@@ -6,6 +6,17 @@ import { getExtraScriptedStapleTier } from './staplesExtra';
 
 const compilationCache = new Map<string, { tier: AutomationTier; effects: CompiledCardEffect[] }>();
 
+interface WeakCompiledEntry {
+  name: string;
+  typeLine: string;
+  oracleText: string | undefined;
+  producedMana: readonly string[] | undefined;
+  result: { tier: AutomationTier; effects: CompiledCardEffect[] };
+}
+
+const weakCompilationCache = new WeakMap<CardData, WeakCompiledEntry>();
+const modalClauseCache = new Map<string, CompiledCardEffect[]>();
+
 /**
  * Compile a Scryfall `CardData` into structured `CompiledCardEffect[]` and an `AutomationTier`.
  *
@@ -21,9 +32,28 @@ export function compileCard(card: CardData): {
   tier: AutomationTier;
   effects: CompiledCardEffect[];
 } {
+  // Fast-path: O(1) WeakMap identity hit with pointer-equality guard (zero string allocation!)
+  const weakHit = weakCompilationCache.get(card);
+  if (
+    weakHit &&
+    weakHit.name === card.name &&
+    weakHit.typeLine === card.typeLine &&
+    weakHit.oracleText === card.oracleText &&
+    weakHit.producedMana === card.producedMana
+  ) {
+    return weakHit.result;
+  }
+
   const cacheKey = `${card.name}::${card.typeLine}::${card.oracleText}`;
   const cached = compilationCache.get(cacheKey);
   if (cached) {
+    weakCompilationCache.set(card, {
+      name: card.name,
+      typeLine: card.typeLine,
+      oracleText: card.oracleText,
+      producedMana: card.producedMana,
+      result: cached,
+    });
     return cached;
   }
 
@@ -33,6 +63,13 @@ export function compileCard(card: CardData): {
     const tier = getExtraScriptedStapleTier(scripted);
     const result = { tier, effects: scripted };
     compilationCache.set(cacheKey, result);
+    weakCompilationCache.set(card, {
+      name: card.name,
+      typeLine: card.typeLine,
+      oracleText: card.oracleText,
+      producedMana: card.producedMana,
+      result,
+    });
     return result;
   }
 
@@ -53,6 +90,13 @@ export function compileCard(card: CardData): {
     }
     const result = { tier: 'compiled' as AutomationTier, effects };
     compilationCache.set(cacheKey, result);
+    weakCompilationCache.set(card, {
+      name: card.name,
+      typeLine: card.typeLine,
+      oracleText: card.oracleText,
+      producedMana: card.producedMana,
+      result,
+    });
     return result;
   }
 
@@ -78,6 +122,13 @@ export function compileCard(card: CardData): {
 
   const result = { tier: report.tier, effects: finalEffects };
   compilationCache.set(cacheKey, result);
+  weakCompilationCache.set(card, {
+    name: card.name,
+    typeLine: card.typeLine,
+    oracleText: card.oracleText,
+    producedMana: card.producedMana,
+    result,
+  });
   return result;
 }
 
@@ -91,6 +142,10 @@ export function compileModalModeClauses(
 ): CompiledCardEffect[] {
   const joined = modeClauses.join('\n').trim();
   if (!joined) return [];
+  const modalKey = `${card.name}::${card.typeLine}::${joined}`;
+  const cachedModal = modalClauseCache.get(modalKey);
+  if (cachedModal) return cachedModal;
+
   const syntheticCard: CardData = { ...card, oracleText: joined };
   const effects = parseExtendedCardEffects(syntheticCard);
   const report = classifyCardCoverage(syntheticCard, effects);
@@ -103,6 +158,8 @@ export function compileModalModeClauses(
       tier: report.tier,
     });
   }
+  if (modalClauseCache.size > 2000) modalClauseCache.clear();
+  modalClauseCache.set(modalKey, effects);
   return effects;
 }
 

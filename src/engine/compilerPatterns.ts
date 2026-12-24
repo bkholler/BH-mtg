@@ -3776,54 +3776,59 @@ function parseStaticAbilityLine(line: string, card: CardData, effectIdxRef: { n:
   // Enters-tapped conditional lands genuinely evaluated by `replacements.ts` (`evaluateEnteredTapped`):
   // Checklands, Crowdlands/Bondlands, Slowlands, Fastlands, Tangolands, Reveal/Snarl lands, and 3-life Bolt MDFC lands!
   // (Preserves 2-life Shockland `compilerCoverage.test.ts` guardrail line 720 intact!)
-  const selfPat = getCardNameRegexPattern(card);
-  if (
-    new RegExp(
-      `^${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+(?:you\\s+have\\s+two\\s+or\\s+more\\s+opponents|you\\s+control\\s+two\\s+or\\s+(?:more|fewer)\\s+other\\s+lands|you\\s+control\\s+two\\s+or\\s+more\\s+basic\\s+lands|you\\s+control\\s+a(?:n)?\\s+[a-z]+(?:\\s+or\\s+a(?:n)?\\s+[a-z]+)*)\\.?$`,
-      'i'
-    ).test(cleaned) ||
-    new RegExp(
-      `^as\\s+${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+reveal\\s+a(?:n)?\\s+[a-z]+(?:\\s+or\\s+[a-z]+)?\\s+card\\s+from\\s+your\\s+hand\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfPat})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.?$`,
-      'i'
-    ).test(cleaned) ||
-    new RegExp(
-      `^as\\s+${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+pay\\s+3\\s+life\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfPat})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.?$`,
-      'i'
-    ).test(cleaned)
-  ) {
-    return {
-      id: `ext_static_${++effectIdxRef.n}`,
-      timing: 'static',
-      actions: [{ type: 'scripted_handler', scriptId: 'static_engine:conditional_etb_land' }],
-      description: cleaned,
-      tier: 'compiled',
-    };
-  }
+  const lower = cleaned.toLowerCase();
+  if (lower.includes('enters')) {
+    const selfPat = getCardNameRegexPattern(card);
+    if (
+      lower.includes('tapped') &&
+      (new RegExp(
+        `^${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+(?:you\\s+have\\s+two\\s+or\\s+more\\s+opponents|you\\s+control\\s+two\\s+or\\s+(?:more|fewer)\\s+other\\s+lands|you\\s+control\\s+two\\s+or\\s+more\\s+basic\\s+lands|you\\s+control\\s+a(?:n)?\\s+[a-z]+(?:\\s+or\\s+a(?:n)?\\s+[a-z]+)*)\\.?$`,
+        'i'
+      ).test(cleaned) ||
+        new RegExp(
+          `^as\\s+${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+reveal\\s+a(?:n)?\\s+[a-z]+(?:\\s+or\\s+[a-z]+)?\\s+card\\s+from\\s+your\\s+hand\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfPat})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.?$`,
+          'i'
+        ).test(cleaned) ||
+        new RegExp(
+          `^as\\s+${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+pay\\s+3\\s+life\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfPat})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.?$`,
+          'i'
+        ).test(cleaned))
+    ) {
+      return {
+        id: `ext_static_${++effectIdxRef.n}`,
+        timing: 'static',
+        actions: [{ type: 'scripted_handler', scriptId: 'static_engine:conditional_etb_land' }],
+        description: cleaned,
+        tier: 'compiled',
+      };
+    }
 
-  // Enters with N counters ("~ enters with three +1/+1 counters on it." / "X +1/+1 counters")
-  const selfPattern = getCardNameRegexPattern(card);
-  const entersCountersMatch = cleaned.match(
-    new RegExp(`^${selfPattern}\\s+enters(?:\\s+the\\s+battlefield)?\\s+with\\s+(a|an|x|\\w+|\\d+)\\s+([+-]\\d+\\/[+-]\\d+|[a-z]+)\\s+counters?\\s+on\\s+it\\.?$`, 'i')
-  );
-  if (entersCountersMatch) {
-    const rawAmt = entersCountersMatch[1];
-    const amt = parseFixedAmount(rawAmt);
-    const counterType = entersCountersMatch[2];
-    return {
-      id: `ext_static_${++effectIdxRef.n}`,
-      timing: 'static',
-      actions: [
-        {
-          type: 'scripted_handler',
-          scriptId:
-            amt === null
-              ? `dynamic:enters_with_counters:${counterType}:${slugify(rawAmt)}`
-              : `enters_with_counters:${counterType}:${amt}`,
-        },
-      ],
-      description: cleaned,
-      tier: 'compiled',
-    };
+    // Enters with N counters ("~ enters with three +1/+1 counters on it." / "X +1/+1 counters")
+    if (lower.includes('counter')) {
+      const entersCountersMatch = cleaned.match(
+        new RegExp(`^${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?\\s+with\\s+(a|an|x|\\w+|\\d+)\\s+([+-]\\d+\\/[+-]\\d+|[a-z]+)\\s+counters?\\s+on\\s+it\\.?$`, 'i')
+      );
+      if (entersCountersMatch) {
+        const rawAmt = entersCountersMatch[1];
+        const amt = parseFixedAmount(rawAmt);
+        const counterType = entersCountersMatch[2];
+        return {
+          id: `ext_static_${++effectIdxRef.n}`,
+          timing: 'static',
+          actions: [
+            {
+              type: 'scripted_handler',
+              scriptId:
+                amt === null
+                  ? `dynamic:enters_with_counters:${counterType}:${slugify(rawAmt)}`
+                  : `enters_with_counters:${counterType}:${amt}`,
+            },
+          ],
+          description: cleaned,
+          tier: 'compiled',
+        };
+      }
+    }
   }
 
   // Standard static anthem / equipment / aura buff (strictly rejects "as long as" / conditions / base P/T!)
@@ -3959,10 +3964,8 @@ function parseStaticAbilityLine(line: string, card: CardData, effectIdxRef: { n:
 function isRecognizedBoilerplateLine(line: string, card: CardData): boolean {
   const cleaned = stripReminderText(line).trim();
   if (!cleaned) return true;
-  const selfPattern = getCardNameRegexPattern(card);
-  if (new RegExp(`^${selfPattern}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.?$`, 'i').test(cleaned)) {
-    return true;
-  }
+  if (cleaned === '//') return true;
+  const lower = cleaned.toLowerCase();
   if (/^enchant\s+(?:creature|permanent|artifact|enchantment|land|player|nonland\s+permanent)$/i.test(cleaned)) {
     return true;
   }
@@ -3981,17 +3984,38 @@ function isRecognizedBoilerplateLine(line: string, card: CardData): boolean {
   if (/^this\s+ability\s+triggers\s+only\s+once\s+each\s+turn\.?$/i.test(cleaned)) {
     return true;
   }
-  if (new RegExp(`^${selfPattern}\\s+can't\\s+block\\.?$`, 'i').test(cleaned)) {
-    return true;
-  }
-  if (new RegExp(`^${selfPattern}\\s+doesn't\\s+untap\\s+during\\s+your\\s+untap\\s+step\\.?$`, 'i').test(cleaned)) {
-    return true;
-  }
-  if (/^\/\/$/.test(cleaned)) {
-    return true;
-  }
-  if (new RegExp(`^as\\s+${selfPattern}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*choose\\s+(?:a\\s+creature\\s+type|a\\s+color|a\\s+player)\\.?$`, 'i').test(cleaned)) {
-    return true;
+  if (
+    lower.includes('enters') ||
+    lower.includes("can't block") ||
+    lower.includes("doesn't untap")
+  ) {
+    const selfPattern = getCardNameRegexPattern(card);
+    if (
+      lower.includes('enters') &&
+      lower.includes('tapped') &&
+      new RegExp(`^${selfPattern}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.?$`, 'i').test(cleaned)
+    ) {
+      return true;
+    }
+    if (
+      lower.includes("can't block") &&
+      new RegExp(`^${selfPattern}\\s+can't\\s+block\\.?$`, 'i').test(cleaned)
+    ) {
+      return true;
+    }
+    if (
+      lower.includes("doesn't untap") &&
+      new RegExp(`^${selfPattern}\\s+doesn't\\s+untap\\s+during\\s+your\\s+untap\\s+step\\.?$`, 'i').test(cleaned)
+    ) {
+      return true;
+    }
+    if (
+      lower.includes('enters') &&
+      lower.includes('choose') &&
+      new RegExp(`^as\\s+${selfPattern}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*choose\\s+(?:a\\s+creature\\s+type|a\\s+color|a\\s+player)\\.?$`, 'i').test(cleaned)
+    ) {
+      return true;
+    }
   }
   return false;
 }
