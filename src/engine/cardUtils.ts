@@ -117,20 +117,266 @@ export function getFrontFaceTypeLine(card: CardData): string {
   return getCardTypeFlags(card).frontFaceTypeLine;
 }
 
+export function getActiveFaceIndex(instance: CardInstance): number {
+  return instance.activeFaceIndex ?? 0;
+}
+
 export function getActiveFaceTypeLine(instance: CardInstance): string {
+  const faceIdx = instance.activeFaceIndex ?? 0;
   if (
-    instance.activeFaceIndex !== undefined &&
-    instance.card.cardFaces?.[instance.activeFaceIndex]?.typeLine
+    instance.card.cardFaces &&
+    instance.card.cardFaces.length > 0 &&
+    instance.card.cardFaces[faceIdx]?.typeLine
   ) {
-    return instance.card.cardFaces[instance.activeFaceIndex].typeLine;
+    return instance.card.cardFaces[faceIdx].typeLine;
   }
-  if (instance.activeFaceIndex === 1) {
+  if (faceIdx === 1) {
     const slashIdx = instance.card.typeLine.indexOf('//');
     if (slashIdx > 0) {
       return instance.card.typeLine.slice(slashIdx + 2).trim();
     }
   }
   return getFrontFaceTypeLine(instance.card);
+}
+
+/** Return the active face's name for DFC/MDFC permanents (or full name for single-faced cards). */
+export function getActiveFaceName(instance: CardInstance): string {
+  const card = instance.card;
+  if (card.layout === 'split') return card.name;
+  const faceIdx = instance.activeFaceIndex ?? 0;
+  if (card.cardFaces && card.cardFaces.length > 0 && card.cardFaces[faceIdx]?.name) {
+    return card.cardFaces[faceIdx].name;
+  }
+  const slashIdx = card.name.indexOf(' // ');
+  if (slashIdx > 0) {
+    return faceIdx === 1 ? card.name.slice(slashIdx + 4).trim() : card.name.slice(0, slashIdx).trim();
+  }
+  return card.name;
+}
+
+/** Return the active face's Oracle text for DFC/MDFC permanents (never leaking the inactive face!). */
+export function getActiveFaceOracleText(instance: CardInstance): string {
+  const card = instance.card;
+  if (card.layout === 'split') return card.oracleText ?? '';
+  const faceIdx = instance.activeFaceIndex ?? 0;
+  if (card.cardFaces && card.cardFaces.length > 0) {
+    const face = card.cardFaces[faceIdx] ?? card.cardFaces[0];
+    if (face?.oracleText !== undefined) {
+      return face.oracleText;
+    }
+  }
+  const raw = card.oracleText ?? '';
+  if ((card.name.includes(' // ') || card.typeLine.includes(' // ')) && /\r?\n\/\/\r?\n|\s+\/\/\s+/.test(raw)) {
+    const parts = raw.split(/\r?\n\/\/\r?\n|\s+\/\/\s+/);
+    if (parts[faceIdx] !== undefined) {
+      return parts[faceIdx].trim();
+    }
+  }
+  return raw;
+}
+
+/** Return the active face's starting loyalty string (undefined when the active face is not a Planeswalker). */
+export function getActiveFaceLoyalty(instance: CardInstance): string | undefined {
+  const card = instance.card;
+  const faceIdx = instance.activeFaceIndex ?? 0;
+  if (card.cardFaces && card.cardFaces.length > 0) {
+    const face = card.cardFaces[faceIdx];
+    if (face) {
+      if (face.loyalty !== undefined) return face.loyalty;
+      if (!face.typeLine.toLowerCase().includes('planeswalker')) return undefined;
+    }
+  }
+  if (!getActiveFaceTypeLine(instance).toLowerCase().includes('planeswalker')) {
+    return undefined;
+  }
+  return card.loyalty;
+}
+
+/** True when `instance` is currently a Planeswalker on its active face (respecting DFC `activeFaceIndex` & face-down). */
+export function isActivePlaneswalker(instance: CardInstance): boolean {
+  if (instance.faceDown) return false;
+  return getActiveFaceTypeLine(instance).toLowerCase().includes('planeswalker');
+}
+
+/** True when `instance` is currently an Artifact on its active face. */
+export function isActiveArtifact(instance: CardInstance): boolean {
+  if (instance.faceDown) return false;
+  return getActiveFaceTypeLine(instance).toLowerCase().includes('artifact');
+}
+
+/** True when `instance` is currently an Enchantment on its active face. */
+export function isActiveEnchantment(instance: CardInstance): boolean {
+  if (instance.faceDown) return false;
+  return getActiveFaceTypeLine(instance).toLowerCase().includes('enchantment');
+}
+
+/** True when `instance` is currently Legendary on its active face. */
+export function isActiveLegendary(instance: CardInstance): boolean {
+  if (instance.faceDown) return false;
+  return getActiveFaceTypeLine(instance).toLowerCase().includes('legendary');
+}
+
+function getCardFaceNamePair(card: CardData): [string, string] | null {
+  if (card.cardFaces && card.cardFaces.length >= 2) {
+    return [card.cardFaces[0].name ?? '', card.cardFaces[1].name ?? ''];
+  }
+  const slashIdx = card.name.indexOf(' // ');
+  if (slashIdx > 0) {
+    return [card.name.slice(0, slashIdx).trim(), card.name.slice(slashIdx + 4).trim()];
+  }
+  return null;
+}
+
+function getCardFaceOraclePair(card: CardData): [string, string] | null {
+  if (card.cardFaces && card.cardFaces.length >= 2) {
+    const o0 = card.cardFaces[0].oracleText ?? '';
+    const o1 = card.cardFaces[1].oracleText ?? '';
+    if (o0 || o1) return [o0, o1];
+  }
+  const raw = card.oracleText ?? '';
+  if ((card.name.includes(' // ') || card.typeLine.includes(' // ')) && /\r?\n\/\/\r?\n|\s+\/\/\s+/.test(raw)) {
+    const parts = raw.split(/\r?\n\/\/\r?\n|\s+\/\/\s+/);
+    if (parts.length >= 2) return [parts[0].trim(), parts[1].trim()];
+  }
+  return null;
+}
+
+function getCardFaceTypePair(card: CardData): [string, string] | null {
+  if (card.cardFaces && card.cardFaces.length >= 2) {
+    return [card.cardFaces[0].typeLine ?? '', card.cardFaces[1].typeLine ?? ''];
+  }
+  const slashIdx = card.typeLine.indexOf('//');
+  if (slashIdx > 0) {
+    return [card.typeLine.slice(0, slashIdx).trim(), card.typeLine.slice(slashIdx + 2).trim()];
+  }
+  return null;
+}
+
+function effectHasTransformSelf(eff: CompiledCardEffect): boolean {
+  return eff.actions.some(
+    (a) => a.type === 'scripted_handler' && a.scriptId.includes('transform_self')
+  );
+}
+
+/**
+ * Determine whether `eff` belongs to the currently active face of a DFC/MDFC permanent (`activeFaceIndex`: 0 or 1).
+ * Single-faced, split, and adventure cards return `true` in O(1) with zero allocation.
+ */
+export function effectBelongsToActiveFace(
+  instance: CardInstance,
+  eff: CompiledCardEffect,
+  allEffects?: readonly CompiledCardEffect[]
+): boolean {
+  const card = instance.card;
+  if (card.layout === 'split' || card.layout === 'adventure') return true;
+  const isDfc =
+    card.name.includes(' // ') ||
+    card.typeLine.includes(' // ') ||
+    (card.cardFaces !== undefined && card.cardFaces.length >= 2);
+  if (!isDfc) return true;
+
+  const activeIdx: 0 | 1 = (instance.activeFaceIndex ?? 0) === 1 ? 1 : 0;
+  const desc = (eff.description ?? '').trim();
+  const descLower = desc.toLowerCase();
+
+  // 1. Explicit face markers in hand-scripted descriptions (e.g. "+2 (Back):", "Back face Planeswalker:")
+  if (/\(back\)|\bback\s+face\b/.test(descLower)) {
+    return activeIdx === 1;
+  }
+  if (/\(front\)|\bfront\s+face\b/.test(descLower)) {
+    return activeIdx === 0;
+  }
+
+  // 2. Planeswalker loyalty abilities belong strictly to the Planeswalker face
+  const typePair = getCardFaceTypePair(card);
+  const isLoyaltyDesc =
+    eff.id.startsWith('ext_loyalty:') || /^[+−–-](?:\d+|x)\s*:|^0\s*:/i.test(desc);
+  if (isLoyaltyDesc && typePair) {
+    const f0Pw = typePair[0].toLowerCase().includes('planeswalker');
+    const f1Pw = typePair[1].toLowerCase().includes('planeswalker');
+    if (f1Pw && !f0Pw) return activeIdx === 1;
+    if (f0Pw && !f1Pw) return activeIdx === 0;
+  }
+
+  // 3. Per-face Oracle text matching (exact for Oracle-compiled & dual-face cardFaces entries)
+  const oraclePair = getCardFaceOraclePair(card);
+  if (oraclePair) {
+    const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+    const o0 = norm(oraclePair[0]);
+    const o1 = norm(oraclePair[1]);
+    const dNorm = norm(desc);
+    if (dNorm.length >= 8) {
+      const probe = dNorm.length > 48 ? dNorm.slice(0, 48) : dNorm;
+      const in0 = o0.includes(dNorm) || o0.includes(probe);
+      const in1 = o1.includes(dNorm) || o1.includes(probe);
+      if (in0 && !in1) return activeIdx === 0;
+      if (in1 && !in0) return activeIdx === 1;
+      if (in0 && in1 && allEffects) {
+        // Identical ability printed on both faces (e.g. Tovolar draw trigger): 1st -> face 0, 2nd -> face 1
+        const myIdx = allEffects.findIndex((e) => e.id === eff.id);
+        const firstSameIdx = allEffects.findIndex(
+          (e) => norm(e.description ?? '') === dNorm && e.timing === eff.timing
+        );
+        if (myIdx !== -1 && firstSameIdx !== -1 && myIdx !== firstSameIdx) {
+          return activeIdx === 1;
+        }
+        return activeIdx === 0;
+      }
+    }
+    // Check unique mana cost signature (e.g. "{X}{R}{G}:", "{3}{B}:", "{4}{U}{B}{R}:")
+    const costMatch = desc.match(/^(\{[^}]+\}(?:\{[^}]+\})*(?:,\s*\{T\})?)\s*:/i);
+    if (costMatch) {
+      const costLower = costMatch[1].toLowerCase();
+      const cIn0 = o0.includes(costLower);
+      const cIn1 = o1.includes(costLower);
+      if (cIn0 && !cIn1) return activeIdx === 0;
+      if (cIn1 && !cIn0) return activeIdx === 1;
+    }
+  }
+
+  // 4. Unique face-name mention in description (e.g. "The Prismatic Bridge — ...", "Tergrid's Lantern — ...", "Venom", "Eddie Brock")
+  const namePair = getCardFaceNamePair(card);
+  if (namePair) {
+    const f0Full = namePair[0].toLowerCase();
+    const f1Full = namePair[1].toLowerCase();
+    const f0Short = f0Full.split(',')[0].trim();
+    const f1Short = f1Full.split(',')[0].trim();
+
+    const f1FullUnique = f1Full.length >= 3 && !f0Full.includes(f1Full);
+    const f0FullUnique = f0Full.length >= 3 && !f1Full.includes(f0Full);
+    const f1ShortUnique = f1Short.length >= 4 && !f0Full.includes(f1Short);
+    const f0ShortUnique = f0Short.length >= 4 && !f1Full.includes(f0Short);
+
+    const mentionsBack =
+      (f1FullUnique && descLower.includes(f1Full)) ||
+      (f1ShortUnique && new RegExp(`\\b${f1Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descLower));
+    const mentionsFront =
+      (f0FullUnique && descLower.includes(f0Full)) ||
+      (f0ShortUnique && new RegExp(`\\b${f0Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descLower));
+
+    if (mentionsBack && !mentionsFront) return activeIdx === 1;
+    if (mentionsFront && !mentionsBack) return activeIdx === 0;
+  }
+
+  // 5. Transform-pivot partitioning for hand-scripted DFCs (`commandersTop1000.ts` / `commandersTop2000.ts`)
+  if (allEffects && allEffects.length > 1) {
+    const tIdx = allEffects.findIndex((e) => effectHasTransformSelf(e));
+    if (tIdx !== -1) {
+      const myIdx = allEffects.findIndex((e) => e.id === eff.id);
+      if (myIdx !== -1) {
+        return myIdx <= tIdx ? activeIdx === 0 : activeIdx === 1;
+      }
+    }
+  }
+
+  // 6. MDFC Spell // Land fallback: mana_ability belongs to the Land face when only back face is a Land
+  if (eff.timing === 'mana_ability' && typePair) {
+    const f0Land = typePair[0].toLowerCase().includes('land');
+    const f1Land = typePair[1].toLowerCase().includes('land');
+    if (f1Land && !f0Land) return activeIdx === 1;
+  }
+
+  return activeIdx === 0;
 }
 
 /** True when a multi-faced card (e.g. MDFC Spell // Land like Fell the Profane // Fell Mire) has a Land back face. */

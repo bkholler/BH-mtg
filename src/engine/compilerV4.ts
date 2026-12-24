@@ -29,6 +29,46 @@ export interface V4TriggerSpec {
   rawHeader: string;
 }
 
+/**
+ * Serialize a compiled `CompiledEffectAction` for embedded `optional_do:`, `modal:`,
+ * and `if_kicked:` expressions so `scripted_handler` IDs and detailed token/mana/scry/pump
+ * specs are preserved instead of collapsing to bare `'scripted_handler'` or `'create_token'`.
+ * Keeps bare `'draw'` for backward-compatible compiler snapshots (runtime reads count from text).
+ */
+export function serializeActionForEmbeddedExpr(a: CompiledEffectAction): string {
+  switch (a.type) {
+    case 'scripted_handler':
+      return a.scriptId;
+    case 'draw':
+      return 'draw';
+    case 'add_mana': {
+      const col = a.anyColor ? 'any' : a.colors.join('') || 'C';
+      return `v4:mana_add:${col}:${a.amount}`;
+    }
+    case 'scry':
+      return `v4:scry:${a.amount}`;
+    case 'surveil':
+      return `v4:surveil:${a.amount}`;
+    case 'add_counters':
+      return `v4:counters:${a.target}:${a.counterType}:${a.amount}`;
+    case 'pump_until_eot': {
+      const kws = a.keywords && a.keywords.length > 0 ? a.keywords.join('+') : 'none';
+      const pStr = `${a.power >= 0 ? '+' : ''}${a.power}`;
+      const tStr = `${a.toughness >= 0 ? '+' : ''}${a.toughness}`;
+      return `v4:grant_eot:${a.target}:${kws}:${pStr}/${tStr}`;
+    }
+    case 'create_token': {
+      const slugName = a.name.trim().replace(/\s+/g, '_');
+      const cols = a.colors.length > 0 ? a.colors.join('') : 'C';
+      const kwSeg = a.keywords && a.keywords.length > 0 ? `:${a.keywords.join('+')}` : '';
+      const tapSeg = a.tapped ? ':tapped' : '';
+      return `v4:tokens:${slugName}:${a.power}/${a.toughness}:${cols}:${a.count}${kwSeg}${tapSeg}`;
+    }
+    default:
+      return a.type;
+  }
+}
+
 // ============================================================================
 // Shared Normalization, Word-Number, Metric, Condition & Guardrail Helpers
 // ============================================================================
@@ -2705,7 +2745,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
       return [
         {
           type: 'scripted_handler',
-          scriptId: `optional_do:${slugify(pairedOpt[1])}->${inner.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+')}`,
+          scriptId: `optional_do:${slugify(pairedOpt[1])}->${inner.map(serializeActionForEmbeddedExpr).join('+')}`,
         },
       ];
     }
@@ -3940,7 +3980,7 @@ export function parseV4FullLine(
               actions: [
                 {
                   type: 'scripted_handler',
-                  scriptId: `optional_do:${slugify(reflexiveMatch[2])}->${innerActs.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+')}`,
+                  scriptId: `optional_do:${slugify(reflexiveMatch[2])}->${innerActs.map(serializeActionForEmbeddedExpr).join('+')}`,
                 },
               ],
               description: cleaned,

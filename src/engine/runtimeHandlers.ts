@@ -9,6 +9,7 @@ import type {
 } from '@/types';
 import {
   createTokenCardInstance,
+  getActiveFaceOracleText,
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasActiveLayerEffects,
@@ -48,27 +49,45 @@ export interface ExtendedRuntimeCallbacks {
   fireTrigger: (
     state: GameState,
     condition: 'etb' | 'dies' | 'landfall' | 'gain_life',
-    context: { sourceInstanceId?: string; actorPlayerId?: string },
+    context: {
+      sourceInstanceId?: string;
+      actorPlayerId?: string;
+      xValue?: number;
+      counterType?: string;
+      counterAmount?: number;
+    },
     events: string[]
   ) => void;
 }
 
 /**
- * Safely emit any `TriggerCondition` (including `'sacrifice'` and `'discard'`) while keeping
+ * Safely emit any `TriggerCondition` (including `'sacrifice'`, `'discard'`, `'counters_put'`) while keeping
  * `ExtendedRuntimeCallbacks['fireTrigger']` structurally compatible with `effects.ts`.
  */
 function emitTrigger(
   cb: ExtendedRuntimeCallbacks,
   state: GameState,
   condition: TriggerCondition,
-  context: { sourceInstanceId?: string; actorPlayerId?: string },
+  context: {
+    sourceInstanceId?: string;
+    actorPlayerId?: string;
+    xValue?: number;
+    counterType?: string;
+    counterAmount?: number;
+  },
   events: string[]
 ): void {
   (
     cb.fireTrigger as (
       st: GameState,
       cond: TriggerCondition,
-      ctx: { sourceInstanceId?: string; actorPlayerId?: string },
+      ctx: {
+        sourceInstanceId?: string;
+        actorPlayerId?: string;
+        xValue?: number;
+        counterType?: string;
+        counterAmount?: number;
+      },
       evs: string[]
     ) => void
   )(state, condition, context, events);
@@ -355,7 +374,7 @@ export function getExtendedSpellCostReduction(
 ): number {
   let reduction = 0;
   const nameLower = cardInst.card.name.toLowerCase();
-  const oracleLower = (cardInst.card.oracleText ?? '').toLowerCase();
+  const oracleLower = (cardInst.card.oracleText ?? '').toLowerCase().replace(/\([^)]*\)/g, '');
   const typeLower = cardInst.card.typeLine.toLowerCase();
   const colors = cardInst.card.colors;
 
@@ -490,94 +509,75 @@ export function getExtendedSpellCostReduction(
       continue;
     }
 
-    const rawOracle = perm.card.oracleText ?? '';
-    const pOracle = rawOracle.toLowerCase();
-    // Fast skip for ~97% of permanents: neither a named reducer nor containing "less" in oracle text
-    if (
-      !pOracle.includes('less') &&
-      pName !== 'goblin electromancer' &&
-      pName !== 'baral, chief of compliance' &&
-      pName !== 'primal amulet' &&
-      pName !== 'wadler' &&
-      pName !== 'foundry inspector' &&
-      pName !== 'etherium sculptor' &&
-      pName !== "jhoira's familiar" &&
-      pName !== 'enthusiastic mechanaut' &&
-      pName !== 'emerald medallion' &&
-      pName !== 'jet medallion' &&
-      pName !== 'pearl medallion' &&
-      pName !== 'ruby medallion' &&
-      pName !== 'sapphire medallion' &&
-      pName !== "herald's horn" &&
-      pName !== "urza's incubator" &&
-      pName !== 'goreclaw, terror of qal sisma' &&
-      pName !== 'historic'
-    ) {
+    const rawOracle = getActiveFaceOracleText(perm);
+    const pOracle = rawOracle.toLowerCase().replace(/\([^)]*\)/g, '');
+    const isNamedExtReducer =
+      pName === 'goblin electromancer' ||
+      pName === 'baral, chief of compliance' ||
+      pName === 'primal amulet' ||
+      pName === 'wadler' ||
+      pName === 'foundry inspector' ||
+      pName === 'etherium sculptor' ||
+      pName === "jhoira's familiar" ||
+      pName === 'enthusiastic mechanaut' ||
+      pName === 'emerald medallion' ||
+      pName === 'jet medallion' ||
+      pName === 'pearl medallion' ||
+      pName === 'ruby medallion' ||
+      pName === 'sapphire medallion' ||
+      pName === "herald's horn" ||
+      pName === "urza's incubator" ||
+      pName === 'goreclaw, terror of qal sisma' ||
+      pName === 'historic';
+
+    // Fast skip for ~97% of permanents: neither a named reducer nor containing "less" in active-face oracle text
+    if (!pOracle.includes('less') && !isNamedExtReducer) {
       continue;
     }
+
+    // Never mis-match scaling ("...for each..."), first-spell-each-turn ("The first ..."), or self-excluding ("other ... spells") clauses as flat reducers!
+    const pOracleFlat = pOracle
+      .split(/\r?\n/)
+      .filter((line) => !/\bfor\s+each\b|\bthe\s+first\b|\bother\s+(?:[a-z]+\s+)?spells?\s+you\s+cast\b/.test(line))
+      .join('\n');
 
     if (
       (pName === 'goblin electromancer' ||
         pName === 'baral, chief of compliance' ||
         pName === 'primal amulet' ||
         pName === 'wadler' ||
-        /\binstant and sorcery spells you cast cost \{(\d+)\} less/i.test(pOracle)) &&
+        /\binstant and sorcery spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat)) &&
       (isInstant(cardInst.card) || isSorcery(cardInst.card))
     ) {
-      const m = pOracle.match(/\binstant and sorcery spells you cast cost \{(\d+)\} less/i);
+      const m = pOracleFlat.match(/\binstant and sorcery spells you cast cost \{(\d+)\} less\b/i);
       reduction += m ? parseInt(m[1], 10) : 1;
     } else if (
       (pName === 'foundry inspector' ||
         pName === 'etherium sculptor' ||
         pName === "jhoira's familiar" ||
         pName === 'enthusiastic mechanaut' ||
-        /\bartifact spells you cast cost \{(\d+)\} less/i.test(pOracle)) &&
+        /\bartifact spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat)) &&
       isArtifact(cardInst.card)
     ) {
-      const m = pOracle.match(/\bartifact spells you cast cost \{(\d+)\} less/i);
+      const m = pOracleFlat.match(/\bartifact spells you cast cost \{(\d+)\} less\b/i);
       reduction += m ? parseInt(m[1], 10) : 1;
     } else if (
-      /\benchantment spells you cast cost \{(\d+)\} less/i.test(pOracle) &&
+      /\benchantment spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat) &&
       isEnchantment(cardInst.card)
     ) {
-      const m = pOracle.match(/\benchantment spells you cast cost \{(\d+)\} less/i);
+      const m = pOracleFlat.match(/\benchantment spells you cast cost \{(\d+)\} less\b/i);
       reduction += m ? parseInt(m[1], 10) : 1;
     } else if (
-      /\bnoncreature spells you cast cost \{(\d+)\} less/i.test(pOracle) &&
+      /\bnoncreature spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat) &&
       !isCreature(cardInst.card)
     ) {
-      const m = pOracle.match(/\bnoncreature spells you cast cost \{(\d+)\} less/i);
+      const m = pOracleFlat.match(/\bnoncreature spells you cast cost \{(\d+)\} less\b/i);
       reduction += m ? parseInt(m[1], 10) : 1;
-    } else if (
-      (pName === 'emerald medallion' || /\bgreen spells you cast cost \{1\} less/i.test(pOracle)) &&
-      colors.includes('G')
-    ) {
-      reduction += 1;
-    } else if (
-      (pName === 'jet medallion' || /\bblack spells you cast cost \{1\} less/i.test(pOracle)) &&
-      colors.includes('B')
-    ) {
-      reduction += 1;
-    } else if (
-      (pName === 'pearl medallion' || /\bwhite spells you cast cost \{1\} less/i.test(pOracle)) &&
-      colors.includes('W')
-    ) {
-      reduction += 1;
-    } else if (
-      (pName === 'ruby medallion' || /\bred spells you cast cost \{1\} less/i.test(pOracle)) &&
-      colors.includes('R')
-    ) {
-      reduction += 1;
-    } else if (
-      (pName === 'sapphire medallion' || /\bblue spells you cast cost \{1\} less/i.test(pOracle)) &&
-      colors.includes('U')
-    ) {
-      reduction += 1;
     } else if (
       (pName === "herald's horn" ||
         pName === "urza's incubator" ||
         pName === 'goreclaw, terror of qal sisma' ||
-        /\bcreature spells you cast cost \{(\d+)\} less/i.test(pOracle)) &&
+        /\bcreature spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat)) &&
       isCreature(cardInst.card)
     ) {
       if (pName === "urza's incubator") reduction += 2;
@@ -585,15 +585,32 @@ export function getExtendedSpellCostReduction(
         const basePow = parseInt(cardInst.card.power ?? '0', 10) || 0;
         if (basePow >= 4) reduction += 2;
       } else {
-        const m = pOracle.match(/\bcreature spells you cast cost \{(\d+)\} less/i);
+        const m = pOracleFlat.match(/\bcreature spells you cast cost \{(\d+)\} less\b/i);
         reduction += m ? parseInt(m[1], 10) : 1;
       }
     } else if (
-      (pName === 'historic' || /\bhistoric spells you cast cost \{(\d+)\} less/i.test(pOracle)) &&
+      (pName === 'historic' || /\bhistoric spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat)) &&
       (isArtifact(cardInst.card) || isLegendary(cardInst.card) || typeLower.includes('saga'))
     ) {
-      const m = pOracle.match(/\bhistoric spells you cast cost \{(\d+)\} less/i);
+      const m = pOracleFlat.match(/\bhistoric spells you cast cost \{(\d+)\} less\b/i);
       reduction += m ? parseInt(m[1], 10) : 1;
+    } else {
+      // Independent color checks so multi-color reducers (e.g. unscripted White + Blue reducers) apply each color cleanly!
+      if ((pName === 'emerald medallion' || /\bgreen spells you cast cost \{1\} less\b/i.test(pOracleFlat)) && colors.includes('G')) {
+        reduction += 1;
+      }
+      if ((pName === 'jet medallion' || /\bblack spells you cast cost \{1\} less\b/i.test(pOracleFlat)) && colors.includes('B')) {
+        reduction += 1;
+      }
+      if ((pName === 'pearl medallion' || /\bwhite spells you cast cost \{1\} less\b/i.test(pOracleFlat)) && colors.includes('W')) {
+        reduction += 1;
+      }
+      if ((pName === 'ruby medallion' || /\bred spells you cast cost \{1\} less\b/i.test(pOracleFlat)) && colors.includes('R')) {
+        reduction += 1;
+      }
+      if ((pName === 'sapphire medallion' || /\bblue spells you cast cost \{1\} less\b/i.test(pOracleFlat)) && colors.includes('U')) {
+        reduction += 1;
+      }
     }
   }
 
@@ -1284,7 +1301,7 @@ export function executeExtendedScriptedHandler(
       const gainRep = applyLifeChangeReplacements(state, controllerId, totalDrained);
       if (!gainRep.blocked && gainRep.finalDelta > 0) {
         controller.life += gainRep.finalDelta;
-        cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
+        cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId, xValue: gainRep.finalDelta }, events);
       }
       events.push(`Gray Merchant of Asphodel drains ${n} life from each opponent (gained ${totalDrained}).`);
     } else if (kind === 'massacre_wurm') {
@@ -2445,7 +2462,7 @@ export function executeExtendedScriptedHandler(
           const gainRep = applyLifeChangeReplacements(state, controllerId, totalDealt);
           if (!gainRep.blocked && gainRep.finalDelta > 0) {
             controller.life += gainRep.finalDelta;
-            cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
+            cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId, xValue: gainRep.finalDelta }, events);
           }
         }
       }
@@ -2692,7 +2709,7 @@ export function executeExtendedScriptedHandler(
       const gain = applyLifeChangeReplacements(state, controllerId, 10);
       if (!gain.blocked && gain.finalDelta > 0) {
         controller.life += gain.finalDelta;
-        cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
+        cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId, xValue: gain.finalDelta }, events);
       }
     } else if (slug === 'bolas_citadel_drain') {
       // {T}, Sacrifice ten nonland permanents: Each opponent loses 10 life.
@@ -2757,13 +2774,8 @@ export function executeExtendedScriptedHandler(
           events,
           onDied: (deadId, deadCtrl) => cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
         });
+        // korvold_sac_payoff listens to 'sacrifice' and cleanly adds the single +1/+1 counter and draws 1 card!
         emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: other.instanceId, actorPlayerId: controllerId }, events);
-        const self = state.cards[stackItem.sourceInstanceId];
-        if (self) {
-          const rep = applyCounterReplacements(state, self.instanceId, '+1/+1', 1, 'effect');
-          self.counters['+1/+1'] = (self.counters['+1/+1'] ?? 0) + rep.finalAmount;
-        }
-        cb.drawCards(state, controllerId, 1, events);
       }
     } else if (slug === 'ur_dragon_attack') {
       // Count attacking Dragons you control (min 1 if invoked directly outside combat)

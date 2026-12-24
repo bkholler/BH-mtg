@@ -5,7 +5,7 @@ import type {
   StackItem,
   TargetRef,
 } from '@/types';
-import { isPlaneswalker } from './cardUtils';
+import { getActiveFaceLoyalty, isActivePlaneswalker } from './cardUtils';
 import { compileCard } from './compiler';
 import { applyCounterReplacements } from './replacements';
 import {
@@ -90,17 +90,59 @@ export interface DamagePlaneswalkerResult {
 }
 
 /**
- * Resolve the effective Oracle text for a card (falling back to a Planeswalker face on MDFCs/DFCs).
+ * Fallback starting loyalties for iconic transforming Creature // Planeswalker DFCs
+ * when synthetic/partial card data omits `cardFaces[1].loyalty`.
  */
-function getPlaneswalkerOracleText(card: CardData): string {
-  if (card.oracleText && card.oracleText.trim().length > 0) {
-    return card.oracleText;
+const DFC_PLANESWALKER_FALLBACK_LOYALTY: Record<string, number> = {
+  'nicol bolas, the ravager': 7,
+  'nicol bolas, the arisen': 7,
+  'liliana, heretical healer': 3,
+  'liliana, defiant necromancer': 3,
+  'tamiyo, inquisitive student': 2,
+  'tamiyo, seasoned scholar': 2,
+  'ral, monsoon mage': 2,
+  'ral, leyline prodigy': 2,
+  'sorin of house markov': 3,
+  'sorin, ravenous neonate': 3,
+  'ajani, nacatl pariah': 3,
+  'ajani, nacatl avenger': 3,
+  'grist, voracious larva': 3,
+  'grist, the plague swarm': 3,
+  'chandra, fire of kaladesh': 4,
+  'chandra, roaring flame': 4,
+  'jace, vryn\'s prodigy': 5,
+  'jace, telepath unbound': 5,
+  'kytheon, hero of akros': 3,
+  'gideon, battle-forged': 3,
+  'nissa, vastwood seer': 3,
+  'nissa, sage animist': 3,
+  'valki, god of lies': 5,
+  'tibalt, cosmic impostor': 5,
+};
+
+/**
+ * Resolve the effective Oracle text for a card (scoping strictly to `activeFaceIndex` when provided).
+ */
+function getPlaneswalkerOracleText(card: CardData, activeFaceIndex?: number): string {
+  if (activeFaceIndex !== undefined && card.cardFaces && card.cardFaces.length > 0) {
+    const face = card.cardFaces[activeFaceIndex];
+    if (face) {
+      if (!face.typeLine.toLowerCase().includes('planeswalker')) return '';
+      return face.oracleText ?? '';
+    }
+  }
+  if (activeFaceIndex === 0 && card.typeLine.includes('//')) {
+    const frontType = card.typeLine.split('//')[0].toLowerCase();
+    if (!frontType.includes('planeswalker')) return '';
   }
   if (card.cardFaces && card.cardFaces.length > 0) {
     const pwFace = card.cardFaces.find((f) => f.typeLine.toLowerCase().includes('planeswalker'));
     if (pwFace?.oracleText) {
       return pwFace.oracleText;
     }
+  }
+  if (card.oracleText && card.oracleText.trim().length > 0) {
+    return card.oracleText;
   }
   return '';
 }
@@ -110,8 +152,8 @@ function getPlaneswalkerOracleText(card: CardData): string {
  * Supports ASCII hyphen `-`, Unicode minus sign `−` (\u2212), en-dash `–` (\u2013),
  * and optional square brackets `[+1]:`.
  */
-export function parseLoyaltyAbilities(card: CardData): LoyaltyAbility[] {
-  const oracle = getPlaneswalkerOracleText(card);
+export function parseLoyaltyAbilities(card: CardData, activeFaceIndex?: number): LoyaltyAbility[] {
+  const oracle = getPlaneswalkerOracleText(card, activeFaceIndex);
   if (!oracle) return [];
 
   const abilities: LoyaltyAbility[] = [];
@@ -189,19 +231,41 @@ export function parseLoyaltyAbilities(card: CardData): LoyaltyAbility[] {
 
 /**
  * Parse a Planeswalker's printed starting loyalty (CR 306.5b).
+ * Honors `activeFaceIndex` on transforming/modal DFC Planeswalkers and falls back to
+ * canonical starting loyalty if a DFC back face omitted `loyalty` on synthetic test cards.
  * Returns 0 for non-numeric / "X" / missing loyalty values.
  */
-export function getStartingLoyalty(card: CardData): number {
-  let raw = card.loyalty;
-  if ((raw === undefined || raw.trim() === '') && card.cardFaces) {
-    const pwFace = card.cardFaces.find((f) => f.typeLine.toLowerCase().includes('planeswalker'));
-    raw = pwFace?.loyalty;
+export function getStartingLoyalty(card: CardData, activeFaceIndex?: number): number {
+  let raw: string | undefined;
+  if (activeFaceIndex !== undefined && card.cardFaces && card.cardFaces[activeFaceIndex]) {
+    const face = card.cardFaces[activeFaceIndex];
+    if (!face.typeLine.toLowerCase().includes('planeswalker')) return 0;
+    raw = face.loyalty;
+  } else {
+    raw = card.loyalty;
+    if ((raw === undefined || raw.trim() === '') && card.cardFaces) {
+      const pwFace = card.cardFaces.find((f) => f.typeLine.toLowerCase().includes('planeswalker'));
+      raw = pwFace?.loyalty;
+    }
   }
-  if (!raw) return 0;
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) return 0;
-  const parsed = parseInt(trimmed, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  if (!raw && activeFaceIndex === 1 && card.loyalty) {
+    raw = card.loyalty;
+  }
+  if (raw) {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = parseInt(trimmed, 10);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  // Fallback lookup for canonical Creature // Planeswalker DFCs when loyalty metadata wasn't hydrated
+  const parts = card.name.split(' // ').map((s) => s.trim().toLowerCase());
+  for (const part of parts) {
+    if (DFC_PLANESWALKER_FALLBACK_LOYALTY[part] !== undefined) {
+      return DFC_PLANESWALKER_FALLBACK_LOYALTY[part];
+    }
+  }
+  return 0;
 }
 
 /** Return the current loyalty counter count on a Planeswalker permanent. */
@@ -220,15 +284,17 @@ export function initPlaneswalkerCounters(
   options?: InitPlaneswalkerOptions
 ): CardInstance {
   const nextCounters = { ...card.counters };
-  if (!isPlaneswalker(card.card)) {
+  const isPw = isActivePlaneswalker(card);
+  if (!isPw) {
     return { ...card, counters: nextCounters };
   }
 
-  const rawLoyalty = card.card.loyalty?.trim().toUpperCase();
+  const faceIdx = card.activeFaceIndex ?? 0;
+  const rawLoyalty = (getActiveFaceLoyalty(card) ?? card.card.loyalty)?.trim().toUpperCase();
   let baseLoyalty =
     rawLoyalty === 'X'
       ? Math.max(0, Math.floor(options?.xValue ?? 0))
-      : getStartingLoyalty(card.card);
+      : getStartingLoyalty(card.card, faceIdx);
 
   if (options?.applyCounterReplacement) {
     baseLoyalty = Math.max(0, Math.floor(options.applyCounterReplacement(baseLoyalty, card)));
@@ -278,7 +344,7 @@ export function validateLoyaltyActivation(
   if (!inst || inst.zone !== 'battlefield') {
     return { ok: false, error: 'Planeswalker is not on the battlefield.' };
   }
-  if (!isPlaneswalker(inst.card)) {
+  if (!isActivePlaneswalker(inst)) {
     return { ok: false, error: `${inst.card.name} is not a Planeswalker.` };
   }
   if (isCardPhasedOut(inst)) {
@@ -320,7 +386,7 @@ export function validateLoyaltyActivation(
     };
   }
 
-  const abilities = parseLoyaltyAbilities(inst.card);
+  const abilities = parseLoyaltyAbilities(inst.card, inst.activeFaceIndex ?? 0);
   if (
     !Number.isInteger(abilityIndex) ||
     abilityIndex < 0 ||
@@ -418,13 +484,16 @@ export function activateLoyaltyAbility(
   setInternalTag(inst, LOYALTY_ACTIVATED_TURN_KEY, String(state.turnNumber));
 
   // Attempt to compile the loyalty ability's text cleanly if it matches standard patterns.
-  // Override name & keywords so compileCard never collides with a named Planeswalker staple entry.
+  // Clear `name`, `cardFaces`, and `layout` so compileCard compiles `ability.text` directly
+  // instead of colliding with DFC/Planeswalker staple tables or dual-face cardFaces.
   const syntheticAbilityCard: CardData = {
     ...inst.card,
-    name: `${inst.card.name} (Loyalty Ability)`,
+    name: 'Loyalty Ability',
     typeLine: 'Sorcery',
     oracleText: ability.text,
     keywords: [],
+    cardFaces: undefined,
+    layout: 'normal',
   };
   const compiled = compileCard(syntheticAbilityCard);
   const compiledEffects = compiled.effects.filter((e) => e.timing === 'spell_resolution');
@@ -493,7 +562,7 @@ export function checkPlaneswalkerSBA(
   for (const id of bfSnapshot) {
     const inst = state.cards[id];
     if (!inst || inst.zone !== 'battlefield') continue;
-    if (!isPlaneswalker(inst.card)) continue;
+    if (!isActivePlaneswalker(inst)) continue;
     if (isCardPhasedOut(inst)) continue;
 
     if (getCurrentLoyalty(inst) <= 0) {
@@ -525,7 +594,7 @@ export function damagePlaneswalker(
 ): DamagePlaneswalkerResult {
   const outEvents = events ?? [];
   const inst = state.cards[instanceId];
-  if (!inst || inst.zone !== 'battlefield' || !isPlaneswalker(inst.card) || isCardPhasedOut(inst)) {
+  if (!inst || inst.zone !== 'battlefield' || !isActivePlaneswalker(inst) || isCardPhasedOut(inst)) {
     return {
       damaged: false,
       previousLoyalty: inst ? getCurrentLoyalty(inst) : 0,

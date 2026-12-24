@@ -13,6 +13,7 @@ import {
   parseV4KeywordLine,
   parseV4StaticLine,
   parseV4TriggerHeader,
+  serializeActionForEmbeddedExpr,
 } from './compilerV4';
 
 // ============================================================================
@@ -1316,7 +1317,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
       return [
         {
           type: 'scripted_handler',
-          scriptId: `if_kicked:${inner.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+')}`,
+          scriptId: `if_kicked:${inner.map(serializeActionForEmbeddedExpr).join('+')}`,
         },
       ];
     }
@@ -1339,7 +1340,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
         return [
           {
             type: 'scripted_handler',
-            scriptId: `optional_do:${costSlug}->${effActions.map((a) => a.type).join('+')}`,
+            scriptId: `optional_do:${costSlug}->${effActions.map(serializeActionForEmbeddedExpr).join('+')}`,
           },
         ];
       }
@@ -4178,7 +4179,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
         totalSentences++;
         if (prefixRecognized && mode.recognized) {
           recognizedSentences++;
-          modeSummaries.push(mode.actions.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+'));
+          modeSummaries.push(mode.actions.map(serializeActionForEmbeddedExpr).join('+'));
         } else {
           unrecognizedClauses.push(mode.text);
           modeSummaries.push('manual');

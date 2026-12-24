@@ -464,10 +464,33 @@ export interface CascadeResult {
   events: string[];
 }
 
-export function hasCascade(card: CardData): boolean {
-  if (hasKeyword(card.keywords, 'cascade')) return true;
+/**
+ * Count the exact number of Cascade instances printed on `card` (CR 702.85b: multiple instances
+ * such as Maelstrom Wanderer's "Cascade, cascade" or Apex Devastator's 4x Cascade each trigger separately!).
+ */
+export function countCascadeInstances(card: CardData): number {
   const cleaned = stripReminderText(card.oracleText ?? '');
-  return /(?:^|\n)\s*cascade\b/i.test(cleaned);
+  let oracleCount = 0;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Only count standalone keyword lists (e.g. "Cascade", "Cascade, cascade", "Haste, cascade, cascade"),
+    // NOT prose granting cascade to other spells (e.g. Zhulodok / Imoti / Abaddon).
+    if (/\bhave\b|\bgains?\b|\bspells\b/i.test(line)) continue;
+    const tokens = line.split(/[,;]/).map((t) => t.trim().toLowerCase());
+    for (const tok of tokens) {
+      if (tok === 'cascade') oracleCount += 1;
+    }
+  }
+  let kwCount = 0;
+  for (const kw of card.keywords ?? []) {
+    if (kw.trim().toLowerCase() === 'cascade') kwCount += 1;
+  }
+  return Math.max(oracleCount, kwCount);
+}
+
+export function hasCascade(card: CardData): boolean {
+  return countCascadeInstances(card) > 0;
 }
 
 /**
@@ -1378,7 +1401,7 @@ export function resolveFight(
         const ctrl = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
         if (ctrl) {
           ctrl.life += totalSelfDmg;
-          fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id }, outEvents);
+          fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id, xValue: totalSelfDmg }, outEvents);
         }
       }
     }
@@ -1408,7 +1431,7 @@ export function resolveFight(
         const llMsg = `${ctrlA.name} gains ${dmgA} life from ${a.card.name}'s Lifelink.`;
         outEvents.push(llMsg);
         appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlA.id, cardName: a.card.name });
-        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlA.id }, outEvents);
+        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlA.id, xValue: dmgA }, outEvents);
       }
     }
     if (dmgB > 0 && bLifelink) {
@@ -1418,7 +1441,7 @@ export function resolveFight(
         const llMsg = `${ctrlB.name} gains ${dmgB} life from ${b.card.name}'s Lifelink.`;
         outEvents.push(llMsg);
         appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlB.id, cardName: b.card.name });
-        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlB.id }, outEvents);
+        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlB.id, xValue: dmgB }, outEvents);
       }
     }
 
@@ -2193,7 +2216,7 @@ export function activateStandardTokenAbility(
       instanceId,
     });
 
-    fireTriggers(state, 'gain_life', { actorPlayerId: playerId }, events);
+    fireTriggers(state, 'gain_life', { actorPlayerId: playerId, xValue: 3 }, events);
     runStateBasedActions(state, events);
     return { ok: true, tokenKind: 'food', lifeGained: 3, events };
   }

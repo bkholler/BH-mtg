@@ -1,4 +1,5 @@
 import type { CardData, CardInstance, GameState, ManaColor } from '@/types';
+import { effectBelongsToActiveFace } from './cardUtils';
 import { compileCard } from './compiler';
 
 /**
@@ -1166,6 +1167,7 @@ function buildLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
     for (let eIdx = 0; eIdx < compiled.effects.length; eIdx++) {
       const eff = compiled.effects[eIdx];
       if (eff.timing !== 'static') continue;
+      if (!effectBelongsToActiveFace(w.instance, eff, compiled.effects)) continue;
       for (let aIdx = 0; aIdx < eff.actions.length; aIdx++) {
         const act = eff.actions[aIdx];
         if (act.type !== 'static_anthem') continue;

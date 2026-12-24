@@ -7,11 +7,16 @@ import type {
 } from '@/types';
 import {
   createTokenCardInstance,
+  getActiveFaceLoyalty,
+  getActiveFaceTypeLine,
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasActiveLayerEffects,
   hasKeyword,
   isActiveCreature,
+  isActiveLand,
+  isActiveLegendary,
+  isActivePlaneswalker,
   isArtifact,
   isAura,
   isCreature,
@@ -19,6 +24,7 @@ import {
   isLand,
   isLegendary,
   isPlaneswalker,
+  parseStatNumber,
 } from './cardUtils';
 import { evaluateContinuousEffects } from './layers';
 import {
@@ -66,6 +72,13 @@ export interface ZoneTriggerHooks {
     state: GameState,
     diedBatch: Array<{ instanceId: string; controllerId: string; abilitiesRemoved?: boolean }>,
     preDeathObservers: Array<{ instanceId: string; controllerId: string }>,
+    events: string[]
+  ) => void;
+  /** Fallback dies hook fired when a permanent moves battlefield -> graveyard without an explicit `options.onDied`. */
+  onDiedDefault?: (
+    state: GameState,
+    instanceId: string,
+    previousControllerId: string,
     events: string[]
   ) => void;
 }
@@ -310,8 +323,32 @@ export function moveCardToZone(
   // Remove from all zone arrays so a card can NEVER appear in two zones
   removeCardFromAllZones(state, instanceId);
 
-  // If moving off the battlefield, clear transient battlefield state and detach any equipment/auras
+  // If moving off the battlefield, snapshot Last Known Information (LKI — CR 608.2h) BEFORE clearing transient state!
+  let lkiSnapshot: {
+    power: number;
+    toughness: number;
+    mv: number;
+    isCreature: boolean;
+    isLand: boolean;
+    isLegendary: boolean;
+    activeFace: number;
+  } | null = null;
+
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield') {
+    const activeCrea = isActiveCreature(card, state.turnNumber);
+    const activeLand = isActiveLand(card);
+    const activeLeg = isActiveLegendary(card);
+    const lkiPt = activeCrea ? getEffectivePowerToughness(state, instanceId) : null;
+    lkiSnapshot = {
+      power: lkiPt ? Math.max(0, lkiPt.power) : Math.max(0, parseStatNumber(card.card.power)),
+      toughness: lkiPt ? Math.max(0, lkiPt.toughness) : Math.max(0, parseStatNumber(card.card.toughness)),
+      mv: Math.max(0, card.card.cmc ?? 0),
+      isCreature: activeCrea,
+      isLand: activeLand,
+      isLegendary: activeLeg,
+      activeFace: card.activeFaceIndex ?? 0,
+    };
+
     // If this was a control-changing Aura leaving the battlefield, return host control to owner (CR 302.6 / 506.4)
     if (
       card.attachedTo &&
@@ -367,6 +404,17 @@ export function moveCardToZone(
     removeInternalTag(card, 'sakashima_copy_tgh');
     removeInternalTag(card, 'sakashima_copy_kws');
     removeInternalTag(card, 'sakashima_copy_name');
+
+    // Persist pre-departure LKI snapshot in internal tags so dies/LTB triggers (Elenda, Juri, Kresh, Orah, Ratadrabik, Titania) see exact battlefield stats!
+    setInternalTag(card, 'lki_pow', String(lkiSnapshot.power));
+    setInternalTag(card, 'lki_tgh', String(lkiSnapshot.toughness));
+    setInternalTag(card, 'lki_mv', String(lkiSnapshot.mv));
+    setInternalTag(card, 'lki_crea', lkiSnapshot.isCreature ? '1' : '0');
+    setInternalTag(card, 'lki_land', lkiSnapshot.isLand ? '1' : '0');
+    setInternalTag(card, 'lki_leg', lkiSnapshot.isLegendary ? '1' : '0');
+    setInternalTag(card, 'lki_face', String(lkiSnapshot.activeFace));
+    setInternalTag(card, 'lki_ctrl', previousControllerId);
+    setInternalTag(card, 'lki_seq', String(state.actionSequence));
 
     // Detach any attachments pointing to this permanent (preserve LKI tag for "equipped/enchanted creature dies" triggers!)
     for (const bfId of state.zones.battlefield) {
@@ -447,8 +495,12 @@ export function moveCardToZone(
     if (fromZone === 'battlefield' && !options.isManualOverride) {
       zoneTriggerHooks?.onLeftBattlefield?.(state, instanceId, previousControllerId, options.events ?? []);
     }
-    if (fromZone === 'battlefield' && replacedZone === 'graveyard' && options.onDied) {
-      options.onDied(instanceId, previousControllerId);
+    if (fromZone === 'battlefield' && replacedZone === 'graveyard') {
+      if (options.onDied) {
+        options.onDied(instanceId, previousControllerId);
+      } else if (!options.isManualOverride) {
+        zoneTriggerHooks?.onDiedDefault?.(state, instanceId, previousControllerId, options.events ?? []);
+      }
     }
     delete state.cards[instanceId];
     return;
@@ -558,19 +610,19 @@ export function moveCardToZone(
           // Track direct entry under non-owner's control (e.g. reanimating opponent's creature -> CR 800.4a exile on leave)
           setInternalTag(card, 'entered_under_non_owner', '1');
         }
+        // Clear any prior LKI snapshot tags upon re-entering battlefield (CR 400.7 new game object)
+        removeInternalTag(card, 'lki_pow');
+        removeInternalTag(card, 'lki_tgh');
+        removeInternalTag(card, 'lki_mv');
+        removeInternalTag(card, 'lki_crea');
+        removeInternalTag(card, 'lki_land');
+        removeInternalTag(card, 'lki_leg');
+        removeInternalTag(card, 'lki_face');
+        removeInternalTag(card, 'lki_ctrl');
+        removeInternalTag(card, 'lki_seq');
         // Initialize starting loyalty counters on Planeswalkers entering battlefield (CR 306.5b + CR 614 Doubling Season / Vorinclex ETB!)
-        const activeFaceLoyalty =
-          card.activeFaceIndex !== undefined
-            ? card.card.cardFaces?.[card.activeFaceIndex]?.loyalty
-            : undefined;
-        const activeFaceType =
-          card.activeFaceIndex !== undefined
-            ? card.card.cardFaces?.[card.activeFaceIndex]?.typeLine
-            : undefined;
-        const isActivePw = activeFaceType
-          ? activeFaceType.toLowerCase().includes('planeswalker')
-          : isPlaneswalker(card.card);
-        const rawLoyalty = activeFaceLoyalty ?? card.card.loyalty;
+        const isActivePw = isActivePlaneswalker(card);
+        const rawLoyalty = getActiveFaceLoyalty(card);
         if (!card.faceDown && isActivePw && rawLoyalty) {
           const parsedLoyalty = parseInt(rawLoyalty, 10);
           if (!Number.isNaN(parsedLoyalty) && parsedLoyalty > 0 && !card.counters['loyalty']) {
@@ -617,8 +669,12 @@ export function moveCardToZone(
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield' && !options.isManualOverride) {
     zoneTriggerHooks?.onLeftBattlefield?.(state, instanceId, previousControllerId, options.events ?? []);
   }
-  if (diedFromBattlefield && options.onDied) {
-    options.onDied(instanceId, previousControllerId);
+  if (diedFromBattlefield) {
+    if (options.onDied) {
+      options.onDied(instanceId, previousControllerId);
+    } else if (!options.isManualOverride) {
+      zoneTriggerHooks?.onDiedDefault?.(state, instanceId, previousControllerId, options.events ?? []);
+    }
   }
   if (finalZone === 'battlefield' && fromZone !== 'battlefield' && options.onEnteredBattlefield) {
     options.onEnteredBattlefield(instanceId);
@@ -845,8 +901,8 @@ export function runStateBasedActions(
       const inst = state.cards[id];
       if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) continue;
 
-      // CR 704.5i: Planeswalker with 0 loyalty goes to owner's graveyard
-      if (isPlaneswalker(inst.card) && (inst.counters['loyalty'] ?? 0) <= 0) {
+      // CR 704.5i: Planeswalker with 0 loyalty goes to owner's graveyard (strictly active face for DFCs!)
+      if (isActivePlaneswalker(inst) && (inst.counters['loyalty'] ?? 0) <= 0) {
         sbaDyingIds.push({
           id,
           msg: `${inst.card.name} is put into its owner's graveyard (0 loyalty).`,
