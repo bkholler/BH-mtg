@@ -2861,19 +2861,50 @@ export function fireTriggers(
                   triggerXValue = entInst.card.cmc ?? 0;
                 } else if (triggerXValue === undefined) {
                   const tribeCountMatch = effDescLow.match(
-                    /\bwhere\s+x\s+is\s+the\s+number\s+of\s+([a-z]+?)s?\s+you\s+control\b/
+                    /\bwhere\s+x\s+is\s+the\s+number\s+of\s+([a-z]+)\s+you\s+control\b/
                   );
                   if (tribeCountMatch) {
-                    const sub = tribeCountMatch[1];
+                    const rawWord = tribeCountMatch[1].toLowerCase();
+                    const irregularPlurals: Record<string, string> = {
+                      elves: 'elf',
+                      wolves: 'wolf',
+                      allies: 'ally',
+                      dwarves: 'dwarf',
+                      faeries: 'faerie',
+                      zombies: 'zombie',
+                      merfolk: 'merfolk',
+                      fungi: 'fungus',
+                      octopuses: 'octopus',
+                      sphinxes: 'sphinx',
+                      foxes: 'fox',
+                      mice: 'mouse',
+                    };
+                    const unit =
+                      irregularPlurals[rawWord] ??
+                      (rawWord.endsWith('ies') && rawWord.length > 4
+                        ? `${rawWord.slice(0, -3)}y`
+                        : rawWord.endsWith('s') && rawWord.length > 3
+                          ? rawWord.slice(0, -1)
+                          : rawWord);
                     let cnt = 0;
                     for (const bid of state.zones.battlefield) {
                       const bInst = state.cards[bid];
-                      if (
-                        bInst &&
-                        !isPhasedOut(bInst) &&
-                        bInst.controllerId === perm.controllerId &&
-                        cardHasSubtypeOrChangeling(state, bInst, sub, getTriggerLayerMap)
-                      ) {
+                      if (!bInst || isPhasedOut(bInst) || bInst.controllerId !== perm.controllerId) continue;
+                      if (unit === 'land') {
+                        if (isLand(bInst.card)) cnt++;
+                      } else if (unit === 'artifact') {
+                        if (isArtifact(bInst.card)) cnt++;
+                      } else if (unit === 'enchantment') {
+                        if (isEnchantment(bInst.card)) cnt++;
+                      } else if (unit === 'creature') {
+                        if (isActiveCreature(bInst, state.turnNumber)) cnt++;
+                      } else if (unit === 'planeswalker') {
+                        if (isPlaneswalker(bInst.card)) cnt++;
+                      } else if (unit === 'permanent') {
+                        cnt++;
+                      } else if (unit === 'token') {
+                        if (bInst.isToken) cnt++;
+                      } else if (cardHasSubtypeOrChangeling(state, bInst, unit, getTriggerLayerMap)) {
                         cnt++;
                       }
                     }
@@ -3168,7 +3199,7 @@ export function fireTriggers(
     if (leftCard && leftCard.zone !== 'battlefield' && !leftCard.faceDown && getCardTriggerEventSet(leftCard.card).has('leaves_battlefield')) {
       const compiled = compileCard(leftCard.card);
       const controllerId = context.actorPlayerId ?? leftCard.ownerId;
-      const lkiFace = parseInt(getInternalTagValue(leftCard, 'lki_face') ?? String(leftCard.activeFaceIndex ?? 0), 10) || 0;
+      const lkiFace = leftCard.lastKnownInfo?.activeFaceIndex ?? (leftCard.activeFaceIndex ?? 0);
       const leftProbe: CardInstance = { ...leftCard, activeFaceIndex: lkiFace };
       for (const eff of compiled.effects) {
         if (eff.timing !== 'triggered') continue;
@@ -3184,6 +3215,14 @@ export function fireTriggers(
           context,
           true
         );
+        // Snapshot pre-departure LKI toughness / mana value / power so bounce/tuck LTB triggers retain LKI after `lastKnownInfo` clears!
+        const selfLtbXValue = /\btoughness\b/.test(dLow)
+          ? Math.max(0, leftCard.lastKnownInfo ? leftCard.lastKnownInfo.toughness : parseStatNumber(leftCard.card.toughness))
+          : /\bmana\s+value\b/.test(dLow)
+            ? (leftCard.lastKnownInfo ? leftCard.lastKnownInfo.manaValue : (leftCard.card.cmc ?? 0))
+            : /\bpower\b/.test(dLow)
+              ? Math.max(0, leftCard.lastKnownInfo ? leftCard.lastKnownInfo.power : parseStatNumber(leftCard.card.power))
+              : undefined;
         for (let lc = 0; lc < copies; lc++) {
           if (state.stack.length > 40) break;
           state.stack.push({
@@ -3195,6 +3234,7 @@ export function fireTriggers(
             card: leftCard.card,
             abilityText: eff.description,
             targets: [],
+            xValue: selfLtbXValue,
             automationTier: eff.tier,
             compiledEffects: [eff],
             createdAtTurn: state.turnNumber,

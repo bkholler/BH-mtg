@@ -5029,7 +5029,10 @@ function executeTransformSelf(
     }
   } else {
     self.activeFaceIndex = nextFace;
-    if (nextIsPlaneswalker) {
+    // CR 701.28a & CR 606.3: An in-place Planeswalker // Planeswalker transform (Arlinn Kord, Garruk Relentless)
+    // remains the SAME game object — preserve existing loyalty counters, notes, and loyalty_activated_turn lock!
+    // Only initialize starting loyalty in-place when transforming from a non-Planeswalker face at 0 loyalty.
+    if (nextIsPlaneswalker && !prevIsPlaneswalker && (self.counters['loyalty'] ?? 0) <= 0) {
       const initPw = initPlaneswalkerCounters(self, {
         applyCounterReplacement: (amt, inst) =>
           applyCounterReplacements(state, inst.instanceId, 'loyalty', amt, 'etb', {

@@ -1981,7 +1981,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     return { kind: `v4_event_${slugify(lower.replace(/^whenever\s+/, ''))}`, baseTrigger, actorScope, conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^whenever\s+one\s+or\s+more\s+[+-]\d+\/[+-]\d+\s+counters\s+are\s+put\s+on\s+.+$/i.test(lower)) {
-    return { kind: 'v4_counters_put', baseTrigger: 'counters_put', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
+    return { kind: 'v4_counters_put', baseTrigger: 'counters_put', actorScope: 'any', conditionSlug, abilityWord, rawHeader: working };
   }
   if (new RegExp(`^whenever\\s+(?:${selfPat}|a\\s+creature\\s+you\\s+control|a\\s+creature)\\s+becomes\\s+the\\s+target\\s+of\\s+a\\s+spell(?:\\s+or\\s+ability)?$`, 'i').test(working)) {
     return { kind: 'v4_targeted', baseTrigger: 'becomes_target', actorScope: /you\s+control/i.test(lower) ? 'you' : /a\s+creature\s+becomes/i.test(lower) ? 'any' : 'self', conditionSlug, abilityWord, rawHeader: working };

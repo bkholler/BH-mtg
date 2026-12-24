@@ -14,10 +14,11 @@ import { drawCardsForPlayer, fireTriggers } from '../effects';
 import { evaluateContinuousEffects } from '../layers';
 import { getManaSourceInfo } from '../mana';
 import { activateStandardTokenAbility, resolveFight } from '../mechanics';
+import { canActivateLoyaltyAbility, LOYALTY_ACTIVATED_TURN_KEY } from '../planeswalkers';
 import { computeStaticRevealExposure } from '../privacy';
 import { applyAction, createGame, getLegalActions } from '../reducer';
 import { getExtendedSpellCostReduction } from '../runtimeHandlers';
-import { isLegalAuraHost, moveCardToZone, recordTurnLifeChange, runStateBasedActions } from '../sba';
+import { isLegalAuraHost, moveCardToZone, recordTurnLifeChange, runStateBasedActions, setInternalTag } from '../sba';
 import { advanceToStep, keepAllHands } from './testHelpers';
 
 // ============================================================================
@@ -3000,5 +3001,329 @@ describe('Round 1 Adversarial Hardening Regressions (Parts A, B, C + Addendum)',
     const exposure = computeStaticRevealExposure(sPriv);
     expect(exposure.privateLibraryByPlayer.get('p1')?.has(topLibId)).toBe(true);
     expect(exposure.publicTopLibraryCardIds.has(topLibId)).toBe(false);
+  });
+
+  it('Round 2 Final Fixes: Arlinn/Garruk in-place PW transform, Selvala multi-hybrid & Phyrexian, reminder-text parity, non-mana tap filter, cloneCardInstance LKI + self-LTB xValue/face, Shalai opp counters, and anyColor rejecting C', () => {
+    const cb = { drawCards: drawCardsForPlayer, fireTrigger: fireTriggers };
+
+    // 1. In-place PW // PW transform (Arlinn Kord & Garruk Relentless) under CR 701.28a / 606.3:
+    //    MUST preserve loyalty counters (no Doubling Season doubling!) AND preserve LOYALTY_ACTIVATED_TURN_KEY lock!
+    const sPw = createMainPhaseGame();
+    addCardToZone(
+      sPw,
+      'p1',
+      makeCard({
+        name: 'Doubling Season',
+        typeLine: 'Enchantment',
+        oracleText: 'If an effect would put one or more counters on a permanent you control, it puts twice that many of those counters on that permanent instead.',
+        colors: ['G'],
+      }),
+      'battlefield'
+    );
+    const arlinnId = addCardToZone(
+      sPw,
+      'p1',
+      makeCard({
+        name: 'Arlinn Kord // Arlinn, Embraced by the Moon',
+        typeLine: 'Legendary Planeswalker — Arlinn // Legendary Planeswalker — Arlinn',
+        layout: 'transform',
+        cardFaces: [
+          {
+            name: 'Arlinn Kord',
+            typeLine: 'Legendary Planeswalker — Arlinn',
+            oracleText: '0: Create a 2/2 green Wolf creature token. Transform Arlinn Kord.',
+            loyalty: '3',
+            colors: ['R', 'G'],
+          },
+          {
+            name: 'Arlinn, Embraced by the Moon',
+            typeLine: 'Legendary Planeswalker — Arlinn',
+            oracleText: '+1: Creatures you control get +1/+1 and gain trample until end of turn.',
+            colors: ['R', 'G'],
+          },
+        ],
+      }),
+      'battlefield',
+      { activeFaceIndex: 0, counters: { loyalty: 4 } }
+    );
+    setInternalTag(sPw.cards[arlinnId], LOYALTY_ACTIVATED_TURN_KEY, String(sPw.turnNumber));
+    executeDynamicScriptedHandler(
+      sPw,
+      'v4:transform_self',
+      {
+        id: 'stk_arlinn_tf',
+        kind: 'activated_ability',
+        sourceInstanceId: arlinnId,
+        controllerId: 'p1',
+        cardName: 'Arlinn Kord',
+        targets: [],
+        automationTier: 'scripted',
+        createdAtTurn: sPw.turnNumber,
+      },
+      [],
+      cb
+    );
+    expect(sPw.cards[arlinnId].activeFaceIndex).toBe(1);
+    expect(sPw.cards[arlinnId].counters['loyalty']).toBe(4);
+    expect(canActivateLoyaltyAbility(sPw, 'p1', arlinnId, 0)).toBe(false);
+
+    // Same invariant for Garruk Relentless -> Garruk, the Veil-Cursed!
+    const garrukId = addCardToZone(
+      sPw,
+      'p1',
+      makeCard({
+        name: 'Garruk Relentless // Garruk, the Veil-Cursed',
+        typeLine: 'Legendary Planeswalker — Garruk // Legendary Planeswalker — Garruk',
+        layout: 'transform',
+        cardFaces: [
+          { name: 'Garruk Relentless', typeLine: 'Legendary Planeswalker — Garruk', oracleText: '0: Create a 2/2 green Wolf creature token.', loyalty: '3', colors: ['G'] },
+          { name: 'Garruk, the Veil-Cursed', typeLine: 'Legendary Planeswalker — Garruk', oracleText: '+1: Create a 1/1 black Wolf creature token with deathtouch.', colors: ['B', 'G'] },
+        ],
+      }),
+      'battlefield',
+      { activeFaceIndex: 0, counters: { loyalty: 2 } }
+    );
+    setInternalTag(sPw.cards[garrukId], LOYALTY_ACTIVATED_TURN_KEY, String(sPw.turnNumber));
+    executeDynamicScriptedHandler(
+      sPw,
+      'v4:transform_self',
+      {
+        id: 'stk_garruk_tf',
+        kind: 'triggered_ability',
+        sourceInstanceId: garrukId,
+        controllerId: 'p1',
+        cardName: 'Garruk Relentless',
+        targets: [],
+        automationTier: 'scripted',
+        createdAtTurn: sPw.turnNumber,
+      },
+      [],
+      cb
+    );
+    expect(sPw.cards[garrukId].activeFaceIndex).toBe(1);
+    expect(sPw.cards[garrukId].counters['loyalty']).toBe(2);
+    expect(canActivateLoyaltyAbility(sPw, 'p1', garrukId, 0)).toBe(false);
+
+    // 2. Selvala `anyCombination` handles multi-hybrid ({1}{U/B}{U/B}, {2}{R/G}{R/G}{R/G}) and Phyrexian ({2}{U/P}{U/P})!
+    const castWithSelvala = (spellName: string, manaCost: string, cmc: number, colors: ManaColor[]) => {
+      let sSel = createMainPhaseGame();
+      addCardToZone(sSel, 'p1', makeLand('Forest', 'G'), 'battlefield');
+      const selId = addCardToZone(
+        sSel,
+        'p1',
+        makeCard({
+          name: 'Selvala, Heart of the Wilds',
+          typeLine: 'Legendary Creature — Elf Scout',
+          oracleText: '{G}, {T}: Add X mana in any combination of colors, where X is the greatest power among creatures you control.',
+          colors: ['G'],
+          power: '2',
+          toughness: '3',
+        }),
+        'battlefield'
+      );
+      sSel.cards[selId].summoningSick = false;
+      addCardToZone(sSel, 'p1', makeCard({ name: 'Big Beast', typeLine: 'Creature — Beast', power: '5', toughness: '5' }), 'battlefield');
+      const spId = addCardToZone(
+        sSel,
+        'p1',
+        makeCard({ name: spellName, manaCost, cmc, typeLine: 'Sorcery', colors }),
+        'hand'
+      );
+      sSel = mustApply(sSel, { type: 'CAST_SPELL', playerId: 'p1', instanceId: spId });
+      expect(sSel.stack.some((si) => si.sourceInstanceId === spId), manaCost).toBe(true);
+    };
+    castWithSelvala('Dimir Hybrid Spell', '{1}{U/B}{U/B}', 3, ['U', 'B']);
+    castWithSelvala('Gruul Triple Hybrid', '{2}{R/G}{R/G}{R/G}', 5, ['R', 'G']);
+    castWithSelvala('Phyrexian Blue Spell', '{2}{U/P}{U/P}', 4, ['U']);
+
+    // Polish #4: Holdout Settlement, Loam Dryad & Gemstone Mine MUST NOT register as free {T} 5-color mana sources,
+    // while 1-life painland (Mana Confluence) STILL works!
+    const sTapPol = createMainPhaseGame();
+    const holdoutId = addCardToZone(
+      sTapPol,
+      'p1',
+      makeCard({ name: 'Holdout Settlement', typeLine: 'Land', oracleText: '{T}, Tap an untapped creature you control: Add one mana of any color.' }),
+      'battlefield'
+    );
+    const loamId = addCardToZone(
+      sTapPol,
+      'p1',
+      makeCard({ name: 'Loam Dryad', typeLine: 'Creature — Dryad Horror', oracleText: '{T}, Tap an untapped creature you control: Add one mana of any color.', power: '1', toughness: '2' }),
+      'battlefield'
+    );
+    sTapPol.cards[loamId].summoningSick = false;
+    const gemId = addCardToZone(
+      sTapPol,
+      'p1',
+      makeCard({ name: 'Gemstone Mine', typeLine: 'Land', oracleText: '{T}, Remove a mining counter from Gemstone Mine: Add one mana of any color.' }),
+      'battlefield'
+    );
+    const confluenceId = addCardToZone(
+      sTapPol,
+      'p1',
+      makeCard({ name: 'Mana Confluence', typeLine: 'Land', oracleText: '{T}, Pay 1 life: Add one mana of any color.' }),
+      'battlefield'
+    );
+    expect(getManaSourceInfo(sTapPol, sTapPol.cards[holdoutId], 'p1')).toBeNull();
+    expect(getManaSourceInfo(sTapPol, sTapPol.cards[loamId], 'p1')).toBeNull();
+    expect(getManaSourceInfo(sTapPol, sTapPol.cards[gemId], 'p1')).toBeNull();
+    expect(getManaSourceInfo(sTapPol, sTapPol.cards[confluenceId], 'p1')?.anyColor).toBe(true);
+
+    // 3. Reminder-text stripping parity: reminder text containing `:` / "for each" MUST NOT cause 2x double-counting!
+    const sRem = createMainPhaseGame();
+    addCardToZone(
+      sRem,
+      'p1',
+      makeCard({
+        name: 'Reminder Artificer',
+        typeLine: 'Creature — Artificer',
+        oracleText: 'Artifact spells you cast cost {1} less to cast. (For each generic cost: reduce by 1.)',
+        power: '2',
+        toughness: '2',
+      }),
+      'battlefield'
+    );
+    const artHandId = addCardToZone(sRem, 'p1', makeCard({ name: 'Mind Stone', manaCost: '{2}', cmc: 2, typeLine: 'Artifact' }), 'hand');
+    expect(totalCostReduction(sRem, 'p1', artHandId)).toBe(1);
+
+    // 4. `cloneCardInstance` preserves `lastKnownInfo` across PASS_PRIORITY + self-LTB snapshots xValue & back-face activeFaceIndex!
+    let sCloneLki = createMainPhaseGame();
+    const elendaCloneId = addCardToZone(
+      sCloneLki,
+      'p1',
+      makeCard({
+        name: 'Elenda, the Dusk Rose',
+        typeLine: 'Legendary Creature — Vampire Knight',
+        oracleText: "When Elenda, the Dusk Rose dies, create X 1/1 white Vampire creature tokens with lifelink, where X is Elenda's power.",
+        power: '1',
+        toughness: '1',
+      }),
+      'battlefield',
+      { counters: { '+1/+1': 4 } }
+    );
+    sCloneLki.cards[elendaCloneId].damageMarked = 10;
+    runStateBasedActions(sCloneLki, [], (deadId, deadCtrl) =>
+      fireTriggers(sCloneLki, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, [])
+    );
+    expect(sCloneLki.cards[elendaCloneId].lastKnownInfo?.power).toBe(5);
+    // PASS_PRIORITY clones every card via `cloneCardInstance` -> `lastKnownInfo` MUST survive!
+    sCloneLki = mustApply(sCloneLki, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    expect(sCloneLki.cards[elendaCloneId].lastKnownInfo?.power).toBe(5);
+
+    // Self-LTB bounce: creature at power 4 bounced to hand -> `lastKnownInfo` cleared in hand, `StackItem.xValue` retains 4 AND resolves for 4 life!
+    const sLtb = createMainPhaseGame();
+    const ltbCreaId = addCardToZone(
+      sLtb,
+      'p1',
+      makeCard({
+        name: 'Luminous Phantom',
+        typeLine: 'Creature — Spirit',
+        oracleText: 'When Luminous Phantom leaves the battlefield, you gain life equal to its power.',
+        power: '2',
+        toughness: '2',
+      }),
+      'battlefield',
+      { counters: { '+1/+1': 2 } }
+    );
+    const lifeBeforeLtb = sLtb.players[0].life;
+    moveCardToZone(sLtb, ltbCreaId, 'hand');
+    expect(sLtb.cards[ltbCreaId].zone).toBe('hand');
+    expect(sLtb.cards[ltbCreaId].lastKnownInfo).toBeUndefined();
+    const ltbStackItem = sLtb.stack.find((si) => si.sourceInstanceId === ltbCreaId);
+    expect(ltbStackItem).toBeDefined();
+    expect(ltbStackItem?.xValue).toBe(4);
+    const sLtbAfter = resolveEntireStack(sLtb);
+    expect(sLtbAfter.players[0].life).toBe(lifeBeforeLtb + 4);
+
+    // DFC back-face self-LTB reads `leftCard.lastKnownInfo.activeFaceIndex === 1` cleanly!
+    const sDfcLtb = createMainPhaseGame();
+    const dfcLtbId = addCardToZone(
+      sDfcLtb,
+      'p1',
+      makeCard({
+        name: 'Front Relic // Back Spirit',
+        typeLine: 'Artifact // Creature — Spirit',
+        oracleText: 'Front text\n//\nWhen Back Spirit leaves the battlefield, draw a card.',
+        layout: 'transform',
+        cardFaces: [
+          { name: 'Front Relic', typeLine: 'Artifact', oracleText: 'Front text' },
+          { name: 'Back Spirit', typeLine: 'Creature — Spirit', oracleText: 'When Back Spirit leaves the battlefield, draw a card.', power: '3', toughness: '3' },
+        ],
+      }),
+      'battlefield',
+      { activeFaceIndex: 1 }
+    );
+    moveCardToZone(sDfcLtb, dfcLtbId, 'exile');
+    expect(sDfcLtb.stack.some((si) => si.sourceInstanceId === dfcLtbId)).toBe(true);
+
+    // 5. Shalai and Hallar triggers even when an OPPONENT places +1/+1 counters on a creature you control!
+    const sShalai = createMainPhaseGame();
+    addCardToZone(
+      sShalai,
+      'p1',
+      makeCard({
+        name: 'Shalai and Hallar',
+        typeLine: 'Legendary Creature — Angel Elf',
+        oracleText: 'Whenever one or more +1/+1 counters are put on a creature you control, Shalai and Hallar deals that much damage to target opponent.',
+        colors: ['R', 'G', 'W'],
+        power: '3',
+        toughness: '3',
+      }),
+      'battlefield'
+    );
+    const p1BearId = addCardToZone(sShalai, 'p1', BEAR, 'battlefield');
+    const p2BearId = addCardToZone(sShalai, 'p2', BEAR, 'battlefield');
+    // Opponent places +1/+1 counter on p2's creature -> MUST NOT trigger p1's Shalai!
+    fireTriggers(
+      sShalai,
+      'counters_put',
+      { sourceInstanceId: p2BearId, actorPlayerId: 'p2', counterType: '+1/+1', counterAmount: 2 },
+      []
+    );
+    expect(sShalai.stack.length).toBe(0);
+    // Opponent places +1/+1 counter on p1's creature -> MUST trigger p1's Shalai!
+    fireTriggers(
+      sShalai,
+      'counters_put',
+      { sourceInstanceId: p1BearId, actorPlayerId: 'p2', counterType: '+1/+1', counterAmount: 2 },
+      []
+    );
+    expect(sShalai.stack.some((si) => si.cardName === 'Shalai and Hallar')).toBe(true);
+
+    // 6. `anyColor` / Baylen / Hazel reject forged `manaColorChoice: 'C'` (must produce colored mana, NEVER colorless `{C}`!)
+    let sNoC = createMainPhaseGame();
+    const baylenId = addCardToZone(
+      sNoC,
+      'p1',
+      makeCard({
+        name: 'Baylen, the Haymaker',
+        typeLine: 'Legendary Creature — Rabbit Warrior',
+        oracleText: 'Tap two untapped tokens you control: Add one mana of any color.',
+        colors: ['R', 'G', 'W'],
+        power: '4',
+        toughness: '3',
+      }),
+      'battlefield'
+    );
+    addCardToZone(sNoC, 'p1', makeCard({ name: 'Rabbit', typeLine: 'Token Creature — Rabbit', power: '1', toughness: '1' }), 'battlefield', { isToken: true });
+    addCardToZone(sNoC, 'p1', makeCard({ name: 'Rabbit', typeLine: 'Token Creature — Rabbit', power: '1', toughness: '1' }), 'battlefield', { isToken: true });
+    sNoC = mustApply(sNoC, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: baylenId, manaColorChoice: 'C' });
+    expect(sNoC.players[0].manaPool.C).toBe(0);
+    expect(sNoC.players[0].manaPool.G).toBe(1);
+
+    const anyExtId = addCardToZone(
+      sNoC,
+      'p1',
+      makeCard({
+        name: 'Color Prism Altar',
+        typeLine: 'Artifact',
+        oracleText: 'Sacrifice a creature: Add one mana of any color.',
+      }),
+      'battlefield'
+    );
+    addCardToZone(sNoC, 'p1', BEAR, 'battlefield');
+    sNoC = mustApply(sNoC, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: anyExtId, manaColorChoice: 'C' });
+    expect(sNoC.players[0].manaPool.C).toBe(0);
+    expect(sNoC.players[0].manaPool.G).toBe(2);
   });
 });

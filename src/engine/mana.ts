@@ -1302,7 +1302,18 @@ function getPrintedManaSourceInfo(
   const ownTapManaLines = oracleLines.filter(
     (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && !isGrantedQuotedTapManaLine(line)
   );
-  const nonSacTapManaLines = ownTapManaLines.filter((line) => !lineCostHasSacrifice(line));
+  const lineCostHasExtraNonManaCost = (line: string): boolean => {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx === -1) return false;
+    const costPart = line.slice(0, colonIdx);
+    // Keep 1-life painlands intact; filter out tap-another-creature, discard, exile, remove-counter, and 2+ / X life costs!
+    return /\b(?:tap\s+(?:a|an|one|two|three|four|five|x|\d+)\s+(?:other\s+)?untapped|discard|exile|remove\s+(?:a|an|one|two|three|\d+)\s+[^,:\n]*counters?|pay\s+(?:[2-9]|\d{2,}|x)\s+life)\b/i.test(
+      costPart
+    );
+  };
+  const nonSacTapManaLines = ownTapManaLines.filter(
+    (line) => !lineCostHasSacrifice(line) && !lineCostHasExtraNonManaCost(line)
+  );
   const sacOnlyTapManaLines = ownTapManaLines.filter((line) => lineCostHasSacrifice(line));
   const hasQuotedGrantedManaAbility = oracleLines.some(
     (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && isGrantedQuotedTapManaLine(line)
@@ -1765,6 +1776,70 @@ export function computeAutoTapPlan(
     }
   }
 
+  // Shared helper for multi-mana "in any combination of colors" sources (e.g. Selvala, Heart of the Wilds):
+  // covers strict colored pips + Phyrexian pips first, then tracks uncommitted colored surplus across multiple hybrid pips!
+  const allocateAnyCombinationBundle = (s: ManaSourceInfo): ManaColor[] => {
+    const bundle: ManaColor[] = [];
+    let remAmt = s.amount;
+    const required: Record<ManaColor, number> = {
+      W: cost.W,
+      U: cost.U,
+      B: cost.B,
+      R: cost.R,
+      G: cost.G,
+      C: cost.C,
+    };
+    if (cost.phyrexian && cost.phyrexian.length > 0) {
+      for (const pc of cost.phyrexian) {
+        if (WUBRG_COLORS.includes(pc)) required[pc] += 1;
+      }
+    }
+    for (const c of WUBRG_COLORS) {
+      if (remAmt <= 0) break;
+      const deficit = Math.max(0, required[c] - workingPool[c]);
+      const take = Math.min(remAmt, deficit);
+      for (let k = 0; k < take; k++) {
+        bundle.push(c);
+        workingPool[c] += 1;
+      }
+      remAmt -= take;
+    }
+    if (remAmt > 0 && cost.hybrid && cost.hybrid.length > 0) {
+      const surplus: Record<ManaColor, number> = {
+        W: Math.max(0, workingPool.W - required.W),
+        U: Math.max(0, workingPool.U - required.U),
+        B: Math.max(0, workingPool.B - required.B),
+        R: Math.max(0, workingPool.R - required.R),
+        G: Math.max(0, workingPool.G - required.G),
+        C: Math.max(0, workingPool.C - required.C),
+      };
+      for (const h of cost.hybrid) {
+        if (remAmt <= 0) break;
+        const hCols = h
+          .toUpperCase()
+          .split('/')
+          .filter((p): p is ManaColor => WUBRG_COLORS.includes(p as ManaColor));
+        if (hCols.length === 0) continue;
+        const coveredCol = hCols.find((hc) => surplus[hc] > 0);
+        if (coveredCol) {
+          surplus[coveredCol] -= 1;
+        } else {
+          const pick = hCols[0];
+          bundle.push(pick);
+          workingPool[pick] += 1;
+          remAmt -= 1;
+        }
+      }
+    }
+    const fallbackCol = s.baseColors?.[0] ?? s.colors.find((c) => c !== 'C') ?? s.colors[0] ?? 'G';
+    while (remAmt > 0) {
+      bundle.push(fallbackCol);
+      workingPool[fallbackCol] += 1;
+      remAmt -= 1;
+    }
+    return bundle;
+  };
+
   // Step 2: Check signets & generic-input multi-mana engines (e.g. Ravnica Signets, Cabal Coffers)
   if (!canPayManaCost(workingPool, cost, additionalGeneric, xValue)) {
     const getSurplusCount = (pool: ManaPool): number => {
@@ -1868,41 +1943,7 @@ export function computeAutoTapPlan(
           consumedColors: spentColors,
         });
       } else if (s.anyColor && s.anyCombination && s.amount > 1) {
-        // Multi-mana "in any combination of colors" (e.g. Selvala, Heart of the Wilds): distribute across needed colored pips FIRST!
-        const bundle: ManaColor[] = [];
-        let remAmt = s.amount;
-        for (const c of WUBRG_COLORS) {
-          if (remAmt <= 0) break;
-          const deficit = Math.max(0, cost[c] - workingPool[c]);
-          const take = Math.min(remAmt, deficit);
-          for (let k = 0; k < take; k++) {
-            bundle.push(c);
-            workingPool[c] += 1;
-          }
-          remAmt -= take;
-        }
-        // Check hybrid pips if any remaining mana can satisfy an unmet hybrid pip
-        if (remAmt > 0 && cost.hybrid && cost.hybrid.length > 0) {
-          for (const h of cost.hybrid) {
-            if (remAmt <= 0) break;
-            const hCols = h
-              .toUpperCase()
-              .split('/')
-              .filter((p): p is ManaColor => WUBRG_COLORS.includes(p as ManaColor));
-            if (hCols.length > 0 && hCols.every((hc) => workingPool[hc] <= cost[hc])) {
-              const pick = hCols[0];
-              bundle.push(pick);
-              workingPool[pick] += 1;
-              remAmt -= 1;
-            }
-          }
-        }
-        const fallbackCol = s.baseColors?.[0] ?? s.colors.find((c) => c !== 'C') ?? s.colors[0] ?? 'G';
-        while (remAmt > 0) {
-          bundle.push(fallbackCol);
-          workingPool[fallbackCol] += 1;
-          remAmt -= 1;
-        }
+        const bundle = allocateAnyCombinationBundle(s);
         taps.push({
           instanceId: s.instanceId,
           color: bundle[0],
@@ -1966,24 +2007,7 @@ export function computeAutoTapPlan(
           if (!spentColors) continue;
           used.add(s.instanceId);
           if (s.anyColor && s.anyCombination && s.amount > 1) {
-            const bundle: ManaColor[] = [];
-            let remAmt = s.amount;
-            for (const c of WUBRG_COLORS) {
-              if (remAmt <= 0) break;
-              const deficit = Math.max(0, cost[c] - workingPool[c]);
-              const take = Math.min(remAmt, deficit);
-              for (let k = 0; k < take; k++) {
-                bundle.push(c);
-                workingPool[c] += 1;
-              }
-              remAmt -= take;
-            }
-            const fallbackCol = s.baseColors?.[0] ?? s.colors[0] ?? 'G';
-            while (remAmt > 0) {
-              bundle.push(fallbackCol);
-              workingPool[fallbackCol] += 1;
-              remAmt -= 1;
-            }
+            const bundle = allocateAnyCombinationBundle(s);
             taps.push({
               instanceId: s.instanceId,
               color: bundle[0],

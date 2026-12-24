@@ -987,6 +987,12 @@ function cloneCardInstance(c: CardInstance): CardInstance {
         ? []
         : c.revealedTo.slice()
       : undefined,
+    lastKnownInfo: c.lastKnownInfo
+      ? {
+          ...c.lastKnownInfo,
+          counters: c.lastKnownInfo.counters ? cloneCounters(c.lastKnownInfo.counters) : undefined,
+        }
+      : undefined,
   };
 }
 
@@ -5530,7 +5536,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
             .filter((c): c is CardInstance => Boolean(c && !isPhasedOut(c) && c.controllerId === player.id && c.isToken && !c.tapped))
             .slice(0, 2);
           for (const t of toks) t.tapped = true;
-          const col: ManaColor = action.manaColorChoice ?? 'G';
+          const col: ManaColor = action.manaColorChoice && action.manaColorChoice !== 'C' ? action.manaColorChoice : 'G';
           player.manaPool[col] += 1;
           const m = `${player.name} taps 2 tokens for ${perm.card.name} and adds {${col}}.`;
           events.push(m);
@@ -5568,7 +5574,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
             );
           const chosenToks = availToks;
           for (const t of chosenToks) t.tapped = true;
-          const col: ManaColor = action.manaColorChoice ?? 'G';
+          const col: ManaColor = action.manaColorChoice && action.manaColorChoice !== 'C' ? action.manaColorChoice : 'G';
           player.manaPool[col] += chosenToks.length;
           const m = `${player.name} taps ${perm.card.name} and ${chosenToks.length} token(s) for ${chosenToks.length} {${col}}.`;
           events.push(m);
@@ -5810,7 +5816,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         for (const act of chosen.actions) {
           if (act.type === 'add_mana') {
             if (act.anyColor) {
-              const col: ManaColor = action.manaColorChoice ?? 'G';
+              const col: ManaColor = action.manaColorChoice && action.manaColorChoice !== 'C' ? action.manaColorChoice : 'G';
               player.manaPool[col] += act.amount;
             } else if (act.colors.length > 1 && act.amount === act.colors.length) {
               for (const col of act.colors) player.manaPool[col] += 1;

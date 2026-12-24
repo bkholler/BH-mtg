@@ -385,6 +385,7 @@ export interface ExtHandledFlatCostClause {
  */
 export function parseExtHandledFlatCostClauses(activeOracleText: string): ExtHandledFlatCostClause[] {
   const flatLines = (activeOracleText ?? '')
+    .replace(/\([^)]*\)/g, '')
     .toLowerCase()
     .split(/\r?\n/)
     .map((line) => line.trim())
