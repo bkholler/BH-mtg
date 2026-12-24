@@ -15,6 +15,8 @@ import {
   getSelectedModeClauses,
   hasActiveLayerEffects,
   hasKeyword,
+  isActiveCreature,
+  isActivePlaneswalker,
   isArtifact,
   isBasicLand,
   isCreature,
@@ -1126,23 +1128,36 @@ export function executeExtendedScriptedHandler(
   if (scriptId.startsWith('destroy_bonus:') || scriptId.startsWith('exile_bonus:')) {
     const isExile = scriptId.startsWith('exile_bonus:');
     const [, filter = 'creature', bonus = 'none'] = scriptId.split(':');
+    const bonusLm = hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
+    const isCrea = (c: CardInstance) =>
+      bonusLm?.[c.instanceId] ? bonusLm[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber);
+    const isArt = (c: CardInstance) =>
+      bonusLm?.[c.instanceId] ? bonusLm[c.instanceId].isArtifact : isArtifact(c.card);
+    const isEnch = (c: CardInstance) =>
+      bonusLm?.[c.instanceId] ? bonusLm[c.instanceId].isEnchantment : isEnchantment(c.card);
+    const isLnd = (c: CardInstance) =>
+      bonusLm?.[c.instanceId] ? bonusLm[c.instanceId].isLand : isLand(c.card);
+    const isPw = (c: CardInstance) =>
+      bonusLm?.[c.instanceId] ? bonusLm[c.instanceId].isPlaneswalker : isActivePlaneswalker(c);
     const pred = (c: CardInstance) => {
-      if (filter === 'creature') return isCreature(c.card);
-      if (filter === 'nonartifact_creature') return isCreature(c.card) && !isArtifact(c.card);
-      if (filter === 'nonblack_creature') return isCreature(c.card) && !c.card.colors.includes('B');
-      if (filter === 'creature_or_pw') return isCreature(c.card) || c.card.typeLine.toLowerCase().includes('planeswalker');
-      if (filter === 'artifact') return isArtifact(c.card);
-      if (filter === 'enchantment') return isEnchantment(c.card);
-      if (filter === 'artifact_or_enchantment') return isArtifact(c.card) || isEnchantment(c.card);
+      if (filter === 'creature') return isCrea(c);
+      if (filter === 'nonartifact_creature') return isCrea(c) && !isArt(c);
+      if (filter === 'nonblack_creature') return isCrea(c) && !(bonusLm?.[c.instanceId]?.colors ?? c.card.colors).includes('B');
+      if (filter === 'creature_or_pw') return isCrea(c) || isPw(c);
+      if (filter === 'artifact') return isArt(c);
+      if (filter === 'enchantment') return isEnch(c);
+      if (filter === 'artifact_or_enchantment') return isArt(c) || isEnch(c);
       if (filter === 'opp_artifact_or_enchantment') {
-        return (isArtifact(c.card) || isEnchantment(c.card)) && c.controllerId !== controllerId;
+        return (isArt(c) || isEnch(c)) && c.controllerId !== controllerId;
       }
-      if (filter === 'art_ench_land') return isArtifact(c.card) || isEnchantment(c.card) || isLand(c.card);
-      if (filter === 'land') return isLand(c.card);
-      if (filter === 'nonland_permanent') return !isLand(c.card);
-      if (filter === 'nonland_mv3') return !isLand(c.card) && c.card.cmc <= 3;
+      if (filter === 'art_ench_land') return isArt(c) || isEnch(c) || isLnd(c);
+      if (filter === 'land') return isLnd(c);
+      if (filter === 'nonland_permanent') return !isLnd(c);
+      if (filter === 'nonland_mv3') return !isLnd(c) && c.card.cmc <= 3;
       if (filter === 'permanent_mv4') return c.card.cmc >= 4;
-      if (filter === 'noncreature_permanent') return !isCreature(c.card);
+      if (filter === 'noncreature_permanent') return !isCrea(c);
       if (filter === 'opp_permanent') return c.controllerId !== controllerId;
       return true;
     };
@@ -3996,6 +4011,7 @@ export function executeExtendedScriptedHandler(
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
           opp.life += lifeRep.finalDelta;
           recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
+          emitLoseLifeIfNegative(cb, state, opp.id, lifeRep.finalDelta, events);
         }
       }
       const msg = `${controller.name} resolves Decode Transmissions (Void active): draws 2 and each opponent loses 2 life.`;
@@ -4006,6 +4022,7 @@ export function executeExtendedScriptedHandler(
       if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
         controller.life += lifeRep.finalDelta;
         recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+        emitLoseLifeIfNegative(cb, state, controllerId, lifeRep.finalDelta, events);
       }
       const msg = `${controller.name} resolves Decode Transmissions: draws 2 and loses 2 life.`;
       events.push(msg);

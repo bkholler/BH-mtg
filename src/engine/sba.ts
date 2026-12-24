@@ -690,14 +690,18 @@ function applyEntersWithCountersAndAsEntersReplacements(
           if (c && !isPhasedOut(c) && c.controllerId === controllerId && isActiveLand(c)) cnt++;
         }
       } else if (expr.includes('artifact you control')) {
+        const lm = getLayerMap();
         for (const bfId of state.zones.battlefield) {
           const c = state.cards[bfId];
-          if (c && !isPhasedOut(c) && c.controllerId === controllerId && isArtifact(c.card)) cnt++;
+          if (!c || c.faceDown || isPhasedOut(c) || c.controllerId !== controllerId) continue;
+          if (lm?.[bfId] ? lm[bfId].isArtifact : isArtifact(c.card)) cnt++;
         }
       } else if (expr.includes('enchantment you control')) {
+        const lm = getLayerMap();
         for (const bfId of state.zones.battlefield) {
           const c = state.cards[bfId];
-          if (c && !isPhasedOut(c) && c.controllerId === controllerId && isEnchantment(c.card)) cnt++;
+          if (!c || c.faceDown || isPhasedOut(c) || c.controllerId !== controllerId) continue;
+          if (lm?.[bfId] ? lm[bfId].isEnchantment : isEnchantment(c.card)) cnt++;
         }
       } else if (expr.includes('opponent')) {
         cnt = state.players.filter((p) => p.id !== controllerId && !p.eliminated).length;
@@ -1369,8 +1373,11 @@ export function moveCardToZone(
     if (options.precomputedLki) {
       lkiSnapshot = options.precomputedLki;
     } else {
-      const activeCrea = isActiveCreature(card, state.turnNumber);
-      const activeLand = isActiveLand(card);
+      const lkiChars = hasActiveLayerEffects(state, instanceId)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })[instanceId]
+        : undefined;
+      const activeCrea = lkiChars ? lkiChars.isCreature : isActiveCreature(card, state.turnNumber);
+      const activeLand = lkiChars ? lkiChars.isLand : isActiveLand(card);
       const activeLeg = isActiveLegendary(card);
       const lkiPt = activeCrea ? getEffectivePowerToughness(state, instanceId) : null;
       const countersCopy: Record<string, number> = {};

@@ -21,6 +21,7 @@ import {
   hasKeyword,
   isActiveCreature,
   isActiveLand,
+  isActivePlaneswalker,
   isArtifact,
   isAura,
   isBasicLand,
@@ -899,6 +900,15 @@ function matchesTriggerByKind(
         return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
       }
 
+      const enteredLm = getLayerMap ? getLayerMap() : null;
+      const enteredChars = enteredLm?.[entered.instanceId];
+      const enteredIsCrea = enteredChars
+        ? enteredChars.isCreature
+        : isActiveCreature(entered, state.turnNumber);
+      const enteredIsArt = enteredChars ? enteredChars.isArtifact : isArtifact(entered.card);
+      const enteredIsEnch = enteredChars ? enteredChars.isEnchantment : isEnchantment(entered.card);
+      const enteredIsLand = enteredChars ? enteredChars.isLand : isLand(entered.card);
+
       switch (kind) {
         case 'self_etb':
         case 'self_etb_or_attacks':
@@ -936,17 +946,17 @@ function matchesTriggerByKind(
             return false;
           }
           if (filterStr.includes('aura') && !isAura(entered.card)) return false;
-          if (filterStr.includes('artifact_creature') && (!isArtifact(entered.card) || !isCreature(entered.card))) {
+          if (filterStr.includes('artifact_creature') && (!enteredIsArt || !enteredIsCrea)) {
             return false;
           }
           if (
             filterStr.includes('enchantment_creature') &&
-            (!isEnchantment(entered.card) || !isCreature(entered.card))
+            (!enteredIsEnch || !enteredIsCrea)
           ) {
             return false;
           }
-          if (filterStr.includes('nonland') && isLand(entered.card)) return false;
-          if (filterStr.includes('creature') && !isCreature(entered.card)) return false;
+          if (filterStr.includes('nonland') && enteredIsLand) return false;
+          if (filterStr.includes('creature') && !enteredIsCrea) return false;
           if (filterStr.includes('chosen_type') || /\bchosen\s+type\b/.test(rawHdrLower)) {
             const chosenType = getInternalTagValue(perm, 'chosen_type');
             if (chosenType && !cardHasSubtypeOrChangeling(state, entered, chosenType, getLayerMap)) return false;
@@ -961,11 +971,11 @@ function matchesTriggerByKind(
           return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
         }
         case 'v4_zone_creature_etb':
-          if (!isCreature(entered.card)) return false;
+          if (!enteredIsCrea) return false;
           if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
           return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
         case 'creature_power_4_enters': {
-          if (!isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
+          if (!enteredIsCrea || entered.controllerId !== perm.controllerId) return false;
           if (excludeSelf && isSelf) return false;
           const pt = getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined);
           const powGte = rawHdrLower.match(/\bpower\s*(?:>=\s*(\d+)|(\d+)\s*(?:\+|or\s+greater))\b/);
@@ -975,29 +985,29 @@ function matchesTriggerByKind(
           return (pt?.power ?? 0) >= threshold;
         }
         case 'other_creature_etb':
-          if (isSelf || !isCreature(entered.card)) return false;
+          if (isSelf || !enteredIsCrea) return false;
           if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
           if (scopeIsOpp && entered.controllerId === perm.controllerId) return false;
           return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
         case 'own_creature_etb':
-          if (!isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
+          if (!enteredIsCrea || entered.controllerId !== perm.controllerId) return false;
           if (excludeSelf && isSelf) return false;
           return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
         case 'opponent_creature_etb':
-          if (!isCreature(entered.card) || entered.controllerId === perm.controllerId) return false;
+          if (!enteredIsCrea || entered.controllerId === perm.controllerId) return false;
           return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
         case 'any_creature_etb':
-          if (!isCreature(entered.card)) return false;
+          if (!enteredIsCrea) return false;
           if (excludeSelf && isSelf) return false;
           return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
         case 'artifact_etb':
-          if (!isArtifact(entered.card)) return false;
+          if (!enteredIsArt) return false;
           if (excludeSelf && isSelf) return false;
           if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
           if (scopeIsOpp && entered.controllerId === perm.controllerId) return false;
           return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
         case 'enchantment_etb':
-          if (!isEnchantment(entered.card)) return false;
+          if (!enteredIsEnch) return false;
           if (excludeSelf && isSelf) return false;
           if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
           if (scopeIsOpp && entered.controllerId === perm.controllerId) return false;
@@ -1038,9 +1048,9 @@ function matchesTriggerByKind(
           if (excludeSelf && isSelf) return false;
           if (scopeIsOwn && context.actorPlayerId !== perm.controllerId) return false;
           if (scopeIsOpp && context.actorPlayerId === perm.controllerId) return false;
-          const deadWasLand = isLand(dead.card) || Boolean(dead.lastKnownInfo?.isLand);
-          const deadWasCrea = isCreature(dead.card) || Boolean(dead.lastKnownInfo?.isCreature);
-          const deadWasLeg = isLegendary(dead.card) || Boolean(dead.lastKnownInfo?.isLegendary);
+          const deadWasLand = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isLand : isLand(dead.card);
+          const deadWasCrea = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isCreature : isCreature(dead.card);
+          const deadWasLeg = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isLegendary : isLegendary(dead.card);
           if (/\bland\b/.test(rawHdrLower) && !/\bnonland\b/.test(rawHdrLower) && !deadWasLand) return false;
           if (/\bnonland\b/.test(rawHdrLower) && deadWasLand) return false;
           if (/\bartifact\b/.test(rawHdrLower) && !/\bpermanent\b/.test(rawHdrLower) && !isArtifact(dead.card)) return false;
@@ -1066,7 +1076,7 @@ function matchesTriggerByKind(
         case 'own_creature_dies':
         case 'opponent_creature_dies':
         case 'any_creature_dies': {
-          const deadWasCrea = isCreature(dead.card) || Boolean(dead.lastKnownInfo?.isCreature);
+          const deadWasCrea = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isCreature : isCreature(dead.card);
           if (!deadWasCrea) return false;
           if (kind === 'other_own_creature_dies') {
             if (isSelf || context.actorPlayerId !== perm.controllerId) return false;
@@ -1078,7 +1088,7 @@ function matchesTriggerByKind(
           } else {
             if (excludeSelf && isSelf) return false;
           }
-          const deadWasLeg = isLegendary(dead.card) || Boolean(dead.lastKnownInfo?.isLegendary);
+          const deadWasLeg = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isLegendary : isLegendary(dead.card);
           if (/\blegendary\b/.test(rawHdrLower) && !deadWasLeg) return false;
           if (/\btoken\b/.test(rawHdrLower) && !/\bnontoken\b/.test(rawHdrLower) && !dead.isToken) return false;
           const deadPow = dead.lastKnownInfo ? dead.lastKnownInfo.power : parseStatNumber(dead.card.power);
@@ -1613,26 +1623,35 @@ export function matchesScriptedTrigger(
   if (condition === 'etb') {
     const entered = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
     if (!entered) return false;
+    const enteredLm = getLayerMap ? getLayerMap() : null;
+    const enteredIsCrea = enteredLm?.[entered.instanceId]
+      ? enteredLm[entered.instanceId].isCreature
+      : isActiveCreature(entered, state.turnNumber);
 
     if (
       nameLower === 'impact tremors' ||
       nameLower === 'purphoros, god of the forge' ||
       nameLower === "cathars' crusade"
     ) {
-      return !isSelf && isCreature(entered.card) && entered.controllerId === perm.controllerId;
+      return !isSelf && enteredIsCrea && entered.controllerId === perm.controllerId;
     }
     if (nameLower === 'the great henge') {
-      return !isSelf && isCreature(entered.card) && !entered.isToken && entered.controllerId === perm.controllerId;
+      return !isSelf && enteredIsCrea && !entered.isToken && entered.controllerId === perm.controllerId;
     }
     if (nameLower === 'guardian project') {
-      if (isSelf || !isCreature(entered.card) || entered.isToken || entered.controllerId !== perm.controllerId) {
+      if (isSelf || !enteredIsCrea || entered.isToken || entered.controllerId !== perm.controllerId) {
         return false;
       }
       const enteredName = entered.card.name.trim().toLowerCase();
       const dupOnBf = state.zones.battlefield.some((id) => {
         if (id === entered.instanceId) return false;
         const c = state.cards[id];
-        return c && !isPhasedOut(c) && c.controllerId === perm.controllerId && isCreature(c.card) && c.card.name.trim().toLowerCase() === enteredName;
+        const cIsCrea = c
+          ? enteredLm?.[id]
+            ? enteredLm[id].isCreature
+            : isActiveCreature(c, state.turnNumber)
+          : false;
+        return c && !isPhasedOut(c) && c.controllerId === perm.controllerId && cIsCrea && c.card.name.trim().toLowerCase() === enteredName;
       });
       const dupInGy = (state.zones.graveyards[perm.controllerId] ?? []).some((id) => {
         const c = state.cards[id];
@@ -1642,15 +1661,15 @@ export function matchesScriptedTrigger(
     }
     if (nameLower === "garruk's uprising" || nameLower === 'elemental bond') {
       if (eff.id.includes('_self_etb')) return isSelf;
-      if (isSelf || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
+      if (isSelf || !enteredIsCrea || entered.controllerId !== perm.controllerId) return false;
       const minP = nameLower === 'elemental bond' ? 3 : 4;
       return (getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined)?.power ?? 0) >= minP;
     }
     if (nameLower === 'soul warden' || nameLower === "soul's attendant") {
-      return !isSelf && isCreature(entered.card);
+      return !isSelf && enteredIsCrea;
     }
     if (nameLower === 'suture priest') {
-      if (isSelf || !isCreature(entered.card)) return false;
+      if (isSelf || !enteredIsCrea) return false;
       // Legacy combined single effect handles both; split own/opp triggers (e.g. t2k_suture_priest_own_etb / _opp_etb) filter strictly!
       if (eff.id === 't2k_suture_priest_etb') return true;
       if (eff.id.includes('_opp_') || /\bopponent\b|\bopposing\b/.test(desc)) {
@@ -1848,7 +1867,7 @@ export function matchesScriptedTrigger(
     const dead = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
     if (!dead) return false;
     if (/\bnontoken\b/.test(desc) && dead.isToken) return false;
-    const deadWasCrea = isCreature(dead.card) || Boolean(dead.lastKnownInfo?.isCreature);
+    const deadWasCrea = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isCreature : isCreature(dead.card);
 
     if (nameLower === 'skullclamp') {
       const detached = getInternalTagValue(perm, 'just_detached_from');
@@ -2197,9 +2216,9 @@ export function matchesScriptedTrigger(
       const dead = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!dead) return false;
       const diesHdr = extractTriggerHeaderPart(eff.description, perm.card.name).toLowerCase() || desc;
-      const deadWasLand = isLand(dead.card) || Boolean(dead.lastKnownInfo?.isLand);
-      const deadWasCrea = isCreature(dead.card) || Boolean(dead.lastKnownInfo?.isCreature);
-      const deadWasLeg = isLegendary(dead.card) || Boolean(dead.lastKnownInfo?.isLegendary);
+      const deadWasLand = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isLand : isLand(dead.card);
+      const deadWasCrea = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isCreature : isCreature(dead.card);
+      const deadWasLeg = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isLegendary : isLegendary(dead.card);
       if (/\bnontoken\b/.test(diesHdr) && dead.isToken) return false;
       if (/\bequipped\b|\benchanted\b/.test(diesHdr)) {
         const detached = getInternalTagValue(perm, 'just_detached_from');
@@ -3710,7 +3729,12 @@ export function fireTriggers(
   // Exclude any card that was on the battlefield during the simultaneous death batch (CR 113.6m: must ALREADY be in graveyard before the death event!)
   if (condition === 'dies' && context.sourceInstanceId) {
     const deadCard = state.cards[context.sourceInstanceId];
-    if (deadCard && isCreature(deadCard.card)) {
+    const deadWasCrea = deadCard
+      ? deadCard.lastKnownInfo !== undefined
+        ? deadCard.lastKnownInfo.isCreature
+        : isCreature(deadCard.card)
+      : false;
+    if (deadCard && deadWasCrea) {
       const wasOnBattlefieldDuringBatch = new Set<string>(context.simultaneousDiedIds ?? []);
       if (context.extraObservers) {
         for (const obs of context.extraObservers) {
@@ -3923,8 +3947,11 @@ function executeScriptedHandler(
 
   switch (scriptId) {
     case 'swords_to_plowshares': {
+      const stpLm = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
       const target = getTargetPermanentFromRefs(state, stackItem.targets, controllerId, (c) =>
-        isCreature(c.card)
+        stpLm?.[c.instanceId] ? stpLm[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber)
       );
       if (!target) return;
       const pt = getEffectivePowerToughness(state, target.instanceId);
@@ -3947,8 +3974,11 @@ function executeScriptedHandler(
     }
 
     case 'path_to_exile': {
+      const pteLm = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
       const target = getTargetPermanentFromRefs(state, stackItem.targets, controllerId, (c) =>
-        isCreature(c.card)
+        pteLm?.[c.instanceId] ? pteLm[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber)
       );
       if (!target) return;
       const targetControllerId = target.controllerId;
@@ -5581,17 +5611,24 @@ function executeAction(
               (p) => p.id === (getTargetPlayerIdFromRefs(state, stackItem.targets) ?? fallbackOpp)
             )
           : [controller];
+      const sacLm = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
       for (const p of targetPlayers) {
         let sacCount = 0;
         for (const id of [...state.zones.battlefield]) {
           if (sacCount >= act.count) break;
           const c = state.cards[id];
           if (!c || isPhasedOut(c) || c.controllerId !== p.id) continue;
+          const cChars = sacLm?.[id];
+          const isCrea = cChars ? cChars.isCreature : isActiveCreature(c, state.turnNumber);
+          const isArt = cChars ? cChars.isArtifact : isArtifact(c.card);
+          const isLnd = cChars ? cChars.isLand : isLand(c.card);
           const matches =
             act.cardType === 'permanent' ||
-            (act.cardType === 'creature' && isCreature(c.card)) ||
-            (act.cardType === 'artifact' && isArtifact(c.card)) ||
-            (act.cardType === 'land' && isLand(c.card));
+            (act.cardType === 'creature' && isCrea) ||
+            (act.cardType === 'artifact' && isArt) ||
+            (act.cardType === 'land' && isLnd);
           if (matches) {
             moveCardToZone(state, id, 'graveyard', {
               events,
@@ -5614,11 +5651,16 @@ function executeAction(
     case 'equip': {
       const equipment = state.cards[stackItem.sourceInstanceId];
       if (!equipment || equipment.zone !== 'battlefield') return undefined;
+      const eqLm = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
       const targetCreature = getTargetPermanentFromRefs(
         state,
         stackItem.targets,
         controllerId,
-        (c) => isCreature(c.card) && c.controllerId === controllerId
+        (c) =>
+          (eqLm?.[c.instanceId] ? eqLm[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber)) &&
+          c.controllerId === controllerId
       );
       if (targetCreature) {
         equipment.attachedTo = targetCreature.instanceId;
@@ -5656,6 +5698,7 @@ function hasAnyLegalTargetOnResolution(
     const explicitlyTargets = effects.some((e) => /\btarget\b/i.test(e.description ?? ''));
     if (!explicitlyTargets) return true;
   }
+  let resLayerMap: Record<string, ComputedCardCharacteristics> | null | undefined;
   for (const ref of stackItem.targets) {
     if (ref.type === 'player') {
       if (state.players.some((p) => p.id === ref.playerId && !p.eliminated)) return true;
@@ -5684,37 +5727,37 @@ function hasAnyLegalTargetOnResolution(
         if (reqKind === 'any_graveyard_creature' && !isCreature(card.card)) continue;
         return true;
       }
-      if (!canTargetPermanent(state, ref.instanceId, stackItem.controllerId)) continue;
-      if (reqKind === 'creature' && !isCreature(card.card)) continue;
-      if (reqKind === 'own_creature' && (!isCreature(card.card) || card.controllerId !== stackItem.controllerId)) continue;
-      if (reqKind === 'opponent_creature' && (!isCreature(card.card) || card.controllerId === stackItem.controllerId)) continue;
-      if (reqKind === 'artifact' && !isArtifact(card.card)) continue;
-      if (reqKind === 'enchantment' && !isEnchantment(card.card)) continue;
-      if (reqKind === 'artifact_or_enchantment' && !isArtifact(card.card) && !isEnchantment(card.card)) continue;
-      if (reqKind === 'land' && !isLand(card.card)) continue;
-      if (reqKind === 'own_land' && (!isLand(card.card) || card.controllerId !== stackItem.controllerId)) continue;
-      if (reqKind === 'forest') {
-        const layerMap = hasActiveLayerEffects(state)
+      if (resLayerMap === undefined) {
+        resLayerMap = hasActiveLayerEffects(state)
           ? evaluateContinuousEffects(state, { battlefieldOnly: true })
           : null;
-        const chars = layerMap?.[card.instanceId];
+      }
+      if (!canTargetPermanent(state, ref.instanceId, stackItem.controllerId, resLayerMap)) continue;
+      const chars = resLayerMap?.[card.instanceId];
+      const isCrea = chars ? chars.isCreature : isActiveCreature(card, state.turnNumber);
+      const isArt = chars ? chars.isArtifact : isArtifact(card.card);
+      const isEnch = chars ? chars.isEnchantment : isEnchantment(card.card);
+      const isLnd = chars ? chars.isLand : isLand(card.card);
+      const isPw = chars ? chars.isPlaneswalker : isActivePlaneswalker(card);
+      if (reqKind === 'creature' && !isCrea) continue;
+      if (reqKind === 'own_creature' && (!isCrea || card.controllerId !== stackItem.controllerId)) continue;
+      if (reqKind === 'opponent_creature' && (!isCrea || card.controllerId === stackItem.controllerId)) continue;
+      if (reqKind === 'artifact' && !isArt) continue;
+      if (reqKind === 'enchantment' && !isEnch) continue;
+      if (reqKind === 'artifact_or_enchantment' && !isArt && !isEnch) continue;
+      if (reqKind === 'land' && !isLnd) continue;
+      if (reqKind === 'own_land' && (!isLnd || card.controllerId !== stackItem.controllerId)) continue;
+      if (reqKind === 'forest') {
         const isForest = chars
           ? chars.subtypes.some((s) => s.toLowerCase() === 'forest')
           : card.card.typeLine.toLowerCase().includes('forest');
         if (!isForest) continue;
       }
       if (reqKind === 'own_permanent' && card.controllerId !== stackItem.controllerId) continue;
-      if (reqKind === 'nonland_permanent' && isLand(card.card)) continue;
-      if (reqKind === 'creature_or_planeswalker' && !isCreature(card.card) && !isPlaneswalker(card.card)) continue;
-      if (
-        reqKind === 'creature_land_or_planeswalker' &&
-        !isCreature(card.card) &&
-        !isLand(card.card) &&
-        !isPlaneswalker(card.card)
-      ) {
-        continue;
-      }
-      if (reqKind === 'any' && !isCreature(card.card) && !isPlaneswalker(card.card)) continue;
+      if (reqKind === 'nonland_permanent' && isLnd) continue;
+      if (reqKind === 'creature_or_planeswalker' && !isCrea && !isPw) continue;
+      if (reqKind === 'creature_land_or_planeswalker' && !isCrea && !isLnd && !isPw) continue;
+      if (reqKind === 'any' && !isCrea && !isPw) continue;
       return true;
     }
   }

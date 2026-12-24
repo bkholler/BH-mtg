@@ -4,6 +4,7 @@ import type {
   CardInstance,
   CombatDamageAssignment,
   CompiledCardEffect,
+  CompiledEffectAction,
   Deck,
   EngineStepResult,
   GameAction,
@@ -224,13 +225,13 @@ function parseScriptedDescriptionCosts(
 ): ParsedExtActCost[] {
   if (!description) return [];
   if (eff?.activationCost?.sacrificeSelf) return [];
+  if (eff && getStationSacrificeRequirement(eff.id)) return [];
   if (
     eff?.actions.some(
       (a) =>
         a.type === 'scripted_handler' &&
         (a.scriptId.startsWith('altar_sac_mana:') ||
           a.scriptId.startsWith('sac_') ||
-          a.scriptId.includes('v4:sac:') ||
           a.scriptId === 'v4:jitte_activate' ||
           a.scriptId === 'v4:koma_sac_serpent' ||
           a.scriptId === 'koma_sac_serpent' ||
@@ -526,6 +527,52 @@ const EXT_NON_CREATURE_SUBTYPES = new Set<string>([
   'cave', 'locus', 'lair', 'sphere', 'town', 'mine', 'tower', 'power-plant', 'urza', 'siege',
   'adventure', 'arcane', 'lesson', 'trap', 'omen', 'attraction', 'contraption', 'role', 'bobblehead',
 ]);
+
+/**
+ * CR 602.2: When ACTIVATE_ABILITY already paid a sacrifice cost parsed from the ability description,
+ * strip ONLY redundant `v4:sac:self:*` sub-actions on the cloned stack effect so resolution runs the
+ * remaining effects once without double-sacrificing (preserving `v4:sac:each_opponent:*` etc.!).
+ */
+function stripPaidSelfSacrificeActions(eff: CompiledCardEffect): CompiledCardEffect {
+  const descLow = (eff.description ?? '').toLowerCase();
+  const usesSacPower = /(?:sacrificed\s+creature's|its)\s+power/.test(descLow);
+  const nextActions: CompiledEffectAction[] = [];
+  for (const act of eff.actions) {
+    if (act.type === 'scripted_handler') {
+      if (act.scriptId.startsWith('v4:sac:self:')) {
+        continue;
+      }
+      if (act.scriptId.startsWith('v4:multi:')) {
+        const rawSegs = act.scriptId
+          .slice('v4:multi:'.length)
+          .split(';;')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        let strippedCreatureSac = false;
+        const kept: string[] = [];
+        for (const seg of rawSegs) {
+          if (seg.startsWith('v4:sac:self:')) {
+            if (seg.startsWith('v4:sac:self:creature')) strippedCreatureSac = true;
+            continue;
+          }
+          kept.push(seg);
+        }
+        if (kept.length === 0) continue;
+        const rewritten =
+          strippedCreatureSac && usesSacPower
+            ? kept.map((seg) => seg.replace(/:greatest_power\b/g, ':sac_power'))
+            : kept;
+        nextActions.push({
+          type: 'scripted_handler',
+          scriptId: rewritten.length === 1 ? rewritten[0] : `v4:multi:${rewritten.join(';;')}`,
+        });
+        continue;
+      }
+    }
+    nextActions.push(act);
+  }
+  return { ...eff, actions: nextActions };
+}
 
 /** Check if an `ext_act:` effect ID carries an unsupported extended cost tag (cannot be activated for free!). */
 function hasUnsupportedExtendedActCost(effectId: string, description = ''): boolean {
@@ -1994,48 +2041,39 @@ export function getLegalTargetsForKind(
   const resolvedLayerMap =
     precomputedLayerMap !== undefined
       ? precomputedLayerMap
-      : kind === 'forest' && hasActiveLayerEffects(state)
+      : hasActiveLayerEffects(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
 
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst) continue;
-    const isCrea = resolvedLayerMap?.[id]
-      ? resolvedLayerMap[id].isCreature
-      : isActiveCreature(inst, state.turnNumber);
+    const chars = resolvedLayerMap?.[id];
+    const isCrea = chars ? chars.isCreature : isActiveCreature(inst, state.turnNumber);
+    const isArt = chars ? chars.isArtifact : isArtifact(inst.card);
+    const isEnch = chars ? chars.isEnchantment : isEnchantment(inst.card);
+    const isLnd = chars ? chars.isLand : isLand(inst.card);
+    const isPw = chars ? chars.isPlaneswalker : isActivePlaneswalker(inst);
     // Check O(1) type/controller filters BEFORE `canTargetPermanent` (avoids keyword/layer checks on mismatched types!)
     if (kind === 'creature' && !isCrea) continue;
-    if (kind === 'artifact' && !isArtifact(inst.card)) continue;
-    if (kind === 'enchantment' && !isEnchantment(inst.card)) continue;
-    if (kind === 'artifact_or_enchantment' && !isArtifact(inst.card) && !isEnchantment(inst.card))
-      continue;
-    if (kind === 'own_creature' && (inst.controllerId !== controllerId || !isCrea))
-      continue;
-    if (kind === 'opponent_creature' && (inst.controllerId === controllerId || !isCrea))
-      continue;
-    if (kind === 'land' && !isLand(inst.card)) continue;
-    if (kind === 'own_land' && (inst.controllerId !== controllerId || !isLand(inst.card))) continue;
+    if (kind === 'artifact' && !isArt) continue;
+    if (kind === 'enchantment' && !isEnch) continue;
+    if (kind === 'artifact_or_enchantment' && !isArt && !isEnch) continue;
+    if (kind === 'own_creature' && (inst.controllerId !== controllerId || !isCrea)) continue;
+    if (kind === 'opponent_creature' && (inst.controllerId === controllerId || !isCrea)) continue;
+    if (kind === 'land' && !isLnd) continue;
+    if (kind === 'own_land' && (inst.controllerId !== controllerId || !isLnd)) continue;
     if (kind === 'forest') {
-      const chars = resolvedLayerMap?.[id];
       const isForest = chars
         ? chars.subtypes.some((s) => s.toLowerCase() === 'forest')
         : inst.card.typeLine.toLowerCase().includes('forest');
       if (!isForest) continue;
     }
     if (kind === 'own_permanent' && inst.controllerId !== controllerId) continue;
-    if (kind === 'nonland_permanent' && isLand(inst.card)) continue;
-    if (kind === 'creature_or_planeswalker' && !isCrea && !isActivePlaneswalker(inst))
-      continue;
-    if (
-      kind === 'creature_land_or_planeswalker' &&
-      !isCrea &&
-      !isLand(inst.card) &&
-      !isActivePlaneswalker(inst)
-    ) {
-      continue;
-    }
-    if (kind === 'any' && !isCrea && !isActivePlaneswalker(inst)) continue;
+    if (kind === 'nonland_permanent' && isLnd) continue;
+    if (kind === 'creature_or_planeswalker' && !isCrea && !isPw) continue;
+    if (kind === 'creature_land_or_planeswalker' && !isCrea && !isLnd && !isPw) continue;
+    if (kind === 'any' && !isCrea && !isPw) continue;
     if (!canTargetPermanent(state, id, controllerId, precomputedLayerMap)) continue;
     refs.push({ type: 'card', instanceId: id });
   }
@@ -2149,10 +2187,8 @@ function isValidExplicitTarget(
   const layerMap =
     precomputedLayerMap !== undefined
       ? precomputedLayerMap
-      : (sourceCardInst && isAura(sourceCardInst.card)) || reqKind === 'forest'
-        ? hasActiveLayerEffects(state)
-          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-          : null
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
 
   // Enforce exact `isLegalAuraHost` parity for battlefield Aura spells (Chained to the Rocks, Utopia Sprawl + Yavimaya, etc.)
@@ -2166,31 +2202,33 @@ function isValidExplicitTarget(
 
   if (!reqKind) return true;
 
-  const isCrea = layerMap?.[card.instanceId]
-    ? layerMap[card.instanceId].isCreature
-    : isActiveCreature(card, state.turnNumber);
+  const chars = layerMap?.[card.instanceId];
+  const isCrea = chars ? chars.isCreature : isActiveCreature(card, state.turnNumber);
+  const isArt = chars ? chars.isArtifact : isArtifact(card.card);
+  const isEnch = chars ? chars.isEnchantment : isEnchantment(card.card);
+  const isLnd = chars ? chars.isLand : isLand(card.card);
+  const isPw = chars ? chars.isPlaneswalker : isActivePlaneswalker(card);
 
   switch (reqKind) {
     case 'creature':
       return isCrea;
     case 'artifact':
-      return isArtifact(card.card);
+      return isArt;
     case 'enchantment':
-      return isEnchantment(card.card);
+      return isEnch;
     case 'artifact_or_enchantment':
-      return isArtifact(card.card) || isEnchantment(card.card);
+      return isArt || isEnch;
     case 'nonland_permanent':
-      return !isLand(card.card);
+      return !isLnd;
     case 'own_creature':
       return isCrea && card.controllerId === controllerId;
     case 'opponent_creature':
       return isCrea && card.controllerId !== controllerId;
     case 'land':
-      return isLand(card.card);
+      return isLnd;
     case 'own_land':
-      return isLand(card.card) && card.controllerId === controllerId;
+      return isLnd && card.controllerId === controllerId;
     case 'forest': {
-      const chars = layerMap?.[card.instanceId];
       return chars
         ? chars.subtypes.some((s) => s.toLowerCase() === 'forest')
         : card.card.typeLine.toLowerCase().includes('forest');
@@ -2198,13 +2236,13 @@ function isValidExplicitTarget(
     case 'own_permanent':
       return card.controllerId === controllerId;
     case 'creature_or_planeswalker':
-      return isCrea || isActivePlaneswalker(card);
+      return isCrea || isPw;
     case 'creature_land_or_planeswalker':
-      return isCrea || isLand(card.card) || isActivePlaneswalker(card);
+      return isCrea || isLnd || isPw;
     case 'permanent':
       return true;
     case 'any':
-      return isCrea || isActivePlaneswalker(card);
+      return isCrea || isPw;
     default:
       return false;
   }
@@ -6173,6 +6211,10 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         setInternalTag(perm, onceKey, String(next.turnNumber));
       }
 
+      const effectiveChosen =
+        extRes && extRes.ok && extRes.sacIds.length > 0
+          ? stripPaidSelfSacrificeActions(chosen)
+          : chosen;
       const isImmediateMana = isPureExtendedManaAbility(chosen, parsedExtCosts.length > 0);
       let stackItem: StackItem | null = null;
       if (!isImmediateMana) {
@@ -6189,7 +6231,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           abilityText: chosen.description,
           targets: actTargets,
           automationTier: chosen.tier,
-          compiledEffects: [chosen],
+          compiledEffects: [effectiveChosen],
           createdAtTurn: next.turnNumber,
         };
         next.stack.push(stackItem);

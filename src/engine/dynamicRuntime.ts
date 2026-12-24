@@ -6671,6 +6671,19 @@ function executeDynamicInternal(
           si++; // consumed impulse segment
           continue;
         }
+        // Resolution-time self-sacrifice gate inside `v4:multi:`: if fewer than `count` legal permanents
+        // could be sacrificed (e.g. direct stack resolution without sufficient fodder), abort remaining sub-actions!
+        if (seg.startsWith('v4:sac:self:')) {
+          const sParts = seg.split(':');
+          const sScope = sParts[2] ?? 'self';
+          const sType = sParts[3] ?? 'creature';
+          const sCount = Math.max(1, evaluateDynamicMetric(state, controllerId, sParts[4] ?? '1', stackItem));
+          const sacced = executeScopedSacrifice(state, controllerId, stackItem, sScope, sType, sCount, events, cb);
+          if (sacced < sCount) {
+            return true;
+          }
+          continue;
+        }
         const ok =
           executeDynamicInternal(state, seg, stackItem, events, cb, depth + 1) ||
           executeExtendedScriptedHandler(state, seg, stackItem, events, cb);
@@ -10519,7 +10532,7 @@ function executeScopedSacrifice(
   count: number,
   events: string[],
   cb: DynamicRuntimeCallbacks
-): void {
+): number {
   if (scope === 'self_card') {
     const self = state.cards[stackItem.sourceInstanceId];
     if (self && self.zone === 'battlefield') {
@@ -10535,27 +10548,43 @@ function executeScopedSacrifice(
           ),
       });
       emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: self.instanceId, actorPlayerId: sacCtrl }, events);
+      return 1;
     }
-    return;
+    return 0;
   }
 
   const players = resolvePlayersForScope(state, controllerId, scope, stackItem.targets);
   const ct = cardType.toLowerCase();
   const typeBranches = ct.split('_or_').filter(Boolean);
+  const sacLayerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
+  const isCreaPerm = (c: CardInstance): boolean =>
+    sacLayerMap?.[c.instanceId] ? sacLayerMap[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber);
+  const isArtPerm = (c: CardInstance): boolean =>
+    sacLayerMap?.[c.instanceId] ? sacLayerMap[c.instanceId].isArtifact : isArtifact(c.card);
+  const isEnchPerm = (c: CardInstance): boolean =>
+    sacLayerMap?.[c.instanceId] ? sacLayerMap[c.instanceId].isEnchantment : isEnchantment(c.card);
+  const isLandPerm = (c: CardInstance): boolean =>
+    sacLayerMap?.[c.instanceId] ? sacLayerMap[c.instanceId].isLand : isLand(c.card);
+  const isPwPerm = (c: CardInstance): boolean =>
+    sacLayerMap?.[c.instanceId] ? sacLayerMap[c.instanceId].isPlaneswalker : isActivePlaneswalker(c);
+
   const matchesSacType = (c: CardInstance, t: string): boolean =>
     t === 'permanent' ||
-    ((t === 'nonland' || t === 'nonland_permanent') && !isLand(c.card)) ||
-    (t === 'creature' && (isCreature(c.card) || Boolean(c.faceDown))) ||
-    (t === 'nontoken_creature' && (isCreature(c.card) || Boolean(c.faceDown)) && !c.isToken) ||
-    (t === 'artifact' && isArtifact(c.card)) ||
-    (t === 'enchantment' && isEnchantment(c.card)) ||
-    (t === 'land' && isLand(c.card)) ||
-    (t === 'planeswalker' && isPlaneswalker(c.card)) ||
+    ((t === 'nonland' || t === 'nonland_permanent') && !isLandPerm(c)) ||
+    (t === 'creature' && isCreaPerm(c)) ||
+    (t === 'nontoken_creature' && isCreaPerm(c) && !c.isToken) ||
+    (t === 'artifact' && isArtPerm(c)) ||
+    (t === 'enchantment' && isEnchPerm(c)) ||
+    (t === 'land' && isLandPerm(c)) ||
+    (t === 'planeswalker' && isPwPerm(c)) ||
     hasSubtype(c.card, t, state, c.controllerId);
 
   const descLow = (stackItem.abilityText ?? '').toLowerCase();
-  const excludeSelf = scope === 'self' && /\bsacrifice\s+another\b/i.test(descLow);
+  const excludeSelf = scope === 'self' && /\bsacrifice\s+(?:another\b|(?:\w+\s+)?other\b)/i.test(descLow);
 
+  let totalSacced = 0;
   for (const p of players) {
     let sacced = 0;
     const orderedBf = [...state.zones.battlefield].sort((a, b) => {
@@ -10582,9 +10611,11 @@ function executeScopedSacrifice(
         });
         emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: id, actorPlayerId: p.id }, events);
         sacced++;
+        totalSacced++;
       }
     }
   }
+  return totalSacced;
 }
 
 /**
