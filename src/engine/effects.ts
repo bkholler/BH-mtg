@@ -708,11 +708,12 @@ const KNOWN_TRIGGER_SUBTYPES = [
 ] as const;
 
 function extractTriggerSubtypesFromHeader(headerLower: string): string[] {
+  const cleaned = headerLower.replace(/\bnon-?[a-z]+\b/g, ' ');
   const found: string[] = [];
   for (const sub of KNOWN_TRIGGER_SUBTYPES) {
     const plural = sub.endsWith('y') && !/[aeiou]y$/.test(sub) ? `${sub.slice(0, -1)}ies` : `${sub}s`;
     const re = new RegExp(`\\b(?:${sub}|${plural})\\b`, 'i');
-    if (re.test(headerLower)) {
+    if (re.test(cleaned)) {
       found.push(sub);
     }
   }
@@ -2006,6 +2007,7 @@ export function matchesScriptedTrigger(
       const checkHeaderTypeAndStats = (): boolean => {
         if (/\btokens?\b/.test(headerDesc) && !/\bnontoken\b/.test(headerDesc) && !entered.isToken) return false;
         if (/\bnonlands?\b/.test(headerDesc) && isLand(entered.card)) return false;
+        if (/\bnon-?auras?\b/.test(headerDesc) && isAura(entered.card)) return false;
         if (/\blegendary\b/.test(headerDesc) && !/\bnonlegendary\b/.test(headerDesc) && !isLegendary(entered.card)) return false;
 
         const mentionsArt = /\bartifacts?\b/.test(headerDesc);
@@ -2027,21 +2029,31 @@ export function matchesScriptedTrigger(
         if (mentionsAura) typeChecks.push(() => isAura(entered.card));
         if (mentionsVeh) typeChecks.push(() => entered.card.typeLine.toLowerCase().includes('vehicle'));
 
-        if (typeChecks.length === 1) {
-          if (!typeChecks[0]()) return false;
-        } else if (typeChecks.length >= 2) {
-          const isExplicitCompoundOnly =
-            !/\bor\b/.test(headerDesc) ||
-            (/\bartifact\s+creatures?\b/.test(headerDesc) && !/\bor\b/.test(headerDesc)) ||
-            (/\benchantment\s+creatures?\b/.test(headerDesc) && !/\bor\b/.test(headerDesc));
-          if (isExplicitCompoundOnly) {
-            if (!typeChecks.every((fn) => fn())) return false;
-          } else if (!typeChecks.some((fn) => fn())) {
+        const hasTypeDisjunction = /\bor\b/.test(
+          headerDesc.replace(/\b(?:one\s+or\s+more|or\s+another|or\s+attacks)\b/g, '')
+        );
+        const remainingEtbSubs = etbSubs.filter(
+          (sub) => sub !== 'aura' && sub !== 'equipment' && sub !== 'vehicle'
+        );
+
+        if (hasTypeDisjunction) {
+          const combinedChecks: Array<() => boolean> = [...typeChecks];
+          for (const sub of remainingEtbSubs) {
+            combinedChecks.push(() => cardHasSubtypeOrChangeling(state, entered, sub, getLayerMap));
+          }
+          if (combinedChecks.length > 0 && !combinedChecks.some((fn) => fn())) {
             return false;
           }
-        }
-        if (etbSubs.length > 0 && !etbSubs.some((sub) => cardHasSubtypeOrChangeling(state, entered, sub, getLayerMap))) {
-          return false;
+        } else {
+          if (typeChecks.length > 0 && !typeChecks.every((fn) => fn())) {
+            return false;
+          }
+          if (
+            remainingEtbSubs.length > 0 &&
+            !remainingEtbSubs.some((sub) => cardHasSubtypeOrChangeling(state, entered, sub, getLayerMap))
+          ) {
+            return false;
+          }
         }
         return checkEtbStatQualifiers(state, entered, headerDesc, getLayerMap);
       };

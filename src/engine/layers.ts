@@ -3030,7 +3030,11 @@ export function evaluateContinuousEffects(
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
     if (!w || w.phasedOut) continue;
-    if (isCrewedVehicle(w.instance, state.turnNumber) && !w.cardTypes.includes('Creature')) {
+    if (
+      isCrewedVehicle(w.instance, state.turnNumber) &&
+      !w.cardTypes.includes('Creature') &&
+      !w.layer4StrippedCreature
+    ) {
       w.cardTypes.push('Creature');
       w.canonicalTypeLine = null;
       w.appliedEffects.push({

@@ -1869,5 +1869,164 @@ describe('Marathon Checkpoint #1 P0 Softlock, Hang & Invariant Regression Suite'
       delete state.cards[oldMidId];
       expect(getEffectiveKeywords(state, gobId)).toContain('Flying');
     });
+
+    it('Round 2 Final Polish: crewed Vehicle under Song of the Dryads stays non-creature (mustAttack=false), and compound/non-Aura/Vehicle ETB matchers are exact', () => {
+      const song = makeCard({
+        name: 'Song of the Dryads',
+        manaCost: '{2}{G}',
+        cmc: 3,
+        typeLine: 'Enchantment — Aura',
+        oracleText: 'Enchant permanent\nEnchanted permanent is a colorless Forest land.',
+        colors: ['G'],
+      });
+      const copter = makeCard({
+        name: "Smuggler's Copter",
+        manaCost: '{2}',
+        cmc: 2,
+        typeLine: 'Artifact — Vehicle',
+        oracleText: 'Flying\nCrew 1',
+        colors: [],
+        power: '3',
+        toughness: '3',
+      });
+      const artCreature = makeCard({
+        name: 'Ornithopter',
+        manaCost: '{0}',
+        cmc: 0,
+        typeLine: 'Artifact Creature — Thopter',
+        oracleText: 'Flying',
+        colors: [],
+        power: '0',
+        toughness: '2',
+      });
+      const rhystic = makeCard({
+        name: 'Rhystic Study',
+        manaCost: '{2}{U}',
+        cmc: 3,
+        typeLine: 'Enchantment',
+        oracleText: 'Whenever an opponent casts a spell, you may draw a card unless that player pays {1}.',
+        colors: ['U'],
+      });
+      const rancor = makeCard({
+        name: 'Rancor',
+        manaCost: '{G}',
+        cmc: 1,
+        typeLine: 'Enchantment — Aura',
+        oracleText: 'Enchant creature\nEnchanted creature gets +2/+0 and has trample.',
+        colors: ['G'],
+      });
+      const watcher = makeCard({
+        name: 'Trigger Watcher',
+        manaCost: '{2}{W}',
+        cmc: 3,
+        typeLine: 'Creature — Human',
+        oracleText: '',
+        colors: ['W'],
+        power: '2',
+        toughness: '2',
+      });
+
+      const state = makePod([copter, artCreature, rhystic, rancor, watcher], [song]);
+      const copterId = findCard(state, 'p1', "Smuggler's Copter");
+      const thopterId = findCard(state, 'p1', 'Ornithopter');
+      const bearId = findCard(state, 'p1', 'Grizzly Bears');
+      const rhysticId = findCard(state, 'p1', 'Rhystic Study');
+      const rancorId = findCard(state, 'p1', 'Rancor');
+      const watcherId = findCard(state, 'p1', 'Trigger Watcher');
+      const songId = findCard(state, 'p2', 'Song of the Dryads');
+
+      // 1. Crewed Smuggler's Copter (goaded) enchanted by Song of the Dryads -> isCreature: false, mustAttack: false
+      moveCardToZone(state, copterId, 'battlefield', { toOwnerId: 'p1' });
+      state.cards[copterId].summoningSick = false;
+      setInternalTag(state.cards[copterId], 'crewed_until_eot', String(state.turnNumber));
+      expect(goadCreature(state, copterId, 'p2').goaded).toBe(true);
+      moveCardToZone(state, songId, 'battlefield', { toOwnerId: 'p2' });
+      state.cards[songId].attachedTo = copterId;
+
+      const layers = evaluateContinuousEffects(state, { battlefieldOnly: true });
+      expect(layers[copterId].isCreature).toBe(false);
+      expect(getGoadConstraints(state, copterId).mustAttack).toBe(false);
+      expect(validateGoadAttackDeclarations(state, 'p1', []).ok).toBe(true);
+
+      // Put test ETB subjects on board
+      moveCardToZone(state, watcherId, 'battlefield', { toOwnerId: 'p1' });
+      moveCardToZone(state, bearId, 'battlefield', { toOwnerId: 'p1' });
+      moveCardToZone(state, thopterId, 'battlefield', { toOwnerId: 'p1' });
+      moveCardToZone(state, rhysticId, 'battlefield', { toOwnerId: 'p1' });
+      moveCardToZone(state, rancorId, 'battlefield', { toOwnerId: 'p1' });
+      const watcherPerm = state.cards[watcherId];
+
+      // 2. "Whenever ~ or another artifact creature you control enters, draw a card." -> rejects Grizzly Bears, accepts Ornithopter
+      const compoundArtCreaEff = {
+        id: 'test_compound_art_crea',
+        timing: 'triggered' as const,
+        trigger: 'etb' as const,
+        actions: [{ type: 'draw' as const, amount: 1, target: 'self' as const }],
+        description: 'Whenever Trigger Watcher or another artifact creature you control enters, draw a card.',
+        tier: 'compiled' as const,
+      };
+      expect(
+        matchesScriptedTrigger(state, watcherPerm, compoundArtCreaEff, 'etb', {
+          sourceInstanceId: bearId,
+          actorPlayerId: 'p1',
+        })
+      ).toBe(false);
+      expect(
+        matchesScriptedTrigger(state, watcherPerm, compoundArtCreaEff, 'etb', {
+          sourceInstanceId: thopterId,
+          actorPlayerId: 'p1',
+        })
+      ).toBe(true);
+
+      // 3. "Whenever a non-Aura enchantment you control enters, draw a card." -> accepts Rhystic Study, rejects Rancor
+      const nonAuraEnchEff = {
+        id: 'test_non_aura_ench',
+        timing: 'triggered' as const,
+        trigger: 'etb' as const,
+        actions: [{ type: 'draw' as const, amount: 1, target: 'self' as const }],
+        description: 'Whenever a non-Aura enchantment you control enters, draw a card.',
+        tier: 'compiled' as const,
+      };
+      expect(
+        matchesScriptedTrigger(state, watcherPerm, nonAuraEnchEff, 'etb', {
+          sourceInstanceId: rhysticId,
+          actorPlayerId: 'p1',
+        })
+      ).toBe(true);
+      expect(
+        matchesScriptedTrigger(state, watcherPerm, nonAuraEnchEff, 'etb', {
+          sourceInstanceId: rancorId,
+          actorPlayerId: 'p1',
+        })
+      ).toBe(false);
+
+      // 4. "Whenever a creature or Vehicle you control enters, draw a card." -> accepts Grizzly Bears AND Smuggler's Copter
+      const creaOrVehEff = {
+        id: 'test_crea_or_veh',
+        timing: 'triggered' as const,
+        trigger: 'etb' as const,
+        actions: [{ type: 'draw' as const, amount: 1, target: 'self' as const }],
+        description: 'Whenever a creature or Vehicle you control enters, draw a card.',
+        tier: 'compiled' as const,
+      };
+      expect(
+        matchesScriptedTrigger(state, watcherPerm, creaOrVehEff, 'etb', {
+          sourceInstanceId: bearId,
+          actorPlayerId: 'p1',
+        })
+      ).toBe(true);
+      expect(
+        matchesScriptedTrigger(state, watcherPerm, creaOrVehEff, 'etb', {
+          sourceInstanceId: copterId,
+          actorPlayerId: 'p1',
+        })
+      ).toBe(true);
+      expect(
+        matchesScriptedTrigger(state, watcherPerm, creaOrVehEff, 'etb', {
+          sourceInstanceId: rhysticId,
+          actorPlayerId: 'p1',
+        })
+      ).toBe(false);
+    });
   });
 });
