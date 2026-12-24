@@ -5,17 +5,19 @@ import {
   CheckCircle2,
   Copy,
   Crown,
+  Hand,
   KeyRound,
   LogOut,
   Play,
   Plus,
   RefreshCw,
   Settings2,
+  Sparkles,
   Trash2,
   UserPlus,
   Users,
 } from 'lucide-react';
-import type { Deck, GameRoom, GameSettings, UserProfile } from '@/types';
+import type { Deck, GameRoom, GameSettings, RulesMode, UserProfile } from '@/types';
 import { DEFAULT_GAME_SETTINGS } from '@/engine';
 import { roomService } from '@/services';
 import { ColorIdentityPips } from '@/ui/shared/ManaPips';
@@ -28,8 +30,8 @@ export interface LobbyViewProps {
   onRoomEntered: (room: GameRoom) => void;
   onLeaveRoom: () => Promise<void>;
   onStartRoomGame: (room: GameRoom) => Promise<void>;
-  onQuickSoloGoldfish: (deck: Deck) => Promise<void>;
-  onQuickBotPod: (deck: Deck) => Promise<void>;
+  onQuickSoloGoldfish: (deck: Deck, rulesMode?: RulesMode) => Promise<void>;
+  onQuickBotPod: (deck: Deck, rulesMode?: RulesMode) => Promise<void>;
 }
 
 export function LobbyView({
@@ -45,6 +47,7 @@ export function LobbyView({
 }: LobbyViewProps) {
   const allAvailableDecks = useMemo(() => [...decks, ...sharedDecks], [decks, sharedDecks]);
   const [quickDeckId, setQuickDeckId] = useState<string>(allAvailableDecks[0]?.id ?? '');
+  const [quickRulesMode, setQuickRulesMode] = useState<RulesMode>('auto');
   const [quickLaunching, setQuickLaunching] = useState<'solo' | 'bots' | null>(null);
 
   // Create room form
@@ -139,7 +142,7 @@ export function LobbyView({
     setLobbyError(null);
     setQuickLaunching('solo');
     try {
-      await onQuickSoloGoldfish(selectedQuickDeck);
+      await onQuickSoloGoldfish(selectedQuickDeck, quickRulesMode);
     } catch (err) {
       setLobbyError(err instanceof Error ? err.message : 'Failed to start Solo Goldfish.');
     } finally {
@@ -155,7 +158,7 @@ export function LobbyView({
     setLobbyError(null);
     setQuickLaunching('bots');
     try {
-      await onQuickBotPod(selectedQuickDeck);
+      await onQuickBotPod(selectedQuickDeck, quickRulesMode);
     } catch (err) {
       setLobbyError(err instanceof Error ? err.message : 'Failed to start Bot Pod.');
     } finally {
@@ -302,6 +305,36 @@ export function LobbyView({
                 }}
               >
                 Waiting Room &middot; {activeRoom.seats.length}/{activeRoom.maxPlayers} Seats
+              </span>
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold border"
+                style={{
+                  backgroundColor:
+                    activeRoom.settings.rulesMode === 'full_manual'
+                      ? 'rgba(251, 191, 36, 0.16)'
+                      : 'var(--bg-elevated)',
+                  borderColor:
+                    activeRoom.settings.rulesMode === 'full_manual'
+                      ? 'rgba(251, 191, 36, 0.5)'
+                      : 'var(--border-subtle)',
+                  color:
+                    activeRoom.settings.rulesMode === 'full_manual'
+                      ? 'var(--status-warning)'
+                      : 'var(--accent-hover)',
+                  borderRadius: 'var(--radius-sm)',
+                }}
+              >
+                {activeRoom.settings.rulesMode === 'full_manual' ? (
+                  <>
+                    <Hand className="w-3 h-3" />
+                    Full Manual Tabletop
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3 h-3" />
+                    Auto Rules
+                  </>
+                )}
               </span>
             </div>
             <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
@@ -586,7 +619,57 @@ export function LobbyView({
                   >
                     Host Room Settings
                   </div>
-                  <div className="flex flex-col gap-1.5 text-xs">
+                  <div className="flex flex-col gap-2 text-xs">
+                    <div className="space-y-1">
+                      <span className="text-[11px] font-medium block" style={{ color: 'var(--text-secondary)' }}>
+                        Rules Mode
+                      </span>
+                      <div
+                        role="group"
+                        aria-label="Waiting room rules mode"
+                        className="grid grid-cols-2 gap-1 p-0.5 border"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-strong)',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      >
+                        {([
+                          { value: 'auto' as const, label: 'Auto Rules' },
+                          { value: 'full_manual' as const, label: 'Full Manual Tabletop' },
+                        ]).map((opt) => {
+                          const active = (activeRoom.settings.rulesMode ?? 'auto') === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() =>
+                                void roomService.updateRoomSettings(activeRoom.id, {
+                                  rulesMode: opt.value,
+                                })
+                              }
+                              className="py-1 px-1.5 text-[11px] font-semibold cursor-pointer transition-colors"
+                              style={{
+                                backgroundColor: active
+                                  ? opt.value === 'full_manual'
+                                    ? 'rgba(251, 191, 36, 0.22)'
+                                    : 'var(--accent-primary)'
+                                  : 'transparent',
+                                color: active
+                                  ? opt.value === 'full_manual'
+                                    ? 'var(--status-warning)'
+                                    : '#ffffff'
+                                  : 'var(--text-muted)',
+                                borderRadius: 'var(--radius-sm)',
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
                     <label className="inline-flex items-center justify-between gap-2">
                       <span style={{ color: 'var(--text-secondary)' }}>Free 1st Mulligan</span>
                       <input
@@ -699,6 +782,62 @@ export function LobbyView({
             {selectedQuickDeck?.colorIdentity && (
               <ColorIdentityPips colors={selectedQuickDeck.colorIdentity} size="sm" />
             )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Rules Mode:
+            </span>
+            <div
+              role="group"
+              aria-label="Quick launch rules mode"
+              className="inline-flex p-0.5 border"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-strong)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              <button
+                type="button"
+                aria-pressed={quickRulesMode === 'auto'}
+                onClick={() => setQuickRulesMode('auto')}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold cursor-pointer transition-colors"
+                style={{
+                  backgroundColor: quickRulesMode === 'auto' ? 'var(--accent-primary)' : 'transparent',
+                  color: quickRulesMode === 'auto' ? '#ffffff' : 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-sm)',
+                }}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Auto Rules
+              </button>
+              <button
+                type="button"
+                aria-pressed={quickRulesMode === 'full_manual'}
+                onClick={() => setQuickRulesMode('full_manual')}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold cursor-pointer transition-colors"
+                style={{
+                  backgroundColor:
+                    quickRulesMode === 'full_manual' ? 'rgba(251, 191, 36, 0.22)' : 'transparent',
+                  color:
+                    quickRulesMode === 'full_manual'
+                      ? 'var(--status-warning)'
+                      : 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-sm)',
+                }}
+              >
+                <Hand className="w-3.5 h-3.5" />
+                Full Manual Tabletop
+              </button>
+            </div>
+            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              {quickRulesMode === 'full_manual'
+                ? 'Zero mana/timing/trigger blocks — play and resolve every card effect manually by hand.'
+                : 'Hybrid rules engine with automated triggers, stack, mana, and Tabletop Assist fallback.'}
+            </span>
           </div>
         </div>
 
@@ -846,6 +985,69 @@ export function LobbyView({
                 style={{ color: 'var(--text-muted)' }}
               >
                 Friend-Pod House Rules
+              </div>
+
+              {/* Rules Mode Selector */}
+              <div className="space-y-1.5">
+                <span className="text-xs font-medium block" style={{ color: 'var(--text-secondary)' }}>
+                  Rules Mode
+                </span>
+                <div
+                  role="group"
+                  aria-label="Create room rules mode"
+                  className="grid grid-cols-2 gap-1.5 p-1 border"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-strong)',
+                    borderRadius: 'var(--radius-md)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={(settings.rulesMode ?? 'auto') === 'auto'}
+                    onClick={() => setSettings((s) => ({ ...s, rulesMode: 'auto' }))}
+                    className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-semibold cursor-pointer transition-colors"
+                    style={{
+                      backgroundColor:
+                        (settings.rulesMode ?? 'auto') === 'auto'
+                          ? 'var(--accent-primary)'
+                          : 'transparent',
+                      color:
+                        (settings.rulesMode ?? 'auto') === 'auto'
+                          ? '#ffffff'
+                          : 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Auto Rules
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={settings.rulesMode === 'full_manual'}
+                    onClick={() => setSettings((s) => ({ ...s, rulesMode: 'full_manual' }))}
+                    className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-semibold cursor-pointer transition-colors"
+                    style={{
+                      backgroundColor:
+                        settings.rulesMode === 'full_manual'
+                          ? 'rgba(251, 191, 36, 0.22)'
+                          : 'transparent',
+                      color:
+                        settings.rulesMode === 'full_manual'
+                          ? 'var(--status-warning)'
+                          : 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    <Hand className="w-3.5 h-3.5" />
+                    Full Manual Tabletop
+                  </button>
+                </div>
+                <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                  {settings.rulesMode === 'full_manual'
+                    ? 'Tabletop mode: play any card freely with full manual dice, tokens, counters, peeking, DFC flips, and markers.'
+                    : 'Automated rules enforcement for mana, combat, priority, and card effects (with Tabletop Assist always available).'}
+                </p>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1053,7 +1255,7 @@ export function LobbyView({
                     }}
                   >
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-sm font-semibold truncate">{room.name}</span>
                         <span
                           className="text-[10px] px-1.5 py-0.5 border"
@@ -1067,6 +1269,19 @@ export function LobbyView({
                         >
                           {room.code}
                         </span>
+                        {room.settings.rulesMode === 'full_manual' && (
+                          <span
+                            className="text-[10px] px-1.5 py-0.5 font-semibold border"
+                            style={{
+                              backgroundColor: 'rgba(251, 191, 36, 0.14)',
+                              borderColor: 'rgba(251, 191, 36, 0.4)',
+                              color: 'var(--status-warning)',
+                              borderRadius: 'var(--radius-sm)',
+                            }}
+                          >
+                            Full Manual
+                          </span>
+                        )}
                       </div>
                       <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
                         Host: {room.hostName} &middot; {room.seats.length}/{room.maxPlayers} seats

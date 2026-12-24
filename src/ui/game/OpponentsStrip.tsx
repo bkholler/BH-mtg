@@ -31,6 +31,7 @@ import {
   getDedicatedZoneCategory,
   isBasicLandType,
 } from './helpers';
+import { PlayerMarkersBar } from './PlayerMarkersBar';
 
 export interface OpponentsStripProps {
   gameState: GameState;
@@ -59,6 +60,9 @@ export interface OpponentsStripProps {
   onDropCardToCast?: (payload: CardDragPayload, targetRef?: TargetRef) => void;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
+  onOpenCardMods?: (instanceId: string) => void;
+  onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
+  onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
 }
@@ -94,6 +98,9 @@ export function OpponentsStrip({
   onDropCardToCast,
   onInspectHover,
   onInspectPin,
+  onOpenCardMods,
+  onCardContextMenu,
+  onLibraryContextMenu,
   onOpenZoneViewer,
   onDispatchAction,
 }: OpponentsStripProps): React.JSX.Element {
@@ -326,6 +333,8 @@ export function OpponentsStrip({
           onInspectHover={onInspectHover}
           onInspectPin={onInspectPin}
           onPrimaryAction={canTarget ? onTargetCard : undefined}
+          onOpenCardMods={onOpenCardMods}
+          onCardContextMenu={onCardContextMenu}
           onDispatchAction={onDispatchAction}
         />
       );
@@ -586,7 +595,19 @@ export function OpponentsStrip({
           <div className="flex items-center gap-1.5 font-mono" style={{ color: 'var(--text-secondary)' }}>
             <span>H {handCount}</span>
             <span className="opacity-40">·</span>
-            <span>L {libCount}</span>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenZoneViewer(opp.id, 'library');
+              }}
+              onContextMenu={(e) => onLibraryContextMenu?.(e, opp.id)}
+              className="hover:underline cursor-pointer"
+              style={{ color: libCount > 0 ? 'var(--text-secondary)' : 'var(--text-muted)' }}
+              title={`Inspect / Right-click to Peek ${opp.name}'s Library`}
+            >
+              L {libCount}
+            </button>
             <span className="opacity-40">·</span>
             <button
               type="button"
@@ -622,6 +643,7 @@ export function OpponentsStrip({
                   key={cmdId}
                   type="button"
                   onClick={() => onInspectPin(cmdId)}
+                  onContextMenu={(e) => onCardContextMenu?.(e, cmd)}
                   onMouseEnter={() => onInspectHover(cmdId)}
                   onMouseLeave={() => onInspectHover(null)}
                   className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] cursor-pointer"
@@ -675,6 +697,8 @@ export function OpponentsStrip({
                 {incomingAttackersOnOpp} Incoming
               </span>
             )}
+
+            <PlayerMarkersBar gameState={gameState} player={opp} compact />
           </div>
         </div>
 
@@ -701,6 +725,7 @@ export function OpponentsStrip({
                       onInspectHover={onInspectHover}
                       onInspectPin={onInspectPin}
                       onTargetInstance={onTargetCard}
+                      onCardContextMenu={onCardContextMenu}
                       onDispatchAction={onDispatchAction}
                     />
                   ))}
@@ -787,6 +812,8 @@ export function OpponentsStrip({
               onInspectHover={onInspectHover}
               onInspectPin={onInspectPin}
               onPrimaryAction={canTarget ? onTargetCard : undefined}
+              onOpenCardMods={onOpenCardMods}
+              onCardContextMenu={onCardContextMenu}
               onDispatchAction={onDispatchAction}
             />
           );

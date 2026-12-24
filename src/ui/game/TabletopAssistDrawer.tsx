@@ -2,16 +2,27 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRightLeft,
   BookOpen,
+  Coins,
+  Copy,
+  Crown,
+  Dices,
+  Eye,
+  EyeOff,
   FlaskConical,
+  Ghost,
   Heart,
   Layers,
+  Link2,
   Loader2,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Shuffle,
   Sliders,
+  Snowflake,
   Sparkles,
+  StickyNote,
   Trash2,
   Wrench,
   X,
@@ -23,6 +34,16 @@ import { getCardAutomationTier } from '@/engine';
 import { scryfallService } from '@/services';
 import { AutomationTierBadge, getCardImageUrl, ManaCostDisplay } from '@/ui/shared/ManaPips';
 import { MANA_COLORS, MANA_TEXT_COLOR, MANA_TOKEN_VAR } from './helpers';
+import {
+  ALL_MOVE_ZONES,
+  EXPANDED_TOKEN_PRESETS,
+  getActiveCardFaceDisplay,
+  isPermanentPhasedOutDisplay,
+  QUICK_CARD_COUNTERS,
+  QUICK_CARD_NOTES,
+  QUICK_KEYWORDS,
+  QUICK_PLAYER_COUNTERS,
+} from './manualPresets';
 
 export interface TabletopAssistDrawerProps {
   open: boolean;
@@ -30,11 +51,14 @@ export interface TabletopAssistDrawerProps {
   gameState: GameState;
   myPlayerId: string;
   selectedCardId: string | null;
+  initialTab?: AssistTab;
   sandboxMode?: boolean;
+  manualToolbarOpen?: boolean;
+  onToggleManualToolbar?: () => void;
   onDispatchAction: (action: GameAction) => void;
 }
 
-type AssistTab = 'sandbox' | 'players' | 'permanent' | 'tokens' | 'zones';
+export type AssistTab = 'sandbox' | 'players' | 'permanent' | 'tokens' | 'zones';
 
 const QUICK_SPAWN_STAPLES = [
   'Sol Ring',
@@ -59,26 +83,9 @@ const QUICK_PHASE_JUMPS: Array<{ step: Step; label: string }> = [
   { step: 'end_step', label: 'End Step' },
 ];
 
-const TOKEN_PRESETS: Array<{
-  label: string;
-  name: string;
-  power: number;
-  toughness: number;
-  colors: ManaColor[];
-  typeLine: string;
-  keywords: string[];
-}> = [
-  { label: '1/1 Soldier', name: 'Soldier', power: 1, toughness: 1, colors: ['W'], typeLine: 'Token Creature — Soldier', keywords: [] },
-  { label: '1/1 Elf', name: 'Elf Warrior', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Elf Warrior', keywords: [] },
-  { label: '2/2 Zombie', name: 'Zombie', power: 2, toughness: 2, colors: ['B'], typeLine: 'Token Creature — Zombie', keywords: [] },
-  { label: '1/1 Goblin', name: 'Goblin', power: 1, toughness: 1, colors: ['R'], typeLine: 'Token Creature — Goblin', keywords: [] },
-  { label: '3/3 Beast', name: 'Beast', power: 3, toughness: 3, colors: ['G'], typeLine: 'Token Creature — Beast', keywords: [] },
-  { label: '4/4 Angel', name: 'Angel', power: 4, toughness: 4, colors: ['W'], typeLine: 'Token Creature — Angel', keywords: ['Flying'] },
-  { label: 'Treasure', name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure', keywords: [] },
-];
-
-const QUICK_COUNTERS = ['+1/+1', '-1/-1', 'loyalty', 'charge', 'shield', 'stun', 'flying'];
-const ALL_ZONES: ZoneType[] = ['battlefield', 'hand', 'graveyard', 'exile', 'command', 'library'];
+const TOKEN_PRESETS = EXPANDED_TOKEN_PRESETS;
+const QUICK_COUNTERS = QUICK_CARD_COUNTERS;
+const ALL_ZONES: ZoneType[] = ALL_MOVE_ZONES;
 
 export function TabletopAssistDrawer({
   open,
@@ -86,13 +93,22 @@ export function TabletopAssistDrawer({
   gameState,
   myPlayerId,
   selectedCardId,
+  initialTab,
   sandboxMode = false,
+  manualToolbarOpen,
+  onToggleManualToolbar,
   onDispatchAction,
 }: TabletopAssistDrawerProps): React.JSX.Element | null {
-  const [activeTab, setActiveTab] = useState<AssistTab>(sandboxMode ? 'sandbox' : 'players');
+  const [activeTab, setActiveTab] = useState<AssistTab>(
+    initialTab ?? (sandboxMode ? 'sandbox' : 'players'),
+  );
   const [targetPlayerId, setTargetPlayerId] = useState(myPlayerId);
   const [drawCount, setDrawCount] = useState(1);
   const [millCount, setMillCount] = useState(1);
+  const [setLifeInput, setSetLifeInput] = useState('');
+  const [customPlayerCounter, setCustomPlayerCounter] = useState('');
+  const [emblemName, setEmblemName] = useState('');
+  const [emblemText, setEmblemText] = useState('');
 
   // Sandbox live card spawner controls
   const [spawnQuery, setSpawnQuery] = useState('');
@@ -109,10 +125,18 @@ export function TabletopAssistDrawer({
   }, [myPlayerId]);
 
   useEffect(() => {
-    if (sandboxMode) {
+    if (open && initialTab) {
+      setActiveTab(initialTab);
+    } else if (sandboxMode) {
       setActiveTab('sandbox');
     }
-  }, [sandboxMode]);
+  }, [open, initialTab, sandboxMode]);
+
+  useEffect(() => {
+    if (selectedCardId) {
+      setOverrideCardId(selectedCardId);
+    }
+  }, [selectedCardId]);
 
   useEffect(() => {
     if (!open || activeTab !== 'sandbox') return;
@@ -155,23 +179,37 @@ export function TabletopAssistDrawer({
   const [ptPowerDelta, setPtPowerDelta] = useState(1);
   const [ptToughnessDelta, setPtToughnessDelta] = useState(1);
   const [ptUntilEot, setPtUntilEot] = useState(true);
+  const [basePowerInput, setBasePowerInput] = useState(1);
+  const [baseToughnessInput, setBaseToughnessInput] = useState(1);
+  const [keywordInput, setKeywordInput] = useState('Flying');
+  const [keywordUntilEot, setKeywordUntilEot] = useState(false);
+  const [attachTargetId, setAttachTargetId] = useState<string>('');
+  const [noteInput, setNoteInput] = useState<string>('');
   const [customGroupName, setCustomGroupName] = useState('');
 
   // Move card / Steal controller controls
   const [moveToZone, setMoveToZone] = useState<ZoneType>('battlefield');
-  const [movePosition, setMovePosition] = useState<'top' | 'bottom'>('top');
+  const [movePosition, setMovePosition] = useState<'top' | 'bottom' | 'nth'>('top');
+  const [moveLibIndex, setMoveLibIndex] = useState<number>(1);
   const [moveTapped, setMoveTapped] = useState(false);
+  const [moveFaceDown, setMoveFaceDown] = useState(false);
+  const [moveKeepCounters, setMoveKeepCounters] = useState(false);
+  const [moveBackFace, setMoveBackFace] = useState(false);
   const [stealNewControllerId, setStealNewControllerId] = useState<string>(myPlayerId);
 
-  // Token creator controls
+  // Token creator & Copy Permanent controls
   const [tokenName, setTokenName] = useState('Soldier');
   const [tokenPower, setTokenPower] = useState(1);
   const [tokenToughness, setTokenToughness] = useState(1);
   const [tokenColors, setTokenColors] = useState<ManaColor[]>(['W']);
   const [tokenTypeLine, setTokenTypeLine] = useState('Token Creature — Soldier');
   const [tokenKeywords, setTokenKeywords] = useState('');
+  const [tokenOracleText, setTokenOracleText] = useState('');
   const [tokenCount, setTokenCount] = useState(1);
   const [tokenTapped, setTokenTapped] = useState(false);
+  const [cloneSourceId, setCloneSourceId] = useState('');
+  const [cloneAs11, setCloneAs11] = useState(false);
+  const [cloneNonLegendary, setCloneNonLegendary] = useState(false);
 
   // Commander damage selector
   const allCommanders = useMemo(() => {
@@ -192,9 +230,18 @@ export function TabletopAssistDrawer({
 
   const selectableCards = useMemo(() => {
     return Object.values(gameState.cards)
-      .filter((c) => !c.faceDown)
+      .filter((c) => {
+        if (c.card.name !== 'Hidden Card') return true;
+        return c.zone === 'battlefield' && c.faceDown;
+      })
       .sort((a, b) => a.card.name.localeCompare(b.card.name));
   }, [gameState.cards]);
+
+  const battlefieldCards = useMemo(() => {
+    return gameState.zones.battlefield
+      .map((id) => gameState.cards[id])
+      .filter((c): c is CardInstance => Boolean(c));
+  }, [gameState.zones.battlefield, gameState.cards]);
 
   const activeCardId =
     (overrideCardId && gameState.cards[overrideCardId] ? overrideCardId : null) ??
@@ -205,6 +252,11 @@ export function TabletopAssistDrawer({
   const activeCard: CardInstance | undefined = activeCardId
     ? gameState.cards[activeCardId]
     : undefined;
+
+  useEffect(() => {
+    setNoteInput(activeCard?.note ?? '');
+    setAttachTargetId(activeCard?.attachedTo ?? '');
+  }, [activeCardId, activeCard?.note, activeCard?.attachedTo]);
 
   if (!open) return null;
 
@@ -226,6 +278,7 @@ export function TabletopAssistDrawer({
     setTokenColors(preset.colors);
     setTokenTypeLine(preset.typeLine);
     setTokenKeywords(preset.keywords.join(', '));
+    setTokenOracleText(preset.oracleText ?? '');
   };
 
   const handleCreateToken = (e: React.FormEvent) => {
@@ -244,7 +297,8 @@ export function TabletopAssistDrawer({
       colors: tokenColors,
       typeLine: tokenTypeLine.trim() || 'Token Creature',
       keywords,
-      count: Math.max(1, Math.min(20, tokenCount)),
+      oracleText: tokenOracleText.trim() || undefined,
+      count: Math.max(1, Math.min(50, tokenCount)),
       tapped: tokenTapped,
     });
   };
@@ -283,15 +337,34 @@ export function TabletopAssistDrawer({
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="p-1 rounded hover:bg-white/10 cursor-pointer"
-          style={{ color: 'var(--text-secondary)' }}
-          title="Close Tabletop Assist"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1.5">
+          {onToggleManualToolbar && (
+            <button
+              type="button"
+              onClick={onToggleManualToolbar}
+              className="rounded px-2 py-1 text-[10px] font-semibold cursor-pointer"
+              style={{
+                backgroundColor: manualToolbarOpen
+                  ? 'rgba(251, 191, 36, 0.2)'
+                  : 'var(--bg-surface)',
+                color: manualToolbarOpen ? 'var(--status-warning)' : 'var(--text-secondary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+              title="Toggle compact Manual Tabletop Toolbar above the board"
+            >
+              {manualToolbarOpen ? 'Hide Bar' : 'Manual Bar'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded hover:bg-white/10 cursor-pointer"
+            style={{ color: 'var(--text-secondary)' }}
+            title="Close Tabletop Assist"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Top-of-Stack Override Banner (shown whenever stack is non-empty) */}
@@ -304,10 +377,31 @@ export function TabletopAssistDrawer({
           }}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1 text-[11px] font-semibold" style={{ color: 'var(--status-warning)' }}>
-              <Layers className="w-3.5 h-3.5" />
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold truncate" style={{ color: 'var(--status-warning)' }}>
+              <Layers className="w-3.5 h-3.5 shrink-0" />
               Top of Stack: {topStack.cardName}
             </span>
+            <button
+              type="button"
+              onClick={() =>
+                onDispatchAction({
+                  type: 'MANUAL_CLONE_PERMANENT',
+                  playerId: myPlayerId,
+                  stackItemId: topStack.id,
+                  controllerId: myPlayerId,
+                })
+              }
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer shrink-0"
+              style={{
+                backgroundColor: 'rgba(59, 130, 246, 0.18)',
+                color: 'var(--accent-hover)',
+                border: '1px solid rgba(59, 130, 246, 0.35)',
+              }}
+              title="Copy top spell or ability onto the stack"
+            >
+              <Copy className="w-2.5 h-2.5" />
+              Copy
+            </button>
           </div>
           <div className="grid grid-cols-3 gap-1.5">
             <button
@@ -363,6 +457,36 @@ export function TabletopAssistDrawer({
               }}
             >
               Exile
+            </button>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onDispatchAction({
+                  type: 'MANUAL_RESOLVE_TOP_STACK',
+                  playerId: myPlayerId,
+                  mode: 'to_hand',
+                })
+              }
+              className="rounded px-2 py-0.5 text-[10px] font-medium cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}
+            >
+              Return to Hand (Remand)
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onDispatchAction({
+                  type: 'MANUAL_RESOLVE_TOP_STACK',
+                  playerId: myPlayerId,
+                  mode: 'to_library_top',
+                })
+              }
+              className="rounded px-2 py-0.5 text-[10px] font-medium cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}
+            >
+              Put Top Library (Lapse)
             </button>
           </div>
         </div>
@@ -876,6 +1000,126 @@ export function TabletopAssistDrawer({
                   </button>
                 ))}
               </div>
+              <div className="flex gap-1.5">
+                <input
+                  type="number"
+                  aria-label="Set exact life total"
+                  value={setLifeInput}
+                  onChange={(e) => setSetLifeInput(e.target.value)}
+                  placeholder={`Set life (current ${targetPlayer.life})`}
+                  className="flex-1 rounded px-2 py-1 font-mono text-xs outline-none"
+                  style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                />
+                <button
+                  type="button"
+                  disabled={setLifeInput.trim() === ''}
+                  onClick={() => {
+                    const parsed = Number(setLifeInput);
+                    if (Number.isNaN(parsed)) return;
+                    onDispatchAction({
+                      type: 'MANUAL_ADJUST_LIFE',
+                      playerId: myPlayerId,
+                      targetPlayerId: targetPlayer.id,
+                      setLife: parsed,
+                    });
+                    setSetLifeInput('');
+                  }}
+                  className="rounded px-2.5 py-1 text-xs font-semibold cursor-pointer disabled:opacity-40"
+                  style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                >
+                  Set
+                </button>
+              </div>
+            </div>
+
+            {/* Manual Mana Pool (works for ALL seated players) */}
+            <div
+              className="rounded-[var(--radius-md)] border p-3 space-y-2"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold inline-flex items-center gap-1" style={{ color: 'var(--text-primary)' }}>
+                  <Zap className="w-3.5 h-3.5" style={{ color: 'var(--status-warning)' }} />
+                  Manual Mana Pool
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onDispatchAction({
+                      type: 'MANUAL_ADJUST_MANA',
+                      playerId: myPlayerId,
+                      targetPlayerId: targetPlayer.id,
+                      clear: true,
+                    })
+                  }
+                  className="text-[10px] underline cursor-pointer"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  Clear
+                </button>
+              </div>
+              <div className="grid grid-cols-6 gap-1">
+                {MANA_COLORS.map((color) => (
+                  <button
+                    key={color}
+                    type="button"
+                    onClick={() =>
+                      onDispatchAction({
+                        type: 'MANUAL_ADJUST_MANA',
+                        playerId: myPlayerId,
+                        targetPlayerId: targetPlayer.id,
+                        color,
+                        delta: 1,
+                      })
+                    }
+                    className="rounded py-1 font-mono text-xs font-bold cursor-pointer"
+                    style={{
+                      backgroundColor: MANA_TOKEN_VAR[color],
+                      color: MANA_TEXT_COLOR[color],
+                    }}
+                    title={`Add +1 ${color} mana to ${targetPlayer.name}`}
+                  >
+                    +{color}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Dice & Coin Quick Strip */}
+            <div
+              className="rounded-[var(--radius-md)] border p-3 space-y-2"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <span className="text-xs font-semibold flex items-center gap-1" style={{ color: 'var(--text-primary)' }}>
+                <Dices className="w-3.5 h-3.5" style={{ color: 'var(--status-warning)' }} />
+                Dice &amp; Coin Flip
+              </span>
+              <div className="flex flex-wrap gap-1">
+                {[4, 6, 8, 10, 12, 20].map((sides) => (
+                  <button
+                    key={sides}
+                    type="button"
+                    onClick={() =>
+                      onDispatchAction({ type: 'MANUAL_ROLL_DIE', playerId: myPlayerId, sides })
+                    }
+                    className="rounded px-2 py-1 font-mono text-[11px] font-semibold cursor-pointer"
+                    style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                  >
+                    d{sides}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() =>
+                    onDispatchAction({ type: 'MANUAL_FLIP_COIN', playerId: myPlayerId, count: 1 })
+                  }
+                  className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-semibold cursor-pointer"
+                  style={{ backgroundColor: 'rgba(251, 191, 36, 0.16)', color: 'var(--status-warning)', border: '1px solid rgba(251, 191, 36, 0.35)' }}
+                >
+                  <Coins className="w-3 h-3" />
+                  Flip Coin
+                </button>
+              </div>
             </div>
 
             {/* Poison Adjuster */}
@@ -977,7 +1221,180 @@ export function TabletopAssistDrawer({
               </div>
             )}
 
-            {/* Library & Board Actions: Draw, Mill, Shuffle, Untap All */}
+            {/* Player Counters & Markers (Energy, XP, Rad, Storm, Monarch, Initiative, Ring, Blessing, Emblem) */}
+            <div
+              className="rounded-[var(--radius-md)] border p-3 space-y-2.5"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <span className="text-xs font-semibold flex items-center gap-1" style={{ color: 'var(--text-primary)' }}>
+                <Crown className="w-3.5 h-3.5" style={{ color: 'var(--status-warning)' }} />
+                Player Counters, Markers &amp; Emblems
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {QUICK_PLAYER_COUNTERS.map((ctr) => (
+                  <div
+                    key={ctr.key}
+                    className="flex items-center justify-between rounded px-2 py-1 text-[11px]"
+                    style={{ backgroundColor: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}
+                  >
+                    <span>{ctr.label}: <strong className="font-mono">{targetPlayer.playerCounters?.[ctr.key] ?? 0}</strong></span>
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDispatchAction({
+                            type: 'MANUAL_ADJUST_PLAYER_COUNTER',
+                            playerId: myPlayerId,
+                            targetPlayerId: targetPlayer.id,
+                            counterType: ctr.key,
+                            delta: -1,
+                          })
+                        }
+                        className="rounded px-1 font-mono text-[10px] cursor-pointer"
+                        style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--status-damage)' }}
+                      >
+                        -
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDispatchAction({
+                            type: 'MANUAL_ADJUST_PLAYER_COUNTER',
+                            playerId: myPlayerId,
+                            targetPlayerId: targetPlayer.id,
+                            counterType: ctr.key,
+                            delta: 1,
+                          })
+                        }
+                        className="rounded px-1 font-mono text-[10px] cursor-pointer"
+                        style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--status-buff)' }}
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={customPlayerCounter}
+                  onChange={(e) => setCustomPlayerCounter(e.target.value)}
+                  placeholder="Custom player counter..."
+                  className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                  style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                />
+                <button
+                  type="button"
+                  disabled={!customPlayerCounter.trim()}
+                  onClick={() => {
+                    if (!customPlayerCounter.trim()) return;
+                    onDispatchAction({
+                      type: 'MANUAL_ADJUST_PLAYER_COUNTER',
+                      playerId: myPlayerId,
+                      targetPlayerId: targetPlayer.id,
+                      counterType: customPlayerCounter.trim(),
+                      delta: 1,
+                    });
+                  }}
+                  className="rounded px-2 py-1 text-xs font-semibold cursor-pointer disabled:opacity-40"
+                  style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                >
+                  +1
+                </button>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const isMonarch = (gameState.markers?.monarchPlayerId ?? gameState.monarchPlayerId) === targetPlayer.id;
+                    onDispatchAction({
+                      type: 'MANUAL_SET_GAME_MARKER',
+                      playerId: myPlayerId,
+                      marker: 'monarch',
+                      targetPlayerId: isMonarch ? null : targetPlayer.id,
+                    });
+                  }}
+                  className="rounded py-1 text-[10px] font-semibold cursor-pointer"
+                  style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-warning)', border: '1px solid var(--border-subtle)' }}
+                >
+                  Monarch
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const isInit = gameState.markers?.initiativePlayerId === targetPlayer.id;
+                    onDispatchAction({
+                      type: 'MANUAL_SET_GAME_MARKER',
+                      playerId: myPlayerId,
+                      marker: 'initiative',
+                      targetPlayerId: isInit ? null : targetPlayer.id,
+                    });
+                  }}
+                  className="rounded py-1 text-[10px] font-semibold cursor-pointer"
+                  style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-buff)', border: '1px solid var(--border-subtle)' }}
+                >
+                  Initiative
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const has = Boolean(gameState.markers?.citysBlessingByPlayer?.[targetPlayer.id]);
+                    onDispatchAction({
+                      type: 'MANUAL_SET_GAME_MARKER',
+                      playerId: myPlayerId,
+                      marker: 'citys_blessing',
+                      targetPlayerId: targetPlayer.id,
+                      citysBlessing: !has,
+                    });
+                  }}
+                  className="rounded py-1 text-[10px] font-semibold cursor-pointer"
+                  style={{ backgroundColor: 'var(--bg-surface)', color: '#c4b5fd', border: '1px solid var(--border-subtle)' }}
+                >
+                  Blessing
+                </button>
+              </div>
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={emblemName}
+                  onChange={(e) => setEmblemName(e.target.value)}
+                  placeholder="Emblem name..."
+                  className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                  style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                />
+                <input
+                  type="text"
+                  value={emblemText}
+                  onChange={(e) => setEmblemText(e.target.value)}
+                  placeholder="Effect..."
+                  className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                  style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                />
+                <button
+                  type="button"
+                  disabled={!emblemName.trim()}
+                  onClick={() => {
+                    if (!emblemName.trim()) return;
+                    onDispatchAction({
+                      type: 'MANUAL_SET_GAME_MARKER',
+                      playerId: myPlayerId,
+                      marker: 'add_emblem',
+                      targetPlayerId: targetPlayer.id,
+                      emblem: { name: emblemName.trim(), text: emblemText.trim() || emblemName.trim() },
+                    });
+                    setEmblemName('');
+                    setEmblemText('');
+                  }}
+                  className="rounded px-2 py-1 text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                  style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                >
+                  +Emblem
+                </button>
+              </div>
+            </div>
+
+            {/* Library & Board Actions: Draw, Mill, Peek, Reveal, Shuffle, Untap All */}
             <div
               className="rounded-[var(--radius-md)] border p-3 space-y-2.5"
               style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
@@ -1061,6 +1478,50 @@ export function TabletopAssistDrawer({
                   type="button"
                   onClick={() =>
                     onDispatchAction({
+                      type: 'MANUAL_PEEK_LIBRARY',
+                      playerId: myPlayerId,
+                      targetPlayerId: targetPlayer.id,
+                      zone: 'library',
+                      count: Math.max(1, drawCount),
+                      from: 'top',
+                    })
+                  }
+                  className="inline-flex items-center justify-center gap-1 rounded py-1.5 text-xs font-medium cursor-pointer"
+                  style={{
+                    backgroundColor: 'rgba(251, 191, 36, 0.16)',
+                    color: 'var(--status-warning)',
+                    border: '1px solid rgba(251, 191, 36, 0.35)',
+                  }}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Peek Top {drawCount}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onDispatchAction({
+                      type: 'MANUAL_PEEK_LIBRARY',
+                      playerId: myPlayerId,
+                      targetPlayerId: targetPlayer.id,
+                      zone: 'library',
+                      count: 'all',
+                      from: 'top',
+                    })
+                  }
+                  className="inline-flex items-center justify-center gap-1 rounded py-1.5 text-xs font-medium cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  Search Lib
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onDispatchAction({
                       type: 'MANUAL_SHUFFLE_LIBRARY',
                       playerId: myPlayerId,
                       targetPlayerId: targetPlayer.id,
@@ -1128,7 +1589,8 @@ export function TabletopAssistDrawer({
 
             {activeCard ? (
               <>
-                <div className="flex items-center justify-between gap-2">
+                {/* Core Permanent State Toggles: Tap, Doesn't Untap, Phase Out, Face-Down, Flip DFC, Clone */}
+                <div className="grid grid-cols-2 gap-1.5">
                   <button
                     type="button"
                     onClick={() =>
@@ -1138,7 +1600,7 @@ export function TabletopAssistDrawer({
                         instanceId: activeCard.instanceId,
                       })
                     }
-                    className="flex-1 rounded py-1.5 text-xs font-semibold cursor-pointer"
+                    className="rounded py-1.5 text-xs font-semibold cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-elevated)',
                       color: 'var(--text-primary)',
@@ -1146,6 +1608,111 @@ export function TabletopAssistDrawer({
                     }}
                   >
                     {activeCard.tapped ? 'Untap Permanent' : 'Tap Permanent'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDispatchAction({
+                        type: 'MANUAL_TOGGLE_CANT_UNTAP',
+                        playerId: myPlayerId,
+                        instanceId: activeCard.instanceId,
+                      })
+                    }
+                    className="inline-flex items-center justify-center gap-1 rounded py-1.5 text-xs font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: activeCard.cantUntapNextUntap
+                        ? 'rgba(14, 116, 144, 0.25)'
+                        : 'var(--bg-elevated)',
+                      color: activeCard.cantUntapNextUntap ? '#7dd3fc' : 'var(--text-secondary)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <Snowflake className="w-3 h-3" />
+                    {activeCard.cantUntapNextUntap ? 'Allow Untap' : "Doesn't Untap"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDispatchAction({
+                        type: 'MANUAL_TOGGLE_FACE_DOWN',
+                        playerId: myPlayerId,
+                        instanceId: activeCard.instanceId,
+                      })
+                    }
+                    className="inline-flex items-center justify-center gap-1 rounded py-1.5 text-xs font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: activeCard.faceDown
+                        ? 'rgba(139, 92, 246, 0.22)'
+                        : 'var(--bg-elevated)',
+                      color: activeCard.faceDown ? '#e9d5ff' : 'var(--text-primary)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <EyeOff className="w-3 h-3" />
+                    {activeCard.faceDown ? 'Turn Face-Up' : 'Face-Down (2/2)'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDispatchAction({
+                        type: 'MANUAL_TOGGLE_PHASE_OUT',
+                        playerId: myPlayerId,
+                        instanceId: activeCard.instanceId,
+                      })
+                    }
+                    className="inline-flex items-center justify-center gap-1 rounded py-1.5 text-xs font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: isPermanentPhasedOutDisplay(activeCard)
+                        ? 'rgba(56, 189, 248, 0.2)'
+                        : 'var(--bg-elevated)',
+                      color: isPermanentPhasedOutDisplay(activeCard) ? '#bae6fd' : 'var(--text-primary)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <Ghost className="w-3 h-3" />
+                    {isPermanentPhasedOutDisplay(activeCard) ? 'Phase In' : 'Phase Out'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDispatchAction({
+                        type: 'MANUAL_TOGGLE_DFC_FACE',
+                        playerId: myPlayerId,
+                        instanceId: activeCard.instanceId,
+                      })
+                    }
+                    className="inline-flex items-center justify-center gap-1 rounded py-1.5 text-xs font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: getActiveCardFaceDisplay(activeCard).hasMultipleFaces
+                        ? 'var(--status-warning)'
+                        : 'var(--text-secondary)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Flip / Transform DFC
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDispatchAction({
+                        type: 'MANUAL_CLONE_PERMANENT',
+                        playerId: myPlayerId,
+                        instanceId: activeCard.instanceId,
+                        controllerId: myPlayerId,
+                        count: 1,
+                      })
+                    }
+                    className="inline-flex items-center justify-center gap-1 rounded py-1.5 text-xs font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: 'rgba(52, 211, 153, 0.14)',
+                      color: 'var(--status-buff)',
+                      border: '1px solid rgba(52, 211, 153, 0.35)',
+                    }}
+                  >
+                    <Copy className="w-3 h-3" />
+                    Clone Copy
                   </button>
                 </div>
 
@@ -1283,27 +1850,445 @@ export function TabletopAssistDrawer({
                     />
                     Until end of turn
                   </label>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onDispatchAction({
-                        type: 'MANUAL_MODIFY_PT',
-                        playerId: myPlayerId,
-                        instanceId: activeCard.instanceId,
-                        powerDelta: ptPowerDelta,
-                        toughnessDelta: ptToughnessDelta,
-                        untilEndOfTurn: ptUntilEot,
-                      })
-                    }
-                    className="w-full rounded py-1.5 text-xs font-semibold cursor-pointer"
-                    style={{
-                      backgroundColor: 'var(--accent-primary)',
-                      color: '#fff',
-                    }}
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_MODIFY_PT',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          powerDelta: ptPowerDelta,
+                          toughnessDelta: ptToughnessDelta,
+                          untilEndOfTurn: ptUntilEot,
+                        })
+                      }
+                      className="flex-1 rounded py-1.5 text-xs font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--accent-primary)',
+                        color: '#fff',
+                      }}
+                    >
+                      Apply {ptPowerDelta >= 0 ? `+${ptPowerDelta}` : ptPowerDelta}/
+                      {ptToughnessDelta >= 0 ? `+${ptToughnessDelta}` : ptToughnessDelta}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_MODIFY_PT',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          powerDelta: 0,
+                          toughnessDelta: 0,
+                          switchPT: true,
+                        })
+                      }
+                      className="rounded px-2 py-1.5 text-[11px] font-medium cursor-pointer"
+                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                      title="Switch Power and Toughness"
+                    >
+                      Switch P/T
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_MODIFY_PT',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          powerDelta: 0,
+                          toughnessDelta: 0,
+                          reset: true,
+                        })
+                      }
+                      className="rounded px-2 py-1.5 text-[11px] font-medium cursor-pointer"
+                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-muted)', border: '1px solid var(--border-subtle)' }}
+                      title="Reset all P/T modifications"
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </div>
+
+                {/* Mark / Clear Damage & Set Base P/T Override */}
+                <div
+                  className="rounded-[var(--radius-md)] border p-3 space-y-2.5"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                      Damage Marked
+                    </span>
+                    <span className="font-mono font-bold" style={{ color: 'var(--status-damage)' }}>
+                      {activeCard.damageMarked} dmg
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_SET_DAMAGE',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          delta: -1,
+                        })
+                      }
+                      className="rounded py-1 font-mono text-xs cursor-pointer"
+                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}
+                    >
+                      -1
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_SET_DAMAGE',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          delta: 1,
+                        })
+                      }
+                      className="rounded py-1 font-mono text-xs font-semibold cursor-pointer"
+                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-damage)', border: '1px solid var(--border-subtle)' }}
+                    >
+                      +1
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_SET_DAMAGE',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          delta: 3,
+                        })
+                      }
+                      className="rounded py-1 font-mono text-xs font-semibold cursor-pointer"
+                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-damage)', border: '1px solid var(--border-subtle)' }}
+                    >
+                      +3
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_SET_DAMAGE',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          amount: 0,
+                        })
+                      }
+                      className="rounded py-1 text-[11px] font-medium cursor-pointer"
+                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-buff)', border: '1px solid var(--border-subtle)' }}
+                    >
+                      Clear
+                    </button>
+                  </div>
+
+                  <div className="pt-2 border-t space-y-1.5" style={{ borderColor: 'var(--border-subtle)' }}>
+                    <span className="text-xs font-semibold block" style={{ color: 'var(--text-primary)' }}>
+                      Set Base P/T Override (Humility / Crew / Manland)
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        aria-label="Base power override"
+                        value={basePowerInput}
+                        onChange={(e) => setBasePowerInput(Number(e.target.value) || 0)}
+                        className="w-14 rounded px-2 py-1 font-mono text-xs"
+                        style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                      />
+                      <span className="font-mono text-xs" style={{ color: 'var(--text-muted)' }}>/</span>
+                      <input
+                        type="number"
+                        aria-label="Base toughness override"
+                        value={baseToughnessInput}
+                        onChange={(e) => setBaseToughnessInput(Number(e.target.value) || 0)}
+                        className="w-14 rounded px-2 py-1 font-mono text-xs"
+                        style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDispatchAction({
+                            type: 'MANUAL_SET_BASE_PT',
+                            playerId: myPlayerId,
+                            instanceId: activeCard.instanceId,
+                            power: basePowerInput,
+                            toughness: baseToughnessInput,
+                          })
+                        }
+                        className="flex-1 rounded py-1 text-xs font-semibold cursor-pointer"
+                        style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                      >
+                        Set Base P/T
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDispatchAction({
+                            type: 'MANUAL_SET_BASE_PT',
+                            playerId: myPlayerId,
+                            instanceId: activeCard.instanceId,
+                            power: null,
+                            toughness: null,
+                          })
+                        }
+                        className="rounded px-2 py-1 text-[11px] cursor-pointer"
+                        style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-muted)', border: '1px solid var(--border-subtle)' }}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Grant / Remove Keywords */}
+                <div
+                  className="rounded-[var(--radius-md)] border p-3 space-y-2"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <span className="text-xs font-semibold block" style={{ color: 'var(--text-primary)' }}>
+                    Grant / Remove Keywords
+                  </span>
+                  <div className="flex flex-wrap gap-1">
+                    {QUICK_KEYWORDS.map((kw) => (
+                      <button
+                        key={kw}
+                        type="button"
+                        onClick={() => setKeywordInput(kw)}
+                        className="rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+                        style={
+                          keywordInput === kw
+                            ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                            : { backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }
+                        }
+                      >
+                        {kw}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      aria-label="Keyword name"
+                      value={keywordInput}
+                      onChange={(e) => setKeywordInput(e.target.value)}
+                      placeholder="Keyword..."
+                      className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                      style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                    />
+                    <label className="inline-flex items-center gap-1 text-[10px] cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={keywordUntilEot}
+                        onChange={(e) => setKeywordUntilEot(e.target.checked)}
+                      />
+                      EOT
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!keywordInput.trim()}
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_MODIFY_KEYWORDS',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          mode: 'add',
+                          keyword: keywordInput.trim(),
+                          untilEndOfTurn: keywordUntilEot,
+                        })
+                      }
+                      className="rounded py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-40"
+                      style={{ backgroundColor: 'rgba(52, 211, 153, 0.16)', color: 'var(--status-buff)', border: '1px solid rgba(52, 211, 153, 0.35)' }}
+                    >
+                      Grant
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!keywordInput.trim()}
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_MODIFY_KEYWORDS',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          mode: 'remove',
+                          keyword: keywordInput.trim(),
+                        })
+                      }
+                      className="rounded py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-40"
+                      style={{ backgroundColor: 'rgba(248, 113, 113, 0.16)', color: 'var(--status-damage)', border: '1px solid rgba(248, 113, 113, 0.35)' }}
+                    >
+                      Remove
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_MODIFY_KEYWORDS',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          mode: 'clear_overrides',
+                        })
+                      }
+                      className="rounded py-1 text-[11px] font-medium cursor-pointer"
+                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-muted)', border: '1px solid var(--border-subtle)' }}
+                    >
+                      Reset
+                    </button>
+                  </div>
+                </div>
+
+                {/* Attach / Detach (Aura / Equipment / Curse to Permanent OR Player) */}
+                {activeCard.zone === 'battlefield' && (
+                  <div
+                    className="rounded-[var(--radius-md)] border p-3 space-y-2"
+                    style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
                   >
-                    Apply {ptPowerDelta >= 0 ? `+${ptPowerDelta}` : ptPowerDelta}/
-                    {ptToughnessDelta >= 0 ? `+${ptToughnessDelta}` : ptToughnessDelta}
-                  </button>
+                    <span className="text-xs font-semibold flex items-center gap-1" style={{ color: 'var(--text-primary)' }}>
+                      <Link2 className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
+                      Attach / Detach (Permanent or Player)
+                    </span>
+                    <div className="flex gap-1.5">
+                      <select
+                        aria-label="Attach target"
+                        value={attachTargetId}
+                        onChange={(e) => setAttachTargetId(e.target.value)}
+                        className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                        style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                      >
+                        <option value="">-- Choose Permanent or Player --</option>
+                        <optgroup label="Battlefield Permanents">
+                          {battlefieldCards
+                            .filter((c) => c.instanceId !== activeCard.instanceId)
+                            .map((c) => (
+                              <option key={c.instanceId} value={c.instanceId}>
+                                {c.card.name} ({gameState.players.find((p) => p.id === c.controllerId)?.name ?? ''})
+                              </option>
+                            ))}
+                        </optgroup>
+                        <optgroup label="Players (Curses / Auras)">
+                          {gameState.players.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              Player: {p.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!attachTargetId}
+                        onClick={() =>
+                          onDispatchAction({
+                            type: 'MANUAL_ATTACH_CARD',
+                            playerId: myPlayerId,
+                            instanceId: activeCard.instanceId,
+                            targetId: attachTargetId || null,
+                          })
+                        }
+                        className="rounded px-2.5 py-1 text-xs font-semibold cursor-pointer disabled:opacity-40"
+                        style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                      >
+                        Attach
+                      </button>
+                      {activeCard.attachedTo && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onDispatchAction({
+                              type: 'MANUAL_ATTACH_CARD',
+                              playerId: myPlayerId,
+                              instanceId: activeCard.instanceId,
+                              targetId: null,
+                            })
+                          }
+                          className="rounded px-2 py-1 text-xs font-medium cursor-pointer"
+                          style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-damage)', border: '1px solid var(--border-subtle)' }}
+                        >
+                          Detach
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* User Card Note / Label (`card.note`, never internal `notes`) */}
+                <div
+                  className="rounded-[var(--radius-md)] border p-3 space-y-2"
+                  style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                >
+                  <span className="text-xs font-semibold flex items-center gap-1" style={{ color: 'var(--text-primary)' }}>
+                    <StickyNote className="w-3.5 h-3.5" style={{ color: 'var(--status-warning)' }} />
+                    Card Note / Label
+                  </span>
+                  <div className="flex flex-wrap gap-1">
+                    {QUICK_CARD_NOTES.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() =>
+                          onDispatchAction({
+                            type: 'MANUAL_SET_NOTE',
+                            playerId: myPlayerId,
+                            instanceId: activeCard.instanceId,
+                            note: preset,
+                          })
+                        }
+                        className="rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+                        style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      aria-label="Card note text"
+                      value={noteInput}
+                      onChange={(e) => setNoteInput(e.target.value)}
+                      placeholder={activeCard.note ?? 'e.g. Named: Faeries'}
+                      className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                      style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_SET_NOTE',
+                          playerId: myPlayerId,
+                          instanceId: activeCard.instanceId,
+                          note: noteInput.trim() || null,
+                        })
+                      }
+                      className="rounded px-2.5 py-1 text-xs font-semibold cursor-pointer"
+                      style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                    >
+                      Set Note
+                    </button>
+                    {activeCard.note && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNoteInput('');
+                          onDispatchAction({
+                            type: 'MANUAL_SET_NOTE',
+                            playerId: myPlayerId,
+                            instanceId: activeCard.instanceId,
+                            note: null,
+                          });
+                        }}
+                        className="rounded px-2 py-1 text-xs cursor-pointer"
+                        style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-damage)', border: '1px solid var(--border-subtle)' }}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Steal / Change Controller (triggers steal VFX & updates battlefield controller) */}
@@ -1432,8 +2417,67 @@ export function TabletopAssistDrawer({
           </>
         )}
 
-        {/* TAB 3: CREATE CUSTOM TOKEN */}
+        {/* TAB 3: CREATE CUSTOM TOKEN + COPY ANY PERMANENT */}
         {activeTab === 'tokens' && (
+          <div className="space-y-4">
+            {/* Copy Any Permanent */}
+            <div
+              className="rounded-[var(--radius-md)] border p-3 space-y-2"
+              style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+            >
+              <span className="text-xs font-semibold flex items-center gap-1" style={{ color: 'var(--accent-hover)' }}>
+                <Copy className="w-3.5 h-3.5" />
+                Copy Any Permanent on Battlefield
+              </span>
+              <select
+                aria-label="Select permanent to copy"
+                value={cloneSourceId || battlefieldCards[0]?.instanceId || ''}
+                onChange={(e) => setCloneSourceId(e.target.value)}
+                className="w-full rounded px-2 py-1.5 text-xs outline-none"
+                style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+              >
+                {battlefieldCards.length === 0 && <option value="">No permanents on battlefield</option>}
+                {battlefieldCards.map((c) => (
+                  <option key={c.instanceId} value={c.instanceId}>
+                    {c.card.name} ({gameState.players.find((p) => p.id === c.controllerId)?.name ?? ''})
+                  </option>
+                ))}
+              </select>
+              <div className="flex flex-wrap items-center gap-3 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                <label className="inline-flex items-center gap-1 cursor-pointer">
+                  <input type="checkbox" checked={cloneAs11} onChange={(e) => setCloneAs11(e.target.checked)} />
+                  1/1 Copy (Offspring)
+                </label>
+                <label className="inline-flex items-center gap-1 cursor-pointer">
+                  <input type="checkbox" checked={cloneNonLegendary} onChange={(e) => setCloneNonLegendary(e.target.checked)} />
+                  Non-Legendary
+                </label>
+              </div>
+              <button
+                type="button"
+                disabled={!(cloneSourceId || battlefieldCards[0]?.instanceId)}
+                onClick={() => {
+                  const id = cloneSourceId || battlefieldCards[0]?.instanceId;
+                  if (!id) return;
+                  onDispatchAction({
+                    type: 'MANUAL_CLONE_PERMANENT',
+                    playerId: myPlayerId,
+                    instanceId: id,
+                    controllerId: targetPlayer?.id ?? myPlayerId,
+                    count: Math.max(1, Math.min(20, tokenCount)),
+                    tapped: tokenTapped,
+                    basePowerOverride: cloneAs11 ? 1 : undefined,
+                    baseToughnessOverride: cloneAs11 ? 1 : undefined,
+                    makeNonLegendary: cloneNonLegendary,
+                  });
+                }}
+                className="w-full rounded py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-40"
+                style={{ backgroundColor: 'rgba(59, 130, 246, 0.2)', color: 'var(--accent-hover)', border: '1px solid rgba(59, 130, 246, 0.45)' }}
+              >
+                Create Token Copy of Permanent
+              </button>
+            </div>
+
           <form onSubmit={handleCreateToken} className="space-y-3">
             <div className="space-y-1.5">
               <span className="text-[11px] font-semibold uppercase block" style={{ color: 'var(--text-secondary)' }}>
@@ -1626,6 +2670,7 @@ export function TabletopAssistDrawer({
               Create {tokenCount}x {tokenName || 'Token'}
             </button>
           </form>
+          </div>
         )}
 
         {/* TAB 4: MOVE CARD BETWEEN ZONES */}
@@ -1684,55 +2729,103 @@ export function TabletopAssistDrawer({
             </div>
 
             {moveToZone === 'library' && (
-              <div className="flex items-center gap-2 text-xs">
-                <span style={{ color: 'var(--text-secondary)' }}>Position:</span>
-                {(['top', 'bottom'] as const).map((pos) => (
-                  <button
-                    key={pos}
-                    type="button"
-                    onClick={() => setMovePosition(pos)}
-                    className="rounded px-2.5 py-1 capitalize cursor-pointer"
-                    style={
-                      movePosition === pos
-                        ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
-                        : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }
-                    }
-                  >
-                    {pos}
-                  </button>
-                ))}
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 text-xs">
+                  <span style={{ color: 'var(--text-secondary)' }}>Position:</span>
+                  {(['top', 'bottom', 'nth'] as const).map((pos) => (
+                    <button
+                      key={pos}
+                      type="button"
+                      onClick={() => setMovePosition(pos)}
+                      className="rounded px-2.5 py-1 capitalize cursor-pointer"
+                      style={
+                        movePosition === pos
+                          ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                          : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }
+                      }
+                    >
+                      {pos === 'nth' ? 'Nth from top' : pos}
+                    </button>
+                  ))}
+                </div>
+                {movePosition === 'nth' && (
+                  <label className="flex items-center gap-2 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                    <span>Depth from top (0 = top, 1 = 2nd):</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={99}
+                      value={moveLibIndex}
+                      onChange={(e) => setMoveLibIndex(Math.max(0, Number(e.target.value) || 0))}
+                      className="w-16 rounded px-2 py-0.5 font-mono text-xs"
+                      style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                    />
+                  </label>
+                )}
               </div>
             )}
 
-            {moveToZone === 'battlefield' && (
+            {(moveToZone === 'battlefield' || moveToZone === 'exile') && (
               <div className="space-y-2">
-                <label className="text-[11px] space-y-1 block" style={{ color: 'var(--text-secondary)' }}>
-                  Battlefield Controller
-                  <select
-                    value={stealNewControllerId}
-                    onChange={(e) => setStealNewControllerId(e.target.value)}
-                    className="w-full rounded px-2 py-1 text-xs outline-none"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      color: 'var(--text-primary)',
-                      border: '1px solid var(--border-subtle)',
-                    }}
-                  >
-                    {gameState.players.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} {p.id === myPlayerId ? '(You)' : ''}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="inline-flex items-center gap-1.5 text-xs cursor-pointer" style={{ color: 'var(--text-secondary)' }}>
-                  <input
-                    type="checkbox"
-                    checked={moveTapped}
-                    onChange={(e) => setMoveTapped(e.target.checked)}
-                  />
-                  Enter battlefield tapped
-                </label>
+                {moveToZone === 'battlefield' && (
+                  <label className="text-[11px] space-y-1 block" style={{ color: 'var(--text-secondary)' }}>
+                    Battlefield Controller
+                    <select
+                      value={stealNewControllerId}
+                      onChange={(e) => setStealNewControllerId(e.target.value)}
+                      className="w-full rounded px-2 py-1 text-xs outline-none"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        color: 'var(--text-primary)',
+                        border: '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      {gameState.players.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} {p.id === myPlayerId ? '(You)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <div className="flex flex-wrap gap-3 text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  {moveToZone === 'battlefield' && (
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={moveTapped}
+                        onChange={(e) => setMoveTapped(e.target.checked)}
+                      />
+                      Enters tapped
+                    </label>
+                  )}
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={moveFaceDown}
+                      onChange={(e) => setMoveFaceDown(e.target.checked)}
+                    />
+                    Face-Down
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={moveKeepCounters}
+                      onChange={(e) => setMoveKeepCounters(e.target.checked)}
+                    />
+                    Keep Counters
+                  </label>
+                  {activeCard && getActiveCardFaceDisplay(activeCard).hasMultipleFaces && moveToZone === 'battlefield' && (
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={moveBackFace}
+                        onChange={(e) => setMoveBackFace(e.target.checked)}
+                      />
+                      Play Back Face
+                    </label>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1747,8 +2840,20 @@ export function TabletopAssistDrawer({
                   instanceId: activeCard.instanceId,
                   toZone: moveToZone,
                   toOwnerId: moveToZone === 'battlefield' ? stealNewControllerId : undefined,
-                  position: moveToZone === 'library' ? movePosition : undefined,
+                  position:
+                    moveToZone === 'library'
+                      ? movePosition === 'nth'
+                        ? moveLibIndex
+                        : movePosition
+                      : undefined,
                   tapped: moveToZone === 'battlefield' ? moveTapped : undefined,
+                  faceDown:
+                    moveToZone === 'battlefield' || moveToZone === 'exile'
+                      ? moveFaceDown || undefined
+                      : undefined,
+                  keepCounters: moveKeepCounters || undefined,
+                  activeFaceIndex:
+                    moveToZone === 'battlefield' && moveBackFace ? 1 : undefined,
                 });
               }}
               className="w-full inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] py-2 text-xs font-semibold disabled:opacity-40 cursor-pointer"

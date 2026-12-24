@@ -1,14 +1,23 @@
 import React, { useState } from 'react';
 import {
+  Copy,
   Crosshair,
   Crown,
+  EyeOff,
   FolderPlus,
+  Ghost,
+  Link2,
   Minus,
+  MoreHorizontal,
   Plus,
+  RefreshCw,
   RotateCw,
   Shield,
+  Snowflake,
   Sparkles,
+  StickyNote,
   Swords,
+  Wrench,
   Zap,
 } from 'lucide-react';
 import { getEffectiveKeywords, getEffectivePowerToughness } from '@/engine';
@@ -30,6 +39,7 @@ import {
   MANA_TOKEN_VAR,
   ManaPips,
 } from './helpers';
+import { getActiveCardFaceDisplay, isPermanentPhasedOutDisplay } from './manualPresets';
 
 export interface BattlefieldCardProps {
   gameState: GameState;
@@ -63,6 +73,8 @@ export interface BattlefieldCardProps {
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
   onPrimaryAction?: (instance: CardInstance) => void;
+  onOpenCardMods?: (instanceId: string) => void;
+  onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
   onDispatchAction: (action: GameAction) => void;
 }
 
@@ -97,12 +109,17 @@ export function BattlefieldCard({
   onInspectHover,
   onInspectPin,
   onPrimaryAction,
+  onOpenCardMods,
+  onCardContextMenu,
   onDispatchAction,
 }: BattlefieldCardProps): React.JSX.Element {
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
+  const [manualMenuOpen, setManualMenuOpen] = useState(false);
   const [customGroupInput, setCustomGroupInput] = useState(instance.customGroup ?? '');
   const [isDragOverCard, setIsDragOverCard] = useState(false);
 
+  const isFullManual = gameState.settings.rulesMode === 'full_manual';
+  const showManualQuickBar = isOwnPermanent || isFullManual;
   const canDragThisCard = Boolean(draggableCard ?? isOwnPermanent);
 
   const handleDragStart = (e: React.DragEvent) => {
@@ -145,28 +162,48 @@ export function BattlefieldCard({
   };
 
   const resolvedSize = size ?? (compact ? 'sm' : 'md');
+  const faceDisplay = getActiveCardFaceDisplay(instance);
+  const isFaceDown = Boolean(instance.faceDown);
+  const canPrivatelyPeekFaceDown = isFaceDown && instance.card.name !== 'Hidden Card';
+  const displayName = isFaceDown ? 'Face-Down Creature (2/2)' : faceDisplay.name;
+  const displayTypeLine = isFaceDown ? 'Creature (Face-Down 2/2)' : faceDisplay.typeLine;
+  const isPhasedOut = isPermanentPhasedOutDisplay(instance);
+  const hasBasePtOverride =
+    instance.basePowerOverride !== undefined || instance.baseToughnessOverride !== undefined;
+  const attachedCard = instance.attachedTo ? gameState.cards[instance.attachedTo] : undefined;
+  const attachedTargetLabel = instance.attachedTo
+    ? attachedCard
+      ? attachedCard.faceDown && attachedCard.card.name === 'Hidden Card'
+        ? 'Face-Down (2/2)'
+        : getActiveCardFaceDisplay(attachedCard).name
+      : gameState.players.find((p) => p.id === instance.attachedTo)?.name ?? null
+    : null;
+
   const pt = getEffectivePowerToughness(gameState, instance.instanceId);
   const keywords = getEffectiveKeywords(gameState, instance.instanceId);
   const vfxClass = animationsEnabled
     ? getCardVfxClass(keywords, vfxPulse)
     : '';
 
-  const artCropUrl = getCardArtUrl(instance.card, instance.activeFaceIndex ?? 0);
-  const fullImgUrl = getCardFullImageUrl(instance.card, instance.activeFaceIndex ?? 0);
-  const accentColor = getCardAccentColor(instance.card);
-  const showCreatureStats = pt !== null || isCreatureType(instance.card.typeLine);
+  const artCropUrl = isFaceDown ? undefined : getCardArtUrl(instance.card, faceDisplay.faceIndex);
+  const fullImgUrl = isFaceDown ? undefined : getCardFullImageUrl(instance.card, faceDisplay.faceIndex);
+  const accentColor = isFaceDown ? 'var(--mana-c)' : getCardAccentColor(instance.card);
+  const showCreatureStats =
+    isFaceDown || hasBasePtOverride || pt !== null || isCreatureType(displayTypeLine);
   const loyaltyCount = instance.counters.loyalty;
   const counterEntries = Object.entries(instance.counters).filter(
     ([key, value]) => value !== 0 && key !== 'loyalty' && !key.startsWith('__'),
   );
 
   const isPtModifiedOrDamaged = Boolean(
-    pt &&
-      (pt.isBuffed ||
-        pt.isDamaged ||
-        pt.power !== pt.basePower ||
-        pt.toughness !== pt.baseToughness ||
-        instance.damageMarked > 0),
+    hasBasePtOverride ||
+      isFaceDown ||
+      (pt &&
+        (pt.isBuffed ||
+          pt.isDamaged ||
+          pt.power !== pt.basePower ||
+          pt.toughness !== pt.baseToughness ||
+          instance.damageMarked > 0)),
   );
   const isStolen = instance.controllerId !== instance.ownerId;
   const originalOwnerName = isStolen
@@ -229,6 +266,182 @@ export function BattlefieldCard({
     setGroupMenuOpen(false);
   };
 
+  const renderManualCardMenu = () => {
+    if (!manualMenuOpen) return null;
+    return (
+      <div
+        role="dialog"
+        aria-label={`Quick manual actions for ${displayName}`}
+        className="absolute right-0 bottom-8 z-50 w-52 rounded-[var(--radius-md)] border p-2 shadow-2xl space-y-1.5 text-[10px]"
+        style={{
+          backgroundColor: 'var(--bg-elevated)',
+          borderColor: 'var(--border-strong)',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between border-b pb-1" style={{ borderColor: 'var(--border-subtle)' }}>
+          <span className="font-semibold uppercase truncate" style={{ color: 'var(--status-warning)' }}>
+            Quick Card Actions
+          </span>
+          <button
+            type="button"
+            onClick={() => setManualMenuOpen(false)}
+            className="text-[10px] px-1 cursor-pointer"
+            style={{ color: 'var(--text-muted)' }}
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1">
+          <button
+            type="button"
+            onClick={() => {
+              onDispatchAction({ type: 'MANUAL_TOGGLE_TAP', playerId: myPlayerId, instanceId: instance.instanceId });
+              setManualMenuOpen(false);
+            }}
+            className="rounded px-1.5 py-1 text-left cursor-pointer hover:brightness-110"
+            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+          >
+            {instance.tapped ? 'Untap' : 'Tap'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onDispatchAction({ type: 'MANUAL_TOGGLE_CANT_UNTAP', playerId: myPlayerId, instanceId: instance.instanceId });
+              setManualMenuOpen(false);
+            }}
+            className="rounded px-1.5 py-1 text-left cursor-pointer hover:brightness-110"
+            style={{ backgroundColor: 'var(--bg-surface)', color: instance.cantUntapNextUntap ? '#7dd3fc' : 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}
+          >
+            {instance.cantUntapNextUntap ? 'Allow Untap' : "Doesn't Untap"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onDispatchAction({ type: 'MANUAL_TOGGLE_FACE_DOWN', playerId: myPlayerId, instanceId: instance.instanceId });
+              setManualMenuOpen(false);
+            }}
+            className="rounded px-1.5 py-1 text-left cursor-pointer hover:brightness-110"
+            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+          >
+            {isFaceDown ? 'Turn Face-Up' : 'Turn Face-Down'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onDispatchAction({ type: 'MANUAL_TOGGLE_PHASE_OUT', playerId: myPlayerId, instanceId: instance.instanceId });
+              setManualMenuOpen(false);
+            }}
+            className="rounded px-1.5 py-1 text-left cursor-pointer hover:brightness-110"
+            style={{ backgroundColor: 'var(--bg-surface)', color: '#7dd3fc', border: '1px solid var(--border-subtle)' }}
+          >
+            {isPhasedOut ? 'Phase In' : 'Phase Out'}
+          </button>
+          {faceDisplay.hasMultipleFaces && (
+            <button
+              type="button"
+              onClick={() => {
+                onDispatchAction({ type: 'MANUAL_TOGGLE_DFC_FACE', playerId: myPlayerId, instanceId: instance.instanceId });
+                setManualMenuOpen(false);
+              }}
+              className="rounded px-1.5 py-1 text-left cursor-pointer hover:brightness-110"
+              style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-warning)', border: '1px solid var(--border-subtle)' }}
+            >
+              Flip / Transform
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              onDispatchAction({
+                type: 'MANUAL_CLONE_PERMANENT',
+                playerId: myPlayerId,
+                instanceId: instance.instanceId,
+                controllerId: myPlayerId,
+                count: 1,
+              });
+              setManualMenuOpen(false);
+            }}
+            className="rounded px-1.5 py-1 text-left cursor-pointer hover:brightness-110"
+            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-buff)', border: '1px solid var(--border-subtle)' }}
+          >
+            Clone Copy
+          </button>
+        </div>
+
+        <div className="pt-1 border-t space-y-1" style={{ borderColor: 'var(--border-subtle)' }}>
+          <span className="text-[9px] uppercase font-semibold block" style={{ color: 'var(--text-muted)' }}>
+            Move Card To
+          </span>
+          <div className="grid grid-cols-3 gap-1">
+            {([
+              { label: 'Hand', toZone: 'hand' as const },
+              { label: 'GY', toZone: 'graveyard' as const },
+              { label: 'Exile', toZone: 'exile' as const },
+              { label: 'Exile FD', toZone: 'exile' as const, faceDown: true },
+              { label: 'Lib Top', toZone: 'library' as const, position: 'top' as const },
+              { label: 'Lib Bot', toZone: 'library' as const, position: 'bottom' as const },
+            ]).map((dest) => (
+              <button
+                key={dest.label}
+                type="button"
+                onClick={() => {
+                  onDispatchAction({
+                    type: 'MANUAL_MOVE_CARD',
+                    playerId: myPlayerId,
+                    instanceId: instance.instanceId,
+                    toZone: dest.toZone,
+                    position: 'position' in dest ? dest.position : undefined,
+                    faceDown: 'faceDown' in dest ? dest.faceDown : undefined,
+                  });
+                  setManualMenuOpen(false);
+                }}
+                className="rounded px-1 py-0.5 text-center cursor-pointer hover:brightness-110"
+                style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}
+              >
+                {dest.label}
+              </button>
+            ))}
+          </div>
+          {instance.isCommander && (
+            <button
+              type="button"
+              onClick={() => {
+                onDispatchAction({
+                  type: 'MANUAL_MOVE_CARD',
+                  playerId: myPlayerId,
+                  instanceId: instance.instanceId,
+                  toZone: 'command',
+                });
+                setManualMenuOpen(false);
+              }}
+              className="w-full rounded px-1.5 py-0.5 text-center font-semibold cursor-pointer"
+              style={{ backgroundColor: 'rgba(251, 191, 36, 0.16)', color: 'var(--status-warning)', border: '1px solid rgba(251, 191, 36, 0.35)' }}
+            >
+              To Command Zone
+            </button>
+          )}
+        </div>
+
+        {onOpenCardMods && (
+          <button
+            type="button"
+            onClick={() => {
+              setManualMenuOpen(false);
+              onOpenCardMods(instance.instanceId);
+            }}
+            className="w-full inline-flex items-center justify-center gap-1 rounded py-1 font-semibold cursor-pointer"
+            style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+          >
+            <Wrench className="w-3 h-3" />
+            All Card Mods (P/T, Attach, Note...)
+          </button>
+        )}
+      </div>
+    );
+  };
+
   // =========================================================================
   // MODE 1: FULL PHYSICAL MTG CARD (DEFAULT)
   // =========================================================================
@@ -265,8 +478,11 @@ export function BattlefieldCard({
         onDrop={handleDrop}
         onMouseEnter={() => onInspectHover(instance.instanceId)}
         onMouseLeave={() => onInspectHover(null)}
+        onContextMenu={(e) => onCardContextMenu?.(e, instance)}
         data-card-style="full"
         data-tapped={instance.tapped ? 'true' : 'false'}
+        data-face-down={isFaceDown ? 'true' : 'false'}
+        data-phased-out={isPhasedOut ? 'true' : 'false'}
       >
         <div className={`relative ${widthClass} aspect-[5/7]`} data-vfx-card={instance.instanceId}>
           {/* Only the physical card frame rotates 90deg when tapped so all status badges remain upright & legible */}
@@ -275,18 +491,39 @@ export function BattlefieldCard({
             onClick={handleCardClick}
             className={`relative w-full h-full block text-left rounded-[7px] overflow-hidden border mtg-table-card cursor-pointer focus:outline-none ${
               instance.tapped ? 'mtg-card-tapped-frame opacity-85' : 'mtg-card-untapped-frame'
-            } ${vfxClass}`}
+            } ${isPhasedOut ? 'opacity-45 border-dashed' : ''} ${vfxClass}`}
             style={{
-              backgroundColor: 'var(--mtg-card-bg, #13161d)',
-              borderColor,
+              backgroundColor: isFaceDown ? '#12101a' : 'var(--mtg-card-bg, #13161d)',
+              borderColor: isPhasedOut ? 'rgba(56, 189, 248, 0.72)' : borderColor,
               boxShadow,
             }}
-            title={`${instance.card.name}${instance.tapped ? ' (Tapped)' : ''}`}
+            title={`${displayName}${canPrivatelyPeekFaceDown ? ` [Peek: ${faceDisplay.name}]` : ''}${instance.tapped ? ' (Tapped)' : ''}${isPhasedOut ? ' (Phased Out)' : ''}`}
           >
-            {fullImgUrl ? (
+            {isFaceDown ? (
+              <div
+                className="w-full h-full p-1.5 flex flex-col items-center justify-between text-center"
+                style={{
+                  background:
+                    'radial-gradient(circle at 50% 45%, rgba(139, 92, 246, 0.22) 0%, #100e17 75%)',
+                }}
+              >
+                <span className="text-[8px] font-bold uppercase tracking-wider" style={{ color: '#c4b5fd' }}>
+                  Face-Down
+                </span>
+                <div className="flex flex-col items-center gap-0.5">
+                  <EyeOff className="w-5 h-5 opacity-75" style={{ color: '#a78bfa' }} />
+                  <span className="font-mono text-xs font-bold" style={{ color: 'var(--text-primary)' }}>
+                    2/2
+                  </span>
+                </div>
+                <span className="text-[8px] truncate max-w-full px-1" style={{ color: 'var(--text-muted)' }}>
+                  {canPrivatelyPeekFaceDown ? `👁 ${faceDisplay.name}` : 'Hidden Creature'}
+                </span>
+              </div>
+            ) : fullImgUrl ? (
               <img
                 src={fullImgUrl}
-                alt={instance.card.name}
+                alt={displayName}
                 draggable={false}
                 loading="lazy"
                 className="w-full h-full object-cover"
@@ -297,14 +534,14 @@ export function BattlefieldCard({
                 <div>
                   <div className="h-0.5 w-full rounded-full mb-1" style={{ backgroundColor: accentColor }} />
                   <div className="text-[10px] font-semibold leading-tight line-clamp-2" style={{ color: 'var(--text-primary)' }}>
-                    {instance.card.name}
+                    {displayName}
                   </div>
                   <div className="mt-0.5">
-                    <ManaPips manaCost={instance.card.manaCost} size="xs" />
+                    <ManaPips manaCost={faceDisplay.manaCost} size="xs" />
                   </div>
                 </div>
                 <div className="text-[9px] leading-tight line-clamp-2" style={{ color: 'var(--text-muted)' }}>
-                  {instance.card.typeLine}
+                  {displayTypeLine}
                 </div>
               </div>
             )}
@@ -350,6 +587,75 @@ export function BattlefieldCard({
                   title={`Stolen from ${originalOwnerName}`}
                 >
                   Stolen · {originalOwnerName}
+                </span>
+              )}
+              {isFaceDown && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase leading-none"
+                  style={{
+                    backgroundColor: 'rgba(88, 28, 135, 0.92)',
+                    color: '#e9d5ff',
+                    border: '1px solid rgba(192, 132, 252, 0.5)',
+                  }}
+                  title="Face-Down (2/2)"
+                >
+                  2/2 FD
+                </span>
+              )}
+              {isPhasedOut && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase leading-none"
+                  style={{
+                    backgroundColor: 'rgba(12, 74, 110, 0.94)',
+                    color: '#bae6fd',
+                    border: '1px solid rgba(56, 189, 248, 0.55)',
+                  }}
+                  title="Phased Out"
+                >
+                  <Ghost className="w-2.5 h-2.5" />
+                  Phased Out
+                </span>
+              )}
+              {instance.cantUntapNextUntap && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold leading-none"
+                  style={{
+                    backgroundColor: 'rgba(14, 116, 144, 0.92)',
+                    color: '#cffafe',
+                    border: '1px solid rgba(34, 211, 238, 0.45)',
+                  }}
+                  title="Doesn't untap during next untap step"
+                >
+                  <Snowflake className="w-2.5 h-2.5" />
+                  Frozen
+                </span>
+              )}
+              {attachedTargetLabel && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-semibold leading-none truncate max-w-[92px]"
+                  style={{
+                    backgroundColor: 'rgba(17, 24, 39, 0.92)',
+                    color: '#93c5fd',
+                    border: '1px solid rgba(96, 165, 250, 0.45)',
+                  }}
+                  title={`Attached to ${attachedTargetLabel}`}
+                >
+                  <Link2 className="w-2.5 h-2.5 shrink-0" />
+                  <span className="truncate">{attachedTargetLabel}</span>
+                </span>
+              )}
+              {instance.note && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-semibold leading-none truncate max-w-[96px]"
+                  style={{
+                    backgroundColor: 'rgba(45, 31, 10, 0.94)',
+                    color: '#fde68a',
+                    border: '1px solid rgba(251, 191, 36, 0.5)',
+                  }}
+                  title={instance.note}
+                >
+                  <StickyNote className="w-2.5 h-2.5 shrink-0" />
+                  <span className="truncate">{instance.note}</span>
                 </span>
               )}
               {instance.summoningSick && showCreatureStats && !instance.tapped && (
@@ -445,10 +751,13 @@ export function BattlefieldCard({
                   color: ptColor,
                   border: `1px solid ${ptBorder}`,
                 }}
-                title={`Effective ${pt.power}/${pt.toughness} (Base ${pt.basePower}/${pt.baseToughness}${
+                title={`Effective ${pt.power}/${pt.toughness} (${hasBasePtOverride ? 'Base Override' : 'Base'} ${pt.basePower}/${pt.baseToughness}${
                   instance.damageMarked > 0 ? `, ${instance.damageMarked} dmg` : ''
                 })`}
               >
+                {hasBasePtOverride && (
+                  <span className="text-[8px] uppercase opacity-80 mr-0.5">B</span>
+                )}
                 <span>
                   {pt.power}/{pt.toughness}
                 </span>
@@ -473,8 +782,8 @@ export function BattlefieldCard({
           </div>
         </div>
 
-        {/* Floating restrained hover action bar for your own permanents */}
-        {isOwnPermanent && resolvedSize !== 'xs' && (
+        {/* Floating restrained hover action bar for your own permanents (and any permanent in Full Manual mode) */}
+        {showManualQuickBar && resolvedSize !== 'xs' && (
           <div
             className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity absolute -bottom-2.5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-0.5 rounded-full px-1.5 py-0.5 border shadow-lg"
             style={{
@@ -482,7 +791,7 @@ export function BattlefieldCard({
               borderColor: 'rgba(255, 255, 255, 0.14)',
             }}
           >
-            {canTapForMana && (
+            {isOwnPermanent && canTapForMana && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -500,7 +809,7 @@ export function BattlefieldCard({
                 <Zap className="w-3 h-3" />
               </button>
             )}
-            {canActivate && !canTapForMana && (
+            {isOwnPermanent && canActivate && !canTapForMana && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -574,21 +883,78 @@ export function BattlefieldCard({
             >
               <RotateCw className="w-3 h-3" />
             </button>
+            {faceDisplay.hasMultipleFaces && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDispatchAction({
+                    type: 'MANUAL_TOGGLE_DFC_FACE',
+                    playerId: myPlayerId,
+                    instanceId: instance.instanceId,
+                  });
+                }}
+                className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                style={{ color: 'var(--status-warning)' }}
+                title="Flip / Transform double-faced card"
+              >
+                <RefreshCw className="w-3 h-3" />
+              </button>
+            )}
+            {isFullManual && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDispatchAction({
+                    type: 'MANUAL_CLONE_PERMANENT',
+                    playerId: myPlayerId,
+                    instanceId: instance.instanceId,
+                    controllerId: myPlayerId,
+                    count: 1,
+                  });
+                }}
+                className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                style={{ color: 'var(--accent-hover)' }}
+                title="Create token copy of this permanent"
+              >
+                <Copy className="w-3 h-3" />
+              </button>
+            )}
+            {isOwnPermanent && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setManualMenuOpen(false);
+                  setCustomGroupInput(instance.customGroup ?? '');
+                  setGroupMenuOpen((prev) => !prev);
+                }}
+                className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                style={{ color: instance.customGroup ? 'var(--accent-hover)' : 'var(--text-muted)' }}
+                title="Assign custom group"
+              >
+                <FolderPlus className="w-3 h-3" />
+              </button>
+            )}
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                setCustomGroupInput(instance.customGroup ?? '');
-                setGroupMenuOpen((prev) => !prev);
+                setGroupMenuOpen(false);
+                setManualMenuOpen((prev) => !prev);
               }}
               className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
-              style={{ color: instance.customGroup ? 'var(--accent-hover)' : 'var(--text-muted)' }}
-              title="Assign custom group"
+              style={{ color: manualMenuOpen ? 'var(--status-warning)' : 'var(--text-muted)' }}
+              title="More manual card actions"
+              aria-label={`More actions for ${displayName}`}
             >
-              <FolderPlus className="w-3 h-3" />
+              <MoreHorizontal className="w-3 h-3" />
             </button>
           </div>
         )}
+
+        {renderManualCardMenu()}
 
         {/* Custom Group Popover */}
         {groupMenuOpen && (
@@ -604,6 +970,32 @@ export function BattlefieldCard({
               <span className="text-[10px] font-semibold uppercase" style={{ color: 'var(--text-secondary)' }}>
                 Custom Group
               </span>
+              {attachedTargetLabel && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] leading-none truncate max-w-[116px]"
+                  style={{
+                    backgroundColor: 'rgba(59, 130, 246, 0.16)',
+                    color: '#93c5fd',
+                  }}
+                  title={`Attached to ${attachedTargetLabel}`}
+                >
+                  <Link2 className="w-2.5 h-2.5 shrink-0" />
+                  <span className="truncate">{attachedTargetLabel}</span>
+                </span>
+              )}
+              {instance.note && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] leading-none truncate max-w-[120px]"
+                  style={{
+                    backgroundColor: 'rgba(251, 191, 36, 0.16)',
+                    color: '#fde68a',
+                  }}
+                  title={instance.note}
+                >
+                  <StickyNote className="w-2.5 h-2.5 shrink-0" />
+                  <span className="truncate">{instance.note}</span>
+                </span>
+              )}
               {instance.customGroup && (
                 <button
                   type="button"
@@ -690,10 +1082,10 @@ export function BattlefieldCard({
     <div
       className={`group relative flex flex-col rounded-[var(--radius-md)] border select-none mtg-table-card ${tileWidthClass} ${
         instance.tapped ? 'mtg-card-tapped-arena opacity-80 my-2 mx-1' : 'mtg-card-untapped-frame opacity-100'
-      } ${isDragOverCard ? 'ring-2 ring-sky-400' : ''} ${vfxClass}`}
+      } ${isPhasedOut ? 'opacity-45 border-dashed' : ''} ${isDragOverCard ? 'ring-2 ring-sky-400' : ''} ${vfxClass}`}
       style={{
-        backgroundColor: 'var(--mtg-card-bg, #141821)',
-        borderColor,
+        backgroundColor: isFaceDown ? '#12101a' : 'var(--mtg-card-bg, #141821)',
+        borderColor: isPhasedOut ? 'rgba(56, 189, 248, 0.72)' : borderColor,
         boxShadow,
       }}
       draggable={canDragThisCard}
@@ -704,8 +1096,11 @@ export function BattlefieldCard({
       onDrop={handleDrop}
       onMouseEnter={() => onInspectHover(instance.instanceId)}
       onMouseLeave={() => onInspectHover(null)}
+      onContextMenu={(e) => onCardContextMenu?.(e, instance)}
       data-card-style="arena"
       data-tapped={instance.tapped ? 'true' : 'false'}
+      data-face-down={isFaceDown ? 'true' : 'false'}
+      data-phased-out={isPhasedOut ? 'true' : 'false'}
       data-vfx-card={instance.instanceId}
     >
       {/* Subtle mana identity top accent */}
@@ -727,13 +1122,13 @@ export function BattlefieldCard({
           <span
             className="text-[11px] font-semibold truncate"
             style={{ color: 'var(--text-primary)' }}
-            title={instance.card.name}
+            title={displayName}
           >
-            {instance.card.name}
+            {displayName}
           </span>
-          {resolvedSize !== 'xs' && (
+          {resolvedSize !== 'xs' && !isFaceDown && (
             <div className="shrink-0">
-              <ManaPips manaCost={instance.card.manaCost} size="xs" />
+              <ManaPips manaCost={faceDisplay.manaCost} size="xs" />
             </div>
           )}
         </div>
@@ -743,10 +1138,17 @@ export function BattlefieldCard({
           className={`relative w-full overflow-hidden ${artHeightClass}`}
           style={{ backgroundColor: '#101319' }}
         >
-          {artCropUrl ? (
+          {isFaceDown ? (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-0.5 px-2 text-center" style={{ background: 'radial-gradient(circle, rgba(139,92,246,0.22) 0%, #100e17 75%)' }}>
+              <EyeOff className="w-4 h-4" style={{ color: '#c4b5fd' }} />
+              <span className="text-[9px] truncate max-w-full" style={{ color: '#e9d5ff' }}>
+                {canPrivatelyPeekFaceDown ? `👁 ${faceDisplay.name}` : 'Face-Down 2/2'}
+              </span>
+            </div>
+          ) : artCropUrl ? (
             <img
               src={artCropUrl}
-              alt={instance.card.name}
+              alt={displayName}
               draggable={false}
               loading="lazy"
               className="w-full h-full object-cover object-center"
@@ -754,7 +1156,7 @@ export function BattlefieldCard({
           ) : (
             <div className="w-full h-full flex items-center justify-center px-2 text-center">
               <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                {instance.card.typeLine}
+                {displayTypeLine}
               </span>
             </div>
           )}
@@ -796,6 +1198,41 @@ export function BattlefieldCard({
                 title={`Stolen from ${originalOwnerName}`}
               >
                 Stolen · {originalOwnerName}
+              </span>
+            )}
+            {isFaceDown && (
+              <span
+                className="rounded px-1 py-0.5 text-[9px] font-bold uppercase leading-none"
+                style={{
+                  backgroundColor: 'rgba(88, 28, 135, 0.92)',
+                  color: '#e9d5ff',
+                }}
+              >
+                2/2 FD
+              </span>
+            )}
+            {isPhasedOut && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold uppercase leading-none"
+                style={{
+                  backgroundColor: 'rgba(12, 74, 110, 0.94)',
+                  color: '#bae6fd',
+                }}
+              >
+                <Ghost className="w-2.5 h-2.5" />
+                Phased Out
+              </span>
+            )}
+            {instance.cantUntapNextUntap && (
+              <span
+                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold leading-none"
+                style={{
+                  backgroundColor: 'rgba(14, 116, 144, 0.92)',
+                  color: '#cffafe',
+                }}
+              >
+                <Snowflake className="w-2.5 h-2.5" />
+                Frozen
               </span>
             )}
             {instance.tapped && (
@@ -929,6 +1366,32 @@ export function BattlefieldCard({
                   {amount > 0 ? `+${amount}` : amount} {counterType}
                 </span>
               ))}
+              {attachedTargetLabel && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] leading-none truncate max-w-[116px]"
+                  style={{
+                    backgroundColor: 'rgba(59, 130, 246, 0.16)',
+                    color: '#93c5fd',
+                  }}
+                  title={`Attached to ${attachedTargetLabel}`}
+                >
+                  <Link2 className="w-2.5 h-2.5 shrink-0" />
+                  <span className="truncate">{attachedTargetLabel}</span>
+                </span>
+              )}
+              {instance.note && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] leading-none truncate max-w-[120px]"
+                  style={{
+                    backgroundColor: 'rgba(251, 191, 36, 0.16)',
+                    color: '#fde68a',
+                  }}
+                  title={instance.note}
+                >
+                  <StickyNote className="w-2.5 h-2.5 shrink-0" />
+                  <span className="truncate">{instance.note}</span>
+                </span>
+              )}
               {instance.customGroup && (
                 <span
                   className="rounded px-1 py-0.5 text-[9px] leading-none"
@@ -945,8 +1408,8 @@ export function BattlefieldCard({
         </div>
       </button>
 
-      {/* Own permanent quick action strip */}
-      {isOwnPermanent && resolvedSize !== 'xs' && resolvedSize !== 'sm' && (
+      {/* Own permanent quick action strip (also enabled on any permanent in Full Manual mode) */}
+      {showManualQuickBar && resolvedSize !== 'xs' && (isFullManual || resolvedSize !== 'sm') && (
         <div
           className="flex items-center justify-between gap-1 px-1.5 py-1 border-t"
           style={{
@@ -957,7 +1420,7 @@ export function BattlefieldCard({
           }}
         >
           <div className="flex items-center gap-1">
-            {canTapForMana && (
+            {isOwnPermanent && canTapForMana && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -979,7 +1442,7 @@ export function BattlefieldCard({
                 Mana
               </button>
             )}
-            {canActivate && !canTapForMana && (
+            {isOwnPermanent && canActivate && !canTapForMana && (
               <button
                 type="button"
                 onClick={(e) => {
@@ -1060,22 +1523,79 @@ export function BattlefieldCard({
             >
               <RotateCw className="w-3 h-3" />
             </button>
+            {faceDisplay.hasMultipleFaces && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDispatchAction({
+                    type: 'MANUAL_TOGGLE_DFC_FACE',
+                    playerId: myPlayerId,
+                    instanceId: instance.instanceId,
+                  });
+                }}
+                className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                style={{ color: 'var(--status-warning)' }}
+                title="Flip / Transform double-faced card"
+              >
+                <RefreshCw className="w-3 h-3" />
+              </button>
+            )}
+            {isFullManual && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDispatchAction({
+                    type: 'MANUAL_CLONE_PERMANENT',
+                    playerId: myPlayerId,
+                    instanceId: instance.instanceId,
+                    controllerId: myPlayerId,
+                    count: 1,
+                  });
+                }}
+                className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                style={{ color: 'var(--accent-hover)' }}
+                title="Create token copy of this permanent"
+              >
+                <Copy className="w-3 h-3" />
+              </button>
+            )}
+            {isOwnPermanent && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setManualMenuOpen(false);
+                  setCustomGroupInput(instance.customGroup ?? '');
+                  setGroupMenuOpen((prev) => !prev);
+                }}
+                className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+                style={{ color: instance.customGroup ? 'var(--accent-hover)' : 'var(--text-muted)' }}
+                title="Assign to custom battlefield group"
+              >
+                <FolderPlus className="w-3 h-3" />
+              </button>
+            )}
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                setCustomGroupInput(instance.customGroup ?? '');
-                setGroupMenuOpen((prev) => !prev);
+                setGroupMenuOpen(false);
+                setManualMenuOpen((prev) => !prev);
               }}
               className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
-              style={{ color: instance.customGroup ? 'var(--accent-hover)' : 'var(--text-muted)' }}
-              title="Assign to custom battlefield group"
+              style={{ color: manualMenuOpen ? 'var(--status-warning)' : 'var(--text-muted)' }}
+              title="More manual card actions"
+              aria-label={`More actions for ${displayName}`}
             >
-              <FolderPlus className="w-3 h-3" />
+              <MoreHorizontal className="w-3 h-3" />
             </button>
           </div>
         </div>
       )}
+
+      {renderManualCardMenu()}
 
       {/* Inline custom group popover */}
       {groupMenuOpen && (
@@ -1165,6 +1685,7 @@ export function StackedLandTile({
   onInspectHover,
   onInspectPin,
   onTargetInstance,
+  onCardContextMenu,
   onDispatchAction,
 }: {
   instances: CardInstance[];
@@ -1178,6 +1699,7 @@ export function StackedLandTile({
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
   onTargetInstance?: (instance: CardInstance) => void;
+  onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
   onDispatchAction: (action: GameAction) => void;
 }): React.JSX.Element {
   const sample = instances[0];
@@ -1232,6 +1754,7 @@ export function StackedLandTile({
         }}
         onMouseEnter={() => onInspectHover(sample.instanceId)}
         onMouseLeave={() => onInspectHover(null)}
+        onContextMenu={(e) => onCardContextMenu?.(e, sample)}
         data-card-style="full"
       >
         <div className={`relative ${widthClass} aspect-[5/7]`}>
@@ -1357,6 +1880,7 @@ export function StackedLandTile({
       }}
       onMouseEnter={() => onInspectHover(sample.instanceId)}
       onMouseLeave={() => onInspectHover(null)}
+      onContextMenu={(e) => onCardContextMenu?.(e, sample)}
       data-card-style="arena"
     >
       <div

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Bot,
   FlaskConical,
+  Hand,
   Layers,
   Loader2,
   Play,
@@ -14,7 +15,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import type { CardData, Deck, ManaPool, UserProfile, ZoneType } from '@/types';
+import type { CardData, Deck, ManaPool, RulesMode, UserProfile, ZoneType } from '@/types';
 import { SAMPLE_CARDS_BY_NAME, SAMPLE_DECKS } from '@/data';
 import { getCardAutomationTier } from '@/engine';
 import { scryfallService } from '@/services';
@@ -42,6 +43,7 @@ export interface SandboxLaunchConfig {
   startingMana: Partial<ManaPool>;
   clearOpeningHands: boolean;
   placements: SandboxLaunchPlacement[];
+  rulesMode?: RulesMode;
 }
 
 export interface SandboxViewProps {
@@ -230,6 +232,7 @@ export function SandboxView({
   const allDecks = useMemo(() => [...decks, ...sharedDecks], [decks, sharedDecks]);
 
   // Custom sandbox configuration state
+  const [rulesMode, setRulesMode] = useState<RulesMode>('auto');
   const [seatCount, setSeatCount] = useState<2 | 4>(2);
   const [seatDeckIds, setSeatDeckIds] = useState<string[]>([
     '__blank__',
@@ -306,7 +309,9 @@ export function SandboxView({
     onLaunchSandbox({
       title: botOpponents
         ? `Test Lab — ${count}P vs AI`
-        : `Test Lab — ${count}P Manual Sandbox`,
+        : rulesMode === 'full_manual'
+          ? `Test Lab — ${count}P Full Manual Tabletop`
+          : `Test Lab — ${count}P Manual Sandbox`,
       seatCount: count,
       seatDecks,
       seatIsBot,
@@ -314,6 +319,7 @@ export function SandboxView({
       startingMana: TEN_EACH_MANA,
       clearOpeningHands: true,
       placements: [],
+      rulesMode,
     });
   };
 
@@ -334,6 +340,7 @@ export function SandboxView({
       startingMana: startWithFullMana ? TEN_EACH_MANA : {},
       clearOpeningHands,
       placements: filteredPlacements,
+      rulesMode,
     });
   };
 
@@ -374,6 +381,7 @@ export function SandboxView({
         startingMana: preset.startingMana,
         clearOpeningHands: true,
         placements: resolvedPlacements,
+        rulesMode,
       });
     } finally {
       setLaunchingPresetId(null);
@@ -467,6 +475,66 @@ export function SandboxView({
               <Bot className="w-3.5 h-3.5" style={{ color: 'var(--status-warning)' }} />
               2P Sandbox vs AI Bot
             </button>
+          </div>
+        </div>
+
+        {/* Sandbox Rules Mode Selector (Auto Rules vs Full Manual Tabletop) */}
+        <div
+          className="pt-3 border-t flex flex-wrap items-center justify-between gap-3"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Rules Mode:
+            </span>
+            <div
+              role="group"
+              aria-label="Sandbox rules mode"
+              className="inline-flex p-0.5 border"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-strong)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              <button
+                type="button"
+                aria-pressed={rulesMode === 'auto'}
+                onClick={() => setRulesMode('auto')}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold cursor-pointer transition-colors"
+                style={{
+                  backgroundColor: rulesMode === 'auto' ? 'var(--accent-primary)' : 'transparent',
+                  color: rulesMode === 'auto' ? '#ffffff' : 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-sm)',
+                }}
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Auto Rules
+              </button>
+              <button
+                type="button"
+                aria-pressed={rulesMode === 'full_manual'}
+                onClick={() => setRulesMode('full_manual')}
+                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold cursor-pointer transition-colors"
+                style={{
+                  backgroundColor:
+                    rulesMode === 'full_manual' ? 'rgba(251, 191, 36, 0.22)' : 'transparent',
+                  color:
+                    rulesMode === 'full_manual'
+                      ? 'var(--status-warning)'
+                      : 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-sm)',
+                }}
+              >
+                <Hand className="w-3.5 h-3.5" />
+                Full Manual Tabletop
+              </button>
+            </div>
+            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              {rulesMode === 'full_manual'
+                ? 'Launches in Full Manual Tabletop mode — zero rules blocks, full manual toolbar active.'
+                : 'Launches with full automated rules engine active to test triggers, combat, and layers.'}
+            </span>
           </div>
         </div>
       </section>

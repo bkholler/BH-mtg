@@ -32,6 +32,7 @@ import {
   isBasicLandType,
   STEP_LABELS,
 } from './helpers';
+import { PlayerMarkersBar } from './PlayerMarkersBar';
 import type { PendingCastDraft } from './YourBattlefield';
 
 export interface QuadTableLayoutProps {
@@ -78,6 +79,9 @@ export interface QuadTableLayoutProps {
   onInspectFullBoard: (playerId: string) => void;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
+  onOpenCardMods?: (instanceId: string) => void;
+  onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
+  onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
 }
@@ -128,6 +132,9 @@ export function QuadTableLayout({
   onInspectFullBoard,
   onInspectHover,
   onInspectPin,
+  onOpenCardMods,
+  onCardContextMenu,
+  onLibraryContextMenu,
   onOpenZoneViewer,
   onDispatchAction,
 }: QuadTableLayoutProps): React.JSX.Element {
@@ -352,6 +359,8 @@ export function QuadTableLayout({
         onInspectHover={onInspectHover}
         onInspectPin={onInspectPin}
         onPrimaryAction={handleCardClick}
+        onOpenCardMods={onOpenCardMods}
+        onCardContextMenu={onCardContextMenu}
         onDispatchAction={onDispatchAction}
       />
     );
@@ -387,6 +396,7 @@ export function QuadTableLayout({
                 onInspectHover={onInspectHover}
                 onInspectPin={onInspectPin}
                 onTargetInstance={onTargetCard}
+                onCardContextMenu={onCardContextMenu}
                 onDispatchAction={onDispatchAction}
               />
             ))}
@@ -561,7 +571,19 @@ export function QuadTableLayout({
             Ex {exileCount}
           </button>
           <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-            H{handCount}/L{libCount}
+            H{handCount}/
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenZoneViewer(player.id, 'library');
+              }}
+              onContextMenu={(e) => onLibraryContextMenu?.(e, player.id)}
+              className="hover:underline cursor-pointer"
+              title={`Inspect / Right-click to Peek ${player.name}'s Library`}
+            >
+              L{libCount}
+            </button>
           </span>
           {!isMe && (
             <button
@@ -647,8 +669,16 @@ export function QuadTableLayout({
         )}
         {seatHeader}
 
-        {/* Command Zone + Commander Damage Matrix bar */}
-        {(player.commanders.length > 0 || relevantCmdDamage.length > 0) && (
+        {/* Command Zone + Commander Damage Matrix + Player Markers bar */}
+        {(player.commanders.length > 0 ||
+          relevantCmdDamage.length > 0 ||
+          (gameState.markers?.monarchPlayerId ?? gameState.monarchPlayerId) === player.id ||
+          gameState.markers?.initiativePlayerId === player.id ||
+          Boolean(gameState.markers?.dungeonRoomByPlayer?.[player.id]) ||
+          (gameState.markers?.ringLevelByPlayer?.[player.id] ?? 0) > 0 ||
+          Boolean(gameState.markers?.citysBlessingByPlayer?.[player.id]) ||
+          (player.emblems?.length ?? 0) > 0 ||
+          Object.values(player.playerCounters ?? {}).some((v) => v !== 0)) && (
           <div className="px-2.5 py-1 flex items-center justify-between gap-1.5 flex-wrap border-b" style={{ borderColor: 'rgba(255,255,255,0.05)' }}>
             <div className="flex items-center gap-1 flex-wrap">
               {player.commanders.map((cmdId) => {
@@ -678,6 +708,7 @@ export function QuadTableLayout({
                       onCardDragChange?.(null);
                     }}
                     onClick={() => (canCastMyCmd ? onClickCastCommander(cmd) : onInspectPin(cmdId))}
+                    onContextMenu={(e) => onCardContextMenu?.(e, cmd)}
                     onMouseEnter={() => onInspectHover(cmdId)}
                     onMouseLeave={() => onInspectHover(null)}
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
@@ -695,9 +726,9 @@ export function QuadTableLayout({
               })}
             </div>
 
-            {relevantCmdDamage.length > 0 && (
-              <div className="flex items-center gap-1 flex-wrap">
-                {relevantCmdDamage.map((c) => {
+            <div className="flex items-center gap-1 flex-wrap">
+              <PlayerMarkersBar gameState={gameState} player={player} compact />
+              {relevantCmdDamage.map((c) => {
                   const lethal = c.damage >= cmdThreshold;
                   const warn = c.damage >= Math.min(15, cmdThreshold - 6);
                   return (
@@ -723,7 +754,6 @@ export function QuadTableLayout({
                   );
                 })}
               </div>
-            )}
           </div>
         )}
 

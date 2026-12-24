@@ -1,8 +1,9 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Archive,
   BookOpen,
   Crown,
+  Eye,
   Flame,
   RotateCcw,
   Sparkles,
@@ -38,6 +39,8 @@ export interface HandAndZonesDockProps {
   onCardDragChange?: (payload: CardDragPayload | null) => void;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
+  onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
+  onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onClickHandCard: (instance: CardInstance) => void;
   onClickCastCommander: (instance: CardInstance) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
@@ -55,12 +58,16 @@ export function HandAndZonesDock({
   onCardDragChange,
   onInspectHover,
   onInspectPin,
+  onCardContextMenu,
+  onLibraryContextMenu,
   onClickHandCard,
   onClickCastCommander,
   onOpenZoneViewer,
   onDispatchAction,
 }: HandAndZonesDockProps): React.JSX.Element {
+  const [openHandMenuId, setOpenHandMenuId] = useState<string | null>(null);
   const myPlayer = gameState.players.find((p) => p.id === myPlayerId);
+  const isFullManual = gameState.settings.rulesMode === 'full_manual';
   const handIds = gameState.zones.hands[myPlayerId] ?? [];
   const cmdZoneIds = gameState.zones.command[myPlayerId] ?? [];
   const libraryCount = gameState.zones.libraries[myPlayerId]?.length ?? 0;
@@ -91,7 +98,42 @@ export function HandAndZonesDock({
           {MANA_COLORS.map((color) => {
             const amount = manaPool[color];
             const active = amount > 0;
-            return (
+            return isFullManual ? (
+              <button
+                key={color}
+                type="button"
+                onClick={() =>
+                  onDispatchAction({
+                    type: 'MANUAL_ADJUST_MANA',
+                    playerId: myPlayerId,
+                    targetPlayerId: myPlayerId,
+                    color,
+                    delta: 1,
+                  })
+                }
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onDispatchAction({
+                    type: 'MANUAL_ADJUST_MANA',
+                    playerId: myPlayerId,
+                    targetPlayerId: myPlayerId,
+                    color,
+                    delta: -1,
+                  });
+                }}
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-bold transition-opacity cursor-pointer hover:brightness-110"
+                style={{
+                  backgroundColor: active ? MANA_TOKEN_VAR[color] : 'rgba(11, 13, 17, 0.7)',
+                  color: active ? MANA_TEXT_COLOR[color] : 'var(--text-muted)',
+                  border: `1px solid ${active ? 'transparent' : 'rgba(255,255,255,0.14)'}`,
+                  opacity: active ? 1 : 0.85,
+                }}
+                title={`${color} Mana: ${amount} (Click: +1, Right-click: -1)`}
+              >
+                <span>{color}</span>
+                <span>{amount}</span>
+              </button>
+            ) : (
               <div
                 key={color}
                 className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-bold transition-opacity"
@@ -145,6 +187,7 @@ export function HandAndZonesDock({
                       onCardDragChange?.(null);
                     }}
                     onClick={() => (canCast ? onClickCastCommander(inst) : onInspectPin(cmdId))}
+                    onContextMenu={(e) => onCardContextMenu?.(e, inst)}
                     onMouseEnter={() => onInspectHover(cmdId)}
                     onMouseLeave={() => onInspectHover(null)}
                     className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
@@ -163,6 +206,7 @@ export function HandAndZonesDock({
               <button
                 type="button"
                 onClick={() => onOpenZoneViewer(myPlayerId, 'library')}
+                onContextMenu={(e) => onLibraryContextMenu?.(e, myPlayerId)}
                 className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-mono cursor-pointer"
                 style={{ backgroundColor: 'rgba(255,255,255,0.05)', color: 'var(--text-secondary)' }}
               >
@@ -277,7 +321,7 @@ export function HandAndZonesDock({
                 idx === 0 ? '' : count > 8 ? '-ml-7' : count > 6 ? '-ml-4' : count > 4 ? '-ml-1.5' : 'ml-2';
 
               return (
-                <div key={instanceId} className={`mtg-hand-slot ${overlapClass}`}>
+                <div key={instanceId} className={`group/hand mtg-hand-slot ${overlapClass}`}>
                   <button
                     type="button"
                     draggable
@@ -296,6 +340,7 @@ export function HandAndZonesDock({
                       onCardDragChange?.(null);
                     }}
                     onClick={() => onClickHandCard(inst)}
+                    onContextMenu={(e) => onCardContextMenu?.(e, inst)}
                     onMouseEnter={() => onInspectHover(instanceId)}
                     onMouseLeave={() => onInspectHover(null)}
                     className={`relative shrink-0 rounded-[8px] border text-left overflow-hidden mtg-hand-card cursor-grab active:cursor-grabbing focus:outline-none ${
@@ -319,6 +364,19 @@ export function HandAndZonesDock({
                       transform: `translateY(${dropY + liftY}px) rotate(${angle.toFixed(2)}deg)`,
                     }}
                   >
+                    {inst.revealedToAll && (
+                      <span
+                        className="absolute top-1 left-1 z-20 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase"
+                        style={{
+                          backgroundColor: 'rgba(11, 13, 17, 0.9)',
+                          color: 'var(--status-warning)',
+                          border: '1px solid rgba(251, 191, 36, 0.45)',
+                        }}
+                      >
+                        <Eye className="w-2.5 h-2.5" />
+                        Shown
+                      </span>
+                    )}
                     {cardStyle === 'full' ? (
                       <>
                         {fullImg ? (
@@ -397,6 +455,187 @@ export function HandAndZonesDock({
                       </>
                     )}
                   </button>
+
+                  {/* Full Manual 1-click Hand Actions Bar (Play Untapped / Tapped / Face-Down / Stack / Move Zone) */}
+                  {isFullManual && (
+                    <div
+                      className="opacity-0 group-hover/hand:opacity-100 focus-within:opacity-100 transition-opacity absolute -top-7 left-1/2 -translate-x-1/2 z-40 flex items-center gap-0.5 rounded-full px-1.5 py-0.5 border shadow-xl whitespace-nowrap"
+                      style={{
+                        backgroundColor: 'rgba(13, 16, 23, 0.96)',
+                        borderColor: 'rgba(251, 191, 36, 0.45)',
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDispatchAction({
+                            type: 'MANUAL_MOVE_CARD',
+                            playerId: myPlayerId,
+                            instanceId: inst.instanceId,
+                            toZone: 'battlefield',
+                            toOwnerId: myPlayerId,
+                          });
+                        }}
+                        className="rounded px-1.5 py-0.5 text-[9px] font-bold cursor-pointer hover:bg-white/10"
+                        style={{ color: 'var(--status-buff)' }}
+                        title={`Play ${inst.card.name} to battlefield untapped`}
+                      >
+                        Field
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDispatchAction({
+                            type: 'MANUAL_MOVE_CARD',
+                            playerId: myPlayerId,
+                            instanceId: inst.instanceId,
+                            toZone: 'battlefield',
+                            toOwnerId: myPlayerId,
+                            tapped: true,
+                          });
+                        }}
+                        className="rounded px-1 py-0.5 text-[9px] font-medium cursor-pointer hover:bg-white/10"
+                        style={{ color: 'var(--text-secondary)' }}
+                        title={`Play ${inst.card.name} tapped`}
+                      >
+                        Tap
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDispatchAction({
+                            type: 'MANUAL_MOVE_CARD',
+                            playerId: myPlayerId,
+                            instanceId: inst.instanceId,
+                            toZone: 'battlefield',
+                            toOwnerId: myPlayerId,
+                            faceDown: true,
+                          });
+                        }}
+                        className="rounded px-1 py-0.5 text-[9px] font-medium cursor-pointer hover:bg-white/10"
+                        style={{ color: '#c4b5fd' }}
+                        title={`Play ${inst.card.name} face-down (2/2)`}
+                      >
+                        2/2
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDispatchAction({
+                            type: 'MANUAL_MOVE_CARD',
+                            playerId: myPlayerId,
+                            instanceId: inst.instanceId,
+                            toZone: 'stack',
+                          });
+                        }}
+                        className="rounded px-1 py-0.5 text-[9px] font-bold cursor-pointer hover:bg-white/10"
+                        style={{ color: 'var(--accent-hover)' }}
+                        title={`Put ${inst.card.name} on stack`}
+                      >
+                        Stack
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpenHandMenuId((prev) => (prev === inst.instanceId ? null : inst.instanceId));
+                        }}
+                        className="rounded px-1 py-0.5 text-[9px] font-medium cursor-pointer hover:bg-white/10"
+                        style={{ color: 'var(--status-warning)' }}
+                        title="More destinations (GY, Exile, Library, Reveal)"
+                      >
+                        •••
+                      </button>
+
+                      {openHandMenuId === inst.instanceId && (
+                        <div
+                          className="absolute bottom-7 right-0 z-50 w-36 rounded border p-1.5 shadow-2xl grid grid-cols-2 gap-1 text-[9px]"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-strong)',
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDispatchAction({ type: 'MANUAL_MOVE_CARD', playerId: myPlayerId, instanceId: inst.instanceId, toZone: 'graveyard' });
+                              setOpenHandMenuId(null);
+                            }}
+                            className="rounded px-1 py-0.5 cursor-pointer"
+                            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)' }}
+                          >
+                            Discard (GY)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDispatchAction({ type: 'MANUAL_MOVE_CARD', playerId: myPlayerId, instanceId: inst.instanceId, toZone: 'exile' });
+                              setOpenHandMenuId(null);
+                            }}
+                            className="rounded px-1 py-0.5 cursor-pointer"
+                            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-warning)' }}
+                          >
+                            Exile
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDispatchAction({ type: 'MANUAL_MOVE_CARD', playerId: myPlayerId, instanceId: inst.instanceId, toZone: 'exile', faceDown: true });
+                              setOpenHandMenuId(null);
+                            }}
+                            className="rounded px-1 py-0.5 cursor-pointer"
+                            style={{ backgroundColor: 'var(--bg-surface)', color: '#c4b5fd' }}
+                          >
+                            Exile FD
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDispatchAction({ type: 'MANUAL_MOVE_CARD', playerId: myPlayerId, instanceId: inst.instanceId, toZone: 'library', position: 'top' });
+                              setOpenHandMenuId(null);
+                            }}
+                            className="rounded px-1 py-0.5 cursor-pointer"
+                            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}
+                          >
+                            Lib Top
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDispatchAction({ type: 'MANUAL_MOVE_CARD', playerId: myPlayerId, instanceId: inst.instanceId, toZone: 'library', position: 'bottom' });
+                              setOpenHandMenuId(null);
+                            }}
+                            className="rounded px-1 py-0.5 cursor-pointer"
+                            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}
+                          >
+                            Lib Bottom
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDispatchAction({
+                                type: 'MANUAL_REVEAL_CARDS',
+                                playerId: myPlayerId,
+                                instanceIds: [inst.instanceId],
+                                toPlayers: 'all',
+                                hide: Boolean(inst.revealedToAll),
+                              });
+                              setOpenHandMenuId(null);
+                            }}
+                            className="rounded px-1 py-0.5 cursor-pointer"
+                            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--accent-hover)' }}
+                          >
+                            {inst.revealedToAll ? 'Hide Card' : 'Reveal Card'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}

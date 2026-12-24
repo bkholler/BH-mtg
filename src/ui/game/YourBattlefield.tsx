@@ -41,6 +41,7 @@ import {
   ManaPips,
   type SpellTargetPromptSpec,
 } from './helpers';
+import { PlayerMarkersBar } from './PlayerMarkersBar';
 
 export interface PendingCastDraft {
   instanceId: string;
@@ -101,6 +102,9 @@ export interface YourBattlefieldProps {
   /** Inspection & dispatch */
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
+  onOpenCardMods?: (instanceId: string) => void;
+  onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
+  onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onDispatchAction: (action: GameAction) => void;
 }
 
@@ -148,6 +152,9 @@ export function YourBattlefield({
   onDropCardToCast,
   onInspectHover,
   onInspectPin,
+  onOpenCardMods,
+  onCardContextMenu,
+  onLibraryContextMenu,
   onDispatchAction,
 }: YourBattlefieldProps): React.JSX.Element {
   const [stackBasicLands, setStackBasicLands] = useState(true);
@@ -459,6 +466,8 @@ export function YourBattlefield({
         onInspectHover={onInspectHover}
         onInspectPin={onInspectPin}
         onPrimaryAction={handleOwnPermanentClick}
+        onOpenCardMods={onOpenCardMods}
+        onCardContextMenu={onCardContextMenu}
         onDispatchAction={onDispatchAction}
       />
     );
@@ -598,6 +607,8 @@ export function YourBattlefield({
             <span className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
               Land Drops: <strong style={{ color: 'var(--text-secondary)' }}>{myPlayer.landPlaysRemaining}</strong>
             </span>
+
+            <PlayerMarkersBar gameState={gameState} player={myPlayer} />
 
             {opposingCommanders.some((c) => c.damage > 0) && (
               <div className="flex items-center gap-1 flex-wrap">
@@ -1324,6 +1335,7 @@ export function YourBattlefield({
                         onInspectHover={onInspectHover}
                         onInspectPin={onInspectPin}
                         onTargetInstance={onTargetCard}
+                        onCardContextMenu={onCardContextMenu}
                         onDispatchAction={onDispatchAction}
                       />
                     ))}
@@ -1406,6 +1418,7 @@ export function YourBattlefield({
                         }}
                         onMouseEnter={() => onInspectHover(cmdId)}
                         onMouseLeave={() => onInspectHover(null)}
+                        onContextMenu={(e) => onCardContextMenu?.(e, inst)}
                       >
                         <button
                           type="button"
@@ -1462,14 +1475,35 @@ export function YourBattlefield({
                         </button>
 
                         {canCast && (
-                          <button
-                            type="button"
-                            onClick={() => onClickCastCommander(inst)}
-                            className="w-full py-0.5 text-[9px] font-bold uppercase tracking-wide cursor-pointer"
-                            style={{ backgroundColor: 'var(--status-warning)', color: '#0c0e12' }}
-                          >
-                            Cast {tax > 0 ? `(+${tax})` : ''}
-                          </button>
+                          <div className="flex w-full">
+                            <button
+                              type="button"
+                              onClick={() => onClickCastCommander(inst)}
+                              className="flex-1 py-0.5 text-[9px] font-bold uppercase tracking-wide cursor-pointer"
+                              style={{ backgroundColor: 'var(--status-warning)', color: '#0c0e12' }}
+                            >
+                              Cast {tax > 0 ? `(+${tax})` : ''}
+                            </button>
+                            {gameState.settings.rulesMode === 'full_manual' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onDispatchAction({
+                                    type: 'MANUAL_MOVE_CARD',
+                                    playerId: myPlayerId,
+                                    instanceId: inst.instanceId,
+                                    toZone: 'battlefield',
+                                    toOwnerId: myPlayerId,
+                                  })
+                                }
+                                className="px-1.5 py-0.5 text-[9px] font-bold uppercase cursor-pointer"
+                                style={{ backgroundColor: 'rgba(6, 78, 59, 0.94)', color: '#d1fae5' }}
+                                title="Put Commander straight onto Battlefield"
+                              >
+                                Field
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
                     );
@@ -1482,6 +1516,7 @@ export function YourBattlefield({
             <button
               type="button"
               onClick={() => onOpenZoneViewer(myPlayerId, 'library')}
+              onContextMenu={(e) => onLibraryContextMenu?.(e, myPlayerId)}
               className="w-[96px] lg:w-full rounded-[7px] border px-2 py-1.5 flex items-center justify-between gap-1.5 mtg-library-pile cursor-pointer transition-transform hover:-translate-y-0.5"
               style={{
                 background: 'var(--mtg-library-bg, linear-gradient(145deg, #1b2230 0%, #10141c 100%))',

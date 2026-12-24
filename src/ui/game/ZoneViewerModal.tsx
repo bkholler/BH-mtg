@@ -3,8 +3,11 @@ import {
   Archive,
   BookOpen,
   Crosshair,
+  Eye,
+  EyeOff,
   Flame,
   Lock,
+  Plus,
   Search,
   Shuffle,
   X,
@@ -21,6 +24,7 @@ export interface ZoneViewerModalProps {
   onTargetCard?: (instance: CardInstance) => void;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
+  onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
   onDispatchAction: (action: GameAction) => void;
   onClose: () => void;
 }
@@ -34,12 +38,15 @@ export function ZoneViewerModal({
   onTargetCard,
   onInspectHover,
   onInspectPin,
+  onCardContextMenu,
   onDispatchAction,
   onClose,
 }: ZoneViewerModalProps): React.JSX.Element {
   const [query, setQuery] = useState('');
+  const [exileCounterType, setExileCounterType] = useState('time');
   const owner = gameState.players.find((p) => p.id === playerId);
   const isOwnZone = playerId === myPlayerId;
+  const isFullManual = gameState.settings.rulesMode === 'full_manual';
 
   const instanceIds = useMemo(() => {
     if (zone === 'graveyard') {
@@ -59,7 +66,7 @@ export function ZoneViewerModal({
   }, [instanceIds, gameState.cards]);
 
   const allRedacted =
-    cards.length > 0 && cards.every((c) => c.faceDown || c.card.name === 'Hidden Card');
+    cards.length > 0 && cards.every((c) => c.card.name === 'Hidden Card');
 
   const filteredCards = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -72,13 +79,20 @@ export function ZoneViewerModal({
     );
   }, [cards, query]);
 
-  const moveCard = (instanceId: string, toZone: ZoneType, position?: 'top' | 'bottom') => {
+  const moveCard = (
+    instanceId: string,
+    toZone: ZoneType,
+    opts?: { position?: 'top' | 'bottom'; toOwnerId?: string; tapped?: boolean; faceDown?: boolean },
+  ) => {
     onDispatchAction({
       type: 'MANUAL_MOVE_CARD',
       playerId: myPlayerId,
       instanceId,
       toZone,
-      position,
+      toOwnerId: opts?.toOwnerId,
+      position: opts?.position,
+      tapped: opts?.tapped,
+      faceDown: opts?.faceDown,
     });
   };
 
@@ -115,8 +129,8 @@ export function ZoneViewerModal({
             </h2>
           </div>
 
-          <div className="flex items-center gap-2">
-            {zone === 'library' && isOwnZone && (
+          <div className="flex items-center gap-2 flex-wrap">
+            {zone === 'library' && (isOwnZone || isFullManual) && (
               <>
                 <button
                   type="button"
@@ -124,7 +138,7 @@ export function ZoneViewerModal({
                     onDispatchAction({
                       type: 'MANUAL_DRAW',
                       playerId: myPlayerId,
-                      targetPlayerId: myPlayerId,
+                      targetPlayerId: playerId,
                       count: 1,
                     })
                   }
@@ -138,11 +152,34 @@ export function ZoneViewerModal({
                 </button>
                 <button
                   type="button"
+                  onClick={() => {
+                    onDispatchAction({
+                      type: 'MANUAL_PEEK_LIBRARY',
+                      playerId: myPlayerId,
+                      targetPlayerId: playerId,
+                      zone: 'library',
+                      count: 3,
+                      from: 'top',
+                    });
+                    onClose();
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium cursor-pointer"
+                  style={{
+                    backgroundColor: 'rgba(251, 191, 36, 0.16)',
+                    color: 'var(--status-warning)',
+                    border: '1px solid rgba(251, 191, 36, 0.35)',
+                  }}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Peek Top 3
+                </button>
+                <button
+                  type="button"
                   onClick={() =>
                     onDispatchAction({
                       type: 'MANUAL_SHUFFLE_LIBRARY',
                       playerId: myPlayerId,
-                      targetPlayerId: myPlayerId,
+                      targetPlayerId: playerId,
                     })
                   }
                   className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium cursor-pointer"
@@ -199,26 +236,98 @@ export function ZoneViewerModal({
               No cards in {zoneTitle.toLowerCase()}.
             </div>
           ) : allRedacted ? (
-            <div className="flex flex-col items-center justify-center py-10 text-center space-y-2">
+            <div className="flex flex-col items-center justify-center py-10 text-center space-y-3">
               <Lock className="w-6 h-6" style={{ color: 'var(--text-muted)' }} />
               <p className="text-sm font-medium" style={{ color: 'var(--text-primary)' }}>
-                Hidden Library ({cards.length} cards)
+                Hidden {zoneTitle} ({cards.length} cards)
               </p>
               <p className="text-xs max-w-md" style={{ color: 'var(--text-secondary)' }}>
-                Library order is hidden for multiplayer privacy. Use Tabletop Assist to draw, mill, or shuffle.
+                Library order is hidden for multiplayer privacy. Peek Top N or Search Full Library
+                below to inspect cards privately (logged transparently to the table).
               </p>
+              {zone === 'library' && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatchAction({
+                        type: 'MANUAL_PEEK_LIBRARY',
+                        playerId: myPlayerId,
+                        targetPlayerId: playerId,
+                        zone: 'library',
+                        count: 3,
+                        from: 'top',
+                      });
+                      onClose();
+                    }}
+                    className="inline-flex items-center gap-1 rounded px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: 'rgba(251, 191, 36, 0.18)',
+                      color: 'var(--status-warning)',
+                      border: '1px solid rgba(251, 191, 36, 0.4)',
+                    }}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    Peek Top 3
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatchAction({
+                        type: 'MANUAL_PEEK_LIBRARY',
+                        playerId: myPlayerId,
+                        targetPlayerId: playerId,
+                        zone: 'library',
+                        count: 'all',
+                        from: 'top',
+                      });
+                      onClose();
+                    }}
+                    className="inline-flex items-center gap-1 rounded px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                    style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                  >
+                    <Search className="w-3.5 h-3.5" />
+                    Search Full Library
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-2">
+              {zone === 'exile' && (
+                <div className="flex items-center justify-end gap-1.5 text-[10px] pb-1">
+                  <span style={{ color: 'var(--text-muted)' }}>Quick Exile Counter:</span>
+                  {['time', 'collection', 'void', 'cage', 'hit'].map((ctr) => (
+                    <button
+                      key={ctr}
+                      type="button"
+                      onClick={() => setExileCounterType(ctr)}
+                      className="rounded px-1.5 py-0.5 font-mono cursor-pointer"
+                      style={
+                        exileCounterType === ctr
+                          ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                          : { backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }
+                      }
+                    >
+                      {ctr}
+                    </button>
+                  ))}
+                </div>
+              )}
               {filteredCards.map((inst, idx) => {
-                const artUrl = getCardArtUrl(inst.card);
+                const isHiddenCard = inst.card.name === 'Hidden Card';
+                const artUrl = isHiddenCard ? undefined : getCardArtUrl(inst.card);
                 const canTarget = isCardTargetable ? isCardTargetable(inst) : false;
+                const cardCounters = Object.entries(inst.counters).filter(
+                  ([k, v]) => v !== 0 && !k.startsWith('__'),
+                );
 
                 return (
                   <div
                     key={inst.instanceId}
                     onMouseEnter={() => onInspectHover(inst.instanceId)}
                     onMouseLeave={() => onInspectHover(null)}
+                    onContextMenu={(e) => !isHiddenCard && onCardContextMenu?.(e, inst)}
                     className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border p-2.5 transition-colors"
                     style={{
                       backgroundColor: 'var(--bg-elevated)',
@@ -251,18 +360,36 @@ export function ZoneViewerModal({
                               #{idx + 1}
                             </span>
                           )}
+                          {inst.faceDown && (
+                            <span
+                              className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold uppercase"
+                              style={{ backgroundColor: 'rgba(88, 28, 135, 0.35)', color: '#d8b4fe' }}
+                            >
+                              <EyeOff className="w-2.5 h-2.5" />
+                              Face-Down
+                            </span>
+                          )}
                           <span className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-                            {inst.card.name}
+                            {isHiddenCard ? 'Face-Down Card (Hidden)' : inst.card.name}
                           </span>
-                          <ManaPips manaCost={inst.card.manaCost} size="xs" />
+                          {!isHiddenCard && <ManaPips manaCost={inst.card.manaCost} size="xs" />}
+                          {cardCounters.map(([k, v]) => (
+                            <span
+                              key={k}
+                              className="rounded px-1 py-0.5 font-mono text-[9px] font-bold"
+                              style={{ backgroundColor: 'rgba(251, 191, 36, 0.16)', color: 'var(--status-warning)' }}
+                            >
+                              {v} {k}
+                            </span>
+                          ))}
                         </div>
                         <div className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
-                          {inst.card.typeLine}
+                          {isHiddenCard ? 'Private face-down card' : inst.card.typeLine}
                         </div>
                       </div>
                     </button>
 
-                    {/* Quick Target / Tabletop Assist Move Buttons */}
+                    {/* Quick Target / Full Manual Zone Move Buttons (works on OWN AND OPPONENT visible cards!) */}
                     <div className="flex items-center gap-1 flex-wrap shrink-0">
                       {canTarget && onTargetCard && (
                         <button
@@ -281,8 +408,72 @@ export function ZoneViewerModal({
                           Target
                         </button>
                       )}
-                      {isOwnZone && (
+                      {!isHiddenCard && (
                         <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              moveCard(inst.instanceId, 'battlefield', { toOwnerId: myPlayerId })
+                            }
+                            className="rounded px-2 py-1 text-[10px] font-medium cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              color: 'var(--status-buff)',
+                              border: '1px solid var(--border-subtle)',
+                            }}
+                            title="Put onto Battlefield under your control"
+                          >
+                            {isOwnZone ? 'To Field' : 'My Field'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              moveCard(inst.instanceId, 'battlefield', {
+                                toOwnerId: myPlayerId,
+                                tapped: true,
+                              })
+                            }
+                            className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              color: 'var(--text-secondary)',
+                              border: '1px solid var(--border-subtle)',
+                            }}
+                            title="Put onto Battlefield tapped"
+                          >
+                            Tapped
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              moveCard(inst.instanceId, 'battlefield', {
+                                toOwnerId: myPlayerId,
+                                faceDown: true,
+                              })
+                            }
+                            className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              color: '#c4b5fd',
+                              border: '1px solid var(--border-subtle)',
+                            }}
+                            title="Put onto Battlefield face-down (2/2)"
+                          >
+                            2/2 FD
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => moveCard(inst.instanceId, 'stack')}
+                            className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                            style={{
+                              backgroundColor: 'rgba(59, 130, 246, 0.14)',
+                              color: 'var(--accent-hover)',
+                              border: '1px solid rgba(59, 130, 246, 0.35)',
+                            }}
+                            title="Put on Stack"
+                          >
+                            Stack
+                          </button>
                           <button
                             type="button"
                             onClick={() => moveCard(inst.instanceId, 'hand')}
@@ -295,18 +486,20 @@ export function ZoneViewerModal({
                           >
                             To Hand
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => moveCard(inst.instanceId, 'battlefield')}
-                            className="rounded px-2 py-1 text-[10px] font-medium cursor-pointer"
-                            style={{
-                              backgroundColor: 'var(--bg-surface)',
-                              color: 'var(--status-buff)',
-                              border: '1px solid var(--border-subtle)',
-                            }}
-                          >
-                            To Field
-                          </button>
+                          {zone !== 'graveyard' && (
+                            <button
+                              type="button"
+                              onClick={() => moveCard(inst.instanceId, 'graveyard')}
+                              className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                color: 'var(--text-secondary)',
+                                border: '1px solid var(--border-subtle)',
+                              }}
+                            >
+                              GY
+                            </button>
+                          )}
                           {zone !== 'exile' && (
                             <button
                               type="button"
@@ -314,17 +507,35 @@ export function ZoneViewerModal({
                               className="rounded px-2 py-1 text-[10px] font-medium cursor-pointer"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
-                                color: 'var(--text-secondary)',
+                                color: 'var(--status-warning)',
                                 border: '1px solid var(--border-subtle)',
                               }}
                             >
                               Exile
                             </button>
                           )}
+                          {zone !== 'exile' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                moveCard(inst.instanceId, 'exile', { faceDown: true })
+                              }
+                              className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                color: '#c4b5fd',
+                                border: '1px solid var(--border-subtle)',
+                              }}
+                            >
+                              Exile FD
+                            </button>
+                          )}
                           {zone !== 'library' && (
                             <button
                               type="button"
-                              onClick={() => moveCard(inst.instanceId, 'library', 'top')}
+                              onClick={() =>
+                                moveCard(inst.instanceId, 'library', { position: 'top' })
+                              }
                               className="rounded px-2 py-1 text-[10px] font-medium cursor-pointer"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
@@ -333,6 +544,60 @@ export function ZoneViewerModal({
                               }}
                             >
                               Top Lib
+                            </button>
+                          )}
+                          {zone !== 'library' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                moveCard(inst.instanceId, 'library', { position: 'bottom' })
+                              }
+                              className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                color: 'var(--text-muted)',
+                                border: '1px solid var(--border-subtle)',
+                              }}
+                            >
+                              Bot Lib
+                            </button>
+                          )}
+                          {inst.isCommander && (
+                            <button
+                              type="button"
+                              onClick={() => moveCard(inst.instanceId, 'command')}
+                              className="rounded px-1.5 py-1 text-[10px] font-semibold cursor-pointer"
+                              style={{
+                                backgroundColor: 'rgba(251, 191, 36, 0.16)',
+                                color: 'var(--status-warning)',
+                                border: '1px solid rgba(251, 191, 36, 0.35)',
+                              }}
+                            >
+                              Command
+                            </button>
+                          )}
+                          {zone === 'exile' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onDispatchAction({
+                                  type: 'MANUAL_ADD_COUNTER',
+                                  playerId: myPlayerId,
+                                  instanceId: inst.instanceId,
+                                  counterType: exileCounterType,
+                                  delta: 1,
+                                })
+                              }
+                              className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-[10px] font-mono font-semibold cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                color: 'var(--status-warning)',
+                                border: '1px solid var(--border-subtle)',
+                              }}
+                              title={`Add +1 ${exileCounterType} counter`}
+                            >
+                              <Plus className="w-2.5 h-2.5" />
+                              {exileCounterType}
                             </button>
                           )}
                         </>

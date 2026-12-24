@@ -6,6 +6,7 @@ import type {
   GameState,
   PlayerPrivateView,
   RoomActionIntent,
+  RulesMode,
   UserProfile,
 } from '@/types';
 import {
@@ -366,13 +367,13 @@ function AuthenticatedApp({
 
   // Quick Solo Goldfish launch
   const handleQuickSoloGoldfish = useCallback(
-    async (deck: Deck) => {
+    async (deck: Deck, rulesMode: RulesMode = 'auto') => {
       const room = await roomService.createRoom({
         host: user,
         name: `Solo Goldfish — ${deck.name}`,
         maxPlayers: 1,
         isSoloGoldfish: true,
-        settings: { ...DEFAULT_GAME_SETTINGS },
+        settings: { ...DEFAULT_GAME_SETTINGS, rulesMode },
       });
 
       const hostSeat = room.seats[0];
@@ -417,7 +418,7 @@ function AuthenticatedApp({
 
   // Quick 4-Player Pod vs. 3 AI Bots launch
   const handleQuickBotPod = useCallback(
-    async (playerDeck: Deck) => {
+    async (playerDeck: Deck, rulesMode: RulesMode = 'auto') => {
       const otherDecks = decks.filter((d) => d.id !== playerDeck.id);
       const botDecks: Deck[] = [];
       for (let i = 0; i < 3; i += 1) {
@@ -432,7 +433,7 @@ function AuthenticatedApp({
         host: user,
         name: `4-Player Pod vs. AI Bots`,
         maxPlayers: 4,
-        settings: { ...DEFAULT_GAME_SETTINGS },
+        settings: { ...DEFAULT_GAME_SETTINGS, rulesMode },
       });
 
       const hostSeat = room.seats[0];
@@ -559,8 +560,10 @@ function AuthenticatedApp({
 
   // MTG Arena-style smart auto-advance through empty Upkeep & Draw straight to Main 1
   // when Full Control is off, the stack is empty, and you have zero instant-speed responses.
+  // Never auto-advance in Full Manual Tabletop mode so players control every phase/step themselves.
   useEffect(() => {
     if (!inTableView || !playableGameState) return;
+    if (playableGameState.settings.rulesMode === 'full_manual') return;
     if (playableGameState.status !== 'playing' || playableGameState.pendingChoice) return;
     if (playableGameState.stack.length > 0) return;
     if (playableGameState.step !== 'upkeep' && playableGameState.step !== 'draw') return;
@@ -627,6 +630,7 @@ function AuthenticatedApp({
           ...DEFAULT_GAME_SETTINGS,
           startingLife: config.startingLife,
           allowUndo: true,
+          rulesMode: config.rulesMode ?? 'auto',
         },
       });
 

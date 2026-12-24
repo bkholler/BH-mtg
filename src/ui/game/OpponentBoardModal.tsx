@@ -20,6 +20,7 @@ import {
   getDedicatedZoneCategory,
   ManaPips,
 } from './helpers';
+import { PlayerMarkersBar } from './PlayerMarkersBar';
 
 export interface OpponentBoardModalProps {
   gameState: GameState;
@@ -35,6 +36,8 @@ export interface OpponentBoardModalProps {
   onTargetCard: (instance: CardInstance) => void;
   onInspectHover: (instanceId: string | null) => void;
   onInspectPin: (instanceId: string) => void;
+  onOpenCardMods?: (instanceId: string) => void;
+  onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
   onDispatchAction: (action: GameAction) => void;
   onClose: () => void;
 }
@@ -55,6 +58,8 @@ export function OpponentBoardModal({
   onTargetCard,
   onInspectHover,
   onInspectPin,
+  onOpenCardMods,
+  onCardContextMenu,
   onDispatchAction,
   onClose,
 }: OpponentBoardModalProps): React.JSX.Element | null {
@@ -139,6 +144,8 @@ export function OpponentBoardModal({
               }
             : undefined
         }
+        onOpenCardMods={onOpenCardMods}
+        onCardContextMenu={onCardContextMenu}
         onDispatchAction={onDispatchAction}
       />
     );
@@ -171,6 +178,7 @@ export function OpponentBoardModal({
               }}
               onMouseEnter={() => onInspectHover(inst.instanceId)}
               onMouseLeave={() => onInspectHover(null)}
+              onContextMenu={(e) => onCardContextMenu?.(e, inst)}
               className="w-[144px] rounded-[7px] border overflow-hidden text-left mtg-table-card cursor-pointer"
               style={{
                 backgroundColor: '#141821',
@@ -258,6 +266,7 @@ export function OpponentBoardModal({
             <span className="font-mono text-xs" style={{ color: 'var(--text-muted)' }}>
               Hand {handCount} · Library {libCount}
             </span>
+            <PlayerMarkersBar gameState={gameState} player={opp} />
           </div>
 
           <div className="flex items-center gap-2">
@@ -341,6 +350,7 @@ export function OpponentBoardModal({
                           onClick={() => onInspectPin(cmdId)}
                           onMouseEnter={() => onInspectHover(cmdId)}
                           onMouseLeave={() => onInspectHover(null)}
+                          onContextMenu={(e) => onCardContextMenu?.(e, cmd)}
                           className={`relative w-[132px] aspect-[5/7] rounded-[7px] border overflow-hidden cursor-pointer ${
                             inCmd ? '' : 'opacity-55'
                           }`}

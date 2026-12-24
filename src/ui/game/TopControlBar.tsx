@@ -3,9 +3,12 @@ import {
   Bot,
   ChevronRight,
   Flag,
+  Hand,
   LogOut,
+  Moon,
   ShieldAlert,
   SlidersHorizontal,
+  Sun,
   Undo2,
   Wrench,
 } from 'lucide-react';
@@ -57,6 +60,8 @@ export function TopControlBar({
 
   const isMyTurn = activePlayer?.id === myPlayerId;
   const isPlaying = gameState.status === 'playing';
+  const isFullManual = gameState.settings.rulesMode === 'full_manual';
+  const dayNight = gameState.markers?.dayNight ?? null;
 
   const primaryPassLabel = (() => {
     if (gameState.stack.length > 0) return 'Pass / Resolve';
@@ -112,6 +117,35 @@ export function TopControlBar({
               }}
             >
               Goldfish
+            </span>
+          )}
+          {isFullManual && (
+            <span
+              data-testid="full-manual-badge"
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide shrink-0"
+              style={{
+                backgroundColor: 'rgba(251, 191, 36, 0.2)',
+                color: 'var(--status-warning)',
+                border: '1px solid rgba(251, 191, 36, 0.45)',
+              }}
+              title="Full Manual Tabletop Mode — zero mana/timing/trigger restrictions"
+            >
+              <Hand className="w-3 h-3" />
+              Full Manual
+            </span>
+          )}
+          {dayNight && (
+            <span
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase shrink-0"
+              style={{
+                backgroundColor:
+                  dayNight === 'day' ? 'rgba(251, 191, 36, 0.16)' : 'rgba(99, 102, 241, 0.2)',
+                color: dayNight === 'day' ? '#fde68a' : '#c7d2fe',
+              }}
+              title={`Current cycle: ${dayNight}`}
+            >
+              {dayNight === 'day' ? <Sun className="w-3 h-3" /> : <Moon className="w-3 h-3" />}
+              {dayNight}
             </span>
           )}
         </div>
@@ -178,45 +212,96 @@ export function TopControlBar({
         )}
       </div>
 
-      {/* Center: Visual Phase & Step Rail */}
+      {/* Center: Visual Phase & Step Rail (Directly clickable per phase & combat substep in Full Manual mode!) */}
       <nav aria-label="Turn Phases" className="flex items-center gap-0.5 overflow-x-auto max-w-full shrink-0">
-        {PHASE_RAIL.map((item) => {
-          const isCurrent = item.steps.includes(gameState.step);
-          const subStepLabel =
-            isCurrent && item.id === 'combat' && gameState.step !== 'beginning_of_combat'
-              ? STEP_LABELS[gameState.step]
-              : null;
+        {isFullManual ? (
+          ([
+            { step: 'untap' as const, label: 'Untap', title: 'Jump to Untap Step' },
+            { step: 'upkeep' as const, label: 'Upkeep', title: 'Jump to Upkeep Step' },
+            { step: 'draw' as const, label: 'Draw', title: 'Jump to Draw Step' },
+            { step: 'precombat_main' as const, label: 'Main 1', title: 'Jump to Main Phase 1' },
+            { step: 'beginning_of_combat' as const, label: 'Beg. Combat', title: 'Jump to Beginning of Combat' },
+            { step: 'declare_attackers' as const, label: 'Attackers', title: 'Jump to Declare Attackers' },
+            { step: 'declare_blockers' as const, label: 'Blockers', title: 'Jump to Declare Blockers' },
+            { step: 'combat_damage' as const, label: 'Damage', title: 'Jump to Combat Damage' },
+            { step: 'end_of_combat' as const, label: 'End Combat', title: 'Jump to End of Combat' },
+            { step: 'postcombat_main' as const, label: 'Main 2', title: 'Jump to Main Phase 2' },
+            { step: 'end_step' as const, label: 'End Step', title: 'Jump to End Step' },
+          ]).map((chip) => {
+            const isCurrent =
+              gameState.step === chip.step ||
+              (chip.step === 'combat_damage' && gameState.step === 'first_strike_damage') ||
+              (chip.step === 'end_step' && gameState.step === 'cleanup');
+            return (
+              <button
+                key={chip.step}
+                type="button"
+                aria-current={isCurrent ? 'step' : undefined}
+                onClick={() =>
+                  onDispatchAction({
+                    type: 'MANUAL_SET_STEP',
+                    playerId: myPlayerId,
+                    step: chip.step,
+                  })
+                }
+                className="inline-flex items-center gap-0.5 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors cursor-pointer hover:brightness-110"
+                style={
+                  isCurrent
+                    ? {
+                        backgroundColor: 'var(--accent-primary)',
+                        color: '#ffffff',
+                      }
+                    : {
+                        backgroundColor: 'var(--mtg-phase-chip-bg, rgba(28, 34, 45, 0.7))',
+                        color: 'var(--text-secondary)',
+                        border: '1px solid var(--border-subtle)',
+                      }
+                }
+                title={chip.title}
+              >
+                {chip.label}
+              </button>
+            );
+          })
+        ) : (
+          PHASE_RAIL.map((item) => {
+            const isCurrent = item.steps.includes(gameState.step);
+            const subStepLabel =
+              isCurrent && item.id === 'combat' && gameState.step !== 'beginning_of_combat'
+                ? STEP_LABELS[gameState.step]
+                : null;
 
-          return (
-            <div
-              key={item.id}
-              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors"
-              style={
-                isCurrent
-                  ? {
-                      backgroundColor: 'var(--accent-primary)',
-                      color: '#ffffff',
-                    }
-                  : {
-                      backgroundColor: 'var(--mtg-phase-chip-bg, rgba(28, 34, 45, 0.7))',
-                      color: 'var(--text-muted)',
-                      border: '1px solid var(--border-subtle)',
-                    }
-              }
-              title={isCurrent ? `Current step: ${STEP_LABELS[gameState.step]}` : item.label}
-            >
-              <span>{item.shortLabel}</span>
-              {subStepLabel && (
-                <span
-                  className="rounded px-1 py-0.2 text-[8px] font-semibold uppercase"
-                  style={{ backgroundColor: 'rgba(11, 13, 17, 0.38)' }}
-                >
-                  {subStepLabel}
-                </span>
-              )}
-            </div>
-          );
-        })}
+            return (
+              <div
+                key={item.id}
+                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors"
+                style={
+                  isCurrent
+                    ? {
+                        backgroundColor: 'var(--accent-primary)',
+                        color: '#ffffff',
+                      }
+                    : {
+                        backgroundColor: 'var(--mtg-phase-chip-bg, rgba(28, 34, 45, 0.7))',
+                        color: 'var(--text-muted)',
+                        border: '1px solid var(--border-subtle)',
+                      }
+                }
+                title={isCurrent ? `Current step: ${STEP_LABELS[gameState.step]}` : item.label}
+              >
+                <span>{item.shortLabel}</span>
+                {subStepLabel && (
+                  <span
+                    className="rounded px-1 py-0.2 text-[8px] font-semibold uppercase"
+                    style={{ backgroundColor: 'rgba(11, 13, 17, 0.38)' }}
+                  >
+                    {subStepLabel}
+                  </span>
+                )}
+              </div>
+            );
+          })
+        )}
       </nav>
 
       {/* Right: Primary Pass Action, Auto-Pass, Full Control, Settings, Undo, Assist, Concede, Leave */}

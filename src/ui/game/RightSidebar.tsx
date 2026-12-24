@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Crosshair,
   Eye,
   GripHorizontal,
@@ -25,6 +26,7 @@ import {
   OracleTextView,
   STEP_LABELS,
 } from './helpers';
+import { getActiveCardFaceDisplay, isPermanentPhasedOutDisplay } from './manualPresets';
 
 export interface RightSidebarProps {
   gameState: GameState;
@@ -425,8 +427,8 @@ export function RightSidebar({
                   )}
 
                   {/* Prominent Tabletop Assist action for manual / partial top-of-stack items */}
-                  {isTop && needsAssist && (
-                    <div className="flex items-center gap-1.5 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                  {isTop && (needsAssist || gameState.settings.rulesMode === 'full_manual') && (
+                    <div className="flex items-center gap-1 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
                       <button
                         type="button"
                         onClick={(e) => {
@@ -442,6 +444,28 @@ export function RightSidebar({
                       >
                         <Wrench className="w-3 h-3" />
                         Resolve with Tabletop Assist
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDispatchAction({
+                            type: 'MANUAL_CLONE_PERMANENT',
+                            playerId: myPlayerId,
+                            stackItemId: item.id,
+                            controllerId: myPlayerId,
+                          });
+                        }}
+                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                        style={{
+                          backgroundColor: 'rgba(59, 130, 246, 0.16)',
+                          color: 'var(--accent-hover)',
+                          border: '1px solid rgba(59, 130, 246, 0.35)',
+                        }}
+                        title="Copy this spell or ability onto the stack"
+                      >
+                        <Copy className="w-2.5 h-2.5" />
+                        Copy
                       </button>
                       <button
                         type="button"
@@ -529,48 +553,78 @@ export function RightSidebar({
             <div className="text-center py-8 text-xs" style={{ color: 'var(--text-muted)' }}>
               Hover or click any card on the table, hand, or stack to inspect full Scryfall art &amp; Oracle text.
             </div>
-          ) : (
+          ) : (() => {
+            const isHiddenFaceDown =
+              Boolean(inspectedInstance.faceDown) && inspectedInstance.card.name === 'Hidden Card';
+            const face = getActiveCardFaceDisplay(inspectedInstance);
+            const fullImg = isHiddenFaceDown
+              ? undefined
+              : getCardFullImageUrl(inspectedInstance.card, face.faceIndex);
+            const attachedCard = inspectedInstance.attachedTo
+              ? gameState.cards[inspectedInstance.attachedTo]
+              : undefined;
+            const attachedLabel = inspectedInstance.attachedTo
+              ? attachedCard
+                ? attachedCard.faceDown && attachedCard.card.name === 'Hidden Card'
+                  ? 'Face-Down (2/2)'
+                  : getActiveCardFaceDisplay(attachedCard).name
+                : gameState.players.find((p) => p.id === inspectedInstance.attachedTo)?.name ?? null
+              : null;
+            const isPhasedOut = isPermanentPhasedOutDisplay(inspectedInstance);
+
+            return (
             <div className="space-y-2.5">
               {/* Crisp Full Scryfall Card Preview (sized cleanly to fit alongside Oracle text & readable log) */}
-              {(() => {
-                const fullImg = getCardFullImageUrl(
-                  inspectedInstance.card,
-                  inspectedInstance.activeFaceIndex ?? 0,
-                );
-                return fullImg ? (
-                  <div className="flex justify-center">
-                    <img
-                      src={fullImg}
-                      alt={inspectedInstance.card.name}
-                      draggable={false}
-                      className="w-full max-w-[236px] rounded-[9px] border shadow-xl object-contain"
-                      style={{ borderColor: 'var(--border-subtle)' }}
-                    />
-                  </div>
-                ) : null;
-              })()}
+              {fullImg && (
+                <div className="flex justify-center">
+                  <img
+                    src={fullImg}
+                    alt={face.name}
+                    draggable={false}
+                    className="w-full max-w-[236px] rounded-[9px] border shadow-xl object-contain"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  />
+                </div>
+              )}
 
               {/* Crisp Card Metadata */}
               <div className="space-y-1.5">
                 <div className="flex items-start justify-between gap-2">
                   <h3 className="text-sm font-semibold leading-snug" style={{ color: 'var(--text-primary)' }}>
-                    {inspectedInstance.card.name}
+                    {isHiddenFaceDown ? 'Face-Down Creature (2/2)' : face.name}
                   </h3>
-                  <ManaPips manaCost={inspectedInstance.card.manaCost} size="sm" />
+                  {!isHiddenFaceDown && <ManaPips manaCost={face.manaCost} size="sm" />}
                 </div>
 
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                    {inspectedInstance.card.typeLine}
+                    {isHiddenFaceDown ? 'Creature — Face-Down' : face.typeLine}
                   </span>
                   <AutomationBadge tier={inspectedInstance.automationTier} />
                 </div>
 
-                <div className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
-                  Zone: {inspectedInstance.zone}
-                  {inspectedInstance.isCommander ? ' · Commander' : ''}
-                  {inspectedInstance.isToken ? ' · Token' : ''}
+                <div className="text-[11px] font-mono flex flex-wrap gap-x-1.5 gap-y-0.5" style={{ color: 'var(--text-muted)' }}>
+                  <span>Zone: {inspectedInstance.zone}</span>
+                  {inspectedInstance.isCommander && <span>· Commander</span>}
+                  {inspectedInstance.isToken && <span>· Token</span>}
+                  {inspectedInstance.faceDown && <span style={{ color: '#c4b5fd' }}>· Face-Down (2/2)</span>}
+                  {isPhasedOut && <span style={{ color: '#7dd3fc' }}>· Phased Out</span>}
+                  {inspectedInstance.cantUntapNextUntap && <span style={{ color: '#7dd3fc' }}>· Doesn&apos;t Untap</span>}
+                  {attachedLabel && <span style={{ color: '#93c5fd' }}>· Attached to {attachedLabel}</span>}
                 </div>
+
+                {inspectedInstance.note && (
+                  <div
+                    className="rounded px-2 py-1 text-[11px] font-medium"
+                    style={{
+                      backgroundColor: 'rgba(251, 191, 36, 0.14)',
+                      color: '#fde68a',
+                      border: '1px solid rgba(251, 191, 36, 0.35)',
+                    }}
+                  >
+                    Note: {inspectedInstance.note}
+                  </div>
+                )}
 
                 {/* Effective P/T Breakdown */}
                 {inspectedPt && (
@@ -582,7 +636,11 @@ export function RightSidebar({
                     }}
                   >
                     <span style={{ color: 'var(--text-muted)' }}>
-                      Base {inspectedPt.basePower}/{inspectedPt.baseToughness}
+                      {inspectedInstance.basePowerOverride !== undefined ||
+                      inspectedInstance.baseToughnessOverride !== undefined
+                        ? 'Base Override'
+                        : 'Base'}{' '}
+                      {inspectedPt.basePower}/{inspectedPt.baseToughness}
                       {inspectedInstance.damageMarked > 0
                         ? ` · ${inspectedInstance.damageMarked} dmg`
                         : ''}
@@ -604,7 +662,7 @@ export function RightSidebar({
               </div>
 
               {/* Effective Keywords (Full accessible SVG badges from @/ui/vfx) */}
-              {inspectedKeywords.length > 0 && (
+              {!isHiddenFaceDown && inspectedKeywords.length > 0 && (
                 <KeywordBadgeStrip keywords={inspectedKeywords} />
               )}
 
@@ -617,14 +675,19 @@ export function RightSidebar({
                   color: 'var(--text-primary)',
                 }}
               >
-                {inspectedInstance.card.oracleText ? (
-                  <OracleTextView text={inspectedInstance.card.oracleText} />
+                {isHiddenFaceDown ? (
+                  <span style={{ color: 'var(--text-muted)' }}>
+                    Face-down 2/2 creature with no abilities.
+                  </span>
+                ) : face.oracleText ? (
+                  <OracleTextView text={face.oracleText} />
                 ) : (
                   <span style={{ color: 'var(--text-muted)' }}>No rules text.</span>
                 )}
               </div>
             </div>
-          )}
+            );
+          })()}
         </div>
       </div>
 

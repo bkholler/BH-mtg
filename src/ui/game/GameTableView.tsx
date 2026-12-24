@@ -13,6 +13,7 @@ import type {
 import './tabletop.css';
 import { useTableDisplayPrefs } from './displayPrefs';
 import type { CardDragPayload } from './dragTypes';
+import { CardContextMenu, type CardContextMenuState } from './CardContextMenu';
 import { HandAndZonesDock } from './HandAndZonesDock';
 import {
   inspectCastRequirements,
@@ -21,13 +22,16 @@ import {
   matchesBattlefieldTargetSpec,
   STEP_LABELS,
 } from './helpers';
+import { LibraryContextMenu, type LibraryContextMenuState } from './LibraryContextMenu';
+import { ManualPeekModal } from './ManualPeekModal';
+import { ManualTabletopToolbar } from './ManualTabletopToolbar';
 import { MulliganOverlay } from './MulliganOverlay';
 import { OpponentBoardModal } from './OpponentBoardModal';
 import { OpponentsStrip } from './OpponentsStrip';
 import { PendingChoiceModal } from './PendingChoiceModal';
 import { QuadTableLayout } from './QuadTableLayout';
 import { RightSidebar } from './RightSidebar';
-import { TabletopAssistDrawer } from './TabletopAssistDrawer';
+import { TabletopAssistDrawer, type AssistTab } from './TabletopAssistDrawer';
 import { TopControlBar } from './TopControlBar';
 import { VictoryOverlay } from './VictoryOverlay';
 import { YourBattlefield, type PendingCastDraft } from './YourBattlefield';
@@ -93,7 +97,59 @@ export function GameTableView({
   const [expandedOpponentId, setExpandedOpponentId] = useState<string | null>(null);
   const [fullBoardOpponentId, setFullBoardOpponentId] = useState<string | null>(null);
   const [assistOpen, setAssistOpen] = useState(false);
+  const [assistInitialTab, setAssistInitialTab] = useState<AssistTab | undefined>(undefined);
+  const [manualToolbarOpen, setManualToolbarOpen] = useState(false);
+  const [tokenDialogTrigger, setTokenDialogTrigger] = useState(0);
+  const [cardContextMenu, setCardContextMenu] = useState<CardContextMenuState | null>(null);
+  const [libraryContextMenu, setLibraryContextMenu] = useState<LibraryContextMenuState | null>(null);
+  const [dismissedPeekIds, setDismissedPeekIds] = useState<string[]>([]);
   const [minimizedManualChoice, setMinimizedManualChoice] = useState(false);
+
+  const isFullManual = gameState.settings.rulesMode === 'full_manual';
+  const showManualToolbar = isFullManual || manualToolbarOpen;
+
+  const handleCardContextMenu = useCallback((e: React.MouseEvent, instance: CardInstance) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setLibraryContextMenu(null);
+    setPinnedCardId(instance.instanceId);
+    setCardContextMenu({
+      instanceId: instance.instanceId,
+      x: e.clientX,
+      y: e.clientY,
+    });
+  }, []);
+
+  const handleLibraryContextMenu = useCallback((e: React.MouseEvent, targetPlayerId: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCardContextMenu(null);
+    setLibraryContextMenu({
+      targetPlayerId,
+      x: e.clientX,
+      y: e.clientY,
+    });
+  }, []);
+
+  const activeVisiblePeek = useMemo(() => {
+    const peeks = gameState.activePeeks ?? [];
+    for (let i = peeks.length - 1; i >= 0; i--) {
+      const p = peeks[i];
+      if (p.viewerPlayerId === myPlayerId) {
+        return p;
+      }
+      if (p.revealToAll && !dismissedPeekIds.includes(p.id)) {
+        return p;
+      }
+    }
+    return null;
+  }, [dismissedPeekIds, gameState.activePeeks, myPlayerId]);
+
+  const handleOpenCardMods = useCallback((instanceId: string) => {
+    setPinnedCardId(instanceId);
+    setAssistInitialTab('permanent');
+    setAssistOpen(true);
+  }, []);
   const [dismissedVictoryOverlay, setDismissedVictoryOverlay] = useState(false);
   const [zoneViewer, setZoneViewer] = useState<{
     playerId: string;
@@ -191,7 +247,11 @@ export function GameTableView({
       if (isFormControl) return;
 
       if (e.key === 'Escape') {
-        if (pendingCast) {
+        if (cardContextMenu) {
+          setCardContextMenu(null);
+        } else if (libraryContextMenu) {
+          setLibraryContextMenu(null);
+        } else if (pendingCast) {
           setPendingCast(null);
         } else if (fullBoardOpponentId) {
           setFullBoardOpponentId(null);
@@ -204,13 +264,97 @@ export function GameTableView({
         } else if (assistOpen) {
           setAssistOpen(false);
         }
-      } else if (
+        return;
+      }
+
+      // Cockatrice-style Full Manual Tabletop hotkeys (Ctrl+D/S/U/I/F/T/M/Enter)
+      if (isFullManual && gameState.status === 'playing' && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === 'd') {
+          e.preventDefault();
+          onDispatchAction({
+            type: 'MANUAL_DRAW',
+            playerId: myPlayerId,
+            targetPlayerId: myPlayerId,
+            count: 1,
+          });
+          return;
+        }
+        if (lower === 's') {
+          e.preventDefault();
+          onDispatchAction({
+            type: 'MANUAL_SHUFFLE_LIBRARY',
+            playerId: myPlayerId,
+            targetPlayerId: myPlayerId,
+          });
+          return;
+        }
+        if (lower === 'u') {
+          e.preventDefault();
+          onDispatchAction({
+            type: 'UNTAP_ALL',
+            playerId: myPlayerId,
+            targetPlayerId: myPlayerId,
+          });
+          return;
+        }
+        if (lower === 'i') {
+          e.preventDefault();
+          onDispatchAction({
+            type: 'MANUAL_ROLL_DIE',
+            playerId: myPlayerId,
+            sides: 20,
+            count: 1,
+          });
+          return;
+        }
+        if (lower === 'f') {
+          e.preventDefault();
+          onDispatchAction({
+            type: 'MANUAL_FLIP_COIN',
+            playerId: myPlayerId,
+            count: 1,
+          });
+          return;
+        }
+        if (lower === 't') {
+          e.preventDefault();
+          setManualToolbarOpen(true);
+          setTokenDialogTrigger((n) => n + 1);
+          return;
+        }
+        if (lower === 'm') {
+          e.preventDefault();
+          onDispatchAction({
+            type: 'MANUAL_PEEK_LIBRARY',
+            playerId: myPlayerId,
+            targetPlayerId: myPlayerId,
+            zone: 'library',
+            count: 3,
+            from: 'top',
+          });
+          return;
+        }
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          onDispatchAction({
+            type: 'MANUAL_PASS_TURN',
+            playerId: myPlayerId,
+            untapActiveBoard: true,
+          });
+          return;
+        }
+      }
+
+      if (
         e.key === ' ' &&
         gameState.status === 'playing' &&
         !gameState.pendingChoice &&
         !zoneViewer &&
         !fullBoardOpponentId &&
         !pendingCast &&
+        !cardContextMenu &&
+        !libraryContextMenu &&
         legalActions.canPassPriority
       ) {
         e.preventDefault();
@@ -222,11 +366,14 @@ export function GameTableView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     assistOpen,
+    cardContextMenu,
     expandedOpponentId,
     fullBoardOpponentId,
     gameState.pendingChoice,
     gameState.status,
+    isFullManual,
     legalActions.canPassPriority,
+    libraryContextMenu,
     myPlayerId,
     onDispatchAction,
     pendingCast,
@@ -317,6 +464,24 @@ export function GameTableView({
   const handleClickHandCard = useCallback(
     (instance: CardInstance) => {
       setPinnedCardId(instance.instanceId);
+      if (isFullManual) {
+        setClickNotice(null);
+        if (isLandType(instance.card.typeLine)) {
+          onDispatchAction({
+            type: 'PLAY_LAND',
+            playerId: myPlayerId,
+            instanceId: instance.instanceId,
+          });
+        } else {
+          onDispatchAction({
+            type: 'CAST_SPELL',
+            playerId: myPlayerId,
+            instanceId: instance.instanceId,
+            fromZone: 'hand',
+          });
+        }
+        return;
+      }
       if (playableLandSet.has(instance.instanceId)) {
         setClickNotice(null);
         onDispatchAction({
@@ -333,12 +498,22 @@ export function GameTableView({
       }
       setClickNotice(explainUnplayableCard(instance));
     },
-    [castableSpellSet, explainUnplayableCard, initiateCastSpell, myPlayerId, onDispatchAction, playableLandSet],
+    [castableSpellSet, explainUnplayableCard, initiateCastSpell, isFullManual, myPlayerId, onDispatchAction, playableLandSet],
   );
 
   const handleClickCastCommander = useCallback(
     (instance: CardInstance) => {
       setPinnedCardId(instance.instanceId);
+      if (isFullManual) {
+        setClickNotice(null);
+        onDispatchAction({
+          type: 'CAST_SPELL',
+          playerId: myPlayerId,
+          instanceId: instance.instanceId,
+          fromZone: 'command',
+        });
+        return;
+      }
       if (castableSpellSet.has(instance.instanceId)) {
         setClickNotice(null);
         initiateCastSpell(instance, 'command');
@@ -346,7 +521,7 @@ export function GameTableView({
       }
       setClickNotice(explainUnplayableCard(instance));
     },
-    [castableSpellSet, explainUnplayableCard, initiateCastSpell],
+    [castableSpellSet, explainUnplayableCard, initiateCastSpell, isFullManual, myPlayerId, onDispatchAction],
   );
 
   // Drag-and-drop cast/play handler from Hand or Command Zone onto the Battlefield (or directly onto a target!)
@@ -355,6 +530,29 @@ export function GameTableView({
       const inst = gameState.cards[payload.instanceId];
       if (!inst) return;
       setPinnedCardId(inst.instanceId);
+
+      if (isFullManual) {
+        setClickNotice(null);
+        const isInstantOrSorcery = /\b(instant|sorcery)\b/i.test(inst.card.typeLine);
+        if (isInstantOrSorcery) {
+          onDispatchAction({
+            type: 'CAST_SPELL',
+            playerId: myPlayerId,
+            instanceId: inst.instanceId,
+            fromZone: payload.source === 'command' ? 'command' : 'hand',
+            targets: directTarget ? [directTarget] : undefined,
+          });
+        } else {
+          onDispatchAction({
+            type: 'MANUAL_MOVE_CARD',
+            playerId: myPlayerId,
+            instanceId: inst.instanceId,
+            toZone: 'battlefield',
+            toOwnerId: myPlayerId,
+          });
+        }
+        return;
+      }
 
       if (payload.source === 'hand' && playableLandSet.has(inst.instanceId)) {
         setClickNotice(null);
@@ -397,6 +595,7 @@ export function GameTableView({
       explainUnplayableCard,
       gameState.cards,
       initiateCastSpell,
+      isFullManual,
       myPlayerId,
       onDispatchAction,
       playableLandSet,
@@ -645,10 +844,24 @@ export function GameTableView({
         onUpdatePrefs={updatePrefs}
         onApplyPreset={applyPreset}
         onResetPrefs={resetPrefs}
-        onToggleAssist={() => setAssistOpen((prev) => !prev)}
+        onToggleAssist={() => {
+          setAssistInitialTab(undefined);
+          setAssistOpen((prev) => !prev);
+        }}
         onDispatchAction={onDispatchAction}
         onExitGame={onExitGame}
       />
+
+      {/* 1.25 Full Manual Tabletop Toolbar (always visible in Full Manual mode; toggleable anytime in Auto mode) */}
+      {showManualToolbar && gameState.status === 'playing' && (
+        <ManualTabletopToolbar
+          gameState={gameState}
+          myPlayerId={myPlayerId}
+          tokenDialogTrigger={tokenDialogTrigger}
+          onDispatchAction={onDispatchAction}
+          onClose={() => setManualToolbarOpen(false)}
+        />
+      )}
 
       {/* 1.5 Sandbox Seat Switcher & Quick Controls Strip (Test Lab mode only) */}
       {sandboxMode && (
@@ -878,6 +1091,9 @@ export function GameTableView({
               onDropCardToCast={handleDropCardToCast}
               onInspectHover={handleInspectHover}
               onInspectPin={setPinnedCardId}
+              onOpenCardMods={handleOpenCardMods}
+              onCardContextMenu={handleCardContextMenu}
+              onLibraryContextMenu={handleLibraryContextMenu}
               onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
               onDispatchAction={onDispatchAction}
             />
@@ -931,6 +1147,9 @@ export function GameTableView({
                   onInspectFullBoard={setFullBoardOpponentId}
                   onInspectHover={handleInspectHover}
                   onInspectPin={setPinnedCardId}
+                  onOpenCardMods={handleOpenCardMods}
+                  onCardContextMenu={handleCardContextMenu}
+                  onLibraryContextMenu={handleLibraryContextMenu}
                   onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
                   onDispatchAction={onDispatchAction}
                 />
@@ -989,6 +1208,9 @@ export function GameTableView({
                   onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
                   onInspectHover={handleInspectHover}
                   onInspectPin={setPinnedCardId}
+                  onOpenCardMods={handleOpenCardMods}
+                  onCardContextMenu={handleCardContextMenu}
+                  onLibraryContextMenu={handleLibraryContextMenu}
                   onDispatchAction={onDispatchAction}
                 />
               )}
@@ -1027,6 +1249,8 @@ export function GameTableView({
             onCardDragChange={setActiveDrag}
             onInspectHover={handleInspectHover}
             onInspectPin={setPinnedCardId}
+            onCardContextMenu={handleCardContextMenu}
+            onLibraryContextMenu={handleLibraryContextMenu}
             onClickHandCard={handleClickHandCard}
             onClickCastCommander={handleClickCastCommander}
             onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
@@ -1089,6 +1313,11 @@ export function GameTableView({
           onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
           onInspectHover={handleInspectHover}
           onInspectPin={setPinnedCardId}
+          onOpenCardMods={(id) => {
+            setFullBoardOpponentId(null);
+            handleOpenCardMods(id);
+          }}
+          onCardContextMenu={handleCardContextMenu}
           onDispatchAction={onDispatchAction}
           onClose={() => setFullBoardOpponentId(null)}
         />
@@ -1104,8 +1333,46 @@ export function GameTableView({
           onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
           onInspectHover={handleInspectHover}
           onInspectPin={setPinnedCardId}
+          onCardContextMenu={handleCardContextMenu}
           onDispatchAction={onDispatchAction}
           onClose={() => setZoneViewer(null)}
+        />
+      )}
+
+      {cardContextMenu && (
+        <CardContextMenu
+          gameState={gameState}
+          menu={cardContextMenu}
+          myPlayerId={myPlayerId}
+          onClose={() => setCardContextMenu(null)}
+          onOpenCardMods={handleOpenCardMods}
+          onDispatchAction={onDispatchAction}
+        />
+      )}
+
+      {libraryContextMenu && (
+        <LibraryContextMenu
+          gameState={gameState}
+          menu={libraryContextMenu}
+          myPlayerId={myPlayerId}
+          onClose={() => setLibraryContextMenu(null)}
+          onDispatchAction={onDispatchAction}
+        />
+      )}
+
+      {activeVisiblePeek && (
+        <ManualPeekModal
+          gameState={gameState}
+          peek={activeVisiblePeek}
+          myPlayerId={myPlayerId}
+          onInspectHover={handleInspectHover}
+          onInspectPin={setPinnedCardId}
+          onDismissLocal={() =>
+            setDismissedPeekIds((prev) =>
+              prev.includes(activeVisiblePeek.id) ? prev : [...prev, activeVisiblePeek.id],
+            )
+          }
+          onDispatchAction={onDispatchAction}
         />
       )}
 
@@ -1115,7 +1382,10 @@ export function GameTableView({
         gameState={gameState}
         myPlayerId={myPlayerId}
         selectedCardId={pinnedCardId}
+        initialTab={assistInitialTab}
         sandboxMode={sandboxMode}
+        manualToolbarOpen={showManualToolbar}
+        onToggleManualToolbar={() => setManualToolbarOpen((prev) => !prev)}
         onDispatchAction={onDispatchAction}
       />
 
