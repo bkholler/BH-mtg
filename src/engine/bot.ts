@@ -12,6 +12,7 @@ import type {
   TargetRef,
 } from '@/types';
 import {
+  effectBelongsToActiveFace,
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasActiveLayerEffects,
@@ -54,6 +55,7 @@ import {
 } from './planeswalkers';
 import {
   applyAction,
+  checkActivationRestrictions,
   computeEffectiveSpellCost,
   getLegalActions,
   getLegalModalModeIndices,
@@ -353,6 +355,7 @@ function buildBotCombatContext(
   const attachedUnblockable = new Set<string>();
   const attachedProtTexts = new Map<string, string[]>();
   const untappedBlockersByPlayer = new Map<string, string[]>();
+  const botReadBatch = {};
 
   for (const id of state.zones.battlefield) {
     const c = state.cards[id];
@@ -398,9 +401,10 @@ function buildBotCombatContext(
     }
 
     if (!isActiveCreature(c, state.turnNumber)) continue;
+    if (chars && !chars.isCreature) continue;
 
-    const pt = blockCtx ? blockCtx.getPT(id) : getEffectivePowerToughness(state, id, boardLayerMap);
-    const kws = blockCtx ? blockCtx.getKeywords(id) : getEffectiveKeywords(state, id, boardLayerMap);
+    const pt = blockCtx ? blockCtx.getPT(id) : getEffectivePowerToughness(state, id, boardLayerMap, botReadBatch);
+    const kws = blockCtx ? blockCtx.getKeywords(id) : getEffectiveKeywords(state, id, boardLayerMap, botReadBatch);
     const rawPower = pt?.power ?? 0;
     const power = Math.max(0, rawPower);
     const toughness = pt?.toughness ?? 0;
@@ -766,7 +770,18 @@ function isCombatDefensiveInstant(card: CardData): boolean {
   );
 }
 
+function isTargetRedirectionSpell(card: CardInstance): boolean {
+  if (card.card.name.trim().toLowerCase() === 'deflecting swat') return true;
+  const compiled = compileCard(card.card);
+  return compiled.effects.some(
+    (e) =>
+      e.timing === 'spell_resolution' &&
+      e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'deflecting_swat')
+  );
+}
+
 function isCounterspell(card: CardInstance): boolean {
+  if (isTargetRedirectionSpell(card)) return false;
   const compiled = compileCard(card.card);
   const reqKind = getRequiredTargetKindForCard(card.card, compiled.effects);
   return (
@@ -1064,6 +1079,50 @@ function chooseTargetForBotSpell(
     reqKind === 'instant_spell' ||
     reqKind === 'sorcery_spell'
   ) {
+    if (isTargetRedirectionSpell(card)) {
+      if (difficulty === 'casual') return null;
+      // Target redirection (e.g. Deflecting Swat): ONLY cast on stack items that ACTUALLY have targets
+      // AND either harm the bot (targeting bot / bot's permanents / bot's stack items) OR beneficially target an opponent!
+      // NEVER waste Deflecting Swat on untargeted board wipes (Wrath of God) or permanents (Rhystic Study)!
+      let bestRef: TargetRef | null = null;
+      let bestScore = 0;
+      for (const ref of legalTargets) {
+        if (ref.type !== 'stack') continue;
+        const item = state.stack.find((s) => s.id === ref.stackItemId);
+        if (!item || item.targets.length === 0) continue;
+        const txt = `${item.abilityText ?? ''} ${item.card?.oracleText ?? ''}`.toLowerCase();
+        const isBeneficial =
+          /\b(?:draw|gain\s+\d+\s+life|gets?\s+\+|gains?\s+(?:hexproof|indestructible|flying|trample|double\s+strike|lifelink|haste)|put\s+.*\+1\/\+1\s+counter)\b/.test(
+            txt
+          ) && !/\b(?:destroy|exile|damage|lose\s+\d+\s+life|-\d+\/-\d+|counter\s+target)\b/.test(txt);
+
+        const targetsBot = item.targets.some((t) => t.type === 'player' && t.playerId === botId);
+        const targetsBotPerm = item.targets.some(
+          (t) => t.type === 'card' && state.cards[t.instanceId]?.controllerId === botId
+        );
+        const targetsBotStack = item.targets.some(
+          (t) => t.type === 'stack' && state.stack.find((si) => si.id === t.stackItemId)?.controllerId === botId
+        );
+        const targetsOpp = item.targets.some((t) => t.type === 'player' && t.playerId !== botId);
+        const targetsOppPerm = item.targets.some(
+          (t) => t.type === 'card' && state.cards[t.instanceId]?.controllerId !== botId
+        );
+
+        let score = 0;
+        if (item.controllerId !== botId && !isBeneficial && (targetsBot || targetsBotPerm || targetsBotStack)) {
+          score = 20 + (item.card?.cmc ?? 2) * 3;
+          if (targetsBotStack) score += 15;
+        } else if (item.controllerId !== botId && isBeneficial && (targetsOpp || targetsOppPerm)) {
+          score = 10 + (item.card?.cmc ?? 1) * 2;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestRef = ref;
+        }
+      }
+      return bestRef ? [bestRef] : null;
+    }
+
     if (difficulty === 'casual') return null;
 
     if (difficulty === 'competitive') {
@@ -1349,11 +1408,16 @@ function canBotPayActivatedEffect(
   sortedManaSources?: readonly ManaSourceInfo[]
 ): boolean {
   if (eff.timing !== 'activated') return false;
+  if (!effectBelongsToActiveFace(perm, eff, compileCard(perm.card).effects)) return false;
   if (eff.id.startsWith('ext_act:')) {
     const parts = eff.id.split(':');
     if (parts.length >= 3 && parts[1].length > 0) return false;
   }
   if (eff.id.startsWith('ext_loyalty:')) return false;
+
+  const isActive = state.players[state.activePlayerIndex]?.id === bot.id;
+  const isMainPhase = state.phase === 'precombat_main' || state.phase === 'postcombat_main';
+  if (checkActivationRestrictions(state, perm, eff, isActive, isMainPhase)) return false;
 
   if (eff.activationCost?.tap) {
     if (perm.tapped) return false;
@@ -3808,7 +3872,9 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
   if (state.stack.length > 0) {
     let mayHaveCounterspell = false;
     const isStackReactive = (c: CardInstance): boolean =>
-      isCounterspell(c) || c.card.name.trim().toLowerCase() === 'dualcaster mage';
+      isCounterspell(c) ||
+      isTargetRedirectionSpell(c) ||
+      c.card.name.trim().toLowerCase() === 'dualcaster mage';
     const handIds = state.zones.hands[botPlayerId] ?? [];
     for (let i = 0; i < handIds.length; i++) {
       const c = state.cards[handIds[i]];
@@ -3821,7 +3887,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       const cmdIds = state.zones.command[botPlayerId] ?? [];
       for (let i = 0; i < cmdIds.length; i++) {
         const c = state.cards[cmdIds[i]];
-        if (c && !isLand(c.card) && isCounterspell(c)) {
+        if (c && !isLand(c.card) && (isCounterspell(c) || isTargetRedirectionSpell(c))) {
           mayHaveCounterspell = true;
           break;
         }
@@ -3831,7 +3897,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       const topLibId = state.zones.libraries[botPlayerId]?.[0];
       if (topLibId) {
         const topCard = state.cards[topLibId];
-        if (topCard && !isLand(topCard.card) && isCounterspell(topCard)) {
+        if (topCard && !isLand(topCard.card) && (isCounterspell(topCard) || isTargetRedirectionSpell(topCard))) {
           mayHaveCounterspell = true;
         }
       }
@@ -3839,7 +3905,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     if (!mayHaveCounterspell) {
       for (let i = 0; i < state.zones.exile.length; i++) {
         const c = state.cards[state.zones.exile[i]];
-        if (c && !isLand(c.card) && isCounterspell(c)) {
+        if (c && !isLand(c.card) && (isCounterspell(c) || isTargetRedirectionSpell(c))) {
           mayHaveCounterspell = true;
           break;
         }
@@ -3849,7 +3915,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       const gyIds = state.zones.graveyards[botPlayerId] ?? [];
       for (let i = 0; i < gyIds.length; i++) {
         const c = state.cards[gyIds[i]];
-        if (c && !isLand(c.card) && isCounterspell(c)) {
+        if (c && !isLand(c.card) && (isCounterspell(c) || isTargetRedirectionSpell(c))) {
           mayHaveCounterspell = true;
           break;
         }
@@ -3873,6 +3939,11 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       );
       const isCounter = /\bcounter\s+target\b/.test(txt);
       if (isCounter) {
+        // Verify a copy of `s` can legally target `s` itself (e.g. NEVER flash Dualcaster Mage on Essence Scatter!)
+        if (/\btarget\s+creature\s+spell\b/.test(txt) && !isCreature(s.card)) return false;
+        if (/\btarget\s+sorcery\s+spell\b/.test(txt) && !isSorcery(s.card)) return false;
+        if (/\btarget\s+instant\s+spell\b/.test(txt) && !isInstant(s.card)) return false;
+        if (/\btarget\s+noncreature\s+spell\b/.test(txt) && isCreature(s.card)) return false;
         return s.controllerId !== botPlayerId && targetsBotSpell;
       }
       const isHostile =
@@ -3899,7 +3970,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
         }
         continue;
       }
-      if (!isCounterspell(card)) continue;
+      if (!isCounterspell(card) && !isTargetRedirectionSpell(card)) continue;
 
       const { cost } = computeEffectiveSpellCost(state, bot, card, boardLayerMap);
       let xValue: number | undefined;

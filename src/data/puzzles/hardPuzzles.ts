@@ -419,7 +419,7 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
     initialStep: 'precombat_main',
     hint: 'Sanguine Bond costs 5 mana—too expensive to pair with Exquisite Blood AND still cast a trigger spell. Use Vito, Thorn of the Dusk Rose ({2}{B}) instead!',
     explanation:
-      'Cast Dark Ritual (+{B}{B}{B}), tap Sol Ring and your Swamps, and cast Exquisite Blood ({4}{B}) plus Vito, Thorn of the Dusk Rose ({2}{B})—ignoring the 5-mana Sanguine Bond decoy. With one Mountain left, cast Lightning Bolt at your opponent for 3 damage: Exquisite Blood and Vito immediately lock into an infinite life-drain cascade until your opponent hits 0.',
+      'Cast Dark Ritual (+{B}{B}{B}), tap Sol Ring and your Swamps, and cast Exquisite Blood ({4}{B}) plus Vito, Thorn of the Dusk Rose ({2}{B})—ignoring the 5-mana Sanguine Bond decoy. With one Mountain left, cast Lightning Bolt at your opponent for 3 damage (9 → 6): Exquisite Blood heals you for 3, Vito drains for 3 (6 → 3), Exquisite Blood heals 3 again, and Vito drains the final 3 (3 → 0) for exact lethal.',
     player: {
       id: P1,
       name: 'Challenger',
@@ -458,19 +458,11 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_vito' },
       pass(), // resolve Vito
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_bolt', targets: [{ type: 'player', playerId: P2 }] },
-      pass(), // Bolt -> 6 -> EB
-      pass(), // EB -> Vito
-      pass(), // Vito -> 5 -> EB
-      pass(), // EB -> Vito
-      pass(), // Vito -> 4 -> EB
-      pass(), // EB -> Vito
-      pass(), // Vito -> 3 -> EB
-      pass(), // EB -> Vito
-      pass(), // Vito -> 2 -> EB
-      pass(), // EB -> Vito
-      pass(), // Vito -> 1 -> EB
-      pass(), // EB -> Vito
-      pass(), // Vito -> 0 -> lethal!
+      pass(), // Bolt -> 6 -> EB (+3)
+      pass(), // EB (+3) -> Vito (-3)
+      pass(), // Vito (-3) -> 3 -> EB (+3)
+      pass(), // EB (+3) -> Vito (-3)
+      pass(), // Vito (-3) -> 0 -> lethal!
     ],
     maxStepsHint: 5,
   },

@@ -370,14 +370,14 @@ function isDamageUnpreventable(
   for (const bfId of state.zones.battlefield) {
     const inst = state.cards[bfId];
     const c = computed[bfId];
-    if (!inst || !c || isPhasedOut(inst) || c.abilitiesRemoved) continue;
-    const lower = inst.card.name.trim().toLowerCase();
+    if (!inst || !c || inst.faceDown || isPhasedOut(inst) || c.abilitiesRemoved) continue;
+    const lower = (c.activeName !== undefined ? c.activeName : inst.card.name).trim().toLowerCase();
     if (lower === 'leyline of punishment') return true;
   }
   return false;
 }
 
-/** Return active battlefield permanents (not phased out, abilities not removed by Layer 4/6). */
+/** Return active battlefield permanents (not phased out, face-up, abilities not removed by Layer 4/6). */
 function getActiveBattlefieldPermanents(
   state: GameState,
   computed: Record<string, ComputedCardCharacteristics>
@@ -387,8 +387,10 @@ function getActiveBattlefieldPermanents(
   for (const bfId of state.zones.battlefield) {
     const inst = state.cards[bfId];
     const comp = computed[bfId];
-    if (!inst || !comp || isPhasedOut(inst) || comp.abilitiesRemoved) continue;
-    result.push({ inst, comp, lowerName: inst.card.name.trim().toLowerCase() });
+    if (!inst || !comp || inst.faceDown || isPhasedOut(inst) || comp.abilitiesRemoved) continue;
+    const lowerName = (comp.activeName !== undefined ? comp.activeName : inst.card.name).trim().toLowerCase();
+    if (!lowerName) continue;
+    result.push({ inst, comp, lowerName });
   }
   return result;
 }
@@ -431,6 +433,7 @@ const ZONE_REPLACEMENT_BF_NAMES = new Set([
   'leyline of the void',
   'dauthi voidwalker',
   'kalitas, traitor of ghet',
+  'vren, the relentless',
   'wheel of sun and moon',
 ]);
 
@@ -478,8 +481,12 @@ function battlefieldHasAnyNamed(state: GameState, names: ReadonlySet<string>): b
   const cards = state.cards;
   for (let i = 0; i < bf.length; i++) {
     const inst = cards[bf[i]];
-    if (!inst || isPhasedOut(inst)) continue;
-    if (names.has(inst.card.name.trim().toLowerCase())) return true;
+    if (!inst || inst.faceDown || isPhasedOut(inst)) continue;
+    const activeName =
+      inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]?.name
+        ? inst.card.cardFaces[inst.activeFaceIndex].name
+        : inst.card.name;
+    if (names.has(activeName.trim().toLowerCase())) return true;
   }
   return false;
 }
@@ -832,19 +839,22 @@ export function applyZoneChangeReplacements(
   }
 
   const cardLowerName = card.card.name.trim().toLowerCase();
-  const isSelfShuffler =
-    TRUE_SHUFFLE_REPLACEMENT_CARDS.has(cardLowerName) || ELDRAZI_GRAVEYARD_SHUFFLERS.has(cardLowerName);
+  const isTrueSelfShuffler = TRUE_SHUFFLE_REPLACEMENT_CARDS.has(cardLowerName);
+  const isSelfShuffler = isTrueSelfShuffler || ELDRAZI_GRAVEYARD_SHUFFLERS.has(cardLowerName);
+  const hasFinalityCounter = fromZone === 'battlefield' && (card.counters['finality'] ?? 0) > 0;
 
   // CR 122.1h: Finality counter — if a permanent with a finality counter on it would be put into a graveyard
   // from the battlefield, exile it instead (rule of the counter itself, so Humility does NOT remove it!).
-  if (fromZone === 'battlefield' && (card.counters['finality'] ?? 0) > 0 && !isSelfShuffler) {
+  // Eldrazi graveyard shufflers (Kozilek/Ulamog) are triggered abilities, NOT replacement effects, so finality
+  // counters ALWAYS replace them into exile; only active TRUE_SHUFFLE_REPLACEMENT_CARDS (e.g. Blightsteel) compete!
+  if (hasFinalityCounter && !isTrueSelfShuffler) {
     return {
       finalZone: 'exile',
       appliedSource: 'Finality counter',
     };
   }
 
-  if (!isSelfShuffler && !battlefieldHasAnyNamed(state, ZONE_REPLACEMENT_BF_NAMES)) {
+  if (!isSelfShuffler && !hasFinalityCounter && !battlefieldHasAnyNamed(state, ZONE_REPLACEMENT_BF_NAMES)) {
     return { finalZone: toZone };
   }
 
@@ -861,9 +871,9 @@ export function applyZoneChangeReplacements(
   // 1. True self-shuffle replacement cards (Blightsteel Colossus, Darksteel Colossus, Progenitus, etc.)
   //    On battlefield, Humility/Dress Down removes this ability before the move (CR 614.10a).
   //    From hand/library/stack, Humility does not apply so it ALWAYS replaces into library!
-  //    Under CR 616.1, if both Blightsteel and Rest in Peace apply, owner chooses Blightsteel -> library!
+  //    Under CR 616.1, if both Blightsteel and Rest in Peace / Finality counter apply, owner chooses Blightsteel -> library!
   const cardAbilitiesActive = !(fromZone === 'battlefield' && cardComp?.abilitiesRemoved);
-  if (cardAbilitiesActive && TRUE_SHUFFLE_REPLACEMENT_CARDS.has(cardLowerName)) {
+  if (cardAbilitiesActive && isTrueSelfShuffler) {
     return {
       finalZone: 'library',
       appliedSource: card.card.name,
@@ -875,6 +885,13 @@ export function applyZoneChangeReplacements(
   //    Check Kalitas first for dying opponent nontoken creatures (grants Zombie + exile),
   //    then Rest in Peace, Leyline of the Void, Dauthi Voidwalker, Wheel of Sun and Moon.
   const candidates: ZoneChangeReplacementResult[] = [];
+  if (hasFinalityCounter) {
+    // Humility-stripped true self-shuffler (e.g. Blightsteel under Humility) with a finality counter STILL exiles!
+    candidates.push({
+      finalZone: 'exile',
+      appliedSource: 'Finality counter',
+    });
+  }
 
   for (const { inst, lowerName } of activePerms) {
     // Rest in Peace: replaces BOTH cards AND tokens for ALL players from ANY zone!
@@ -927,6 +944,17 @@ export function applyZoneChangeReplacements(
               source: inst.card.name,
             },
           ],
+        });
+      }
+      continue;
+    }
+
+    // Vren, the Relentless: If a creature an OPPONENT CONTROLS would die, exile it instead (includes tokens!).
+    if (lowerName === 'vren, the relentless') {
+      if (isDying && cardIsCreature && card.controllerId !== inst.controllerId) {
+        candidates.push({
+          finalZone: 'exile',
+          appliedSource: inst.card.name,
         });
       }
       continue;

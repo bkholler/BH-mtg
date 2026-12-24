@@ -30,11 +30,11 @@ export interface V4TriggerSpec {
 }
 
 /**
- * Losslessly serialize a structured `CompiledEffectAction` for string combinators (`optional_do:`, `if_kicked:`, `modal:`)
- * so target scopes, amounts, card types, and flags are NEVER silently stripped down to bare `a.type`.
+ * Losslessly serialize a structured `CompiledEffectAction` for embedded string combinators (`optional_do:`, `if_kicked:`, `modal:`)
+ * so target scopes, amounts, card types, multi-color mana specs, and flags are NEVER silently stripped down to bare `a.type`.
  * Preserves bare `'draw'` ONLY for the exact default 1-card self draw for full backwards compatibility.
  */
-export function serializeActionForCombinator(a: CompiledEffectAction): string {
+export function serializeActionForEmbeddedExpr(a: CompiledEffectAction): string {
   switch (a.type) {
     case 'scripted_handler':
       return a.scriptId;
@@ -109,13 +109,18 @@ export function serializeActionForCombinator(a: CompiledEffectAction): string {
     case 'sacrifice':
       return `v4:sac:${a.target}:${a.cardType}:${a.count}`;
     case 'add_mana': {
-      const c = a.anyColor ? 'any' : (a.colors[0] ?? 'C');
-      return `v4:mana_add:${c}:${a.amount}`;
+      if (!a.anyColor && a.colors.length > 1 && a.amount === a.colors.length) {
+        return `v4:mana_add:${a.colors.join('')}`;
+      }
+      const col = a.anyColor ? 'any' : a.colors.join('') || 'C';
+      return `v4:mana_add:${col}:${a.amount}`;
     }
     default:
       return a.type;
   }
 }
+
+export const serializeActionForCombinator = serializeActionForEmbeddedExpr;
 
 // ============================================================================
 // Shared Normalization, Word-Number, Metric, Condition & Guardrail Helpers
@@ -2026,7 +2031,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     return { kind: `v4_event_${slugify(lower.replace(/^whenever\s+/, ''))}`, baseTrigger, actorScope, conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^whenever\s+one\s+or\s+more\s+[+-]\d+\/[+-]\d+\s+counters\s+are\s+put\s+on\s+.+$/i.test(lower)) {
-    return { kind: 'v4_counters_put', baseTrigger: 'counters_put', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
+    return { kind: 'v4_counters_put', baseTrigger: 'counters_put', actorScope: 'any', conditionSlug, abilityWord, rawHeader: working };
   }
   if (new RegExp(`^whenever\\s+(?:${selfPat}|a\\s+creature\\s+you\\s+control|a\\s+creature)\\s+becomes\\s+the\\s+target\\s+of\\s+a\\s+spell(?:\\s+or\\s+ability)?$`, 'i').test(working)) {
     return { kind: 'v4_targeted', baseTrigger: 'becomes_target', actorScope: /you\s+control/i.test(lower) ? 'you' : /a\s+creature\s+becomes/i.test(lower) ? 'any' : 'self', conditionSlug, abilityWord, rawHeader: working };
@@ -2793,7 +2798,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
       return [
         {
           type: 'scripted_handler',
-          scriptId: `optional_do:${slugify(pairedOpt[1])}->${inner.map(serializeActionForCombinator).join('+')}`,
+          scriptId: `optional_do:${slugify(pairedOpt[1])}->${inner.map(serializeActionForEmbeddedExpr).join('+')}`,
         },
       ];
     }
@@ -4028,7 +4033,7 @@ export function parseV4FullLine(
               actions: [
                 {
                   type: 'scripted_handler',
-                  scriptId: `optional_do:${slugify(reflexiveMatch[2])}->${innerActs.map(serializeActionForCombinator).join('+')}`,
+                  scriptId: `optional_do:${slugify(reflexiveMatch[2])}->${innerActs.map(serializeActionForEmbeddedExpr).join('+')}`,
                 },
               ],
               description: cleaned,

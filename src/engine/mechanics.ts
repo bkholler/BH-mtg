@@ -13,17 +13,23 @@ import {
   createTokenCardInstance,
   getEffectiveKeywords,
   getEffectivePowerToughness,
+  getSelectedModeClauses,
   hasActiveLayerEffects,
   hasFlash,
   hasKeyword,
+  isActiveCreature,
   isCreature,
   isInstant,
   isLand,
   isPlaneswalker,
+  parseModalChoices,
+  type ModalMode,
+  type ModalSpellSpec,
 } from './cardUtils';
+export { getSelectedModeClauses, parseModalChoices, type ModalMode, type ModalSpellSpec };
 import { compileCard } from './compiler';
 import { drawCardsForPlayer, fireTriggers } from './effects';
-import { evaluateContinuousEffects } from './layers';
+import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import {
   computeAutoTapPlan,
   createEmptyManaPool,
@@ -31,6 +37,7 @@ import {
   payManaCost,
 } from './mana';
 import { initPlaneswalkerCounters, LOYALTY_ACTIVATED_TURN_KEY } from './planeswalkers';
+import { applyLifeChangeReplacements } from './replacements';
 import { shuffleArray } from './rng';
 import {
   appendLog,
@@ -174,114 +181,8 @@ function executeTapPlan(
 }
 
 // ============================================================================
-// 1. Modal Spells (CR 700.2)
+// 1. Modal Spells (CR 700.2 — pure parsers shared via cardUtils.ts)
 // ============================================================================
-
-export interface ModalMode {
-  index: number;
-  text: string;
-}
-
-export interface ModalSpellSpec {
-  header: string;
-  minSelections: number;
-  maxSelections: number;
-  allowDuplicates: boolean;
-  modes: ModalMode[];
-}
-
-/**
- * Parse modal spell instructions ("Choose one —", "Choose two —", "Choose one or more —",
- * "Choose up to two —", "Choose one or both —", etc.) and bullet mode lines (`• ...`).
- *
- * When `cardTypeLine` is supplied (cast-time spell checks), ONLY Instant and Sorcery spells
- * are parsed as cast-time modal spells — triggered/activated abilities on Creatures, Artifacts,
- * Enchantments, Planeswalkers, or Lands (e.g. Hylda, Jin Sakai, Shambling Ghast, Umezawa's Jitte,
- * Black Market Connections) NEVER trigger false cast-time modal prompts.
- */
-export function parseModalChoices(oracleText: string, cardTypeLine?: string): ModalSpellSpec | null {
-  if (!oracleText || !oracleText.trim()) return null;
-
-  if (cardTypeLine !== undefined) {
-    const frontTypeLine = cardTypeLine.split(' // ')[0].toLowerCase();
-    if (!/\binstant\b|\bsorcery\b/.test(frontTypeLine)) {
-      return null;
-    }
-  }
-
-  const lines = oracleText.split(/\r?\n/);
-  const allowDuplicates = /you may choose the same mode more than once/i.test(oracleText);
-
-  const headerRegex =
-    /choose\s+(one or more|one or both|one or two|up to\s+(?:one|two|three|four|five|\d+)|one|two|three|four|five|\d+)(?:\s+that hasn't been chosen)?(?:\.\s*you may choose the same mode more than once\.?(?:\s*(?:—|\u2014|\u2013|--|-))?|\s*(?:—|\u2014|\u2013|--|-))/i;
-
-  let headerLineIndex = -1;
-  let headerMatch: RegExpMatchArray | null = null;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const m = line.match(headerRegex);
-    if (m) {
-      if (cardTypeLine !== undefined) {
-        const beforeChoose = line.slice(0, m.index ?? 0).trim();
-        // Skip activated abilities ("cost: Choose one —") and triggered abilities ("When/Whenever/At the beginning..., choose one —")
-        if (beforeChoose.includes(':') || /^(?:when|whenever|at\s+the\s+beginning)\b/i.test(beforeChoose)) {
-          continue;
-        }
-      }
-      headerLineIndex = i;
-      headerMatch = m;
-      break;
-    }
-  }
-
-  if (headerLineIndex === -1 || !headerMatch) return null;
-
-  const modes: ModalMode[] = [];
-  for (let i = headerLineIndex + 1; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (!trimmed) {
-      if (modes.length > 0) break;
-      continue;
-    }
-    const bulletMatch = trimmed.match(/^(?:\u2022|•|\*|-)\s+(.+)$/);
-    if (bulletMatch) {
-      modes.push({ index: modes.length, text: bulletMatch[1].trim() });
-    } else if (modes.length > 0) {
-      // Stop collecting once a non-bullet line appears after modes started.
-      break;
-    }
-  }
-
-  if (modes.length < 2) return null;
-
-  const phrase = headerMatch[1].trim().toLowerCase();
-  let minSelections = 1;
-  let maxSelections = 1;
-
-  if (phrase === 'one or more') {
-    minSelections = 1;
-    maxSelections = modes.length;
-  } else if (phrase === 'one or both' || phrase === 'one or two') {
-    minSelections = 1;
-    maxSelections = Math.min(2, modes.length);
-  } else if (phrase.startsWith('up to')) {
-    const n = parseWordOrInt(phrase.replace(/^up to\s+/, ''));
-    minSelections = 0;
-    maxSelections = Math.min(Math.max(1, n), modes.length);
-  } else {
-    const n = parseWordOrInt(phrase);
-    minSelections = Math.min(Math.max(1, n), modes.length);
-    maxSelections = allowDuplicates ? Math.max(1, n) : minSelections;
-  }
-
-  return {
-    header: headerMatch[0].trim(),
-    minSelections,
-    maxSelections,
-    allowDuplicates,
-    modes,
-  };
-}
 
 /**
  * Construct a clean `PendingChoice` (`kind: 'modal'`) for a modal spell or ability.
@@ -354,26 +255,6 @@ export function buildModalPendingChoice(params: {
   };
 }
 
-/**
- * Return the selected mode clauses for `chosenModes` in printed card order (CR 700.2 / 608.2c).
- * Deduplicates repeated indices unless the card explicitly allows choosing the same mode more than once.
- */
-export function getSelectedModeClauses(oracleText: string, chosenModes: number[]): string[] {
-  const spec = parseModalChoices(oracleText);
-  if (!spec || chosenModes.length === 0) return [];
-
-  const valid = chosenModes.filter(
-    (idx) => Number.isInteger(idx) && idx >= 0 && idx < spec.modes.length
-  );
-
-  const normalized = spec.allowDuplicates ? [...valid] : Array.from(new Set(valid));
-  // CR 700.2 / 608.2c: Modes are always carried out in the order printed on the card.
-  normalized.sort((a, b) => a - b);
-
-  const capped = normalized.slice(0, spec.maxSelections);
-  return capped.map((idx) => spec.modes[idx].text);
-}
-
 // ============================================================================
 // 2. Storm (CR 702.40)
 // ============================================================================
@@ -427,6 +308,7 @@ export function createStormCopies(
       id: `${originalStackItem.id}_storm_${copyNum}`,
       kind: 'spell',
       sourceInstanceId: `${originalStackItem.id}_storm_copy_${copyNum}`,
+      isCopy: true,
       controllerId: originalStackItem.controllerId,
       cardName: originalStackItem.cardName,
       card: originalStackItem.card,
@@ -468,10 +350,33 @@ export interface CascadeResult {
   events: string[];
 }
 
-export function hasCascade(card: CardData): boolean {
-  if (hasKeyword(card.keywords, 'cascade')) return true;
+/**
+ * Count the exact number of Cascade instances printed on `card` (CR 702.85b: multiple instances
+ * such as Maelstrom Wanderer's "Cascade, cascade" or Apex Devastator's 4x Cascade each trigger separately!).
+ */
+export function countCascadeInstances(card: CardData): number {
   const cleaned = stripReminderText(card.oracleText ?? '');
-  return /(?:^|\n)\s*cascade\b/i.test(cleaned);
+  let oracleCount = 0;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Only count standalone keyword lists (e.g. "Cascade", "Cascade, cascade", "Haste, cascade, cascade"),
+    // NOT prose granting cascade to other spells (e.g. Zhulodok / Imoti / Abaddon).
+    if (/\bhave\b|\bgains?\b|\bspells\b/i.test(line)) continue;
+    const tokens = line.split(/[,;]/).map((t) => t.trim().toLowerCase());
+    for (const tok of tokens) {
+      if (tok === 'cascade') oracleCount += 1;
+    }
+  }
+  let kwCount = 0;
+  for (const kw of card.keywords ?? []) {
+    if (kw.trim().toLowerCase() === 'cascade') kwCount += 1;
+  }
+  return Math.max(oracleCount, kwCount);
+}
+
+export function hasCascade(card: CardData): boolean {
+  return countCascadeInstances(card) > 0;
 }
 
 /**
@@ -1382,9 +1287,12 @@ export function resolveFight(
       if (aLifelink) {
         const ctrl = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
         if (ctrl) {
-          ctrl.life += totalSelfDmg;
-          recordTurnLifeChange(state, ctrl.id, totalSelfDmg);
-          fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id }, outEvents);
+          const lifeRep = applyLifeChangeReplacements(state, ctrl.id, totalSelfDmg);
+          if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
+            ctrl.life += lifeRep.finalDelta;
+            recordTurnLifeChange(state, ctrl.id, lifeRep.finalDelta);
+            fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id, xValue: lifeRep.finalDelta }, outEvents);
+          }
         }
       }
     }
@@ -1406,27 +1314,33 @@ export function resolveFight(
       }
     }
 
-    // Apply Lifelink simultaneously before SBAs
+    // Apply Lifelink simultaneously before SBAs (honoring CR 614 life-change replacements like Erebos / Sulfuric Vortex!)
     if (dmgA > 0 && aLifelink) {
       const ctrlA = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
       if (ctrlA) {
-        ctrlA.life += dmgA;
-        recordTurnLifeChange(state, ctrlA.id, dmgA);
-        const llMsg = `${ctrlA.name} gains ${dmgA} life from ${a.card.name}'s Lifelink.`;
-        outEvents.push(llMsg);
-        appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlA.id, cardName: a.card.name });
-        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlA.id }, outEvents);
+        const lifeRep = applyLifeChangeReplacements(state, ctrlA.id, dmgA);
+        if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
+          ctrlA.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, ctrlA.id, lifeRep.finalDelta);
+          const llMsg = `${ctrlA.name} gains ${lifeRep.finalDelta} life from ${a.card.name}'s Lifelink.`;
+          outEvents.push(llMsg);
+          appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlA.id, cardName: a.card.name });
+          fireTriggers(state, 'gain_life', { actorPlayerId: ctrlA.id, xValue: lifeRep.finalDelta }, outEvents);
+        }
       }
     }
     if (dmgB > 0 && bLifelink) {
       const ctrlB = state.players.find((p) => p.id === b.controllerId && !p.eliminated);
       if (ctrlB) {
-        ctrlB.life += dmgB;
-        recordTurnLifeChange(state, ctrlB.id, dmgB);
-        const llMsg = `${ctrlB.name} gains ${dmgB} life from ${b.card.name}'s Lifelink.`;
-        outEvents.push(llMsg);
-        appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlB.id, cardName: b.card.name });
-        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlB.id }, outEvents);
+        const lifeRep = applyLifeChangeReplacements(state, ctrlB.id, dmgB);
+        if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
+          ctrlB.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, ctrlB.id, lifeRep.finalDelta);
+          const llMsg = `${ctrlB.name} gains ${lifeRep.finalDelta} life from ${b.card.name}'s Lifelink.`;
+          outEvents.push(llMsg);
+          appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlB.id, cardName: b.card.name });
+          fireTriggers(state, 'gain_life', { actorPlayerId: ctrlB.id, xValue: lifeRep.finalDelta }, outEvents);
+        }
       }
     }
 
@@ -2194,9 +2108,16 @@ export function activateStandardTokenAbility(
     inst.tapped = true;
     sacrificeToken();
 
-    player.life += 3;
-    recordTurnLifeChange(state, player.id, 3);
-    const msg = `${player.name} pays {2} and sacrifices ${inst.card.name} to gain 3 life (life: ${player.life}).`;
+    const lifeRep = applyLifeChangeReplacements(state, player.id, 3);
+    const gained = !lifeRep.blocked && lifeRep.finalDelta > 0 ? lifeRep.finalDelta : 0;
+    if (gained > 0) {
+      player.life += gained;
+      recordTurnLifeChange(state, player.id, gained);
+    }
+    const msg =
+      gained > 0
+        ? `${player.name} pays {2} and sacrifices ${inst.card.name} to gain ${gained} life (life: ${player.life}).`
+        : `${player.name} pays {2} and sacrifices ${inst.card.name}, but life gain is prevented.`;
     events.push(msg);
     appendLog(state, 'ability', msg, {
       actorPlayerId: playerId,
@@ -2204,9 +2125,11 @@ export function activateStandardTokenAbility(
       instanceId,
     });
 
-    fireTriggers(state, 'gain_life', { actorPlayerId: playerId }, events);
+    if (gained > 0) {
+      fireTriggers(state, 'gain_life', { actorPlayerId: playerId, xValue: gained }, events);
+    }
     runStateBasedActions(state, events);
-    return { ok: true, tokenKind: 'food', lifeGained: 3, events };
+    return { ok: true, tokenKind: 'food', lifeGained: gained, events };
   }
 
   // --- BLOOD: {1}, {T}, Discard a card, Sacrifice: Draw 1 card (CR 111.10g) ---
@@ -2325,7 +2248,14 @@ export function goadCreature(
   const outEvents = events ?? [];
   const card = state.cards[instanceId];
   const goader = state.players.find((p) => p.id === goadedByPlayerId);
-  if (!card || card.zone !== 'battlefield' || isPhasedOut(card) || !isCreature(card.card) || !goader) {
+  if (!card || card.zone !== 'battlefield' || isPhasedOut(card) || !goader) {
+    return { goaded: false, alreadyGoadedByPlayer: false, events: outEvents };
+  }
+  const layerChars = hasActiveLayerEffects(state, instanceId)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true, includeInstanceIds: [instanceId] })[instanceId]
+    : undefined;
+  const isCreatureNow = layerChars ? layerChars.isCreature : isActiveCreature(card, state.turnNumber);
+  if (!isCreatureNow) {
     return { goaded: false, alreadyGoadedByPlayer: false, events: outEvents };
   }
 
@@ -2370,7 +2300,11 @@ export function clearExpiredGoadsForPlayer(state: GameState, goaderPlayerId: str
  * - If ALL alive opponents have goaded it (e.g. 1v1 game), it MUST still attack an opponent
  *   (satisfying the "attacks if able" requirement).
  */
-export function getGoadConstraints(state: GameState, instanceId: string): GoadConstraints {
+export function getGoadConstraints(
+  state: GameState,
+  instanceId: string,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): GoadConstraints {
   const empty: GoadConstraints = {
     isGoaded: false,
     mustAttack: false,
@@ -2381,7 +2315,7 @@ export function getGoadConstraints(state: GameState, instanceId: string): GoadCo
   };
 
   const inst = state.cards[instanceId];
-  if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst) || !isCreature(inst.card)) {
+  if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) {
     return empty;
   }
 
@@ -2391,11 +2325,28 @@ export function getGoadConstraints(state: GameState, instanceId: string): GoadCo
     return empty;
   }
 
+  // CR 701.38b / 508.1d: A goaded permanent that transformed/flipped into a non-creature
+  // (e.g. Rune-Tail, Kitsune Ascendant -> Rune-Tail's Essence) or lost Creature type in Layer 4
+  // (e.g. Song of the Dryads / Imprisoned in the Moon) is NOT a creature and cannot be forced to attack.
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state, instanceId)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const layerChar = layerMap?.[instanceId];
+  const isCurrentlyCreature = layerChar
+    ? layerChar.isCreature && isActiveCreature(inst, state.turnNumber)
+    : isActiveCreature(inst, state.turnNumber);
+  if (!isCurrentlyCreature) {
+    return empty;
+  }
+
   const aliveOpponents = state.players
     .filter((p) => p.id !== inst.controllerId && !p.eliminated)
     .map((p) => p.id);
 
-  const kws = getEffectiveKeywords(state, instanceId);
+  const kws = getEffectiveKeywords(state, instanceId, layerMap);
   const ableToAttack =
     aliveOpponents.length > 0 &&
     !inst.tapped &&
@@ -2435,12 +2386,20 @@ export function validateGoadAttackDeclarations(
   }>
 ): { ok: boolean; error?: string } {
   const declByAttacker = new Map(declarations.map((d) => [d.attackerId, d]));
+  let layerMap: Record<string, ComputedCardCharacteristics> | null | undefined;
 
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || inst.controllerId !== attackingPlayerId) continue;
+    if (!inst.notes || !inst.notes.includes('__goaded_by:')) continue;
 
-    const goad = getGoadConstraints(state, id);
+    if (layerMap === undefined) {
+      layerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+    }
+
+    const goad = getGoadConstraints(state, id, layerMap);
     if (!goad.mustAttack) continue;
 
     const decl = declByAttacker.get(id);
