@@ -38,6 +38,7 @@ import {
   canTargetPermanent,
   getInternalTagValue,
   moveCardToZone,
+  recordTurnLifeChange,
   removePermanentFromCombat,
   setInternalTag,
   shufflePlayerLibrary,
@@ -1048,7 +1049,10 @@ export function executeExtendedScriptedHandler(
       const victim = state.players.find((p) => p.id === prevCtrl && !p.eliminated);
       if (victim) {
         const lifeRep = applyLifeChangeReplacements(state, victim.id, 4);
-        if (!lifeRep.blocked) victim.life += lifeRep.finalDelta;
+        if (!lifeRep.blocked) {
+          victim.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, victim.id, lifeRep.finalDelta);
+        }
       }
     } else if (bonus === 'manifest' || bonus === 'manifest_top') {
       const lib = state.zones.libraries[prevCtrl] ?? [];
@@ -1253,7 +1257,10 @@ export function executeExtendedScriptedHandler(
     } else if (kind === 'toxic_deluge') {
       const x = Math.max(1, stackItem.xValue ?? 3);
       const lifeRep = applyLifeChangeReplacements(state, controllerId, -x);
-      if (!lifeRep.blocked && lifeRep.finalDelta !== 0) controller.life += lifeRep.finalDelta;
+      if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+        controller.life += lifeRep.finalDelta;
+        recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+      }
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && isCreature(c.card)) {
@@ -1278,12 +1285,14 @@ export function executeExtendedScriptedHandler(
         const rep = applyLifeChangeReplacements(state, opp.id, -n);
         if (!rep.blocked && rep.finalDelta !== 0) {
           opp.life += rep.finalDelta;
+          recordTurnLifeChange(state, opp.id, rep.finalDelta);
           totalDrained += Math.abs(rep.finalDelta);
         }
       }
       const gainRep = applyLifeChangeReplacements(state, controllerId, totalDrained);
       if (!gainRep.blocked && gainRep.finalDelta > 0) {
         controller.life += gainRep.finalDelta;
+        recordTurnLifeChange(state, controllerId, gainRep.finalDelta);
         cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
       }
       events.push(`Gray Merchant of Asphodel drains ${n} life from each opponent (gained ${totalDrained}).`);
@@ -1411,7 +1420,10 @@ export function executeExtendedScriptedHandler(
       });
       if (scriptId === 'reanimate_lose_life' && target) {
         const lifeRep = applyLifeChangeReplacements(state, controllerId, -target.card.cmc);
-        if (!lifeRep.blocked && lifeRep.finalDelta !== 0) controller.life += lifeRep.finalDelta;
+        if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+          controller.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+        }
       } else if (scriptId === 'animate_dead_etb' && target) {
         const src = state.cards[stackItem.sourceInstanceId];
         if (src) src.attachedTo = target.instanceId;
@@ -1482,7 +1494,10 @@ export function executeExtendedScriptedHandler(
       const rep = applyDamageReplacements(state, stackItem.sourceInstanceId, { kind: 'player', id: controllerId }, 2, false);
       if (!rep.prevented && rep.finalAmount > 0) {
         const lifeRep = applyLifeChangeReplacements(state, controllerId, -rep.finalAmount);
-        if (!lifeRep.blocked) controller.life += lifeRep.finalDelta;
+        if (!lifeRep.blocked) {
+          controller.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+        }
       }
     } else if (kind === 'temple_false_god') {
       if (countMetric(state, controllerId, 'own_lands') >= 5) controller.manaPool.C += 2;
@@ -1903,7 +1918,10 @@ export function executeExtendedScriptedHandler(
       if (count > 0) cb.drawCards(state, controllerId, count, events);
       if (ferocious > 0) {
         const lifeRep = applyLifeChangeReplacements(state, controllerId, ferocious * 4);
-        if (!lifeRep.blocked) controller.life += lifeRep.finalDelta;
+        if (!lifeRep.blocked) {
+          controller.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+        }
       }
     } else if (mode === 'garruks_uprising_etb') {
       const hasFour = state.zones.battlefield.some((id) => {
@@ -1962,7 +1980,10 @@ export function executeExtendedScriptedHandler(
     const burdens = src?.counters['burden'] ?? 0;
     if (burdens > 0) {
       const rep = applyLifeChangeReplacements(state, controllerId, -burdens);
-      if (!rep.blocked) controller.life += rep.finalDelta;
+      if (!rep.blocked) {
+        controller.life += rep.finalDelta;
+        recordTurnLifeChange(state, controllerId, rep.finalDelta);
+      }
     }
     return true;
   }
@@ -1972,7 +1993,10 @@ export function executeExtendedScriptedHandler(
     spawnTokens(state, controllerId, { count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }, events, cb);
     cb.drawCards(state, controllerId, 1, events);
     const rep = applyLifeChangeReplacements(state, controllerId, -3);
-    if (!rep.blocked) controller.life += rep.finalDelta;
+    if (!rep.blocked) {
+      controller.life += rep.finalDelta;
+      recordTurnLifeChange(state, controllerId, rep.finalDelta);
+    }
     return true;
   }
 
@@ -1996,7 +2020,10 @@ export function executeExtendedScriptedHandler(
       const dmg = applyDamageReplacements(state, stackItem.sourceInstanceId, { kind: 'player', id: opp.id }, 1, false);
       if (!dmg.prevented && dmg.finalAmount > 0) {
         const lifeRep = applyLifeChangeReplacements(state, opp.id, -dmg.finalAmount);
-        if (!lifeRep.blocked) opp.life += lifeRep.finalDelta;
+        if (!lifeRep.blocked) {
+          opp.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
+        }
       }
     }
     const existingArmy = state.zones.battlefield
@@ -2135,6 +2162,7 @@ export function executeExtendedScriptedHandler(
     const lifeRep = applyLifeChangeReplacements(state, targetPlayer.id, -2);
     if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
       targetPlayer.life += lifeRep.finalDelta;
+      recordTurnLifeChange(state, targetPlayer.id, lifeRep.finalDelta);
     }
     events.push(`${targetPlayer.name} draws 2 cards and loses 2 life (Sign in Blood).`);
     return true;
@@ -2164,7 +2192,10 @@ export function executeExtendedScriptedHandler(
     const lifeLoss = colors.size;
     if (lifeLoss > 0) {
       const rep = applyLifeChangeReplacements(state, controllerId, -lifeLoss);
-      if (!rep.blocked) controller.life += rep.finalDelta;
+      if (!rep.blocked) {
+        controller.life += rep.finalDelta;
+        recordTurnLifeChange(state, controllerId, rep.finalDelta);
+      }
     }
     cb.drawCards(state, controllerId, 1, events);
     return true;
@@ -2436,6 +2467,7 @@ export function executeExtendedScriptedHandler(
               const lifeRep = applyLifeChangeReplacements(state, opp.id, -dmgRep.finalAmount);
               if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
                 opp.life += lifeRep.finalDelta;
+                recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
               }
               totalDealt += dmgRep.finalAmount;
             }
@@ -2445,6 +2477,7 @@ export function executeExtendedScriptedHandler(
           const gainRep = applyLifeChangeReplacements(state, controllerId, totalDealt);
           if (!gainRep.blocked && gainRep.finalDelta > 0) {
             controller.life += gainRep.finalDelta;
+            recordTurnLifeChange(state, controllerId, gainRep.finalDelta);
             cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
           }
         }
@@ -2648,7 +2681,10 @@ export function executeExtendedScriptedHandler(
       const opp = findTargetPlayer(state, stackItem.targets, controllerId, true);
       if (opp && opp.id !== controllerId) {
         const rep = applyLifeChangeReplacements(state, opp.id, -5);
-        if (!rep.blocked) opp.life += rep.finalDelta;
+        if (!rep.blocked) {
+          opp.life += rep.finalDelta;
+          recordTurnLifeChange(state, opp.id, rep.finalDelta);
+        }
       }
     }
     return true;
@@ -2686,12 +2722,16 @@ export function executeExtendedScriptedHandler(
       for (const opp of state.players) {
         if (opp.id !== controllerId && !opp.eliminated) {
           const rep = applyLifeChangeReplacements(state, opp.id, -10);
-          if (!rep.blocked) opp.life += rep.finalDelta;
+          if (!rep.blocked) {
+            opp.life += rep.finalDelta;
+            recordTurnLifeChange(state, opp.id, rep.finalDelta);
+          }
         }
       }
       const gain = applyLifeChangeReplacements(state, controllerId, 10);
       if (!gain.blocked && gain.finalDelta > 0) {
         controller.life += gain.finalDelta;
+        recordTurnLifeChange(state, controllerId, gain.finalDelta);
         cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
       }
     } else if (slug === 'bolas_citadel_drain') {
@@ -2719,7 +2759,10 @@ export function executeExtendedScriptedHandler(
       for (const opp of state.players) {
         if (opp.id !== controllerId && !opp.eliminated) {
           const rep = applyLifeChangeReplacements(state, opp.id, -10);
-          if (!rep.blocked) opp.life += rep.finalDelta;
+          if (!rep.blocked) {
+            opp.life += rep.finalDelta;
+            recordTurnLifeChange(state, opp.id, rep.finalDelta);
+          }
         }
       }
     } else if (slug === 'yuriko_flip') {
@@ -2731,7 +2774,10 @@ export function executeExtendedScriptedHandler(
         for (const opp of state.players) {
           if (opp.id !== controllerId && !opp.eliminated && mv > 0) {
             const rep = applyLifeChangeReplacements(state, opp.id, -mv);
-            if (!rep.blocked) opp.life += rep.finalDelta;
+            if (!rep.blocked) {
+              opp.life += rep.finalDelta;
+              recordTurnLifeChange(state, opp.id, rep.finalDelta);
+            }
           }
         }
       }

@@ -24,6 +24,10 @@ export interface TableDisplayPrefs {
   autoYieldWhenTappedOut: boolean;
   /** Persistent phase stops applied across matches (e.g., { 'opp:end_step': true, 'my:upkeep': true }). */
   defaultPhaseStops: Partial<Record<PhaseStopKey, boolean>>;
+  /** Opt-in MTG Arena-style manual ordering when 2+ simultaneous triggered abilities enter the stack. */
+  manualTriggerOrdering: boolean;
+  /** Opt-in MTG Arena-style manual combat damage assignment when an attacker is blocked by 2+ creatures. */
+  manualCombatDamageAssignment: boolean;
 }
 
 export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
@@ -36,6 +40,8 @@ export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
   autoSkipEmptyUpkeepDraw: true,
   autoYieldWhenTappedOut: false,
   defaultPhaseStops: {},
+  manualTriggerOrdering: false,
+  manualCombatDamageAssignment: false,
 };
 
 /** Derives which of the 3 named HUD presets is currently active (or null for flat 2D focus). */
@@ -96,6 +102,14 @@ function readStoredPrefs(): TableDisplayPrefs {
           ? parsed.autoYieldWhenTappedOut
           : false,
       defaultPhaseStops: sanitizeStoredPhaseStops(parsed.defaultPhaseStops),
+      manualTriggerOrdering:
+        typeof parsed.manualTriggerOrdering === 'boolean'
+          ? parsed.manualTriggerOrdering
+          : false,
+      manualCombatDamageAssignment:
+        typeof parsed.manualCombatDamageAssignment === 'boolean'
+          ? parsed.manualCombatDamageAssignment
+          : false,
     };
   } catch {
     return DEFAULT_DISPLAY_PREFS;

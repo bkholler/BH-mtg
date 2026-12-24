@@ -595,6 +595,33 @@ describe('Priority & Phase-Flow Pure Engine (priorityFlow.ts)', () => {
     expect(evaluatePriorityAutoYield(withChoice, 'p1', eotFlow).shouldPass).toBe(false);
     expect(evaluatePriorityAutoYield(withChoice, 'p1', eotFlow).reason).toBe('pending_choice');
 
+    // 2b. pendingTriggerOrder and pendingDamageAssignment (Pack B) override active yield
+    const withTriggerOrder = {
+      ...state,
+      pendingTriggerOrder: {
+        id: 'pto-1',
+        controllerId: 'p1',
+        items: [makeTriggerStackItem('tr-1', 'p1', 'Soul Warden'), makeTriggerStackItem('tr-2', 'p1', 'Essence Warden')],
+        remainingQueue: [],
+      },
+    };
+    const trigOrderRes = evaluatePriorityAutoYield(withTriggerOrder, 'p1', eotFlow);
+    expect(trigOrderRes.shouldPass).toBe(false);
+    expect(trigOrderRes.reason).toBe('pending_trigger_order');
+
+    const withDamageAssign = {
+      ...state,
+      pendingDamageAssignment: {
+        id: 'pda-1',
+        playerId: 'p1',
+        isFirstStrikeStep: false,
+        attackers: [],
+      },
+    };
+    const dmgAssignRes = evaluatePriorityAutoYield(withDamageAssign, 'p1', eotFlow);
+    expect(dmgAssignRes.shouldPass).toBe(false);
+    expect(dmgAssignRes.reason).toBe('pending_damage_assignment');
+
     // 3. Goaded creature that mustAttack in declare_attackers overrides active yield
     let goadState = advanceToStep(state, 'declare_attackers', 1);
     goadState = mustApply(goadState, {

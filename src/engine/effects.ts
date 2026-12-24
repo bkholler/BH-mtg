@@ -62,6 +62,7 @@ import {
   getInternalTagValue,
   isLegalAuraHost,
   moveCardToZone,
+  recordTurnLifeChange,
   registerZoneTriggerHooks,
   removeInternalTag,
   removePermanentFromCombat,
@@ -2849,6 +2850,7 @@ function executeScriptedHandler(
         const lifeRep = applyLifeChangeReplacements(state, targetController.id, gain);
         if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
           targetController.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, targetController.id, lifeRep.finalDelta);
           incrementPlayerTurnCounter(state, targetController.id, 'life_gained_t', lifeRep.finalDelta);
           const msg = `Swords to Plowshares exiles ${target.card.name}; ${targetController.name} gains ${lifeRep.finalDelta} life.`;
           events.push(msg);
@@ -3181,6 +3183,7 @@ function executeScriptedHandler(
             const lifeRep = applyLifeChangeReplacements(state, opp.id, -dmgRep.finalAmount);
             if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
               opp.life += lifeRep.finalDelta;
+              recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
               if (lifeRep.finalDelta < 0) {
                 fireTriggers(
                   state,
@@ -3543,6 +3546,7 @@ function executeAction(
         const rep = applyLifeChangeReplacements(state, p.id, act.amount);
         if (!rep.blocked && rep.finalDelta > 0) {
           p.life += rep.finalDelta;
+          recordTurnLifeChange(state, p.id, rep.finalDelta);
           incrementPlayerTurnCounter(state, p.id, 'life_gained_t', rep.finalDelta);
           events.push(`${p.name} gains ${rep.finalDelta} life (now ${p.life}).`);
           fireTriggers(state, 'gain_life', { actorPlayerId: p.id }, events);
@@ -3565,6 +3569,7 @@ function executeAction(
           const rep = applyLifeChangeReplacements(state, opp.id, -act.amount);
           if (!rep.blocked && rep.finalDelta !== 0) {
             opp.life += rep.finalDelta;
+            recordTurnLifeChange(state, opp.id, rep.finalDelta);
             events.push(`${opp.name} loses ${Math.abs(rep.finalDelta)} life (now ${opp.life}).`);
             if (rep.finalDelta < 0) {
               fireTriggers(
@@ -3610,6 +3615,7 @@ function executeAction(
         const rep = applyLifeChangeReplacements(state, p.id, -act.amount);
         if (!rep.blocked && rep.finalDelta !== 0) {
           p.life += rep.finalDelta;
+          recordTurnLifeChange(state, p.id, rep.finalDelta);
           events.push(`${p.name} loses ${Math.abs(rep.finalDelta)} life (now ${p.life}).`);
           if (rep.finalDelta < 0) {
             fireTriggers(
@@ -3659,6 +3665,7 @@ function executeAction(
         const lifeRep = applyLifeChangeReplacements(state, p.id, -rep.finalAmount);
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
           p.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, p.id, lifeRep.finalDelta);
           if (lifeRep.finalDelta < 0) {
             fireTriggers(
               state,
@@ -3765,6 +3772,7 @@ function executeAction(
         const lifeRep = applyLifeChangeReplacements(state, controller.id, totalDealt);
         if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
           controller.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, controller.id, lifeRep.finalDelta);
           incrementPlayerTurnCounter(state, controller.id, 'life_gained_t', lifeRep.finalDelta);
           events.push(`${controller.name} gains ${lifeRep.finalDelta} life from Lifelink.`);
           fireTriggers(state, 'gain_life', { actorPlayerId: controller.id }, events);

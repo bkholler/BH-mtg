@@ -751,9 +751,15 @@ export function evaluatePriorityAutoYield(
     flow,
   );
 
-  // Mandatory Safety Breaker 2: Pending choice belongs to this player
+  // Mandatory Safety Breaker 2: Pending interactive prompt (choice, simultaneous trigger ordering, or multi-blocker combat damage)
   if (state.pendingChoice && state.pendingChoice.playerId === playerId) {
     return { shouldPass: false, nextFlow: reconciledFlow, reason: 'pending_choice' };
+  }
+  if (state.pendingTriggerOrder) {
+    return { shouldPass: false, nextFlow: reconciledFlow, reason: 'pending_trigger_order' };
+  }
+  if (state.pendingDamageAssignment) {
+    return { shouldPass: false, nextFlow: reconciledFlow, reason: 'pending_damage_assignment' };
   }
 
   // Mandatory Safety Breaker 3: Hold Full Control overrides all auto-yields

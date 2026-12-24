@@ -37,6 +37,8 @@ import {
   getInternalTagValue,
   hasInternalTag,
   moveCardToZone,
+  recordTurnLifeChange,
+  recordTurnSpellCast,
   removeInternalTag,
   removePermanentFromCombat,
   runStateBasedActions,
@@ -161,6 +163,7 @@ function executeTapPlan(
     }
     if (tap.painDamage && tap.painDamage > 0) {
       player.life -= tap.painDamage;
+      recordTurnLifeChange(state, player.id, -tap.painDamage);
       events.push(`${src.card.name} deals ${tap.painDamage} damage to ${player.name}.`);
     }
   }
@@ -550,7 +553,7 @@ export function resolveCascade(
       state.passedPriorityPlayerIds = [];
 
       // Casting via Cascade counts as casting a spell (e.g. for Storm and cast triggers).
-      player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+      recordTurnSpellCast(state, player.id);
       player.cardsCastThisGame[hitCard.card.name] =
         (player.cardsCastThisGame[hitCard.card.name] ?? 0) + 1;
 
@@ -1100,6 +1103,7 @@ export function castWithFlashback(
 
   if (fb.lifeCost) {
     player.life -= fb.lifeCost;
+    recordTurnLifeChange(state, player.id, -fb.lifeCost);
   }
 
   moveCardToZone(state, instanceId, 'stack', { events });
@@ -1123,7 +1127,7 @@ export function castWithFlashback(
 
   state.stack.push(stackItem);
   state.passedPriorityPlayerIds = [];
-  player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+  recordTurnSpellCast(state, player.id);
   player.cardsCastThisGame[card.card.name] =
     (player.cardsCastThisGame[card.card.name] ?? 0) + 1;
 
@@ -1378,6 +1382,7 @@ export function resolveFight(
         const ctrl = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
         if (ctrl) {
           ctrl.life += totalSelfDmg;
+          recordTurnLifeChange(state, ctrl.id, totalSelfDmg);
           fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id }, outEvents);
         }
       }
@@ -1405,6 +1410,7 @@ export function resolveFight(
       const ctrlA = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
       if (ctrlA) {
         ctrlA.life += dmgA;
+        recordTurnLifeChange(state, ctrlA.id, dmgA);
         const llMsg = `${ctrlA.name} gains ${dmgA} life from ${a.card.name}'s Lifelink.`;
         outEvents.push(llMsg);
         appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlA.id, cardName: a.card.name });
@@ -1415,6 +1421,7 @@ export function resolveFight(
       const ctrlB = state.players.find((p) => p.id === b.controllerId && !p.eliminated);
       if (ctrlB) {
         ctrlB.life += dmgB;
+        recordTurnLifeChange(state, ctrlB.id, dmgB);
         const llMsg = `${ctrlB.name} gains ${dmgB} life from ${b.card.name}'s Lifelink.`;
         outEvents.push(llMsg);
         appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlB.id, cardName: b.card.name });
@@ -2185,6 +2192,7 @@ export function activateStandardTokenAbility(
     sacrificeToken();
 
     player.life += 3;
+    recordTurnLifeChange(state, player.id, 3);
     const msg = `${player.name} pays {2} and sacrifices ${inst.card.name} to gain 3 life (life: ${player.life}).`;
     events.push(msg);
     appendLog(state, 'ability', msg, {

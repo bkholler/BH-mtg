@@ -785,4 +785,92 @@ describe('Priority & Phase-Flow QoL UI Integration', () => {
     );
     expect(screen.queryByTestId('active-yield-pill')).not.toBeInTheDocument();
   });
+
+  it('Pack B Integration: pauses auto-yield, baseline auto-pass, and F4/F6/Shift+Enter hotkeys while pendingTriggerOrder or pendingDamageAssignment is active', () => {
+    vi.useFakeTimers();
+    const dispatch = vi.fn<(a: GameAction) => void>();
+    const withPendingTrigger = buildState({
+      players: buildState().players.map((p) => (p.id === 'p1' ? { ...p, autoPass: true } : p)),
+      pendingTriggerOrder: {
+        id: 'pto-ui-1',
+        controllerId: 'p1',
+        items: [
+          {
+            id: 'trig-a',
+            kind: 'triggered_ability',
+            sourceInstanceId: 'src-a',
+            controllerId: 'p1',
+            cardName: 'Soul Warden',
+            abilityText: 'Gain 1 life.',
+            targets: [],
+            automationTier: 'scripted',
+            createdAtTurn: 3,
+          },
+          {
+            id: 'trig-b',
+            kind: 'triggered_ability',
+            sourceInstanceId: 'src-b',
+            controllerId: 'p1',
+            cardName: 'Essence Warden',
+            abilityText: 'Gain 1 life.',
+            targets: [],
+            automationTier: 'scripted',
+            createdAtTurn: 3,
+          },
+        ],
+        remainingQueue: [],
+      },
+    });
+
+    const { rerender } = render(
+      <GameTableView
+        room={buildRoom()}
+        gameState={withPendingTrigger}
+        myPlayerId="p1"
+        isHost
+        enableBaselineAutoPass
+        onDispatchAction={dispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // Hotkeys F4 / F6 / Shift+Enter must be suppressed while TriggerOrderModal is pending
+    fireEvent.keyDown(window, { key: 'F6' });
+    fireEvent.keyDown(window, { key: 'F4' });
+    fireEvent.keyDown(window, { key: 'Enter', shiftKey: true });
+    expect(screen.queryByTestId('active-yield-pill')).not.toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(dispatch.mock.calls.filter(([a]) => a.type === 'PASS_PRIORITY')).toHaveLength(0);
+
+    // Same check for pendingDamageAssignment
+    const withPendingDamage = buildState({
+      players: buildState().players.map((p) => (p.id === 'p1' ? { ...p, autoPass: true } : p)),
+      pendingDamageAssignment: {
+        id: 'pda-ui-1',
+        playerId: 'p1',
+        isFirstStrikeStep: false,
+        attackers: [],
+      },
+    });
+    rerender(
+      <GameTableView
+        room={buildRoom()}
+        gameState={withPendingDamage}
+        myPlayerId="p1"
+        isHost
+        enableBaselineAutoPass
+        onDispatchAction={dispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    fireEvent.keyDown(window, { key: 'F6' });
+    expect(screen.queryByTestId('active-yield-pill')).not.toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(dispatch.mock.calls.filter(([a]) => a.type === 'PASS_PRIORITY')).toHaveLength(0);
+  });
 });

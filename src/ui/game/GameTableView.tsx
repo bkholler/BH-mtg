@@ -59,6 +59,7 @@ import './tabletop.css';
 import { useTableDisplayPrefs } from './displayPrefs';
 import type { CardDragPayload } from './dragTypes';
 import { CardContextMenu, type CardContextMenuState } from './CardContextMenu';
+import { CombatDamageAssignModal } from './CombatDamageAssignModal';
 import { HandAndZonesDock } from './HandAndZonesDock';
 import {
   inspectCastRequirements,
@@ -79,6 +80,7 @@ import { QuadTableLayout } from './QuadTableLayout';
 import { RightSidebar, type MobileSidebarTab } from './RightSidebar';
 import { TabletopAssistDrawer, type AssistTab } from './TabletopAssistDrawer';
 import { TopControlBar } from './TopControlBar';
+import { TriggerOrderModal } from './TriggerOrderModal';
 import { VictoryOverlay } from './VictoryOverlay';
 import { YourBattlefield, type PendingCastDraft } from './YourBattlefield';
 import { ZoneViewerModal } from './ZoneViewerModal';
@@ -603,6 +605,8 @@ export function GameTableView({
     } else if (
       enableBaselineAutoPass &&
       !gameState.pendingChoice &&
+      !gameState.pendingTriggerOrder &&
+      !gameState.pendingDamageAssignment &&
       !hasActivePhaseStop(gameState, myPlayerId, nextFlow.phaseStops)
     ) {
       const myPlayer = gameState.players.find((p) => p.id === myPlayerId);
@@ -703,6 +707,43 @@ export function GameTableView({
     setMinimizedManualChoice(false);
   }, [gameState.pendingChoice?.id]);
 
+  const syncedPlayerPrefsGameIdRef = useRef<string | null>(null);
+  const prevPrefsSyncSeqRef = useRef<number>(gameState.actionSequence);
+  useEffect(() => {
+    // Reset sync guard on Sandbox Reset Scenario / Undo rollback so preferences re-sync cleanly
+    if (gameState.actionSequence < prevPrefsSyncSeqRef.current) {
+      syncedPlayerPrefsGameIdRef.current = null;
+    }
+    prevPrefsSyncSeqRef.current = gameState.actionSequence;
+
+    if (gameState.status !== 'playing') return;
+    const syncKey = `${gameState.gameId}:${myPlayerId}`;
+    if (syncedPlayerPrefsGameIdRef.current === syncKey) return;
+    syncedPlayerPrefsGameIdRef.current = syncKey;
+    const me = gameState.players.find((p) => p.id === myPlayerId);
+    if (!me || me.isBot) return;
+    if (
+      Boolean(me.manualTriggerOrdering) !== prefs.manualTriggerOrdering ||
+      Boolean(me.manualCombatDamageAssignment) !== prefs.manualCombatDamageAssignment
+    ) {
+      onDispatchAction({
+        type: 'SET_PLAYER_PREFERENCES',
+        playerId: myPlayerId,
+        manualTriggerOrdering: prefs.manualTriggerOrdering,
+        manualCombatDamageAssignment: prefs.manualCombatDamageAssignment,
+      });
+    }
+  }, [
+    gameState.actionSequence,
+    gameState.gameId,
+    gameState.players,
+    gameState.status,
+    myPlayerId,
+    onDispatchAction,
+    prefs.manualCombatDamageAssignment,
+    prefs.manualTriggerOrdering,
+  ]);
+
   useEffect(() => {
     if (!pendingCast) return;
     const inst = gameState.cards[pendingCast.instanceId];
@@ -756,6 +797,8 @@ export function GameTableView({
         !isFullManual &&
         gameState.status === 'playing' &&
         !gameState.pendingChoice &&
+        !gameState.pendingTriggerOrder &&
+        !gameState.pendingDamageAssignment &&
         !activeVisiblePeek &&
         mobileSidebarTab === null &&
         !zoneViewer &&
@@ -866,6 +909,8 @@ export function GameTableView({
         e.key === ' ' &&
         gameState.status === 'playing' &&
         !gameState.pendingChoice &&
+        !gameState.pendingTriggerOrder &&
+        !gameState.pendingDamageAssignment &&
         !zoneViewer &&
         !fullBoardOpponentId &&
         !pendingCast &&
@@ -915,6 +960,8 @@ export function GameTableView({
     expandedOpponentId,
     fullBoardOpponentId,
     gameState.pendingChoice,
+    gameState.pendingDamageAssignment,
+    gameState.pendingTriggerOrder,
     gameState.status,
     handleCancelYield,
     handleStartYieldMode,
@@ -973,6 +1020,12 @@ export function GameTableView({
 
   const explainUnplayableCard = useCallback(
     (instance: CardInstance): string => {
+      if (gameState.pendingTriggerOrder) {
+        return 'Finish ordering simultaneous triggers before playing cards.';
+      }
+      if (gameState.pendingDamageAssignment) {
+        return 'Finish assigning combat damage before playing cards.';
+      }
       if (gameState.pendingChoice) {
         return 'Resolve the active prompt before playing cards.';
       }
@@ -1006,6 +1059,8 @@ export function GameTableView({
     [
       activePlayer?.id,
       gameState.pendingChoice,
+      gameState.pendingDamageAssignment,
+      gameState.pendingTriggerOrder,
       gameState.players,
       gameState.priorityPlayerIndex,
       gameState.stack.length,
@@ -2372,6 +2427,29 @@ export function GameTableView({
         />
       )}
 
+      {gameState.pendingTriggerOrder &&
+        !gameState.pendingChoice &&
+        gameState.status === 'playing' && (
+          <TriggerOrderModal
+            gameState={gameState}
+            pending={gameState.pendingTriggerOrder}
+            myPlayerId={myPlayerId}
+            onDispatchAction={onDispatchAction}
+          />
+        )}
+
+      {gameState.pendingDamageAssignment &&
+        !gameState.pendingChoice &&
+        !gameState.pendingTriggerOrder &&
+        gameState.status === 'playing' && (
+          <CombatDamageAssignModal
+            gameState={gameState}
+            pending={gameState.pendingDamageAssignment}
+            myPlayerId={myPlayerId}
+            onDispatchAction={onDispatchAction}
+          />
+        )}
+
       {fullBoardOpponentId && (
         <OpponentBoardModal
           gameState={gameState}
@@ -2475,7 +2553,13 @@ export function GameTableView({
 
       <TutorialOverlay
         controller={tutorial}
-        suppressPrompt={Boolean(puzzleSession) || gameState.status !== 'playing' || Boolean(gameState.pendingChoice)}
+        suppressPrompt={
+          Boolean(puzzleSession) ||
+          gameState.status !== 'playing' ||
+          Boolean(gameState.pendingChoice) ||
+          Boolean(gameState.pendingTriggerOrder) ||
+          Boolean(gameState.pendingDamageAssignment)
+        }
       />
     </div>
   );

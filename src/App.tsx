@@ -93,6 +93,14 @@ function needsBotStep(state: GameState): boolean {
     const chooser = state.players.find((p) => p.id === state.pendingChoice?.playerId);
     return Boolean(chooser?.isBot && !chooser.eliminated);
   }
+  if (state.pendingTriggerOrder) {
+    const ctrl = state.players.find((p) => p.id === state.pendingTriggerOrder?.controllerId);
+    return Boolean(ctrl?.isBot && !ctrl.eliminated);
+  }
+  if (state.pendingDamageAssignment) {
+    const ctrl = state.players.find((p) => p.id === state.pendingDamageAssignment?.playerId);
+    return Boolean(ctrl?.isBot && !ctrl.eliminated);
+  }
   const priorityPlayer = state.players[state.priorityPlayerIndex];
   if (priorityPlayer?.isBot && !priorityPlayer.eliminated) {
     return true;
@@ -701,6 +709,7 @@ function AuthenticatedApp({
     return mergePrivateView(activeRoom.publicState, privateView);
   }, [activeRoom, isHost, hostFullState, privateView]);
 
+  // Unified auto-yield & baseline auto-pass (including pendingTriggerOrder / pendingDamageAssignment guards) lives inside GameTableView.tsx.
   // Auto-clear engine action error after 4 seconds
   useEffect(() => {
     if (!actionError) return;

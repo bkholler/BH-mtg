@@ -43,6 +43,7 @@ import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
 import { COMBAT_SUBSTEP_SHORT, PHASE_RAIL, STEP_LABELS } from './helpers';
 import type { MobileSidebarTab } from './RightSidebar';
 import { TableSettingsPopover } from './TableSettingsPopover';
+import { TurnTrackerPill } from './TurnTrackerPill';
 
 const PHASE_RAIL_FLOW_META: Record<
   string,
@@ -295,7 +296,7 @@ export function TopControlBar({
       className="relative z-30 flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-1.5 lg:gap-2 px-2 py-1 lg:px-3 lg:py-1.5 min-h-[44px] border-b shrink-0 mtg-chrome-bar"
     >
       {/* Left: Room Title, Turn #, Active Player & Priority */}
-      <div className="order-1 lg:order-1 flex items-center gap-1.5 lg:gap-2 min-w-0 shrink">
+      <div className="order-1 lg:order-1 flex flex-wrap sm:flex-nowrap items-center gap-1.5 lg:gap-2 min-w-0 shrink">
         <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
           <span
             className="hidden sm:inline text-xs font-semibold tracking-tight truncate max-w-[128px]"
@@ -413,6 +414,11 @@ export function TopControlBar({
               {hasPriority ? 'You' : priorityPlayer?.name ?? '—'}
             </span>
           </div>
+        )}
+
+        {/* Live Turn-Tracker Pill (Storm, Creatures Died, Life +/-, Lands) */}
+        {isPlaying && (
+          <TurnTrackerPill gameState={gameState} myPlayerId={myPlayerId} />
         )}
       </div>
 
@@ -1051,6 +1057,9 @@ export function TopControlBar({
             onUpdatePrefs={onUpdatePrefs}
             onApplyPreset={onApplyPreset}
             onResetPrefs={onResetPrefs}
+            gameState={gameState}
+            myPlayerId={myPlayerId}
+            onDispatchAction={onDispatchAction}
             variant="topbar"
           />
         </div>

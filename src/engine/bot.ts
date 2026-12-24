@@ -3175,7 +3175,34 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
 
   const difficulty = getDifficulty(bot);
 
-  // 1. Resolve PendingChoice if targeted at this bot
+  // 1. Resolve PendingChoice if targeted at this bot (blocks other prompts per CR precedence)
+  if (state.pendingChoice) {
+    if (state.pendingChoice.playerId !== botPlayerId) return null;
+  }
+
+  // 1b. Resolve bot-owned PendingTriggerOrder immediately via APNAP auto-order
+  if (!state.pendingChoice && state.pendingTriggerOrder) {
+    if (state.pendingTriggerOrder.controllerId !== botPlayerId) return null;
+    return {
+      type: 'ORDER_TRIGGERS',
+      playerId: botPlayerId,
+      orderedItemIds: state.pendingTriggerOrder.items.map((item) => item.id),
+      autoOrder: true,
+    };
+  }
+
+  // 1c. Resolve bot-owned PendingDamageAssignment immediately via engine defaults
+  if (!state.pendingChoice && state.pendingDamageAssignment) {
+    if (state.pendingDamageAssignment.playerId !== botPlayerId) return null;
+    return {
+      type: 'ASSIGN_COMBAT_DAMAGE',
+      playerId: botPlayerId,
+      assignments: [],
+      useDefault: true,
+    };
+  }
+
+  // 1d. Resolve PendingChoice details for this bot
   if (state.pendingChoice && state.pendingChoice.playerId === botPlayerId) {
     const choice = state.pendingChoice;
     const boardLayerMap = hasActiveLayerEffects(state)
@@ -4057,6 +4084,20 @@ export function runBotLoop(
       if (targetPlayer && targetPlayer.isBot && !targetPlayer.eliminated) {
         actingBotId = targetPlayer.id;
       }
+    } else if (current.pendingTriggerOrder) {
+      const targetPlayer = current.players.find(
+        (p) => p.id === current.pendingTriggerOrder!.controllerId
+      );
+      if (targetPlayer && targetPlayer.isBot && !targetPlayer.eliminated) {
+        actingBotId = targetPlayer.id;
+      }
+    } else if (current.pendingDamageAssignment) {
+      const targetPlayer = current.players.find(
+        (p) => p.id === current.pendingDamageAssignment!.playerId
+      );
+      if (targetPlayer && targetPlayer.isBot && !targetPlayer.eliminated) {
+        actingBotId = targetPlayer.id;
+      }
     } else if (current.status === 'mulligan') {
       const undecidedBot = current.players.find(
         (p) => p.isBot && !p.hasKeptHand && !p.eliminated
@@ -4075,7 +4116,13 @@ export function runBotLoop(
     if (!action) break;
 
     let result = applyAction(current, action);
-    if (!result.ok && current.status === 'playing' && !current.pendingChoice) {
+    if (
+      !result.ok &&
+      current.status === 'playing' &&
+      !current.pendingChoice &&
+      !current.pendingTriggerOrder &&
+      !current.pendingDamageAssignment
+    ) {
       result = applyAction(current, { type: 'PASS_PRIORITY', playerId: actingBotId });
     }
     if (!result.ok) break;
