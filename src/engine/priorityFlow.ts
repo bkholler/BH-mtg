@@ -460,7 +460,7 @@ function hasUsableFreeOrUnmodeledActivatedAbility(
         // Check {T} availability
         if (/\{t\}/i.test(costPart) && !canTapPermanentNow(state, inst)) continue;
         // Check mana pip requirements in cost
-        const requiresMana = /\{\d+\}|\{[WUBRGC]\}|\{[WUBRGC]\/[WUBRGC]\}|\{2\/[WUBRGC]\}|\{X\}/i.test(
+        const requiresMana = /\{[1-9]\d*\}|\{[WUBRGC]\}|\{[WUBRGC]\/[WUBRGC]\}|\{2\/[WUBRGC]\}|\{X\}/i.test(
           costPart,
         );
         if (requiresMana && !canTapAnyMana && !hasFloatingMana) continue;
@@ -924,7 +924,7 @@ export function getAutoTapPreviewForCard(
   if (!plan && cardInst.zone === 'exile') {
     const exilePerm = getExilePlayPermission(state, player, cardInst);
     if (exilePerm.anyMana) {
-      const anyColorCost = { ...parseManaCost(''), generic: getReducedTotalManaCost(cost) };
+      const anyColorCost = { ...parseManaCost(''), generic: getReducedTotalManaCost(cost), xCount: cost.xCount };
       plan = computeAutoTapPlan(state, playerId, anyColorCost, additionalGeneric, safeX);
     }
   }

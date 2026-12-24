@@ -293,7 +293,10 @@ describe('Priority & Phase-Flow QoL UI Integration', () => {
 
     // Open Yield dropdown -> choose Yield Until My Turn (F6)
     fireEvent.click(screen.getByTestId('yield-menu-trigger'));
-    expect(screen.getByRole('menu', { name: /Priority Yield Options/i })).toBeInTheDocument();
+    const yieldMenu = screen.getByRole('menu', { name: /Priority Yield Options/i });
+    expect(yieldMenu).toBeInTheDocument();
+    expect(yieldMenu.className).toContain('lg:left-0');
+    expect(yieldMenu.className).toContain('sm:right-3');
     fireEvent.click(screen.getByRole('menuitem', { name: /Yield Until My Turn/i }));
     expect(screen.getByTestId('active-yield-pill')).toHaveTextContent(/Yielding → My Turn/i);
 
@@ -730,7 +733,10 @@ describe('Priority & Phase-Flow QoL UI Integration', () => {
     expect(pill).toHaveAttribute('aria-label', 'Cancel Yielding → My Turn');
 
     fireEvent.click(screen.getByTestId('yield-menu-trigger'));
-    expect(screen.getByRole('menu', { name: /Priority Yield Options/i })).toBeInTheDocument();
+    const yieldMenu = screen.getByRole('menu', { name: /Priority Yield Options/i });
+    expect(yieldMenu).toBeInTheDocument();
+    expect(yieldMenu.className).toContain('lg:left-0');
+    expect(yieldMenu.className).toContain('sm:right-3');
 
     // First Escape closes menu ONLY
     fireEvent.keyDown(window, { key: 'Escape' });

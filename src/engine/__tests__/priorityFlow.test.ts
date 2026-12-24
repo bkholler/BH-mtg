@@ -1109,6 +1109,27 @@ describe('Priority & Phase-Flow Pure Engine (priorityFlow.ts)', () => {
     });
     expect(evaluatePriorityAutoYield(withSacOutlet, 'p1', f8Flow).shouldPass).toBe(false);
 
+    // 4b. Controlled permanent with `{0}: ...` instant-speed uncompiled ability -> F8 STOPS!
+    const zeroCostPerm = makeCard({
+      name: 'Nomads en-Kor',
+      manaCost: '{W}',
+      cmc: 1,
+      typeLine: 'Creature — Kor Nomad Soldier',
+      oracleText: '{0}: The next 1 damage that would be dealt to Nomads en-Kor this turn is dealt to target creature you control instead.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+      power: '1',
+      toughness: '1',
+    });
+    const withZeroCost = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: zeroCostPerm,
+      zone: 'battlefield',
+    });
+    expect(evaluatePriorityAutoYield(withZeroCost, 'p1', f8Flow).shouldPass).toBe(false);
+
     // 5. Mode 6 (yieldedTriggerNames) MUST NOT auto-pass a manual-assist triggered ability!
     const trigFlow = addYieldedTriggerName(createDefaultPriorityFlowState(), 'Warp Trigger');
     const manualTrigState = {

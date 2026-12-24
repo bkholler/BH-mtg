@@ -844,12 +844,12 @@ export function TopControlBar({
                     <div
                       aria-hidden="true"
                       onClick={() => setYieldMenuOpen(false)}
-                      className="fixed inset-0 z-40 bg-black/45 sm:hidden"
+                      className="fixed inset-0 z-40 bg-black/45 lg:hidden"
                     />
                     <div
                       role="menu"
                       aria-label="Priority Yield Options"
-                      className="fixed left-2 right-2 bottom-2 sm:left-0 sm:right-auto sm:bottom-auto sm:absolute lg:left-auto lg:right-0 sm:top-full sm:mt-1.5 w-auto sm:w-[252px] max-w-[calc(100vw-1rem)] max-h-[80dvh] sm:max-h-[calc(100dvh-4.5rem)] overflow-y-auto rounded-[var(--radius-lg)] sm:rounded-[var(--radius-md)] border p-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-1.5 shadow-2xl space-y-1 z-50 mtg-popover-panel"
+                      className="fixed left-2 right-2 bottom-2 w-auto sm:left-auto sm:right-3 sm:bottom-3 sm:w-[264px] lg:absolute lg:left-0 lg:right-auto lg:bottom-auto lg:top-full lg:mt-1.5 lg:w-[252px] max-w-[calc(100vw-1rem)] max-h-[80dvh] lg:max-h-[calc(100dvh-4.5rem)] overflow-y-auto rounded-[var(--radius-lg)] lg:rounded-[var(--radius-md)] border p-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] lg:pb-1.5 shadow-2xl space-y-1 z-50 mtg-popover-panel"
                       style={{
                         backgroundColor: 'var(--mtg-popover-bg, var(--bg-surface))',
                         borderColor: 'var(--border-strong)',
