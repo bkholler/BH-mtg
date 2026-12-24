@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react';
-import { BarChart3, FlaskConical, Layers, LogOut, Play, Shield, Swords, Terminal } from 'lucide-react';
+import { BarChart3, FlaskConical, HelpCircle, Layers, LogOut, Play, Shield, Swords, Terminal } from 'lucide-react';
 import type { GameRoom, UserProfile } from '@/types';
 import { useTableDisplayPrefs } from '@/ui/game/displayPrefs';
 import { TableSettingsPopover } from '@/ui/game/TableSettingsPopover';
+import { TutorialOverlay, useTutorial } from '@/ui/tutorial';
 
 export type AppTab = 'lobby' | 'decks' | 'sandbox' | 'stats';
 
@@ -35,6 +36,7 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const { prefs, updatePrefs, applyPreset, resetPrefs } = useTableDisplayPrefs();
+  const tutorial = useTutorial('shell');
 
   return (
     <div
@@ -83,6 +85,7 @@ export function AppShell({
                   <button
                     key={item.id}
                     type="button"
+                    data-tutorial-target={`nav-${item.id}`}
                     onClick={() => onSelectTab(item.id)}
                     aria-current={isActive ? 'page' : undefined}
                     className="px-3 py-1.5 text-sm font-medium flex items-center gap-2 transition-colors cursor-pointer border"
@@ -200,6 +203,24 @@ export function AppShell({
 
             <button
               type="button"
+              data-tutorial-target="shell-guide-btn"
+              onClick={() => tutorial.openTour('shell')}
+              aria-label="Open Website Guide"
+              title="Interactive Website & Controls Guide"
+              className="px-2.5 py-1.5 text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer hover:brightness-110"
+              style={{
+                backgroundColor: tutorial.isOpen ? 'rgba(59, 130, 246, 0.16)' : 'var(--bg-canvas)',
+                borderColor: tutorial.isOpen ? 'var(--accent-primary)' : 'var(--border-subtle)',
+                color: tutorial.isOpen ? 'var(--accent-hover)' : 'var(--text-secondary)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Guide</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => void onSignOut()}
               aria-label="Sign out"
               title="Sign out"
@@ -219,6 +240,8 @@ export function AppShell({
       </header>
 
       <main className="flex-1 w-full max-w-[1600px] mx-auto px-4 py-5">{children}</main>
+
+      <TutorialOverlay controller={tutorial} />
     </div>
   );
 }

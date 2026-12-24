@@ -385,4 +385,34 @@ describe('Auto Mode Phase Flow & Smart Stopping Rules', () => {
       message: 'Bob rejoined the game.',
     });
   });
+
+  it('never auto-passes or auto-skips empty steps in full_manual rulesMode while still allowing SYSTEM_PLAYER_PRESENCE', () => {
+    const deck = buildDeck('ManualFlowDeck');
+    const manualGame = keepAllHands(
+      createGame({
+        gameId: 'g-manual-flow',
+        roomId: 'room-manual-flow',
+        rngSeed: 99,
+        settings: { rulesMode: 'full_manual' },
+        players: [
+          { id: 'p1', uid: 'u1', name: 'Alice', isBot: false, deck },
+          { id: 'p2', uid: 'u2', name: 'Bob', isBot: false, deck },
+        ],
+      })
+    );
+    const withAuto = mustApply(manualGame, { type: 'TOGGLE_AUTO_PASS', playerId: 'p1', enabled: true });
+    expect(withAuto.step).toBe('upkeep');
+    expect(shouldAutoSkipEmptyBeginningStep(withAuto, 'p1')).toBe(false);
+    expect(shouldAutoPassPriority(withAuto, 'p1', { skipEmptyUpkeepDraw: true })).toBe(false);
+
+    const presence = applyAction(withAuto, {
+      type: 'SYSTEM_PLAYER_PRESENCE',
+      playerId: 'p1',
+      targetPlayerId: 'p2',
+      playerName: 'Bob',
+      status: 'left',
+    });
+    expect(presence.ok).toBe(true);
+    expect(presence.state.log[presence.state.log.length - 1]?.message).toBe('Bob left the game.');
+  });
 });

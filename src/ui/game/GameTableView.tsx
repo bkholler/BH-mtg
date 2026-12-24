@@ -8,6 +8,7 @@ import {
   isPureLandCard,
 } from '@/engine';
 import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
+import { TutorialOverlay, useTutorial } from '@/ui/tutorial';
 import type {
   CardInstance,
   GameAction,
@@ -83,6 +84,7 @@ export function GameTableView({
 
   // Client-side mechanic & keyword VFX diff hook
   const vfx = useGameVfx(gameState, prefs.animations);
+  const tutorial = useTutorial('table');
 
   // Pure UI interaction state (never mutates GameState!)
   const [hoveredCardId, setHoveredCardId] = useState<string | null>(null);
@@ -398,7 +400,7 @@ export function GameTableView({
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable);
-      if (isFormControl) return;
+      if (isFormControl || tutorial.isOpen) return;
 
       if (e.key === 'Escape') {
         if (cardContextMenu) {
@@ -561,6 +563,7 @@ export function GameTableView({
     onDispatchAction,
     pendingCast,
     selectedBlockerId,
+    tutorial.isOpen,
     zoneViewer,
   ]);
 
@@ -1056,6 +1059,8 @@ export function GameTableView({
           setAssistInitialTab(undefined);
           setAssistOpen((prev) => !prev);
         }}
+        guideOpen={tutorial.isOpen}
+        onOpenGuide={() => tutorial.openTour('table')}
         onDispatchAction={onDispatchAction}
         onExitGame={onExitGame}
       />
@@ -1699,6 +1704,11 @@ export function GameTableView({
           onExitGame={onExitGame}
         />
       )}
+
+      <TutorialOverlay
+        controller={tutorial}
+        suppressPrompt={gameState.status !== 'playing' || Boolean(gameState.pendingChoice)}
+      />
     </div>
   );
 }
