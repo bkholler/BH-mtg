@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Copy,
   Crosshair,
@@ -91,6 +91,170 @@ export interface BattlefieldCardProps {
 
 const CUSTOM_GROUP_PRESETS = ['Combo Pieces', 'Tokens', 'Ramp', 'Value Engine', 'Protection'];
 
+const TOUCH_LONG_PRESS_MS = 450;
+const TOUCH_LONG_PRESS_MOVE_PX = 10;
+
+export function createTouchContextEvent(clientX: number, clientY: number): React.MouseEvent {
+  return {
+    clientX,
+    clientY,
+    preventDefault: () => {},
+    stopPropagation: () => {},
+  } as unknown as React.MouseEvent;
+}
+
+/**
+ * Touch long-press (450ms, cancels cleanly if finger moves >10px while scrolling)
+ * so touchscreen players can trigger Cockatrice card & library context menus effortlessly.
+ */
+export function useTouchLongPress(
+  onLongPress?: (point: { clientX: number; clientY: number }) => void,
+) {
+  const timerRef = useRef<number | null>(null);
+  const startPointRef = useRef<{ x: number; y: number } | null>(null);
+  const firedRef = useRef(false);
+  const firedAtRef = useRef(0);
+  const callbackRef = useRef(onLongPress);
+  callbackRef.current = onLongPress;
+
+  const cancel = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    startPointRef.current = null;
+  }, []);
+
+  useEffect(() => cancel, [cancel]);
+
+  const onTouchStart = useCallback((e: React.TouchEvent) => {
+    if (!callbackRef.current || e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    const clientX = touch.clientX;
+    const clientY = touch.clientY;
+    firedRef.current = false;
+    startPointRef.current = { x: clientX, y: clientY };
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      firedRef.current = true;
+      firedAtRef.current = Date.now();
+      callbackRef.current?.({ clientX, clientY });
+    }, TOUCH_LONG_PRESS_MS);
+  }, []);
+
+  const onTouchMove = useCallback(
+    (e: React.TouchEvent) => {
+      if (!startPointRef.current || e.touches.length !== 1) {
+        cancel();
+        return;
+      }
+      const touch = e.touches[0];
+      const dx = touch.clientX - startPointRef.current.x;
+      const dy = touch.clientY - startPointRef.current.y;
+      if (Math.hypot(dx, dy) > TOUCH_LONG_PRESS_MOVE_PX) {
+        cancel();
+      }
+    },
+    [cancel],
+  );
+
+  const onTouchEnd = useCallback(() => {
+    cancel();
+  }, [cancel]);
+
+  const consumeLongPressClick = useCallback(() => {
+    if (firedRef.current || Date.now() - firedAtRef.current < 500) {
+      firedRef.current = false;
+      return true;
+    }
+    return false;
+  }, []);
+
+  return {
+    handlers: {
+      onTouchStart,
+      onTouchMove,
+      onTouchEnd,
+      onTouchCancel: cancel,
+    },
+    consumeLongPressClick,
+  };
+}
+
+/** List-friendly touch long-press hook that binds individual items without violating Hook rules. */
+export function useItemTouchLongPress<T>(
+  onLongPress?: (item: T, point: { clientX: number; clientY: number }) => void,
+) {
+  const timerRef = useRef<number | null>(null);
+  const startPointRef = useRef<{ x: number; y: number } | null>(null);
+  const firedRef = useRef(false);
+  const firedAtRef = useRef(0);
+  const callbackRef = useRef(onLongPress);
+  callbackRef.current = onLongPress;
+
+  const cancel = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    startPointRef.current = null;
+  }, []);
+
+  useEffect(() => cancel, [cancel]);
+
+  const bind = useCallback(
+    (item: T) => ({
+      onTouchStart: (e: React.TouchEvent) => {
+        if (!callbackRef.current || e.touches.length !== 1) return;
+        const touch = e.touches[0];
+        const clientX = touch.clientX;
+        const clientY = touch.clientY;
+        firedRef.current = false;
+        startPointRef.current = { x: clientX, y: clientY };
+        if (timerRef.current !== null) {
+          window.clearTimeout(timerRef.current);
+        }
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          firedRef.current = true;
+          firedAtRef.current = Date.now();
+          callbackRef.current?.(item, { clientX, clientY });
+        }, TOUCH_LONG_PRESS_MS);
+      },
+      onTouchMove: (e: React.TouchEvent) => {
+        if (!startPointRef.current || e.touches.length !== 1) {
+          cancel();
+          return;
+        }
+        const touch = e.touches[0];
+        const dx = touch.clientX - startPointRef.current.x;
+        const dy = touch.clientY - startPointRef.current.y;
+        if (Math.hypot(dx, dy) > TOUCH_LONG_PRESS_MOVE_PX) {
+          cancel();
+        }
+      },
+      onTouchEnd: () => {
+        cancel();
+      },
+      onTouchCancel: cancel,
+    }),
+    [cancel],
+  );
+
+  const consumeLongPressClick = useCallback(() => {
+    if (firedRef.current || Date.now() - firedAtRef.current < 500) {
+      firedRef.current = false;
+      return true;
+    }
+    return false;
+  }, []);
+
+  return { bind, consumeLongPressClick };
+}
+
 export function BattlefieldCard({
   gameState,
   instance,
@@ -134,6 +298,14 @@ export function BattlefieldCard({
   const [manualMenuOpen, setManualMenuOpen] = useState(false);
   const [customGroupInput, setCustomGroupInput] = useState(instance.customGroup ?? '');
   const [isDragOverCard, setIsDragOverCard] = useState(false);
+
+  const longPress = useTouchLongPress(
+    onCardContextMenu
+      ? ({ clientX, clientY }) => {
+          onCardContextMenu(createTouchContextEvent(clientX, clientY), instance);
+        }
+      : undefined,
+  );
 
   const isFullManual = gameState.settings.rulesMode === 'full_manual';
   const showManualQuickBar = isOwnPermanent || isFullManual;
@@ -308,6 +480,10 @@ export function BattlefieldCard({
   }
 
   const handleCardClick = (e: React.MouseEvent) => {
+    if (longPress.consumeLongPressClick()) {
+      e.stopPropagation();
+      return;
+    }
     if (onPrimaryAction) {
       e.stopPropagation();
       onPrimaryAction(instance);
@@ -508,21 +684,21 @@ export function BattlefieldCard({
   if (cardStyle === 'full') {
     const widthClass =
       resolvedSize === 'xs'
-        ? 'w-[72px]'
+        ? 'w-[60px] sm:w-[68px] lg:w-[72px]'
         : resolvedSize === 'sm'
-          ? 'w-[92px]'
+          ? 'w-[68px] sm:w-[82px] lg:w-[92px]'
           : resolvedSize === 'lg'
-            ? 'w-[144px]'
-            : 'w-[114px]';
+            ? 'w-[110px] sm:w-[128px] lg:w-[144px]'
+            : 'w-[74px] sm:w-[92px] lg:w-[104px] xl:w-[114px]';
 
     const tappedMarginClass = instance.tapped
       ? resolvedSize === 'xs'
-        ? 'mx-2.5'
+        ? 'mx-2 lg:mx-2.5'
         : resolvedSize === 'sm'
-          ? 'mx-3.5'
+          ? 'mx-2.5 sm:mx-3 lg:mx-3.5'
           : resolvedSize === 'lg'
-            ? 'mx-6'
-            : 'mx-4'
+            ? 'mx-4 sm:mx-5 lg:mx-6'
+            : 'mx-2.5 sm:mx-3.5 lg:mx-4'
       : '';
 
     return (
@@ -539,6 +715,7 @@ export function BattlefieldCard({
         onMouseEnter={() => onInspectHover(instance.instanceId)}
         onMouseLeave={() => onInspectHover(null)}
         onContextMenu={(e) => onCardContextMenu?.(e, instance)}
+        {...longPress.handlers}
         data-card-style="full"
         data-tapped={instance.tapped ? 'true' : 'false'}
         data-face-down={isFaceDown ? 'true' : 'false'}
@@ -922,12 +1099,37 @@ export function BattlefieldCard({
               </div>
             )}
           </div>
+
+          {/* Unobtrusive touch ⋯ menu trigger on mobile/tablet (<lg) for 1-tap Cockatrice actions */}
+          {onCardContextMenu && resolvedSize !== 'xs' && (showManualQuickBar || isFullManual) && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                onCardContextMenu(
+                  createTouchContextEvent(rect.left, rect.bottom + 4),
+                  instance,
+                );
+              }}
+              className="lg:hidden absolute bottom-1 left-1 z-20 inline-flex items-center justify-center w-5 h-5 rounded-full border shadow-md cursor-pointer"
+              style={{
+                backgroundColor: 'rgba(13, 16, 23, 0.88)',
+                borderColor: isFullManual ? 'rgba(251, 191, 36, 0.55)' : 'rgba(255, 255, 255, 0.24)',
+                color: isFullManual ? 'var(--status-warning)' : 'var(--text-primary)',
+              }}
+              aria-label={`Card actions menu for ${displayName}`}
+              title="Card actions (or long-press card)"
+            >
+              <MoreHorizontal className="w-3 h-3" />
+            </button>
+          )}
         </div>
 
-        {/* Floating restrained hover action bar for your own permanents (and any permanent in Full Manual mode) */}
+        {/* Floating restrained hover action bar for your own permanents (desktop lg+ hover; mobile uses long-press / ⋯) */}
         {showManualQuickBar && resolvedSize !== 'xs' && (
           <div
-            className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity absolute -bottom-2.5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-0.5 rounded-full px-1.5 py-0.5 border shadow-lg"
+            className="hidden lg:flex opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity absolute -bottom-2.5 left-1/2 -translate-x-1/2 z-30 items-center gap-0.5 rounded-full px-1.5 py-0.5 border shadow-lg"
             style={{
               backgroundColor: 'rgba(16, 19, 25, 0.95)',
               borderColor: 'rgba(255, 255, 255, 0.14)',
@@ -1178,26 +1380,26 @@ export function BattlefieldCard({
   // =========================================================================
   const tileWidthClass =
     resolvedSize === 'xs'
-      ? 'w-[106px]'
+      ? 'w-[90px] sm:w-[98px] lg:w-[106px]'
       : resolvedSize === 'sm'
-        ? 'w-[132px]'
+        ? 'w-[96px] sm:w-[116px] lg:w-[130px]'
         : resolvedSize === 'lg'
-          ? 'w-[184px]'
-          : 'w-[154px]';
+          ? 'w-[140px] sm:w-[164px] lg:w-[184px]'
+          : 'w-[108px] sm:w-[126px] lg:w-[144px] xl:w-[154px]';
 
   const artHeightClass =
     resolvedSize === 'xs'
-      ? 'h-[50px]'
+      ? 'h-[42px] sm:h-[46px] lg:h-[50px]'
       : resolvedSize === 'sm'
-        ? 'h-[62px]'
+        ? 'h-[48px] sm:h-[56px] lg:h-[62px]'
         : resolvedSize === 'lg'
-          ? 'h-[92px]'
-          : 'h-[78px]';
+          ? 'h-[72px] sm:h-[82px] lg:h-[92px]'
+          : 'h-[54px] sm:h-[66px] lg:h-[78px]';
 
   return (
     <div
       className={`group relative flex flex-col rounded-[var(--radius-md)] border select-none mtg-table-card ${tileWidthClass} ${
-        instance.tapped ? 'mtg-card-tapped-arena opacity-80 my-2 mx-1' : 'mtg-card-untapped-frame opacity-100'
+        instance.tapped ? 'mtg-card-tapped-arena opacity-80 my-1.5 sm:my-2 mx-0.5 sm:mx-1' : 'mtg-card-untapped-frame opacity-100'
       } ${isPhasedOut ? 'opacity-45 border-dashed' : ''} ${isDragOverCard ? 'ring-2 ring-sky-400' : ''} ${vfxClass}`}
       style={{
         backgroundColor: isFaceDown ? '#12101a' : 'var(--mtg-card-bg, #141821)',
@@ -1213,6 +1415,7 @@ export function BattlefieldCard({
       onMouseEnter={() => onInspectHover(instance.instanceId)}
       onMouseLeave={() => onInspectHover(null)}
       onContextMenu={(e) => onCardContextMenu?.(e, instance)}
+      {...longPress.handlers}
       data-card-style="arena"
       data-tapped={instance.tapped ? 'true' : 'false'}
       data-face-down={isFaceDown ? 'true' : 'false'}
@@ -1589,6 +1792,31 @@ export function BattlefieldCard({
         </div>
       </button>
 
+      {/* Unobtrusive touch ⋯ trigger on Arena Art Tiles (<lg) — sibling of primary button for clean HTML semantics */}
+      {onCardContextMenu && resolvedSize !== 'xs' && (showManualQuickBar || isFullManual) && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            const rect = e.currentTarget.getBoundingClientRect();
+            onCardContextMenu(
+              createTouchContextEvent(rect.left, rect.bottom + 4),
+              instance,
+            );
+          }}
+          className="lg:hidden absolute top-7 right-1 z-20 inline-flex items-center justify-center w-5 h-5 rounded-full border shadow-md cursor-pointer"
+          style={{
+            backgroundColor: 'rgba(13, 16, 23, 0.88)',
+            borderColor: isFullManual ? 'rgba(251, 191, 36, 0.55)' : 'rgba(255, 255, 255, 0.24)',
+            color: isFullManual ? 'var(--status-warning)' : 'var(--text-primary)',
+          }}
+          aria-label={`Card actions menu for ${displayName}`}
+          title="Card actions (or long-press card)"
+        >
+          <MoreHorizontal className="w-3 h-3" />
+        </button>
+      )}
+
       {/* Own permanent quick action strip (also enabled on any permanent in Full Manual mode) */}
       {showManualQuickBar && resolvedSize !== 'xs' && (isFullManual || resolvedSize !== 'sm') && (
         <div
@@ -1893,7 +2121,16 @@ export function StackedLandTile({
   const manaColor: ManaColor = sample.card.producedMana?.[0] ?? sample.card.colorIdentity[0] ?? 'C';
   const accent = MANA_TOKEN_VAR[manaColor] ?? 'var(--mana-c)';
 
+  const longPress = useTouchLongPress(
+    onCardContextMenu
+      ? ({ clientX, clientY }) => {
+          onCardContextMenu(createTouchContextEvent(clientX, clientY), sample);
+        }
+      : undefined,
+  );
+
   const handleClick = () => {
+    if (longPress.consumeLongPressClick()) return;
     if (isTargetable && onTargetInstance) {
       onTargetInstance(sample);
       return;
@@ -1911,8 +2148,12 @@ export function StackedLandTile({
 
   if (cardStyle === 'full') {
     const widthClass =
-      size === 'xs' ? 'w-[62px]' : size === 'sm' ? 'w-[78px]' : 'w-[96px]';
-    const tappedMargin = allTapped ? (size === 'xs' ? 'mx-3' : 'mx-4') : '';
+      size === 'xs'
+        ? 'w-[54px] sm:w-[58px] lg:w-[62px]'
+        : size === 'sm'
+          ? 'w-[66px] sm:w-[72px] lg:w-[78px]'
+          : 'w-[74px] sm:w-[86px] lg:w-[96px]';
+    const tappedMargin = allTapped ? (size === 'xs' ? 'mx-2 lg:mx-3' : 'mx-2.5 lg:mx-4') : '';
 
     return (
       <div
@@ -1936,6 +2177,7 @@ export function StackedLandTile({
         onMouseEnter={() => onInspectHover(sample.instanceId)}
         onMouseLeave={() => onInspectHover(null)}
         onContextMenu={(e) => onCardContextMenu?.(e, sample)}
+        {...longPress.handlers}
         data-card-style="full"
       >
         <div className={`relative ${widthClass} aspect-[5/7]`}>
@@ -2027,7 +2269,12 @@ export function StackedLandTile({
   }
 
   // Arena Art Tile Basic Land Stack
-  const widthClass = size === 'xs' ? 'w-[104px]' : size === 'sm' ? 'w-[126px]' : 'w-[148px]';
+  const widthClass =
+    size === 'xs'
+      ? 'w-[90px] sm:w-[98px] lg:w-[104px]'
+      : size === 'sm'
+        ? 'w-[98px] sm:w-[114px] lg:w-[126px]'
+        : 'w-[112px] sm:w-[132px] lg:w-[148px]';
   return (
     <div
       className={`relative ${widthClass} rounded-[var(--radius-md)] border transition-all select-none mtg-table-card`}
@@ -2062,6 +2309,7 @@ export function StackedLandTile({
       onMouseEnter={() => onInspectHover(sample.instanceId)}
       onMouseLeave={() => onInspectHover(null)}
       onContextMenu={(e) => onCardContextMenu?.(e, sample)}
+      {...longPress.handlers}
       data-card-style="arena"
     >
       <div

@@ -114,6 +114,31 @@
   }
 }
 
+/* Hide native scrollbars on compact horizontal touch rails (Phase Rail, Opponents, Hand Dock) */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Prevent browser double-tap zoom & iOS callout popups on tabletop cards and controls */
+.mtg-table-canvas button,
+.mtg-table-canvas [role='button'],
+.mtg-table-card,
+.mtg-hand-card {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.mtg-table-card,
+.mtg-hand-card {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .mtg-chrome-bar {
   background-color: var(--mtg-chrome-bg);
   border-color: var(--mtg-chrome-border);
@@ -153,8 +178,10 @@
   box-shadow: 0 8px 18px rgba(8, 4, 1, 0.68), 0 2px 4px rgba(0, 0, 0, 0.78);
 }
 
-.mtg-table-canvas[data-table-theme='rustic'] .mtg-table-card:hover {
-  box-shadow: 0 16px 32px rgba(8, 4, 1, 0.8), 0 3px 8px rgba(0, 0, 0, 0.85);
+@media (hover: hover) and (pointer: fine) {
+  .mtg-table-canvas[data-table-theme='rustic'] .mtg-table-card:hover {
+    box-shadow: 0 16px 32px rgba(8, 4, 1, 0.8), 0 3px 8px rgba(0, 0, 0, 0.85);
+  }
 }
 
 .mtg-table-canvas[data-table-theme='rustic'] .mtg-library-pile {
@@ -207,6 +234,45 @@
   transform: none;
 }
 
+/* Flatten 3D perspective on mobile & tablet touchscreens for accurate tap targets & full viewport height */
+@media (max-width: 1023px) {
+  .mtg-perspective-3d-focus,
+  .mtg-perspective-3d-quad {
+    perspective: none;
+  }
+
+  .mtg-perspective-3d-focus .mtg-board-plane,
+  .mtg-perspective-3d-quad .mtg-board-plane {
+    transform: none;
+    transform-style: flat;
+  }
+
+  .mtg-right-sidebar-panel-mobile-fill {
+    height: auto !important;
+    flex: 1 1 0% !important;
+    min-height: 0 !important;
+  }
+
+  .mtg-hand-dock {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .mtg-right-sidebar {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+}
+
+/* Landscape phones (e.g. 844x390): maximize battlefield height by keeping opponent HUD compact & hand trimmer */
+@media (max-height: 500px) and (max-width: 1023px) {
+  .mtg-opp-mini-preview {
+    display: none !important;
+  }
+
+  .mtg-hand-card {
+    max-height: 92px;
+  }
+}
+
 /* Physical 90-degree clockwise tap rotation via individual `rotate` property (zero collision with hover lift!) */
 .mtg-card-tapped-frame {
   rotate: 90deg;
@@ -246,18 +312,27 @@
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.52), 0 1px 2px rgba(0, 0, 0, 0.7);
 }
 
-.mtg-table-card:hover {
-  z-index: 25;
-  box-shadow: 0 14px 28px rgba(0, 0, 0, 0.68), 0 2px 6px rgba(0, 0, 0, 0.8);
+@media (hover: hover) and (pointer: fine) {
+  .mtg-table-card:hover {
+    z-index: 25;
+    box-shadow: 0 14px 28px rgba(0, 0, 0, 0.68), 0 2px 6px rgba(0, 0, 0, 0.8);
+  }
+
+  .mtg-perspective-3d-focus .mtg-table-card:hover,
+  .mtg-perspective-3d-quad .mtg-table-card:hover {
+    transform: translateY(-6px) rotateX(-9deg) scale(1.045);
+  }
+
+  .mtg-perspective-2d .mtg-table-card:hover {
+    transform: translateY(-4px) scale(1.03);
+  }
 }
 
-.mtg-perspective-3d-focus .mtg-table-card:hover,
-.mtg-perspective-3d-quad .mtg-table-card:hover {
-  transform: translateY(-6px) rotateX(-9deg) scale(1.045);
-}
-
-.mtg-perspective-2d .mtg-table-card:hover {
-  transform: translateY(-4px) scale(1.03);
+@media (hover: none) {
+  .mtg-table-card:active,
+  .mtg-hand-card:active {
+    filter: brightness(1.08);
+  }
 }
 
 /* Physical stacked Library pile depth */
@@ -277,18 +352,13 @@
   border-color: rgba(251, 191, 36, 0.32);
 }
 
-/* Anti-flicker stationary hand slot wrapper + spring-damped fanned card lift */
+/* Anti-flicker stationary hand slot wrapper + spring-damped fanned card lift (desktop pointer only) */
 .mtg-hand-slot {
   position: relative;
   display: inline-flex;
   align-items: flex-end;
   padding-top: 6px;
   transition: z-index 0ms;
-}
-
-.mtg-hand-slot:hover,
-.mtg-hand-slot:focus-within {
-  z-index: 35;
 }
 
 .mtg-hand-card {
@@ -299,10 +369,17 @@
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.58);
 }
 
-.mtg-hand-slot:hover .mtg-hand-card,
-.mtg-hand-slot:focus-within .mtg-hand-card {
-  transform: translateY(-24px) rotate(0deg) scale(1.22) !important;
-  box-shadow: 0 22px 42px rgba(0, 0, 0, 0.85);
+@media (hover: hover) and (pointer: fine) {
+  .mtg-hand-slot:hover,
+  .mtg-hand-slot:focus-within {
+    z-index: 35;
+  }
+
+  .mtg-hand-slot:hover .mtg-hand-card,
+  .mtg-hand-slot:focus-within .mtg-hand-card {
+    transform: translateY(-24px) rotate(0deg) scale(1.22) !important;
+    box-shadow: 0 22px 42px rgba(0, 0, 0, 0.85);
+  }
 }
 
 /* Restrained playable elevation highlight */

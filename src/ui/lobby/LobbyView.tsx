@@ -320,7 +320,7 @@ export function LobbyView({
     };
 
     return (
-      <div className="max-w-5xl mx-auto space-y-5">
+      <div className="max-w-5xl mx-auto space-y-4 sm:space-y-5">
         {roomNotice && (
           <div
             data-testid="room-closure-notice"
@@ -402,16 +402,18 @@ export function LobbyView({
 
         {/* Waiting Room Header */}
         <div
-          className="p-5 border flex flex-wrap items-center justify-between gap-4"
+          className="p-3.5 sm:p-5 border flex flex-wrap items-center justify-between gap-3 sm:gap-4"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
             borderRadius: 'var(--radius-lg)',
           }}
         >
-          <div className="space-y-1">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <h1 className="text-xl font-semibold tracking-tight">{activeRoom.name}</h1>
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap">
+              <h1 className="text-lg sm:text-xl font-semibold tracking-tight break-words">
+                {activeRoom.name}
+              </h1>
               <span
                 className="px-2 py-0.5 text-[11px] font-medium border"
                 style={{
@@ -463,9 +465,9 @@ export function LobbyView({
             </p>
           </div>
 
-          <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap w-full sm:w-auto">
             <div
-              className="flex items-center gap-2 px-3 py-1.5 border"
+              className="flex items-center gap-2 px-3 py-1.5 border min-h-[40px] sm:min-h-0"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-strong)',
@@ -485,7 +487,7 @@ export function LobbyView({
                 type="button"
                 onClick={() => void handleCopyCode()}
                 aria-label="Copy join code"
-                className="p-1 cursor-pointer hover:opacity-80"
+                className="p-1.5 sm:p-1 cursor-pointer hover:opacity-80"
                 style={{ color: copiedCode ? 'var(--status-success)' : 'var(--text-secondary)' }}
               >
                 {copiedCode ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
@@ -495,7 +497,7 @@ export function LobbyView({
             <button
               type="button"
               onClick={() => void onLeaveRoom()}
-              className="px-3 py-2 text-xs font-medium border flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-2 min-h-[40px] sm:min-h-0 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-subtle)',
@@ -510,28 +512,28 @@ export function LobbyView({
         </div>
 
         {/* Seat Roster & Controls */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-5">
           <div
-            className="lg:col-span-2 border p-4 space-y-3"
+            className="lg:col-span-2 border p-3.5 sm:p-4 space-y-3 min-w-0"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
               borderRadius: 'var(--radius-lg)',
             }}
           >
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold flex items-center gap-2">
                 <Users className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
                 Pod Seat Roster
               </h2>
 
               {isHost && openSeatsCount > 0 && (
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
                   <select
                     aria-label="Bot deck selection"
                     value={botDeckId}
                     onChange={(e) => setBotDeckId(e.target.value)}
-                    className="px-2 py-1 text-xs border outline-none max-w-[160px]"
+                    className="flex-1 sm:flex-none min-w-0 w-full sm:w-auto sm:max-w-[160px] px-2.5 sm:px-2 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs border outline-none"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
                       borderColor: 'var(--border-subtle)',
@@ -544,7 +546,7 @@ export function LobbyView({
                   <button
                     type="button"
                     onClick={() => void handleAddBot()}
-                    className="px-2.5 py-1 text-xs font-medium border flex items-center gap-1 cursor-pointer"
+                    className="px-3 sm:px-2.5 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs font-medium border flex items-center justify-center gap-1 cursor-pointer shrink-0"
                     style={{
                       backgroundColor: 'var(--bg-elevated)',
                       borderColor: 'var(--border-strong)',
@@ -641,7 +643,7 @@ export function LobbyView({
                           type="button"
                           onClick={() => void roomService.removeSeatFromRoom(activeRoom.id, seat.playerId)}
                           aria-label={`Remove ${seat.displayName}`}
-                          className="p-1 cursor-pointer"
+                          className="p-2 sm:p-1 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 flex items-center justify-center cursor-pointer"
                           style={{ color: 'var(--status-damage)' }}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -655,7 +657,7 @@ export function LobbyView({
               {Array.from({ length: openSeatsCount }).map((_, idx) => (
                 <div
                   key={`open-${idx}`}
-                  className="p-3 border border-dashed flex items-center justify-between text-xs"
+                  className="p-3 border border-dashed flex flex-wrap items-center justify-between gap-1.5 text-xs"
                   style={{
                     borderColor: 'var(--border-subtle)',
                     color: 'var(--text-muted)',
@@ -671,7 +673,7 @@ export function LobbyView({
 
           {/* Right Panel: Your Seat + Host Start */}
           <div
-            className="border p-4 space-y-4"
+            className="border p-3.5 sm:p-4 space-y-4 min-w-0"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
@@ -690,7 +692,7 @@ export function LobbyView({
                     aria-label="Choose your seat deck"
                     value={mySeat.deckId ?? ''}
                     onChange={(e) => void handleSelectMyDeck(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border outline-none"
+                    className="w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-sm border outline-none"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',
                       borderColor: 'var(--border-strong)',
@@ -709,7 +711,7 @@ export function LobbyView({
                   onClick={() =>
                     void roomService.toggleSeatReady(activeRoom.id, mySeat.playerId, !mySeat.ready)
                   }
-                  className="w-full py-2 px-3 text-sm font-medium border flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  className="w-full py-2.5 sm:py-2 px-3 min-h-[42px] sm:min-h-0 text-sm font-medium border flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                   style={{
                     backgroundColor: mySeat.ready ? 'rgba(34, 197, 94, 0.14)' : 'var(--bg-elevated)',
                     borderColor: mySeat.ready ? 'var(--status-success)' : 'var(--border-strong)',
@@ -766,7 +768,7 @@ export function LobbyView({
                                   rulesMode: opt.value,
                                 })
                               }
-                              className="py-1 px-1.5 text-[11px] font-semibold cursor-pointer transition-colors"
+                              className="py-2 sm:py-1 px-1.5 min-h-[40px] sm:min-h-0 text-[11px] font-semibold leading-tight cursor-pointer transition-colors"
                               style={{
                                 backgroundColor: active
                                   ? opt.value === 'full_manual'
@@ -787,10 +789,11 @@ export function LobbyView({
                         })}
                       </div>
                     </div>
-                    <label className="inline-flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center justify-between gap-2 py-1 sm:py-0 min-h-[36px] sm:min-h-0 cursor-pointer">
                       <span style={{ color: 'var(--text-secondary)' }}>Free 1st Mulligan</span>
                       <input
                         type="checkbox"
+                        className="w-4 h-4 sm:w-auto sm:h-auto"
                         checked={activeRoom.settings.freeFirstMulligan}
                         onChange={(e) =>
                           void roomService.updateRoomSettings(activeRoom.id, {
@@ -799,10 +802,11 @@ export function LobbyView({
                         }
                       />
                     </label>
-                    <label className="inline-flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center justify-between gap-2 py-1 sm:py-0 min-h-[36px] sm:min-h-0 cursor-pointer">
                       <span style={{ color: 'var(--text-secondary)' }}>Host-Approved Undo</span>
                       <input
                         type="checkbox"
+                        className="w-4 h-4 sm:w-auto sm:h-auto"
                         checked={activeRoom.settings.allowUndo}
                         onChange={(e) =>
                           void roomService.updateRoomSettings(activeRoom.id, {
@@ -818,7 +822,7 @@ export function LobbyView({
                   type="button"
                   disabled={!canStart || startingGame}
                   onClick={() => void handleStart()}
-                  className="w-full py-2.5 px-4 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                  className="w-full py-2.5 px-4 min-h-[44px] sm:min-h-0 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                   style={{
                     backgroundColor: 'var(--accent-primary)',
                     color: '#ffffff',
@@ -892,7 +896,7 @@ export function LobbyView({
 
       {/* Quick Play Bar: Solo Goldfish + 4-Player AI Bot Pod */}
       <section
-        className="p-5 border space-y-4"
+        className="p-3.5 sm:p-5 border space-y-4"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
@@ -900,7 +904,7 @@ export function LobbyView({
         }}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
+          <div className="min-w-0">
             <h1 className="text-lg font-semibold tracking-tight">Quick Launch Commander</h1>
             <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
               Test opening hands in Solo Goldfish or jump straight into a 4-player pod against AI
@@ -908,14 +912,16 @@ export function LobbyView({
             </p>
           </div>
 
-          <div className="flex items-center gap-2.5 flex-wrap">
-            <label className="flex items-center gap-2 text-xs">
-              <span style={{ color: 'var(--text-secondary)' }}>Deck:</span>
+          <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
+            <label className="flex items-center gap-2 text-xs flex-1 sm:flex-none min-w-0">
+              <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                Deck:
+              </span>
               <select
                 aria-label="Quick launch deck"
                 value={selectedQuickDeck?.id ?? ''}
                 onChange={(e) => setQuickDeckId(e.target.value)}
-                className="px-3 py-1.5 text-sm border outline-none min-w-[220px]"
+                className="w-full sm:w-auto sm:min-w-[220px] max-w-full min-w-0 px-3 py-2 sm:py-1.5 min-h-[42px] sm:min-h-0 text-sm border outline-none"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   borderColor: 'var(--border-strong)',
@@ -933,14 +939,14 @@ export function LobbyView({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
             <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
               Rules Mode:
             </span>
             <div
               role="group"
               aria-label="Quick launch rules mode"
-              className="inline-flex p-0.5 border"
+              className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto p-0.5 border"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-strong)',
@@ -951,21 +957,21 @@ export function LobbyView({
                 type="button"
                 aria-pressed={quickRulesMode === 'auto'}
                 onClick={() => setQuickRulesMode('auto')}
-                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold cursor-pointer transition-colors"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs font-semibold leading-tight cursor-pointer transition-colors"
                 style={{
                   backgroundColor: quickRulesMode === 'auto' ? 'var(--accent-primary)' : 'transparent',
                   color: quickRulesMode === 'auto' ? '#ffffff' : 'var(--text-secondary)',
                   borderRadius: 'var(--radius-sm)',
                 }}
               >
-                <Sparkles className="w-3.5 h-3.5" />
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 Auto Rules
               </button>
               <button
                 type="button"
                 aria-pressed={quickRulesMode === 'full_manual'}
                 onClick={() => setQuickRulesMode('full_manual')}
-                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold cursor-pointer transition-colors"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs font-semibold leading-tight cursor-pointer transition-colors"
                 style={{
                   backgroundColor:
                     quickRulesMode === 'full_manual' ? 'rgba(251, 191, 36, 0.22)' : 'transparent',
@@ -976,7 +982,7 @@ export function LobbyView({
                   borderRadius: 'var(--radius-sm)',
                 }}
               >
-                <Hand className="w-3.5 h-3.5" />
+                <Hand className="w-3.5 h-3.5 shrink-0" />
                 Full Manual Tabletop
               </button>
             </div>
@@ -990,16 +996,16 @@ export function LobbyView({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
           <div
-            className="p-4 border flex items-center justify-between gap-4"
+            className="p-3.5 sm:p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
               borderRadius: 'var(--radius-md)',
             }}
           >
-            <div className="space-y-1">
+            <div className="space-y-1 min-w-0">
               <div className="text-sm font-semibold flex items-center gap-2">
-                <Play className="w-4 h-4" style={{ color: 'var(--status-success)' }} />
+                <Play className="w-4 h-4 shrink-0" style={{ color: 'var(--status-success)' }} />
                 Quick Solo Goldfish
               </div>
               <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
@@ -1011,7 +1017,7 @@ export function LobbyView({
               type="button"
               disabled={quickLaunching !== null || !selectedQuickDeck}
               onClick={() => void handleQuickSolo()}
-              className="px-4 py-2 text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50 border transition-colors hover:brightness-110"
+              className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-4 py-2.5 sm:py-2 text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50 border transition-colors hover:brightness-110"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 color: 'var(--text-primary)',
@@ -1024,16 +1030,16 @@ export function LobbyView({
           </div>
 
           <div
-            className="p-4 border flex items-center justify-between gap-4"
+            className="p-3.5 sm:p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
               borderRadius: 'var(--radius-md)',
             }}
           >
-            <div className="space-y-1">
+            <div className="space-y-1 min-w-0">
               <div className="text-sm font-semibold flex items-center gap-2">
-                <Bot className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
+                <Bot className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
                 Quick 4-Player Pod vs. AI Bots
               </div>
               <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
@@ -1044,7 +1050,7 @@ export function LobbyView({
               type="button"
               disabled={quickLaunching !== null || !selectedQuickDeck}
               onClick={() => void handleQuickBots()}
-              className="px-4 py-2 text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+              className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-4 py-2.5 sm:py-2 text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50"
               style={{
                 backgroundColor: 'var(--accent-primary)',
                 color: '#ffffff',
@@ -1061,7 +1067,7 @@ export function LobbyView({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Create Private Room */}
         <section
-          className="lg:col-span-7 p-5 border space-y-4"
+          className="lg:col-span-7 p-3.5 sm:p-5 border space-y-4 min-w-0"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
@@ -1069,7 +1075,7 @@ export function LobbyView({
           }}
         >
           <div className="flex items-center gap-2">
-            <Settings2 className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
+            <Settings2 className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
             <h2 className="text-base font-semibold">Create Private Commander Room</h2>
           </div>
 
@@ -1084,7 +1090,7 @@ export function LobbyView({
                   value={roomName}
                   onChange={(e) => setRoomName(e.target.value)}
                   placeholder="Friday Night Pod"
-                  className="w-full px-3 py-2 text-sm border outline-none"
+                  className="w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-sm border outline-none"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-strong)',
@@ -1101,7 +1107,7 @@ export function LobbyView({
                 <select
                   value={maxPlayers}
                   onChange={(e) => setMaxPlayers(Number(e.target.value))}
-                  className="w-full px-3 py-2 text-sm border outline-none"
+                  className="w-full px-3 py-2 min-h-[42px] sm:min-h-0 text-sm border outline-none"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-strong)',
@@ -1153,7 +1159,7 @@ export function LobbyView({
                     type="button"
                     aria-pressed={(settings.rulesMode ?? 'auto') === 'auto'}
                     onClick={() => setSettings((s) => ({ ...s, rulesMode: 'auto' }))}
-                    className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-semibold cursor-pointer transition-colors"
+                    className="inline-flex items-center justify-center gap-1.5 py-2 sm:py-1.5 px-2 sm:px-2.5 min-h-[40px] sm:min-h-0 text-xs font-semibold leading-tight text-center cursor-pointer transition-colors"
                     style={{
                       backgroundColor:
                         (settings.rulesMode ?? 'auto') === 'auto'
@@ -1166,14 +1172,14 @@ export function LobbyView({
                       borderRadius: 'var(--radius-sm)',
                     }}
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
                     Auto Rules
                   </button>
                   <button
                     type="button"
                     aria-pressed={settings.rulesMode === 'full_manual'}
                     onClick={() => setSettings((s) => ({ ...s, rulesMode: 'full_manual' }))}
-                    className="inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-semibold cursor-pointer transition-colors"
+                    className="inline-flex items-center justify-center gap-1.5 py-2 sm:py-1.5 px-2 sm:px-2.5 min-h-[40px] sm:min-h-0 text-xs font-semibold leading-tight text-center cursor-pointer transition-colors"
                     style={{
                       backgroundColor:
                         settings.rulesMode === 'full_manual'
@@ -1186,7 +1192,7 @@ export function LobbyView({
                       borderRadius: 'var(--radius-sm)',
                     }}
                   >
-                    <Hand className="w-3.5 h-3.5" />
+                    <Hand className="w-3.5 h-3.5 shrink-0" />
                     Full Manual Tabletop
                   </button>
                 </div>
@@ -1210,7 +1216,7 @@ export function LobbyView({
                     onChange={(e) =>
                       setSettings((s) => ({ ...s, startingLife: Number(e.target.value) || 40 }))
                     }
-                    className="w-full px-2.5 py-1.5 text-sm border outline-none"
+                    className="w-full px-2.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-sm border outline-none"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       borderColor: 'var(--border-subtle)',
@@ -1236,7 +1242,7 @@ export function LobbyView({
                         commanderDamageThreshold: Number(e.target.value) || 21,
                       }))
                     }
-                    className="w-full px-2.5 py-1.5 text-sm border outline-none"
+                    className="w-full px-2.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-sm border outline-none"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       borderColor: 'var(--border-subtle)',
@@ -1259,7 +1265,7 @@ export function LobbyView({
                     onChange={(e) =>
                       setSettings((s) => ({ ...s, poisonThreshold: Number(e.target.value) || 10 }))
                     }
-                    className="w-full px-2.5 py-1.5 text-sm border outline-none"
+                    className="w-full px-2.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-sm border outline-none"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       borderColor: 'var(--border-subtle)',
@@ -1271,10 +1277,11 @@ export function LobbyView({
                 </label>
               </div>
 
-              <div className="flex flex-wrap gap-4 pt-1">
-                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+              <div className="flex flex-wrap gap-3 sm:gap-4 pt-1">
+                <label className="inline-flex items-center gap-2 text-xs py-1 sm:py-0 min-h-[36px] sm:min-h-0 cursor-pointer">
                   <input
                     type="checkbox"
+                    className="w-4 h-4 sm:w-auto sm:h-auto"
                     checked={settings.freeFirstMulligan}
                     onChange={(e) =>
                       setSettings((s) => ({ ...s, freeFirstMulligan: e.target.checked }))
@@ -1283,9 +1290,10 @@ export function LobbyView({
                   <span>Free First London Mulligan</span>
                 </label>
 
-                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                <label className="inline-flex items-center gap-2 text-xs py-1 sm:py-0 min-h-[36px] sm:min-h-0 cursor-pointer">
                   <input
                     type="checkbox"
+                    className="w-4 h-4 sm:w-auto sm:h-auto"
                     checked={settings.allowUndo}
                     onChange={(e) => setSettings((s) => ({ ...s, allowUndo: e.target.checked }))}
                   />
@@ -1297,7 +1305,7 @@ export function LobbyView({
             <button
               type="submit"
               disabled={creatingRoom}
-              className="px-4 py-2.5 text-sm font-medium flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              className="w-full sm:w-auto min-h-[44px] sm:min-h-0 px-4 py-2.5 text-sm font-medium flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
               style={{
                 backgroundColor: 'var(--accent-primary)',
                 color: '#ffffff',
@@ -1311,9 +1319,9 @@ export function LobbyView({
         </section>
 
         {/* Join by 6-Char Code + Active Rooms */}
-        <section className="lg:col-span-5 space-y-5">
+        <section className="lg:col-span-5 space-y-5 min-w-0">
           <div
-            className="p-5 border space-y-3"
+            className="p-3.5 sm:p-5 border space-y-3"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
@@ -1321,7 +1329,7 @@ export function LobbyView({
             }}
           >
             <div className="flex items-center gap-2">
-              <KeyRound className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
+              <KeyRound className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
               <h2 className="text-base font-semibold">Join Room by Code</h2>
             </div>
 
@@ -1333,7 +1341,7 @@ export function LobbyView({
                 value={joinCode}
                 onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
                 placeholder="6-CHAR CODE"
-                className="flex-1 px-3 py-2 text-sm uppercase tracking-widest border outline-none"
+                className="flex-1 min-w-0 px-3 py-2 min-h-[42px] sm:min-h-0 text-sm uppercase tracking-widest border outline-none"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   borderColor: 'var(--border-strong)',
@@ -1345,7 +1353,7 @@ export function LobbyView({
               <button
                 type="submit"
                 disabled={joiningRoom || !joinCode.trim()}
-                className="px-4 py-2 text-sm font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-4 py-2 min-h-[42px] sm:min-h-0 text-sm font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
                   border: '1px solid var(--border-strong)',
@@ -1360,20 +1368,20 @@ export function LobbyView({
           </div>
 
           <div
-            className="p-5 border space-y-3"
+            className="p-3.5 sm:p-5 border space-y-3"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
               borderRadius: 'var(--radius-lg)',
             }}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-base font-semibold">Active Pod Rooms</h2>
               <button
                 type="button"
                 onClick={() => void refreshActiveRooms()}
                 aria-label="Refresh active rooms"
-                className="p-1.5 border cursor-pointer"
+                className="p-2 sm:p-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 flex items-center justify-center border cursor-pointer"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   borderColor: 'var(--border-subtle)',
@@ -1394,7 +1402,7 @@ export function LobbyView({
                 {activeRooms.map((room) => (
                   <div
                     key={room.id}
-                    className="p-3 border flex items-center justify-between gap-3"
+                    className="p-3 border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3"
                     style={{
                       backgroundColor: 'var(--bg-elevated)',
                       borderColor: 'var(--border-subtle)',
@@ -1441,7 +1449,7 @@ export function LobbyView({
                         type="button"
                         disabled={joiningRoom}
                         onClick={() => void handleJoinExisting(room.code)}
-                        className="px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                        className="w-full sm:w-auto min-h-[40px] sm:min-h-0 px-3 py-2 sm:py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
                         style={{
                           backgroundColor: 'var(--accent-primary)',
                           color: '#ffffff',
@@ -1452,7 +1460,7 @@ export function LobbyView({
                       </button>
                     ) : (
                       <span
-                        className="px-2.5 py-1 text-[11px] font-medium border shrink-0 select-none"
+                        className="px-2.5 py-1 text-[11px] font-medium border shrink-0 self-start sm:self-auto select-none"
                         style={{
                           backgroundColor: 'var(--bg-canvas)',
                           borderColor: 'var(--border-subtle)',

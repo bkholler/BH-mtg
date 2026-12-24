@@ -37,11 +37,11 @@ export function VictoryOverlay({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
       style={{ backgroundColor: 'rgba(12, 14, 18, 0.86)', backdropFilter: 'blur(6px)' }}
     >
       <div
-        className="w-full max-w-2xl rounded-[var(--radius-lg)] border overflow-hidden shadow-2xl"
+        className="w-full max-w-[calc(100vw-1rem)] sm:max-w-2xl max-h-[92dvh] flex flex-col rounded-[var(--radius-lg)] border overflow-hidden shadow-2xl"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
@@ -49,26 +49,26 @@ export function VictoryOverlay({
       >
         {/* Victory Banner */}
         <div
-          className="px-6 py-5 border-b text-center space-y-2"
+          className="px-4 sm:px-6 py-3.5 sm:py-5 border-b text-center space-y-1.5 sm:space-y-2 shrink-0"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
           }}
         >
-          <div className="inline-flex items-center justify-center w-11 h-11 rounded-full mx-auto" style={{ backgroundColor: 'rgba(251, 191, 36, 0.16)' }}>
-            <Trophy className="w-6 h-6" style={{ color: 'var(--status-warning)' }} />
+          <div className="inline-flex items-center justify-center w-9 h-9 sm:w-11 sm:h-11 rounded-full mx-auto" style={{ backgroundColor: 'rgba(251, 191, 36, 0.16)' }}>
+            <Trophy className="w-5 h-5 sm:w-6 sm:h-6" style={{ color: 'var(--status-warning)' }} />
           </div>
-          <div className="text-[11px] font-semibold uppercase tracking-widest" style={{ color: 'var(--text-muted)' }}>
+          <div className="text-[11px] font-semibold uppercase tracking-widest truncate" style={{ color: 'var(--text-muted)' }}>
             Match Complete · {room.name}
           </div>
-          <h2 className="text-2xl font-bold tracking-tight" style={{ color: 'var(--text-primary)' }}>
+          <h2 className="text-xl sm:text-2xl font-bold tracking-tight" style={{ color: 'var(--text-primary)' }}>
             {winner
               ? winner.id === myPlayerId
                 ? 'Victory!'
                 : `${winner.name} Wins!`
               : 'Match Ended'}
           </h2>
-          <div className="flex items-center justify-center gap-3 text-xs flex-wrap" style={{ color: 'var(--text-secondary)' }}>
+          <div className="flex items-center justify-center gap-2 sm:gap-3 text-xs flex-wrap" style={{ color: 'var(--text-secondary)' }}>
             <span>
               Turns Played: <strong className="font-mono" style={{ color: 'var(--text-primary)' }}>{gameState.turnNumber}</strong>
             </span>
@@ -76,7 +76,7 @@ export function VictoryOverlay({
               <>
                 <span style={{ color: 'var(--border-strong)' }}>·</span>
                 <span className="inline-flex items-center gap-1">
-                  <Crown className="w-3.5 h-3.5" style={{ color: 'var(--status-warning)' }} />
+                  <Crown className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-warning)' }} />
                   <strong style={{ color: 'var(--text-primary)' }}>{winnerCommanders.join(' & ')}</strong>
                 </span>
               </>
@@ -85,7 +85,7 @@ export function VictoryOverlay({
         </div>
 
         {/* Final Standings Table */}
-        <div className="p-5 space-y-2.5 max-h-[50vh] overflow-y-auto">
+        <div className="flex-1 min-h-0 p-3 sm:p-5 space-y-2.5 overflow-y-auto">
           <h3 className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
             Final Standings
           </h3>
@@ -103,13 +103,13 @@ export function VictoryOverlay({
               return (
                 <div
                   key={player.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border px-3.5 py-2.5"
+                  className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 rounded-[var(--radius-md)] border px-3 sm:px-3.5 py-2 sm:py-2.5"
                   style={{
                     backgroundColor: isWinner ? 'rgba(34, 197, 94, 0.08)' : 'var(--bg-canvas)',
                     borderColor: isWinner ? 'rgba(34, 197, 94, 0.4)' : 'var(--border-subtle)',
                   }}
                 >
-                  <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
                     <span
                       className="w-6 h-6 rounded-full font-mono text-xs font-bold flex items-center justify-center shrink-0"
                       style={{
@@ -129,7 +129,7 @@ export function VictoryOverlay({
                             (You)
                           </span>
                         )}
-                        {player.isBot && <Bot className="w-3.5 h-3.5" style={{ color: 'var(--text-muted)' }} />}
+                        {player.isBot && <Bot className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />}
                       </div>
                       {cmdNames.length > 0 && (
                         <div className="text-[11px] truncate" style={{ color: 'var(--text-secondary)' }}>
@@ -139,7 +139,7 @@ export function VictoryOverlay({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-3 text-xs font-mono shrink-0">
+                  <div className="flex items-center gap-2 sm:gap-3 flex-wrap text-xs font-mono">
                     <span style={{ color: 'var(--text-secondary)' }}>
                       Life: <strong style={{ color: 'var(--text-primary)' }}>{player.life}</strong>
                     </span>
@@ -176,7 +176,7 @@ export function VictoryOverlay({
 
         {/* Footer */}
         <div
-          className="px-6 py-4 border-t flex flex-wrap items-center justify-between gap-2"
+          className="px-3.5 sm:px-6 py-3 sm:py-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-4 border-t flex flex-wrap items-center justify-between gap-2 shrink-0"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
@@ -185,27 +185,27 @@ export function VictoryOverlay({
           <button
             type="button"
             onClick={onReviewBoard}
-            className="inline-flex items-center gap-1.5 rounded-[var(--radius-md)] px-3.5 py-2 text-xs font-medium cursor-pointer"
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-md)] px-3.5 py-2 min-h-[40px] sm:min-h-0 text-xs font-medium cursor-pointer"
             style={{
               backgroundColor: 'var(--bg-surface)',
               color: 'var(--text-secondary)',
               border: '1px solid var(--border-strong)',
             }}
           >
-            <Eye className="w-3.5 h-3.5" />
+            <Eye className="w-3.5 h-3.5 shrink-0" />
             Review Final Board
           </button>
 
           <button
             type="button"
             onClick={onExitGame}
-            className="inline-flex items-center gap-1.5 rounded-[var(--radius-md)] px-4 py-2 text-xs font-semibold cursor-pointer"
+            className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-md)] px-4 py-2 min-h-[40px] sm:min-h-0 text-xs font-semibold cursor-pointer"
             style={{
               backgroundColor: 'var(--accent-primary)',
               color: '#ffffff',
             }}
           >
-            <LogOut className="w-3.5 h-3.5" />
+            <LogOut className="w-3.5 h-3.5 shrink-0" />
             Return to Lobby / View Pod Stats
           </button>
         </div>

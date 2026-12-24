@@ -79,7 +79,7 @@ export function PendingChoiceModal({
   if (!canAct) {
     return (
       <div
-        className="fixed top-14 left-1/2 -translate-x-1/2 z-40 rounded-full border px-4 py-1.5 shadow-lg text-xs flex items-center gap-2"
+        className="fixed top-14 left-1/2 -translate-x-1/2 z-40 w-max max-w-[calc(100vw-1rem)] rounded-2xl sm:rounded-full border px-3 sm:px-4 py-1.5 shadow-lg text-xs flex items-center gap-2"
         style={{
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-strong)',
@@ -87,10 +87,10 @@ export function PendingChoiceModal({
         }}
       >
         <span
-          className="w-2 h-2 rounded-full animate-pulse"
+          className="w-2 h-2 rounded-full animate-pulse shrink-0"
           style={{ backgroundColor: 'var(--status-warning)' }}
         />
-        <span>
+        <span className="truncate">
           Waiting for <strong>{actingPlayerName}</strong>: {choice.prompt}
         </span>
       </div>
@@ -101,21 +101,22 @@ export function PendingChoiceModal({
   if (peekingBoard) {
     return (
       <div
-        className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 rounded-full border px-4 py-2 shadow-2xl flex items-center gap-3 text-xs"
+        className="fixed bottom-3 right-3 sm:bottom-5 sm:right-auto sm:left-1/2 sm:-translate-x-1/2 z-40 max-w-[calc(100vw-1.5rem)] rounded-2xl sm:rounded-full border px-3 sm:px-4 py-2 shadow-2xl flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-3 text-xs"
         style={{
           backgroundColor: 'rgba(17, 20, 27, 0.94)',
           borderColor: 'var(--accent-primary)',
           color: 'var(--text-primary)',
+          marginBottom: 'env(safe-area-inset-bottom)',
         }}
       >
-        <Eye className="w-4 h-4" style={{ color: 'var(--accent-hover)' }} />
-        <span>
+        <Eye className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+        <span className="min-w-0 truncate max-w-[210px] sm:max-w-[320px]">
           Peeking at board — <strong>{choice.prompt}</strong>
         </span>
         <button
           type="button"
           onClick={() => setPeekingBoard(false)}
-          className="rounded-full px-3 py-1 text-[11px] font-semibold cursor-pointer"
+          className="rounded-full px-3 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[11px] font-semibold cursor-pointer shrink-0"
           style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
         >
           Return to Prompt
@@ -128,48 +129,53 @@ export function PendingChoiceModal({
   if (minimized && choice.kind === 'manual_resolve') {
     return (
       <div
-        className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 rounded-full border px-4 py-2 shadow-xl flex items-center gap-3 text-xs"
+        className="fixed bottom-3 right-3 z-40 max-w-[calc(100vw-1.5rem)] rounded-2xl sm:rounded-full border px-3 sm:px-4 py-2 shadow-xl flex flex-wrap items-center gap-2 sm:gap-3 text-xs"
         style={{
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--status-warning)',
           color: 'var(--text-primary)',
+          marginBottom: 'env(safe-area-inset-bottom)',
         }}
       >
-        <Wrench className="w-4 h-4" style={{ color: 'var(--status-warning)' }} />
-        <span>
-          Manual Resolution: <strong>{choice.cardName ?? 'Card Effect'}</strong>
-        </span>
-        <button
-          type="button"
-          onClick={() => onSetMinimized(false)}
-          className="rounded px-2.5 py-1 text-[11px] font-medium cursor-pointer"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            color: 'var(--text-primary)',
-            border: '1px solid var(--border-subtle)',
-          }}
-        >
-          Reopen Prompt
-        </button>
-        <button
-          type="button"
-          onClick={() =>
-            onDispatchAction({
-              type: 'RESOLVE_CHOICE',
-              playerId: myPlayerId,
-              choiceId: choice.id,
-              approved: true,
-            })
-          }
-          className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-semibold cursor-pointer"
-          style={{
-            backgroundColor: 'var(--status-success)',
-            color: '#09150e',
-          }}
-        >
-          <Check className="w-3.5 h-3.5" />
-          Done Resolving
-        </button>
+        <div className="flex items-center gap-1.5 min-w-0 max-w-full">
+          <Wrench className="w-4 h-4 shrink-0" style={{ color: 'var(--status-warning)' }} />
+          <span className="truncate">
+            Manual Resolution: <strong>{choice.cardName ?? 'Card Effect'}</strong>
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+          <button
+            type="button"
+            onClick={() => onSetMinimized(false)}
+            className="rounded px-2.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[11px] font-medium cursor-pointer"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              color: 'var(--text-primary)',
+              border: '1px solid var(--border-subtle)',
+            }}
+          >
+            Reopen Prompt
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onDispatchAction({
+                type: 'RESOLVE_CHOICE',
+                playerId: myPlayerId,
+                choiceId: choice.id,
+                approved: true,
+              })
+            }
+            className="inline-flex items-center gap-1 rounded px-2.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[11px] font-semibold cursor-pointer"
+            style={{
+              backgroundColor: 'var(--status-success)',
+              color: '#09150e',
+            }}
+          >
+            <Check className="w-3.5 h-3.5" />
+            Done Resolving
+          </button>
+        </div>
       </div>
     );
   }
@@ -228,11 +234,11 @@ export function PendingChoiceModal({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4"
+      className="fixed inset-0 z-40 flex items-center justify-center p-2 sm:p-4"
       style={{ backgroundColor: 'rgba(12, 14, 18, 0.78)', backdropFilter: 'blur(4px)' }}
     >
       <div
-        className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-[var(--radius-lg)] border overflow-hidden shadow-2xl"
+        className="w-full max-w-[calc(100vw-1rem)] sm:max-w-2xl max-h-[92dvh] sm:max-h-[85dvh] flex flex-col rounded-[var(--radius-lg)] border overflow-hidden shadow-2xl"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
@@ -240,13 +246,13 @@ export function PendingChoiceModal({
       >
         {/* Header */}
         <div
-          className="px-5 py-3.5 border-b flex items-center justify-between gap-2"
+          className="px-3 sm:px-5 py-2.5 sm:py-3.5 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
           }}
         >
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
             {choice.kind === 'commander_zone_replacement' && (
               <Crown className="w-4 h-4 shrink-0" style={{ color: 'var(--status-warning)' }} />
             )}
@@ -271,7 +277,7 @@ export function PendingChoiceModal({
             <button
               type="button"
               onClick={() => setPeekingBoard(true)}
-              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[11px] cursor-pointer"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 color: 'var(--text-secondary)',
@@ -286,7 +292,7 @@ export function PendingChoiceModal({
               <button
                 type="button"
                 onClick={() => onSetMinimized(true)}
-                className="rounded px-2 py-1 text-[11px] cursor-pointer"
+                className="rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[11px] cursor-pointer"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   color: 'var(--text-secondary)',
@@ -300,7 +306,7 @@ export function PendingChoiceModal({
         </div>
 
         {/* Body by Choice Kind */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 space-y-3 sm:space-y-4">
           {/* 1. UNDO APPROVAL */}
           {choice.kind === 'undo_approval' && (
             <div className="space-y-3 text-sm">
@@ -354,7 +360,7 @@ export function PendingChoiceModal({
               )}
 
               <div
-                className="rounded-[var(--radius-md)] border p-3 flex items-center justify-between gap-3"
+                className="rounded-[var(--radius-md)] border p-3 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3"
                 style={{
                   backgroundColor: 'rgba(251, 191, 36, 0.08)',
                   borderColor: 'rgba(251, 191, 36, 0.35)',
@@ -369,7 +375,7 @@ export function PendingChoiceModal({
                     onOpenTabletopAssist();
                     onSetMinimized(true);
                   }}
-                  className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold shrink-0 cursor-pointer"
+                  className="inline-flex items-center justify-center gap-1.5 rounded px-3 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 w-full sm:w-auto text-xs font-semibold shrink-0 cursor-pointer"
                   style={{
                     backgroundColor: 'var(--status-warning)',
                     color: '#0c0e12',
@@ -610,7 +616,7 @@ export function PendingChoiceModal({
 
         {/* Footer Buttons */}
         <div
-          className="px-5 py-3 border-t flex items-center justify-end gap-2"
+          className="px-3 sm:px-5 py-2.5 sm:py-3 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:pb-3 border-t flex flex-wrap items-center justify-end gap-2 shrink-0"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
@@ -628,7 +634,7 @@ export function PendingChoiceModal({
                     approved: false,
                   })
                 }
-                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-3.5 py-1.5 text-xs font-medium cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 rounded-[var(--radius-sm)] px-3.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium cursor-pointer"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   color: 'var(--text-secondary)',
@@ -648,7 +654,7 @@ export function PendingChoiceModal({
                     approved: true,
                   })
                 }
-                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-3.5 py-1.5 text-xs font-semibold cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 rounded-[var(--radius-sm)] px-3.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-semibold cursor-pointer"
                 style={{
                   backgroundColor: 'var(--status-success)',
                   color: '#09150e',
@@ -670,7 +676,7 @@ export function PendingChoiceModal({
                     approved: false,
                   })
                 }
-                className="rounded-[var(--radius-sm)] px-3 py-1.5 text-xs font-medium cursor-pointer"
+                className="rounded-[var(--radius-sm)] px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium cursor-pointer"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   color: 'var(--text-secondary)',
@@ -689,7 +695,7 @@ export function PendingChoiceModal({
                     approved: true,
                   })
                 }
-                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-4 py-1.5 text-xs font-semibold cursor-pointer"
+                className="inline-flex items-center justify-center gap-1 rounded-[var(--radius-sm)] px-4 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-semibold cursor-pointer"
                 style={{
                   backgroundColor: 'var(--status-success)',
                   color: '#09150e',
@@ -711,7 +717,7 @@ export function PendingChoiceModal({
                   scryBottomIds,
                 })
               }
-              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-4 py-1.5 text-xs font-semibold cursor-pointer"
+              className="inline-flex items-center justify-center gap-1 rounded-[var(--radius-sm)] px-4 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-semibold cursor-pointer"
               style={{
                 backgroundColor: 'var(--accent-primary)',
                 color: '#fff',
@@ -732,7 +738,7 @@ export function PendingChoiceModal({
                   selectedIds,
                 })
               }
-              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-4 py-1.5 text-xs font-semibold disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              className="inline-flex items-center justify-center gap-1 rounded-[var(--radius-sm)] px-4 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-semibold disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
               style={{
                 backgroundColor: selectionCountValid ? 'var(--accent-primary)' : 'var(--bg-surface)',
                 color: selectionCountValid ? '#fff' : 'var(--text-muted)',

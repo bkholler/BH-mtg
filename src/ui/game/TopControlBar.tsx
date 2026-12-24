@@ -1,12 +1,17 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bot,
   ChevronRight,
+  Eye,
   Flag,
+  Hammer,
   Hand,
   HelpCircle,
+  Layers,
   LogOut,
+  MessageSquare,
   Moon,
+  MoreVertical,
   ShieldAlert,
   SlidersHorizontal,
   Sun,
@@ -21,6 +26,7 @@ import {
 import type { GameAction, GameRoom, GameState } from '@/types';
 import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
 import { COMBAT_SUBSTEP_SHORT, PHASE_RAIL, STEP_LABELS } from './helpers';
+import type { MobileSidebarTab } from './RightSidebar';
 import { TableSettingsPopover } from './TableSettingsPopover';
 
 export interface TopControlBarProps {
@@ -35,6 +41,11 @@ export interface TopControlBarProps {
   onApplyPreset: (preset: TableViewPreset) => void;
   onResetPrefs?: () => void;
   onToggleAssist: () => void;
+  mobileSidebarTab?: MobileSidebarTab | null;
+  onToggleMobileSidebar?: (tab: MobileSidebarTab) => void;
+  hasPinnedCard?: boolean;
+  manualToolbarOpen?: boolean;
+  onToggleManualToolbar?: () => void;
   guideOpen?: boolean;
   onOpenGuide?: () => void;
   onDispatchAction: (action: GameAction) => void;
@@ -53,12 +64,29 @@ export function TopControlBar({
   onApplyPreset,
   onResetPrefs,
   onToggleAssist,
+  mobileSidebarTab = null,
+  onToggleMobileSidebar,
+  hasPinnedCard = false,
+  manualToolbarOpen = false,
+  onToggleManualToolbar,
   guideOpen = false,
   onOpenGuide,
   onDispatchAction,
   onExitGame,
 }: TopControlBarProps): React.JSX.Element {
   const [confirmConcede, setConfirmConcede] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+
+  useEffect(() => {
+    if (!mobileMoreOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileMoreOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileMoreOpen]);
 
   const activePlayer = gameState.players[gameState.activePlayerIndex];
   const priorityPlayer = gameState.players[gameState.priorityPlayerIndex];
@@ -145,13 +173,13 @@ export function TopControlBar({
 
   return (
     <header
-      className="relative z-30 flex flex-wrap xl:flex-nowrap items-center justify-between gap-2 px-3 py-1.5 min-h-[44px] border-b shrink-0 mtg-chrome-bar"
+      className="relative z-30 flex flex-wrap xl:flex-nowrap items-center justify-between gap-1.5 lg:gap-2 px-2 py-1 lg:px-3 lg:py-1.5 min-h-[44px] border-b shrink-0 mtg-chrome-bar"
     >
       {/* Left: Room Title, Turn #, Active Player & Priority */}
-      <div className="flex items-center gap-2 min-w-0 shrink">
-        <div className="flex items-center gap-1.5 min-w-0">
+      <div className="order-1 lg:order-1 flex items-center gap-1.5 lg:gap-2 min-w-0 shrink">
+        <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
           <span
-            className="text-xs font-semibold tracking-tight truncate max-w-[128px]"
+            className="hidden sm:inline text-xs font-semibold tracking-tight truncate max-w-[128px]"
             style={{ color: 'var(--text-primary)' }}
             title={room.name}
           >
@@ -159,7 +187,7 @@ export function TopControlBar({
           </span>
           {room.isSoloGoldfish && (
             <span
-              className="rounded px-1.5 py-0.5 text-[10px] font-medium uppercase shrink-0"
+              className="hidden sm:inline rounded px-1.5 py-0.5 text-[10px] font-medium uppercase shrink-0"
               style={{
                 backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.14))',
                 color: 'var(--accent-hover)',
@@ -171,7 +199,7 @@ export function TopControlBar({
           {isFullManual && (
             <span
               data-testid="full-manual-badge"
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide shrink-0"
+              className="inline-flex items-center gap-0.5 sm:gap-1 rounded px-1 sm:px-1.5 py-0.5 text-[9px] sm:text-[10px] font-bold uppercase tracking-wide shrink-0"
               style={{
                 backgroundColor: 'rgba(251, 191, 36, 0.2)',
                 color: 'var(--status-warning)',
@@ -179,13 +207,15 @@ export function TopControlBar({
               }}
               title="Full Manual Tabletop Mode — zero mana/timing/trigger restrictions"
             >
-              <Hand className="w-3 h-3" />
-              Full Manual
+              <Hand className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
+              <span>
+                <span className="hidden sm:inline">Full </span>Manual
+              </span>
             </span>
           )}
           {dayNight && (
             <span
-              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase shrink-0"
+              className="inline-flex items-center gap-0.5 rounded px-1 sm:px-1.5 py-0.5 text-[9px] sm:text-[10px] font-semibold uppercase shrink-0"
               style={{
                 backgroundColor:
                   dayNight === 'day' ? 'rgba(251, 191, 36, 0.16)' : 'rgba(99, 102, 241, 0.2)',
@@ -194,7 +224,7 @@ export function TopControlBar({
               title={`Current cycle: ${dayNight}`}
             >
               {dayNight === 'day' ? <Sun className="w-3 h-3" /> : <Moon className="w-3 h-3" />}
-              {dayNight}
+              <span className="hidden sm:inline">{dayNight}</span>
             </span>
           )}
         </div>
@@ -205,7 +235,7 @@ export function TopControlBar({
         />
 
         {/* Turn & Active Player */}
-        <div className="flex items-center gap-1.5 text-xs min-w-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 text-xs min-w-0">
           <span
             className="rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold shrink-0"
             style={{
@@ -219,7 +249,7 @@ export function TopControlBar({
           {activePlayer && (
             <span className="inline-flex items-center gap-1 text-xs min-w-0" style={{ color: 'var(--text-secondary)' }}>
               <strong
-                className="truncate max-w-[124px]"
+                className="truncate max-w-[68px] sm:max-w-[124px]"
                 style={{ color: isMyTurn ? 'var(--text-primary)' : 'var(--text-secondary)' }}
                 title={`Active turn: ${activePlayer.name}`}
               >
@@ -233,7 +263,7 @@ export function TopControlBar({
         {/* Priority Indicator */}
         {isPlaying && (
           <div
-            className="inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-semibold shrink-0 whitespace-nowrap"
+            className="inline-flex items-center gap-1 sm:gap-1.5 rounded-full px-1.5 sm:px-2 py-0.5 text-[10px] sm:text-[11px] font-semibold shrink-0 whitespace-nowrap"
             style={
               hasPriority
                 ? {
@@ -247,22 +277,32 @@ export function TopControlBar({
                     border: '1px solid var(--border-subtle)',
                   }
             }
+            title={hasPriority ? 'Your Priority' : `Priority: ${priorityPlayer?.name ?? '—'}`}
           >
             <span
-              className="w-1.5 h-1.5 rounded-full"
+              className="w-1.5 h-1.5 rounded-full shrink-0"
               style={{
                 backgroundColor: hasPriority ? 'var(--status-success)' : 'var(--text-muted)',
               }}
             />
-            {hasPriority
-              ? 'Your Priority'
-              : `Priority: ${priorityPlayer?.name ?? '—'}`}
+            <span className="hidden sm:inline">
+              {hasPriority
+                ? 'Your Priority'
+                : `Priority: ${priorityPlayer?.name ?? '—'}`}
+            </span>
+            <span aria-hidden="true" className="sm:hidden truncate max-w-[52px]">
+              {hasPriority ? 'You' : priorityPlayer?.name ?? '—'}
+            </span>
           </div>
         )}
       </div>
 
-      {/* Center: Visual Phase & Step Rail (Directly clickable per phase & combat substep in Full Manual mode!) */}
-      <nav aria-label="Turn Phases" className="flex items-center gap-0.5 overflow-x-auto max-w-full shrink-0">
+      {/* Center (Row 2 on <lg): Horizontally Scrollable Single-Line Phase Rail + Compact Mobile Drawer Triggers */}
+      <div className="order-3 lg:order-2 w-full lg:w-auto flex items-center justify-between gap-1.5 border-t border-white/5 pt-1 lg:border-t-0 lg:pt-0 min-w-0 shrink-0">
+        <nav
+          aria-label="Turn Phases"
+          className="flex items-center gap-1 lg:gap-0.5 overflow-x-auto no-scrollbar flex-nowrap max-w-full min-w-0 flex-1 lg:flex-none"
+        >
         {isFullManual ? (
           ([
             { step: 'untap' as const, label: 'Untap', title: 'Jump to Untap Step' },
@@ -293,7 +333,7 @@ export function TopControlBar({
                     step: chip.step,
                   })
                 }
-                className="inline-flex items-center gap-0.5 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors cursor-pointer hover:brightness-110"
+                className="inline-flex items-center gap-0.5 rounded-[var(--radius-sm)] px-2 py-1 lg:px-1.5 lg:py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer hover:brightness-110"
                 style={
                   isCurrent
                     ? {
@@ -323,7 +363,7 @@ export function TopControlBar({
             return (
               <div
                 key={item.id}
-                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors"
+                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 lg:px-1.5 lg:py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors"
                 style={
                   isCurrent
                     ? {
@@ -351,17 +391,150 @@ export function TopControlBar({
             );
           })
         )}
-      </nav>
+        </nav>
 
-      {/* Right: Primary Pass Action, Auto-Pass, Full Control, Settings, Undo, Assist, Guide, Concede, Leave */}
-      <div className="flex items-center gap-1.5 shrink-0">
+        {/* Compact Mobile / Tablet RightSidebar Sheet Triggers + Manual Toolbar Toggle (<lg only) */}
+        {onToggleMobileSidebar && (
+          <div
+            className="flex lg:hidden items-center gap-1 shrink-0 pl-1.5 border-l"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <button
+              type="button"
+              onClick={() => onToggleMobileSidebar('stack')}
+              aria-label={`Open Stack (${gameState.stack.length})`}
+              className="relative inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 sm:px-2 py-1 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
+              style={
+                mobileSidebarTab === 'stack'
+                  ? {
+                      backgroundColor: 'var(--accent-primary)',
+                      color: '#ffffff',
+                      border: '1px solid var(--accent-hover)',
+                    }
+                  : gameState.stack.length > 0
+                    ? {
+                        backgroundColor: 'rgba(59, 130, 246, 0.22)',
+                        color: 'var(--accent-hover)',
+                        border: '1px solid rgba(96, 165, 250, 0.65)',
+                        boxShadow: '0 0 10px rgba(59, 130, 246, 0.35)',
+                      }
+                    : {
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-secondary)',
+                        border: '1px solid var(--border-subtle)',
+                      }
+              }
+              title="Open Stack (LIFO)"
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Stack</span>
+              {gameState.stack.length > 0 && (
+                <span
+                  className="inline-flex items-center justify-center min-w-4 h-4 rounded-full px-1 font-mono text-[9px] font-bold"
+                  style={{
+                    backgroundColor:
+                      mobileSidebarTab === 'stack' ? 'rgba(0,0,0,0.28)' : 'var(--accent-primary)',
+                    color: '#ffffff',
+                  }}
+                >
+                  {gameState.stack.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onToggleMobileSidebar('inspector')}
+              aria-label="Open Card Inspector"
+              className="relative inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 sm:px-2 py-1 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
+              style={
+                mobileSidebarTab === 'inspector'
+                  ? {
+                      backgroundColor: 'var(--accent-primary)',
+                      color: '#ffffff',
+                      border: '1px solid var(--accent-hover)',
+                    }
+                  : hasPinnedCard
+                    ? {
+                        backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))',
+                        color: 'var(--accent-hover)',
+                        border: '1px solid var(--mtg-accent-border, rgba(59, 130, 246, 0.45))',
+                      }
+                    : {
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-secondary)',
+                        border: '1px solid var(--border-subtle)',
+                      }
+              }
+              title="Open Card Inspector"
+            >
+              <Eye className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Inspect</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onToggleMobileSidebar('log')}
+              aria-label="Open Game Log and Chat"
+              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 sm:px-2 py-1 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
+              style={
+                mobileSidebarTab === 'log'
+                  ? {
+                      backgroundColor: 'var(--accent-primary)',
+                      color: '#ffffff',
+                      border: '1px solid var(--accent-hover)',
+                    }
+                  : {
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: 'var(--text-secondary)',
+                      border: '1px solid var(--border-subtle)',
+                    }
+              }
+              title="Open Game Log & Chat"
+            >
+              <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Log</span>
+            </button>
+
+            {onToggleManualToolbar && (isFullManual || manualToolbarOpen) && (
+              <button
+                type="button"
+                onClick={onToggleManualToolbar}
+                aria-label="Toggle Manual Tools"
+                aria-pressed={manualToolbarOpen}
+                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 sm:px-2 py-1 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
+                style={
+                  manualToolbarOpen
+                    ? {
+                        backgroundColor: 'rgba(251, 191, 36, 0.22)',
+                        color: 'var(--status-warning)',
+                        border: '1px solid rgba(251, 191, 36, 0.5)',
+                      }
+                    : {
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--status-warning)',
+                        border: '1px solid rgba(251, 191, 36, 0.35)',
+                      }
+                }
+                title="Show or hide Full Manual Tabletop Toolbar"
+              >
+                <Hammer className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Tools</span>
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Right: Primary Pass Action, Settings, Assist, and Secondary Controls (inline via lg:contents on desktop; overflow popover on <lg) */}
+      <div className="order-2 lg:order-3 flex items-center gap-1 lg:gap-1.5 shrink-0">
         {isPlaying && (
-          <div data-tutorial-target="table-priority-controls" className="inline-flex items-center gap-1.5">
+          <div data-tutorial-target="table-priority-controls" className="inline-flex items-center gap-1.5 lg:order-1">
             <button
               type="button"
               disabled={!canPassPriority}
               onClick={() => onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId })}
-              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 sm:px-2.5 py-1 min-h-[30px] lg:min-h-0 text-[11px] font-semibold whitespace-nowrap transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
               style={{
                 backgroundColor: canPassPriority ? 'var(--accent-primary)' : 'var(--bg-elevated)',
                 color: canPassPriority ? '#ffffff' : 'var(--text-muted)',
@@ -369,98 +542,28 @@ export function TopControlBar({
               }}
               title="Pass Priority (Space)"
             >
-              <ChevronRight className="w-3.5 h-3.5" />
+              <ChevronRight className="w-3.5 h-3.5 shrink-0" />
               {primaryPassLabel}
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={Boolean(myPlayer?.autoPass)}
-              onClick={() => onDispatchAction({ type: 'TOGGLE_AUTO_PASS', playerId: myPlayerId })}
-              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer"
-              style={
-                myPlayer?.autoPass
-                  ? {
-                      backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))',
-                      color: 'var(--accent-hover)',
-                      border: '1px solid var(--mtg-accent-border, rgba(59, 130, 246, 0.5))',
-                    }
-                  : {
-                      backgroundColor: 'var(--bg-elevated)',
-                      color: 'var(--text-secondary)',
-                      border: '1px solid var(--border-subtle)',
-                    }
-              }
-              title="Auto-Pass: skips empty steps and opponent priority when you have no responses, while always stopping on Main 1, Combat (with creatures or instants), Main 2, and triggers"
-            >
-              Auto
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={Boolean(myPlayer?.holdFullControl)}
-              onClick={() => onDispatchAction({ type: 'TOGGLE_FULL_CONTROL', playerId: myPlayerId })}
-              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer"
-              style={
-                myPlayer?.holdFullControl
-                  ? {
-                      backgroundColor: 'rgba(251, 191, 36, 0.16)',
-                      color: 'var(--status-warning)',
-                      border: '1px solid rgba(251, 191, 36, 0.45)',
-                    }
-                  : {
-                      backgroundColor: 'var(--bg-elevated)',
-                      color: 'var(--text-secondary)',
-                      border: '1px solid var(--border-subtle)',
-                    }
-              }
-              title="Full Control: hold priority at every step and after every cast"
-            >
-              <SlidersHorizontal className="w-3 h-3" />
-              <span className="hidden 2xl:inline">Hold</span>
             </button>
           </div>
         )}
 
         {/* Consolidated Visual & Tabletop Settings Popover */}
-        <TableSettingsPopover
-          prefs={prefs}
-          onUpdatePrefs={onUpdatePrefs}
-          onApplyPreset={onApplyPreset}
-          onResetPrefs={onResetPrefs}
-          variant="topbar"
-        />
-
-        {/* Undo Request */}
-        {gameState.settings.allowUndo && isPlaying && (
-          <button
-            type="button"
-            disabled={!gameState.undoHistory || gameState.undoHistory.length === 0}
-            onClick={() =>
-              onDispatchAction({
-                type: 'REQUEST_UNDO',
-                playerId: myPlayerId,
-                reason: 'Requested rollback',
-              })
-            }
-            className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-            style={{
-              backgroundColor: 'var(--bg-elevated)',
-              color: 'var(--text-secondary)',
-              border: '1px solid var(--border-subtle)',
-            }}
-            title="Request host-approved undo"
-          >
-            <Undo2 className="w-3.5 h-3.5" />
-            <span className="hidden 2xl:inline">Undo</span>
-          </button>
-        )}
+        <div className="lg:order-4">
+          <TableSettingsPopover
+            prefs={prefs}
+            onUpdatePrefs={onUpdatePrefs}
+            onApplyPreset={onApplyPreset}
+            onResetPrefs={onResetPrefs}
+            variant="topbar"
+          />
+        </div>
 
         {/* Tabletop Assist Toggle */}
         <button
           type="button"
           onClick={onToggleAssist}
-          className="relative inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-semibold cursor-pointer"
+          className="lg:order-6 relative inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 min-h-[30px] lg:min-h-0 text-[11px] font-semibold cursor-pointer"
           style={
             assistOpen
               ? {
@@ -491,92 +594,224 @@ export function TopControlBar({
           )}
         </button>
 
-        {/* Interactive Guide Toggle */}
-        {onOpenGuide && (
-          <button
-            type="button"
-            data-tutorial-target="table-guide-btn"
-            onClick={onOpenGuide}
-            aria-label="Open Table Guide"
-            title="Interactive Table Controls Guide"
-            className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-medium cursor-pointer"
-            style={
-              guideOpen
-                ? {
-                    backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))',
-                    color: 'var(--accent-hover)',
-                    border: '1px solid var(--mtg-accent-border, rgba(59, 130, 246, 0.5))',
-                  }
-                : {
-                    backgroundColor: 'var(--bg-elevated)',
-                    color: 'var(--text-secondary)',
-                    border: '1px solid var(--border-subtle)',
-                  }
-            }
-          >
-            <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" />
-            <span className="hidden lg:inline">Guide</span>
-          </button>
-        )}
-
-        {/* Concede */}
-        {isPlaying && myPlayer && !myPlayer.eliminated && (
-          confirmConcede ? (
-            <div className="inline-flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmConcede(false);
-                  onDispatchAction({ type: 'CONCEDE', playerId: myPlayerId });
-                }}
-                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-semibold cursor-pointer"
-                style={{ backgroundColor: 'var(--status-damage)', color: '#0c0e12' }}
-              >
-                <ShieldAlert className="w-3 h-3" />
-                Confirm
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmConcede(false)}
-                className="rounded-[var(--radius-sm)] px-1.5 py-1 text-[11px] cursor-pointer"
-                style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
-              >
-                No
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmConcede(true)}
-              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-medium cursor-pointer"
-              style={{
-                backgroundColor: 'var(--bg-elevated)',
-                color: 'var(--text-muted)',
-                border: '1px solid rgba(255, 255, 255, 0.08)',
-              }}
-              title="Concede the current match"
-            >
-              <Flag className="w-3.5 h-3.5" />
-              <span className="hidden 2xl:inline">Concede</span>
-            </button>
-          )
-        )}
-
-        {/* Leave Room */}
+        {/* Mobile / Tablet Overflow Menu Trigger (<lg only) */}
         <button
           type="button"
-          onClick={onExitGame}
-          className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-medium cursor-pointer"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            color: 'var(--text-secondary)',
-            border: '1px solid var(--border-subtle)',
-          }}
-          title="Leave room and return to lobby"
+          onClick={() => setMobileMoreOpen((prev) => !prev)}
+          aria-expanded={mobileMoreOpen}
+          aria-label="More table controls"
+          className="lg:hidden inline-flex items-center justify-center rounded-[var(--radius-sm)] px-1.5 py-1 min-h-[30px] cursor-pointer"
+          style={
+            mobileMoreOpen
+              ? {
+                  backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))',
+                  color: 'var(--accent-hover)',
+                  border: '1px solid var(--mtg-accent-border, rgba(59, 130, 246, 0.5))',
+                }
+              : {
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-secondary)',
+                  border: '1px solid var(--border-subtle)',
+                }
+          }
+          title="Auto-Pass, Full Control, Undo, Guide, Concede & Leave"
         >
-          <LogOut className="w-3.5 h-3.5" />
-          <span className="hidden 2xl:inline">Leave</span>
+          <MoreVertical className="w-3.5 h-3.5" />
         </button>
+
+        {mobileMoreOpen && (
+          <div
+            className="fixed inset-0 z-40 lg:hidden"
+            onClick={() => setMobileMoreOpen(false)}
+            aria-hidden="true"
+          />
+        )}
+
+        {/* Secondary Controls: Inline in exact original desktop order via `lg:contents`; clean popover on `<lg` */}
+        <div
+          className={
+            mobileMoreOpen
+              ? 'fixed right-2 top-[46px] z-50 w-52 rounded-[var(--radius-md)] border p-2 shadow-2xl flex flex-col gap-1.5 mtg-popover-panel lg:static lg:w-auto lg:p-0 lg:border-0 lg:shadow-none lg:bg-transparent lg:contents'
+              : 'hidden lg:contents'
+          }
+        >
+          {isPlaying && (
+            <>
+              <button
+                type="button"
+                aria-pressed={Boolean(myPlayer?.autoPass)}
+                onClick={() => {
+                  onDispatchAction({ type: 'TOGGLE_AUTO_PASS', playerId: myPlayerId });
+                  setMobileMoreOpen(false);
+                }}
+                className="lg:order-2 inline-flex items-center justify-between lg:justify-center gap-1.5 lg:gap-1 rounded-[var(--radius-sm)] px-2.5 py-1.5 lg:px-2 lg:py-1 text-xs lg:text-[11px] font-medium whitespace-nowrap cursor-pointer w-full lg:w-auto"
+                style={
+                  myPlayer?.autoPass
+                    ? {
+                        backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))',
+                        color: 'var(--accent-hover)',
+                        border: '1px solid var(--mtg-accent-border, rgba(59, 130, 246, 0.5))',
+                      }
+                    : {
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-secondary)',
+                        border: '1px solid var(--border-subtle)',
+                      }
+                }
+                title="Auto-Pass: skips empty steps and opponent priority when you have no responses, while always stopping on Main 1, Combat (with creatures or instants), Main 2, and triggers"
+              >
+                Auto
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={Boolean(myPlayer?.holdFullControl)}
+                onClick={() => {
+                  onDispatchAction({ type: 'TOGGLE_FULL_CONTROL', playerId: myPlayerId });
+                  setMobileMoreOpen(false);
+                }}
+                className="lg:order-3 inline-flex items-center gap-1.5 lg:gap-1 rounded-[var(--radius-sm)] px-2.5 py-1.5 lg:px-2 lg:py-1 text-xs lg:text-[11px] font-medium whitespace-nowrap cursor-pointer w-full lg:w-auto"
+                style={
+                  myPlayer?.holdFullControl
+                    ? {
+                        backgroundColor: 'rgba(251, 191, 36, 0.16)',
+                        color: 'var(--status-warning)',
+                        border: '1px solid rgba(251, 191, 36, 0.45)',
+                      }
+                    : {
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-secondary)',
+                        border: '1px solid var(--border-subtle)',
+                      }
+                }
+                title="Full Control: hold priority at every step and after every cast"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 lg:w-3 lg:h-3" />
+                <span className="lg:hidden 2xl:inline">Hold</span>
+              </button>
+            </>
+          )}
+
+          {/* Undo Request */}
+          {gameState.settings.allowUndo && isPlaying && (
+            <button
+              type="button"
+              disabled={!gameState.undoHistory || gameState.undoHistory.length === 0}
+              onClick={() => {
+                onDispatchAction({
+                  type: 'REQUEST_UNDO',
+                  playerId: myPlayerId,
+                  reason: 'Requested rollback',
+                });
+                setMobileMoreOpen(false);
+              }}
+              className="lg:order-5 inline-flex items-center gap-1.5 lg:gap-1 rounded-[var(--radius-sm)] px-2.5 py-1.5 lg:px-2 lg:py-1 text-xs lg:text-[11px] font-medium disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed w-full lg:w-auto"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--text-secondary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+              title="Request host-approved undo"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              <span className="lg:hidden 2xl:inline">Undo</span>
+            </button>
+          )}
+
+          {/* Interactive Guide Toggle */}
+          {onOpenGuide && (
+            <button
+              type="button"
+              data-tutorial-target="table-guide-btn"
+              onClick={() => {
+                setMobileMoreOpen(false);
+                onOpenGuide();
+              }}
+              aria-label="Open Table Guide"
+              title="Interactive Table Controls Guide"
+              className="lg:order-7 inline-flex items-center gap-1.5 lg:gap-1 rounded-[var(--radius-sm)] px-2.5 py-1.5 lg:px-2 lg:py-1 text-xs lg:text-[11px] font-medium cursor-pointer w-full lg:w-auto"
+              style={
+                guideOpen
+                  ? {
+                      backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))',
+                      color: 'var(--accent-hover)',
+                      border: '1px solid var(--mtg-accent-border, rgba(59, 130, 246, 0.5))',
+                    }
+                  : {
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: 'var(--text-secondary)',
+                      border: '1px solid var(--border-subtle)',
+                    }
+              }
+            >
+              <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Guide</span>
+            </button>
+          )}
+
+          {/* Concede */}
+          {isPlaying && myPlayer && !myPlayer.eliminated && (
+            confirmConcede ? (
+              <div className="lg:order-8 inline-flex items-center gap-1 w-full lg:w-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmConcede(false);
+                    setMobileMoreOpen(false);
+                    onDispatchAction({ type: 'CONCEDE', playerId: myPlayerId });
+                  }}
+                  className="flex-1 lg:flex-none inline-flex items-center justify-center gap-1 rounded-[var(--radius-sm)] px-2 py-1.5 lg:py-1 text-xs lg:text-[11px] font-semibold cursor-pointer"
+                  style={{ backgroundColor: 'var(--status-damage)', color: '#0c0e12' }}
+                >
+                  <ShieldAlert className="w-3 h-3" />
+                  Confirm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmConcede(false)}
+                  className="rounded-[var(--radius-sm)] px-2 lg:px-1.5 py-1.5 lg:py-1 text-xs lg:text-[11px] cursor-pointer"
+                  style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+                >
+                  No
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmConcede(true)}
+                className="lg:order-8 inline-flex items-center gap-1.5 lg:gap-1 rounded-[var(--radius-sm)] px-2.5 py-1.5 lg:px-2 lg:py-1 text-xs lg:text-[11px] font-medium cursor-pointer w-full lg:w-auto"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-muted)',
+                  border: '1px solid rgba(255, 255, 255, 0.08)',
+                }}
+                title="Concede the current match"
+              >
+                <Flag className="w-3.5 h-3.5" />
+                <span className="lg:hidden 2xl:inline">Concede</span>
+              </button>
+            )
+          )}
+
+          {/* Leave Room */}
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMoreOpen(false);
+              onExitGame();
+            }}
+            className="lg:order-9 inline-flex items-center gap-1.5 lg:gap-1 rounded-[var(--radius-sm)] px-2.5 py-1.5 lg:px-2 lg:py-1 text-xs lg:text-[11px] font-medium cursor-pointer w-full lg:w-auto"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--text-secondary)',
+              border: '1px solid var(--border-subtle)',
+            }}
+            title="Leave room and return to lobby"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span className="lg:hidden 2xl:inline">Leave</span>
+          </button>
+        </div>
       </div>
     </header>
   );

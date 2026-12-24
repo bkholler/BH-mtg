@@ -146,8 +146,24 @@ export function DeckbuilderView({
     currentScryfallId?: string;
   } | null>(null);
 
+  // Mobile/tablet pane switcher (<lg) & compact mobile inspector modal
+  const [mobilePane, setMobilePane] = useState<'decks' | 'decklist' | 'add'>(
+    decks.length > 0 || sharedDecks.length > 0 ? 'decklist' : 'decks'
+  );
+  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
+  const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
+
   const isOwnDeck = Boolean(draftDeck && draftDeck.ownerUid === user.uid);
   const currentVisibility: DeckVisibility = getDeckVisibility(draftDeck);
+
+  useEffect(() => {
+    if (!mobileInspectorOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileInspectorOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileInspectorOpen]);
 
   // Keep selected deck synced when decks/sharedDecks props update (e.g. initial async load)
   useEffect(() => {
@@ -214,6 +230,9 @@ export function DeckbuilderView({
     setDirty(false);
     setSaveMessage(null);
     setInspectedCard(deck.commanders[0]?.card ?? deck.cards[0]?.card ?? null);
+    setMobilePane('decklist');
+    setMobileInspectorOpen(false);
+    setMobileActionsOpen(false);
   };
 
   const updateDraft = (updater: (prev: Deck) => Deck) => {
@@ -642,52 +661,116 @@ export function DeckbuilderView({
     }
   };
 
+  const openCardInspector = (card?: CardData | null) => {
+    if (!card) return;
+    setInspectedCard(card);
+    setMobileInspectorOpen(true);
+  };
+
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-      {/* Left Sidebar: Deck List */}
-      <aside
-        className="lg:col-span-3 xl:col-span-2 border p-3.5 space-y-3"
+    <div className="space-y-3 lg:space-y-0">
+      {/* Mobile / Tablet Pane Switcher (<lg only) */}
+      <div
+        role="tablist"
+        aria-label="Deckbuilder sections"
+        className="lg:hidden grid grid-cols-3 gap-1 p-1 border"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
           borderRadius: 'var(--radius-lg)',
         }}
       >
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
-            Your Decks ({decks.length})
-          </h2>
-          <button
-            type="button"
-            onClick={() => void handleCreateNewDeck()}
-            className="px-2 py-1 text-xs font-medium flex items-center gap-1 cursor-pointer"
-            style={{
-              backgroundColor: 'var(--accent-primary)',
-              color: '#ffffff',
-              borderRadius: 'var(--radius-sm)',
-            }}
-          >
-            <Plus className="w-3.5 h-3.5" />
-            New
-          </button>
-        </div>
+        {(
+          [
+            { id: 'decks' as const, label: 'My Decks', badge: `${decks.length}` },
+            {
+              id: 'decklist' as const,
+              label: 'Decklist',
+              badge: validation ? `${validation.totalCards}` : undefined,
+            },
+            { id: 'add' as const, label: 'Add Cards', badge: undefined },
+          ] as const
+        ).map((pane) => {
+          const active = mobilePane === pane.id;
+          return (
+            <button
+              key={pane.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setMobilePane(pane.id)}
+              className="min-h-[40px] px-2 py-1.5 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+              style={{
+                backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
+                color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                border: active ? '1px solid var(--border-strong)' : '1px solid transparent',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              <span className="truncate">{pane.label}</span>
+              {pane.badge !== undefined && (
+                <span
+                  className="px-1.5 py-0.2 text-[10px]"
+                  style={{
+                    backgroundColor: 'var(--bg-canvas)',
+                    color: active ? 'var(--accent-hover)' : 'var(--text-muted)',
+                    fontFamily: 'var(--font-mono)',
+                    borderRadius: 'var(--radius-sm)',
+                  }}
+                >
+                  {pane.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
 
-        <button
-          type="button"
-          onClick={() => setShowImportModal(true)}
-          className="w-full py-2 px-3 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110"
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        {/* Left Sidebar: Deck List */}
+        <aside
+          className={`${mobilePane === 'decks' ? 'block' : 'hidden lg:block'} lg:col-span-3 xl:col-span-2 border p-3.5 space-y-3 min-w-0`}
           style={{
-            backgroundColor: 'var(--bg-elevated)',
-            borderColor: 'var(--border-strong)',
-            color: 'var(--text-primary)',
-            borderRadius: 'var(--radius-md)',
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+            borderRadius: 'var(--radius-lg)',
           }}
         >
-          <Upload className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
-          Import from Archidekt
-        </button>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-secondary)' }}>
+              Your Decks ({decks.length})
+            </h2>
+            <button
+              type="button"
+              onClick={() => void handleCreateNewDeck()}
+              className="px-2.5 lg:px-2 py-1.5 lg:py-1 min-h-[36px] lg:min-h-0 text-xs font-medium flex items-center gap-1 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--accent-primary)',
+                color: '#ffffff',
+                borderRadius: 'var(--radius-sm)',
+              }}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              New
+            </button>
+          </div>
 
-        <div className="space-y-1.5 max-h-[340px] overflow-y-auto pr-0.5">
+          <button
+            type="button"
+            onClick={() => setShowImportModal(true)}
+            className="w-full py-2.5 lg:py-2 px-3 min-h-[42px] lg:min-h-0 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-strong)',
+              color: 'var(--text-primary)',
+              borderRadius: 'var(--radius-md)',
+            }}
+          >
+            <Upload className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+            Import from Archidekt
+          </button>
+
+          <div className="space-y-1.5 max-h-[52dvh] lg:max-h-[340px] overflow-y-auto pr-0.5">
           {decks.map((deck) => {
             const isSelected = deck.id === selectedDeckId;
             const total =
@@ -842,7 +925,7 @@ export function DeckbuilderView({
               <button
                 type="button"
                 onClick={() => void handleDuplicateDeck()}
-                className="py-1.5 px-2 text-[11px] border flex items-center justify-center gap-1 cursor-pointer"
+                className="py-2 lg:py-1.5 px-2 min-h-[38px] lg:min-h-0 text-[11px] border flex items-center justify-center gap-1 cursor-pointer"
                 style={{
                   backgroundColor: isOwnDeck ? 'var(--bg-canvas)' : 'var(--accent-primary)',
                   borderColor: isOwnDeck ? 'var(--border-subtle)' : 'var(--accent-primary)',
@@ -856,7 +939,7 @@ export function DeckbuilderView({
               <button
                 type="button"
                 onClick={openExportModal}
-                className="py-1.5 px-2 text-[11px] border flex items-center justify-center gap-1 cursor-pointer"
+                className="py-2 lg:py-1.5 px-2 min-h-[38px] lg:min-h-0 text-[11px] border flex items-center justify-center gap-1 cursor-pointer"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   borderColor: 'var(--border-subtle)',
@@ -872,7 +955,7 @@ export function DeckbuilderView({
               type="button"
               disabled={launchingMode !== null}
               onClick={() => void handleLaunchPlaytest('solo')}
-              className="w-full py-1.5 px-2.5 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="w-full py-2 lg:py-1.5 px-2.5 min-h-[40px] lg:min-h-0 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 borderColor: 'var(--border-strong)',
@@ -887,7 +970,7 @@ export function DeckbuilderView({
               type="button"
               disabled={launchingMode !== null}
               onClick={() => void handleLaunchPlaytest('bots')}
-              className="w-full py-1.5 px-2.5 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="w-full py-2 lg:py-1.5 px-2.5 min-h-[40px] lg:min-h-0 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 borderColor: 'var(--border-strong)',
@@ -902,7 +985,7 @@ export function DeckbuilderView({
               <button
                 type="button"
                 onClick={() => void handleDeleteCurrent()}
-                className="w-full py-1.5 px-2 text-[11px] border flex items-center justify-center gap-1 cursor-pointer"
+                className="w-full py-2 lg:py-1.5 px-2 min-h-[38px] lg:min-h-0 text-[11px] border flex items-center justify-center gap-1 cursor-pointer"
                 style={{
                   backgroundColor: 'transparent',
                   borderColor: 'var(--border-subtle)',
@@ -919,10 +1002,12 @@ export function DeckbuilderView({
       </aside>
 
       {/* Main Workspace */}
-      <section className="lg:col-span-9 xl:col-span-7 space-y-4 min-w-0">
+      <section
+        className={`${mobilePane === 'decklist' || mobilePane === 'add' ? 'block' : 'hidden lg:block'} lg:col-span-9 xl:col-span-7 space-y-4 min-w-0`}
+      >
         {!draftDeck ? (
           <div
-            className="p-10 border text-center space-y-3"
+            className="p-6 sm:p-10 border text-center space-y-3"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
@@ -933,52 +1018,65 @@ export function DeckbuilderView({
             <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
               Import directly from Archidekt (URL or text export) or build from live Scryfall search.
             </p>
+            <button
+              type="button"
+              onClick={() => setMobilePane('decks')}
+              className="lg:hidden px-4 py-2 min-h-[40px] text-xs font-semibold cursor-pointer"
+              style={{
+                backgroundColor: 'var(--accent-primary)',
+                color: '#ffffff',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              Browse My Decks
+            </button>
           </div>
         ) : (
           <>
             {/* Deck Header Bar */}
             <div
-              className="p-4 border space-y-3"
+              className="p-3.5 sm:p-4 border space-y-3"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border-subtle)',
                 borderRadius: 'var(--radius-lg)',
               }}
             >
-              {!isOwnDeck && (
-                <div
-                  className="px-3 py-2 border flex flex-wrap items-center justify-between gap-2 text-xs"
-                  style={{
-                    backgroundColor: 'rgba(34, 197, 94, 0.08)',
-                    borderColor: 'var(--status-success)',
-                    borderRadius: 'var(--radius-md)',
-                  }}
-                >
-                  <div className="flex items-center gap-2">
-                    <Globe className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />
-                    <span>
-                      Shared by <strong>{draftDeck.ownerName}</strong> &middot; Public Pod Deck
-                      (Read-Only)
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleDuplicateDeck()}
-                    className="px-2.5 py-1 text-xs font-medium flex items-center gap-1 cursor-pointer"
+              <div className={mobilePane === 'decklist' ? 'space-y-3' : 'hidden lg:block space-y-3'}>
+                {!isOwnDeck && (
+                  <div
+                    className="px-3 py-2 border flex flex-wrap items-center justify-between gap-2 text-xs"
                     style={{
-                      backgroundColor: 'var(--accent-primary)',
-                      color: '#ffffff',
-                      borderRadius: 'var(--radius-sm)',
+                      backgroundColor: 'rgba(34, 197, 94, 0.08)',
+                      borderColor: 'var(--status-success)',
+                      borderRadius: 'var(--radius-md)',
                     }}
                   >
-                    <Copy className="w-3 h-3" />
-                    Copy to My Decks
-                  </button>
-                </div>
-              )}
+                    <div className="flex items-center gap-2">
+                      <Globe className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />
+                      <span>
+                        Shared by <strong>{draftDeck.ownerName}</strong> &middot; Public Pod Deck
+                        (Read-Only)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDuplicateDeck()}
+                      className="px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--accent-primary)',
+                        color: '#ffffff',
+                        borderRadius: 'var(--radius-sm)',
+                      }}
+                    >
+                      <Copy className="w-3 h-3" />
+                      Copy to My Decks
+                    </button>
+                  </div>
+                )}
 
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex-1 min-w-[200px] space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[200px] space-y-1">
                     <input
                       type="text"
                       aria-label="Deck name"
@@ -1003,348 +1101,525 @@ export function DeckbuilderView({
                       className="w-full text-xs bg-transparent outline-none"
                       style={{ color: 'var(--text-muted)' }}
                     />
-                  <div className="flex items-center flex-wrap gap-2.5 text-xs">
-                    {validation && (
-                      <>
-                        <ColorIdentityPips colors={validation.colorIdentity} size="sm" />
-                        <span
-                          className="px-2 py-0.5 font-semibold border"
+                    <div className="flex items-center flex-wrap gap-2 sm:gap-2.5 text-xs">
+                      {validation && (
+                        <>
+                          <ColorIdentityPips colors={validation.colorIdentity} size="sm" />
+                          <span
+                            className="px-2 py-0.5 font-semibold border"
+                            style={{
+                              backgroundColor: 'var(--bg-canvas)',
+                              borderColor:
+                                validation.totalCards === 100
+                                  ? 'var(--status-success)'
+                                  : 'var(--status-warning)',
+                              color:
+                                validation.totalCards === 100
+                                  ? 'var(--status-success)'
+                                  : 'var(--status-warning)',
+                              fontFamily: 'var(--font-mono)',
+                              borderRadius: 'var(--radius-sm)',
+                            }}
+                          >
+                            {validation.totalCards} / 100
+                          </span>
+                        </>
+                      )}
+                      {saveMessage && (
+                        <span style={{ color: 'var(--status-success)' }}>{saveMessage}</span>
+                      )}
+                      {isOwnDeck && dirty && (
+                        <span style={{ color: 'var(--status-warning)' }}>Unsaved changes</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
+                    {isOwnDeck && (
+                      <div
+                        className="inline-flex border p-0.5"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-subtle)',
+                          borderRadius: 'var(--radius-md)',
+                        }}
+                        role="group"
+                        aria-label="Deck visibility"
+                      >
+                        <button
+                          type="button"
+                          disabled={saving}
+                          aria-pressed={currentVisibility === 'private'}
+                          onClick={() => void handleToggleVisibility('private')}
+                          title="Only visible to you"
+                          className="px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
                           style={{
-                            backgroundColor: 'var(--bg-canvas)',
-                            borderColor:
-                              validation.totalCards === 100
-                                ? 'var(--status-success)'
-                                : 'var(--status-warning)',
+                            backgroundColor:
+                              currentVisibility === 'private'
+                                ? 'var(--bg-elevated)'
+                                : 'transparent',
                             color:
-                              validation.totalCards === 100
-                                ? 'var(--status-success)'
-                                : 'var(--status-warning)',
-                            fontFamily: 'var(--font-mono)',
+                              currentVisibility === 'private'
+                                ? 'var(--text-primary)'
+                                : 'var(--text-secondary)',
                             borderRadius: 'var(--radius-sm)',
                           }}
                         >
-                          {validation.totalCards} / 100
-                        </span>
-                      </>
+                          <Lock className="w-3 h-3" />
+                          Private
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          aria-pressed={currentVisibility === 'public'}
+                          onClick={() => void handleToggleVisibility('public')}
+                          title="Shared with everyone in your whitelisted pod"
+                          className="px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          style={{
+                            backgroundColor:
+                              currentVisibility === 'public'
+                                ? 'rgba(34, 197, 94, 0.16)'
+                                : 'transparent',
+                            color:
+                              currentVisibility === 'public'
+                                ? 'var(--status-success)'
+                                : 'var(--text-secondary)',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          <Globe className="w-3 h-3" />
+                          Public
+                        </button>
+                      </div>
                     )}
-                    {saveMessage && (
-                      <span style={{ color: 'var(--status-success)' }}>{saveMessage}</span>
-                    )}
-                    {isOwnDeck && dirty && (
-                      <span style={{ color: 'var(--status-warning)' }}>Unsaved changes</span>
-                    )}
-                  </div>
-                </div>
 
-                <div className="flex items-center gap-2 flex-wrap">
-                  {isOwnDeck && (
                     <div
-                      className="inline-flex border p-0.5"
+                      className="grid grid-cols-4 sm:inline-flex w-full sm:w-auto border p-0.5"
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
                         borderColor: 'var(--border-subtle)',
                         borderRadius: 'var(--radius-md)',
                       }}
                       role="group"
-                      aria-label="Deck visibility"
+                      aria-label="Group cards by"
                     >
-                      <button
-                        type="button"
-                        disabled={saving}
-                        aria-pressed={currentVisibility === 'private'}
-                        onClick={() => void handleToggleVisibility('private')}
-                        title="Only visible to you"
-                        className="px-2.5 py-1 text-xs font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                        style={{
-                          backgroundColor:
-                            currentVisibility === 'private'
-                              ? 'var(--bg-elevated)'
-                              : 'transparent',
-                          color:
-                            currentVisibility === 'private'
-                              ? 'var(--text-primary)'
-                              : 'var(--text-secondary)',
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                      >
-                        <Lock className="w-3 h-3" />
-                        Private
-                      </button>
-                      <button
-                        type="button"
-                        disabled={saving}
-                        aria-pressed={currentVisibility === 'public'}
-                        onClick={() => void handleToggleVisibility('public')}
-                        title="Shared with everyone in your whitelisted pod"
-                        className="px-2.5 py-1 text-xs font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                        style={{
-                          backgroundColor:
-                            currentVisibility === 'public'
-                              ? 'rgba(34, 197, 94, 0.16)'
-                              : 'transparent',
-                          color:
-                            currentVisibility === 'public'
-                              ? 'var(--status-success)'
-                              : 'var(--text-secondary)',
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                      >
-                        <Globe className="w-3 h-3" />
-                        Public
-                      </button>
-                    </div>
-                  )}
-
-                  <div
-                    className="inline-flex border p-0.5"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      borderColor: 'var(--border-subtle)',
-                      borderRadius: 'var(--radius-md)',
-                    }}
-                    role="group"
-                    aria-label="Group cards by"
-                  >
-                    {(['category', 'type', 'cmc', 'color'] as DeckGroupBy[]).map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => setGroupBy(mode)}
-                        className="px-2.5 py-1 text-xs font-medium capitalize cursor-pointer"
-                        style={{
-                          backgroundColor:
-                            groupBy === mode ? 'var(--bg-elevated)' : 'transparent',
-                          color:
-                            groupBy === mode ? 'var(--text-primary)' : 'var(--text-secondary)',
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                      >
-                        {mode === 'cmc' ? 'CMC' : mode}
-                      </button>
-                    ))}
-                  </div>
-
-                  {isOwnDeck && (
-                    <button
-                      type="button"
-                      disabled={saving}
-                      onClick={() => void handleSave()}
-                      className="px-3.5 py-1.5 text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                      style={{
-                        backgroundColor: dirty ? 'var(--accent-primary)' : 'var(--bg-elevated)',
-                        color: dirty ? '#ffffff' : 'var(--text-primary)',
-                        border: '1px solid var(--border-strong)',
-                        borderRadius: 'var(--radius-md)',
-                      }}
-                    >
-                      <Save className="w-3.5 h-3.5" />
-                      {saving ? 'Saving...' : 'Save Deck'}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Scryfall Live Search Bar (Owner Only) */}
-              {isOwnDeck && (
-              <div className="space-y-2">
-                <div className="flex flex-wrap gap-2">
-                  <div className="relative flex-1 min-w-[220px]">
-                    <Search
-                      className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2"
-                      style={{ color: 'var(--text-muted)' }}
-                    />
-                    <input
-                      type="text"
-                      aria-label="Scryfall card search"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Scryfall search (e.g. Sol Ring, t:creature id<=rw cmc<=3)..."
-                      className="w-full pl-9 pr-8 py-2 text-sm border outline-none"
-                      style={{
-                        backgroundColor: 'var(--bg-canvas)',
-                        borderColor: 'var(--border-strong)',
-                        color: 'var(--text-primary)',
-                        borderRadius: 'var(--radius-md)',
-                      }}
-                    />
-                    {searchQuery && (
-                      <button
-                        type="button"
-                        onClick={() => setSearchQuery('')}
-                        aria-label="Clear search"
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
-                        style={{ color: 'var(--text-muted)' }}
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  <select
-                    aria-label="Target category for added cards"
-                    value={searchCategory}
-                    onChange={(e) => setSearchCategory(e.target.value)}
-                    className="px-2.5 py-2 text-xs border outline-none"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-secondary)',
-                      borderRadius: 'var(--radius-md)',
-                    }}
-                  >
-                    <option value="Auto">Add to: Auto</option>
-                    {availableCategories.map((cat) => (
-                      <option key={cat} value={cat}>
-                        Add to: {cat}
-                      </option>
-                    ))}
-                  </select>
-
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="text"
-                      aria-label="New custom category"
-                      value={newCategoryName}
-                      onChange={(e) => setNewCategoryName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleAddCategory();
-                        }
-                      }}
-                      placeholder="New category..."
-                      className="w-32 px-2.5 py-2 text-xs border outline-none"
-                      style={{
-                        backgroundColor: 'var(--bg-canvas)',
-                        borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-primary)',
-                        borderRadius: 'var(--radius-md)',
-                      }}
-                    />
-                    <button
-                      type="button"
-                      onClick={handleAddCategory}
-                      title="Add custom category"
-                      className="p-2 border cursor-pointer"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-primary)',
-                        borderRadius: 'var(--radius-md)',
-                      }}
-                    >
-                      <FolderPlus className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                {/* Live Search Results Dropdown */}
-                {(searchLoading || searchResults.length > 0) && (
-                  <div
-                    className="border p-2 space-y-1.5 max-h-72 overflow-y-auto"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      borderColor: 'var(--border-strong)',
-                      borderRadius: 'var(--radius-md)',
-                    }}
-                  >
-                    <div
-                      className="px-2 py-1 flex items-center justify-between text-[11px]"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      <span>
-                        {searchLoading
-                          ? 'Searching Scryfall...'
-                          : `Showing ${searchResults.length} of ${searchTotal} matches`}
-                      </span>
-                      {searchLoading && <Loader2 className="w-3 h-3 animate-spin" />}
-                    </div>
-
-                    {searchResults.map((card) => {
-                      const tier = getCardAutomationTier(card);
-                      const art = getCardImageUrl(card, 'artCrop');
-                      return (
-                        <div
-                          key={card.id}
-                          onMouseEnter={() => setInspectedCard(card)}
-                          onClick={() => setInspectedCard(card)}
-                          className="p-1.5 border flex items-center justify-between gap-2.5 hover:brightness-110"
+                      {(['category', 'type', 'cmc', 'color'] as DeckGroupBy[]).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => setGroupBy(mode)}
+                          className="px-2 sm:px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs font-medium capitalize text-center cursor-pointer"
                           style={{
-                            backgroundColor: 'var(--bg-surface)',
-                            borderColor: 'var(--border-subtle)',
+                            backgroundColor:
+                              groupBy === mode ? 'var(--bg-elevated)' : 'transparent',
+                            color:
+                              groupBy === mode ? 'var(--text-primary)' : 'var(--text-secondary)',
                             borderRadius: 'var(--radius-sm)',
                           }}
                         >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            {art && (
-                              <img
-                                src={art}
-                                alt=""
-                                className="w-10 h-7 object-cover shrink-0 border"
-                                style={{
-                                  borderColor: 'var(--border-subtle)',
-                                  borderRadius: 'var(--radius-sm)',
-                                }}
-                              />
-                            )}
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="text-xs font-medium truncate">{card.name}</span>
-                                <ManaCostDisplay manaCost={card.manaCost} size="xs" />
-                                <AutomationTierBadge tier={tier} />
-                              </div>
-                              <div
-                                className="text-[11px] truncate"
-                                style={{ color: 'var(--text-muted)' }}
-                              >
-                                {card.typeLine}
-                              </div>
-                            </div>
-                          </div>
+                          {mode === 'cmc' ? 'CMC' : mode}
+                        </button>
+                      ))}
+                    </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                addCardToDeck(card, false);
-                              }}
-                              className="px-2 py-1 text-[11px] font-medium cursor-pointer"
-                              style={{
-                                backgroundColor: 'var(--accent-primary)',
-                                color: '#ffffff',
-                                borderRadius: 'var(--radius-sm)',
-                              }}
-                            >
-                              + Add
-                            </button>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                addCardToDeck(card, true);
-                              }}
-                              title="Set as Commander"
-                              className="px-2 py-1 text-[11px] font-medium border cursor-pointer flex items-center gap-1"
-                              style={{
-                                backgroundColor: 'var(--bg-elevated)',
-                                borderColor: 'var(--border-strong)',
-                                color: 'var(--status-warning)',
-                                borderRadius: 'var(--radius-sm)',
-                              }}
-                            >
-                              <Crown className="w-3 h-3" />
-                              Cmd
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
+                    {isOwnDeck && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleSave()}
+                        className="flex-1 sm:flex-none px-3.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: dirty ? 'var(--accent-primary)' : 'var(--bg-elevated)',
+                          color: dirty ? '#ffffff' : 'var(--text-primary)',
+                          border: '1px solid var(--border-strong)',
+                          borderRadius: 'var(--radius-md)',
+                        }}
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        {saving ? 'Saving...' : 'Save Deck'}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      aria-expanded={mobileActionsOpen}
+                      onClick={() => setMobileActionsOpen((prev) => !prev)}
+                      className="lg:hidden px-3 py-2 min-h-[40px] text-xs font-medium border flex items-center justify-center gap-1 cursor-pointer"
+                      style={{
+                        backgroundColor: mobileActionsOpen
+                          ? 'var(--bg-elevated)'
+                          : 'var(--bg-canvas)',
+                        borderColor: mobileActionsOpen
+                          ? 'var(--accent-primary)'
+                          : 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                        borderRadius: 'var(--radius-md)',
+                      }}
+                    >
+                      {mobileActionsOpen ? 'Hide Tools' : 'Play / Tools'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Mobile quick deck actions drawer (collapsed by default so zero duplicate controls in desktop/tests) */}
+                {mobileActionsOpen && (
+                  <div
+                    className="lg:hidden pt-2.5 border-t flex flex-wrap gap-2"
+                    style={{ borderColor: 'var(--border-subtle)' }}
+                  >
+                    <button
+                      type="button"
+                      disabled={launchingMode !== null}
+                      onClick={() => void handleLaunchPlaytest('solo')}
+                      className="flex-1 min-w-[130px] min-h-[40px] px-3 py-1.5 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                        borderRadius: 'var(--radius-sm)',
+                      }}
+                    >
+                      <Play className="w-3.5 h-3.5" style={{ color: 'var(--status-success)' }} />
+                      {launchingMode === 'solo' ? 'Starting...' : 'Solo'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={launchingMode !== null}
+                      onClick={() => void handleLaunchPlaytest('bots')}
+                      className="flex-1 min-w-[130px] min-h-[40px] px-3 py-1.5 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                        borderRadius: 'var(--radius-sm)',
+                      }}
+                    >
+                      <Bot className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                      {launchingMode === 'bots' ? 'Starting...' : 'vs Bots'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowImportModal(true)}
+                      className="flex-1 min-w-[110px] min-h-[40px] px-2.5 py-1.5 text-xs border flex items-center justify-center gap-1 cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-primary)',
+                        borderRadius: 'var(--radius-sm)',
+                      }}
+                    >
+                      <Upload className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
+                      Import
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openExportModal}
+                      className="flex-1 min-w-[96px] min-h-[40px] px-2.5 py-1.5 text-xs border flex items-center justify-center gap-1 cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-secondary)',
+                        borderRadius: 'var(--radius-sm)',
+                      }}
+                    >
+                      <Download className="w-3 h-3" />
+                      Export
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDuplicateDeck()}
+                      className="flex-1 min-w-[96px] min-h-[40px] px-2.5 py-1.5 text-xs border flex items-center justify-center gap-1 cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-secondary)',
+                        borderRadius: 'var(--radius-sm)',
+                      }}
+                    >
+                      <Copy className="w-3 h-3" />
+                      {isOwnDeck ? 'Clone' : 'Copy'}
+                    </button>
+                    {isOwnDeck && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteCurrent()}
+                        className="flex-1 min-w-[96px] min-h-[40px] px-2.5 py-1.5 text-xs border flex items-center justify-center gap-1 cursor-pointer"
+                        style={{
+                          backgroundColor: 'transparent',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--status-damage)',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        Delete
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
+
+              {/* Mobile-only header when viewing Add Cards pane */}
+              {mobilePane === 'add' && (
+                <div className="lg:hidden flex items-center justify-between gap-2 pb-1 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold truncate">{draftDeck.name}</div>
+                    <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      {isOwnDeck
+                        ? 'Search Scryfall to add cards or create custom categories'
+                        : 'Read-only shared deck — copy to your decks to edit'}
+                    </div>
+                  </div>
+                  {validation && (
+                    <span
+                      className="px-2 py-0.5 text-xs font-semibold border shrink-0"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor:
+                          validation.totalCards === 100
+                            ? 'var(--status-success)'
+                            : 'var(--status-warning)',
+                        color:
+                          validation.totalCards === 100
+                            ? 'var(--status-success)'
+                            : 'var(--status-warning)',
+                        fontFamily: 'var(--font-mono)',
+                        borderRadius: 'var(--radius-sm)',
+                      }}
+                    >
+                      {validation.totalCards}/100
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Scryfall Live Search Bar (Owner Only) */}
+              {isOwnDeck && (
+                <div className={mobilePane === 'add' ? 'space-y-2.5' : 'hidden lg:block space-y-2'}>
+                  <div className="flex flex-wrap gap-2">
+                    <div className="relative flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px]">
+                      <Search
+                        className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2"
+                        style={{ color: 'var(--text-muted)' }}
+                      />
+                      <input
+                        type="text"
+                        aria-label="Scryfall card search"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Scryfall search (e.g. Sol Ring, t:creature id<=rw cmc<=3)..."
+                        className="w-full pl-9 pr-8 py-2 min-h-[42px] sm:min-h-0 text-sm border outline-none"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                          borderRadius: 'var(--radius-md)',
+                        }}
+                      />
+                      {searchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchQuery('')}
+                          aria-label="Clear search"
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 cursor-pointer"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <select
+                      aria-label="Target category for added cards"
+                      value={searchCategory}
+                      onChange={(e) => setSearchCategory(e.target.value)}
+                      className="w-full sm:w-auto min-h-[40px] sm:min-h-0 px-2.5 py-2 text-xs border outline-none"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--text-secondary)',
+                        borderRadius: 'var(--radius-md)',
+                      }}
+                    >
+                      <option value="Auto">Add to: Auto</option>
+                      {availableCategories.map((cat) => (
+                        <option key={cat} value={cat}>
+                          Add to: {cat}
+                        </option>
+                      ))}
+                    </select>
+
+                    <div className="flex items-center gap-1 w-full sm:w-auto">
+                      <input
+                        type="text"
+                        aria-label="New custom category"
+                        value={newCategoryName}
+                        onChange={(e) => setNewCategoryName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddCategory();
+                          }
+                        }}
+                        placeholder="New category..."
+                        className="flex-1 sm:flex-none min-w-0 sm:w-32 min-h-[40px] sm:min-h-0 px-2.5 py-2 text-xs border outline-none"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                          borderRadius: 'var(--radius-md)',
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddCategory}
+                        title="Add custom category"
+                        className="p-2 min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 flex items-center justify-center border cursor-pointer shrink-0"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                          borderRadius: 'var(--radius-md)',
+                        }}
+                      >
+                        <FolderPlus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Live Search Results Dropdown */}
+                  {(searchLoading || searchResults.length > 0) && (
+                    <div
+                      className="border p-2 space-y-1.5 max-h-[58dvh] lg:max-h-72 overflow-y-auto"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-strong)',
+                        borderRadius: 'var(--radius-md)',
+                      }}
+                    >
+                      <div
+                        className="px-2 py-1 flex items-center justify-between text-[11px]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <span>
+                          {searchLoading
+                            ? 'Searching Scryfall...'
+                            : `Showing ${searchResults.length} of ${searchTotal} matches`}
+                        </span>
+                        {searchLoading && <Loader2 className="w-3 h-3 animate-spin" />}
+                      </div>
+
+                      {searchResults.map((card) => {
+                        const tier = getCardAutomationTier(card);
+                        const art = getCardImageUrl(card, 'artCrop');
+                        return (
+                          <div
+                            key={card.id}
+                            onMouseEnter={() => setInspectedCard(card)}
+                            onClick={() => openCardInspector(card)}
+                            className="p-2 sm:p-1.5 border flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-2.5 hover:brightness-110 cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              borderColor: 'var(--border-subtle)',
+                              borderRadius: 'var(--radius-sm)',
+                            }}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {art && (
+                                <img
+                                  src={art}
+                                  alt=""
+                                  className="w-10 h-7 object-cover shrink-0 border"
+                                  style={{
+                                    borderColor: 'var(--border-subtle)',
+                                    borderRadius: 'var(--radius-sm)',
+                                  }}
+                                />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center flex-wrap gap-1.5 sm:gap-2">
+                                  <span className="text-xs font-medium truncate max-w-full">
+                                    {card.name}
+                                  </span>
+                                  <ManaCostDisplay manaCost={card.manaCost} size="xs" />
+                                  <AutomationTierBadge tier={tier} />
+                                </div>
+                                <div
+                                  className="text-[11px] truncate"
+                                  style={{ color: 'var(--text-muted)' }}
+                                >
+                                  {card.typeLine}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  addCardToDeck(card, false);
+                                }}
+                                className="flex-1 sm:flex-none px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer"
+                                style={{
+                                  backgroundColor: 'var(--accent-primary)',
+                                  color: '#ffffff',
+                                  borderRadius: 'var(--radius-sm)',
+                                }}
+                              >
+                                + Add
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  addCardToDeck(card, true);
+                                }}
+                                title="Set as Commander"
+                                className="flex-1 sm:flex-none px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium border cursor-pointer flex items-center justify-center gap-1"
+                                style={{
+                                  backgroundColor: 'var(--bg-elevated)',
+                                  borderColor: 'var(--border-strong)',
+                                  color: 'var(--status-warning)',
+                                  borderRadius: 'var(--radius-sm)',
+                                }}
+                              >
+                                <Crown className="w-3 h-3" />
+                                Cmd
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!isOwnDeck && mobilePane === 'add' && (
+                <div className="lg:hidden py-4 text-center space-y-2.5">
+                  <p className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                    This is a read-only Pod Shared deck by <strong>{draftDeck.ownerName}</strong>.
+                    Copy it to your own decks to add or remove cards.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setMobilePane('decklist')}
+                    className="px-3.5 py-2 min-h-[40px] text-xs font-medium border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                      borderRadius: 'var(--radius-md)',
+                    }}
+                  >
+                    Back to Decklist
+                  </button>
+                </div>
               )}
             </div>
+
+            <div className={mobilePane === 'decklist' ? 'space-y-4' : 'hidden lg:block space-y-4'}>
 
             {/* Analytics + Soft Legality Strip */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -1518,7 +1793,7 @@ export function DeckbuilderView({
                 borderRadius: 'var(--radius-lg)',
               }}
             >
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider">
                   <Crown className="w-3.5 h-3.5" style={{ color: 'var(--status-warning)' }} />
                   <span>Command Zone ({draftDeck.commanders.length})</span>
@@ -1549,8 +1824,8 @@ export function DeckbuilderView({
                       <div
                         key={cmd.cardName}
                         onMouseEnter={() => cmd.card && setInspectedCard(cmd.card)}
-                        onClick={() => cmd.card && setInspectedCard(cmd.card)}
-                        className="p-2.5 border flex items-center justify-between gap-3 cursor-pointer"
+                        onClick={() => openCardInspector(cmd.card)}
+                        className="p-2.5 border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 cursor-pointer"
                         style={{
                           backgroundColor: 'var(--bg-elevated)',
                           borderColor: 'var(--border-strong)',
@@ -1587,7 +1862,7 @@ export function DeckbuilderView({
                         </div>
 
                         {isOwnDeck && (
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-1.5 sm:gap-1 flex-wrap shrink-0">
                           <button
                             type="button"
                             onClick={(e) => {
@@ -1599,7 +1874,7 @@ export function DeckbuilderView({
                             }}
                             title="Art / Printing"
                             aria-label={`Art / Printing for ${cmd.cardName}`}
-                            className="px-2 py-1 text-[11px] border flex items-center gap-1 cursor-pointer"
+                            className="px-2 py-1.5 sm:py-1 text-[11px] border flex items-center gap-1 cursor-pointer"
                             style={{
                               backgroundColor: 'var(--bg-canvas)',
                               borderColor: 'var(--border-subtle)',
@@ -1617,7 +1892,7 @@ export function DeckbuilderView({
                               demoteCommander(cmd);
                             }}
                             title="Move to Mainboard"
-                            className="px-2 py-1 text-[11px] border cursor-pointer"
+                            className="px-2 py-1.5 sm:py-1 text-[11px] border cursor-pointer"
                             style={{
                               backgroundColor: 'var(--bg-canvas)',
                               borderColor: 'var(--border-subtle)',
@@ -1634,7 +1909,7 @@ export function DeckbuilderView({
                               removeCommander(cmd.cardName);
                             }}
                             title="Remove Commander"
-                            className="p-1 cursor-pointer"
+                            className="p-1.5 sm:p-1 cursor-pointer"
                             style={{ color: 'var(--status-damage)' }}
                           >
                             <X className="w-3.5 h-3.5" />
@@ -1693,7 +1968,7 @@ export function DeckbuilderView({
                           <div
                             key={entry.cardName}
                             onMouseEnter={() => entry.card && setInspectedCard(entry.card)}
-                            onClick={() => entry.card && setInspectedCard(entry.card)}
+                            onClick={() => openCardInspector(entry.card)}
                             className="px-2.5 py-2 space-y-1 hover:bg-[var(--bg-elevated)] transition-colors cursor-pointer"
                             style={{ borderColor: 'var(--border-subtle)' }}
                           >
@@ -1715,7 +1990,7 @@ export function DeckbuilderView({
                               <ManaCostDisplay manaCost={entry.card?.manaCost} size="xs" />
                             </div>
 
-                            <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                            <div className="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
                               <div className="flex items-center gap-1 flex-wrap min-w-0">
                                 <AutomationTierBadge tier={tier} />
                                 {isOwnDeck ? (
@@ -1772,7 +2047,7 @@ export function DeckbuilderView({
 
                               {isOwnDeck && (
                               <div
-                                className="flex items-center gap-0.5 shrink-0"
+                                className="flex items-center gap-1 sm:gap-0.5 shrink-0"
                                 onClick={(e) => e.stopPropagation()}
                               >
                                 <button
@@ -1785,7 +2060,7 @@ export function DeckbuilderView({
                                   }
                                   title="Art / Printing"
                                   aria-label={`Art / Printing for ${entry.cardName}`}
-                                  className="px-1 py-0.5 text-[10px] border flex items-center gap-0.5 hover:opacity-90 cursor-pointer mr-0.5"
+                                  className="px-1.5 sm:px-1 py-1 sm:py-0.5 text-[10px] border flex items-center gap-0.5 hover:opacity-90 cursor-pointer mr-0.5"
                                   style={{
                                     backgroundColor: 'var(--bg-canvas)',
                                     borderColor: 'var(--border-subtle)',
@@ -1800,7 +2075,7 @@ export function DeckbuilderView({
                                   type="button"
                                   onClick={() => adjustQuantity(entry.cardName, -1)}
                                   aria-label={`Decrease quantity of ${entry.cardName}`}
-                                  className="p-0.5 hover:opacity-80 cursor-pointer"
+                                  className="p-1 sm:p-0.5 hover:opacity-80 cursor-pointer"
                                   style={{ color: 'var(--text-muted)' }}
                                 >
                                   <Minus className="w-3 h-3" />
@@ -1809,7 +2084,7 @@ export function DeckbuilderView({
                                   type="button"
                                   onClick={() => adjustQuantity(entry.cardName, 1)}
                                   aria-label={`Increase quantity of ${entry.cardName}`}
-                                  className="p-0.5 hover:opacity-80 cursor-pointer"
+                                  className="p-1 sm:p-0.5 hover:opacity-80 cursor-pointer"
                                   style={{ color: 'var(--text-muted)' }}
                                 >
                                   <Plus className="w-3 h-3" />
@@ -1819,7 +2094,7 @@ export function DeckbuilderView({
                                   onClick={() => promoteToCommander(entry)}
                                   title="Set as Commander"
                                   aria-label={`Set ${entry.cardName} as Commander`}
-                                  className="p-0.5 hover:opacity-80 cursor-pointer"
+                                  className="p-1 sm:p-0.5 hover:opacity-80 cursor-pointer"
                                   style={{ color: 'var(--status-warning)' }}
                                 >
                                   <Crown className="w-3 h-3" />
@@ -1829,7 +2104,7 @@ export function DeckbuilderView({
                                   onClick={() => adjustQuantity(entry.cardName, -entry.quantity)}
                                   title="Remove card"
                                   aria-label={`Remove ${entry.cardName}`}
-                                  className="p-0.5 hover:opacity-80 cursor-pointer"
+                                  className="p-1 sm:p-0.5 hover:opacity-80 cursor-pointer"
                                   style={{ color: 'var(--status-damage)' }}
                                 >
                                   <X className="w-3 h-3" />
@@ -1845,13 +2120,14 @@ export function DeckbuilderView({
                 </div>
               ))}
             </div>
+            </div>
           </>
         )}
       </section>
 
-      {/* Right Sidebar: Card Inspector */}
+      {/* Right Sidebar: Card Inspector (Desktop lg+) */}
       <aside
-        className="lg:col-span-12 xl:col-span-3 border p-4 space-y-3 xl:sticky xl:top-[72px]"
+        className="hidden lg:block lg:col-span-12 xl:col-span-3 border p-4 space-y-3 xl:sticky xl:top-[72px]"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
@@ -1965,6 +2241,136 @@ export function DeckbuilderView({
         )}
       </aside>
 
+      {/* Mobile / Tablet Card Inspector Sheet (<lg) */}
+      {mobileInspectorOpen && inspectedCard && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden flex items-end sm:items-center justify-center p-2 sm:p-4"
+          style={{ backgroundColor: 'rgba(6, 8, 12, 0.78)' }}
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Inspect ${inspectedCard.name}`}
+          onClick={() => setMobileInspectorOpen(false)}
+        >
+          <div
+            className="w-full max-w-[calc(100vw-1rem)] sm:max-w-md max-h-[90dvh] flex flex-col border overflow-hidden"
+            style={{
+              backgroundColor: 'var(--bg-surface)',
+              borderColor: 'var(--border-strong)',
+              borderRadius: 'var(--radius-lg)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="px-3.5 py-2.5 border-b flex items-center justify-between gap-2 shrink-0"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <h2 className="text-sm font-semibold truncate">{inspectedCard.name}</h2>
+                <ManaCostDisplay manaCost={inspectedCard.manaCost} size="xs" />
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileInspectorOpen(false)}
+                aria-label="Close card details"
+                className="p-1.5 min-h-[36px] min-w-[36px] flex items-center justify-center cursor-pointer shrink-0"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 overflow-y-auto space-y-3 safe-bottom">
+              <div
+                className="aspect-[63/88] max-w-[230px] mx-auto overflow-hidden border"
+                style={{
+                  backgroundColor: 'var(--bg-canvas)',
+                  borderColor: 'var(--border-strong)',
+                  borderRadius: 'var(--radius-md)',
+                }}
+              >
+                <img
+                  src={getCardImageUrl(inspectedCard, 'normal')}
+                  alt={inspectedCard.name}
+                  className="w-full h-full object-cover"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  {inspectedCard.typeLine}
+                </div>
+                <div className="flex items-center flex-wrap gap-1.5">
+                  <AutomationTierBadge tier={getCardAutomationTier(inspectedCard)} verbose />
+                  {inspectedCard.power !== undefined && inspectedCard.toughness !== undefined && (
+                    <span
+                      className="px-1.5 py-0.5 text-[11px] font-semibold border"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-strong)',
+                        fontFamily: 'var(--font-mono)',
+                        borderRadius: 'var(--radius-sm)',
+                      }}
+                    >
+                      {inspectedCard.power}/{inspectedCard.toughness}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div
+                className="p-3 border text-xs leading-relaxed whitespace-pre-line"
+                style={{
+                  backgroundColor: 'var(--bg-canvas)',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--text-secondary)',
+                  borderRadius: 'var(--radius-md)',
+                }}
+              >
+                {inspectedCard.oracleText || 'No oracle text.'}
+              </div>
+
+              {isOwnDeck &&
+                draftDeck &&
+                (draftDeck.commanders.some(
+                  (c) => c.cardName.toLowerCase() === inspectedCard.name.toLowerCase()
+                ) ||
+                  draftDeck.cards.some(
+                    (c) => c.cardName.toLowerCase() === inspectedCard.name.toLowerCase()
+                  )) && (
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span
+                      className="text-[11px] uppercase"
+                      style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}
+                    >
+                      {inspectedCard.set} #{inspectedCard.collectorNumber}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileInspectorOpen(false);
+                        setPrintingTarget({
+                          cardName: inspectedCard.name,
+                          currentScryfallId: inspectedCard.id,
+                        });
+                      }}
+                      className="px-3 py-2 min-h-[40px] text-xs font-medium border flex items-center gap-1.5 cursor-pointer hover:brightness-110"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                        borderRadius: 'var(--radius-md)',
+                      }}
+                    >
+                      <ImageIcon className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
+                      Swap Printing
+                    </button>
+                  </div>
+                )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Archidekt Import Modal */}
       {showImportModal && (
         <ArchidektImportModal
@@ -1987,27 +2393,27 @@ export function DeckbuilderView({
       {/* Export Text Modal */}
       {exportText !== null && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
           style={{ backgroundColor: 'rgba(6, 8, 12, 0.78)' }}
           role="dialog"
           aria-modal="true"
           aria-label="Export Archidekt Decklist"
         >
           <div
-            className="w-full max-w-xl border p-5 space-y-3"
+            className="w-full max-w-[calc(100vw-1rem)] sm:max-w-xl max-h-[90dvh] flex flex-col border p-4 sm:p-5 space-y-3 overflow-y-auto"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-strong)',
               borderRadius: 'var(--radius-lg)',
             }}
           >
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold">Export to Archidekt Text</h2>
               <button
                 type="button"
                 onClick={() => setExportText(null)}
                 aria-label="Close export dialog"
-                className="cursor-pointer"
+                className="p-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 flex items-center justify-center cursor-pointer"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 <X className="w-4 h-4" />
@@ -2017,7 +2423,7 @@ export function DeckbuilderView({
               readOnly
               rows={12}
               value={exportText}
-              className="w-full p-3 text-xs border outline-none"
+              className="w-full p-3 text-xs border outline-none flex-1 min-h-[200px]"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-subtle)',
@@ -2030,7 +2436,7 @@ export function DeckbuilderView({
               <button
                 type="button"
                 onClick={() => void handleCopyExport()}
-                className="px-3.5 py-1.5 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3.5 py-2 sm:py-1.5 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                 style={{
                   backgroundColor: 'var(--accent-primary)',
                   color: '#ffffff',
@@ -2044,6 +2450,7 @@ export function DeckbuilderView({
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

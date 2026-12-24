@@ -91,7 +91,7 @@ export function CardPrintingModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
       style={{ backgroundColor: 'rgba(6, 8, 12, 0.8)' }}
       role="dialog"
       aria-modal="true"
@@ -99,7 +99,7 @@ export function CardPrintingModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl max-h-[88vh] flex flex-col border overflow-hidden"
+        className="w-full max-w-[calc(100vw-1rem)] sm:max-w-4xl max-h-[90dvh] flex flex-col border overflow-hidden"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
@@ -109,14 +109,16 @@ export function CardPrintingModal({
       >
         {/* Header */}
         <div
-          className="px-5 py-3.5 border-b flex items-center justify-between gap-3"
+          className="px-3.5 sm:px-5 py-3 sm:py-3.5 border-b flex items-center justify-between gap-2.5 sm:gap-3"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <ImageIcon className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
             <div className="min-w-0">
-              <h2 className="text-base font-semibold truncate">Alt Art / Printings — {cardName}</h2>
-              <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              <h2 className="text-sm sm:text-base font-semibold truncate">
+                Alt Art / Printings — {cardName}
+              </h2>
+              <p className="text-[11px] leading-snug" style={{ color: 'var(--text-muted)' }}>
                 Pick a Scryfall printing (standard, showcase, borderless, retro, extended art) to
                 use on the tabletop.
               </p>
@@ -126,7 +128,7 @@ export function CardPrintingModal({
             type="button"
             onClick={onClose}
             aria-label="Close printing picker"
-            className="p-1.5 cursor-pointer hover:opacity-80 shrink-0"
+            className="p-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 flex items-center justify-center cursor-pointer hover:opacity-80 shrink-0"
             style={{ color: 'var(--text-secondary)' }}
           >
             <X className="w-4 h-4" />
@@ -136,13 +138,13 @@ export function CardPrintingModal({
         {/* Filter Bar */}
         {!loading && printings.length > 0 && (
           <div
-            className="px-5 py-2.5 border-b flex flex-wrap items-center justify-between gap-3"
+            className="px-3.5 sm:px-5 py-2.5 border-b flex flex-wrap items-center justify-between gap-2.5 sm:gap-3"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
             }}
           >
-            <div className="relative flex-1 min-w-[200px] max-w-sm">
+            <div className="relative flex-1 min-w-0 w-full sm:min-w-[200px] sm:max-w-sm">
               <Search
                 className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2"
                 style={{ color: 'var(--text-muted)' }}
@@ -153,7 +155,7 @@ export function CardPrintingModal({
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
                 placeholder="Filter by set code (e.g. cmm, sld) or #..."
-                className="w-full pl-8 pr-3 py-1.5 text-xs border outline-none"
+                className="w-full pl-8 pr-3 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 text-xs border outline-none"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   borderColor: 'var(--border-subtle)',
@@ -163,7 +165,7 @@ export function CardPrintingModal({
               />
             </div>
             <span
-              className="text-xs"
+              className="text-xs shrink-0"
               style={{ color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}
             >
               {filteredPrintings.length} of {printings.length} printing(s)
@@ -172,7 +174,7 @@ export function CardPrintingModal({
         )}
 
         {/* Body */}
-        <div className="p-5 overflow-y-auto flex-1">
+        <div className="p-3.5 sm:p-5 overflow-y-auto flex-1">
           {loading ? (
             <div
               className="py-16 flex flex-col items-center justify-center gap-2.5 text-xs"
@@ -199,7 +201,7 @@ export function CardPrintingModal({
               No matching printings found.
             </p>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 sm:gap-3.5">
               {filteredPrintings.map((printing) => {
                 const isSelected = Boolean(currentScryfallId && printing.id === currentScryfallId);
                 const isSavingThis = selectingId === printing.id;
@@ -268,7 +270,7 @@ export function CardPrintingModal({
                     </div>
 
                     <div
-                      className="px-2.5 py-2 border-t flex items-center justify-between gap-1.5 text-[11px]"
+                      className="px-2 sm:px-2.5 py-1.5 sm:py-2 border-t flex items-center justify-between gap-1 sm:gap-1.5 text-[11px]"
                       style={{
                         backgroundColor: 'var(--bg-surface)',
                         borderColor: 'var(--border-subtle)',

@@ -53,11 +53,11 @@ export function MulliganOverlay({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center p-4"
+      className="fixed inset-0 z-40 flex items-center justify-center p-2 sm:p-4"
       style={{ backgroundColor: 'rgba(12, 14, 18, 0.88)', backdropFilter: 'blur(6px)' }}
     >
       <div
-        className="w-full max-w-5xl max-h-[92vh] flex flex-col rounded-[var(--radius-lg)] border overflow-hidden shadow-2xl"
+        className="w-full max-w-[calc(100vw-1rem)] sm:max-w-5xl max-h-[92dvh] flex flex-col rounded-[var(--radius-lg)] border overflow-hidden shadow-2xl"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
@@ -65,12 +65,12 @@ export function MulliganOverlay({
       >
         {/* Header */}
         <div
-          className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b"
+          className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 px-3 sm:px-5 py-2.5 sm:py-4 border-b shrink-0"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+              <h2 className="text-sm sm:text-lg font-semibold" style={{ color: 'var(--text-primary)' }}>
                 Opening Hand — London Mulligan
               </h2>
               {isFreeFirst && (
@@ -141,8 +141,8 @@ export function MulliganOverlay({
         </div>
 
         {/* Opening Hand Cards Grid */}
-        <div className="flex-1 overflow-y-auto p-5">
-          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-3">
+        <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5">
+          <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2 sm:gap-3">
             {handIds.map((instanceId) => {
               const inst = gameState.cards[instanceId];
               if (!inst) return null;
@@ -217,13 +217,13 @@ export function MulliganOverlay({
           {/* Focused Card Oracle Preview */}
           {inspectedCard && (
             <div
-              className="mt-4 rounded-[var(--radius-md)] border p-3 flex flex-wrap items-start justify-between gap-4"
+              className="mt-3 sm:mt-4 rounded-[var(--radius-md)] border p-2.5 sm:p-3 flex flex-wrap items-start justify-between gap-3 sm:gap-4"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-subtle)',
               }}
             >
-              <div className="space-y-1 flex-1 min-w-[240px]">
+              <div className="space-y-1 flex-1 min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
                     {inspectedCard.card.name}
@@ -256,13 +256,13 @@ export function MulliganOverlay({
 
         {/* Action Footer */}
         <div
-          className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-t"
+          className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 px-3 sm:px-5 py-2.5 sm:py-3.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:pb-3.5 border-t shrink-0"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
           }}
         >
-          <div className="flex items-center gap-2.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
+          <div className="flex items-center gap-2 sm:gap-2.5 text-xs min-w-0" style={{ color: 'var(--text-secondary)' }}>
             {myPlayer.commanders.map((cmdId) => {
               const cmd = gameState.cards[cmdId];
               const thumb = cmd ? getCardFullImageUrl(cmd.card) : undefined;
@@ -277,7 +277,7 @@ export function MulliganOverlay({
                 />
               ) : null;
             })}
-            <div>
+            <div className="min-w-0 truncate">
               Command Zone:{' '}
               <strong style={{ color: 'var(--text-primary)' }}>
                 {myPlayer.commanders
@@ -289,7 +289,7 @@ export function MulliganOverlay({
           </div>
 
           {!myPlayer.hasKeptHand && (
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 w-full sm:w-auto justify-end">
               <button
                 type="button"
                 disabled={myPlayer.mulliganCount >= 6}
@@ -299,14 +299,14 @@ export function MulliganOverlay({
                     playerId: myPlayerId,
                   })
                 }
-                className="inline-flex items-center gap-1.5 rounded-[var(--radius-md)] px-4 py-2 text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-md)] px-3 sm:px-4 py-2 min-h-[40px] sm:min-h-0 text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   color: 'var(--text-primary)',
                   border: '1px solid var(--border-strong)',
                 }}
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                 {isFreeFirst ? 'Take Free Mulligan (Draw 7)' : 'Take Mulligan (Draw 7)'}
               </button>
 
@@ -320,14 +320,14 @@ export function MulliganOverlay({
                     bottomInstanceIds: requiredBottomCount > 0 ? selectedBottomIds : undefined,
                   })
                 }
-                className="inline-flex items-center gap-1.5 rounded-[var(--radius-md)] px-4 py-2 text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-md)] px-3 sm:px-4 py-2 min-h-[40px] sm:min-h-0 text-xs font-semibold transition-colors disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
                 style={{
                   backgroundColor: canKeep ? 'var(--status-success)' : 'var(--bg-surface)',
                   color: canKeep ? '#09150e' : 'var(--text-muted)',
                   border: '1px solid transparent',
                 }}
               >
-                <Check className="w-3.5 h-3.5" />
+                <Check className="w-3.5 h-3.5 shrink-0" />
                 {requiredBottomCount > 0
                   ? `Keep Hand (Bottom ${requiredBottomCount})`
                   : 'Keep 7 Cards'}

@@ -51,19 +51,31 @@
 }
 
 @layer base {
-  html,
+  html {
+    height: 100%;
+    overflow-x: clip;
+  }
+
   body,
   #root {
     height: 100%;
+    min-height: 100dvh;
   }
 
   body {
     margin: 0;
+    overflow-x: clip;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  button,
+  a,
+  [role="button"] {
+    -webkit-tap-highlight-color: transparent;
   }
 
   code,
@@ -99,4 +111,20 @@
   *::-webkit-scrollbar-corner {
     background: transparent;
   }
+}
+
+@utility no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@utility safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@utility safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
 }

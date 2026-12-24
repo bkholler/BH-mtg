@@ -2,13 +2,21 @@ import React, { useState } from 'react';
 import {
   Archive,
   BookOpen,
+  ChevronDown,
+  ChevronUp,
   Crown,
   Eye,
   Flame,
+  MoreHorizontal,
   RotateCcw,
   Sparkles,
 } from 'lucide-react';
 import type { CardInstance, GameAction, GameState } from '@/types';
+import {
+  createTouchContextEvent,
+  useItemTouchLongPress,
+  useTouchLongPress,
+} from './BattlefieldCard';
 import type { CardDisplayStyle } from './displayPrefs';
 import {
   clearCardDrag,
@@ -66,6 +74,23 @@ export function HandAndZonesDock({
   onDispatchAction,
 }: HandAndZonesDockProps): React.JSX.Element {
   const [openHandMenuId, setOpenHandMenuId] = useState<string | null>(null);
+  const [mobileHandCollapsed, setMobileHandCollapsed] = useState(false);
+
+  const cardLongPress = useItemTouchLongPress<CardInstance>(
+    onCardContextMenu
+      ? (inst, { clientX, clientY }) => {
+          onCardContextMenu(createTouchContextEvent(clientX, clientY), inst);
+        }
+      : undefined,
+  );
+
+  const libLongPress = useTouchLongPress(
+    onLibraryContextMenu
+      ? ({ clientX, clientY }) => {
+          onLibraryContextMenu(createTouchContextEvent(clientX, clientY), myPlayerId);
+        }
+      : undefined,
+  );
   const myPlayer = gameState.players.find((p) => p.id === myPlayerId);
   const isFullManual = gameState.settings.rulesMode === 'full_manual';
   const handIds = gameState.zones.hands[myPlayerId] ?? [];
@@ -84,13 +109,13 @@ export function HandAndZonesDock({
       aria-label="Mana Pool and Hand"
       className="relative z-20 border-t shrink-0 mtg-hand-dock"
     >
-      {/* Top thin utility bar: Mana Pool + Compact Zones (Quad) + Untap All */}
+      {/* Top thin utility bar: Mana Pool + Compact Zones (Quad & Mobile <md) + Untap All + Mobile Hand Collapse */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b mtg-chrome-subbar"
+        className="flex flex-nowrap md:flex-wrap items-center justify-between gap-2 px-2 sm:px-3 py-1 sm:py-1.5 border-b mtg-chrome-subbar overflow-x-auto no-scrollbar md:overflow-visible"
       >
-        <div className="flex items-center gap-1.5 flex-wrap">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 md:flex-wrap">
           <span
-            className="text-[10px] font-semibold uppercase tracking-wider mr-1"
+            className="hidden sm:inline text-[10px] font-semibold uppercase tracking-wider mr-1"
             style={{ color: 'var(--text-muted)' }}
           >
             Mana Pool
@@ -157,90 +182,106 @@ export function HandAndZonesDock({
           )}
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
-          {showCompactZones && (
-            <div className="flex items-center gap-1.5">
-              {(myPlayer?.commanders ?? []).map((cmdId) => {
-                const inst = gameState.cards[cmdId];
-                if (!inst) return null;
-                const inCmd = cmdZoneIds.includes(cmdId);
-                const tax = myPlayer?.commanderTax[cmdId] ?? 0;
-                const canCast = inCmd && castableSpellIds.has(cmdId);
-                return (
-                  <button
-                    key={cmdId}
-                    type="button"
-                    draggable={inCmd}
-                    onDragStart={(e) => {
-                      if (!inCmd) return;
-                      const payload: CardDragPayload = {
-                        source: 'command',
-                        instanceId: cmdId,
-                        cardName: inst.card.name,
-                        isLand: false,
-                      };
-                      encodeCardDrag(e, payload);
-                      onCardDragChange?.(payload);
-                    }}
-                    onDragEnd={() => {
-                      clearCardDrag();
-                      onCardDragChange?.(null);
-                    }}
-                    onClick={() => (canCast ? onClickCastCommander(inst) : onInspectPin(cmdId))}
-                    onContextMenu={(e) => onCardContextMenu?.(e, inst)}
-                    onMouseEnter={() => onInspectHover(cmdId)}
-                    onMouseLeave={() => onInspectHover(null)}
-                    className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
-                    style={{
-                      backgroundColor: canCast ? 'var(--status-warning)' : 'rgba(255,255,255,0.06)',
-                      color: canCast ? '#0c0e12' : 'var(--text-primary)',
-                    }}
-                  >
-                    <Crown className="w-3 h-3" />
-                    <span className="truncate max-w-[110px]">{inst.card.name}</span>
-                    {tax > 0 && <span className="font-mono">+{tax}</span>}
-                  </button>
-                );
-              })}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 md:flex-wrap">
+          <div
+            className={
+              showCompactZones
+                ? 'flex items-center gap-1.5 shrink-0'
+                : 'flex md:hidden items-center gap-1.5 shrink-0'
+            }
+          >
+            {(myPlayer?.commanders ?? []).map((cmdId) => {
+              const inst = gameState.cards[cmdId];
+              if (!inst) return null;
+              const inCmd = cmdZoneIds.includes(cmdId);
+              const tax = myPlayer?.commanderTax[cmdId] ?? 0;
+              const canCast = inCmd && castableSpellIds.has(cmdId);
+              return (
+                <button
+                  key={cmdId}
+                  type="button"
+                  draggable={inCmd}
+                  onDragStart={(e) => {
+                    if (!inCmd) return;
+                    const payload: CardDragPayload = {
+                      source: 'command',
+                      instanceId: cmdId,
+                      cardName: inst.card.name,
+                      isLand: false,
+                    };
+                    encodeCardDrag(e, payload);
+                    onCardDragChange?.(payload);
+                  }}
+                  onDragEnd={() => {
+                    clearCardDrag();
+                    onCardDragChange?.(null);
+                  }}
+                  onClick={() => {
+                    if (cardLongPress.consumeLongPressClick()) return;
+                    if (canCast) {
+                      onClickCastCommander(inst);
+                    } else {
+                      onInspectPin(cmdId);
+                    }
+                  }}
+                  onContextMenu={(e) => onCardContextMenu?.(e, inst)}
+                  {...cardLongPress.bind(inst)}
+                  onMouseEnter={() => onInspectHover(cmdId)}
+                  onMouseLeave={() => onInspectHover(null)}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
+                  style={{
+                    backgroundColor: canCast ? 'var(--status-warning)' : 'rgba(255,255,255,0.06)',
+                    color: canCast ? '#0c0e12' : 'var(--text-primary)',
+                  }}
+                >
+                  <Crown className="w-3 h-3 shrink-0" />
+                  <span className="truncate max-w-[84px] sm:max-w-[110px]">{inst.card.name}</span>
+                  {tax > 0 && <span className="font-mono">+{tax}</span>}
+                </button>
+              );
+            })}
 
-              <button
-                type="button"
-                onClick={() => onOpenZoneViewer(myPlayerId, 'library')}
-                onContextMenu={(e) => onLibraryContextMenu?.(e, myPlayerId)}
-                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-mono cursor-pointer"
-                style={{ backgroundColor: 'rgba(255,255,255,0.05)', color: 'var(--text-secondary)' }}
-              >
-                <BookOpen className="w-3 h-3" />
-                Lib {libraryCount}
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenZoneViewer(myPlayerId, 'graveyard')}
-                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-mono cursor-pointer"
-                style={{ backgroundColor: 'rgba(255,255,255,0.05)', color: 'var(--text-secondary)' }}
-              >
-                <Archive className="w-3 h-3" />
-                GY {graveyardIds.length}
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenZoneViewer(myPlayerId, 'exile')}
-                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-mono cursor-pointer"
-                style={{ backgroundColor: 'rgba(255,255,255,0.05)', color: 'var(--text-secondary)' }}
-              >
-                <Flame className="w-3 h-3" />
-                Ex {myExileCount}
-              </button>
-            </div>
-          )}
+            <button
+              type="button"
+              onClick={() => {
+                if (libLongPress.consumeLongPressClick()) return;
+                onOpenZoneViewer(myPlayerId, 'library');
+              }}
+              onContextMenu={(e) => onLibraryContextMenu?.(e, myPlayerId)}
+              {...libLongPress.handlers}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-mono cursor-pointer whitespace-nowrap"
+              style={{ backgroundColor: 'rgba(255,255,255,0.05)', color: 'var(--text-secondary)' }}
+            >
+              <BookOpen className="w-3 h-3 shrink-0" />
+              Lib {libraryCount}
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenZoneViewer(myPlayerId, 'graveyard')}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-mono cursor-pointer whitespace-nowrap"
+              style={{ backgroundColor: 'rgba(255,255,255,0.05)', color: 'var(--text-secondary)' }}
+            >
+              <Archive className="w-3 h-3 shrink-0" />
+              GY {graveyardIds.length}
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenZoneViewer(myPlayerId, 'exile')}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-mono cursor-pointer whitespace-nowrap"
+              style={{ backgroundColor: 'rgba(255,255,255,0.05)', color: 'var(--text-secondary)' }}
+            >
+              <Flame className="w-3 h-3 shrink-0" />
+              Ex {myExileCount}
+            </button>
+          </div>
 
-          <span className="text-[11px] font-mono" style={{ color: 'var(--text-secondary)' }}>
+          <span className="text-[11px] font-mono whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
             Hand: <strong style={{ color: 'var(--text-primary)' }}>{handIds.length}</strong>
           </span>
           <button
             type="button"
             onClick={() => onDispatchAction({ type: 'UNTAP_ALL', playerId: myPlayerId })}
-            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium cursor-pointer"
+            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium cursor-pointer whitespace-nowrap"
             style={{
               backgroundColor: 'rgba(255,255,255,0.05)',
               color: 'var(--text-secondary)',
@@ -250,6 +291,23 @@ export function HandAndZonesDock({
           >
             <RotateCcw className="w-3 h-3" />
             Untap All
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileHandCollapsed((prev) => !prev)}
+            aria-expanded={!mobileHandCollapsed}
+            aria-label="Toggle hand tray"
+            className="lg:hidden inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
+            style={{
+              backgroundColor: mobileHandCollapsed
+                ? 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))'
+                : 'rgba(255,255,255,0.06)',
+              color: mobileHandCollapsed ? 'var(--accent-hover)' : 'var(--text-secondary)',
+              border: '1px solid var(--border-subtle)',
+            }}
+            title={mobileHandCollapsed ? 'Open hand cards' : 'Minimize hand cards'}
+          >
+            {mobileHandCollapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
         </div>
       </div>
@@ -277,15 +335,15 @@ export function HandAndZonesDock({
         </div>
       )}
 
-      {/* Crisp 2D Slightly Fanned Physical Hand (Avoids overflow-x:auto spec trap for ≤9 cards so hover lift never clips!) */}
+      {/* Crisp 2D Slightly Fanned Physical Hand (Horizontal touch scroll on <lg; overflow-visible on lg+ for ≤9 cards so hover lift never clips) */}
       <div
-        className={`px-4 pt-2.5 pb-2.5 ${
-          handIds.length > 9 ? 'overflow-x-auto' : 'overflow-visible'
+        className={`${mobileHandCollapsed ? 'hidden lg:block' : 'block'} px-2 sm:px-4 pt-1.5 sm:pt-2.5 pb-2 sm:pb-2.5 overflow-x-auto touch-pan-x no-scrollbar ${
+          handIds.length > 9 ? 'lg:overflow-x-auto' : 'lg:overflow-visible'
         }`}
       >
         {handIds.length === 0 ? (
           <div
-            className="h-[120px] rounded-[var(--radius-md)] border border-dashed flex items-center justify-center text-xs"
+            className="h-[88px] sm:h-[120px] rounded-[var(--radius-md)] border border-dashed flex items-center justify-center text-xs"
             style={{
               borderColor: 'var(--border-subtle)',
               color: 'var(--text-muted)',
@@ -294,7 +352,7 @@ export function HandAndZonesDock({
             Your hand is empty
           </div>
         ) : (
-          <div className="flex items-end justify-center min-w-max pt-1 pb-0.5">
+          <div className="flex items-end w-max mx-auto pt-1 pb-0.5">
             {handIds.map((instanceId, idx) => {
               const inst = gameState.cards[instanceId];
               if (!inst) return null;
@@ -318,7 +376,15 @@ export function HandAndZonesDock({
               const dropY = count > 2 ? Math.abs(offset) * 2.5 : 0;
               const liftY = canPlayLand || canCast ? -6 : 0;
               const overlapClass =
-                idx === 0 ? '' : count > 8 ? '-ml-7' : count > 6 ? '-ml-4' : count > 4 ? '-ml-1.5' : 'ml-2';
+                idx === 0
+                  ? ''
+                  : count > 8
+                    ? 'ml-1 sm:-ml-2 lg:-ml-7'
+                    : count > 6
+                      ? 'ml-1 sm:-ml-1 lg:-ml-4'
+                      : count > 4
+                        ? 'ml-1.5 sm:ml-0 lg:-ml-1.5'
+                        : 'ml-1.5 lg:ml-2';
 
               return (
                 <div key={instanceId} className={`group/hand mtg-hand-slot ${overlapClass}`}>
@@ -339,14 +405,18 @@ export function HandAndZonesDock({
                       clearCardDrag();
                       onCardDragChange?.(null);
                     }}
-                    onClick={() => onClickHandCard(inst)}
+                    onClick={() => {
+                      if (cardLongPress.consumeLongPressClick()) return;
+                      onClickHandCard(inst);
+                    }}
                     onContextMenu={(e) => onCardContextMenu?.(e, inst)}
+                    {...cardLongPress.bind(inst)}
                     onMouseEnter={() => onInspectHover(instanceId)}
                     onMouseLeave={() => onInspectHover(null)}
                     className={`relative shrink-0 rounded-[8px] border text-left overflow-hidden mtg-hand-card cursor-grab active:cursor-grabbing focus:outline-none ${
                       cardStyle === 'full'
-                        ? 'w-[112px] sm:w-[122px] xl:w-[132px] aspect-[5/7]'
-                        : 'w-[144px] xl:w-[158px] flex flex-col'
+                        ? 'w-[78px] sm:w-[100px] lg:w-[122px] xl:w-[132px] aspect-[5/7]'
+                        : 'w-[116px] sm:w-[136px] lg:w-[144px] xl:w-[158px] flex flex-col'
                     } ${
                       canPlayLand
                         ? 'mtg-hand-playable-land'
@@ -426,7 +496,7 @@ export function HandAndZonesDock({
                           </span>
                           <ManaPips manaCost={inst.card.manaCost} size="xs" nowrap />
                         </div>
-                        <div className="relative h-[78px] w-full overflow-hidden bg-[#101319]">
+                        <div className="relative h-[56px] sm:h-[68px] lg:h-[78px] w-full overflow-hidden bg-[#101319]">
                           {artCrop ? (
                             <img src={artCrop} alt={inst.card.name} draggable={false} loading="lazy" className="w-full h-full object-cover" />
                           ) : (
@@ -456,10 +526,35 @@ export function HandAndZonesDock({
                     )}
                   </button>
 
-                  {/* Full Manual 1-click Hand Actions Bar (Play Untapped / Tapped / Face-Down / Stack / Move Zone) */}
+                  {/* Tiny unobtrusive touch ⋯ trigger on <lg for 1-tap Cockatrice hand actions (Play Tapped/Face-Down/Stack/Discard/Reveal) */}
+                  {onCardContextMenu && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        onCardContextMenu(
+                          createTouchContextEvent(rect.left, Math.max(12, rect.top - 180)),
+                          inst,
+                        );
+                      }}
+                      className="lg:hidden absolute top-2 right-1 z-30 inline-flex items-center justify-center w-5 h-5 rounded-full border shadow-md cursor-pointer"
+                      style={{
+                        backgroundColor: 'rgba(13, 16, 23, 0.9)',
+                        borderColor: isFullManual ? 'rgba(251, 191, 36, 0.55)' : 'rgba(255, 255, 255, 0.24)',
+                        color: isFullManual ? 'var(--status-warning)' : 'var(--text-primary)',
+                      }}
+                      aria-label={`Card menu for ${inst.card.name}`}
+                      title="Card actions (or long-press card)"
+                    >
+                      <MoreHorizontal className="w-3 h-3" />
+                    </button>
+                  )}
+
+                  {/* Full Manual 1-click Hand Actions Bar (desktop lg+ hover; mobile uses long-press or ⋯) */}
                   {isFullManual && (
                     <div
-                      className="opacity-0 group-hover/hand:opacity-100 focus-within:opacity-100 transition-opacity absolute -top-7 left-1/2 -translate-x-1/2 z-40 flex items-center gap-0.5 rounded-full px-1.5 py-0.5 border shadow-xl whitespace-nowrap"
+                      className="hidden lg:flex opacity-0 group-hover/hand:opacity-100 focus-within:opacity-100 transition-opacity absolute -top-7 left-1/2 -translate-x-1/2 z-40 items-center gap-0.5 rounded-full px-1.5 py-0.5 border shadow-xl whitespace-nowrap"
                       style={{
                         backgroundColor: 'rgba(13, 16, 23, 0.96)',
                         borderColor: 'rgba(251, 191, 36, 0.45)',

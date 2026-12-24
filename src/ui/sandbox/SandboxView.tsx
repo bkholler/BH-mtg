@@ -411,7 +411,7 @@ export function SandboxView({
     <div className="space-y-6">
       {/* Hero / Quick Launch Strip */}
       <section
-        className="p-5 border space-y-4"
+        className="p-3.5 sm:p-5 border space-y-4"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
@@ -419,10 +419,10 @@ export function SandboxView({
         }}
       >
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1 max-w-2xl">
+          <div className="space-y-1 max-w-2xl min-w-0">
             <div className="flex items-center gap-2">
-              <FlaskConical className="w-5 h-5" style={{ color: 'var(--accent-primary)' }} />
-              <h1 className="text-lg font-semibold tracking-tight">
+              <FlaskConical className="w-5 h-5 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+              <h1 className="text-base sm:text-lg font-semibold tracking-tight">
                 Interactive Rules Testing Lab &amp; Board Sandbox
               </h1>
             </div>
@@ -433,11 +433,11 @@ export function SandboxView({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="grid grid-cols-1 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto">
             <button
               type="button"
               onClick={() => handleLaunchBlank(2, false)}
-              className="px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:brightness-110"
+              className="px-3.5 py-2.5 sm:py-2 min-h-[42px] sm:min-h-0 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110"
               style={{
                 backgroundColor: 'var(--accent-primary)',
                 color: '#ffffff',
@@ -450,7 +450,7 @@ export function SandboxView({
             <button
               type="button"
               onClick={() => handleLaunchBlank(4, false)}
-              className="px-3.5 py-2 text-xs font-medium border flex items-center gap-1.5 cursor-pointer hover:brightness-110"
+              className="px-3.5 py-2.5 sm:py-2 min-h-[42px] sm:min-h-0 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 borderColor: 'var(--border-strong)',
@@ -464,7 +464,7 @@ export function SandboxView({
             <button
               type="button"
               onClick={() => handleLaunchBlank(2, true)}
-              className="px-3.5 py-2 text-xs font-medium border flex items-center gap-1.5 cursor-pointer hover:brightness-110"
+              className="px-3.5 py-2.5 sm:py-2 min-h-[42px] sm:min-h-0 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 borderColor: 'var(--border-strong)',
@@ -483,14 +483,14 @@ export function SandboxView({
           className="pt-3 border-t flex flex-wrap items-center justify-between gap-3"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-2.5 flex-wrap">
+          <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
             <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
               Rules Mode:
             </span>
             <div
               role="group"
               aria-label="Sandbox rules mode"
-              className="inline-flex p-0.5 border"
+              className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto p-0.5 border"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-strong)',
@@ -501,21 +501,21 @@ export function SandboxView({
                 type="button"
                 aria-pressed={rulesMode === 'auto'}
                 onClick={() => setRulesMode('auto')}
-                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold cursor-pointer transition-colors"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs font-semibold leading-tight cursor-pointer transition-colors"
                 style={{
                   backgroundColor: rulesMode === 'auto' ? 'var(--accent-primary)' : 'transparent',
                   color: rulesMode === 'auto' ? '#ffffff' : 'var(--text-secondary)',
                   borderRadius: 'var(--radius-sm)',
                 }}
               >
-                <Sparkles className="w-3.5 h-3.5" />
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
                 Auto Rules
               </button>
               <button
                 type="button"
                 aria-pressed={rulesMode === 'full_manual'}
                 onClick={() => setRulesMode('full_manual')}
-                className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold cursor-pointer transition-colors"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs font-semibold leading-tight cursor-pointer transition-colors"
                 style={{
                   backgroundColor:
                     rulesMode === 'full_manual' ? 'rgba(251, 191, 36, 0.22)' : 'transparent',
@@ -526,7 +526,7 @@ export function SandboxView({
                   borderRadius: 'var(--radius-sm)',
                 }}
               >
-                <Hand className="w-3.5 h-3.5" />
+                <Hand className="w-3.5 h-3.5 shrink-0" />
                 Full Manual Tabletop
               </button>
             </div>
@@ -541,9 +541,9 @@ export function SandboxView({
 
       {/* Curated One-Click Test Scenarios */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
           <h2 className="text-sm font-semibold flex items-center gap-2">
-            <Sparkles className="w-4 h-4" style={{ color: 'var(--status-warning)' }} />
+            <Sparkles className="w-4 h-4 shrink-0" style={{ color: 'var(--status-warning)' }} />
             One-Click Mechanic Test Scenarios
           </h2>
           <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -557,7 +557,7 @@ export function SandboxView({
             return (
               <div
                 key={preset.id}
-                className="p-4 border flex flex-col justify-between gap-3"
+                className="p-3.5 sm:p-4 border flex flex-col justify-between gap-3 min-w-0"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   borderColor: 'var(--border-subtle)',
@@ -565,8 +565,8 @@ export function SandboxView({
                 }}
               >
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-sm font-semibold">{preset.title}</h3>
+                  <div className="flex items-start justify-between gap-2">
+                    <h3 className="text-sm font-semibold min-w-0">{preset.title}</h3>
                     <span
                       className="px-1.5 py-0.5 text-[10px] font-medium border shrink-0"
                       style={{
@@ -606,7 +606,7 @@ export function SandboxView({
                   type="button"
                   disabled={launchingPresetId !== null}
                   onClick={() => void handleLaunchPreset(preset)}
-                  className="w-full py-2 px-3 text-xs font-semibold border flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 hover:brightness-110"
+                  className="w-full py-2.5 sm:py-2 px-3 min-h-[42px] sm:min-h-0 text-xs font-semibold border flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 hover:brightness-110"
                   style={{
                     backgroundColor: 'var(--bg-elevated)',
                     borderColor: 'var(--border-strong)',
@@ -629,7 +629,7 @@ export function SandboxView({
 
       {/* Custom Board & Hand Setup Builder */}
       <section
-        className="p-5 border space-y-4"
+        className="p-3.5 sm:p-5 border space-y-4"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
@@ -637,9 +637,9 @@ export function SandboxView({
         }}
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
+          <div className="min-w-0">
             <h2 className="text-sm font-semibold flex items-center gap-2">
-              <Wand2 className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
+              <Wand2 className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
               Custom Board State Builder
             </h2>
             <p className="text-xs mt-0.5" style={{ color: 'var(--text-secondary)' }}>
@@ -650,7 +650,7 @@ export function SandboxView({
           <button
             type="button"
             onClick={handleLaunchCustom}
-            className="px-4 py-2 text-xs font-semibold flex items-center gap-1.5 cursor-pointer hover:brightness-110"
+            className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-4 py-2.5 sm:py-2 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110"
             style={{
               backgroundColor: 'var(--status-success)',
               color: '#08150d',
@@ -684,7 +684,7 @@ export function SandboxView({
                     setSeatCount(cnt);
                     if (targetSeatIndex >= cnt) setTargetSeatIndex(0);
                   }}
-                  className="flex-1 py-1 text-xs font-medium border cursor-pointer"
+                  className="flex-1 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs font-medium border cursor-pointer"
                   style={{
                     backgroundColor: seatCount === cnt ? 'var(--accent-primary)' : 'var(--bg-elevated)',
                     borderColor: seatCount === cnt ? 'var(--accent-primary)' : 'var(--border-subtle)',
@@ -696,10 +696,11 @@ export function SandboxView({
                 </button>
               ))}
             </div>
-            <label className="flex items-center justify-between text-xs cursor-pointer pt-1">
+            <label className="flex items-center justify-between text-xs cursor-pointer pt-1 min-h-[36px] sm:min-h-0">
               <span style={{ color: 'var(--text-secondary)' }}>Opponents controlled by AI</span>
               <input
                 type="checkbox"
+                className="w-4 h-4 sm:w-auto sm:h-auto"
                 checked={opponentsAsBots}
                 onChange={(e) => setOpponentsAsBots(e.target.checked)}
               />
@@ -717,7 +718,7 @@ export function SandboxView({
             <span className="text-[11px] font-semibold uppercase" style={{ color: 'var(--text-muted)' }}>
               Starting Conditions
             </span>
-            <label className="flex items-center justify-between text-xs">
+            <label className="flex items-center justify-between text-xs min-h-[36px] sm:min-h-0">
               <span style={{ color: 'var(--text-secondary)' }}>Starting Life</span>
               <input
                 type="number"
@@ -726,7 +727,7 @@ export function SandboxView({
                 max={200}
                 value={startingLife}
                 onChange={(e) => setStartingLife(Math.max(1, Number(e.target.value) || 40))}
-                className="w-16 px-2 py-1 text-xs font-mono border outline-none"
+                className="w-16 px-2 py-1.5 sm:py-1 text-xs font-mono border outline-none"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   borderColor: 'var(--border-strong)',
@@ -735,18 +736,20 @@ export function SandboxView({
                 }}
               />
             </label>
-            <label className="flex items-center justify-between text-xs cursor-pointer">
+            <label className="flex items-center justify-between gap-2 text-xs cursor-pointer min-h-[36px] sm:min-h-0">
               <span style={{ color: 'var(--text-secondary)' }}>Start with 10 mana of each color</span>
               <input
                 type="checkbox"
+                className="w-4 h-4 sm:w-auto sm:h-auto shrink-0"
                 checked={startWithFullMana}
                 onChange={(e) => setStartWithFullMana(e.target.checked)}
               />
             </label>
-            <label className="flex items-center justify-between text-xs cursor-pointer">
+            <label className="flex items-center justify-between gap-2 text-xs cursor-pointer min-h-[36px] sm:min-h-0">
               <span style={{ color: 'var(--text-secondary)' }}>Empty opening hands (clean test)</span>
               <input
                 type="checkbox"
+                className="w-4 h-4 sm:w-auto sm:h-auto shrink-0"
                 checked={clearOpeningHands}
                 onChange={(e) => setClearOpeningHands(e.target.checked)}
               />
@@ -754,7 +757,7 @@ export function SandboxView({
           </div>
 
           <div
-            className="md:col-span-2 p-3 border space-y-2"
+            className="md:col-span-2 p-3 border space-y-2 min-w-0"
             style={{
               backgroundColor: 'var(--bg-canvas)',
               borderColor: 'var(--border-subtle)',
@@ -766,7 +769,7 @@ export function SandboxView({
             </span>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {Array.from({ length: seatCount }).map((_, idx) => (
-                <label key={idx} className="space-y-1 block text-xs">
+                <label key={idx} className="space-y-1 block text-xs min-w-0">
                   <span style={{ color: 'var(--text-secondary)' }}>{seatLabel(idx)}</span>
                   <select
                     aria-label={`Base deck for ${seatLabel(idx)}`}
@@ -776,7 +779,7 @@ export function SandboxView({
                         prev.map((v, i) => (i === idx ? e.target.value : v))
                       )
                     }
-                    className="w-full px-2 py-1.5 text-xs border outline-none"
+                    className="w-full px-2 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs border outline-none"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       borderColor: 'var(--border-strong)',
@@ -805,7 +808,7 @@ export function SandboxView({
         {/* Scryfall Card Picker for Pre-Staging Cards */}
         <div className="space-y-2.5">
           <div className="flex flex-wrap gap-2">
-            <div className="relative flex-1 min-w-[240px]">
+            <div className="relative flex-1 min-w-0 w-full sm:w-auto sm:min-w-[240px]">
               <Search
                 className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2"
                 style={{ color: 'var(--text-muted)' }}
@@ -816,7 +819,7 @@ export function SandboxView({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search any MTG card via Scryfall (e.g. Chatterfang, Doubling Season, Counterspell)..."
-                className="w-full pl-9 pr-8 py-2 text-sm border outline-none"
+                className="w-full pl-9 pr-8 py-2 min-h-[42px] sm:min-h-0 text-sm border outline-none"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   borderColor: 'var(--border-strong)',
@@ -829,7 +832,7 @@ export function SandboxView({
                   type="button"
                   onClick={() => setSearchQuery('')}
                   aria-label="Clear sandbox card search"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 cursor-pointer"
                   style={{ color: 'var(--text-muted)' }}
                 >
                   <X className="w-3.5 h-3.5" />
@@ -841,7 +844,7 @@ export function SandboxView({
               aria-label="Target seat for staged card"
               value={targetSeatIndex}
               onChange={(e) => setTargetSeatIndex(Number(e.target.value))}
-              className="px-3 py-2 text-xs border outline-none"
+              className="w-full sm:w-auto min-h-[40px] sm:min-h-0 px-3 py-2 text-xs border outline-none"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-strong)',
@@ -860,7 +863,7 @@ export function SandboxView({
               aria-label="Target zone for staged card"
               value={targetZone}
               onChange={(e) => setTargetZone(e.target.value as ZoneType)}
-              className="px-3 py-2 text-xs border outline-none"
+              className="w-full sm:w-auto min-h-[40px] sm:min-h-0 px-3 py-2 text-xs border outline-none"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-strong)',
@@ -897,7 +900,7 @@ export function SandboxView({
                 return (
                   <div
                     key={card.id}
-                    className="p-1.5 border flex items-center justify-between gap-2"
+                    className="p-2 sm:p-1.5 border flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       borderColor: 'var(--border-subtle)',
@@ -916,9 +919,11 @@ export function SandboxView({
                           }}
                         />
                       )}
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-xs font-medium truncate">{card.name}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center flex-wrap gap-1.5">
+                          <span className="text-xs font-medium truncate max-w-full">
+                            {card.name}
+                          </span>
                           <ManaCostDisplay manaCost={card.manaCost} size="xs" />
                           <AutomationTierBadge tier={tier} />
                         </div>
@@ -931,7 +936,7 @@ export function SandboxView({
                     <button
                       type="button"
                       onClick={() => addPlacement(card)}
-                      className="px-2.5 py-1 text-xs font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                      className="w-full sm:w-auto min-h-[38px] sm:min-h-0 px-2.5 py-1.5 sm:py-1 text-xs font-medium flex items-center justify-center gap-1 cursor-pointer shrink-0"
                       style={{
                         backgroundColor: 'var(--accent-primary)',
                         color: '#ffffff',
@@ -1007,7 +1012,7 @@ export function SandboxView({
                             type="button"
                             onClick={() => removePlacement(item.globalIndex)}
                             aria-label={`Remove staged ${item.card.name}`}
-                            className="p-0.5 cursor-pointer hover:opacity-80"
+                            className="p-1.5 sm:p-0.5 min-h-[32px] min-w-[32px] sm:min-h-0 sm:min-w-0 flex items-center justify-center cursor-pointer hover:opacity-80 shrink-0"
                             style={{ color: 'var(--status-damage)' }}
                           >
                             <Trash2 className="w-3 h-3" />

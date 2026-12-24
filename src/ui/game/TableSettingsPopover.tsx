@@ -150,36 +150,51 @@ export function TableSettingsPopover({
       </button>
 
       {open && (
-        <div
-          role="dialog"
-          aria-label="Visual & Tabletop Settings"
-          className="absolute right-0 mt-2 w-[324px] max-w-[calc(100vw-24px)] rounded-[var(--radius-md)] border p-3.5 shadow-2xl space-y-2.5 z-50 mtg-popover-panel"
-          style={{
-            backgroundColor: 'var(--mtg-popover-bg, var(--bg-surface))',
-            borderColor: 'var(--border-strong)',
-          }}
-        >
-          {/* Header */}
+        <>
+          {/* Mobile backdrop scrim so Settings renders cleanly as a bottom sheet on <sm phones */}
           <div
-            className="flex items-center justify-between pb-2 border-b"
-            style={{ borderColor: 'var(--border-subtle)' }}
+            aria-hidden="true"
+            onClick={() => setOpen(false)}
+            className="fixed inset-0 z-40 bg-black/55 backdrop-blur-[2px] sm:hidden"
+          />
+          <div
+            role="dialog"
+            aria-label="Visual & Tabletop Settings"
+            className="fixed left-2 right-2 bottom-2 sm:left-auto sm:bottom-auto sm:absolute sm:right-0 sm:top-full sm:mt-2 w-auto sm:w-[324px] max-w-[calc(100vw-1rem)] max-h-[85dvh] sm:max-h-[calc(100dvh-4.5rem)] overflow-y-auto rounded-[var(--radius-lg)] sm:rounded-[var(--radius-md)] border p-3.5 pb-[max(0.875rem,env(safe-area-inset-bottom))] sm:pb-3.5 shadow-2xl space-y-2.5 z-50 mtg-popover-panel"
+            style={{
+              backgroundColor: 'var(--mtg-popover-bg, var(--bg-surface))',
+              borderColor: 'var(--border-strong)',
+            }}
           >
-            <div className="flex items-center gap-1.5">
-              <Settings className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
-              <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                Visual &amp; Tabletop Settings
-              </span>
+            {/* Mobile drag pill indicator */}
+            <div className="sm:hidden flex justify-center -mt-1 pb-1" aria-hidden="true">
+              <span
+                className="w-10 h-1 rounded-full"
+                style={{ backgroundColor: 'var(--border-strong)' }}
+              />
             </div>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
-              style={{ color: 'var(--text-muted)' }}
-              aria-label="Close settings"
+
+            {/* Header */}
+            <div
+              className="flex items-center justify-between pb-2 border-b"
+              style={{ borderColor: 'var(--border-subtle)' }}
             >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
+              <div className="flex items-center gap-1.5">
+                <Settings className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
+                <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                  Visual &amp; Tabletop Settings
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                className="p-1.5 sm:p-0.5 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 flex items-center justify-center rounded hover:bg-white/10 cursor-pointer"
+                style={{ color: 'var(--text-muted)' }}
+                aria-label="Close settings"
+              >
+                <X className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              </button>
+            </div>
 
           {/* 1. Table Aesthetic */}
           <div className="space-y-1">
@@ -195,7 +210,7 @@ export function TableSettingsPopover({
                 type="button"
                 aria-pressed={prefs.tableTheme === 'obsidian'}
                 onClick={() => onUpdatePrefs({ tableTheme: 'obsidian' })}
-                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
                 style={segOptionStyle(prefs.tableTheme === 'obsidian')}
               >
                 Obsidian Matte
@@ -204,7 +219,7 @@ export function TableSettingsPopover({
                 type="button"
                 aria-pressed={prefs.tableTheme === 'rustic'}
                 onClick={() => onUpdatePrefs({ tableTheme: 'rustic' })}
-                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
                 style={segOptionStyle(prefs.tableTheme === 'rustic')}
               >
                 Rustic Wood
@@ -233,7 +248,7 @@ export function TableSettingsPopover({
                   type="button"
                   aria-pressed={opt.active}
                   onClick={opt.onSelect}
-                  className="rounded px-2 py-1 text-[11px] font-medium text-center transition-colors cursor-pointer"
+                  className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium text-center transition-colors cursor-pointer"
                   style={segOptionStyle(opt.active)}
                   title={opt.title}
                 >
@@ -257,7 +272,7 @@ export function TableSettingsPopover({
                 type="button"
                 aria-pressed={prefs.cardStyle === 'full'}
                 onClick={() => onUpdatePrefs({ cardStyle: 'full' })}
-                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
                 style={segOptionStyle(prefs.cardStyle === 'full')}
               >
                 Full Card
@@ -266,7 +281,7 @@ export function TableSettingsPopover({
                 type="button"
                 aria-pressed={prefs.cardStyle === 'arena'}
                 onClick={() => onUpdatePrefs({ cardStyle: 'arena' })}
-                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
                 style={segOptionStyle(prefs.cardStyle === 'arena')}
               >
                 Arena Art Tile
@@ -288,7 +303,7 @@ export function TableSettingsPopover({
                 type="button"
                 aria-pressed={prefs.playmatTint === 'subtle'}
                 onClick={() => onUpdatePrefs({ playmatTint: 'subtle' })}
-                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
                 style={segOptionStyle(prefs.playmatTint === 'subtle')}
               >
                 Subtle (7%)
@@ -297,7 +312,7 @@ export function TableSettingsPopover({
                 type="button"
                 aria-pressed={prefs.playmatTint === 'matte'}
                 onClick={() => onUpdatePrefs({ playmatTint: 'matte' })}
-                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
                 style={segOptionStyle(prefs.playmatTint === 'matte')}
               >
                 Pure Matte (0%)
@@ -319,7 +334,7 @@ export function TableSettingsPopover({
                 type="button"
                 aria-pressed={prefs.animations}
                 onClick={() => onUpdatePrefs({ animations: true })}
-                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
                 style={segOptionStyle(prefs.animations)}
               >
                 On
@@ -328,7 +343,7 @@ export function TableSettingsPopover({
                 type="button"
                 aria-pressed={!prefs.animations}
                 onClick={() => onUpdatePrefs({ animations: false })}
-                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
                 style={segOptionStyle(!prefs.animations)}
               >
                 Reduced / Off
@@ -355,7 +370,7 @@ export function TableSettingsPopover({
                 type="button"
                 aria-pressed={prefs.autoSkipEmptyUpkeepDraw}
                 onClick={() => onUpdatePrefs({ autoSkipEmptyUpkeepDraw: true })}
-                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
                 style={segOptionStyle(prefs.autoSkipEmptyUpkeepDraw)}
                 title="Automatically advance past empty Upkeep & Draw steps when you have no responses or triggers"
               >
@@ -365,7 +380,7 @@ export function TableSettingsPopover({
                 type="button"
                 aria-pressed={!prefs.autoSkipEmptyUpkeepDraw}
                 onClick={() => onUpdatePrefs({ autoSkipEmptyUpkeepDraw: false })}
-                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
                 style={segOptionStyle(!prefs.autoSkipEmptyUpkeepDraw)}
                 title="Always stop on Upkeep and Draw steps"
               >
@@ -389,7 +404,7 @@ export function TableSettingsPopover({
               <button
                 type="button"
                 onClick={onResetPrefs}
-                className="inline-flex items-center gap-1 rounded px-2 py-1 text-[10px] font-medium cursor-pointer hover:brightness-110"
+                className="inline-flex items-center gap-1 rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[11px] sm:text-[10px] font-medium cursor-pointer hover:brightness-110"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   color: 'var(--text-secondary)',
@@ -401,7 +416,8 @@ export function TableSettingsPopover({
               </button>
             </div>
           )}
-        </div>
+          </div>
+        </>
       )}
     </div>
   );

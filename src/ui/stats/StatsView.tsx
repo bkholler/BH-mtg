@@ -137,7 +137,7 @@ export function StatsView() {
         <button
           type="button"
           onClick={() => void loadStats()}
-          className="px-3 py-1.5 text-xs font-medium border flex items-center gap-1.5 cursor-pointer"
+          className="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium border flex items-center gap-1.5 cursor-pointer"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
@@ -151,71 +151,71 @@ export function StatsView() {
       </div>
 
       {/* KPI Strip */}
-      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3.5" aria-label="Pod KPI summary">
+      <section className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5" aria-label="Pod KPI summary">
         <div
-          className="p-4 border space-y-1"
+          className="p-3 sm:p-4 border space-y-1 min-w-0"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
             borderRadius: 'var(--radius-lg)',
           }}
         >
-          <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-muted)' }}>
-            <span>Total Matches</span>
-            <Trophy className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
+          <div className="flex items-center justify-between gap-1 text-xs" style={{ color: 'var(--text-muted)' }}>
+            <span className="truncate">Total Matches</span>
+            <Trophy className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
           </div>
-          <div className="text-2xl font-bold" style={{ fontFamily: 'var(--font-mono)' }}>
+          <div className="text-xl sm:text-2xl font-bold truncate" style={{ fontFamily: 'var(--font-mono)' }}>
             {stats.totalMatches}
           </div>
         </div>
 
         <div
-          className="p-4 border space-y-1"
+          className="p-3 sm:p-4 border space-y-1 min-w-0"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
             borderRadius: 'var(--radius-lg)',
           }}
         >
-          <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-muted)' }}>
-            <span>Avg Turns</span>
-            <Swords className="w-4 h-4" style={{ color: 'var(--status-warning)' }} />
+          <div className="flex items-center justify-between gap-1 text-xs" style={{ color: 'var(--text-muted)' }}>
+            <span className="truncate">Avg Turns</span>
+            <Swords className="w-4 h-4 shrink-0" style={{ color: 'var(--status-warning)' }} />
           </div>
-          <div className="text-2xl font-bold" style={{ fontFamily: 'var(--font-mono)' }}>
+          <div className="text-xl sm:text-2xl font-bold truncate" style={{ fontFamily: 'var(--font-mono)' }}>
             {stats.averageMatchTurns.toFixed(1)}
           </div>
         </div>
 
         <div
-          className="p-4 border space-y-1"
+          className="p-3 sm:p-4 border space-y-1 min-w-0"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
             borderRadius: 'var(--radius-lg)',
           }}
         >
-          <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-muted)' }}>
-            <span>Avg Duration</span>
-            <Clock className="w-4 h-4" style={{ color: 'var(--status-buff)' }} />
+          <div className="flex items-center justify-between gap-1 text-xs" style={{ color: 'var(--text-muted)' }}>
+            <span className="truncate">Avg Duration</span>
+            <Clock className="w-4 h-4 shrink-0" style={{ color: 'var(--status-buff)' }} />
           </div>
-          <div className="text-2xl font-bold" style={{ fontFamily: 'var(--font-mono)' }}>
+          <div className="text-xl sm:text-2xl font-bold truncate" style={{ fontFamily: 'var(--font-mono)' }}>
             {formatDuration(stats.averageMatchDurationSeconds)}
           </div>
         </div>
 
         <div
-          className="p-4 border space-y-1"
+          className="p-3 sm:p-4 border space-y-1 min-w-0"
           style={{
             backgroundColor: 'var(--bg-surface)',
             borderColor: 'var(--border-subtle)',
             borderRadius: 'var(--radius-lg)',
           }}
         >
-          <div className="flex items-center justify-between text-xs" style={{ color: 'var(--text-muted)' }}>
-            <span>Active Players</span>
-            <Users className="w-4 h-4" style={{ color: 'var(--status-success)' }} />
+          <div className="flex items-center justify-between gap-1 text-xs" style={{ color: 'var(--text-muted)' }}>
+            <span className="truncate">Active Players</span>
+            <Users className="w-4 h-4 shrink-0" style={{ color: 'var(--status-success)' }} />
           </div>
-          <div className="text-2xl font-bold" style={{ fontFamily: 'var(--font-mono)' }}>
+          <div className="text-xl sm:text-2xl font-bold truncate" style={{ fontFamily: 'var(--font-mono)' }}>
             {stats.players.length}
           </div>
         </div>
@@ -244,7 +244,7 @@ export function StatsView() {
           </p>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
+            <table className="w-full min-w-[540px] text-left text-xs border-collapse">
               <thead>
                 <tr
                   className="border-b uppercase tracking-wider text-[10px]"
@@ -254,12 +254,12 @@ export function StatsView() {
                     color: 'var(--text-muted)',
                   }}
                 >
-                  <th className="py-2.5 px-4">Player</th>
-                  <th className="py-2.5 px-3">Winrate</th>
-                  <th className="py-2.5 px-3">W / L</th>
-                  <th className="py-2.5 px-3">Avg Place</th>
-                  <th className="py-2.5 px-3">Favorite Commander</th>
-                  <th className="py-2.5 px-4">Recent Form</th>
+                  <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Player</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Winrate</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">W / L</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Avg Place</th>
+                  <th className="py-2.5 px-3 whitespace-nowrap">Favorite Commander</th>
+                  <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Recent Form</th>
                 </tr>
               </thead>
               <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
@@ -267,7 +267,7 @@ export function StatsView() {
                   const pctNum = p.winRate <= 1 ? p.winRate * 100 : p.winRate;
                   return (
                     <tr key={p.uid} style={{ borderColor: 'var(--border-subtle)' }}>
-                      <td className="py-3 px-4 font-medium">
+                      <td className="py-3 px-3 sm:px-4 font-medium whitespace-nowrap">
                         <div className="flex items-center gap-2">
                           <span
                             className="w-5 text-[11px]"
@@ -290,7 +290,7 @@ export function StatsView() {
                           )}
                         </div>
                       </td>
-                      <td className="py-3 px-3">
+                      <td className="py-3 px-3 whitespace-nowrap">
                         <div className="flex items-center gap-2">
                           <span
                             className="font-semibold w-9"
@@ -315,13 +315,13 @@ export function StatsView() {
                           </div>
                         </div>
                       </td>
-                      <td className="py-3 px-3" style={{ fontFamily: 'var(--font-mono)' }}>
+                      <td className="py-3 px-3 whitespace-nowrap" style={{ fontFamily: 'var(--font-mono)' }}>
                         <span style={{ color: 'var(--status-success)' }}>{p.wins}W</span>
                         {' / '}
                         <span style={{ color: 'var(--text-secondary)' }}>{p.losses}L</span>
                       </td>
                       <td
-                        className="py-3 px-3"
+                        className="py-3 px-3 whitespace-nowrap"
                         style={{ color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}
                       >
                         {p.averagePlacement.toFixed(2)}
@@ -329,7 +329,7 @@ export function StatsView() {
                       <td className="py-3 px-3" style={{ color: 'var(--text-secondary)' }}>
                         {p.favoriteCommander ?? '—'}
                       </td>
-                      <td className="py-3 px-4">
+                      <td className="py-3 px-3 sm:px-4 whitespace-nowrap">
                         <div className="flex items-center gap-1">
                           {p.recentResults.slice(0, 6).map((res, rIdx) => (
                             <span
@@ -387,7 +387,7 @@ export function StatsView() {
             </p>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
+              <table className="w-full min-w-[460px] text-left text-xs border-collapse">
                 <thead>
                   <tr
                     className="border-b uppercase tracking-wider text-[10px]"
@@ -397,11 +397,11 @@ export function StatsView() {
                       color: 'var(--text-muted)',
                     }}
                   >
-                    <th className="py-2.5 px-4">Commander</th>
-                    <th className="py-2.5 px-3">Colors</th>
-                    <th className="py-2.5 px-3">Winrate</th>
-                    <th className="py-2.5 px-3">Games</th>
-                    <th className="py-2.5 px-4">Pilots</th>
+                    <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Commander</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Colors</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Winrate</th>
+                    <th className="py-2.5 px-3 whitespace-nowrap">Games</th>
+                    <th className="py-2.5 px-3 sm:px-4 whitespace-nowrap">Pilots</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
@@ -409,7 +409,7 @@ export function StatsView() {
                     const safeImageUrl = sanitizeImageUrl(cmd.imageUrl);
                     return (
                     <tr key={cmd.commanderName} style={{ borderColor: 'var(--border-subtle)' }}>
-                      <td className="py-2.5 px-4 font-medium">
+                      <td className="py-2.5 px-3 sm:px-4 font-medium">
                         <div className="flex items-center gap-2.5">
                           {safeImageUrl && (
                             <img
@@ -425,11 +425,11 @@ export function StatsView() {
                           <span>{cmd.commanderName}</span>
                         </div>
                       </td>
-                      <td className="py-2.5 px-3">
+                      <td className="py-2.5 px-3 whitespace-nowrap">
                         <ColorIdentityPips colors={cmd.colorIdentity} size="xs" />
                       </td>
                       <td
-                        className="py-2.5 px-3 font-semibold"
+                        className="py-2.5 px-3 font-semibold whitespace-nowrap"
                         style={{
                           color:
                             cmd.winRate >= 0.3 ? 'var(--status-success)' : 'var(--text-primary)',
@@ -439,12 +439,12 @@ export function StatsView() {
                         {formatPercent(cmd.winRate)}
                       </td>
                       <td
-                        className="py-2.5 px-3"
+                        className="py-2.5 px-3 whitespace-nowrap"
                         style={{ color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}
                       >
                         {cmd.wins}W / {cmd.gamesPlayed}G
                       </td>
-                      <td className="py-2.5 px-4" style={{ color: 'var(--text-muted)' }}>
+                      <td className="py-2.5 px-3 sm:px-4" style={{ color: 'var(--text-muted)' }}>
                         {cmd.pilots.join(', ')}
                       </td>
                     </tr>
@@ -479,7 +479,7 @@ export function StatsView() {
             </div>
 
             <div
-              className="inline-flex border p-0.5 text-[11px]"
+              className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto border p-0.5 text-[11px]"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-subtle)',
@@ -489,7 +489,7 @@ export function StatsView() {
               <button
                 type="button"
                 onClick={() => setCardTab('included')}
-                className="px-2 py-1 font-medium cursor-pointer"
+                className="px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 font-medium text-center leading-tight cursor-pointer"
                 style={{
                   backgroundColor: cardTab === 'included' ? 'var(--bg-elevated)' : 'transparent',
                   color: cardTab === 'included' ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -501,7 +501,7 @@ export function StatsView() {
               <button
                 type="button"
                 onClick={() => setCardTab('cast')}
-                className="px-2 py-1 font-medium cursor-pointer"
+                className="px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 font-medium text-center leading-tight cursor-pointer"
                 style={{
                   backgroundColor: cardTab === 'cast' ? 'var(--bg-elevated)' : 'transparent',
                   color: cardTab === 'cast' ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -522,10 +522,10 @@ export function StatsView() {
               {displayedCards.slice(0, 12).map((card, idx) => (
                 <div
                   key={card.cardName}
-                  className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs"
+                  className="px-3 sm:px-4 py-2.5 flex items-center justify-between gap-2 sm:gap-3 text-xs"
                   style={{ borderColor: 'var(--border-subtle)' }}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
                     <span
                       className="w-5 text-[11px] shrink-0"
                       style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' }}
@@ -536,7 +536,7 @@ export function StatsView() {
                   </div>
 
                   <div
-                    className="flex items-center gap-3 shrink-0"
+                    className="flex items-center gap-2 sm:gap-3 shrink-0"
                     style={{ fontFamily: 'var(--font-mono)' }}
                   >
                     <span style={{ color: 'var(--text-primary)' }}>
@@ -574,7 +574,7 @@ export function StatsView() {
         }}
       >
         <div
-          className="px-4 py-3 border-b flex items-center justify-between"
+          className="px-3.5 sm:px-4 py-3 border-b flex flex-wrap items-center justify-between gap-1.5"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <h2 className="text-sm font-semibold">Past Match History ({stats.recentMatches.length})</h2>
@@ -598,7 +598,7 @@ export function StatsView() {
                     type="button"
                     onClick={() => toggleMatch(match.id)}
                     aria-expanded={isExpanded}
-                    className="w-full px-4 py-3 text-left flex flex-wrap items-center justify-between gap-3 hover:bg-[var(--bg-elevated)] transition-colors cursor-pointer"
+                    className="w-full px-3 sm:px-4 py-3 text-left flex flex-wrap items-center justify-between gap-3 hover:bg-[var(--bg-elevated)] transition-colors cursor-pointer"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       {isExpanded ? (
@@ -641,14 +641,14 @@ export function StatsView() {
 
                   {isExpanded && (
                     <div
-                      className="px-4 pb-4 pt-2 border-t"
+                      className="px-3 sm:px-4 pb-4 pt-2 border-t"
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
                         borderColor: 'var(--border-subtle)',
                       }}
                     >
                       <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs border-collapse">
+                        <table className="w-full min-w-[520px] text-left text-xs border-collapse">
                           <thead>
                             <tr
                               className="border-b text-[10px] uppercase tracking-wider"
@@ -657,19 +657,19 @@ export function StatsView() {
                                 color: 'var(--text-muted)',
                               }}
                             >
-                              <th className="py-2 pr-3">Place</th>
-                              <th className="py-2 px-3">Player</th>
-                              <th className="py-2 px-3">Commander(s)</th>
-                              <th className="py-2 px-3">Colors</th>
-                              <th className="py-2 px-3">Final Life</th>
-                              <th className="py-2 pl-3">Outcome</th>
+                              <th className="py-2 pr-3 whitespace-nowrap">Place</th>
+                              <th className="py-2 px-3 whitespace-nowrap">Player</th>
+                              <th className="py-2 px-3 whitespace-nowrap">Commander(s)</th>
+                              <th className="py-2 px-3 whitespace-nowrap">Colors</th>
+                              <th className="py-2 px-3 whitespace-nowrap">Final Life</th>
+                              <th className="py-2 pl-3 whitespace-nowrap">Outcome</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
                             {sortedPlayers.map((pl) => (
                               <tr key={pl.playerId} style={{ borderColor: 'var(--border-subtle)' }}>
                                 <td
-                                  className="py-2 pr-3 font-bold"
+                                  className="py-2 pr-3 font-bold whitespace-nowrap"
                                   style={{
                                     color: pl.isWinner
                                       ? 'var(--status-success)'
@@ -679,7 +679,7 @@ export function StatsView() {
                                 >
                                   #{pl.placement}
                                 </td>
-                                <td className="py-2 px-3 font-medium">
+                                <td className="py-2 px-3 font-medium whitespace-nowrap">
                                   {pl.displayName}
                                   {pl.isBot ? ' (Bot)' : ''}
                                 </td>
@@ -691,11 +691,11 @@ export function StatsView() {
                                     </div>
                                   )}
                                 </td>
-                                <td className="py-2 px-3">
+                                <td className="py-2 px-3 whitespace-nowrap">
                                   <ColorIdentityPips colors={pl.colorIdentity} size="xs" />
                                 </td>
                                 <td
-                                  className="py-2 px-3"
+                                  className="py-2 px-3 whitespace-nowrap"
                                   style={{
                                     color:
                                       pl.finalLife <= 0
@@ -706,7 +706,7 @@ export function StatsView() {
                                 >
                                   {pl.finalLife}
                                 </td>
-                                <td className="py-2 pl-3" style={{ color: 'var(--text-secondary)' }}>
+                                <td className="py-2 pl-3 whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
                                   {pl.isWinner
                                     ? 'Winner'
                                     : formatEliminationReason(pl.eliminatedReason)}

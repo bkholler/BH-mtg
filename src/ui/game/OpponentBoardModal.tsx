@@ -160,7 +160,7 @@ export function OpponentBoardModal({
       );
     }
     return (
-      <div className="flex flex-wrap gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 sm:gap-3">
         {cards.map((inst) => {
           const fullImg = getCardFullImageUrl(inst.card);
           const targetable = isCardTargetable(inst);
@@ -179,7 +179,7 @@ export function OpponentBoardModal({
               onMouseEnter={() => onInspectHover(inst.instanceId)}
               onMouseLeave={() => onInspectHover(null)}
               onContextMenu={(e) => onCardContextMenu?.(e, inst)}
-              className="w-[144px] rounded-[7px] border overflow-hidden text-left mtg-table-card cursor-pointer"
+              className="w-full rounded-[7px] border overflow-hidden text-left mtg-table-card cursor-pointer"
               style={{
                 backgroundColor: '#141821',
                 borderColor: targetable ? 'var(--accent-hover)' : 'rgba(255,255,255,0.1)',
@@ -209,14 +209,14 @@ export function OpponentBoardModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
       style={{ backgroundColor: 'rgba(8, 10, 14, 0.86)', backdropFilter: 'blur(6px)' }}
       onClick={onClose}
     >
       <div
         role="dialog"
         aria-label={`${opp.name}'s Full Board`}
-        className="w-full max-w-6xl max-h-[92vh] flex flex-col rounded-[var(--radius-lg)] border overflow-hidden shadow-2xl"
+        className="w-full max-w-[calc(100vw-1rem)] sm:max-w-6xl max-h-[92dvh] flex flex-col rounded-[var(--radius-lg)] border overflow-hidden shadow-2xl"
         style={{
           ...playmatStyle,
           borderColor: 'rgba(255, 255, 255, 0.14)',
@@ -225,15 +225,15 @@ export function OpponentBoardModal({
       >
         {/* Header */}
         <div
-          className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b shrink-0"
+          className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 px-3 sm:px-5 py-2.5 sm:py-3.5 border-b shrink-0"
           style={{
             backgroundColor: 'rgba(17, 20, 27, 0.92)',
             borderColor: 'rgba(255, 255, 255, 0.08)',
           }}
         >
-          <div className="flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-2 sm:gap-3 flex-wrap min-w-0">
             <div className="flex items-center gap-1.5">
-              <h2 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
+              <h2 className="text-sm sm:text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
                 {opp.name}&apos;s Full Board
               </h2>
               {opp.isBot && (
@@ -269,46 +269,46 @@ export function OpponentBoardModal({
             <PlayerMarkersBar gameState={gameState} player={opp} />
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-end">
             {/* Sub-tabs: Battlefield / Graveyard / Exile */}
-            <div className="inline-flex rounded-[var(--radius-sm)] p-0.5 border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'rgba(255,255,255,0.08)' }}>
+            <div className="inline-flex items-center overflow-x-auto no-scrollbar [scrollbar-width:none] [&::-webkit-scrollbar]:hidden rounded-[var(--radius-sm)] p-0.5 border max-w-full" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: 'rgba(255,255,255,0.08)' }}>
               <button
                 type="button"
                 onClick={() => setTab('battlefield')}
-                className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium cursor-pointer"
+                className="inline-flex items-center gap-1 rounded px-2.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
                 style={
                   tab === 'battlefield'
                     ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
                     : { color: 'var(--text-secondary)' }
                 }
               >
-                <Layers className="w-3.5 h-3.5" />
+                <Layers className="w-3.5 h-3.5 shrink-0" />
                 Battlefield ({permanents.length})
               </button>
               <button
                 type="button"
                 onClick={() => setTab('graveyard')}
-                className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium cursor-pointer"
+                className="inline-flex items-center gap-1 rounded px-2.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
                 style={
                   tab === 'graveyard'
                     ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
                     : { color: 'var(--text-secondary)' }
                 }
               >
-                <Archive className="w-3.5 h-3.5" />
+                <Archive className="w-3.5 h-3.5 shrink-0" />
                 Graveyard ({graveyardCards.length})
               </button>
               <button
                 type="button"
                 onClick={() => setTab('exile')}
-                className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium cursor-pointer"
+                className="inline-flex items-center gap-1 rounded px-2.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
                 style={
                   tab === 'exile'
                     ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
                     : { color: 'var(--text-secondary)' }
                 }
               >
-                <Flame className="w-3.5 h-3.5" />
+                <Flame className="w-3.5 h-3.5 shrink-0" />
                 Exile ({exileCards.length})
               </button>
             </div>
@@ -316,7 +316,8 @@ export function OpponentBoardModal({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded hover:bg-white/10 cursor-pointer"
+              aria-label="Close Full Board"
+              className="p-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 flex items-center justify-center rounded hover:bg-white/10 cursor-pointer shrink-0"
               style={{ color: 'var(--text-secondary)' }}
               title="Close Full Board"
             >
@@ -326,7 +327,7 @@ export function OpponentBoardModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+        <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-5 space-y-4 sm:space-y-5">
           {tab === 'battlefield' && (
             <>
               {/* Command Zone Row */}
@@ -336,7 +337,7 @@ export function OpponentBoardModal({
                     <Crown className="w-3.5 h-3.5" />
                     Command Zone
                   </h3>
-                  <div className="flex flex-wrap gap-3">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:flex lg:flex-wrap gap-2.5 sm:gap-3">
                     {opp.commanders.map((cmdId) => {
                       const cmd = gameState.cards[cmdId];
                       if (!cmd) return null;
@@ -351,7 +352,7 @@ export function OpponentBoardModal({
                           onMouseEnter={() => onInspectHover(cmdId)}
                           onMouseLeave={() => onInspectHover(null)}
                           onContextMenu={(e) => onCardContextMenu?.(e, cmd)}
-                          className={`relative w-[132px] aspect-[5/7] rounded-[7px] border overflow-hidden cursor-pointer ${
+                          className={`relative w-full lg:w-[132px] aspect-[5/7] rounded-[7px] border overflow-hidden cursor-pointer ${
                             inCmd ? '' : 'opacity-55'
                           }`}
                           style={{ borderColor: 'rgba(251, 191, 36, 0.45)', backgroundColor: '#141821' }}

@@ -18,11 +18,11 @@ export interface AppShellProps {
   children: ReactNode;
 }
 
-const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: typeof Play }> = [
-  { id: 'lobby', label: 'Play / Lobby', icon: Play },
-  { id: 'decks', label: 'Decks', icon: Layers },
-  { id: 'sandbox', label: 'Test Lab', icon: FlaskConical },
-  { id: 'stats', label: 'Pod Stats', icon: BarChart3 },
+const NAV_ITEMS: Array<{ id: AppTab; label: string; shortLabel: string; icon: typeof Play }> = [
+  { id: 'lobby', label: 'Play / Lobby', shortLabel: 'Play', icon: Play },
+  { id: 'decks', label: 'Decks', shortLabel: 'Decks', icon: Layers },
+  { id: 'sandbox', label: 'Test Lab', shortLabel: 'Lab', icon: FlaskConical },
+  { id: 'stats', label: 'Pod Stats', shortLabel: 'Stats', icon: BarChart3 },
 ];
 
 export function AppShell({
@@ -40,20 +40,20 @@ export function AppShell({
 
   return (
     <div
-      className="min-h-screen flex flex-col"
+      className="min-h-[100dvh] flex flex-col"
       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
     >
       <header
-        className="sticky top-0 z-30 border-b"
+        className="sticky top-0 z-30 border-b safe-top"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-subtle)',
         }}
       >
-        <div className="max-w-[1600px] mx-auto px-4 h-14 flex items-center justify-between gap-4">
-          {/* Brand + Primary Tabs */}
-          <div className="flex items-center gap-6 min-w-0">
-            <div className="flex items-center gap-2 shrink-0">
+        <div className="max-w-[1600px] mx-auto px-2.5 md:px-4 h-12 md:h-14 flex items-center justify-between gap-2 md:gap-4">
+          {/* Brand + Primary Tabs (bottom bar on <md, inline top bar on md+) */}
+          <div className="flex items-center gap-3 lg:gap-6 min-w-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <div
                 className="w-7 h-7 flex items-center justify-center border"
                 style={{
@@ -66,7 +66,7 @@ export function AppShell({
               </div>
               <span className="font-semibold text-sm tracking-tight">BH-MTG</span>
               <span
-                className="hidden sm:inline-block text-[10px] uppercase tracking-wider px-1.5 py-0.5 border"
+                className="hidden lg:inline-block text-[10px] uppercase tracking-wider px-1.5 py-0.5 border"
                 style={{
                   color: 'var(--text-muted)',
                   borderColor: 'var(--border-subtle)',
@@ -77,7 +77,10 @@ export function AppShell({
               </span>
             </div>
 
-            <nav aria-label="Main navigation" className="flex items-center gap-1">
+            <nav
+              aria-label="Main navigation"
+              className="fixed bottom-0 inset-x-0 z-30 border-t flex items-stretch justify-around gap-1 px-1.5 max-md:safe-bottom shadow-[0_-4px_16px_rgba(0,0,0,0.35)] bg-[var(--bg-surface)] border-[var(--border-subtle)] md:static md:inset-auto md:z-auto md:border-t-0 md:flex-row md:items-center md:justify-start md:gap-0.5 lg:gap-1 md:p-0 md:shadow-none md:bg-transparent"
+            >
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const isActive = activeTab === item.id;
@@ -87,8 +90,9 @@ export function AppShell({
                     type="button"
                     data-tutorial-target={`nav-${item.id}`}
                     onClick={() => onSelectTab(item.id)}
+                    aria-label={item.label}
                     aria-current={isActive ? 'page' : undefined}
-                    className="px-3 py-1.5 text-sm font-medium flex items-center gap-2 transition-colors cursor-pointer border"
+                    className="flex-1 md:flex-none min-w-0 min-h-[44px] md:min-h-0 my-1 md:my-0 px-1 py-1 md:px-2 lg:px-3 md:py-1.5 text-[11px] md:text-xs lg:text-sm font-medium flex flex-col md:flex-row items-center justify-center gap-0.5 md:gap-1.5 lg:gap-2 transition-colors cursor-pointer border"
                     style={{
                       backgroundColor: isActive ? 'var(--bg-elevated)' : 'transparent',
                       borderColor: isActive ? 'var(--border-strong)' : 'transparent',
@@ -97,10 +101,19 @@ export function AppShell({
                     }}
                   >
                     <Icon
-                      className="w-4 h-4"
+                      className="w-4 h-4 shrink-0"
                       style={{ color: isActive ? 'var(--accent-primary)' : 'var(--text-muted)' }}
+                      aria-hidden="true"
                     />
-                    <span>{item.label}</span>
+                    <span
+                      aria-hidden="true"
+                      className="md:hidden text-[10px] leading-tight truncate max-w-full"
+                    >
+                      {item.shortLabel}
+                    </span>
+                    <span aria-hidden="true" className="hidden md:inline whitespace-nowrap">
+                      {item.label}
+                    </span>
                   </button>
                 );
               })}
@@ -108,22 +121,22 @@ export function AppShell({
           </div>
 
           {/* Right Status & User Controls */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 md:gap-2 lg:gap-2.5 shrink-0">
             {activeRoom && (
               <button
                 type="button"
                 onClick={onResumeRoom}
-                className="hidden md:inline-flex items-center gap-2 px-2.5 py-1 text-xs font-medium border cursor-pointer"
+                className="inline-flex items-center gap-1.5 md:gap-2 px-2 md:px-2.5 py-1 text-xs font-medium border cursor-pointer"
                 style={{
                   backgroundColor: 'rgba(59, 130, 246, 0.12)',
                   borderColor: 'var(--accent-primary)',
                   color: 'var(--text-primary)',
                   borderRadius: 'var(--radius-sm)',
                 }}
-                title="Return to active room"
+                title={`Return to active room: ${activeRoom.name} (${activeRoom.code})`}
               >
                 <span
-                  className="w-2 h-2 rounded-full"
+                  className="w-2 h-2 rounded-full shrink-0"
                   style={{
                     backgroundColor:
                       activeRoom.status === 'playing'
@@ -131,7 +144,7 @@ export function AppShell({
                         : 'var(--status-warning)',
                   }}
                 />
-                <span className="truncate max-w-[140px]">{activeRoom.name}</span>
+                <span className="hidden xl:inline truncate max-w-[140px]">{activeRoom.name}</span>
                 <span
                   className="px-1 py-0.2 text-[10px]"
                   style={{
@@ -147,7 +160,7 @@ export function AppShell({
             )}
 
             <span
-              className="hidden sm:inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border"
+              className="hidden lg:inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium border"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-subtle)',
@@ -174,15 +187,16 @@ export function AppShell({
             </span>
 
             <div
-              className="flex items-center gap-2 pl-2 pr-2.5 py-1 border text-xs"
+              className="flex items-center gap-2 px-1.5 sm:pl-2 sm:pr-2.5 py-1 border text-xs"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 borderColor: 'var(--border-subtle)',
                 borderRadius: 'var(--radius-md)',
               }}
+              title={user.displayName}
             >
               <span
-                className="w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-semibold"
+                className="w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-semibold shrink-0"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   color: 'var(--accent-primary)',
@@ -190,7 +204,9 @@ export function AppShell({
               >
                 {user.displayName.slice(0, 1).toUpperCase()}
               </span>
-              <span className="font-medium max-w-[120px] truncate">{user.displayName}</span>
+              <span className="hidden sm:inline font-medium max-w-[80px] lg:max-w-[120px] truncate">
+                {user.displayName}
+              </span>
             </div>
 
             <TableSettingsPopover
@@ -207,7 +223,7 @@ export function AppShell({
               onClick={() => tutorial.openTour('shell')}
               aria-label="Open Website Guide"
               title="Interactive Website & Controls Guide"
-              className="px-2.5 py-1.5 text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer hover:brightness-110"
+              className="px-2 md:px-2.5 py-1.5 text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer hover:brightness-110"
               style={{
                 backgroundColor: tutorial.isOpen ? 'rgba(59, 130, 246, 0.16)' : 'var(--bg-canvas)',
                 borderColor: tutorial.isOpen ? 'var(--accent-primary)' : 'var(--border-subtle)',
@@ -216,7 +232,7 @@ export function AppShell({
               }}
             >
               <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Guide</span>
+              <span className="hidden lg:inline">Guide</span>
             </button>
 
             <button
@@ -224,7 +240,7 @@ export function AppShell({
               onClick={() => void onSignOut()}
               aria-label="Sign out"
               title="Sign out"
-              className="px-2.5 py-1.5 text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer hover:brightness-110"
+              className="px-2 md:px-2.5 py-1.5 text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer hover:brightness-110"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 borderColor: 'var(--border-subtle)',
@@ -239,7 +255,9 @@ export function AppShell({
         </div>
       </header>
 
-      <main className="flex-1 w-full max-w-[1600px] mx-auto px-4 py-5">{children}</main>
+      <main className="flex-1 w-full max-w-[1600px] mx-auto px-3 sm:px-4 py-4 md:py-5 pb-[calc(4.75rem+env(safe-area-inset-bottom,0px))] md:pb-5">
+        {children}
+      </main>
 
       <TutorialOverlay controller={tutorial} />
     </div>

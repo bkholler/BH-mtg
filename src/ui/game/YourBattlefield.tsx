@@ -30,7 +30,13 @@ import {
 } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
 import type { CardInstance, GameAction, GameState, TargetRef } from '@/types';
-import { BattlefieldCard, StackedLandTile } from './BattlefieldCard';
+import {
+  BattlefieldCard,
+  createTouchContextEvent,
+  StackedLandTile,
+  useItemTouchLongPress,
+  useTouchLongPress,
+} from './BattlefieldCard';
 import type { CardDisplayStyle, PlaymatTintMode, TableTheme } from './displayPrefs';
 import {
   clearCardDrag,
@@ -184,6 +190,22 @@ export function YourBattlefield({
   const [dragOverTray, setDragOverTray] = useState<string | null>(null);
   const [dragOverField, setDragOverField] = useState(false);
   const [cardOrder, setCardOrder] = useState<string[]>([]);
+
+  const cmdLongPress = useItemTouchLongPress<CardInstance>(
+    onCardContextMenu
+      ? (inst, { clientX, clientY }) => {
+          onCardContextMenu(createTouchContextEvent(clientX, clientY), inst);
+        }
+      : undefined,
+  );
+
+  const libLongPress = useTouchLongPress(
+    onLibraryContextMenu
+      ? ({ clientX, clientY }) => {
+          onLibraryContextMenu(createTouchContextEvent(clientX, clientY), myPlayerId);
+        }
+      : undefined,
+  );
 
   const isDraggingToCast = Boolean(
     activeDrag && (activeDrag.source === 'hand' || activeDrag.source === 'command'),
@@ -648,13 +670,13 @@ export function YourBattlefield({
       {/* Your Seat HUD Bar */}
       {myPlayer && (
         <div
-          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b shrink-0"
+          className="flex flex-wrap items-center justify-between gap-1.5 md:gap-2 px-2 py-1 md:px-3 md:py-1.5 border-b shrink-0"
           style={{
             backgroundColor: 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.72))',
             borderColor: 'var(--border-subtle)',
           }}
         >
-          <div className="flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-1.5 sm:gap-2.5 md:gap-3 flex-wrap">
             <div className="flex items-center gap-1.5">
               <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
                 {myPlayer.name}
@@ -1458,11 +1480,11 @@ export function YourBattlefield({
           Center Arena: Creatures (Frontline ABOVE) + Lands (Backline BELOW)
           Right Flank: Command Zone + Stacked Library Pile + Graveyard & Exile
          ================================================================= */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-2">
-        <div className="min-h-full flex flex-col lg:flex-row gap-2">
-          {/* LEFT FLANK: Compact drop-rails when empty, smoothly expanding when populated or dragging */}
+      <div className="flex-1 min-h-0 overflow-y-auto p-1.5 md:p-2">
+        <div className="min-h-full flex flex-col lg:flex-row gap-1.5 md:gap-2">
+          {/* LEFT FLANK: Compact drop-rails when empty, smoothly expanding when populated or dragging (placed below Creatures/Lands on <lg so frontline is immediately visible!) */}
           <div
-            className={`${
+            className={`order-2 lg:order-1 ${
               grouped.artifacts.length === 0 &&
               grouped.enchantments.length === 0 &&
               grouped.customGroups.length === 0 &&
@@ -1470,7 +1492,7 @@ export function YourBattlefield({
               !isDraggingBoardCard
                 ? 'lg:w-[138px] xl:w-[148px]'
                 : 'lg:w-[192px] xl:w-[212px]'
-            } shrink-0 flex flex-col gap-1.5 transition-all`}
+            } shrink-0 grid grid-cols-2 lg:flex lg:flex-col gap-1.5 transition-all`}
           >
             {/* Custom Groups (when player tags or drops permanents into custom groups) */}
             {grouped.customGroups.map(([groupName, cards]) => {
@@ -1482,7 +1504,7 @@ export function YourBattlefield({
                   key={key}
                   {...makeTrayDropHandlers(key, { kind: 'custom', groupName })}
                   data-drop-tray={key}
-                  className={`rounded-[var(--radius-md)] p-2 space-y-2 border transition-all ${
+                  className={`col-span-2 lg:col-span-1 rounded-[var(--radius-md)] p-2 space-y-2 border transition-all ${
                     isOver ? 'ring-2 ring-amber-400/80' : ''
                   }`}
                   style={{
@@ -1519,7 +1541,7 @@ export function YourBattlefield({
               <div
                 {...makeTrayDropHandlers('new_group', { kind: 'new_group' })}
                 data-drop-tray="new_group"
-                className={`rounded-[var(--radius-md)] p-2 border border-dashed text-center text-[10px] font-semibold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
+                className={`col-span-2 lg:col-span-1 rounded-[var(--radius-md)] p-2 border border-dashed text-center text-[10px] font-semibold uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
                   dragOverTray === 'new_group' ? 'ring-2 ring-sky-400 bg-sky-500/20 text-sky-200' : 'text-sky-300/80 bg-sky-500/5 border-sky-400/40'
                 }`}
               >
@@ -1593,7 +1615,7 @@ export function YourBattlefield({
               <div
                 {...makeTrayDropHandlers('other', { kind: 'zone', zone: 'other' })}
                 data-drop-tray="other"
-                className={`rounded-[var(--radius-md)] p-2 mtg-zone-tray space-y-1.5 transition-all ${
+                className={`col-span-2 lg:col-span-1 rounded-[var(--radius-md)] p-2 mtg-zone-tray space-y-1.5 transition-all ${
                   dragOverTray === 'other' ? 'ring-2 ring-sky-400/80 bg-sky-500/15' : ''
                 }`}
               >
@@ -1613,13 +1635,13 @@ export function YourBattlefield({
             )}
           </div>
 
-          {/* CENTER ARENA: Creatures Frontline (ABOVE) + Lands Backline (BELOW) */}
-          <div className="flex-1 min-w-0 flex flex-col justify-between gap-2">
+          {/* CENTER ARENA: Creatures Frontline (ABOVE) + Lands Backline (BELOW) — top priority on mobile/tablet! */}
+          <div className="order-1 lg:order-2 flex-1 min-w-0 flex flex-col justify-between gap-1.5 md:gap-2">
             {/* CREATURES FRONTLINE */}
             <div
               {...makeTrayDropHandlers('creatures', { kind: 'zone', zone: 'creatures' })}
               data-drop-tray="creatures"
-              className={`rounded-[var(--radius-md)] p-2 mtg-zone-tray flex-1 flex flex-col gap-1.5 transition-all ${
+              className={`rounded-[var(--radius-md)] p-1.5 md:p-2 mtg-zone-tray flex-1 flex flex-col gap-1.5 transition-all ${
                 dragOverTray === 'creatures' ? 'ring-2 ring-sky-400/80 bg-sky-500/15' : ''
               }`}
             >
@@ -1653,7 +1675,7 @@ export function YourBattlefield({
                     </span>
                   </div>
                 ) : (
-                  <div className="flex flex-wrap gap-2.5 items-center py-0.5">
+                  <div className="flex flex-wrap gap-1.5 md:gap-2.5 items-center py-0.5">
                     {grouped.creatures.map((c) => renderCard(c, 'md'))}
                   </div>
                 ))}
@@ -1663,7 +1685,7 @@ export function YourBattlefield({
             <div
               {...makeTrayDropHandlers('lands', { kind: 'zone', zone: 'lands' })}
               data-drop-tray="lands"
-              className={`rounded-[var(--radius-md)] p-2 mtg-zone-tray flex flex-col gap-1.5 transition-all ${
+              className={`rounded-[var(--radius-md)] p-1.5 md:p-2 mtg-zone-tray flex flex-col gap-1.5 transition-all ${
                 dragOverTray === 'lands' ? 'ring-2 ring-sky-400/80 bg-sky-500/15' : ''
               }`}
             >
@@ -1688,7 +1710,7 @@ export function YourBattlefield({
                     {isDraggingBoardCard ? 'Drop permanent into Lands' : 'Drag or click lands from your hand below to play'}
                   </div>
                 ) : (
-                  <div className="flex flex-wrap gap-2 items-center py-0.5">
+                  <div className="flex flex-wrap gap-1.5 md:gap-2 items-center py-0.5">
                     {grouped.basicStacks.map((stack) => (
                       <StackedLandTile
                         key={stack[0].card.name}
@@ -1712,8 +1734,8 @@ export function YourBattlefield({
             </div>
           </div>
 
-          {/* RIGHT FLANK: Command Zone + Physical Stacked Library Pile + Graveyard & Exile */}
-          <div className="lg:w-[132px] xl:w-[142px] shrink-0 flex flex-row lg:flex-col gap-1.5 items-start lg:items-stretch">
+          {/* RIGHT FLANK: Command Zone + Physical Stacked Library Pile + Graveyard & Exile (hidden on <md where Hand Dock shows compact zones for 100% battlefield width!) */}
+          <div className="hidden md:flex order-3 lg:order-3 lg:w-[132px] xl:w-[142px] shrink-0 flex-row lg:flex-col gap-1.5 items-start lg:items-stretch">
             {/* Command Zone */}
             <div className="rounded-[var(--radius-md)] p-1.5 mtg-zone-tray space-y-1 flex-1 lg:flex-none">
               <div className="flex items-center justify-between gap-1">
@@ -1786,10 +1808,18 @@ export function YourBattlefield({
                         onMouseEnter={() => onInspectHover(cmdId)}
                         onMouseLeave={() => onInspectHover(null)}
                         onContextMenu={(e) => onCardContextMenu?.(e, inst)}
+                        {...cmdLongPress.bind(inst)}
                       >
                         <button
                           type="button"
-                          onClick={() => (canCast ? onClickCastCommander(inst) : onInspectPin(cmdId))}
+                          onClick={() => {
+                            if (cmdLongPress.consumeLongPressClick()) return;
+                            if (canCast) {
+                              onClickCastCommander(inst);
+                            } else {
+                              onInspectPin(cmdId);
+                            }
+                          }}
                           className="relative w-full text-left cursor-pointer focus:outline-none"
                         >
                           {cardStyle === 'full' && fullImg ? (
@@ -1882,8 +1912,12 @@ export function YourBattlefield({
             {/* Physical Stacked Library Pile */}
             <button
               type="button"
-              onClick={() => onOpenZoneViewer(myPlayerId, 'library')}
+              onClick={() => {
+                if (libLongPress.consumeLongPressClick()) return;
+                onOpenZoneViewer(myPlayerId, 'library');
+              }}
               onContextMenu={(e) => onLibraryContextMenu?.(e, myPlayerId)}
+              {...libLongPress.handlers}
               className="w-[96px] lg:w-full rounded-[7px] border px-2 py-1.5 flex items-center justify-between gap-1.5 mtg-library-pile cursor-pointer transition-transform hover:-translate-y-0.5"
               style={{
                 background: 'var(--mtg-library-bg, linear-gradient(145deg, #1b2230 0%, #10141c 100%))',

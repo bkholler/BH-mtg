@@ -138,14 +138,14 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
       style={{ backgroundColor: 'rgba(6, 8, 12, 0.78)' }}
       role="dialog"
       aria-modal="true"
       aria-label="Import from Archidekt"
     >
       <div
-        className="w-full max-w-2xl max-h-[90vh] flex flex-col border overflow-hidden"
+        className="w-full max-w-[calc(100vw-1rem)] sm:max-w-2xl max-h-[90dvh] flex flex-col border overflow-hidden"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
@@ -154,18 +154,20 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
       >
         {/* Header */}
         <div
-          className="px-5 py-3.5 border-b flex items-center justify-between"
+          className="px-3.5 sm:px-5 py-3 sm:py-3.5 border-b flex items-center justify-between gap-2"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
-          <div className="flex items-center gap-2">
-            <Upload className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
-            <h2 className="text-base font-semibold">Import Deck from Archidekt</h2>
+          <div className="flex items-center gap-2 min-w-0">
+            <Upload className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+            <h2 className="text-sm sm:text-base font-semibold truncate">
+              Import Deck from Archidekt
+            </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close import modal"
-            className="p-1 cursor-pointer hover:opacity-80"
+            className="p-1.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 flex items-center justify-center cursor-pointer hover:opacity-80 shrink-0"
             style={{ color: 'var(--text-secondary)' }}
           >
             <X className="w-4 h-4" />
@@ -174,7 +176,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
 
         {/* Tabs */}
         <div
-          className="px-5 pt-3 border-b flex gap-2"
+          className="px-3 sm:px-5 pt-2.5 sm:pt-3 border-b grid grid-cols-2 sm:flex gap-1 sm:gap-2"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <button
@@ -183,14 +185,14 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
               setTab('url');
               setError(null);
             }}
-            className="px-3 py-2 text-xs font-medium flex items-center gap-1.5 border-b-2 cursor-pointer"
+            className="px-2 sm:px-3 py-2 min-h-[40px] sm:min-h-0 text-xs font-medium flex items-center justify-center sm:justify-start gap-1.5 border-b-2 text-center leading-tight cursor-pointer"
             style={{
               borderColor: tab === 'url' ? 'var(--accent-primary)' : 'transparent',
               color: tab === 'url' ? 'var(--text-primary)' : 'var(--text-secondary)',
             }}
           >
-            <Link2 className="w-3.5 h-3.5" />
-            Paste Archidekt URL / ID
+            <Link2 className="w-3.5 h-3.5 shrink-0" />
+            <span>Paste Archidekt URL / ID</span>
           </button>
           <button
             type="button"
@@ -198,19 +200,19 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
               setTab('text');
               setError(null);
             }}
-            className="px-3 py-2 text-xs font-medium flex items-center gap-1.5 border-b-2 cursor-pointer"
+            className="px-2 sm:px-3 py-2 min-h-[40px] sm:min-h-0 text-xs font-medium flex items-center justify-center sm:justify-start gap-1.5 border-b-2 text-center leading-tight cursor-pointer"
             style={{
               borderColor: tab === 'text' ? 'var(--accent-primary)' : 'transparent',
               color: tab === 'text' ? 'var(--text-primary)' : 'var(--text-secondary)',
             }}
           >
-            <FileText className="w-3.5 h-3.5" />
-            Paste Archidekt Decklist Text
+            <FileText className="w-3.5 h-3.5 shrink-0" />
+            <span>Paste Archidekt Decklist Text</span>
           </button>
         </div>
 
         {/* Body */}
-        <div className="p-5 overflow-y-auto space-y-4">
+        <div className="p-3.5 sm:p-5 overflow-y-auto space-y-4">
           {tab === 'url' ? (
             <form onSubmit={handleParseUrl} className="space-y-3">
               <label className="block space-y-1.5">
@@ -231,7 +233,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                   }}
                 />
               </label>
-              <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-2 text-xs">
                 <span style={{ color: 'var(--text-muted)' }}>
                   {urlInput.trim()
                     ? extractedId
@@ -242,7 +244,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                 <button
                   type="submit"
                   disabled={loading || !urlInput.trim()}
-                  className="px-3.5 py-2 text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                  className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3.5 py-2 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
                   style={{
                     backgroundColor: 'var(--accent-primary)',
                     color: '#ffffff',
@@ -299,7 +301,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                 <button
                   type="submit"
                   disabled={loading || !textInput.trim()}
-                  className="px-3.5 py-2 text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3.5 py-2 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                   style={{
                     backgroundColor: 'var(--accent-primary)',
                     color: '#ffffff',
@@ -359,9 +361,9 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                 borderRadius: 'var(--radius-md)',
               }}
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-semibold">
-                  <CheckCircle2 className="w-4 h-4" style={{ color: 'var(--status-success)' }} />
+                  <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--status-success)' }} />
                   Ready to Import ({totalImportedCount} cards)
                 </div>
                 <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
@@ -378,7 +380,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                   type="text"
                   value={finalName}
                   onChange={(e) => setFinalName(e.target.value)}
-                  className="w-full px-3 py-1.5 text-sm border outline-none"
+                  className="w-full px-3 py-2 sm:py-1.5 text-sm border outline-none min-h-[40px] sm:min-h-0"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -393,7 +395,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                   Deck Visibility
                 </span>
                 <div
-                  className="inline-flex border p-0.5"
+                  className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto border p-0.5"
                   role="group"
                   aria-label="Imported deck visibility"
                   style={{
@@ -405,7 +407,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                   <button
                     type="button"
                     onClick={() => setVisibility('private')}
-                    className="px-2.5 py-1 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                    className="px-2 sm:px-2.5 py-1.5 sm:py-1 min-h-[38px] sm:min-h-0 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                     style={{
                       backgroundColor:
                         visibility === 'private' ? 'var(--bg-elevated)' : 'transparent',
@@ -416,13 +418,13 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                       borderRadius: 'var(--radius-sm)',
                     }}
                   >
-                    <Lock className="w-3 h-3" />
+                    <Lock className="w-3 h-3 shrink-0" />
                     Private (Only Me)
                   </button>
                   <button
                     type="button"
                     onClick={() => setVisibility('public')}
-                    className="px-2.5 py-1 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                    className="px-2 sm:px-2.5 py-1.5 sm:py-1 min-h-[38px] sm:min-h-0 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
                     style={{
                       backgroundColor:
                         visibility === 'public' ? 'rgba(34, 197, 94, 0.16)' : 'transparent',
@@ -433,7 +435,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                       borderRadius: 'var(--radius-sm)',
                     }}
                   >
-                    <Globe className="w-3 h-3" />
+                    <Globe className="w-3 h-3 shrink-0" />
                     Public (Pod Shared)
                   </button>
                 </div>
@@ -484,11 +486,11 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                 </ul>
               )}
 
-              <div className="flex justify-end gap-2 pt-1">
+              <div className="flex flex-wrap justify-end gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => setPreview(null)}
-                  className="px-3 py-1.5 text-xs border cursor-pointer"
+                  className="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs border cursor-pointer"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -502,7 +504,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                   type="button"
                   disabled={saving}
                   onClick={() => void handleConfirmImport()}
-                  className="px-4 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                  className="px-4 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium cursor-pointer disabled:opacity-50"
                   style={{
                     backgroundColor: 'var(--status-success)',
                     color: '#08150d',

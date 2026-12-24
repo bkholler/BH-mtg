@@ -102,12 +102,12 @@ export function ZoneViewerModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4"
       style={{ backgroundColor: 'rgba(12, 14, 18, 0.8)', backdropFilter: 'blur(4px)' }}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-3xl max-h-[85vh] flex flex-col rounded-[var(--radius-lg)] border overflow-hidden shadow-2xl"
+        className="w-full max-w-[calc(100vw-1rem)] sm:max-w-4xl max-h-[92dvh] sm:max-h-[85dvh] flex flex-col rounded-[var(--radius-lg)] border overflow-hidden shadow-2xl"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
@@ -116,20 +116,20 @@ export function ZoneViewerModal({
       >
         {/* Header */}
         <div
-          className="flex items-center justify-between gap-2 px-5 py-3.5 border-b"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-5 py-2.5 sm:py-3.5 border-b shrink-0"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderColor: 'var(--border-subtle)',
           }}
         >
-          <div className="flex items-center gap-2">
-            <ZoneIcon className="w-4 h-4" style={{ color: 'var(--accent-hover)' }} />
-            <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <ZoneIcon className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+            <h2 className="text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
               {owner?.name ?? 'Player'}&apos;s {zoneTitle} ({cards.length})
             </h2>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
             {zone === 'library' && (isOwnZone || isFullManual) && (
               <>
                 <button
@@ -142,7 +142,7 @@ export function ZoneViewerModal({
                       count: 1,
                     })
                   }
-                  className="rounded px-2.5 py-1 text-xs font-semibold cursor-pointer"
+                  className="rounded px-2.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-xs font-semibold cursor-pointer"
                   style={{
                     backgroundColor: 'var(--accent-primary)',
                     color: '#fff',
@@ -163,7 +163,7 @@ export function ZoneViewerModal({
                     });
                     onClose();
                   }}
-                  className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-xs font-medium cursor-pointer"
                   style={{
                     backgroundColor: 'rgba(251, 191, 36, 0.16)',
                     color: 'var(--status-warning)',
@@ -182,7 +182,7 @@ export function ZoneViewerModal({
                       targetPlayerId: playerId,
                     })
                   }
-                  className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-xs font-medium cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded px-2.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-xs font-medium cursor-pointer"
                   style={{
                     backgroundColor: 'var(--bg-surface)',
                     color: 'var(--text-primary)',
@@ -197,7 +197,8 @@ export function ZoneViewerModal({
             <button
               type="button"
               onClick={onClose}
-              className="p-1 rounded hover:bg-white/10 cursor-pointer"
+              aria-label={`Close ${zoneTitle}`}
+              className="p-1.5 sm:p-1 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 flex items-center justify-center rounded hover:bg-white/10 cursor-pointer shrink-0"
               style={{ color: 'var(--text-secondary)' }}
             >
               <X className="w-4 h-4" />
@@ -207,7 +208,7 @@ export function ZoneViewerModal({
 
         {/* Search Input */}
         {!allRedacted && cards.length > 0 && (
-          <div className="px-5 py-2.5 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="px-3 sm:px-5 py-2 sm:py-2.5 border-b shrink-0" style={{ borderColor: 'var(--border-subtle)' }}>
             <div className="relative">
               <Search
                 className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2"
@@ -218,7 +219,7 @@ export function ZoneViewerModal({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={`Search ${zoneTitle.toLowerCase()} by name, type, or oracle text...`}
-                className="w-full rounded-[var(--radius-sm)] pl-8 pr-3 py-1.5 text-xs outline-none"
+                className="w-full rounded-[var(--radius-sm)] pl-8 pr-3 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 text-xs outline-none"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
                   color: 'var(--text-primary)',
@@ -230,7 +231,7 @@ export function ZoneViewerModal({
         )}
 
         {/* Cards List */}
-        <div className="flex-1 overflow-y-auto p-4">
+        <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-4">
           {cards.length === 0 ? (
             <div className="text-center py-10 text-xs" style={{ color: 'var(--text-muted)' }}>
               No cards in {zoneTitle.toLowerCase()}.
@@ -294,16 +295,16 @@ export function ZoneViewerModal({
               )}
             </div>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               {zone === 'exile' && (
-                <div className="flex items-center justify-end gap-1.5 text-[10px] pb-1">
+                <div className="flex flex-wrap items-center justify-start sm:justify-end gap-1.5 text-[10px] pb-1">
                   <span style={{ color: 'var(--text-muted)' }}>Quick Exile Counter:</span>
                   {['time', 'collection', 'void', 'cage', 'hit'].map((ctr) => (
                     <button
                       key={ctr}
                       type="button"
                       onClick={() => setExileCounterType(ctr)}
-                      className="rounded px-1.5 py-0.5 font-mono cursor-pointer"
+                      className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[28px] sm:min-h-0 font-mono cursor-pointer"
                       style={
                         exileCounterType === ctr
                           ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
@@ -315,6 +316,7 @@ export function ZoneViewerModal({
                   ))}
                 </div>
               )}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {filteredCards.map((inst, idx) => {
                 const isHiddenCard = inst.card.name === 'Hidden Card';
                 const artUrl = isHiddenCard ? undefined : getCardArtUrl(inst.card);
@@ -329,7 +331,7 @@ export function ZoneViewerModal({
                     onMouseEnter={() => onInspectHover(inst.instanceId)}
                     onMouseLeave={() => onInspectHover(null)}
                     onContextMenu={(e) => !isHiddenCard && onCardContextMenu?.(e, inst)}
-                    className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border p-2.5 transition-colors"
+                    className="flex flex-col justify-between gap-2.5 rounded-[var(--radius-md)] border p-2.5 transition-colors"
                     style={{
                       backgroundColor: 'var(--bg-elevated)',
                       borderColor: canTarget ? 'var(--accent-hover)' : 'var(--border-subtle)',
@@ -345,7 +347,7 @@ export function ZoneViewerModal({
                           onInspectPin(inst.instanceId);
                         }
                       }}
-                      className="flex items-center gap-2.5 text-left min-w-0 flex-1 cursor-pointer"
+                      className="flex items-center gap-2.5 text-left min-w-0 w-full cursor-pointer"
                     >
                       {artUrl && (
                         <img
@@ -354,7 +356,7 @@ export function ZoneViewerModal({
                           className="w-12 h-9 rounded object-cover shrink-0"
                         />
                       )}
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           {zone === 'library' && (
                             <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
@@ -391,7 +393,7 @@ export function ZoneViewerModal({
                     </button>
 
                     {/* Quick Target / Full Manual Zone Move Buttons (works on OWN AND OPPONENT visible cards!) */}
-                    <div className="flex items-center gap-1 flex-wrap shrink-0">
+                    <div className="flex items-center gap-1 flex-wrap">
                       {canTarget && onTargetCard && (
                         <button
                           type="button"
@@ -399,7 +401,7 @@ export function ZoneViewerModal({
                             onTargetCard(inst);
                             onClose();
                           }}
-                          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[10px] font-bold uppercase cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded px-2 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-bold uppercase cursor-pointer"
                           style={{
                             backgroundColor: 'var(--accent-primary)',
                             color: '#fff',
@@ -416,7 +418,7 @@ export function ZoneViewerModal({
                             onClick={() =>
                               moveCard(inst.instanceId, 'battlefield', { toOwnerId: myPlayerId })
                             }
-                            className="rounded px-2 py-1 text-[10px] font-medium cursor-pointer"
+                            className="rounded px-2 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                             style={{
                               backgroundColor: 'var(--bg-surface)',
                               color: 'var(--status-buff)',
@@ -434,7 +436,7 @@ export function ZoneViewerModal({
                                 tapped: true,
                               })
                             }
-                            className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                            className="rounded px-2 sm:px-1.5 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                             style={{
                               backgroundColor: 'var(--bg-surface)',
                               color: 'var(--text-secondary)',
@@ -452,7 +454,7 @@ export function ZoneViewerModal({
                                 faceDown: true,
                               })
                             }
-                            className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                            className="rounded px-2 sm:px-1.5 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                             style={{
                               backgroundColor: 'var(--bg-surface)',
                               color: '#c4b5fd',
@@ -465,7 +467,7 @@ export function ZoneViewerModal({
                           <button
                             type="button"
                             onClick={() => moveCard(inst.instanceId, 'stack')}
-                            className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                            className="rounded px-2 sm:px-1.5 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                             style={{
                               backgroundColor: 'rgba(59, 130, 246, 0.14)',
                               color: 'var(--accent-hover)',
@@ -478,7 +480,7 @@ export function ZoneViewerModal({
                           <button
                             type="button"
                             onClick={() => moveCard(inst.instanceId, 'hand')}
-                            className="rounded px-2 py-1 text-[10px] font-medium cursor-pointer"
+                            className="rounded px-2 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                             style={{
                               backgroundColor: 'var(--bg-surface)',
                               color: 'var(--text-primary)',
@@ -491,7 +493,7 @@ export function ZoneViewerModal({
                             <button
                               type="button"
                               onClick={() => moveCard(inst.instanceId, 'graveyard')}
-                              className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                              className="rounded px-2 sm:px-1.5 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
                                 color: 'var(--text-secondary)',
@@ -505,7 +507,7 @@ export function ZoneViewerModal({
                             <button
                               type="button"
                               onClick={() => moveCard(inst.instanceId, 'exile')}
-                              className="rounded px-2 py-1 text-[10px] font-medium cursor-pointer"
+                              className="rounded px-2 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
                                 color: 'var(--status-warning)',
@@ -521,7 +523,7 @@ export function ZoneViewerModal({
                               onClick={() =>
                                 moveCard(inst.instanceId, 'exile', { faceDown: true })
                               }
-                              className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                              className="rounded px-2 sm:px-1.5 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
                                 color: '#c4b5fd',
@@ -537,7 +539,7 @@ export function ZoneViewerModal({
                               onClick={() =>
                                 moveCard(inst.instanceId, 'library', { position: 'top' })
                               }
-                              className="rounded px-2 py-1 text-[10px] font-medium cursor-pointer"
+                              className="rounded px-2 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
                                 color: 'var(--text-muted)',
@@ -553,7 +555,7 @@ export function ZoneViewerModal({
                               onClick={() =>
                                 moveCard(inst.instanceId, 'library', { position: 'bottom' })
                               }
-                              className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                              className="rounded px-2 sm:px-1.5 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
                                 color: 'var(--text-muted)',
@@ -567,7 +569,7 @@ export function ZoneViewerModal({
                             <button
                               type="button"
                               onClick={() => moveCard(inst.instanceId, 'command')}
-                              className="rounded px-1.5 py-1 text-[10px] font-semibold cursor-pointer"
+                              className="rounded px-2 sm:px-1.5 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-semibold cursor-pointer"
                               style={{
                                 backgroundColor: 'rgba(251, 191, 36, 0.16)',
                                 color: 'var(--status-warning)',
@@ -589,7 +591,7 @@ export function ZoneViewerModal({
                                   delta: 1,
                                 })
                               }
-                              className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-[10px] font-mono font-semibold cursor-pointer"
+                              className="inline-flex items-center gap-0.5 rounded px-2 sm:px-1.5 py-1.5 sm:py-1 min-h-[30px] sm:min-h-0 text-[10px] font-mono font-semibold cursor-pointer"
                               style={{
                                 backgroundColor: 'var(--bg-surface)',
                                 color: 'var(--status-warning)',
@@ -607,6 +609,7 @@ export function ZoneViewerModal({
                   </div>
                 );
               })}
+              </div>
             </div>
           )}
         </div>

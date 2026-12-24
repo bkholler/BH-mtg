@@ -312,7 +312,7 @@ export function TabletopAssistDrawer({
   return (
     <aside
       aria-label="Tabletop Assist Controls"
-      className="fixed inset-y-0 right-0 z-50 w-full max-w-[390px] border-l shadow-2xl flex flex-col"
+      className="fixed inset-y-0 right-0 z-50 w-full sm:w-[440px] max-w-[100vw] h-[100dvh] border-l shadow-2xl flex flex-col"
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--border-strong)',
@@ -320,35 +320,35 @@ export function TabletopAssistDrawer({
     >
       {/* Header */}
       <div
-        className="flex items-center justify-between px-4 py-3 border-b shrink-0"
+        className="flex items-center justify-between gap-2 px-3.5 sm:px-4 py-3 border-b shrink-0"
         style={{
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-subtle)',
         }}
       >
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           {sandboxMode ? (
-            <FlaskConical className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
+            <FlaskConical className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
           ) : (
-            <Wrench className="w-4 h-4" style={{ color: 'var(--status-warning)' }} />
+            <Wrench className="w-4 h-4 shrink-0" style={{ color: 'var(--status-warning)' }} />
           )}
-          <div>
-            <h2 className="text-sm font-semibold" style={{ color: 'var(--text-primary)' }}>
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
               {sandboxMode ? 'Sandbox Lab & Tabletop Assist' : 'Tabletop Assist'}
             </h2>
-            <p className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            <p className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
               {sandboxMode
                 ? 'Spawn any card, set mana/phases, and edit both boards live'
                 : 'Manual fallback controls — logged transparently to all players'}
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           {onToggleManualToolbar && (
             <button
               type="button"
               onClick={onToggleManualToolbar}
-              className="rounded px-2 py-1 text-[10px] font-semibold cursor-pointer"
+              className="rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
               style={{
                 backgroundColor: manualToolbarOpen
                   ? 'rgba(251, 191, 36, 0.2)'
@@ -364,7 +364,8 @@ export function TabletopAssistDrawer({
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded hover:bg-white/10 cursor-pointer"
+            aria-label="Close Tabletop Assist"
+            className="p-1.5 sm:p-1 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 flex items-center justify-center rounded hover:bg-white/10 cursor-pointer"
             style={{ color: 'var(--text-secondary)' }}
             title="Close Tabletop Assist"
           >
@@ -498,9 +499,9 @@ export function TabletopAssistDrawer({
         </div>
       )}
 
-      {/* Navigation Tabs */}
+      {/* Navigation Tabs (horizontally scrollable on narrow phones, full-width on wider screens) */}
       <div
-        className={`grid ${sandboxMode ? 'grid-cols-5' : 'grid-cols-4'} border-b shrink-0`}
+        className="flex items-stretch overflow-x-auto no-scrollbar [scrollbar-width:none] [&::-webkit-scrollbar]:hidden border-b shrink-0"
         style={{
           backgroundColor: 'var(--bg-canvas)',
           borderColor: 'var(--border-subtle)',
@@ -528,7 +529,7 @@ export function TabletopAssistDrawer({
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className="flex flex-col items-center gap-0.5 py-2 text-[10px] font-semibold border-b-2 transition-colors cursor-pointer"
+              className="flex-1 min-w-[76px] shrink-0 flex flex-col items-center justify-center gap-0.5 py-2.5 sm:py-2 px-2 min-h-[44px] sm:min-h-0 text-[11px] sm:text-[10px] font-semibold border-b-2 transition-colors cursor-pointer whitespace-nowrap"
               style={{
                 borderColor: active ? 'var(--accent-primary)' : 'transparent',
                 color: active ? 'var(--text-primary)' : 'var(--text-muted)',
@@ -542,7 +543,7 @@ export function TabletopAssistDrawer({
       </div>
 
       {/* Tab Content */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+      <div className="flex-1 min-h-0 overflow-y-auto p-3.5 sm:p-4 pb-[max(1rem,env(safe-area-inset-bottom))] space-y-4">
         {/* TAB 0: SANDBOX SPAWN CARD, MANA & PHASE JUMP */}
         {sandboxMode && activeTab === 'sandbox' && targetPlayer && (
           <>
@@ -1013,7 +1014,7 @@ export function TabletopAssistDrawer({
                   value={setLifeInput}
                   onChange={(e) => setSetLifeInput(e.target.value)}
                   placeholder={`Set life (current ${targetPlayer.life})`}
-                  className="flex-1 rounded px-2 py-1 font-mono text-xs outline-none"
+                  className="flex-1 min-w-0 rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 font-mono text-xs outline-none"
                   style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                 />
                 <button
@@ -1030,7 +1031,7 @@ export function TabletopAssistDrawer({
                     });
                     setSetLifeInput('');
                   }}
-                  className="rounded px-2.5 py-1 text-xs font-semibold cursor-pointer disabled:opacity-40"
+                  className="rounded px-3 sm:px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs font-semibold cursor-pointer disabled:opacity-40 shrink-0"
                   style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
                 >
                   Set
@@ -1287,7 +1288,7 @@ export function TabletopAssistDrawer({
                   value={customPlayerCounter}
                   onChange={(e) => setCustomPlayerCounter(e.target.value)}
                   placeholder="Custom player counter..."
-                  className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                  className="flex-1 min-w-0 rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs outline-none"
                   style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                 />
                 <button
@@ -1303,7 +1304,7 @@ export function TabletopAssistDrawer({
                       delta: 1,
                     });
                   }}
-                  className="rounded px-2 py-1 text-xs font-semibold cursor-pointer disabled:opacity-40"
+                  className="rounded px-3 sm:px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs font-semibold cursor-pointer disabled:opacity-40 shrink-0"
                   style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
                 >
                   +1
@@ -1360,13 +1361,13 @@ export function TabletopAssistDrawer({
                   Blessing
                 </button>
               </div>
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap sm:flex-nowrap gap-1.5">
                 <input
                   type="text"
                   value={emblemName}
                   onChange={(e) => setEmblemName(e.target.value)}
                   placeholder="Emblem name..."
-                  className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                  className="flex-1 min-w-[120px] rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs outline-none"
                   style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                 />
                 <input
@@ -1374,7 +1375,7 @@ export function TabletopAssistDrawer({
                   value={emblemText}
                   onChange={(e) => setEmblemText(e.target.value)}
                   placeholder="Effect..."
-                  className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                  className="flex-1 min-w-[120px] rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs outline-none"
                   style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                 />
                 <button
@@ -1392,7 +1393,7 @@ export function TabletopAssistDrawer({
                     setEmblemName('');
                     setEmblemText('');
                   }}
-                  className="rounded px-2 py-1 text-[10px] font-semibold cursor-pointer disabled:opacity-40"
+                  className="rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[10px] font-semibold cursor-pointer disabled:opacity-40 shrink-0"
                   style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
                 >
                   +Emblem
@@ -1997,13 +1998,13 @@ export function TabletopAssistDrawer({
                     <span className="text-xs font-semibold block" style={{ color: 'var(--text-primary)' }}>
                       Set Base P/T Override (Humility / Crew / Manland)
                     </span>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <input
                         type="number"
                         aria-label="Base power override"
                         value={basePowerInput}
                         onChange={(e) => setBasePowerInput(Number(e.target.value) || 0)}
-                        className="w-14 rounded px-2 py-1 font-mono text-xs"
+                        className="w-14 rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 font-mono text-xs"
                         style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                       />
                       <span className="font-mono text-xs" style={{ color: 'var(--text-muted)' }}>/</span>
@@ -2012,7 +2013,7 @@ export function TabletopAssistDrawer({
                         aria-label="Base toughness override"
                         value={baseToughnessInput}
                         onChange={(e) => setBaseToughnessInput(Number(e.target.value) || 0)}
-                        className="w-14 rounded px-2 py-1 font-mono text-xs"
+                        className="w-14 rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 font-mono text-xs"
                         style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                       />
                       <button
@@ -2026,7 +2027,7 @@ export function TabletopAssistDrawer({
                             toughness: baseToughnessInput,
                           })
                         }
-                        className="flex-1 rounded py-1 text-xs font-semibold cursor-pointer"
+                        className="flex-1 min-w-[96px] rounded py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs font-semibold cursor-pointer"
                         style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
                       >
                         Set Base P/T
@@ -2042,7 +2043,7 @@ export function TabletopAssistDrawer({
                             toughness: null,
                           })
                         }
-                        className="rounded px-2 py-1 text-[11px] cursor-pointer"
+                        className="rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] cursor-pointer"
                         style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-muted)', border: '1px solid var(--border-subtle)' }}
                       >
                         Clear
@@ -2159,12 +2160,12 @@ export function TabletopAssistDrawer({
                       <Link2 className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
                       Attach / Detach (Permanent or Player)
                     </span>
-                    <div className="flex gap-1.5">
+                    <div className="flex flex-wrap sm:flex-nowrap gap-1.5">
                       <select
                         aria-label="Attach target"
                         value={attachTargetId}
                         onChange={(e) => setAttachTargetId(e.target.value)}
-                        className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                        className="flex-1 min-w-[150px] rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs outline-none"
                         style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                       >
                         <option value="">-- Choose Permanent or Player --</option>
@@ -2251,14 +2252,14 @@ export function TabletopAssistDrawer({
                       </button>
                     ))}
                   </div>
-                  <div className="flex gap-1.5">
+                  <div className="flex flex-wrap sm:flex-nowrap gap-1.5">
                     <input
                       type="text"
                       aria-label="Card note text"
                       value={noteInput}
                       onChange={(e) => setNoteInput(e.target.value)}
                       placeholder={activeCard.note ?? 'e.g. Named: Faeries'}
-                      className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                      className="flex-1 min-w-[140px] rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs outline-none"
                       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                     />
                     <button
@@ -2316,12 +2317,12 @@ export function TabletopAssistDrawer({
                           activeCard.controllerId}
                       </strong>
                     </p>
-                    <div className="flex gap-1.5">
+                    <div className="flex flex-wrap sm:flex-nowrap gap-1.5">
                       <select
                         aria-label="New Controller"
                         value={stealNewControllerId}
                         onChange={(e) => setStealNewControllerId(e.target.value)}
-                        className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                        className="flex-1 min-w-[140px] rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs outline-none"
                         style={{
                           backgroundColor: 'var(--bg-canvas)',
                           color: 'var(--text-primary)',
@@ -2368,7 +2369,7 @@ export function TabletopAssistDrawer({
                       value={customGroupName}
                       onChange={(e) => setCustomGroupName(e.target.value)}
                       placeholder={activeCard.customGroup ?? 'e.g. Combo Pieces'}
-                      className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                      className="flex-1 min-w-0 rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs outline-none"
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
                         color: 'var(--text-primary)',
@@ -2665,7 +2666,7 @@ export function TabletopAssistDrawer({
 
             <button
               type="submit"
-              className="w-full inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] py-2 text-xs font-semibold cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] py-2.5 sm:py-2 min-h-[40px] sm:min-h-0 text-xs font-semibold cursor-pointer"
               style={{
                 backgroundColor: 'var(--accent-primary)',
                 color: '#fff',
@@ -2865,7 +2866,7 @@ export function TabletopAssistDrawer({
                     moveToZone === 'battlefield' && moveBackFace ? 1 : undefined,
                 });
               }}
-              className="w-full inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] py-2 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] py-2.5 sm:py-2 min-h-[40px] sm:min-h-0 text-xs font-semibold disabled:opacity-40 cursor-pointer"
               style={{
                 backgroundColor: 'var(--accent-primary)',
                 color: '#fff',

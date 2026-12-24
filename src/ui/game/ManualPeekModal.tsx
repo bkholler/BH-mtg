@@ -144,21 +144,22 @@ export function ManualPeekModal({
     <div
       role="dialog"
       aria-label={`Peek ${targetPlayer?.name ?? 'Player'}'s ${zoneLabel}`}
-      className="fixed bottom-4 right-4 lg:right-[360px] z-50 w-[min(94vw,660px)] max-h-[76vh] flex flex-col rounded-[var(--radius-lg)] border shadow-2xl overflow-hidden"
+      className="fixed left-2 right-2 bottom-2 sm:left-auto sm:bottom-4 sm:right-4 lg:right-[360px] z-50 w-auto sm:w-[min(calc(100vw-2rem),660px)] max-w-[calc(100vw-1rem)] max-h-[82dvh] sm:max-h-[76dvh] flex flex-col rounded-[var(--radius-lg)] border shadow-2xl overflow-hidden"
       style={{
         backgroundColor: 'var(--bg-surface)',
         borderColor: 'var(--status-warning)',
+        marginBottom: 'env(safe-area-inset-bottom)',
       }}
     >
       {/* Header */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b shrink-0"
+        className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2.5 border-b shrink-0"
         style={{
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-subtle)',
         }}
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           <Eye className="w-4 h-4 shrink-0" style={{ color: 'var(--status-warning)' }} />
           <div className="min-w-0">
             <h3 className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
@@ -171,12 +172,12 @@ export function ManualPeekModal({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5">
           {canReorderTop && (
             <button
               type="button"
               onClick={handleApplyTopOrder}
-              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[10px] font-semibold cursor-pointer"
+              className="inline-flex items-center gap-1 rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[10px] font-semibold cursor-pointer"
               style={{
                 backgroundColor: 'rgba(52, 211, 153, 0.16)',
                 color: 'var(--status-buff)',
@@ -192,7 +193,7 @@ export function ManualPeekModal({
             <button
               type="button"
               onClick={() => closePeek(true)}
-              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[10px] font-semibold cursor-pointer"
+              className="inline-flex items-center gap-1 rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[10px] font-semibold cursor-pointer"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 color: 'var(--text-primary)',
@@ -207,7 +208,7 @@ export function ManualPeekModal({
             <button
               type="button"
               onClick={() => closePeek(false)}
-              className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-[10px] font-semibold cursor-pointer"
+              className="inline-flex items-center gap-1 rounded px-3 sm:px-2.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[10px] font-semibold cursor-pointer"
               style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
             >
               <X className="w-3 h-3" />
@@ -218,7 +219,7 @@ export function ManualPeekModal({
               <button
                 type="button"
                 onClick={onDismissLocal}
-                className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-[10px] font-semibold cursor-pointer"
+                className="inline-flex items-center gap-1 rounded px-3 sm:px-2.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[10px] font-semibold cursor-pointer"
                 style={{
                   backgroundColor: 'var(--bg-surface)',
                   color: 'var(--text-secondary)',
@@ -235,7 +236,7 @@ export function ManualPeekModal({
 
       {/* Search filter */}
       {cards.length > 4 && (
-        <div className="px-4 py-2 border-b shrink-0" style={{ borderColor: 'var(--border-subtle)' }}>
+        <div className="px-3 sm:px-4 py-2 border-b shrink-0" style={{ borderColor: 'var(--border-subtle)' }}>
           <div className="relative">
             <Search
               className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2"
@@ -246,7 +247,7 @@ export function ManualPeekModal({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Filter peeked cards by name, type, or text..."
-              className="w-full rounded-[var(--radius-sm)] pl-8 pr-3 py-1 text-xs outline-none"
+              className="w-full rounded-[var(--radius-sm)] pl-8 pr-3 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs outline-none"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
                 color: 'var(--text-primary)',
@@ -258,47 +259,48 @@ export function ManualPeekModal({
       )}
 
       {/* Cards list */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
+      <div className="flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-3">
         {filteredCards.length === 0 ? (
           <div className="py-6 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
             No remaining cards in this peek view.
           </div>
         ) : (
-          filteredCards.map((inst, idx) => {
+          <div className={canReorderTop ? 'space-y-2' : 'grid grid-cols-1 sm:grid-cols-2 gap-2'}>
+          {filteredCards.map((inst, idx) => {
             const artUrl = getCardArtUrl(inst.card);
             return (
               <div
                 key={inst.instanceId}
                 onMouseEnter={() => onInspectHover(inst.instanceId)}
                 onMouseLeave={() => onInspectHover(null)}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] border p-2"
+                className="flex flex-col justify-between gap-2 rounded-[var(--radius-sm)] border p-2.5 sm:p-2"
                 style={{
                   backgroundColor: 'var(--bg-elevated)',
                   borderColor: 'var(--border-subtle)',
                 }}
               >
-                <div className="flex items-center gap-2 min-w-0 flex-1">
+                <div className="flex items-center gap-2 min-w-0">
                   {canReorderTop && (
-                    <div className="flex flex-col gap-0.5 shrink-0">
+                    <div className="flex flex-col gap-1 sm:gap-0.5 shrink-0">
                       <button
                         type="button"
                         disabled={idx === 0}
                         onClick={() => moveOrder(idx, -1)}
-                        className="p-0.5 rounded disabled:opacity-30 cursor-pointer"
+                        className="p-1.5 sm:p-0.5 min-h-[28px] min-w-[28px] sm:min-h-0 sm:min-w-0 flex items-center justify-center rounded disabled:opacity-30 cursor-pointer"
                         style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}
                         title="Move closer to top"
                       >
-                        <ArrowUp className="w-2.5 h-2.5" />
+                        <ArrowUp className="w-3 h-3 sm:w-2.5 sm:h-2.5" />
                       </button>
                       <button
                         type="button"
                         disabled={idx === filteredCards.length - 1}
                         onClick={() => moveOrder(idx, 1)}
-                        className="p-0.5 rounded disabled:opacity-30 cursor-pointer"
+                        className="p-1.5 sm:p-0.5 min-h-[28px] min-w-[28px] sm:min-h-0 sm:min-w-0 flex items-center justify-center rounded disabled:opacity-30 cursor-pointer"
                         style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}
                         title="Move lower"
                       >
-                        <ArrowDown className="w-2.5 h-2.5" />
+                        <ArrowDown className="w-3 h-3 sm:w-2.5 sm:h-2.5" />
                       </button>
                     </div>
                   )}
@@ -314,7 +316,7 @@ export function ManualPeekModal({
                         className="w-10 h-7 rounded object-cover shrink-0"
                       />
                     )}
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>
                           #{idx + 1}
@@ -332,13 +334,13 @@ export function ManualPeekModal({
                 </div>
 
                 {/* 1-click destination buttons */}
-                <div className="flex items-center gap-1 flex-wrap shrink-0">
+                <div className="flex items-center gap-1 flex-wrap">
                   <button
                     type="button"
                     onClick={() =>
                       moveCard(inst.instanceId, 'hand', { toOwnerId: inst.ownerId })
                     }
-                    className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                    className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       color: 'var(--text-primary)',
@@ -353,7 +355,7 @@ export function ManualPeekModal({
                     onClick={() =>
                       moveCard(inst.instanceId, 'battlefield', { toOwnerId: myPlayerId })
                     }
-                    className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                    className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                     style={{
                       backgroundColor: 'rgba(52, 211, 153, 0.14)',
                       color: 'var(--status-buff)',
@@ -371,7 +373,7 @@ export function ManualPeekModal({
                         tapped: true,
                       })
                     }
-                    className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                    className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       color: 'var(--text-secondary)',
@@ -384,7 +386,7 @@ export function ManualPeekModal({
                   <button
                     type="button"
                     onClick={() => moveCard(inst.instanceId, 'stack')}
-                    className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                    className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                     style={{
                       backgroundColor: 'rgba(59, 130, 246, 0.16)',
                       color: 'var(--accent-hover)',
@@ -397,7 +399,7 @@ export function ManualPeekModal({
                   <button
                     type="button"
                     onClick={() => moveCard(inst.instanceId, 'graveyard')}
-                    className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                    className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       color: 'var(--text-secondary)',
@@ -409,7 +411,7 @@ export function ManualPeekModal({
                   <button
                     type="button"
                     onClick={() => moveCard(inst.instanceId, 'exile')}
-                    className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                    className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       color: 'var(--status-warning)',
@@ -423,7 +425,7 @@ export function ManualPeekModal({
                     onClick={() =>
                       moveCard(inst.instanceId, 'exile', { faceDown: true })
                     }
-                    className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                    className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                     style={{
                       backgroundColor: 'rgba(251, 191, 36, 0.14)',
                       color: 'var(--status-warning)',
@@ -438,7 +440,7 @@ export function ManualPeekModal({
                     onClick={() =>
                       moveCard(inst.instanceId, 'library', { position: 'top' })
                     }
-                    className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                    className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       color: 'var(--text-muted)',
@@ -452,7 +454,7 @@ export function ManualPeekModal({
                     onClick={() =>
                       moveCard(inst.instanceId, 'library', { position: 'bottom' })
                     }
-                    className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer"
+                    className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[10px] font-medium cursor-pointer"
                     style={{
                       backgroundColor: 'var(--bg-surface)',
                       color: 'var(--text-muted)',
@@ -464,7 +466,8 @@ export function ManualPeekModal({
                 </div>
               </div>
             );
-          })
+          })}
+          </div>
         )}
       </div>
     </div>

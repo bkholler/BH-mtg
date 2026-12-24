@@ -39,7 +39,7 @@ import { OpponentBoardModal } from './OpponentBoardModal';
 import { OpponentsStrip } from './OpponentsStrip';
 import { PendingChoiceModal } from './PendingChoiceModal';
 import { QuadTableLayout } from './QuadTableLayout';
-import { RightSidebar } from './RightSidebar';
+import { RightSidebar, type MobileSidebarTab } from './RightSidebar';
 import { TabletopAssistDrawer, type AssistTab } from './TabletopAssistDrawer';
 import { TopControlBar } from './TopControlBar';
 import { VictoryOverlay } from './VictoryOverlay';
@@ -92,8 +92,15 @@ export function GameTableView({
   const [hoveredStackItem, setHoveredStackItem] = useState<StackItem | null>(null);
   const hoverIntentTimerRef = useRef<number | null>(null);
 
-  // Anti-flicker 65ms enter / 85ms leave hover-intent for Card Inspector
+  // Anti-flicker 65ms enter / 85ms leave hover-intent for Card Inspector (suppressed on coarse touchscreens so taps don't stick hover!)
   const handleInspectHover = useCallback((instanceId: string | null) => {
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(hover: none) and (pointer: coarse)').matches
+    ) {
+      return;
+    }
     if (hoverIntentTimerRef.current !== null) {
       window.clearTimeout(hoverIntentTimerRef.current);
       hoverIntentTimerRef.current = null;
@@ -117,7 +124,13 @@ export function GameTableView({
   const isFullManual = gameState.settings.rulesMode === 'full_manual';
   const [assistOpen, setAssistOpen] = useState(false);
   const [assistInitialTab, setAssistInitialTab] = useState<AssistTab | undefined>(undefined);
-  const [manualToolbarOpen, setManualToolbarOpen] = useState<boolean>(isFullManual);
+  const [mobileSidebarTab, setMobileSidebarTab] = useState<MobileSidebarTab | null>(null);
+  const isCompactPhoneViewport =
+    typeof window !== 'undefined' &&
+    (window.innerWidth < 768 || (window.innerWidth < 1024 && window.innerHeight <= 500));
+  const [manualToolbarOpen, setManualToolbarOpen] = useState<boolean>(
+    () => isFullManual && !isCompactPhoneViewport,
+  );
   const [tokenDialogTrigger, setTokenDialogTrigger] = useState(0);
   const [cardContextMenu, setCardContextMenu] = useState<CardContextMenuState | null>(null);
   const [libraryContextMenu, setLibraryContextMenu] = useState<LibraryContextMenuState | null>(null);
@@ -125,7 +138,10 @@ export function GameTableView({
   const [minimizedManualChoice, setMinimizedManualChoice] = useState(false);
 
   useEffect(() => {
-    setManualToolbarOpen(isFullManual);
+    const compactPhone =
+      typeof window !== 'undefined' &&
+      (window.innerWidth < 768 || (window.innerWidth < 1024 && window.innerHeight <= 500));
+    setManualToolbarOpen(isFullManual && !compactPhone);
   }, [isFullManual]);
 
   const showManualToolbar = manualToolbarOpen;
@@ -419,6 +435,8 @@ export function GameTableView({
           setSelectedBlockerId(null);
         } else if (assistOpen) {
           setAssistOpen(false);
+        } else if (mobileSidebarTab !== null) {
+          setMobileSidebarTab(null);
         }
         return;
       }
@@ -559,6 +577,7 @@ export function GameTableView({
     isFullManual,
     legalActions.canPassPriority,
     libraryContextMenu,
+    mobileSidebarTab,
     myPlayerId,
     onDispatchAction,
     pendingCast,
@@ -598,6 +617,8 @@ export function GameTableView({
             : gameState.players.find((p) => (gameState.zones.graveyards[p.id]?.length ?? 0) > 0)?.id ??
               myPlayerId;
         setZoneViewer({ playerId: fallbackOwner, zone: 'graveyard' });
+      } else if (targetSpec?.allowStack && typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setMobileSidebarTab('stack');
       }
     },
     [gameState.players, gameState.zones.graveyards, myPlayerId, onDispatchAction],
@@ -1032,7 +1053,7 @@ export function GameTableView({
 
   return (
     <div
-      className={`h-full w-full flex flex-col overflow-hidden mtg-table-canvas ${
+      className={`h-[100dvh] h-dvh w-full flex flex-col overflow-hidden mtg-table-canvas ${
         !prefs.animations ? 'mtg-reduced-motion' : ''
       }`}
       style={{ color: 'var(--text-primary)' }}
@@ -1059,6 +1080,13 @@ export function GameTableView({
           setAssistInitialTab(undefined);
           setAssistOpen((prev) => !prev);
         }}
+        mobileSidebarTab={mobileSidebarTab}
+        onToggleMobileSidebar={(tab) =>
+          setMobileSidebarTab((prev) => (prev === tab ? null : tab))
+        }
+        hasPinnedCard={Boolean(pinnedCardId)}
+        manualToolbarOpen={showManualToolbar}
+        onToggleManualToolbar={() => setManualToolbarOpen((prev) => !prev)}
         guideOpen={tutorial.isOpen}
         onOpenGuide={() => tutorial.openTour('table')}
         onDispatchAction={onDispatchAction}
@@ -1153,13 +1181,13 @@ export function GameTableView({
       {sandboxMode && (
         <div
           aria-label="Sandbox Controls"
-          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b text-xs shrink-0"
+          className="flex flex-nowrap md:flex-wrap items-center justify-between gap-2 px-2 md:px-3 py-1 md:py-1.5 border-b text-xs shrink-0 overflow-x-auto no-scrollbar md:overflow-visible"
           style={{
             backgroundColor: 'rgba(59, 130, 246, 0.08)',
             borderColor: 'rgba(59, 130, 246, 0.3)',
           }}
         >
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-nowrap md:flex-wrap items-center gap-1.5 shrink-0">
             <span
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider"
               style={{
@@ -1243,7 +1271,7 @@ export function GameTableView({
             })()}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-nowrap md:flex-wrap items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() =>
@@ -1564,20 +1592,36 @@ export function GameTableView({
           />
         </main>
 
-        {/* Right Sidebar: LIFO Stack + Card Inspector + Game Log/Chat */}
+        {/* Right Sidebar: LIFO Stack + Card Inspector + Game Log/Chat (Desktop docked; Mobile slide-over sheet) */}
         <RightSidebar
           gameState={gameState}
           myPlayerId={myPlayerId}
           canPassPriority={legalActions.canPassPriority}
           inspectedCardId={inspectedCardId}
           isPinned={Boolean(pinnedCardId && !hoveredCardId)}
+          mobileActiveTab={mobileSidebarTab}
+          onChangeMobileTab={setMobileSidebarTab}
+          onOpenCardActions={(instanceId) => {
+            setLibraryContextMenu(null);
+            setPinnedCardId(instanceId);
+            const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+            const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+            setCardContextMenu({
+              instanceId,
+              x: Math.max(12, Math.round(vw / 2 - 132)),
+              y: Math.max(48, Math.round(vh / 2 - 220)),
+            });
+          }}
           onTogglePin={setPinnedCardId}
           onInspectHover={handleInspectHover}
           onHoverStackItem={setHoveredStackItem}
           isStackItemTargetable={isStackItemTargetable}
           isStackItemTargeted={isStackItemTargeted}
           onTargetStackItem={(item) => applyPendingTarget({ type: 'stack', stackItemId: item.id })}
-          onOpenTabletopAssist={() => setAssistOpen(true)}
+          onOpenTabletopAssist={() => {
+            setMobileSidebarTab(null);
+            setAssistOpen(true);
+          }}
           onDispatchAction={onDispatchAction}
         />
       </div>

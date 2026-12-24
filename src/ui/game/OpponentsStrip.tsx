@@ -16,7 +16,12 @@ import {
 import { getBlockIneligibilityReason, getPlayerBoardPower } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
 import type { CardInstance, GameAction, GameState, PlayerState, TargetRef } from '@/types';
-import { BattlefieldCard, StackedLandTile } from './BattlefieldCard';
+import {
+  BattlefieldCard,
+  createTouchContextEvent,
+  StackedLandTile,
+  useItemTouchLongPress,
+} from './BattlefieldCard';
 import type { CardDisplayStyle, PlaymatTintMode, TableTheme } from './displayPrefs';
 import {
   clearCardDrag,
@@ -121,8 +126,25 @@ export function OpponentsStrip({
   const [dragOverOppId, setDragOverOppId] = useState<string | null>(null);
   const enterTimerRef = useRef<number | null>(null);
   const leaveTimerRef = useRef<number | null>(null);
+  const lastTouchAtRef = useRef(0);
   const isDraggingCastable = Boolean(
     activeDrag && (activeDrag.source === 'hand' || activeDrag.source === 'command'),
+  );
+
+  const oppCmdLongPress = useItemTouchLongPress<CardInstance>(
+    onCardContextMenu
+      ? (cmd, { clientX, clientY }) => {
+          onCardContextMenu(createTouchContextEvent(clientX, clientY), cmd);
+        }
+      : undefined,
+  );
+
+  const oppLibLongPress = useItemTouchLongPress<string>(
+    onLibraryContextMenu
+      ? (oppId, { clientX, clientY }) => {
+          onLibraryContextMenu(createTouchContextEvent(clientX, clientY), oppId);
+        }
+      : undefined,
   );
 
   const clearTimers = useCallback(() => {
@@ -140,6 +162,15 @@ export function OpponentsStrip({
 
   const handleSeatPointerEnter = useCallback(
     (oppId: string) => {
+      // Never trigger hover-enlarge popups on touchscreens or narrow mobile strips
+      const isTouchOnly =
+        (typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(hover: none) and (pointer: coarse)').matches) ||
+        (typeof window !== 'undefined' && window.innerWidth < 768) ||
+        Date.now() - lastTouchAtRef.current < 800;
+      if (isTouchOnly) return;
+
       if (leaveTimerRef.current !== null) {
         window.clearTimeout(leaveTimerRef.current);
         leaveTimerRef.current = null;
@@ -323,6 +354,11 @@ export function OpponentsStrip({
         onTargetPlayer(opp.id);
       } else if (isAttackTarget && onSelectAttackTarget) {
         onSelectAttackTarget({ defendingPlayerId: opp.id });
+      } else if (
+        typeof window !== 'undefined' &&
+        (window.innerWidth < 768 || (window.innerWidth < 1024 && window.innerHeight <= 500))
+      ) {
+        onInspectFullBoard(opp.id);
       } else {
         onToggleExpandOpponent(opp.id);
       }
@@ -480,11 +516,16 @@ export function OpponentsStrip({
             onTargetPlayer(opp.id);
           } else if (isAttackTarget && onSelectAttackTarget) {
             onSelectAttackTarget({ defendingPlayerId: opp.id });
+          } else if (
+            typeof window !== 'undefined' &&
+            (window.innerWidth < 768 || (window.innerWidth < 1024 && window.innerHeight <= 500))
+          ) {
+            onInspectFullBoard(opp.id);
           }
         }}
-        className={`relative flex flex-col rounded-[var(--radius-md)] border overflow-hidden transition-all ${
+        className={`relative flex flex-col min-w-[172px] max-w-[220px] shrink-0 md:min-w-0 md:max-w-none md:shrink rounded-[var(--radius-md)] border overflow-hidden transition-all ${
           opp.eliminated ? 'opacity-55' : isDisconnected ? 'opacity-75' : ''
-        } ${isAttackTarget || targetable ? 'cursor-pointer' : ''} ${
+        } ${isAttackTarget || targetable ? 'cursor-pointer' : 'cursor-pointer md:cursor-default'} ${
           isDragOverSeat ? 'ring-2 ring-amber-400' : isDraggingCastable ? 'ring-1 ring-white/10' : ''
         }`}
         style={{
@@ -686,7 +727,7 @@ export function OpponentsStrip({
                 e.stopPropagation();
                 onToggleExpandOpponent(opp.id);
               }}
-              className="p-0.5 rounded hover:bg-white/10 cursor-pointer"
+              className="hidden md:inline-flex p-0.5 rounded hover:bg-white/10 cursor-pointer"
               style={{ color: expandedOpponentId === opp.id ? 'var(--accent-hover)' : 'var(--text-muted)' }}
               title={expandedOpponentId === opp.id ? 'Unpin enlarged opponent board' : 'Pin enlarged opponent board'}
               aria-label={`Pin board for ${opp.name}`}
@@ -716,19 +757,25 @@ export function OpponentsStrip({
 
         {/* Metadata Strip */}
         <div
-          className="px-2.5 py-1 flex flex-wrap items-center justify-between gap-1.5 text-[10px] border-b"
+          className="px-2 md:px-2.5 py-1 flex flex-wrap items-center justify-between gap-1 md:gap-1.5 text-[9px] md:text-[10px] border-b md:border-b"
           style={{ borderColor: 'rgba(255, 255, 255, 0.05)' }}
         >
-          <div className="flex items-center gap-1.5 font-mono" style={{ color: 'var(--text-secondary)' }}>
+          <div className="flex items-center gap-1 md:gap-1.5 font-mono flex-wrap" style={{ color: 'var(--text-secondary)' }}>
+            <span className="md:hidden" title="Permanents on board">
+              B {permanents.length}
+            </span>
+            <span className="md:hidden opacity-40">·</span>
             <span>H {handCount}</span>
             <span className="opacity-40">·</span>
             <button
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
+                if (oppLibLongPress.consumeLongPressClick()) return;
                 onOpenZoneViewer(opp.id, 'library');
               }}
               onContextMenu={(e) => onLibraryContextMenu?.(e, opp.id)}
+              {...oppLibLongPress.bind(opp.id)}
               className="hover:underline cursor-pointer"
               style={{ color: libCount > 0 ? 'var(--text-secondary)' : 'var(--text-muted)' }}
               title={`Inspect / Right-click to Peek ${opp.name}'s Library`}
@@ -738,7 +785,10 @@ export function OpponentsStrip({
             <span className="opacity-40">·</span>
             <button
               type="button"
-              onClick={() => onOpenZoneViewer(opp.id, 'graveyard')}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenZoneViewer(opp.id, 'graveyard');
+              }}
               className="hover:underline cursor-pointer"
               style={{ color: gyCount > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}
             >
@@ -747,7 +797,10 @@ export function OpponentsStrip({
             <span className="opacity-40">·</span>
             <button
               type="button"
-              onClick={() => onOpenZoneViewer(opp.id, 'exile')}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenZoneViewer(opp.id, 'exile');
+              }}
               className="hover:underline cursor-pointer"
               style={{ color: exileCount > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}
             >
@@ -769,8 +822,13 @@ export function OpponentsStrip({
                 <button
                   key={cmdId}
                   type="button"
-                  onClick={() => onInspectPin(cmdId)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (oppCmdLongPress.consumeLongPressClick()) return;
+                    onInspectPin(cmdId);
+                  }}
                   onContextMenu={(e) => onCardContextMenu?.(e, cmd)}
+                  {...oppCmdLongPress.bind(cmd)}
                   onMouseEnter={() => onInspectHover(cmdId)}
                   onMouseLeave={() => onInspectHover(null)}
                   className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[9px] cursor-pointer"
@@ -781,7 +839,7 @@ export function OpponentsStrip({
                   }}
                 >
                   <Crown className="w-2.5 h-2.5 shrink-0" style={{ color: 'var(--status-warning)' }} />
-                  <span className="truncate max-w-[96px]">{cmd.card.name}</span>
+                  <span className="truncate max-w-[78px] md:max-w-[96px]">{cmd.card.name}</span>
                   {tax > 0 && <span className="font-mono" style={{ color: 'var(--status-warning)' }}>+{tax}</span>}
                 </button>
               );
@@ -829,8 +887,8 @@ export function OpponentsStrip({
           </div>
         </div>
 
-        {/* Compact Top-Ridge Opponent Playmat Preview */}
-        <div className="p-1.5 space-y-1 max-h-[116px] overflow-y-auto">
+        {/* Compact Top-Ridge Opponent Playmat Preview (hidden on <md phones & short landscape phones; tap card to open Full Board Modal) */}
+        <div className="mtg-opp-mini-preview hidden md:block p-1.5 space-y-1 max-h-[116px] overflow-y-auto">
           {permanents.length === 0 ? (
             <div className="py-1.5 text-center text-[10px]" style={{ color: 'var(--text-muted)' }}>
               No permanents on board
@@ -888,10 +946,13 @@ export function OpponentsStrip({
   return (
     <section
       aria-label="Opponents"
-      className="relative z-20 border-b px-2.5 py-1.5 shrink-0 space-y-1"
+      onTouchStart={() => {
+        lastTouchAtRef.current = Date.now();
+      }}
+      className="relative z-20 border-b px-2 py-1 md:px-2.5 md:py-1.5 shrink-0 space-y-1"
       style={{ borderColor: 'rgba(255, 255, 255, 0.08)' }}
     >
-      <div className={`grid gap-2 ${gridColsClass}`}>
+      <div className={`flex flex-nowrap overflow-x-auto no-scrollbar gap-2 pb-0.5 md:pb-0 md:grid md:overflow-visible ${gridColsClass}`}>
         {opponents.map(renderOpponentCard)}
       </div>
 

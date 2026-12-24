@@ -46,9 +46,9 @@ interface CardPosition {
   centered: boolean;
 }
 
-const VIEWPORT_PADDING = 12;
+const VIEWPORT_PADDING = 10;
 const SPOTLIGHT_PADDING = 6;
-const CARD_GAP = 14;
+const CARD_GAP = 12;
 const DEFAULT_CARD_WIDTH = 416;
 const DEFAULT_CARD_HEIGHT = 340;
 
@@ -108,18 +108,20 @@ function findSpotlightRect(selectors?: string[]): SpotlightRect | null {
 
     const raw = el.getBoundingClientRect();
     if (raw.width <= 0 || raw.height <= 0) continue;
+    if (raw.right <= 0 || raw.left >= vw || raw.bottom <= 0 || raw.top >= vh) continue;
 
-    // Clamp visible spotlight rectangle inside viewport bounds
-    const left = clamp(raw.left - SPOTLIGHT_PADDING, 4, vw - 8);
-    const top = clamp(raw.top - SPOTLIGHT_PADDING, 4, vh - 8);
-    const right = clamp(raw.right + SPOTLIGHT_PADDING, left + 12, vw - 4);
-    const bottom = clamp(raw.bottom + SPOTLIGHT_PADDING, top + 12, vh - 4);
+    // Clamp visible spotlight rectangle accurately inside viewport bounds (including narrow phones)
+    const pad = vw < 640 ? 4 : SPOTLIGHT_PADDING;
+    const left = clamp(raw.left - pad, 4, Math.max(4, vw - 16));
+    const top = clamp(raw.top - pad, 4, Math.max(4, vh - 16));
+    const right = clamp(raw.right + pad, Math.min(vw - 4, left + 12), vw - 4);
+    const bottom = clamp(raw.bottom + pad, Math.min(vh - 4, top + 12), vh - 4);
 
     return {
       top,
       left,
-      width: right - left,
-      height: bottom - top,
+      width: Math.max(0, right - left),
+      height: Math.max(0, bottom - top),
     };
   }
 
@@ -135,13 +137,16 @@ function computeCardPosition(
   const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280;
   const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
 
-  const maxLeft = Math.max(VIEWPORT_PADDING, vw - cardWidth - VIEWPORT_PADDING);
-  const maxTop = Math.max(VIEWPORT_PADDING, vh - cardHeight - VIEWPORT_PADDING);
+  const effectiveWidth = Math.min(cardWidth, Math.max(220, vw - VIEWPORT_PADDING * 2));
+  const effectiveHeight = Math.min(cardHeight, Math.max(160, Math.floor(vh * 0.8)));
+
+  const maxLeft = Math.max(VIEWPORT_PADDING, vw - effectiveWidth - VIEWPORT_PADDING);
+  const maxTop = Math.max(VIEWPORT_PADDING, vh - effectiveHeight - VIEWPORT_PADDING);
 
   if (!rect || preferred === 'center') {
     return {
-      top: clamp(Math.round((vh - cardHeight) / 2), VIEWPORT_PADDING, maxTop),
-      left: clamp(Math.round((vw - cardWidth) / 2), VIEWPORT_PADDING, maxLeft),
+      top: clamp(Math.round((vh - effectiveHeight) / 2), VIEWPORT_PADDING, maxTop),
+      left: clamp(Math.round((vw - effectiveWidth) / 2), VIEWPORT_PADDING, maxLeft),
       centered: true,
     };
   }
@@ -149,10 +154,10 @@ function computeCardPosition(
   const targetCenterX = rect.left + rect.width / 2;
   const targetCenterY = rect.top + rect.height / 2;
 
-  const fitsBottom = rect.top + rect.height + CARD_GAP + cardHeight <= vh - VIEWPORT_PADDING;
-  const fitsTop = rect.top - CARD_GAP - cardHeight >= VIEWPORT_PADDING;
-  const fitsLeft = rect.left - CARD_GAP - cardWidth >= VIEWPORT_PADDING;
-  const fitsRight = rect.left + rect.width + CARD_GAP + cardWidth <= vw - VIEWPORT_PADDING;
+  const fitsBottom = rect.top + rect.height + CARD_GAP + effectiveHeight <= vh - VIEWPORT_PADDING;
+  const fitsTop = rect.top - CARD_GAP - effectiveHeight >= VIEWPORT_PADDING;
+  const fitsLeft = rect.left - CARD_GAP - effectiveWidth >= VIEWPORT_PADDING;
+  const fitsRight = rect.left + rect.width + CARD_GAP + effectiveWidth <= vw - VIEWPORT_PADDING;
 
   const order: Array<'bottom' | 'top' | 'left' | 'right'> = [
     preferred ?? 'bottom',
@@ -168,27 +173,27 @@ function computeCardPosition(
     if (side === 'bottom' && fitsBottom) {
       return {
         top: clamp(Math.round(rect.top + rect.height + CARD_GAP), VIEWPORT_PADDING, maxTop),
-        left: clamp(Math.round(targetCenterX - cardWidth / 2), VIEWPORT_PADDING, maxLeft),
+        left: clamp(Math.round(targetCenterX - effectiveWidth / 2), VIEWPORT_PADDING, maxLeft),
         centered: false,
       };
     }
     if (side === 'top' && fitsTop) {
       return {
-        top: clamp(Math.round(rect.top - CARD_GAP - cardHeight), VIEWPORT_PADDING, maxTop),
-        left: clamp(Math.round(targetCenterX - cardWidth / 2), VIEWPORT_PADDING, maxLeft),
+        top: clamp(Math.round(rect.top - CARD_GAP - effectiveHeight), VIEWPORT_PADDING, maxTop),
+        left: clamp(Math.round(targetCenterX - effectiveWidth / 2), VIEWPORT_PADDING, maxLeft),
         centered: false,
       };
     }
     if (side === 'left' && fitsLeft) {
       return {
-        top: clamp(Math.round(targetCenterY - cardHeight / 2), VIEWPORT_PADDING, maxTop),
-        left: clamp(Math.round(rect.left - CARD_GAP - cardWidth), VIEWPORT_PADDING, maxLeft),
+        top: clamp(Math.round(targetCenterY - effectiveHeight / 2), VIEWPORT_PADDING, maxTop),
+        left: clamp(Math.round(rect.left - CARD_GAP - effectiveWidth), VIEWPORT_PADDING, maxLeft),
         centered: false,
       };
     }
     if (side === 'right' && fitsRight) {
       return {
-        top: clamp(Math.round(targetCenterY - cardHeight / 2), VIEWPORT_PADDING, maxTop),
+        top: clamp(Math.round(targetCenterY - effectiveHeight / 2), VIEWPORT_PADDING, maxTop),
         left: clamp(Math.round(rect.left + rect.width + CARD_GAP), VIEWPORT_PADDING, maxLeft),
         centered: false,
       };
@@ -197,8 +202,8 @@ function computeCardPosition(
 
   // Fallback for very large targets (or small viewports): center gracefully without clipping
   return {
-    top: clamp(Math.round((vh - cardHeight) / 2), VIEWPORT_PADDING, maxTop),
-    left: clamp(Math.round((vw - cardWidth) / 2), VIEWPORT_PADDING, maxLeft),
+    top: clamp(Math.round((vh - effectiveHeight) / 2), VIEWPORT_PADDING, maxTop),
+    left: clamp(Math.round((vw - effectiveWidth) / 2), VIEWPORT_PADDING, maxLeft),
     centered: true,
   };
 }
@@ -239,8 +244,11 @@ export function TutorialOverlay({
     setSpotlightRect(rect);
 
     const vw = typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280;
-    const measuredWidth = cardRef.current?.offsetWidth || Math.min(DEFAULT_CARD_WIDTH, vw - 24);
-    const measuredHeight = cardRef.current?.offsetHeight || DEFAULT_CARD_HEIGHT;
+    const vh = typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 800;
+    const maxCardWidth = Math.max(220, vw - VIEWPORT_PADDING * 2);
+    const maxCardHeight = Math.max(160, Math.floor(vh * 0.8));
+    const measuredWidth = Math.min(cardRef.current?.offsetWidth || DEFAULT_CARD_WIDTH, maxCardWidth);
+    const measuredHeight = Math.min(cardRef.current?.offsetHeight || DEFAULT_CARD_HEIGHT, maxCardHeight);
     setCardPos(computeCardPosition(rect, currentStep.preferredPlacement, measuredWidth, measuredHeight));
   }, [currentStep, isOpen]);
 
@@ -312,13 +320,14 @@ export function TutorialOverlay({
         role="region"
         aria-label="Interactive Guide Prompt"
         data-testid="tutorial-welcome-prompt"
-        className="fixed bottom-4 right-4 z-[35] w-[340px] max-w-[calc(100vw-24px)] border p-3.5 shadow-2xl"
+        className="fixed left-3 right-3 bottom-16 sm:left-auto sm:right-4 sm:bottom-4 z-[35] w-auto sm:w-[340px] max-w-[calc(100vw-1.5rem)] border p-3.5 shadow-2xl"
         style={{
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border-strong)',
           borderRadius: 'var(--radius-lg)',
           color: 'var(--text-primary)',
           boxShadow: '0 14px 36px rgba(0, 0, 0, 0.5)',
+          marginBottom: 'env(safe-area-inset-bottom)',
         }}
       >
         <div className="flex items-start justify-between gap-2.5">
@@ -364,7 +373,7 @@ export function TutorialOverlay({
           <button
             type="button"
             onClick={startFromPrompt}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer transition-colors hover:brightness-110"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-semibold cursor-pointer transition-colors hover:brightness-110"
             style={{
               backgroundColor: 'var(--accent-primary)',
               color: '#ffffff',
@@ -377,7 +386,7 @@ export function TutorialOverlay({
           <button
             type="button"
             onClick={dismissPrompt}
-            className="px-2.5 py-1.5 text-[11px] font-medium border cursor-pointer transition-colors hover:brightness-110"
+            className="px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-[11px] font-medium border cursor-pointer transition-colors hover:brightness-110"
             style={{
               backgroundColor: 'var(--bg-elevated)',
               borderColor: 'var(--border-subtle)',
@@ -447,7 +456,7 @@ export function TutorialOverlay({
         data-testid="tutorial-card"
         data-centered={cardPos.centered ? 'true' : 'false'}
         onClick={(e) => e.stopPropagation()}
-        className="fixed w-[416px] max-w-[calc(100vw-24px)] max-h-[calc(100vh-24px)] overflow-y-auto border shadow-2xl flex flex-col outline-none"
+        className="fixed w-[416px] max-w-[calc(100vw-1.25rem)] max-h-[80dvh] overflow-y-auto border shadow-2xl flex flex-col outline-none"
         style={{
           top: `${cardPos.top}px`,
           left: `${cardPos.left}px`,
@@ -460,7 +469,7 @@ export function TutorialOverlay({
       >
         {/* Top Tour Switcher + Close */}
         <div
-          className="flex items-center justify-between gap-2 px-4 py-2.5 border-b"
+          className="sticky top-0 z-10 flex items-center justify-between gap-2 px-3 sm:px-4 py-2.5 border-b shrink-0"
           style={{
             backgroundColor: 'var(--bg-canvas)',
             borderColor: 'var(--border-subtle)',
@@ -469,7 +478,7 @@ export function TutorialOverlay({
           <div
             role="tablist"
             aria-label="Tutorial Tours"
-            className="inline-flex items-center gap-1 p-0.5 border"
+            className="inline-flex items-center gap-1 p-0.5 border overflow-x-auto no-scrollbar [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-w-full"
             style={{
               backgroundColor: 'var(--bg-surface)',
               borderColor: 'var(--border-subtle)',
@@ -486,7 +495,7 @@ export function TutorialOverlay({
                   role="tab"
                   aria-selected={selected}
                   onClick={() => switchTour(tid)}
-                  className="px-2.5 py-1 text-[11px] font-semibold cursor-pointer transition-colors"
+                  className="px-2 sm:px-2.5 py-1 min-h-[32px] sm:min-h-0 text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap shrink-0"
                   style={{
                     backgroundColor: selected ? 'var(--bg-elevated)' : 'transparent',
                     color: selected ? 'var(--text-primary)' : 'var(--text-muted)',
@@ -505,7 +514,7 @@ export function TutorialOverlay({
             onClick={closeTour}
             aria-label="Close tutorial"
             title="Close tutorial (Esc)"
-            className="p-1 cursor-pointer transition-colors hover:brightness-125"
+            className="p-1.5 sm:p-1 min-h-[34px] min-w-[34px] sm:min-h-0 sm:min-w-0 flex items-center justify-center cursor-pointer transition-colors hover:brightness-125 shrink-0"
             style={{
               color: 'var(--text-muted)',
               borderRadius: 'var(--radius-sm)',
@@ -516,7 +525,7 @@ export function TutorialOverlay({
         </div>
 
         {/* Step Content */}
-        <div className="px-4 py-3.5 space-y-3">
+        <div className="px-3.5 sm:px-4 py-3 sm:py-3.5 space-y-3">
           <div className="flex items-start gap-3">
             <div
               className="w-9 h-9 flex items-center justify-center border shrink-0 mt-0.5"
@@ -605,7 +614,7 @@ export function TutorialOverlay({
 
         {/* Footer: Interactive Progress Dots + Navigation Controls */}
         <div
-          className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-t"
+          className="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-2 px-3 sm:px-4 py-2.5 border-t shrink-0"
           style={{
             backgroundColor: 'var(--bg-canvas)',
             borderColor: 'var(--border-subtle)',
@@ -645,7 +654,7 @@ export function TutorialOverlay({
               <button
                 type="button"
                 onClick={skipTour}
-                className="px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors hover:brightness-125"
+                className="px-2 py-1 min-h-[34px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors hover:brightness-125"
                 style={{
                   color: 'var(--text-muted)',
                   borderRadius: 'var(--radius-sm)',
@@ -659,7 +668,7 @@ export function TutorialOverlay({
               type="button"
               disabled={isFirstStep}
               onClick={prevStep}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors hover:brightness-110"
+              className="inline-flex items-center gap-1 px-2.5 py-1 min-h-[34px] sm:min-h-0 text-xs font-medium border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed transition-colors hover:brightness-110"
               style={{
                 backgroundColor: 'var(--bg-elevated)',
                 borderColor: 'var(--border-subtle)',
@@ -675,7 +684,7 @@ export function TutorialOverlay({
               <button
                 type="button"
                 onClick={completeTour}
-                className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold cursor-pointer transition-colors hover:brightness-110"
+                className="inline-flex items-center gap-1 px-3 py-1 min-h-[34px] sm:min-h-0 text-xs font-semibold cursor-pointer transition-colors hover:brightness-110"
                 style={{
                   backgroundColor: 'var(--status-success)',
                   color: '#0c0e12',
@@ -689,7 +698,7 @@ export function TutorialOverlay({
               <button
                 type="button"
                 onClick={nextStep}
-                className="inline-flex items-center gap-1 px-3 py-1 text-xs font-semibold cursor-pointer transition-colors hover:brightness-110"
+                className="inline-flex items-center gap-1 px-3 py-1 min-h-[34px] sm:min-h-0 text-xs font-semibold cursor-pointer transition-colors hover:brightness-110"
                 style={{
                   backgroundColor: 'var(--accent-primary)',
                   color: '#ffffff',

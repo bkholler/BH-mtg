@@ -65,6 +65,18 @@ export function CardContextMenu({
   const [kwText, setKwText] = useState('Flying');
   const [noteText, setNoteText] = useState(instance?.note ?? '');
   const [libDepth, setLibDepth] = useState(1);
+  const [viewport, setViewport] = useState(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 800,
+  }));
+
+  useEffect(() => {
+    const onResize = () => {
+      setViewport({ w: window.innerWidth, h: window.innerHeight });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   useEffect(() => {
     setNoteText(instance?.note ?? '');
@@ -102,13 +114,18 @@ export function CardContextMenu({
   const isPhasedOut = isPermanentPhasedOutDisplay(instance);
   const isBattlefield = instance.zone === 'battlefield';
 
-  // Clamp coordinates cleanly inside viewport
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-  const menuW = 264;
-  const menuMaxH = 520;
-  const left = Math.max(8, Math.min(menu.x, vw - menuW - 12));
-  const top = Math.max(8, Math.min(menu.y, vh - Math.min(menuMaxH, vh - 24) - 8));
+  // Clamp coordinates cleanly inside viewport (safe even on narrow windows)
+  const vw = viewport.w || 1280;
+  const vh = viewport.h || 800;
+  const menuW = Math.min(264, Math.max(200, vw - 16));
+  const menuMaxH = Math.min(520, Math.max(160, Math.floor(vh * 0.82)));
+  const left = Math.max(8, Math.min(menu.x, Math.max(8, vw - menuW - 8)));
+  const top = Math.max(8, Math.min(menu.y, Math.max(8, vh - menuMaxH - 8)));
+
+  const rowBtnClass =
+    'w-full flex items-center gap-2 rounded px-3 md:px-2 py-2 md:py-1 min-h-[40px] md:min-h-0 text-left hover:bg-white/10 cursor-pointer';
+  const subToggleBtnClass =
+    'w-full flex items-center justify-between rounded px-3 md:px-2 py-2 md:py-1 min-h-[40px] md:min-h-0 text-left hover:bg-white/10 cursor-pointer';
 
   const dispatchAndClose = (action: GameAction) => {
     onDispatchAction(action);
@@ -137,7 +154,7 @@ export function CardContextMenu({
 
   return (
     <div
-      className="fixed inset-0 z-[70]"
+      className="fixed inset-0 z-[70] bg-black/55 backdrop-blur-[2px] md:bg-transparent md:backdrop-blur-none"
       onClick={onClose}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -153,23 +170,33 @@ export function CardContextMenu({
           e.preventDefault();
           e.stopPropagation();
         }}
-        className="fixed w-[264px] max-h-[82vh] overflow-y-auto rounded-[var(--radius-md)] border shadow-2xl text-xs py-1.5"
-        style={{
-          left: `${left}px`,
-          top: `${top}px`,
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-strong)',
-          color: 'var(--text-primary)',
-        }}
+        className="fixed left-0 right-0 bottom-0 md:right-auto md:bottom-auto md:left-[var(--ctx-left)] md:top-[var(--ctx-top)] w-full md:w-[264px] md:max-w-[calc(100vw-16px)] max-h-[82dvh] overflow-y-auto rounded-t-2xl md:rounded-[var(--radius-md)] border-t md:border shadow-2xl text-sm md:text-xs pt-2 md:py-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:pb-1.5"
+        style={
+          {
+            '--ctx-left': `${left}px`,
+            '--ctx-top': `${top}px`,
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-strong)',
+            color: 'var(--text-primary)',
+          } as React.CSSProperties
+        }
       >
+        {/* Mobile bottom-sheet drag pill */}
+        <div className="md:hidden flex justify-center pb-2" aria-hidden="true">
+          <span
+            className="w-10 h-1 rounded-full"
+            style={{ backgroundColor: 'var(--border-strong)' }}
+          />
+        </div>
+
         {/* Header */}
         <div
-          className="flex items-center justify-between gap-2 px-3 py-1.5 border-b mb-1"
+          className="flex items-center justify-between gap-2 px-3.5 md:px-3 py-2 md:py-1.5 border-b mb-1"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <div className="min-w-0">
-            <div className="text-[11px] font-semibold truncate">{displayName}</div>
-            <div className="text-[10px] font-mono uppercase" style={{ color: 'var(--text-muted)' }}>
+            <div className="text-xs md:text-[11px] font-semibold truncate">{displayName}</div>
+            <div className="text-[11px] md:text-[10px] font-mono uppercase" style={{ color: 'var(--text-muted)' }}>
               Zone: {instance.zone}
               {instance.tapped ? ' · Tapped' : ''}
               {isPhasedOut ? ' · Phased Out' : ''}
@@ -178,53 +205,54 @@ export function CardContextMenu({
           <button
             type="button"
             onClick={onClose}
-            className="p-0.5 rounded hover:bg-white/10 cursor-pointer shrink-0"
+            aria-label="Close card menu"
+            className="p-1.5 md:p-0.5 min-h-[36px] min-w-[36px] md:min-h-0 md:min-w-0 flex items-center justify-center rounded hover:bg-white/10 cursor-pointer shrink-0"
             style={{ color: 'var(--text-muted)' }}
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-4 h-4 md:w-3.5 md:h-3.5" />
           </button>
         </div>
 
         {/* Section 1: Play / Move Quick Actions (Top of menu when NOT on battlefield!) */}
         {!isBattlefield && (
-          <div className="px-1.5 pb-1.5 mb-1 border-b space-y-0.5" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="px-2 md:px-1.5 pb-1.5 mb-1 border-b space-y-0.5" style={{ borderColor: 'var(--border-subtle)' }}>
             <button
               type="button"
               role="menuitem"
               onClick={() => moveTo('battlefield', { toOwnerId: myPlayerId })}
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left font-semibold hover:bg-white/10 cursor-pointer"
+              className={`${rowBtnClass} font-semibold`}
               style={{ color: 'var(--status-buff)' }}
             >
-              <Sparkles className="w-3.5 h-3.5" />
+              <Sparkles className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
               Play to Battlefield (Untapped)
             </button>
             <button
               type="button"
               role="menuitem"
               onClick={() => moveTo('battlefield', { toOwnerId: myPlayerId, tapped: true })}
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+              className={rowBtnClass}
             >
-              <RotateCw className="w-3.5 h-3.5" style={{ color: 'var(--text-secondary)' }} />
+              <RotateCw className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: 'var(--text-secondary)' }} />
               Play to Battlefield (Tapped)
             </button>
             <button
               type="button"
               role="menuitem"
               onClick={() => moveTo('battlefield', { toOwnerId: myPlayerId, faceDown: true })}
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+              className={rowBtnClass}
               style={{ color: '#c4b5fd' }}
             >
-              <EyeOff className="w-3.5 h-3.5" />
+              <EyeOff className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
               Play Face-Down (2/2)
             </button>
             <button
               type="button"
               role="menuitem"
               onClick={() => moveTo('stack')}
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left font-medium hover:bg-white/10 cursor-pointer"
+              className={`${rowBtnClass} font-medium`}
               style={{ color: 'var(--accent-hover)' }}
             >
-              <ArrowRightLeft className="w-3.5 h-3.5" />
+              <ArrowRightLeft className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
               Put on Stack
             </button>
             {instance.zone === 'hand' && (
@@ -240,10 +268,10 @@ export function CardContextMenu({
                     hide: Boolean(instance.revealedToAll),
                   })
                 }
-                className="w-full flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+                className={rowBtnClass}
                 style={{ color: 'var(--status-warning)' }}
               >
-                <Eye className="w-3.5 h-3.5" />
+                <Eye className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
                 {instance.revealedToAll ? 'Hide Revealed Card' : 'Reveal Card to Table'}
               </button>
             )}
@@ -252,7 +280,7 @@ export function CardContextMenu({
 
         {/* Section 2: Battlefield Permanent State Toggles */}
         {isBattlefield && (
-          <div className="px-1.5 pb-1.5 mb-1 border-b space-y-0.5" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="px-2 md:px-1.5 pb-1.5 mb-1 border-b space-y-0.5" style={{ borderColor: 'var(--border-subtle)' }}>
             <button
               type="button"
               role="menuitem"
@@ -263,9 +291,9 @@ export function CardContextMenu({
                   instanceId: instance.instanceId,
                 })
               }
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+              className={rowBtnClass}
             >
-              <RotateCw className="w-3.5 h-3.5" style={{ color: 'var(--text-secondary)' }} />
+              <RotateCw className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: 'var(--text-secondary)' }} />
               {instance.tapped ? 'Untap' : 'Tap'}
             </button>
             <button
@@ -278,9 +306,9 @@ export function CardContextMenu({
                   instanceId: instance.instanceId,
                 })
               }
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+              className={rowBtnClass}
             >
-              <Snowflake className="w-3.5 h-3.5" style={{ color: '#7dd3fc' }} />
+              <Snowflake className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: '#7dd3fc' }} />
               {instance.cantUntapNextUntap ? 'Allow Normal Untap' : "Toggle Doesn't Untap"}
             </button>
             <button
@@ -293,9 +321,9 @@ export function CardContextMenu({
                   instanceId: instance.instanceId,
                 })
               }
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+              className={rowBtnClass}
             >
-              <RefreshCw className="w-3.5 h-3.5" style={{ color: 'var(--status-warning)' }} />
+              <RefreshCw className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: 'var(--status-warning)' }} />
               Flip / Transform DFC
             </button>
             <button
@@ -308,9 +336,9 @@ export function CardContextMenu({
                   instanceId: instance.instanceId,
                 })
               }
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+              className={rowBtnClass}
             >
-              <EyeOff className="w-3.5 h-3.5" style={{ color: '#c4b5fd' }} />
+              <EyeOff className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: '#c4b5fd' }} />
               {instance.faceDown ? 'Turn Face-Up' : 'Turn Face-Down (2/2)'}
             </button>
             <button
@@ -323,9 +351,9 @@ export function CardContextMenu({
                   instanceId: instance.instanceId,
                 })
               }
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+              className={rowBtnClass}
             >
-              <Ghost className="w-3.5 h-3.5" style={{ color: '#7dd3fc' }} />
+              <Ghost className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: '#7dd3fc' }} />
               {isPhasedOut ? 'Phase In' : 'Phase Out'}
             </button>
             <button
@@ -340,36 +368,36 @@ export function CardContextMenu({
                   count: 1,
                 })
               }
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+              className={rowBtnClass}
               style={{ color: 'var(--status-buff)' }}
             >
-              <Copy className="w-3.5 h-3.5" />
+              <Copy className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
               Clone (Token Copy)
             </button>
           </div>
         )}
 
         {/* Section 3: Expandable Inline Submenus (Counters, P/T & Damage, Keywords, Attach, Give Control, Note, Move Zone) */}
-        <div className="px-1.5 space-y-0.5">
+        <div className="px-2 md:px-1.5 space-y-0.5">
           {/* Counters */}
           <button
             type="button"
             onClick={() => toggleSub('counters')}
-            className="w-full flex items-center justify-between rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+            className={subToggleBtnClass}
           >
             <span className="inline-flex items-center gap-2">
-              <Plus className="w-3.5 h-3.5" style={{ color: 'var(--status-buff)' }} />
+              <Plus className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: 'var(--status-buff)' }} />
               Counters (+1/+1, -1/-1, Custom)
             </span>
-            <ChevronRight className={`w-3.5 h-3.5 transition-transform ${subPanel === 'counters' ? 'rotate-90' : ''}`} />
+            <ChevronRight className={`w-4 h-4 md:w-3.5 md:h-3.5 shrink-0 transition-transform ${subPanel === 'counters' ? 'rotate-90' : ''}`} />
           </button>
           {subPanel === 'counters' && (
-            <div className="mx-1 my-1 rounded p-2 space-y-1.5 border" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
-              <div className="grid grid-cols-2 gap-1">
+            <div className="mx-1 my-1 rounded p-2.5 md:p-2 space-y-2 md:space-y-1.5 border" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+              <div className="grid grid-cols-2 gap-1.5 md:gap-1">
                 {(['+1/+1', '-1/-1', 'loyalty', 'lore', 'stun', 'shield'] as const).map((ctr) => (
-                  <div key={ctr} className="flex items-center justify-between rounded px-1.5 py-0.5 text-[10px]" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                  <div key={ctr} className="flex items-center justify-between rounded px-2 md:px-1.5 py-1 md:py-0.5 text-xs md:text-[10px]" style={{ backgroundColor: 'var(--bg-surface)' }}>
                     <span className="font-mono">{ctr}</span>
-                    <div className="flex gap-0.5">
+                    <div className="flex gap-1 md:gap-0.5">
                       <button
                         type="button"
                         onClick={() =>
@@ -381,7 +409,7 @@ export function CardContextMenu({
                             delta: -1,
                           })
                         }
-                        className="px-1 font-mono cursor-pointer"
+                        className="px-2 md:px-1 py-0.5 font-mono cursor-pointer min-h-[28px] md:min-h-0"
                         style={{ color: 'var(--status-damage)' }}
                       >
                         -
@@ -397,7 +425,7 @@ export function CardContextMenu({
                             delta: 1,
                           })
                         }
-                        className="px-1 font-mono cursor-pointer"
+                        className="px-2 md:px-1 py-0.5 font-mono cursor-pointer min-h-[28px] md:min-h-0"
                         style={{ color: 'var(--status-buff)' }}
                       >
                         +
@@ -406,14 +434,14 @@ export function CardContextMenu({
                   </div>
                 ))}
               </div>
-              <div className="flex gap-1">
+              <div className="flex gap-1.5 md:gap-1">
                 <input
                   type="text"
                   list="ctx-counter-presets"
                   value={customCounter}
                   onChange={(e) => setCustomCounter(e.target.value)}
                   placeholder="Custom counter..."
-                  className="flex-1 min-w-0 rounded px-1.5 py-0.5 text-[10px] outline-none"
+                  className="flex-1 min-w-0 rounded px-2 md:px-1.5 py-1.5 md:py-0.5 text-xs md:text-[10px] outline-none"
                   style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                 />
                 <datalist id="ctx-counter-presets">
@@ -432,7 +460,7 @@ export function CardContextMenu({
                       delta: 1,
                     })
                   }
-                  className="rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer"
+                  className="rounded px-2.5 md:px-1.5 py-1.5 md:py-0.5 text-xs md:text-[10px] font-semibold cursor-pointer"
                   style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
                 >
                   +1
@@ -447,17 +475,17 @@ export function CardContextMenu({
               <button
                 type="button"
                 onClick={() => toggleSub('pt')}
-                className="w-full flex items-center justify-between rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+                className={subToggleBtnClass}
               >
                 <span className="inline-flex items-center gap-2">
-                  <Sliders className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
+                  <Sliders className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
                   Modify P/T, Base P/T &amp; Damage
                 </span>
-                <ChevronRight className={`w-3.5 h-3.5 transition-transform ${subPanel === 'pt' ? 'rotate-90' : ''}`} />
+                <ChevronRight className={`w-4 h-4 md:w-3.5 md:h-3.5 shrink-0 transition-transform ${subPanel === 'pt' ? 'rotate-90' : ''}`} />
               </button>
               {subPanel === 'pt' && (
-                <div className="mx-1 my-1 rounded p-2 space-y-1.5 border text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
-                  <div className="grid grid-cols-3 gap-1">
+                <div className="mx-1 my-1 rounded p-2.5 md:p-2 space-y-2 md:space-y-1.5 border text-xs md:text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                  <div className="grid grid-cols-3 gap-1.5 md:gap-1">
                     <button
                       type="button"
                       onClick={() =>
@@ -470,7 +498,7 @@ export function CardContextMenu({
                           untilEndOfTurn: true,
                         })
                       }
-                      className="rounded py-0.5 font-mono cursor-pointer"
+                      className="rounded py-1.5 md:py-0.5 font-mono cursor-pointer"
                       style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-buff)' }}
                     >
                       +1/+1 EOT
@@ -487,7 +515,7 @@ export function CardContextMenu({
                           untilEndOfTurn: true,
                         })
                       }
-                      className="rounded py-0.5 font-mono cursor-pointer"
+                      className="rounded py-1.5 md:py-0.5 font-mono cursor-pointer"
                       style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-damage)' }}
                     >
                       -1/-1 EOT
@@ -504,20 +532,20 @@ export function CardContextMenu({
                           switchPT: true,
                         })
                       }
-                      className="rounded py-0.5 cursor-pointer"
+                      className="rounded py-1.5 md:py-0.5 cursor-pointer"
                       style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)' }}
                     >
                       Switch P/T
                     </button>
                   </div>
-                  <div className="flex items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-1.5 md:gap-1">
                     <span style={{ color: 'var(--text-muted)' }}>Dmg ({instance.damageMarked}):</span>
                     <button
                       type="button"
                       onClick={() =>
                         onDispatchAction({ type: 'MANUAL_SET_DAMAGE', playerId: myPlayerId, instanceId: instance.instanceId, delta: 1 })
                       }
-                      className="rounded px-1.5 py-0.5 font-mono cursor-pointer"
+                      className="rounded px-2.5 md:px-1.5 py-1 md:py-0.5 font-mono cursor-pointer"
                       style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-damage)' }}
                     >
                       +1
@@ -527,7 +555,7 @@ export function CardContextMenu({
                       onClick={() =>
                         onDispatchAction({ type: 'MANUAL_SET_DAMAGE', playerId: myPlayerId, instanceId: instance.instanceId, delta: 3 })
                       }
-                      className="rounded px-1.5 py-0.5 font-mono cursor-pointer"
+                      className="rounded px-2.5 md:px-1.5 py-1 md:py-0.5 font-mono cursor-pointer"
                       style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-damage)' }}
                     >
                       +3
@@ -537,20 +565,20 @@ export function CardContextMenu({
                       onClick={() =>
                         onDispatchAction({ type: 'MANUAL_SET_DAMAGE', playerId: myPlayerId, instanceId: instance.instanceId, amount: 0 })
                       }
-                      className="rounded px-1.5 py-0.5 cursor-pointer"
+                      className="rounded px-2.5 md:px-1.5 py-1 md:py-0.5 cursor-pointer"
                       style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-buff)' }}
                     >
                       Clear
                     </button>
                   </div>
-                  <div className="flex items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-1.5 md:gap-1">
                     <span style={{ color: 'var(--text-muted)' }}>Base:</span>
                     <input
                       type="number"
                       aria-label="Context base power"
                       value={baseP}
                       onChange={(e) => setBaseP(Number(e.target.value) || 0)}
-                      className="w-10 rounded px-1 py-0.5 font-mono"
+                      className="w-12 md:w-10 rounded px-1.5 md:px-1 py-1 md:py-0.5 font-mono"
                       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
                     />
                     <span>/</span>
@@ -559,7 +587,7 @@ export function CardContextMenu({
                       aria-label="Context base toughness"
                       value={baseT}
                       onChange={(e) => setBaseT(Number(e.target.value) || 0)}
-                      className="w-10 rounded px-1 py-0.5 font-mono"
+                      className="w-12 md:w-10 rounded px-1.5 md:px-1 py-1 md:py-0.5 font-mono"
                       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
                     />
                     <button
@@ -573,7 +601,7 @@ export function CardContextMenu({
                           toughness: baseT,
                         })
                       }
-                      className="rounded px-1.5 py-0.5 font-semibold cursor-pointer"
+                      className="rounded px-2.5 md:px-1.5 py-1 md:py-0.5 font-semibold cursor-pointer"
                       style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
                     >
                       Set
@@ -589,7 +617,7 @@ export function CardContextMenu({
                           toughness: null,
                         })
                       }
-                      className="rounded px-1 py-0.5 cursor-pointer"
+                      className="rounded px-2 md:px-1 py-1 md:py-0.5 cursor-pointer"
                       style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-muted)' }}
                     >
                       Clr
@@ -602,23 +630,23 @@ export function CardContextMenu({
               <button
                 type="button"
                 onClick={() => toggleSub('keywords')}
-                className="w-full flex items-center justify-between rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+                className={subToggleBtnClass}
               >
                 <span className="inline-flex items-center gap-2">
-                  <Shield className="w-3.5 h-3.5" style={{ color: 'var(--status-buff)' }} />
+                  <Shield className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: 'var(--status-buff)' }} />
                   Grant / Remove Keywords
                 </span>
-                <ChevronRight className={`w-3.5 h-3.5 transition-transform ${subPanel === 'keywords' ? 'rotate-90' : ''}`} />
+                <ChevronRight className={`w-4 h-4 md:w-3.5 md:h-3.5 shrink-0 transition-transform ${subPanel === 'keywords' ? 'rotate-90' : ''}`} />
               </button>
               {subPanel === 'keywords' && (
-                <div className="mx-1 my-1 rounded p-2 space-y-1.5 border text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
-                  <div className="flex flex-wrap gap-1">
+                <div className="mx-1 my-1 rounded p-2.5 md:p-2 space-y-2 md:space-y-1.5 border text-xs md:text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                  <div className="flex flex-wrap gap-1.5 md:gap-1">
                     {QUICK_KEYWORDS.slice(0, 10).map((kw) => (
                       <button
                         key={kw}
                         type="button"
                         onClick={() => setKwText(kw)}
-                        className="rounded px-1 py-0.5 cursor-pointer"
+                        className="rounded px-2 md:px-1 py-1 md:py-0.5 cursor-pointer"
                         style={
                           kwText === kw
                             ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
@@ -629,12 +657,12 @@ export function CardContextMenu({
                       </button>
                     ))}
                   </div>
-                  <div className="flex gap-1">
+                  <div className="flex gap-1.5 md:gap-1">
                     <input
                       type="text"
                       value={kwText}
                       onChange={(e) => setKwText(e.target.value)}
-                      className="flex-1 min-w-0 rounded px-1.5 py-0.5 outline-none"
+                      className="flex-1 min-w-0 rounded px-2 md:px-1.5 py-1.5 md:py-0.5 outline-none"
                       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
                     />
                     <button
@@ -650,7 +678,7 @@ export function CardContextMenu({
                           keyword: kwText.trim(),
                         });
                       }}
-                      className="rounded px-1.5 py-0.5 font-semibold cursor-pointer disabled:opacity-40"
+                      className="rounded px-2.5 md:px-1.5 py-1.5 md:py-0.5 font-semibold cursor-pointer disabled:opacity-40"
                       style={{ backgroundColor: 'rgba(52, 211, 153, 0.2)', color: 'var(--status-buff)' }}
                     >
                       +Add
@@ -668,7 +696,7 @@ export function CardContextMenu({
                           keyword: kwText.trim(),
                         });
                       }}
-                      className="rounded px-1.5 py-0.5 font-semibold cursor-pointer disabled:opacity-40"
+                      className="rounded px-2.5 md:px-1.5 py-1.5 md:py-0.5 font-semibold cursor-pointer disabled:opacity-40"
                       style={{ backgroundColor: 'rgba(248, 113, 113, 0.2)', color: 'var(--status-damage)' }}
                     >
                       -Rem
@@ -681,16 +709,16 @@ export function CardContextMenu({
               <button
                 type="button"
                 onClick={() => toggleSub('attach')}
-                className="w-full flex items-center justify-between rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+                className={subToggleBtnClass}
               >
                 <span className="inline-flex items-center gap-2">
-                  <Link2 className="w-3.5 h-3.5" style={{ color: '#93c5fd' }} />
+                  <Link2 className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: '#93c5fd' }} />
                   Attach / Detach
                 </span>
-                <ChevronRight className={`w-3.5 h-3.5 transition-transform ${subPanel === 'attach' ? 'rotate-90' : ''}`} />
+                <ChevronRight className={`w-4 h-4 md:w-3.5 md:h-3.5 shrink-0 transition-transform ${subPanel === 'attach' ? 'rotate-90' : ''}`} />
               </button>
               {subPanel === 'attach' && (
-                <div className="mx-1 my-1 rounded p-1.5 space-y-1 max-h-36 overflow-y-auto border text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                <div className="mx-1 my-1 rounded p-2 md:p-1.5 space-y-1 max-h-44 md:max-h-36 overflow-y-auto border text-xs md:text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
                   {instance.attachedTo && (
                     <button
                       type="button"
@@ -702,7 +730,7 @@ export function CardContextMenu({
                           targetId: null,
                         })
                       }
-                      className="w-full rounded px-2 py-1 text-left font-semibold cursor-pointer"
+                      className="w-full rounded px-2.5 md:px-2 py-2 md:py-1 text-left font-semibold cursor-pointer"
                       style={{ backgroundColor: 'rgba(248, 113, 113, 0.16)', color: 'var(--status-damage)' }}
                     >
                       Detach
@@ -720,7 +748,7 @@ export function CardContextMenu({
                           targetId: p.id,
                         })
                       }
-                      className="w-full rounded px-2 py-0.5 text-left hover:bg-white/10 cursor-pointer truncate"
+                      className="w-full rounded px-2.5 md:px-2 py-1.5 md:py-0.5 text-left hover:bg-white/10 cursor-pointer truncate"
                     >
                       Player: {p.name}
                     </button>
@@ -743,7 +771,7 @@ export function CardContextMenu({
                             targetId: perm.instanceId,
                           })
                         }
-                        className="w-full rounded px-2 py-0.5 text-left hover:bg-white/10 cursor-pointer truncate"
+                        className="w-full rounded px-2.5 md:px-2 py-1.5 md:py-0.5 text-left hover:bg-white/10 cursor-pointer truncate"
                       >
                         {permLabel}
                       </button>
@@ -756,22 +784,22 @@ export function CardContextMenu({
               <button
                 type="button"
                 onClick={() => toggleSub('control')}
-                className="w-full flex items-center justify-between rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+                className={subToggleBtnClass}
               >
                 <span className="inline-flex items-center gap-2">
-                  <Users className="w-3.5 h-3.5" style={{ color: '#c4b5fd' }} />
+                  <Users className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: '#c4b5fd' }} />
                   Give Control To...
                 </span>
-                <ChevronRight className={`w-3.5 h-3.5 transition-transform ${subPanel === 'control' ? 'rotate-90' : ''}`} />
+                <ChevronRight className={`w-4 h-4 md:w-3.5 md:h-3.5 shrink-0 transition-transform ${subPanel === 'control' ? 'rotate-90' : ''}`} />
               </button>
               {subPanel === 'control' && (
-                <div className="mx-1 my-1 rounded p-1.5 space-y-0.5 border text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                <div className="mx-1 my-1 rounded p-2 md:p-1.5 space-y-1 md:space-y-0.5 border text-xs md:text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
                   {gameState.players.map((p) => (
                     <button
                       key={p.id}
                       type="button"
                       onClick={() => moveTo('battlefield', { toOwnerId: p.id })}
-                      className="w-full rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+                      className="w-full rounded px-2.5 md:px-2 py-2 md:py-1 text-left hover:bg-white/10 cursor-pointer"
                     >
                       {p.name} {p.id === instance.controllerId ? '(Current)' : ''}
                     </button>
@@ -785,17 +813,17 @@ export function CardContextMenu({
           <button
             type="button"
             onClick={() => toggleSub('note')}
-            className="w-full flex items-center justify-between rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+            className={subToggleBtnClass}
           >
             <span className="inline-flex items-center gap-2">
-              <StickyNote className="w-3.5 h-3.5" style={{ color: 'var(--status-warning)' }} />
+              <StickyNote className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: 'var(--status-warning)' }} />
               Set Card Note / Label
             </span>
-            <ChevronRight className={`w-3.5 h-3.5 transition-transform ${subPanel === 'note' ? 'rotate-90' : ''}`} />
+            <ChevronRight className={`w-4 h-4 md:w-3.5 md:h-3.5 shrink-0 transition-transform ${subPanel === 'note' ? 'rotate-90' : ''}`} />
           </button>
           {subPanel === 'note' && (
-            <div className="mx-1 my-1 rounded p-2 space-y-1.5 border text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
-              <div className="flex flex-wrap gap-1">
+            <div className="mx-1 my-1 rounded p-2.5 md:p-2 space-y-2 md:space-y-1.5 border text-xs md:text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+              <div className="flex flex-wrap gap-1.5 md:gap-1">
                 {QUICK_CARD_NOTES.slice(0, 5).map((preset) => (
                   <button
                     key={preset}
@@ -808,21 +836,21 @@ export function CardContextMenu({
                         note: preset,
                       })
                     }
-                    className="rounded px-1.5 py-0.5 cursor-pointer"
+                    className="rounded px-2 md:px-1.5 py-1 md:py-0.5 cursor-pointer"
                     style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}
                   >
                     {preset}
                   </button>
                 ))}
               </div>
-              <div className="flex gap-1">
+              <div className="flex gap-1.5 md:gap-1">
                 <input
                   type="text"
                   aria-label="Context card note"
                   value={noteText}
                   onChange={(e) => setNoteText(e.target.value)}
                   placeholder="Note / Label..."
-                  className="flex-1 min-w-0 rounded px-1.5 py-0.5 outline-none"
+                  className="flex-1 min-w-0 rounded px-2 md:px-1.5 py-1.5 md:py-0.5 outline-none"
                   style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
                 />
                 <button
@@ -835,7 +863,7 @@ export function CardContextMenu({
                       note: noteText.trim() || null,
                     })
                   }
-                  className="rounded px-2 py-0.5 font-semibold cursor-pointer"
+                  className="rounded px-3 md:px-2 py-1.5 md:py-0.5 font-semibold cursor-pointer"
                   style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
                 >
                   Set
@@ -848,52 +876,52 @@ export function CardContextMenu({
           <button
             type="button"
             onClick={() => toggleSub('move')}
-            className="w-full flex items-center justify-between rounded px-2 py-1 text-left hover:bg-white/10 cursor-pointer"
+            className={subToggleBtnClass}
           >
             <span className="inline-flex items-center gap-2">
-              <ArrowRightLeft className="w-3.5 h-3.5" style={{ color: 'var(--text-secondary)' }} />
+              <ArrowRightLeft className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: 'var(--text-secondary)' }} />
               Move To Zone...
             </span>
-            <ChevronRight className={`w-3.5 h-3.5 transition-transform ${subPanel === 'move' ? 'rotate-90' : ''}`} />
+            <ChevronRight className={`w-4 h-4 md:w-3.5 md:h-3.5 shrink-0 transition-transform ${subPanel === 'move' ? 'rotate-90' : ''}`} />
           </button>
           {subPanel === 'move' && (
-            <div className="mx-1 my-1 rounded p-2 space-y-1.5 border text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
-              <div className="grid grid-cols-2 gap-1">
-                <button type="button" onClick={() => moveTo('battlefield', { toOwnerId: myPlayerId })} className="rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-buff)' }}>
+            <div className="mx-1 my-1 rounded p-2.5 md:p-2 space-y-2 md:space-y-1.5 border text-xs md:text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+              <div className="grid grid-cols-2 gap-1.5 md:gap-1">
+                <button type="button" onClick={() => moveTo('battlefield', { toOwnerId: myPlayerId })} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-buff)' }}>
                   Battlefield
                 </button>
-                <button type="button" onClick={() => moveTo('battlefield', { toOwnerId: myPlayerId, tapped: true })} className="rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                <button type="button" onClick={() => moveTo('battlefield', { toOwnerId: myPlayerId, tapped: true })} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
                   Field (Tapped)
                 </button>
-                <button type="button" onClick={() => moveTo('battlefield', { toOwnerId: myPlayerId, faceDown: true })} className="rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: '#c4b5fd' }}>
+                <button type="button" onClick={() => moveTo('battlefield', { toOwnerId: myPlayerId, faceDown: true })} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: '#c4b5fd' }}>
                   Field (2/2 FD)
                 </button>
-                <button type="button" onClick={() => moveTo('stack')} className="rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--accent-hover)' }}>
+                <button type="button" onClick={() => moveTo('stack')} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--accent-hover)' }}>
                   Stack
                 </button>
-                <button type="button" onClick={() => moveTo('hand')} className="rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                <button type="button" onClick={() => moveTo('hand')} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
                   Hand
                 </button>
-                <button type="button" onClick={() => moveTo('graveyard')} className="rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                <button type="button" onClick={() => moveTo('graveyard')} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
                   Graveyard
                 </button>
-                <button type="button" onClick={() => moveTo('exile')} className="rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-warning)' }}>
+                <button type="button" onClick={() => moveTo('exile')} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-warning)' }}>
                   Exile
                 </button>
-                <button type="button" onClick={() => moveTo('exile', { faceDown: true })} className="rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: '#c4b5fd' }}>
+                <button type="button" onClick={() => moveTo('exile', { faceDown: true })} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: '#c4b5fd' }}>
                   Exile Face-Down
                 </button>
-                <button type="button" onClick={() => moveTo('library', { position: 'top' })} className="rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                <button type="button" onClick={() => moveTo('library', { position: 'top' })} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
                   Library Top
                 </button>
-                <button type="button" onClick={() => moveTo('library', { position: 'bottom' })} className="rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                <button type="button" onClick={() => moveTo('library', { position: 'bottom' })} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
                   Library Bottom
                 </button>
-                <button type="button" onClick={() => moveTo('command')} className="col-span-2 rounded px-1.5 py-1 text-left cursor-pointer" style={{ backgroundColor: 'rgba(251, 191, 36, 0.14)', color: 'var(--status-warning)' }}>
+                <button type="button" onClick={() => moveTo('command')} className="col-span-2 rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'rgba(251, 191, 36, 0.14)', color: 'var(--status-warning)' }}>
                   Command Zone
                 </button>
               </div>
-              <div className="flex items-center gap-1 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+              <div className="flex items-center gap-1.5 md:gap-1 pt-1.5 md:pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
                 <span style={{ color: 'var(--text-muted)' }}>Lib Nth:</span>
                 <input
                   type="number"
@@ -902,13 +930,13 @@ export function CardContextMenu({
                   max={99}
                   value={libDepth}
                   onChange={(e) => setLibDepth(Math.max(0, Number(e.target.value) || 0))}
-                  className="w-12 rounded px-1 py-0.5 font-mono"
+                  className="w-14 md:w-12 rounded px-1.5 md:px-1 py-1 md:py-0.5 font-mono"
                   style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
                 />
                 <button
                   type="button"
                   onClick={() => moveTo('library', { position: libDepth })}
-                  className="flex-1 rounded py-0.5 font-semibold cursor-pointer"
+                  className="flex-1 rounded py-1.5 md:py-0.5 font-semibold cursor-pointer"
                   style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
                 >
                   Put #{libDepth + 1} from Top
@@ -926,10 +954,10 @@ export function CardContextMenu({
                 onClose();
                 onOpenCardMods(instance.instanceId);
               }}
-              className="w-full flex items-center gap-2 rounded px-2 py-1 text-left font-medium hover:bg-white/10 cursor-pointer"
+              className={`${rowBtnClass} font-medium`}
               style={{ color: 'var(--accent-hover)' }}
             >
-              <Wrench className="w-3.5 h-3.5" />
+              <Wrench className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
               Open Full Card Mods Drawer...
             </button>
           </div>

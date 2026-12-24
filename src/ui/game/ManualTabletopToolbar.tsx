@@ -169,7 +169,7 @@ export function ManualTabletopToolbar({
     <div
       aria-label="Full Manual Tabletop Toolbar"
       data-testid="manual-tabletop-toolbar"
-      className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-3 py-1 border-b text-[11px] shrink-0"
+      className="relative z-30 border-b text-[11px] shrink-0"
       style={{
         backgroundColor: isFullManual
           ? 'rgba(251, 191, 36, 0.08)'
@@ -177,296 +177,299 @@ export function ManualTabletopToolbar({
         borderColor: isFullManual ? 'rgba(251, 191, 36, 0.34)' : 'var(--border-subtle)',
       }}
     >
-      {/* Left: Quick Action Popover Triggers */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider shrink-0"
-          style={{
-            backgroundColor: 'rgba(251, 191, 36, 0.2)',
-            color: 'var(--status-warning)',
-            border: '1px solid rgba(251, 191, 36, 0.4)',
-          }}
-        >
-          <Hand className="w-3 h-3" />
-          Manual Tools
-        </span>
+      {/* Sleek single-line horizontally scrollable strip on mobile; wraps freely on desktop */}
+      <div className="flex items-center justify-between gap-2 px-2 sm:px-3 py-1.5 sm:py-1 overflow-x-auto no-scrollbar [scrollbar-width:none] [&::-webkit-scrollbar]:hidden flex-nowrap lg:flex-wrap lg:overflow-visible">
+        {/* Left: Quick Action Popover Triggers */}
+        <div className="flex items-center gap-1.5 flex-nowrap lg:flex-wrap shrink-0">
+          <span
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: 'rgba(251, 191, 36, 0.2)',
+              color: 'var(--status-warning)',
+              border: '1px solid rgba(251, 191, 36, 0.4)',
+            }}
+          >
+            <Hand className="w-3 h-3 shrink-0" />
+            Manual Tools
+          </span>
 
-        {/* 1. Dice & Coin */}
-        <button
-          type="button"
-          onClick={() => togglePopover('dice')}
-          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-          style={
-            openPopover === 'dice'
-              ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
-              : {
-                  backgroundColor: 'var(--bg-elevated)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-subtle)',
-                }
-          }
-        >
-          <Dices className="w-3 h-3" />
-          Dice / Coin
-        </button>
+          {/* 1. Dice & Coin */}
+          <button
+            type="button"
+            onClick={() => togglePopover('dice')}
+            className="inline-flex items-center gap-1 rounded px-2 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[11px] font-medium cursor-pointer shrink-0 whitespace-nowrap"
+            style={
+              openPopover === 'dice'
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : {
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-subtle)',
+                  }
+            }
+          >
+            <Dices className="w-3 h-3 shrink-0" />
+            Dice / Coin
+          </button>
 
-        {/* 2. Markers & Counters */}
-        <button
-          type="button"
-          onClick={() => togglePopover('markers')}
-          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-          style={
-            openPopover === 'markers'
-              ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
-              : {
-                  backgroundColor: 'var(--bg-elevated)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-subtle)',
-                }
-          }
-        >
-          <Crown className="w-3 h-3" style={{ color: openPopover === 'markers' ? '#fff' : 'var(--status-warning)' }} />
-          Markers &amp; Counters
-        </button>
+          {/* 2. Markers & Counters */}
+          <button
+            type="button"
+            onClick={() => togglePopover('markers')}
+            className="inline-flex items-center gap-1 rounded px-2 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[11px] font-medium cursor-pointer shrink-0 whitespace-nowrap"
+            style={
+              openPopover === 'markers'
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : {
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-subtle)',
+                  }
+            }
+          >
+            <Crown className="w-3 h-3 shrink-0" style={{ color: openPopover === 'markers' ? '#fff' : 'var(--status-warning)' }} />
+            Markers &amp; Counters
+          </button>
 
-        {/* 3. Library & Hand */}
-        <button
-          type="button"
-          onClick={() => togglePopover('library')}
-          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-          style={
-            openPopover === 'library'
-              ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
-              : {
-                  backgroundColor: 'var(--bg-elevated)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-subtle)',
-                }
-          }
-        >
-          <BookOpen className="w-3 h-3" />
-          Library &amp; Hand
-        </button>
+          {/* 3. Library & Hand */}
+          <button
+            type="button"
+            onClick={() => togglePopover('library')}
+            className="inline-flex items-center gap-1 rounded px-2 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[11px] font-medium cursor-pointer shrink-0 whitespace-nowrap"
+            style={
+              openPopover === 'library'
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : {
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-subtle)',
+                  }
+            }
+          >
+            <BookOpen className="w-3 h-3 shrink-0" />
+            Library &amp; Hand
+          </button>
 
-        {/* 4. Phase / Turn / Stack */}
-        <button
-          type="button"
-          onClick={() => togglePopover('turn')}
-          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-          style={
-            openPopover === 'turn'
-              ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
-              : {
-                  backgroundColor: 'var(--bg-elevated)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-subtle)',
-                }
-          }
-        >
-          <FastForward className="w-3 h-3" />
-          Phase / Turn
-        </button>
+          {/* 4. Phase / Turn / Stack */}
+          <button
+            type="button"
+            onClick={() => togglePopover('turn')}
+            className="inline-flex items-center gap-1 rounded px-2 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[11px] font-medium cursor-pointer shrink-0 whitespace-nowrap"
+            style={
+              openPopover === 'turn'
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : {
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-subtle)',
+                  }
+            }
+          >
+            <FastForward className="w-3 h-3 shrink-0" />
+            Phase / Turn
+          </button>
 
-        {/* 5. Tokens & Copy */}
-        <button
-          type="button"
-          onClick={() => togglePopover('tokens')}
-          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-          style={
-            openPopover === 'tokens'
-              ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
-              : {
-                  backgroundColor: 'var(--bg-elevated)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-subtle)',
-                }
-          }
-        >
-          <Sparkles className="w-3 h-3" style={{ color: openPopover === 'tokens' ? '#fff' : 'var(--status-buff)' }} />
-          Tokens / Copy
-        </button>
+          {/* 5. Tokens & Copy */}
+          <button
+            type="button"
+            onClick={() => togglePopover('tokens')}
+            className="inline-flex items-center gap-1 rounded px-2 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[11px] font-medium cursor-pointer shrink-0 whitespace-nowrap"
+            style={
+              openPopover === 'tokens'
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : {
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-subtle)',
+                  }
+            }
+          >
+            <Sparkles className="w-3 h-3 shrink-0" style={{ color: openPopover === 'tokens' ? '#fff' : 'var(--status-buff)' }} />
+            Tokens / Copy
+          </button>
 
-        {/* 6. Hotkeys Cheat-Sheet */}
-        <button
-          type="button"
-          onClick={() => togglePopover('hotkeys')}
-          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-          style={
-            openPopover === 'hotkeys'
-              ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
-              : {
-                  backgroundColor: 'var(--bg-elevated)',
-                  color: 'var(--text-secondary)',
-                  border: '1px solid var(--border-subtle)',
-                }
-          }
-          title="View Cockatrice-style keyboard shortcuts & right-click menus"
-        >
-          <Keyboard className="w-3 h-3" />
-          Hotkeys
-        </button>
+          {/* 6. Hotkeys Cheat-Sheet */}
+          <button
+            type="button"
+            onClick={() => togglePopover('hotkeys')}
+            className="inline-flex items-center gap-1 rounded px-2 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[11px] font-medium cursor-pointer shrink-0 whitespace-nowrap"
+            style={
+              openPopover === 'hotkeys'
+                ? { backgroundColor: 'var(--accent-primary)', color: '#fff' }
+                : {
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-secondary)',
+                    border: '1px solid var(--border-subtle)',
+                  }
+            }
+            title="View Cockatrice-style keyboard shortcuts & right-click menus"
+          >
+            <Keyboard className="w-3 h-3 shrink-0" />
+            Hotkeys
+          </button>
 
-        {/* Quick 1-click Untap All & Draw 1 & Pass Turn */}
-        <div className="h-3.5 w-px hidden sm:block" style={{ backgroundColor: 'var(--border-subtle)' }} />
-        <button
-          type="button"
-          onClick={() =>
-            onDispatchAction({
-              type: 'MANUAL_DRAW',
-              playerId: myPlayerId,
-              targetPlayerId: myPlayerId,
-              count: 1,
-            })
-          }
-          className="rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            color: 'var(--text-primary)',
-            border: '1px solid var(--border-subtle)',
-          }}
-          title="Draw 1 card"
-        >
-          +Draw
-        </button>
-        <button
-          type="button"
-          onClick={() =>
-            onDispatchAction({
-              type: 'UNTAP_ALL',
-              playerId: myPlayerId,
-              targetPlayerId: myPlayerId,
-            })
-          }
-          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            color: 'var(--text-secondary)',
-            border: '1px solid var(--border-subtle)',
-          }}
-          title="Untap all your permanents"
-        >
-          <RotateCcw className="w-3 h-3" />
-          Untap
-        </button>
-        <button
-          type="button"
-          onClick={() =>
-            onDispatchAction({
-              type: 'MANUAL_PASS_TURN',
-              playerId: myPlayerId,
-              untapActiveBoard: true,
-            })
-          }
-          className="rounded px-2 py-0.5 text-[11px] font-semibold cursor-pointer"
-          style={{
-            backgroundColor: 'rgba(59, 130, 246, 0.16)',
-            color: 'var(--accent-hover)',
-            border: '1px solid rgba(59, 130, 246, 0.35)',
-          }}
-          title="Pass to next player's turn"
-        >
-          Next Turn
-        </button>
-
-        {dayNight && (
+          {/* Quick 1-click Untap All & Draw 1 & Pass Turn */}
+          <div className="h-3.5 w-px shrink-0" style={{ backgroundColor: 'var(--border-subtle)' }} />
           <button
             type="button"
             onClick={() =>
               onDispatchAction({
-                type: 'MANUAL_SET_GAME_MARKER',
+                type: 'MANUAL_DRAW',
                 playerId: myPlayerId,
-                marker: 'day_night',
-                dayNight: dayNight === 'day' ? 'night' : 'day',
+                targetPlayerId: myPlayerId,
+                count: 1,
               })
             }
-            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-bold uppercase cursor-pointer"
+            className="rounded px-2 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[11px] font-medium cursor-pointer shrink-0 whitespace-nowrap"
             style={{
-              backgroundColor:
-                dayNight === 'day' ? 'rgba(251, 191, 36, 0.2)' : 'rgba(99, 102, 241, 0.22)',
-              color: dayNight === 'day' ? '#fde68a' : '#c7d2fe',
-              border: `1px solid ${dayNight === 'day' ? 'rgba(251, 191, 36, 0.45)' : 'rgba(129, 140, 248, 0.45)'}`,
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--text-primary)',
+              border: '1px solid var(--border-subtle)',
             }}
-            title="Click to toggle Day / Night"
+            title="Draw 1 card"
           >
-            {dayNight === 'day' ? <Sun className="w-3 h-3" /> : <Moon className="w-3 h-3" />}
-            {dayNight}
+            +Draw
           </button>
-        )}
-      </div>
-
-      {/* Right: Inline Manual Mana Pool (+W +U +B +R +G +C / Clear) */}
-      <div className="flex items-center gap-1 flex-wrap">
-        <span className="text-[10px] font-semibold uppercase mr-0.5" style={{ color: 'var(--text-muted)' }}>
-          Mana:
-        </span>
-        {MANA_COLORS.map((color) => (
           <button
-            key={color}
+            type="button"
+            onClick={() =>
+              onDispatchAction({
+                type: 'UNTAP_ALL',
+                playerId: myPlayerId,
+                targetPlayerId: myPlayerId,
+              })
+            }
+            className="inline-flex items-center gap-1 rounded px-2 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[11px] font-medium cursor-pointer shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--text-secondary)',
+              border: '1px solid var(--border-subtle)',
+            }}
+            title="Untap all your permanents"
+          >
+            <RotateCcw className="w-3 h-3 shrink-0" />
+            Untap
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onDispatchAction({
+                type: 'MANUAL_PASS_TURN',
+                playerId: myPlayerId,
+                untapActiveBoard: true,
+              })
+            }
+            className="rounded px-2 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[11px] font-semibold cursor-pointer shrink-0 whitespace-nowrap"
+            style={{
+              backgroundColor: 'rgba(59, 130, 246, 0.16)',
+              color: 'var(--accent-hover)',
+              border: '1px solid rgba(59, 130, 246, 0.35)',
+            }}
+            title="Pass to next player's turn"
+          >
+            Next Turn
+          </button>
+
+          {dayNight && (
+            <button
+              type="button"
+              onClick={() =>
+                onDispatchAction({
+                  type: 'MANUAL_SET_GAME_MARKER',
+                  playerId: myPlayerId,
+                  marker: 'day_night',
+                  dayNight: dayNight === 'day' ? 'night' : 'day',
+                })
+              }
+              className="inline-flex items-center gap-1 rounded px-2 py-1 sm:py-0.5 min-h-[30px] sm:min-h-0 text-[10px] font-bold uppercase cursor-pointer shrink-0 whitespace-nowrap"
+              style={{
+                backgroundColor:
+                  dayNight === 'day' ? 'rgba(251, 191, 36, 0.2)' : 'rgba(99, 102, 241, 0.22)',
+                color: dayNight === 'day' ? '#fde68a' : '#c7d2fe',
+                border: `1px solid ${dayNight === 'day' ? 'rgba(251, 191, 36, 0.45)' : 'rgba(129, 140, 248, 0.45)'}`,
+              }}
+              title="Click to toggle Day / Night"
+            >
+              {dayNight === 'day' ? <Sun className="w-3 h-3 shrink-0" /> : <Moon className="w-3 h-3 shrink-0" />}
+              {dayNight}
+            </button>
+          )}
+        </div>
+
+        {/* Right: Inline Manual Mana Pool (+W +U +B +R +G +C / Clear) */}
+        <div className="flex items-center gap-1 flex-nowrap lg:flex-wrap shrink-0">
+          <span className="text-[10px] font-semibold uppercase mr-0.5 shrink-0 whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
+            Mana:
+          </span>
+          {MANA_COLORS.map((color) => (
+            <button
+              key={color}
+              type="button"
+              onClick={() =>
+                onDispatchAction({
+                  type: 'MANUAL_ADJUST_MANA',
+                  playerId: myPlayerId,
+                  targetPlayerId: myPlayerId,
+                  color,
+                  delta: 1,
+                })
+              }
+              onContextMenu={(e) => {
+                e.preventDefault();
+                onDispatchAction({
+                  type: 'MANUAL_ADJUST_MANA',
+                  playerId: myPlayerId,
+                  targetPlayerId: myPlayerId,
+                  color,
+                  delta: -1,
+                });
+              }}
+              className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[28px] sm:min-h-0 font-mono text-[10px] font-bold cursor-pointer hover:brightness-110 shrink-0 whitespace-nowrap"
+              style={{
+                backgroundColor: MANA_TOKEN_VAR[color],
+                color: MANA_TEXT_COLOR[color],
+              }}
+              title={`Click: +1 ${color} mana | Right-click: -1 ${color} mana (current: ${myMana[color]})`}
+            >
+              +{color}
+              {myMana[color] > 0 ? `(${myMana[color]})` : ''}
+            </button>
+          ))}
+          <button
             type="button"
             onClick={() =>
               onDispatchAction({
                 type: 'MANUAL_ADJUST_MANA',
                 playerId: myPlayerId,
                 targetPlayerId: myPlayerId,
-                color,
-                delta: 1,
+                clear: true,
               })
             }
-            onContextMenu={(e) => {
-              e.preventDefault();
-              onDispatchAction({
-                type: 'MANUAL_ADJUST_MANA',
-                playerId: myPlayerId,
-                targetPlayerId: myPlayerId,
-                color,
-                delta: -1,
-              });
-            }}
-            className="rounded px-1.5 py-0.5 font-mono text-[10px] font-bold cursor-pointer hover:brightness-110"
+            disabled={totalMyMana === 0}
+            className="rounded px-2 sm:px-1.5 py-1 sm:py-0.5 min-h-[28px] sm:min-h-0 text-[10px] font-medium cursor-pointer disabled:opacity-40 shrink-0 whitespace-nowrap"
             style={{
-              backgroundColor: MANA_TOKEN_VAR[color],
-              color: MANA_TEXT_COLOR[color],
+              backgroundColor: 'var(--bg-elevated)',
+              color: 'var(--text-secondary)',
+              border: '1px solid var(--border-subtle)',
             }}
-            title={`Click: +1 ${color} mana | Right-click: -1 ${color} mana (current: ${myMana[color]})`}
+            title="Clear your floating mana pool"
           >
-            +{color}
-            {myMana[color] > 0 ? `(${myMana[color]})` : ''}
+            Clear
           </button>
-        ))}
-        <button
-          type="button"
-          onClick={() =>
-            onDispatchAction({
-              type: 'MANUAL_ADJUST_MANA',
-              playerId: myPlayerId,
-              targetPlayerId: myPlayerId,
-              clear: true,
-            })
-          }
-          disabled={totalMyMana === 0}
-          className="rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer disabled:opacity-40"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            color: 'var(--text-secondary)',
-            border: '1px solid var(--border-subtle)',
-          }}
-          title="Clear your floating mana pool"
-        >
-          Clear
-        </button>
 
-        {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Hide Manual Tools bar"
-            className="p-0.5 rounded hover:bg-white/10 cursor-pointer ml-1"
-            style={{ color: 'var(--text-muted)' }}
-            title="Hide Manual Tools bar"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        )}
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Hide Manual Tools bar"
+              className="p-1 sm:p-0.5 min-h-[28px] min-w-[28px] sm:min-h-0 sm:min-w-0 flex items-center justify-center rounded hover:bg-white/10 cursor-pointer ml-1 shrink-0"
+              style={{ color: 'var(--text-muted)' }}
+              title="Hide Manual Tools bar"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* ================================================================= */}
@@ -478,7 +481,7 @@ export function ManualTabletopToolbar({
         <div
           role="dialog"
           aria-label="Roll Dice and Flip Coins"
-          className="absolute left-3 top-full mt-1 z-50 w-[min(94vw,380px)] rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-3"
+          className="absolute left-2 right-2 sm:left-3 sm:right-auto top-full mt-1 z-50 sm:w-[380px] max-w-[calc(100vw-1rem)] max-h-[65dvh] sm:max-h-[75dvh] overflow-y-auto rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-3"
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
         >
           <div className="flex items-center justify-between">
@@ -555,7 +558,7 @@ export function ManualTabletopToolbar({
           </div>
 
           <div className="pt-2 border-t space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
-            <div className="flex items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
               <span className="inline-flex items-center gap-1" style={{ color: 'var(--text-secondary)' }}>
                 <Coins className="w-3 h-3" style={{ color: 'var(--status-warning)' }} />
                 Flip Coin(s)
@@ -653,7 +656,7 @@ export function ManualTabletopToolbar({
         <div
           role="dialog"
           aria-label="Player Counters, Markers and Emblems"
-          className="absolute left-3 top-full mt-1 z-50 w-[min(94vw,440px)] max-h-[75vh] overflow-y-auto rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-3"
+          className="absolute left-2 right-2 sm:left-3 sm:right-auto top-full mt-1 z-50 sm:w-[440px] max-w-[calc(100vw-1rem)] max-h-[65dvh] sm:max-h-[75dvh] overflow-y-auto rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-3"
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
         >
           <div className="flex items-center justify-between gap-2">
@@ -774,7 +777,7 @@ export function ManualTabletopToolbar({
                 value={customPlayerCounter}
                 onChange={(e) => setCustomPlayerCounter(e.target.value)}
                 placeholder="Custom player counter..."
-                className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                className="flex-1 min-w-0 rounded px-2 py-1 text-xs outline-none"
                 style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
               />
               <button
@@ -1045,13 +1048,13 @@ export function ManualTabletopToolbar({
                 className="w-full rounded px-2 py-1 text-xs outline-none"
                 style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
               />
-              <div className="flex gap-1.5">
+              <div className="flex flex-wrap sm:flex-nowrap gap-1.5">
                 <input
                   type="text"
                   value={emblemText}
                   onChange={(e) => setEmblemText(e.target.value)}
                   placeholder="Emblem rules text..."
-                  className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                  className="flex-1 min-w-0 rounded px-2 py-1 text-xs outline-none"
                   style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                 />
                 <button
@@ -1124,7 +1127,7 @@ export function ManualTabletopToolbar({
         <div
           role="dialog"
           aria-label="Library and Hand Tools"
-          className="absolute left-3 top-full mt-1 z-50 w-[min(94vw,420px)] rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-3"
+          className="absolute left-2 right-2 sm:left-3 sm:right-auto top-full mt-1 z-50 sm:w-[420px] max-w-[calc(100vw-1rem)] max-h-[65dvh] sm:max-h-[75dvh] overflow-y-auto rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-3"
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
         >
           <div className="flex items-center justify-between">
@@ -1143,7 +1146,7 @@ export function ManualTabletopToolbar({
               aria-label="Library tools target player"
               value={targetPlayer.id}
               onChange={(e) => setTargetPlayerId(e.target.value)}
-              className="flex-1 rounded px-2 py-1 text-xs outline-none"
+              className="flex-1 min-w-0 rounded px-2 py-1 text-xs outline-none"
               style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-strong)' }}
             >
               {gameState.players.map((p) => (
@@ -1436,7 +1439,7 @@ export function ManualTabletopToolbar({
         <div
           role="dialog"
           aria-label="Phase and Turn Controls"
-          className="absolute left-3 top-full mt-1 z-50 w-[min(94vw,430px)] max-h-[75vh] overflow-y-auto rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-3"
+          className="absolute left-2 right-2 sm:left-3 sm:right-auto top-full mt-1 z-50 sm:w-[430px] max-w-[calc(100vw-1rem)] max-h-[65dvh] sm:max-h-[75dvh] overflow-y-auto rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-3"
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
         >
           <div className="flex items-center justify-between">
@@ -1471,7 +1474,7 @@ export function ManualTabletopToolbar({
             <span className="text-[10px] font-semibold uppercase tracking-wider block" style={{ color: 'var(--text-muted)' }}>
               Jump to Any Phase / Step
             </span>
-            <div className="grid grid-cols-4 gap-1">
+            <div className="grid grid-cols-3 sm:grid-cols-4 gap-1">
               {ALL_MANUAL_STEPS.map((s) => {
                 const isCurrent = gameState.step === s.step;
                 return (
@@ -1575,7 +1578,7 @@ export function ManualTabletopToolbar({
                 aria-label="Stack item kind"
                 value={stackKind}
                 onChange={(e) => setStackKind(e.target.value as 'triggered_ability' | 'activated_ability')}
-                className="rounded px-2 py-1 text-[11px]"
+                className="rounded px-2 py-1 text-[11px] shrink-0"
                 style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
               >
                 <option value="triggered_ability">Trigger</option>
@@ -1586,7 +1589,7 @@ export function ManualTabletopToolbar({
                 value={stackSourceName}
                 onChange={(e) => setStackSourceName(e.target.value)}
                 placeholder="Card / Source name..."
-                className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                className="flex-1 min-w-0 rounded px-2 py-1 text-xs outline-none"
                 style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
               />
             </div>
@@ -1596,7 +1599,7 @@ export function ManualTabletopToolbar({
                 value={stackAbilityText}
                 onChange={(e) => setStackAbilityText(e.target.value)}
                 placeholder="Effect description..."
-                className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                className="flex-1 min-w-0 rounded px-2 py-1 text-xs outline-none"
                 style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
               />
               <button
@@ -1629,7 +1632,7 @@ export function ManualTabletopToolbar({
         <div
           role="dialog"
           aria-label="Create Tokens and Copy Permanents"
-          className="absolute left-3 top-full mt-1 z-50 w-[min(94vw,470px)] max-h-[78vh] overflow-y-auto rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-3"
+          className="absolute left-2 right-2 sm:left-3 sm:right-auto top-full mt-1 z-50 sm:w-[470px] max-w-[calc(100vw-1rem)] max-h-[65dvh] sm:max-h-[78dvh] overflow-y-auto rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-3"
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
         >
           <div className="flex items-center justify-between">
@@ -1730,7 +1733,7 @@ export function ManualTabletopToolbar({
                 aria-label="Permanent to clone"
                 value={effectiveCloneTargetId}
                 onChange={(e) => setCloneTargetId(e.target.value)}
-                className="flex-1 rounded px-2 py-1 text-xs outline-none"
+                className="flex-1 min-w-0 rounded px-2 py-1 text-xs outline-none"
                 style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
               >
                 {battlefieldPermanents.length === 0 && <option value="">No permanents on battlefield</option>}
@@ -1841,7 +1844,7 @@ export function ManualTabletopToolbar({
                 style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
               />
             </div>
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1">
                 {MANA_COLORS.map((c) => {
                   const active = customTokenColors.includes(c);
@@ -1902,7 +1905,7 @@ export function ManualTabletopToolbar({
         <div
           role="dialog"
           aria-label="Full Manual Tabletop Hotkeys"
-          className="absolute left-3 top-full mt-1 z-50 w-[min(94vw,340px)] rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-2"
+          className="absolute left-2 right-2 sm:left-3 sm:right-auto top-full mt-1 z-50 sm:w-[340px] max-w-[calc(100vw-1rem)] max-h-[65dvh] sm:max-h-[75dvh] overflow-y-auto rounded-[var(--radius-md)] border p-3 shadow-2xl space-y-2"
           style={{ backgroundColor: 'var(--bg-surface)', borderColor: 'var(--border-strong)' }}
         >
           <div className="flex items-center justify-between">

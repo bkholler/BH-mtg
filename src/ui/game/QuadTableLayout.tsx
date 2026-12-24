@@ -26,7 +26,12 @@ import {
 } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
 import type { CardInstance, GameAction, GameState, PlayerState, TargetRef } from '@/types';
-import { BattlefieldCard, StackedLandTile } from './BattlefieldCard';
+import {
+  BattlefieldCard,
+  createTouchContextEvent,
+  StackedLandTile,
+  useItemTouchLongPress,
+} from './BattlefieldCard';
 import type { CardDisplayStyle, PlaymatTintMode, TableTheme } from './displayPrefs';
 import {
   clearCardDrag,
@@ -168,6 +173,20 @@ export function QuadTableLayout({
   onDispatchAction,
 }: QuadTableLayoutProps): React.JSX.Element {
   const [dragOverZone, setDragOverZone] = useState<string | null>(null);
+  const quadCmdLongPress = useItemTouchLongPress<CardInstance>(
+    onCardContextMenu
+      ? (cmd, { clientX, clientY }) => {
+          onCardContextMenu(createTouchContextEvent(clientX, clientY), cmd);
+        }
+      : undefined,
+  );
+  const quadLibLongPress = useItemTouchLongPress<string>(
+    onLibraryContextMenu
+      ? (pid, { clientX, clientY }) => {
+          onLibraryContextMenu(createTouchContextEvent(clientX, clientY), pid);
+        }
+      : undefined,
+  );
   const me = gameState.players.find((p) => p.id === myPlayerId);
   const opponents = gameState.players.filter((p) => p.id !== myPlayerId);
   const activePlayer = gameState.players[gameState.activePlayerIndex];
@@ -640,7 +659,7 @@ export function QuadTableLayout({
 
     const seatHeader = (
       <div
-        className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1 border-b cursor-pointer"
+        className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 border-b cursor-pointer"
         style={{
           backgroundColor: isActive
             ? 'var(--mtg-active-seat-bg, rgba(59, 130, 246, 0.14))'
@@ -758,9 +777,11 @@ export function QuadTableLayout({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
+                if (quadLibLongPress.consumeLongPressClick()) return;
                 onOpenZoneViewer(player.id, 'library');
               }}
               onContextMenu={(e) => onLibraryContextMenu?.(e, player.id)}
+              {...quadLibLongPress.bind(player.id)}
               className="hover:underline cursor-pointer"
               title={`Inspect / Right-click to Peek ${player.name}'s Library`}
             >
@@ -789,7 +810,7 @@ export function QuadTableLayout({
     return (
       <div
         key={player.id}
-        className={`flex flex-col rounded-[var(--radius-md)] border overflow-hidden min-h-0 ${
+        className={`flex flex-col rounded-[var(--radius-md)] border overflow-hidden min-h-[168px] sm:min-h-[196px] lg:min-h-0 ${
           player.eliminated ? 'opacity-55' : isDisconnected ? 'opacity-75' : ''
         } ${isAttackTarget || targetable ? 'cursor-pointer' : ''}`}
         style={{
@@ -907,8 +928,16 @@ export function QuadTableLayout({
                       clearCardDrag();
                       onCardDragChange?.(null);
                     }}
-                    onClick={() => (canCastMyCmd ? onClickCastCommander(cmd) : onInspectPin(cmdId))}
+                    onClick={() => {
+                      if (quadCmdLongPress.consumeLongPressClick()) return;
+                      if (canCastMyCmd) {
+                        onClickCastCommander(cmd);
+                      } else {
+                        onInspectPin(cmdId);
+                      }
+                    }}
                     onContextMenu={(e) => onCardContextMenu?.(e, cmd)}
+                    {...quadCmdLongPress.bind(cmd)}
                     onMouseEnter={() => onInspectHover(cmdId)}
                     onMouseLeave={() => onInspectHover(null)}
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
@@ -981,14 +1010,18 @@ export function QuadTableLayout({
   return (
     <section
       aria-label="4-Player Full Quad Commander Table"
-      className="flex-1 min-h-0 flex flex-col gap-2 p-2.5 overflow-hidden"
+      className="flex-1 min-h-0 flex flex-col gap-1.5 sm:gap-2 p-1.5 sm:p-2.5 overflow-y-auto lg:overflow-hidden"
       data-layout-mode="quad"
     >
       {/* Top Quadrants (Lands on outer top edge, Creatures facing center clash hub) */}
       {topSeats.length > 0 && (
         <div
-          className={`flex-1 min-h-0 grid gap-2.5 ${
-            topSeats.length === 1 ? 'grid-cols-1' : topSeats.length === 2 ? 'grid-cols-2' : 'grid-cols-3'
+          className={`lg:flex-1 lg:min-h-0 grid gap-1.5 sm:gap-2.5 ${
+            topSeats.length === 1
+              ? 'grid-cols-1'
+              : topSeats.length === 2
+                ? 'grid-cols-1 sm:grid-cols-2'
+                : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'
           }`}
         >
           {topSeats.map((p) => renderQuadrant(p, true))}
@@ -997,7 +1030,7 @@ export function QuadTableLayout({
 
       {/* Central Phase / Stack / Combat Clash Hub (Single canonical Pass button stays in TopControlBar) */}
       <div
-        className="rounded-[var(--radius-md)] border px-3 py-1 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        className="rounded-[var(--radius-md)] border px-2 sm:px-3 py-1 flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 shrink-0"
         style={{
           backgroundColor: 'var(--mtg-clash-hub-bg, rgba(17, 20, 27, 0.92))',
           borderColor: 'var(--border-subtle)',
@@ -1450,8 +1483,8 @@ export function QuadTableLayout({
 
       {/* Bottom Quadrants (Creatures facing center clash hub, Lands on bottom outer edge) */}
       <div
-        className={`flex-1 min-h-0 grid gap-2.5 ${
-          bottomSeats.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+        className={`lg:flex-1 lg:min-h-0 grid gap-1.5 sm:gap-2.5 ${
+          bottomSeats.length === 1 ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'
         }`}
       >
         {bottomSeats.map((p) => renderQuadrant(p, false))}

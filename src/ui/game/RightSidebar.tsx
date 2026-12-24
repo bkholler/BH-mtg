@@ -10,10 +10,12 @@ import {
   GripVertical,
   Layers,
   MessageSquare,
+  MoreHorizontal,
   Pin,
   PinOff,
   Send,
   Wrench,
+  X,
 } from 'lucide-react';
 import { getEffectiveKeywords, getEffectivePowerToughness } from '@/engine';
 import { KeywordBadgeStrip } from '@/ui/vfx';
@@ -28,12 +30,17 @@ import {
 } from './helpers';
 import { getActiveCardFaceDisplay, isPermanentPhasedOutDisplay } from './manualPresets';
 
+export type MobileSidebarTab = 'stack' | 'inspector' | 'log';
+
 export interface RightSidebarProps {
   gameState: GameState;
   myPlayerId: string;
   canPassPriority: boolean;
   inspectedCardId: string | null;
   isPinned: boolean;
+  mobileActiveTab?: MobileSidebarTab | null;
+  onChangeMobileTab?: (tab: MobileSidebarTab | null) => void;
+  onOpenCardActions?: (instanceId: string) => void;
   onTogglePin: (instanceId: string | null) => void;
   onInspectHover: (instanceId: string | null) => void;
   onHoverStackItem?: (item: StackItem | null) => void;
@@ -115,6 +122,9 @@ export function RightSidebar({
   canPassPriority,
   inspectedCardId,
   isPinned,
+  mobileActiveTab = null,
+  onChangeMobileTab,
+  onOpenCardActions,
   onTogglePin,
   onInspectHover,
   onHoverStackItem,
@@ -233,20 +243,108 @@ export function RightSidebar({
     setChatInput('');
   };
 
+  const isMobileSheetOpen = mobileActiveTab !== null;
+  const showMobileStack = mobileActiveTab === 'stack';
+  const showMobileInspector = mobileActiveTab === 'inspector';
+  const showMobileLog = mobileActiveTab === 'log';
+
   return (
-    <aside
-      aria-label="Stack, Card Inspector and Game Log"
-      className={`relative w-full mtg-right-sidebar shrink-0 border-l flex flex-col min-h-0 overflow-hidden ${
-        resizingAxis ? 'select-none' : ''
-      }`}
-      style={
-        {
-          '--sidebar-w': `${sizes.sidebarWidth}px`,
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
-        } as React.CSSProperties
-      }
-    >
+    <>
+      {/* Mobile / Tablet Slide-Over Sheet Backdrop (<lg only) */}
+      {isMobileSheetOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/60 backdrop-blur-[2px] lg:hidden"
+          onClick={() => onChangeMobileTab?.(null)}
+          aria-hidden="true"
+        />
+      )}
+
+      <aside
+        aria-label="Stack, Card Inspector and Game Log"
+        className={`${
+          isMobileSheetOpen
+            ? 'fixed inset-x-0 bottom-0 z-50 h-[74dvh] max-h-[84dvh] rounded-t-2xl border-t shadow-2xl sm:inset-y-0 sm:left-auto sm:right-0 sm:h-dvh sm:max-h-none sm:w-[360px] sm:rounded-t-none sm:border-t-0 sm:border-l flex'
+            : 'hidden lg:flex'
+        } lg:relative lg:inset-auto lg:z-auto lg:h-auto lg:max-h-none lg:rounded-none lg:shadow-none lg:border-t-0 lg:border-l w-full mtg-right-sidebar shrink-0 flex-col min-h-0 overflow-hidden ${
+          resizingAxis ? 'select-none' : ''
+        }`}
+        style={
+          {
+            '--sidebar-w': `${sizes.sidebarWidth}px`,
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+          } as React.CSSProperties
+        }
+      >
+        {/* Mobile Sheet Drag Handle & Quick Tab Switcher (<lg when sheet is open) */}
+        {isMobileSheetOpen && (
+          <div
+            className="flex lg:hidden items-center justify-between gap-1.5 px-2.5 py-2 border-b shrink-0"
+            style={{
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-center gap-1 flex-1 min-w-0">
+              {(
+                [
+                  { id: 'stack' as const, label: 'Stack', count: gameState.stack.length },
+                  { id: 'inspector' as const, label: 'Inspector', count: 0 },
+                  { id: 'log' as const, label: 'Log & Chat', count: 0 },
+                ]
+              ).map((tab) => {
+                const active = mobileActiveTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => onChangeMobileTab?.(tab.id)}
+                    className="inline-flex items-center justify-center gap-1 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-[11px] font-semibold flex-1 cursor-pointer whitespace-nowrap"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: 'var(--accent-primary)',
+                            color: '#ffffff',
+                          }
+                        : {
+                            backgroundColor: 'var(--bg-surface)',
+                            color: 'var(--text-secondary)',
+                            border: '1px solid var(--border-subtle)',
+                          }
+                    }
+                  >
+                    <span>{tab.label}</span>
+                    {tab.count > 0 && (
+                      <span
+                        className="rounded-full px-1.5 py-0.2 font-mono text-[10px] font-bold"
+                        style={{
+                          backgroundColor: active ? 'rgba(0,0,0,0.28)' : 'var(--accent-primary)',
+                          color: '#ffffff',
+                        }}
+                      >
+                        {tab.count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => onChangeMobileTab?.(null)}
+              aria-label="Close sidebar panel"
+              className="inline-flex items-center justify-center rounded-[var(--radius-sm)] p-1.5 cursor-pointer shrink-0"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                color: 'var(--text-secondary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
       {/* Draggable Left-Edge Sidebar Width Splitter */}
       <div
         role="separator"
@@ -262,7 +360,13 @@ export function RightSidebar({
 
       {/* 1. LIFO STACK PANEL (Compact 1-line bar when empty; resizable when spells hit the stack) */}
       <div
-        className="border-b flex flex-col shrink-0"
+        className={`border-b flex-col shrink-0 ${
+          isMobileSheetOpen
+            ? showMobileStack
+              ? 'flex mtg-right-sidebar-panel-mobile-fill border-b-0 lg:border-b'
+              : 'hidden lg:flex'
+            : 'flex'
+        }`}
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div
@@ -308,9 +412,17 @@ export function RightSidebar({
           )}
         </div>
 
+        {lifoStack.length === 0 && showMobileStack && (
+          <div className="lg:hidden flex-1 flex items-center justify-center px-4 py-8 text-center text-xs" style={{ color: 'var(--text-muted)' }}>
+            The stack is empty. Cast spells or activate abilities to see them resolve here in LIFO order.
+          </div>
+        )}
+
         {lifoStack.length > 0 && (
         <div
-          className="overflow-y-auto p-2 space-y-1.5"
+          className={`overflow-y-auto p-2 space-y-1.5 ${
+            showMobileStack ? 'mtg-right-sidebar-panel-mobile-fill' : ''
+          }`}
           style={{ height: `${sizes.stackHeight}px` }}
         >
           {lifoStack.map((item, idx) => {
@@ -505,7 +617,7 @@ export function RightSidebar({
           title="Drag up or down to resize Stack panel (double-click to reset)"
           onMouseDown={(e) => startResize('stack', e)}
           onDoubleClick={() => updateSizes((prev) => ({ ...prev, stackHeight: DEFAULT_SIDEBAR_SIZES.stackHeight }))}
-          className="h-2 shrink-0 flex items-center justify-center cursor-row-resize hover:bg-amber-400/20 transition-colors border-b mtg-sidebar-splitter"
+          className="hidden lg:flex h-2 shrink-0 items-center justify-center cursor-row-resize hover:bg-amber-400/20 transition-colors border-b mtg-sidebar-splitter"
         >
           <GripHorizontal className="w-4 h-2.5 opacity-65" style={{ color: 'var(--text-muted)' }} />
         </div>
@@ -513,7 +625,9 @@ export function RightSidebar({
 
       {/* 2. HERO CARD INSPECTOR PANEL (Dominant resizable card zoom & full Oracle text) */}
       <div
-        className="flex-1 min-h-[140px] flex flex-col overflow-hidden"
+        className={`flex-1 min-h-[140px] flex-col overflow-hidden ${
+          isMobileSheetOpen ? (showMobileInspector ? 'flex' : 'hidden lg:flex') : 'flex'
+        }`}
       >
         <div
           className="flex items-center justify-between px-3 py-1.5 border-b shrink-0"
@@ -529,22 +643,40 @@ export function RightSidebar({
             </h2>
           </div>
           {inspectedInstance && (
-            <button
-              type="button"
-              onClick={() => onTogglePin(isPinned ? null : inspectedInstance.instanceId)}
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
-              style={{
-                backgroundColor: isPinned
-                  ? 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))'
-                  : 'var(--bg-surface)',
-                color: isPinned ? 'var(--accent-hover)' : 'var(--text-muted)',
-                border: `1px solid ${isPinned ? 'var(--mtg-accent-border, var(--border-subtle))' : 'var(--border-subtle)'}`,
-              }}
-              title={isPinned ? 'Unpin card' : 'Pin card'}
-            >
-              {isPinned ? <Pin className="w-3 h-3" /> : <PinOff className="w-3 h-3" />}
-              {isPinned ? 'Pinned' : 'Hover'}
-            </button>
+            <div className="flex items-center gap-1">
+              {onOpenCardActions && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCardActions(inspectedInstance.instanceId)}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor: 'rgba(251, 191, 36, 0.14)',
+                    color: 'var(--status-warning)',
+                    border: '1px solid rgba(251, 191, 36, 0.4)',
+                  }}
+                  title="Open Cockatrice card actions menu"
+                >
+                  <MoreHorizontal className="w-3 h-3" />
+                  Actions
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onTogglePin(isPinned ? null : inspectedInstance.instanceId)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+                style={{
+                  backgroundColor: isPinned
+                    ? 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))'
+                    : 'var(--bg-surface)',
+                  color: isPinned ? 'var(--accent-hover)' : 'var(--text-muted)',
+                  border: `1px solid ${isPinned ? 'var(--mtg-accent-border, var(--border-subtle))' : 'var(--border-subtle)'}`,
+                }}
+                title={isPinned ? 'Unpin card' : 'Pin card'}
+              >
+                {isPinned ? <Pin className="w-3 h-3" /> : <PinOff className="w-3 h-3" />}
+                {isPinned ? 'Pinned' : 'Hover'}
+              </button>
+            </div>
           )}
         </div>
 
@@ -699,14 +831,20 @@ export function RightSidebar({
         title="Drag up or down to resize Game Log (double-click to reset)"
         onMouseDown={(e) => startResize('log', e)}
         onDoubleClick={() => updateSizes((prev) => ({ ...prev, logHeight: DEFAULT_SIDEBAR_SIZES.logHeight }))}
-        className="h-2 shrink-0 flex items-center justify-center cursor-row-resize hover:bg-amber-400/20 transition-colors border-y mtg-sidebar-splitter"
+        className="hidden lg:flex h-2 shrink-0 items-center justify-center cursor-row-resize hover:bg-amber-400/20 transition-colors border-y mtg-sidebar-splitter"
       >
         <GripHorizontal className="w-4 h-2.5 opacity-65" style={{ color: 'var(--text-muted)' }} />
       </div>
 
       {/* 3. ULTRA-COMPACT RESIZABLE GAME LOG + TABLE CHAT PANEL */}
       <div
-        className="flex flex-col overflow-hidden shrink-0"
+        className={`flex-col overflow-hidden shrink-0 ${
+          isMobileSheetOpen
+            ? showMobileLog
+              ? 'flex mtg-right-sidebar-panel-mobile-fill'
+              : 'hidden lg:flex'
+            : 'flex'
+        }`}
         style={{ height: `${sizes.logHeight}px` }}
       >
         <div
@@ -724,7 +862,7 @@ export function RightSidebar({
             <button
               type="button"
               onClick={cycleLogHeight}
-              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+              className="hidden lg:inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
               style={{
                 backgroundColor: 'var(--bg-surface)',
                 color: 'var(--text-secondary)',
@@ -844,5 +982,6 @@ export function RightSidebar({
         </form>
       </div>
     </aside>
+    </>
   );
 }
