@@ -328,6 +328,8 @@ export interface ManaSourceInfo {
   colors: ManaColor[];
   amount: number;
   anyColor: boolean;
+  /** True when multi-mana `anyColor` output can be split across different colors ("in any combination of colors", e.g. Selvala). */
+  anyCombination?: boolean;
   requiresGenericInput: number;
   /** Optional colored mana pips required to activate (e.g. Selvala, Heart of the Wilds requires `{G}`). */
   requiresColoredInput?: ManaColor[];
@@ -1160,6 +1162,7 @@ function getPrintedManaSourceInfo(
       colors: ['W', 'U', 'B', 'R', 'G'],
       amount: maxPower,
       anyColor: true,
+      anyCombination: true,
       requiresGenericInput: 0,
       requiresColoredInput: ['G'],
       priority: 43,
@@ -1179,6 +1182,11 @@ function getPrintedManaSourceInfo(
     };
   }
 
+  // Hazel of the Rootbloom: "{T}, Pay 2 life, Tap X untapped tokens: Add X {B} or {G}" — NEVER treat as free {T} mana!
+  if (nameLower === 'hazel of the rootbloom') {
+    return null;
+  }
+
   // Marwyn, the Nurturer & general scaled `{T}: Add <color> equal to <metric>` mana abilities (`v4:mana_scaled:*`)
   const oracleLowerFast = oracle.toLowerCase();
   if (
@@ -1193,7 +1201,8 @@ function getPrintedManaSourceInfo(
     for (const eff of compiled.effects) {
       if (eff.timing !== 'mana_ability') continue;
       if (!eff.activationCost?.tap) continue;
-      if (eff.activationCost.life && eff.activationCost.life > 0) continue; // Special life+token costs like Hazel handled via ACTIVATE_ABILITY
+      if (eff.activationCost.life && eff.activationCost.life > 0) return null; // Special life+token costs like Hazel handled via ACTIVATE_ABILITY (never fall through!)
+      if (eff.id.startsWith('ext_act:') && eff.id.split(':').length >= 3) return null;
       if (!effectBelongsToActiveFace(instance, eff, compiled.effects)) continue;
       const scaledAct = eff.actions.find(
         (a): a is { type: 'scripted_handler'; scriptId: string } =>
@@ -1441,13 +1450,47 @@ function getPrintedManaSourceInfo(
     return !/\{t\}/i.test(costPart) && /^\s*add\s+/i.test(effectPart);
   });
 
+  const isDfcCard =
+    (instance.card.cardFaces?.length ?? 0) >= 2 || instance.card.typeLine.includes('//');
+  const hasUnquotedTapAddLine = oracleLines.some((line) => {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx === -1) return false;
+    if (isGrantedQuotedTapManaLine(line)) return false;
+    const costPart = line.slice(0, colonIdx);
+    const effectPart = line.slice(colonIdx + 1);
+    if (!/\{t\}/i.test(costPart) || !/^\s*add\s+/i.test(effectPart)) return false;
+    if (
+      /\b(?:sacrifice|pay\s+(?:\d+|x)\s+life|tap\s+(?:a|an|one|two|three|four|five|x|\d+)\s+(?:other\s+)?untapped|discard|exile|remove)\b/i.test(
+        costPart
+      )
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const hasTapExtraNonManaCostLine = oracleLines.some((line) => {
+    const colonIdx = line.indexOf(':');
+    if (colonIdx === -1) return false;
+    if (isGrantedQuotedTapManaLine(line)) return false;
+    const costPart = line.slice(0, colonIdx);
+    const effectPart = line.slice(colonIdx + 1);
+    return (
+      /\{t\}/i.test(costPart) &&
+      /\badd\s+/i.test(effectPart) &&
+      /\b(?:sacrifice|pay\s+(?:\d+|x)\s+life|tap\s+(?:a|an|one|two|three|four|five|x|\d+)\s+(?:other\s+)?untapped|discard|exile|remove)\b/i.test(
+        costPart
+      )
+    );
+  });
+
   if (
     instance.card.producedMana &&
     instance.card.producedMana.length > 0 &&
     sacOnlyTapManaLines.length === 0 &&
     !hasQuotedGrantedManaAbility &&
     !hasNonTapCostedManaLine &&
-    (isLandCard || oracle.trim().length === 0) &&
+    !hasTapExtraNonManaCostLine &&
+    (isLandCard || (!isDfcCard && oracle.trim().length === 0) || hasUnquotedTapAddLine) &&
     !nonSacTapManaLines.some((l) => lineCostRequiresExtraMana(l) || /\bactivate\s+only\s+if\b/i.test(l))
   ) {
     const hasNonTapActivatedManaLine = oracleLines.some(
@@ -1456,10 +1499,14 @@ function getPrintedManaSourceInfo(
         /:\s*add\s+/i.test(line) &&
         !/\{t\}[^:]*:\s*add\s+/i.test(line)
     );
-    const hasTriggeredManaLine = oracleLines.some((line) =>
-      /\b(?:when|whenever|at the beginning)\b[^.]*\badd\s+(?:\{[WUBRGC]\}|one|two|three|mana)/i.test(line)
+    const hasTriggeredManaLine = oracleLines.some(
+      (line) =>
+        !line.includes(':') &&
+        /\b(?:when|whenever|at the beginning)\b[^.]*\badd\s+(?:\{[WUBRGC]\}|one|two|three|four|five|an|that\s+much|mana)/i.test(
+          line
+        )
     );
-    if (!hasNonTapActivatedManaLine && !hasTriggeredManaLine) {
+    if (!hasNonTapActivatedManaLine && (!hasTriggeredManaLine || hasUnquotedTapAddLine)) {
       const unique = Array.from(new Set(instance.card.producedMana));
       return {
         instanceId: instance.instanceId,
@@ -1820,8 +1867,59 @@ export function computeAutoTapPlan(
           bundle: s.producesMultiBundle,
           consumedColors: spentColors,
         });
+      } else if (s.anyColor && s.anyCombination && s.amount > 1) {
+        // Multi-mana "in any combination of colors" (e.g. Selvala, Heart of the Wilds): distribute across needed colored pips FIRST!
+        const bundle: ManaColor[] = [];
+        let remAmt = s.amount;
+        for (const c of WUBRG_COLORS) {
+          if (remAmt <= 0) break;
+          const deficit = Math.max(0, cost[c] - workingPool[c]);
+          const take = Math.min(remAmt, deficit);
+          for (let k = 0; k < take; k++) {
+            bundle.push(c);
+            workingPool[c] += 1;
+          }
+          remAmt -= take;
+        }
+        // Check hybrid pips if any remaining mana can satisfy an unmet hybrid pip
+        if (remAmt > 0 && cost.hybrid && cost.hybrid.length > 0) {
+          for (const h of cost.hybrid) {
+            if (remAmt <= 0) break;
+            const hCols = h
+              .toUpperCase()
+              .split('/')
+              .filter((p): p is ManaColor => WUBRG_COLORS.includes(p as ManaColor));
+            if (hCols.length > 0 && hCols.every((hc) => workingPool[hc] <= cost[hc])) {
+              const pick = hCols[0];
+              bundle.push(pick);
+              workingPool[pick] += 1;
+              remAmt -= 1;
+            }
+          }
+        }
+        const fallbackCol = s.baseColors?.[0] ?? s.colors.find((c) => c !== 'C') ?? s.colors[0] ?? 'G';
+        while (remAmt > 0) {
+          bundle.push(fallbackCol);
+          workingPool[fallbackCol] += 1;
+          remAmt -= 1;
+        }
+        taps.push({
+          instanceId: s.instanceId,
+          color: bundle[0],
+          amount: bundle.length,
+          bundle,
+          consumedColors: spentColors,
+        });
       } else {
-        const outColor = s.baseColors?.[0] ?? s.colors[0] ?? 'C';
+        const outColor =
+          (s.anyColor || s.colors.length > 1
+            ? s.colors
+                .filter((c) => cost[c] > workingPool[c])
+                .sort((a, b) => cost[b] - workingPool[b] - (cost[a] - workingPool[a]))[0]
+            : undefined) ??
+          s.baseColors?.[0] ??
+          s.colors[0] ??
+          'C';
         workingPool[outColor] += s.amount;
         taps.push({
           instanceId: s.instanceId,
@@ -1866,15 +1964,51 @@ export function computeAutoTapPlan(
         } else if (s.amount > s.requiresGenericInput && s.colors.length > 0) {
           const spentColors = spendGenericFromPool(workingPool, cost, s.requiresGenericInput);
           if (!spentColors) continue;
-          const outColor = s.baseColors?.[0] ?? s.colors[0] ?? 'C';
           used.add(s.instanceId);
-          workingPool[outColor] += s.amount;
-          taps.push({
-            instanceId: s.instanceId,
-            color: outColor,
-            amount: s.amount,
-            consumedColors: spentColors,
-          });
+          if (s.anyColor && s.anyCombination && s.amount > 1) {
+            const bundle: ManaColor[] = [];
+            let remAmt = s.amount;
+            for (const c of WUBRG_COLORS) {
+              if (remAmt <= 0) break;
+              const deficit = Math.max(0, cost[c] - workingPool[c]);
+              const take = Math.min(remAmt, deficit);
+              for (let k = 0; k < take; k++) {
+                bundle.push(c);
+                workingPool[c] += 1;
+              }
+              remAmt -= take;
+            }
+            const fallbackCol = s.baseColors?.[0] ?? s.colors[0] ?? 'G';
+            while (remAmt > 0) {
+              bundle.push(fallbackCol);
+              workingPool[fallbackCol] += 1;
+              remAmt -= 1;
+            }
+            taps.push({
+              instanceId: s.instanceId,
+              color: bundle[0],
+              amount: bundle.length,
+              bundle,
+              consumedColors: spentColors,
+            });
+          } else {
+            const outColor =
+              (s.anyColor || s.colors.length > 1
+                ? s.colors
+                    .filter((c) => cost[c] > workingPool[c])
+                    .sort((a, b) => cost[b] - workingPool[b] - (cost[a] - workingPool[a]))[0]
+                : undefined) ??
+              s.baseColors?.[0] ??
+              s.colors[0] ??
+              'C';
+            workingPool[outColor] += s.amount;
+            taps.push({
+              instanceId: s.instanceId,
+              color: outColor,
+              amount: s.amount,
+              consumedColors: spentColors,
+            });
+          }
         }
       }
       continue;

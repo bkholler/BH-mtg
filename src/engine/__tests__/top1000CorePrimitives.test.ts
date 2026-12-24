@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { CardData, Deck, GameAction, GameState, ManaColor, StackItem } from '@/types';
-import { getEffectiveKeywords, getEffectivePowerToughness } from '../cardUtils';
+import { computeBotAction } from '../bot';
+import { effectBelongsToActiveFace, getEffectiveKeywords, getEffectivePowerToughness } from '../cardUtils';
 import { compileCard } from '../compiler';
 import {
   evaluateDynamicCostReduction,
@@ -10,10 +11,13 @@ import {
   setPlayerEnergy,
 } from '../dynamicRuntime';
 import { drawCardsForPlayer, fireTriggers } from '../effects';
+import { evaluateContinuousEffects } from '../layers';
 import { getManaSourceInfo } from '../mana';
+import { activateStandardTokenAbility, resolveFight } from '../mechanics';
+import { computeStaticRevealExposure } from '../privacy';
 import { applyAction, createGame, getLegalActions } from '../reducer';
 import { getExtendedSpellCostReduction } from '../runtimeHandlers';
-import { moveCardToZone, runStateBasedActions } from '../sba';
+import { isLegalAuraHost, moveCardToZone, recordTurnLifeChange, runStateBasedActions } from '../sba';
 import { advanceToStep, keepAllHands } from './testHelpers';
 
 // ============================================================================
@@ -644,20 +648,28 @@ describe('Pillar 2 — Cost-Reduction De-Duplication, Self-Exclusion, First-Spel
     expect(totalCostReduction(state, 'p1', azoriusSpell)).toBe(2);
     moveCardToZone(state, gaaId, 'graveyard');
 
-    // 4. Ral, Monsoon Mage (front face): Instant/Sorcery = -1 (NEVER -2!); back face = 0!
+    // 4. Ral, Monsoon Mage (front face): Instant/Sorcery = -1 (NEVER -2!); real Ral, Leyline Prodigy back face ("+1: Until your next turn, instant and sorcery spells you cast cost {1} less to cast.") = 0 statically!
     const ral = makeCard({
       name: 'Ral, Monsoon Mage // Ral, Leyline Prodigy',
       manaCost: '{1}{R}',
       cmc: 2,
       typeLine: 'Legendary Creature — Human Wizard // Legendary Planeswalker — Ral',
-      oracleText: 'Instant and sorcery spells you cast cost {1} less to cast.\n//\n+1: Draw a card.',
+      oracleText:
+        'Instant and sorcery spells you cast cost {1} less to cast.\n//\n+1: Until your next turn, instant and sorcery spells you cast cost {1} less to cast.\n−2: Ral, Leyline Prodigy deals 2 damage divided as you choose among one or two targets.',
       colors: ['R'],
       power: '1',
       toughness: '3',
       layout: 'transform',
       cardFaces: [
         { name: 'Ral, Monsoon Mage', typeLine: 'Legendary Creature — Human Wizard', oracleText: 'Instant and sorcery spells you cast cost {1} less to cast.', colors: ['R'], power: '1', toughness: '3' },
-        { name: 'Ral, Leyline Prodigy', typeLine: 'Legendary Planeswalker — Ral', oracleText: '+1: Draw a card.', colors: ['U', 'R'], loyalty: '2' },
+        {
+          name: 'Ral, Leyline Prodigy',
+          typeLine: 'Legendary Planeswalker — Ral',
+          oracleText:
+            '+1: Until your next turn, instant and sorcery spells you cast cost {1} less to cast.\n−2: Ral, Leyline Prodigy deals 2 damage divided as you choose among one or two targets.',
+          colors: ['U', 'R'],
+          loyalty: '2',
+        },
       ],
     });
     const ralId = addCardToZone(state, 'p1', ral, 'battlefield', { activeFaceIndex: 0 });
@@ -2108,18 +2120,885 @@ describe('Pillar 6 — Reanimate Normalization, optional_do, Aura Auto-Attach, K
     expect(sVeh.cards[dragonId].counters['+1/+1']).toBe(1);
     expect(sVeh.cards[bearOnlyId].counters['+1/+1']).toBeUndefined();
 
-    // 4. Static allowlist slugs & cost_reduce_first return true (NOT downgraded to manual!)
-    const staticSlugs = [
-      'v4:static:ability:self_cost_reduction',
+    // 4. Static allowlist honesty: backed slugs return true, unbacked slugs fail closed (false)!
+    const backedStaticSlugs = [
       'v4:static:ability:partner_father_son',
       'v4:static:ability:partner_friends_forever',
       'v4:static:ability:partner_survivors',
       'v4:static:ability:look_top_of_library',
-      'v4:static:ability:mana_spend_restriction',
       'v4:static:cost_reduce_first:dragon:2',
     ];
-    for (const slug of staticSlugs) {
+    for (const slug of backedStaticSlugs) {
       expect(executeDynamicScriptedHandler(sVeh, slug, crewItem, [], cb), slug).toBe(true);
     }
+    const unbackedStaticSlugs = [
+      'v4:static:ability:self_cost_reduction',
+      'v4:static:ability:mana_spend_restriction',
+    ];
+    for (const slug of unbackedStaticSlugs) {
+      expect(executeDynamicScriptedHandler(sVeh, slug, crewItem, [], cb), slug).toBe(false);
+    }
+  });
+});
+
+// ============================================================================
+// Round 1 Adversarial Hardening Regressions (Parts A, B, C + Addendum)
+// ============================================================================
+
+describe('Round 1 Adversarial Hardening Regressions (Parts A, B, C + Addendum)', () => {
+  it('Part A: gates producedMana fallback on DFC non-lands, extra-cost tap lines, Hazel, and triggered mana', () => {
+    const state = createMainPhaseGame();
+
+    // Witch Enchanter front face (Creature // Land MDFC with producedMana ['W']) must NOT tap for mana!
+    const witchId = addCardToZone(
+      state,
+      'p1',
+      makeCard({
+        name: 'Witch Enchanter // Witch-Blessed Meadow',
+        manaCost: '{3}{W}',
+        cmc: 4,
+        typeLine: 'Creature — Human Warlock // Land',
+        oracleText: 'When Witch Enchanter enters, destroy target artifact or enchantment an opponent controls.\n//\n{T}: Add {W}.',
+        colors: ['W'],
+        power: '2',
+        toughness: '2',
+        producedMana: ['W'],
+        layout: 'modal_dfc',
+        cardFaces: [
+          {
+            name: 'Witch Enchanter',
+            manaCost: '{3}{W}',
+            typeLine: 'Creature — Human Warlock',
+            oracleText: 'When Witch Enchanter enters, destroy target artifact or enchantment an opponent controls.',
+            colors: ['W'],
+            power: '2',
+            toughness: '2',
+          },
+          {
+            name: 'Witch-Blessed Meadow',
+            typeLine: 'Land',
+            oracleText: '{T}: Add {W}.',
+            colors: [],
+          },
+        ],
+      }),
+      'battlefield',
+      { activeFaceIndex: 0 }
+    );
+    state.cards[witchId].summoningSick = false;
+    expect(getManaSourceInfo(state, state.cards[witchId], 'p1')).toBeNull();
+    // Back face (Land) DOES produce {W}!
+    state.cards[witchId].activeFaceIndex = 1;
+    expect(getManaSourceInfo(state, state.cards[witchId], 'p1')?.colors).toContain('W');
+
+    // The Prismatic Bridge (Esika back face) must NOT inherit Esika's {T}: Add any color!
+    const bridgeId = addCardToZone(
+      state,
+      'p1',
+      makeCard({
+        name: 'Esika, God of the Tree // The Prismatic Bridge',
+        typeLine: 'Legendary Creature — God // Legendary Enchantment',
+        oracleText: '{T}: Add one mana of any color.\n//\nAt the beginning of your upkeep, reveal cards from the top of your library until you reveal a creature or planeswalker card.',
+        producedMana: ['W', 'U', 'B', 'R', 'G'],
+        layout: 'modal_dfc',
+        cardFaces: [
+          { name: 'Esika, God of the Tree', typeLine: 'Legendary Creature — God', oracleText: '{T}: Add one mana of any color.', power: '1', toughness: '4' },
+          {
+            name: 'The Prismatic Bridge',
+            typeLine: 'Legendary Enchantment',
+            oracleText: 'At the beginning of your upkeep, reveal cards from the top of your library until you reveal a creature or planeswalker card.',
+          },
+        ],
+      }),
+      'battlefield',
+      { activeFaceIndex: 1 }
+    );
+    expect(getManaSourceInfo(state, state.cards[bridgeId], 'p1')).toBeNull();
+
+    // Hazel of the Rootbloom & triggered mana sources (Birgi, Neheb, Black Market, Braid of Fire) must return null!
+    const nonTapSources = [
+      makeCard({
+        name: 'Hazel of the Rootbloom',
+        typeLine: 'Legendary Creature — Squirrel Druid',
+        oracleText: '{T}, Pay 2 life, Tap X untapped tokens you control: Add X mana of any one color.',
+        producedMana: ['W', 'U', 'B', 'R', 'G'],
+        power: '3',
+        toughness: '5',
+      }),
+      makeCard({
+        name: 'Birgi, God of Storytelling',
+        typeLine: 'Legendary Creature — God',
+        oracleText: 'Whenever you cast a spell, add {R}.',
+        producedMana: ['R'],
+        power: '3',
+        toughness: '3',
+      }),
+      makeCard({
+        name: 'Neheb, the Eternal',
+        typeLine: 'Legendary Creature — Zombie Minotaur Warrior',
+        oracleText: 'At the beginning of your postcombat main phase, add {R} for each 1 life your opponents have lost this turn.',
+        producedMana: ['R'],
+        power: '4',
+        toughness: '6',
+      }),
+      makeCard({
+        name: 'Black Market',
+        typeLine: 'Enchantment',
+        oracleText: 'At the beginning of your precombat main phase, add {B} for each charge counter on Black Market.',
+        producedMana: ['B'],
+      }),
+      makeCard({
+        name: 'Braid of Fire',
+        typeLine: 'Enchantment',
+        oracleText: 'Cumulative upkeep—Add {R}.',
+        producedMana: ['R'],
+      }),
+    ];
+    for (const c of nonTapSources) {
+      const id = addCardToZone(state, 'p1', c, 'battlefield');
+      state.cards[id].summoningSick = false;
+      expect(getManaSourceInfo(state, state.cards[id], 'p1'), c.name).toBeNull();
+    }
+  });
+
+  it('Part A: enforces Oketra/Rhonas Monument colors, Urza Lord Protector, Goblin Anarchomancer, Acolyte Background check, Hamza +1/+1 only, and 48-char DFC prefix matching', () => {
+    const state = createMainPhaseGame();
+    const whiteBear = addCardToZone(state, 'p1', makeCard({ name: 'White Bear', manaCost: '{1}{W}', cmc: 2, typeLine: 'Creature — Bear', colors: ['W'], power: '2', toughness: '2' }), 'hand');
+    const blueBear = addCardToZone(state, 'p1', makeCard({ name: 'Blue Bear', manaCost: '{1}{U}', cmc: 2, typeLine: 'Creature — Bear', colors: ['U'], power: '2', toughness: '2' }), 'hand');
+    const greenBear = addCardToZone(state, 'p1', makeCard({ name: 'Green Bear', manaCost: '{1}{G}', cmc: 2, typeLine: 'Creature — Bear', colors: ['G'], power: '2', toughness: '2' }), 'hand');
+    const redInst = addCardToZone(state, 'p1', makeCard({ name: 'Red Bolt', manaCost: '{2}{R}', cmc: 3, typeLine: 'Instant', colors: ['R'] }), 'hand');
+    const artSpell = addCardToZone(state, 'p1', makeCard({ name: 'Hedron Archive', manaCost: '{4}', cmc: 4, typeLine: 'Artifact', colors: [] }), 'hand');
+
+    // 1. Oketra's Monument reduces White creatures by 1 and Blue creatures by 0!
+    const oketraId = addCardToZone(
+      state,
+      'p1',
+      makeCard({ name: "Oketra's Monument", typeLine: 'Legendary Artifact', oracleText: 'White creature spells you cast cost {1} less to cast.' }),
+      'battlefield'
+    );
+    expect(totalCostReduction(state, 'p1', whiteBear)).toBe(1);
+    expect(totalCostReduction(state, 'p1', blueBear)).toBe(0);
+    moveCardToZone(state, oketraId, 'graveyard');
+
+    // 2. Urza, Lord Protector does NOT collapse to 0!
+    const urzaLPId = addCardToZone(
+      state,
+      'p1',
+      makeCard({
+        name: 'Urza, Lord Protector',
+        typeLine: 'Legendary Creature — Human Artificer',
+        oracleText: 'Artifact, instant, and sorcery spells you cast cost {1} less to cast.',
+        colors: ['W', 'U'],
+        power: '2',
+        toughness: '4',
+      }),
+      'battlefield'
+    );
+    expect(totalCostReduction(state, 'p1', artSpell)).toBe(1);
+    expect(totalCostReduction(state, 'p1', redInst)).toBe(1);
+    moveCardToZone(state, urzaLPId, 'graveyard');
+
+    // 3. Goblin Anarchomancer does NOT collapse to 0!
+    const anarchId = addCardToZone(
+      state,
+      'p1',
+      makeCard({
+        name: 'Goblin Anarchomancer',
+        typeLine: 'Creature — Goblin Shaman',
+        oracleText: "Each spell you cast that's red or green costs {1} less to cast.",
+        colors: ['R', 'G'],
+        power: '2',
+        toughness: '2',
+      }),
+      'battlefield'
+    );
+    expect(totalCostReduction(state, 'p1', redInst)).toBe(1);
+    expect(totalCostReduction(state, 'p1', greenBear)).toBe(1);
+    expect(totalCostReduction(state, 'p1', blueBear)).toBe(0);
+    moveCardToZone(state, anarchId, 'graveyard');
+
+    // 4. Flat {2} color reducer reduces by exactly 2 (never 0 or 4!)
+    const bigGreenId = addCardToZone(
+      state,
+      'p1',
+      makeCard({ name: 'Emerald Archon', typeLine: 'Enchantment', oracleText: 'Green spells you cast cost {2} less to cast.' }),
+      'battlefield'
+    );
+    expect(totalCostReduction(state, 'p1', greenBear)).toBe(2);
+    moveCardToZone(state, bigGreenId, 'graveyard');
+
+    // 5. Acolyte of Bahamut Background enchantment (even with isCommander: true) does NOT count itself or stolen opponent commander!
+    const sBg = createMainPhaseGame();
+    addCardToZone(
+      sBg,
+      'p1',
+      makeCard({
+        name: 'Acolyte of Bahamut',
+        typeLine: 'Legendary Enchantment — Background',
+        oracleText: 'Commander creatures you own have "The first Dragon spell you cast each turn costs {2} less to cast."',
+        colors: ['G'],
+        isBackground: true,
+      }),
+      'battlefield',
+      { isCommander: true }
+    );
+    const dragonId = addCardToZone(sBg, 'p1', makeCard({ name: 'Shivan Dragon', manaCost: '{4}{R}{R}', cmc: 6, typeLine: 'Creature — Dragon', colors: ['R'], power: '5', toughness: '5' }), 'hand');
+    // Background alone -> 0!
+    expect(totalCostReduction(sBg, 'p1', dragonId)).toBe(0);
+    // Stolen opponent commander -> still 0!
+    const stolenCmdId = addCardToZone(sBg, 'p2', makeCard({ name: 'Opp Commander', typeLine: 'Legendary Creature — Knight', power: '3', toughness: '3' }), 'battlefield', { isCommander: true });
+    sBg.cards[stolenCmdId].controllerId = 'p1';
+    expect(totalCostReduction(sBg, 'p1', dragonId)).toBe(0);
+    // Own creature commander -> 2!
+    addCardToZone(sBg, 'p1', makeCard({ name: 'Own Commander', typeLine: 'Legendary Creature — Ranger', power: '3', toughness: '3' }), 'battlefield', { isCommander: true });
+    expect(totalCostReduction(sBg, 'p1', dragonId)).toBe(2);
+
+    // 6. Hamza ignores stun/-1/-1/oil counters and counts ONLY +1/+1 counters!
+    const sHamza = createMainPhaseGame();
+    addCardToZone(
+      sHamza,
+      'p1',
+      makeCard({
+        name: 'Hamza, Guardian of Arashin',
+        typeLine: 'Legendary Creature — Elephant Warrior',
+        oracleText: 'Creature spells you cast cost {1} less to cast for each creature you control with a +1/+1 counter on it.',
+        colors: ['G', 'W'],
+        power: '5',
+        toughness: '5',
+      }),
+      'battlefield'
+    );
+    const stunnedId = addCardToZone(sHamza, 'p1', BEAR, 'battlefield', { counters: { stun: 2, oil: 1 } });
+    const handCrea = addCardToZone(sHamza, 'p1', BEAR, 'hand');
+    expect(totalCostReduction(sHamza, 'p1', handCrea)).toBe(0);
+    sHamza.cards[stunnedId].counters['+1/+1'] = 1;
+    expect(totalCostReduction(sHamza, 'p1', handCrea)).toBe(1);
+
+    // 7. effectBelongsToActiveFace avoids 48-char prefix collision AND keeps single shared effect active on BOTH faces!
+    const prefixDfc = makeCard({
+      name: 'Sygg Front // Sygg Back',
+      typeLine: 'Legendary Creature — Merfolk // Legendary Creature — Merfolk',
+      layout: 'transform',
+      cardFaces: [
+        {
+          name: 'Sygg Front',
+          typeLine: 'Legendary Creature — Merfolk',
+          oracleText:
+            'Whenever a creature you control deals combat damage to an opponent, draw a card.\nVigilance',
+        },
+        {
+          name: 'Sygg Back',
+          typeLine: 'Legendary Creature — Merfolk',
+          oracleText:
+            'Whenever a creature you control deals combat damage to an opponent, create a Treasure token.\nVigilance',
+        },
+      ],
+    });
+    const instFront = { ...state.cards[whiteBear], card: prefixDfc, activeFaceIndex: 0 };
+    const instBack = { ...state.cards[whiteBear], card: prefixDfc, activeFaceIndex: 1 };
+    const effFront = {
+      id: 'e_front',
+      timing: 'triggered' as const,
+      trigger: 'deals_combat_damage_to_player' as const,
+      actions: [],
+      description: 'Whenever a creature you control deals combat damage to an opponent, draw a card.',
+      tier: 'compiled' as const,
+    };
+    const effBack = {
+      id: 'e_back',
+      timing: 'triggered' as const,
+      trigger: 'deals_combat_damage_to_player' as const,
+      actions: [],
+      description: 'Whenever a creature you control deals combat damage to an opponent, create a Treasure token.',
+      tier: 'compiled' as const,
+    };
+    const effShared = {
+      id: 'e_shared',
+      timing: 'static' as const,
+      actions: [],
+      description: 'Vigilance',
+      tier: 'compiled' as const,
+    };
+    expect(effectBelongsToActiveFace(instFront, effFront, [effFront, effBack, effShared])).toBe(true);
+    expect(effectBelongsToActiveFace(instBack, effFront, [effFront, effBack, effShared])).toBe(false);
+    expect(effectBelongsToActiveFace(instBack, effBack, [effFront, effBack, effShared])).toBe(true);
+    expect(effectBelongsToActiveFace(instFront, effBack, [effFront, effBack, effShared])).toBe(false);
+    // Single shared effect printed on BOTH faces stays active on BOTH faces!
+    expect(effectBelongsToActiveFace(instFront, effShared, [effShared])).toBe(true);
+    expect(effectBelongsToActiveFace(instBack, effShared, [effShared])).toBe(true);
+  });
+
+  it('Part A: Selvala auto-tap distributes multi-color combination for {3}{U}{U} and {3}{G}{G}, and Doubling Season doubles back-face transformed loyalty', () => {
+    // 1. Selvala auto-tap for {3}{U}{U} with ONLY Forest + Selvala + 5/5 creature!
+    let sBlue = createMainPhaseGame();
+    addCardToZone(sBlue, 'p1', makeLand('Forest', 'G'), 'battlefield');
+    const selvalaId = addCardToZone(
+      sBlue,
+      'p1',
+      makeCard({
+        name: 'Selvala, Heart of the Wilds',
+        typeLine: 'Legendary Creature — Elf Scout',
+        oracleText: '{G}, {T}: Add X mana in any combination of colors, where X is the greatest power among creatures you control.',
+        colors: ['G'],
+        power: '2',
+        toughness: '3',
+      }),
+      'battlefield'
+    );
+    sBlue.cards[selvalaId].summoningSick = false;
+    addCardToZone(sBlue, 'p1', makeCard({ name: 'Big Beast', typeLine: 'Creature — Beast', power: '5', toughness: '5' }), 'battlefield');
+    const blueSpellId = addCardToZone(sBlue, 'p1', makeCard({ name: 'Air Elemental', manaCost: '{3}{U}{U}', cmc: 5, typeLine: 'Creature — Elemental', colors: ['U'], power: '4', toughness: '4' }), 'hand');
+    sBlue = mustApply(sBlue, { type: 'CAST_SPELL', playerId: 'p1', instanceId: blueSpellId });
+    expect(sBlue.stack.some((si) => si.sourceInstanceId === blueSpellId)).toBe(true);
+
+    // 2. Selvala auto-tap for {3}{G}{G} with ONLY Forest + Selvala + 5/5 creature!
+    let sGreen = createMainPhaseGame();
+    addCardToZone(sGreen, 'p1', makeLand('Forest', 'G'), 'battlefield');
+    const selId2 = addCardToZone(
+      sGreen,
+      'p1',
+      makeCard({
+        name: 'Selvala, Heart of the Wilds',
+        typeLine: 'Legendary Creature — Elf Scout',
+        oracleText: '{G}, {T}: Add X mana in any combination of colors, where X is the greatest power among creatures you control.',
+        colors: ['G'],
+        power: '2',
+        toughness: '3',
+      }),
+      'battlefield'
+    );
+    sGreen.cards[selId2].summoningSick = false;
+    addCardToZone(sGreen, 'p1', makeCard({ name: 'Big Beast', typeLine: 'Creature — Beast', power: '5', toughness: '5' }), 'battlefield');
+    const greenSpellId = addCardToZone(sGreen, 'p1', makeCard({ name: 'Thragtusk', manaCost: '{3}{G}{G}', cmc: 5, typeLine: 'Creature — Beast', colors: ['G'], power: '5', toughness: '3' }), 'hand');
+    sGreen = mustApply(sGreen, { type: 'CAST_SPELL', playerId: 'p1', instanceId: greenSpellId });
+    expect(sGreen.stack.some((si) => si.sourceInstanceId === greenSpellId)).toBe(true);
+
+    // 3. Doubling Season doubles back-face starting loyalty on v4:transform_self (even when loyalty comes from lookup table!)
+    const sDs = createMainPhaseGame();
+    addCardToZone(
+      sDs,
+      'p1',
+      makeCard({
+        name: 'Doubling Season',
+        typeLine: 'Enchantment',
+        oracleText: 'If an effect would put one or more counters on a permanent you control, it puts twice that many of those counters on that permanent instead.',
+        colors: ['G'],
+      }),
+      'battlefield'
+    );
+    const liliId = addCardToZone(
+      sDs,
+      'p1',
+      makeCard({
+        name: 'Liliana, Heretical Healer // Liliana, Defiant Necromancer',
+        typeLine: 'Legendary Creature — Human Cleric // Legendary Planeswalker — Liliana',
+        layout: 'transform',
+        cardFaces: [
+          { name: 'Liliana, Heretical Healer', typeLine: 'Legendary Creature — Human Cleric', oracleText: 'Lifelink', power: '2', toughness: '3' },
+          { name: 'Liliana, Defiant Necromancer', typeLine: 'Legendary Planeswalker — Liliana', oracleText: '+2: Each player discards a card.', loyalty: '3' },
+        ],
+      }),
+      'battlefield',
+      { activeFaceIndex: 0 }
+    );
+    const cb = { drawCards: drawCardsForPlayer, fireTrigger: fireTriggers };
+    executeDynamicScriptedHandler(
+      sDs,
+      'v4:transform_self',
+      {
+        id: 'stk_tf_ds',
+        kind: 'triggered_ability',
+        sourceInstanceId: liliId,
+        controllerId: 'p1',
+        cardName: 'Liliana, Heretical Healer',
+        targets: [],
+        automationTier: 'scripted',
+        createdAtTurn: sDs.turnNumber,
+      },
+      [],
+      cb
+    );
+    expect(sDs.cards[liliId].activeFaceIndex).toBe(1);
+    expect(sDs.cards[liliId].counters['loyalty']).toBe(6);
+  });
+
+  it('Part B + Addendum: pre-move & simultaneous SBA LKI, clean lastKnownInfo lifecycle, {Q} sickness, Ghave vs Ozolith, sac_token, Changeling non-creature exclusion, Ramos once-per-turn, and manaColorChoice validation', () => {
+    // 1. Pre-move LKI + simultaneous SBA death: Vampire Lord (+1/+1) + Elenda (1/1) both take lethal damage simultaneously -> Elenda creates 2 Vampires, and `notes` stays clean!
+    const sLki = createMainPhaseGame();
+    addCardToZone(
+      sLki,
+      'p1',
+      makeCard({
+        name: 'Glorious Anthem',
+        typeLine: 'Enchantment',
+        oracleText: 'Creatures you control get +1/+1.',
+        colors: ['W'],
+      }),
+      'battlefield'
+    );
+    const elendaId = addCardToZone(
+      sLki,
+      'p1',
+      makeCard({
+        name: 'Elenda, the Dusk Rose',
+        typeLine: 'Legendary Creature — Vampire Knight',
+        oracleText: 'When Elenda, the Dusk Rose dies, create X 1/1 white Vampire creature tokens with lifelink, where X is Elenda\'s power.',
+        colors: ['W', 'B'],
+        power: '1',
+        toughness: '1',
+      }),
+      'battlefield',
+      { counters: { '+1/+1': 3 } } // 1 base + 3 counters + 1 Anthem = 5 power!
+    );
+    sLki.cards[elendaId].damageMarked = 10;
+    runStateBasedActions(sLki, [], (deadId, deadCtrl) =>
+      fireTriggers(sLki, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, [])
+    );
+    // Dedicated internal `lastKnownInfo` captured 5 (including Anthem!), and `notes` has NO `lki_` pollution!
+    expect(sLki.cards[elendaId].lastKnownInfo?.power).toBe(5);
+    expect(sLki.cards[elendaId].notes ?? '').not.toContain('lki_');
+    const resolvedFirst = resolveEntireStack(sLki);
+    const vampsAfterFirst = resolvedFirst.zones.battlefield.filter((id) => resolvedFirst.cards[id]?.card.name === 'Vampire').length;
+    expect(vampsAfterFirst).toBe(5);
+
+    // Reanimate Elenda (remove Anthem first) -> enters at 1/1 -> `lastKnownInfo` MUST clear -> dies at 1 -> creates ONLY 1 Vampire (never stale 5)!
+    for (const id of [...resolvedFirst.zones.battlefield]) {
+      if (resolvedFirst.cards[id]?.card.name === 'Glorious Anthem' || resolvedFirst.cards[id]?.card.name === 'Vampire') {
+        moveCardToZone(resolvedFirst, id, 'exile');
+      }
+    }
+    moveCardToZone(resolvedFirst, elendaId, 'battlefield', { toOwnerId: 'p1' });
+    expect(resolvedFirst.cards[elendaId].lastKnownInfo).toBeUndefined();
+    resolvedFirst.cards[elendaId].damageMarked = 1;
+    runStateBasedActions(resolvedFirst, [], (deadId, deadCtrl) =>
+      fireTriggers(resolvedFirst, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, [])
+    );
+    expect(resolvedFirst.cards[elendaId].lastKnownInfo?.power).toBe(1);
+    const resolvedSecond = resolveEntireStack(resolvedFirst);
+    const vampsAfterSecond = resolvedSecond.zones.battlefield.filter((id) => resolvedSecond.cards[id]?.card.name === 'Vampire').length;
+    expect(vampsAfterSecond).toBe(1);
+
+    // 2. {Q} (untap) enforces CR 302.6 summoning sickness!
+    const sUntap = createMainPhaseGame();
+    const piliId = addCardToZone(
+      sUntap,
+      'p1',
+      makeCard({
+        name: 'Pili-Pala',
+        typeLine: 'Artifact Creature — Scarecrow',
+        oracleText: '{2}, {Q}: Add one mana of any color.',
+        power: '1',
+        toughness: '1',
+      }),
+      'battlefield'
+    );
+    sUntap.cards[piliId].tapped = true;
+    sUntap.cards[piliId].summoningSick = true;
+    addMana(sUntap, 'p1', { C: 2 });
+    const sickUntapRes = applyAction(sUntap, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: piliId });
+    expect(sickUntapRes.ok).toBe(false);
+
+    // 3. Ghave removes +1/+1 counter from ANOTHER creature when Ghave has 0 counters, and NEVER from The Ozolith artifact!
+    let sGhave = createMainPhaseGame();
+    const ghaveId = addCardToZone(
+      sGhave,
+      'p1',
+      makeCard({
+        name: 'Ghave, Guru of Spores',
+        typeLine: 'Legendary Creature — Fungus Shaman',
+        oracleText: '{1}, Remove a +1/+1 counter from a creature you control: Create a 1/1 green Saproling creature token.',
+        colors: ['W', 'B', 'G'],
+        power: '0',
+        toughness: '0',
+      }),
+      'battlefield'
+    );
+    const ozolithId = addCardToZone(
+      sGhave,
+      'p1',
+      makeCard({ name: 'The Ozolith', typeLine: 'Legendary Artifact', oracleText: '' }),
+      'battlefield',
+      { counters: { '+1/+1': 3 } }
+    );
+    addMana(sGhave, 'p1', { C: 2 });
+    const ghaveCompiled = compileCard(sGhave.cards[ghaveId].card);
+    const ghaveRemEff = ghaveCompiled.effects.find((e) => e.id.includes('rem_'))!;
+    // With ONLY The Ozolith holding counters (no creature has +1/+1 counters), Ghave CANNOT activate!
+    expect(applyAction(sGhave, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: ghaveId, effectId: ghaveRemEff.id }).ok).toBe(false);
+    expect(sGhave.cards[ozolithId].counters['+1/+1']).toBe(3);
+    // Add another creature with a +1/+1 counter -> Ghave (still at 0 counters!) CAN activate and removes from that creature!
+    const allyId = addCardToZone(sGhave, 'p1', BEAR, 'battlefield', { counters: { '+1/+1': 1 } });
+    sGhave = mustApply(sGhave, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: ghaveId, effectId: ghaveRemEff.id });
+    expect(sGhave.cards[allyId].counters['+1/+1']).toBeUndefined();
+
+    // 4. `sac_*_token` rejects non-token Bears AND accepts real tokens, AND Changeling never matches Food/Clue!
+    const sTokSac = createMainPhaseGame();
+    const sacOutlet = addCardToZone(
+      sTokSac,
+      'p1',
+      makeCard({
+        name: 'Token Sac Outlet',
+        typeLine: 'Artifact',
+        oracleText: 'Sacrifice a creature token: Draw a card.\nSacrifice a Food: Gain 3 life.',
+      }),
+      'battlefield'
+    );
+    addCardToZone(sTokSac, 'p1', makeCard({ name: 'Changeling Outcast', typeLine: 'Creature — Shapeshifter', keywords: ['Changeling'], power: '1', toughness: '1' }), 'battlefield');
+    const outCompiled = compileCard(sTokSac.cards[sacOutlet].card);
+    const sacCreaTokEff = outCompiled.effects.find((e) => e.description.toLowerCase().includes('creature token'))!;
+    const sacFoodEff = outCompiled.effects.find((e) => e.description.toLowerCase().includes('food'))!;
+    // Non-token Changeling is NEITHER a creature token NOR a Food!
+    expect(applyAction(sTokSac, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: sacOutlet, effectId: sacCreaTokEff.id }).ok).toBe(false);
+    expect(applyAction(sTokSac, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: sacOutlet, effectId: sacFoodEff.id }).ok).toBe(false);
+    // Adding a real Goblin creature token makes `sac_a_creature_token` succeed!
+    addCardToZone(sTokSac, 'p1', makeCard({ name: 'Goblin', typeLine: 'Token Creature — Goblin', power: '1', toughness: '1' }), 'battlefield', { isToken: true });
+    expect(applyAction(sTokSac, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: sacOutlet, effectId: sacCreaTokEff.id }).ok).toBe(true);
+
+    // 5. Ramos once-per-turn blocks 2nd activation in the same turn, AND Kykar `v4:mana_add:R:1` ignores forged `manaColorChoice: 'U'`!
+    let sManaAct = createMainPhaseGame();
+    const ramosId = addCardToZone(
+      sManaAct,
+      'p1',
+      makeCard({
+        name: 'Ramos, Dragon Engine',
+        typeLine: 'Legendary Artifact Creature — Dragon',
+        oracleText: 'Remove five +1/+1 counters from Ramos, Dragon Engine: Add {W}{W}{U}{U}{B}{B}{R}{R}{G}{G}. Activate only once each turn.',
+        power: '4',
+        toughness: '4',
+      }),
+      'battlefield',
+      { counters: { '+1/+1': 10 } }
+    );
+    sManaAct = mustApply(sManaAct, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: ramosId });
+    expect(sManaAct.cards[ramosId].counters['+1/+1']).toBe(5);
+    // 2nd activation same turn MUST be rejected!
+    expect(applyAction(sManaAct, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: ramosId }).ok).toBe(false);
+
+    const kykarId = addCardToZone(
+      sManaAct,
+      'p1',
+      makeCard({
+        name: 'Kykar, Wind\'s Fury',
+        typeLine: 'Legendary Creature — Bird Wizard',
+        oracleText: 'Sacrifice a Spirit: Add {R}.',
+        colors: ['U', 'R', 'W'],
+        power: '3',
+        toughness: '3',
+      }),
+      'battlefield'
+    );
+    addCardToZone(sManaAct, 'p1', makeCard({ name: 'Spirit', typeLine: 'Token Creature — Spirit', power: '1', toughness: '1' }), 'battlefield', { isToken: true });
+    const uBefore = sManaAct.players[0].manaPool.U;
+    const rBefore = sManaAct.players[0].manaPool.R;
+    // Attempt to forge `manaColorChoice: 'U'` on a strictly `{R}` ability -> MUST add {R}, NEVER {U}!
+    sManaAct = mustApply(sManaAct, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: kykarId, manaColorChoice: 'U' });
+    expect(sManaAct.players[0].manaPool.U).toBe(uBefore);
+    expect(sManaAct.players[0].manaPool.R).toBe(rBefore + 1);
+  });
+
+  it('Part B + Addendum: Erebos blocks gain_life triggers (Food + Fight Lifelink), Ajani other-Cat self-dies, Volo Changeling, Y\'shtola lifeLost gate, and bot activation restriction check', () => {
+    // 1. Erebos prevents Food token & Fight Lifelink life gain AND prevents Vito from triggering!
+    const sErebos = createMainPhaseGame();
+    addCardToZone(
+      sErebos,
+      'p2',
+      makeCard({
+        name: 'Erebos, God of the Dead',
+        typeLine: 'Legendary Enchantment Creature — God',
+        oracleText: "Indestructible\nYour opponents can't gain life.",
+        keywords: ['Indestructible'],
+        power: '5',
+        toughness: '7',
+      }),
+      'battlefield'
+    );
+    addCardToZone(
+      sErebos,
+      'p1',
+      makeCard({ name: 'Vito, Thorn of the Dusk Rose', typeLine: 'Legendary Creature — Vampire Cleric', oracleText: 'Whenever you gain life, target opponent loses that much life.', power: '1', toughness: '3' }),
+      'battlefield'
+    );
+    const foodId = addCardToZone(sErebos, 'p1', makeCard({ name: 'Food', typeLine: 'Token Artifact — Food' }), 'battlefield', { isToken: true });
+    addMana(sErebos, 'p1', { C: 2 });
+    const foodRes = activateStandardTokenAbility(sErebos, 'p1', foodId);
+    expect(foodRes.ok).toBe(true);
+    expect(foodRes.lifeGained).toBe(0);
+    expect(sErebos.stack.length).toBe(0);
+
+    const fighterA = addCardToZone(sErebos, 'p1', makeCard({ name: 'Lifelink Lion', typeLine: 'Creature — Cat', keywords: ['Lifelink'], power: '3', toughness: '3' }), 'battlefield');
+    const fighterB = addCardToZone(sErebos, 'p2', makeCard({ name: 'Big Bear', typeLine: 'Creature — Bear', power: '2', toughness: '4' }), 'battlefield');
+    const p1LifeBefore = sErebos.players[0].life;
+    resolveFight(sErebos, fighterA, fighterB);
+    expect(sErebos.players[0].life).toBe(p1LifeBefore);
+    expect(sErebos.stack.some((si) => si.cardName === 'Vito, Thorn of the Dusk Rose')).toBe(false);
+
+    // 2. Ajani, Nacatl Pariah ("Whenever one or more other Cats you control die") must NOT trigger when Ajani itself dies!
+    const sAjani = createMainPhaseGame();
+    const ajaniId = addCardToZone(
+      sAjani,
+      'p1',
+      makeCard({
+        name: 'Ajani, Nacatl Pariah // Ajani, Nacatl Avenger',
+        typeLine: 'Legendary Creature — Cat Warrior // Legendary Planeswalker — Ajani',
+        oracleText: 'Whenever one or more other Cats you control die, exile Ajani, Nacatl Pariah, then return him to the battlefield transformed under his owner\'s control.',
+        power: '1',
+        toughness: '2',
+        layout: 'transform',
+        cardFaces: [
+          {
+            name: 'Ajani, Nacatl Pariah',
+            typeLine: 'Legendary Creature — Cat Warrior',
+            oracleText: 'Whenever one or more other Cats you control die, exile Ajani, Nacatl Pariah, then return him to the battlefield transformed under his owner\'s control.',
+            power: '1',
+            toughness: '2',
+          },
+          { name: 'Ajani, Nacatl Avenger', typeLine: 'Legendary Planeswalker — Ajani', oracleText: '+2: Put a +1/+1 counter on each Cat you control.', loyalty: '3' },
+        ],
+      }),
+      'battlefield',
+      { activeFaceIndex: 0 }
+    );
+    moveCardToZone(sAjani, ajaniId, 'graveyard', {
+      onDied: (deadId, deadCtrl) => fireTriggers(sAjani, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, []),
+    });
+    expect(sAjani.stack.some((si) => si.sourceInstanceId === ajaniId)).toBe(false);
+
+    // 3. Volo rejects Changeling spell when controller has ANY creature in BF or GY!
+    const sVolo = createMainPhaseGame();
+    addCardToZone(
+      sVolo,
+      'p1',
+      makeCard({ name: 'Volo, Guide to Monsters', typeLine: 'Legendary Creature — Human Wizard', oracleText: "Whenever you cast a creature spell that doesn't share a creature type with a creature you control or a creature card in your graveyard, copy that spell.", power: '3', toughness: '2' }),
+      'battlefield'
+    );
+    const chSpellId = addCardToZone(
+      sVolo,
+      'p1',
+      makeCard({ name: 'Universal Automaton', manaCost: '{1}', cmc: 1, typeLine: 'Artifact Creature — Shapeshifter', keywords: ['Changeling'], power: '1', toughness: '1' }),
+      'hand'
+    );
+    fireTriggers(sVolo, 'cast_spell', { actorPlayerId: 'p1', spellCard: sVolo.cards[chSpellId] }, []);
+    expect(sVolo.stack.some((si) => si.cardName === 'Volo, Guide to Monsters')).toBe(false);
+
+    // 4. Y'shtola, Night's Blessed end-step draw triggers ONLY when a player lost >= 4 life this turn!
+    const sYsh = createMainPhaseGame();
+    addCardToZone(
+      sYsh,
+      'p1',
+      makeCard({
+        name: "Y'shtola, Night's Blessed",
+        typeLine: 'Legendary Creature — Cat Warlock',
+        oracleText: 'At the beginning of each end step, if a player lost 4 or more life this turn, you draw a card.',
+        power: '2',
+        toughness: '4',
+      }),
+      'battlefield'
+    );
+    fireTriggers(sYsh, 'end_step', { actorPlayerId: 'p1' }, []);
+    expect(sYsh.stack.some((si) => si.cardName === "Y'shtola, Night's Blessed")).toBe(false);
+    recordTurnLifeChange(sYsh, 'p2', -4);
+    fireTriggers(sYsh, 'end_step', { actorPlayerId: 'p1' }, []);
+    expect(sYsh.stack.some((si) => si.cardName === "Y'shtola, Night's Blessed")).toBe(true);
+
+    // 5. Bot respects checkActivationRestrictions (never activates sorcery-only ability on opponent's turn!)
+    const sBot = createMainPhaseGame();
+    sBot.players[0].isBot = true;
+    sBot.players[0].botDifficulty = 'competitive';
+    sBot.activePlayerIndex = 1;
+    sBot.priorityPlayerIndex = 0;
+    sBot.phase = 'ending';
+    sBot.step = 'end_step';
+    addCardToZone(
+      sBot,
+      'p1',
+      makeCard({
+        name: 'Sorcery Token Engine',
+        typeLine: 'Artifact',
+        oracleText: '{T}: Create a 1/1 white Soldier creature token. Activate only as a sorcery.',
+      }),
+      'battlefield'
+    );
+    const botAct = computeBotAction(sBot, 'p1');
+    expect(botAct?.type).not.toBe('ACTIVATE_ABILITY');
+  });
+
+  it('Part C: reanimate opp-GY/power<=1/missing-X/another_, Breya -4/-4 targeting opp, v4:mana_add:UR:2, CR 702.16c Protection, CR 303.4g zero-host, Light-Paws strict host, Layer 4 crewed Vehicle, and privacy.ts look_top_of_library', () => {
+    const cb = { drawCards: drawCardsForPlayer, fireTrigger: fireTriggers };
+
+    // 1. Opponent-only reanimate (`reanimate:opponent:creature:untapped`) MUST NOT reanimate from own graveyard!
+    const sRean = createMainPhaseGame();
+    const ownGyCrea = addCardToZone(sRean, 'p1', makeCard({ name: 'Own GY Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'graveyard');
+    const oppGyCrea = addCardToZone(sRean, 'p2', makeCard({ name: 'Opp GY Spirit', typeLine: 'Creature — Spirit', power: '1', toughness: '1' }), 'graveyard');
+    const dummyItem: StackItem = {
+      id: 'stk_c_test',
+      kind: 'spell',
+      sourceInstanceId: ownGyCrea,
+      controllerId: 'p1',
+      cardName: 'Test Spell',
+      targets: [],
+      automationTier: 'scripted',
+      createdAtTurn: sRean.turnNumber,
+    };
+    executeDynamicScriptedHandler(sRean, 'reanimate:opponent:creature:untapped', dummyItem, [], cb);
+    expect(sRean.cards[ownGyCrea].zone).toBe('graveyard');
+    expect(sRean.cards[oppGyCrea].zone).toBe('battlefield');
+
+    // Shirei generic `power_1_or_less` ignores 2/2 Bear and returns 1/1 Spirit!
+    const ownSmall = addCardToZone(sRean, 'p1', makeCard({ name: 'Small Spirit', typeLine: 'Creature — Spirit', power: '1', toughness: '1' }), 'graveyard');
+    executeDynamicScriptedHandler(sRean, 'v4:reanimate:own_creature_with_power_1_or_less:any:untapped:battlefield', dummyItem, [], cb);
+    expect(sRean.cards[ownGyCrea].zone).toBe('graveyard');
+    expect(sRean.cards[ownSmall].zone).toBe('battlefield');
+
+    // Missing `xValue` on `mana_value_x_or_less` / `lesser_mana_value` fails closed (returns NOTHING)!
+    executeDynamicScriptedHandler(sRean, 'v4:reanimate:own_creature_with_mana_value_x_or_less:x:untapped:battlefield', dummyItem, [], cb);
+    expect(sRean.cards[ownGyCrea].zone).toBe('graveyard');
+
+    // `another_` excludes `sourceInstanceId` (Myr Retriever)!
+    const myrId = addCardToZone(sRean, 'p1', makeCard({ name: 'Myr Retriever', typeLine: 'Artifact Creature — Myr', power: '1', toughness: '1' }), 'graveyard');
+    executeDynamicScriptedHandler(
+      sRean,
+      'v4:reanimate:another_target_artifact_card:any:untapped:hand',
+      { ...dummyItem, sourceInstanceId: myrId, cardName: 'Myr Retriever' },
+      [],
+      cb
+    );
+    expect(sRean.cards[myrId].zone).toBe('graveyard');
+
+    // 2. Breya `-4/-4` (`v4:grant_eot:target_creature:none:-4/-4`) targets opponent creature, NOT own Breya!
+    const sBreya = createMainPhaseGame();
+    const breyaId = addCardToZone(sBreya, 'p1', makeCard({ name: 'Breya, Etherium Shaper', typeLine: 'Legendary Artifact Creature — Human', power: '4', toughness: '4' }), 'battlefield');
+    const oppCreaId = addCardToZone(sBreya, 'p2', makeCard({ name: 'Enemy Giant', typeLine: 'Creature — Giant', power: '5', toughness: '5' }), 'battlefield');
+    executeDynamicScriptedHandler(
+      sBreya,
+      'v4:grant_eot:target_creature:none:-4/-4',
+      { ...dummyItem, sourceInstanceId: breyaId, cardName: 'Breya, Etherium Shaper' },
+      [],
+      cb
+    );
+    expect(sBreya.cards[breyaId].tempPowerMod).toBe(0);
+    expect(sBreya.cards[oppCreaId].tempPowerMod).toBe(-4);
+
+    // 3. `v4:mana_add:UR:2` adds {U}{R} (NOT {U}{U}!), and hybrid optional cost `{W/B}{W/B}` (`pay_w_b_w_b`) pays 2 mana (not 4!)
+    const sMana = createMainPhaseGame();
+    executeDynamicScriptedHandler(sMana, 'v4:mana_add:UR:2', dummyItem, [], cb);
+    expect(sMana.players[0].manaPool.U).toBe(1);
+    expect(sMana.players[0].manaPool.R).toBe(1);
+
+    addMana(sMana, 'p1', { W: 2 });
+    const handBeforeOpt = sMana.zones.hands.p1.length;
+    executeDynamicScriptedHandler(
+      sMana,
+      'optional_do:pay_w_b_w_b->draw',
+      { ...dummyItem, abilityText: 'You may pay {W/B}{W/B}. If you do, draw a card.' },
+      [],
+      cb
+    );
+    expect(sMana.players[0].manaPool.W).toBe(0);
+    expect(sMana.zones.hands.p1.length).toBe(handBeforeOpt + 1);
+
+    // 4. CR 702.16c Protection blocks Aura attachment AND SBA 704.5m detaches illegal Aura!
+    const sAura = createMainPhaseGame();
+    const proWhiteId = addCardToZone(
+      sAura,
+      'p1',
+      makeCard({ name: 'Black Knight', typeLine: 'Creature — Human Knight', keywords: ['Protection from white'], colors: ['B'], power: '2', toughness: '2' }),
+      'battlefield'
+    );
+    const whiteAuraId = addCardToZone(
+      sAura,
+      'p1',
+      makeCard({ name: 'Ethereal Armor', typeLine: 'Enchantment — Aura', oracleText: 'Enchant creature\nEnchanted creature gets +1/+1.', colors: ['W'] }),
+      'battlefield',
+      { attachedTo: proWhiteId }
+    );
+    expect(isLegalAuraHost(sAura.cards[whiteAuraId], sAura.cards[proWhiteId], null, sAura.turnNumber)).toBe(false);
+    runStateBasedActions(sAura, []);
+    expect(sAura.cards[whiteAuraId].zone).toBe('graveyard');
+
+    // 5. CR 303.4g Zero-Host: tutoring an Aura when NO legal host exists leaves it in library with ZERO ETB triggers!
+    const sZeroHost = createMainPhaseGame();
+    addCardToZone(
+      sZeroHost,
+      'p1',
+      makeCard({ name: 'Enchantress Presence', typeLine: 'Enchantment', oracleText: 'Whenever an enchantment enters under your control, draw a card.' }),
+      'battlefield'
+    );
+    const auraInLib = addCardToZone(
+      sZeroHost,
+      'p1',
+      makeCard({ name: 'Rancor', typeLine: 'Enchantment — Aura', oracleText: 'Enchant creature\nEnchanted creature gets +2/+0.', colors: ['G'] }),
+      'library'
+    );
+    executeDynamicScriptedHandler(sZeroHost, 'v4:tutor:aura:battlefield:untapped:1', dummyItem, [], cb);
+    expect(sZeroHost.cards[auraInLib].zone).toBe('library');
+    expect(sZeroHost.stack.length).toBe(0);
+
+    // 6. Light-Paws strictHostId: if Light-Paws has Protection from White, tutored White Aura MUST NOT fall through to another Bear!
+    const sLP = createMainPhaseGame();
+    const lpId = addCardToZone(
+      sLP,
+      'p1',
+      makeCard({ name: "Light-Paws, Emperor's Voice", typeLine: 'Legendary Creature — Fox Advisor', keywords: ['Protection from white'], colors: ['W'], power: '2', toughness: '2' }),
+      'battlefield'
+    );
+    addCardToZone(sLP, 'p1', BEAR, 'battlefield');
+    const lpWhiteAura = addCardToZone(
+      sLP,
+      'p1',
+      makeCard({ name: 'All That Glitters', typeLine: 'Enchantment — Aura', oracleText: 'Enchant creature', colors: ['W'] }),
+      'library'
+    );
+    executeDynamicScriptedHandler(
+      sLP,
+      'v4:tutor:aura:battlefield:untapped:1',
+      {
+        ...dummyItem,
+        sourceInstanceId: lpId,
+        cardName: "Light-Paws, Emperor's Voice",
+        abilityText: "Search your library for an Aura card and put it onto the battlefield attached to Light-Paws.",
+      },
+      [],
+      cb
+    );
+    expect(sLP.cards[lpWhiteAura].zone).toBe('library');
+
+    // 7. Layer 4 Crewed Vehicle receives Humility (1/1 + abilitiesRemoved) and Layer 7c creature anthems!
+    const sLayerVeh = createMainPhaseGame();
+    addCardToZone(
+      sLayerVeh,
+      'p1',
+      makeCard({ name: 'Humility', typeLine: 'Enchantment', oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.', colors: ['W'] }),
+      'battlefield'
+    );
+    const copterId = addCardToZone(
+      sLayerVeh,
+      'p1',
+      makeCard({ name: "Smuggler's Copter", typeLine: 'Artifact — Vehicle', oracleText: 'Flying\nCrew 1', power: '3', toughness: '3', keywords: ['Flying'] }),
+      'battlefield'
+    );
+    addCardToZone(sLayerVeh, 'p1', BEAR, 'battlefield');
+    executeDynamicScriptedHandler(sLayerVeh, 'crew_vehicle:1', { ...dummyItem, sourceInstanceId: copterId }, [], cb);
+    const layerChars = evaluateContinuousEffects(sLayerVeh, { battlefieldOnly: true });
+    expect(layerChars[copterId].isCreature).toBe(true);
+    expect(layerChars[copterId].power).toBe(1);
+    expect(layerChars[copterId].toughness).toBe(1);
+    expect(layerChars[copterId].abilitiesRemoved).toBe(true);
+
+    // 8. `v4:static:ability:look_top_of_library` has real live backing in `privacy.ts:computeStaticRevealExposure`!
+    const sPriv = createMainPhaseGame();
+    addCardToZone(
+      sPriv,
+      'p1',
+      makeCard({
+        name: 'Future Spyglass',
+        typeLine: 'Artifact',
+        oracleText: 'You may look at the top card of your library any time.',
+      }),
+      'battlefield'
+    );
+    const topLibId = sPriv.zones.libraries.p1[0];
+    const exposure = computeStaticRevealExposure(sPriv);
+    expect(exposure.privateLibraryByPlayer.get('p1')?.has(topLibId)).toBe(true);
+    expect(exposure.publicTopLibraryCardIds.has(topLibId)).toBe(false);
   });
 });

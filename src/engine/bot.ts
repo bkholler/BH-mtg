@@ -12,6 +12,7 @@ import type {
   TargetRef,
 } from '@/types';
 import {
+  effectBelongsToActiveFace,
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasActiveLayerEffects,
@@ -54,6 +55,7 @@ import {
 } from './planeswalkers';
 import {
   applyAction,
+  checkActivationRestrictions,
   computeEffectiveSpellCost,
   getLegalActions,
   getLegalModalModeIndices,
@@ -1278,11 +1280,16 @@ function canBotPayActivatedEffect(
   sortedManaSources?: readonly ManaSourceInfo[]
 ): boolean {
   if (eff.timing !== 'activated') return false;
+  if (!effectBelongsToActiveFace(perm, eff)) return false;
   if (eff.id.startsWith('ext_act:')) {
     const parts = eff.id.split(':');
     if (parts.length >= 3 && parts[1].length > 0) return false;
   }
   if (eff.id.startsWith('ext_loyalty:')) return false;
+
+  const isActive = state.players[state.activePlayerIndex]?.id === bot.id;
+  const isMainPhase = state.phase === 'precombat_main' || state.phase === 'postcombat_main';
+  if (checkActivationRestrictions(state, perm, eff, isActive, isMainPhase)) return false;
 
   if (eff.activationCost?.tap) {
     if (perm.tapped) return false;

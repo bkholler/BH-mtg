@@ -42,6 +42,9 @@ export function serializeActionForEmbeddedExpr(a: CompiledEffectAction): string 
     case 'draw':
       return 'draw';
     case 'add_mana': {
+      if (!a.anyColor && a.colors.length > 1 && a.amount === a.colors.length) {
+        return `v4:mana_add:${a.colors.join('')}`;
+      }
       const col = a.anyColor ? 'any' : a.colors.join('') || 'C';
       return `v4:mana_add:${col}:${a.amount}`;
     }

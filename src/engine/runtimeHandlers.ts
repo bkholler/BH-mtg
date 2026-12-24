@@ -362,6 +362,78 @@ function countMetric(
   return Math.max(0, xValue ?? 1);
 }
 
+export interface ExtHandledFlatCostClause {
+  filter:
+    | 'instant_sorcery'
+    | 'artifact'
+    | 'enchantment'
+    | 'noncreature'
+    | 'creature'
+    | 'historic'
+    | 'W'
+    | 'U'
+    | 'B'
+    | 'R'
+    | 'G';
+  amount: number;
+}
+
+/**
+ * Single source of truth for flat static cost-reduction clauses handled natively by
+ * `getExtendedSpellCostReduction` in `runtimeHandlers.ts` (shared with `dynamicRuntime.ts`
+ * so `skipIfExtOnBf` NEVER double-counts AND NEVER collapses unhandled clauses to 0!).
+ */
+export function parseExtHandledFlatCostClauses(activeOracleText: string): ExtHandledFlatCostClause[] {
+  const flatLines = (activeOracleText ?? '')
+    .toLowerCase()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(
+      (line) =>
+        line.includes('less') &&
+        !line.includes(':') &&
+        !/^(?:[+−–-]?(?:\d+|x)\s*:|when\b|whenever\b|at\s+the\s+beginning\b|until\b)/i.test(line) &&
+        !/\bfor\s+each\b|\bthe\s+first\b|\bother\s+(?:[a-z]+\s+)?spells?\s+you\s+cast\b|\bthis\s+spell\s+costs\b|\baffinity\s+for\b/i.test(
+          line
+        )
+    );
+
+  const clauses: ExtHandledFlatCostClause[] = [];
+  for (const line of flatLines) {
+    let m: RegExpMatchArray | null;
+    if ((m = line.match(/^instant\s+and\s+sorcery\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+      clauses.push({ filter: 'instant_sorcery', amount: parseInt(m[1], 10) || 1 });
+    } else if ((m = line.match(/^artifact\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+      clauses.push({ filter: 'artifact', amount: parseInt(m[1], 10) || 1 });
+    } else if ((m = line.match(/^enchantment\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+      clauses.push({ filter: 'enchantment', amount: parseInt(m[1], 10) || 1 });
+    } else if ((m = line.match(/^noncreature\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+      clauses.push({ filter: 'noncreature', amount: parseInt(m[1], 10) || 1 });
+    } else if ((m = line.match(/^creature\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+      clauses.push({ filter: 'creature', amount: parseInt(m[1], 10) || 1 });
+    } else if ((m = line.match(/^historic\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+      clauses.push({ filter: 'historic', amount: parseInt(m[1], 10) || 1 });
+    } else {
+      if ((m = line.match(/^white\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+        clauses.push({ filter: 'W', amount: parseInt(m[1], 10) || 1 });
+      }
+      if ((m = line.match(/^blue\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+        clauses.push({ filter: 'U', amount: parseInt(m[1], 10) || 1 });
+      }
+      if ((m = line.match(/^black\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+        clauses.push({ filter: 'B', amount: parseInt(m[1], 10) || 1 });
+      }
+      if ((m = line.match(/^red\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+        clauses.push({ filter: 'R', amount: parseInt(m[1], 10) || 1 });
+      }
+      if ((m = line.match(/^green\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\b/i))) {
+        clauses.push({ filter: 'G', amount: parseInt(m[1], 10) || 1 });
+      }
+    }
+  }
+  return clauses;
+}
+
 /**
  * Evaluate static cost reductions & self cost reductions for casting `cardInst`
  * (Blasphemous Act, Goblin Electromancer, Baral, Medallions, Foundry Inspector,
@@ -536,81 +608,73 @@ export function getExtendedSpellCostReduction(
       continue;
     }
 
-    // Never mis-match scaling ("...for each..."), first-spell-each-turn ("The first ..."), or self-excluding ("other ... spells") clauses as flat reducers!
-    const pOracleFlat = pOracle
-      .split(/\r?\n/)
-      .filter((line) => !/\bfor\s+each\b|\bthe\s+first\b|\bother\s+(?:[a-z]+\s+)?spells?\s+you\s+cast\b/.test(line))
-      .join('\n');
-
-    if (
-      (pName === 'goblin electromancer' ||
-        pName === 'baral, chief of compliance' ||
-        pName === 'primal amulet' ||
-        pName === 'wadler' ||
-        /\binstant and sorcery spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat)) &&
-      (isInstant(cardInst.card) || isSorcery(cardInst.card))
-    ) {
-      const m = pOracleFlat.match(/\binstant and sorcery spells you cast cost \{(\d+)\} less\b/i);
-      reduction += m ? parseInt(m[1], 10) : 1;
-    } else if (
-      (pName === 'foundry inspector' ||
-        pName === 'etherium sculptor' ||
-        pName === "jhoira's familiar" ||
-        pName === 'enthusiastic mechanaut' ||
-        /\bartifact spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat)) &&
-      isArtifact(cardInst.card)
-    ) {
-      const m = pOracleFlat.match(/\bartifact spells you cast cost \{(\d+)\} less\b/i);
-      reduction += m ? parseInt(m[1], 10) : 1;
-    } else if (
-      /\benchantment spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat) &&
-      isEnchantment(cardInst.card)
-    ) {
-      const m = pOracleFlat.match(/\benchantment spells you cast cost \{(\d+)\} less\b/i);
-      reduction += m ? parseInt(m[1], 10) : 1;
-    } else if (
-      /\bnoncreature spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat) &&
-      !isCreature(cardInst.card)
-    ) {
-      const m = pOracleFlat.match(/\bnoncreature spells you cast cost \{(\d+)\} less\b/i);
-      reduction += m ? parseInt(m[1], 10) : 1;
-    } else if (
-      (pName === "herald's horn" ||
-        pName === "urza's incubator" ||
-        pName === 'goreclaw, terror of qal sisma' ||
-        /\bcreature spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat)) &&
-      isCreature(cardInst.card)
-    ) {
-      if (pName === "urza's incubator") reduction += 2;
-      else if (pName === 'goreclaw, terror of qal sisma') {
-        const basePow = parseInt(cardInst.card.power ?? '0', 10) || 0;
-        if (basePow >= 4) reduction += 2;
+    // Evaluate exact line-anchored static flat clauses via shared helper (prevents Ral back-face "+1: Until..."
+    // and Oketra's/Rhonas's Monument "White/Green creature spells..." false matches!)
+    const flatClauses = parseExtHandledFlatCostClauses(pOracle);
+    if (flatClauses.length > 0) {
+      for (const cl of flatClauses) {
+        if (cl.filter === 'instant_sorcery' && (isInstant(cardInst.card) || isSorcery(cardInst.card))) {
+          reduction += cl.amount;
+        } else if (cl.filter === 'artifact' && isArtifact(cardInst.card)) {
+          reduction += cl.amount;
+        } else if (cl.filter === 'enchantment' && isEnchantment(cardInst.card)) {
+          reduction += cl.amount;
+        } else if (cl.filter === 'noncreature' && !isCreature(cardInst.card)) {
+          reduction += cl.amount;
+        } else if (cl.filter === 'creature' && isCreature(cardInst.card)) {
+          reduction += cl.amount;
+        } else if (
+          cl.filter === 'historic' &&
+          (isArtifact(cardInst.card) || isLegendary(cardInst.card) || typeLower.includes('saga'))
+        ) {
+          reduction += cl.amount;
+        } else if (
+          (cl.filter === 'W' || cl.filter === 'U' || cl.filter === 'B' || cl.filter === 'R' || cl.filter === 'G') &&
+          colors.includes(cl.filter)
+        ) {
+          reduction += cl.amount;
+        }
+      }
+    } else if (isNamedExtReducer) {
+      // Fallback for named staple reducers even when instantiated with minimal/empty oracleText in tests
+      if (
+        (pName === 'goblin electromancer' ||
+          pName === 'baral, chief of compliance' ||
+          pName === 'primal amulet' ||
+          pName === 'wadler') &&
+        (isInstant(cardInst.card) || isSorcery(cardInst.card))
+      ) {
+        reduction += 1;
+      } else if (
+        (pName === 'foundry inspector' ||
+          pName === 'etherium sculptor' ||
+          pName === "jhoira's familiar" ||
+          pName === 'enthusiastic mechanaut') &&
+        isArtifact(cardInst.card)
+      ) {
+        reduction += 1;
+      } else if (
+        (pName === "herald's horn" || pName === "urza's incubator" || pName === 'goreclaw, terror of qal sisma') &&
+        isCreature(cardInst.card)
+      ) {
+        if (pName === "urza's incubator") reduction += 2;
+        else if (pName === 'goreclaw, terror of qal sisma') {
+          const basePow = parseInt(cardInst.card.power ?? '0', 10) || 0;
+          if (basePow >= 4) reduction += 2;
+        } else {
+          reduction += 1;
+        }
+      } else if (
+        pName === 'historic' &&
+        (isArtifact(cardInst.card) || isLegendary(cardInst.card) || typeLower.includes('saga'))
+      ) {
+        reduction += 1;
       } else {
-        const m = pOracleFlat.match(/\bcreature spells you cast cost \{(\d+)\} less\b/i);
-        reduction += m ? parseInt(m[1], 10) : 1;
-      }
-    } else if (
-      (pName === 'historic' || /\bhistoric spells you cast cost \{(\d+)\} less\b/i.test(pOracleFlat)) &&
-      (isArtifact(cardInst.card) || isLegendary(cardInst.card) || typeLower.includes('saga'))
-    ) {
-      const m = pOracleFlat.match(/\bhistoric spells you cast cost \{(\d+)\} less\b/i);
-      reduction += m ? parseInt(m[1], 10) : 1;
-    } else {
-      // Independent color checks so multi-color reducers (e.g. unscripted White + Blue reducers) apply each color cleanly!
-      if ((pName === 'emerald medallion' || /\bgreen spells you cast cost \{1\} less\b/i.test(pOracleFlat)) && colors.includes('G')) {
-        reduction += 1;
-      }
-      if ((pName === 'jet medallion' || /\bblack spells you cast cost \{1\} less\b/i.test(pOracleFlat)) && colors.includes('B')) {
-        reduction += 1;
-      }
-      if ((pName === 'pearl medallion' || /\bwhite spells you cast cost \{1\} less\b/i.test(pOracleFlat)) && colors.includes('W')) {
-        reduction += 1;
-      }
-      if ((pName === 'ruby medallion' || /\bred spells you cast cost \{1\} less\b/i.test(pOracleFlat)) && colors.includes('R')) {
-        reduction += 1;
-      }
-      if ((pName === 'sapphire medallion' || /\bblue spells you cast cost \{1\} less\b/i.test(pOracleFlat)) && colors.includes('U')) {
-        reduction += 1;
+        if (pName === 'emerald medallion' && colors.includes('G')) reduction += 1;
+        if (pName === 'jet medallion' && colors.includes('B')) reduction += 1;
+        if (pName === 'pearl medallion' && colors.includes('W')) reduction += 1;
+        if (pName === 'ruby medallion' && colors.includes('R')) reduction += 1;
+        if (pName === 'sapphire medallion' && colors.includes('U')) reduction += 1;
       }
     }
   }

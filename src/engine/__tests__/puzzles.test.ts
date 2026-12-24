@@ -671,14 +671,7 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
       expect(result.error).toBeUndefined();
       expect(result.ok).toBe(true);
       expect(result.outcome).toBe('solved');
-      // hard-06 (Vito + Exquisite Blood): now that `gain_life` propagates real `xValue` (3 life gained
-      // from Lightning Bolt -> Vito drains 3 per loop instead of the old buggy 1), the lethal loop
-      // finishes in 15 exact CR-accurate steps rather than the 23 steps written before the Vito fix.
-      if (puzzle.id === 'hard-06') {
-        expect(result.stepsExecuted).toBe(15);
-      } else {
-        expect(result.stepsExecuted).toBe(puzzle.solution.length);
-      }
+      expect(result.stepsExecuted).toBe(puzzle.solution.length);
       expect(result.finalState.status).toBe('finished');
       expect(result.finalState.winnerId).toBe(puzzle.player.id);
       expect(result.finalState.turnNumber).toBe(puzzle.turnNumber ?? 5);

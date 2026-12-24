@@ -306,22 +306,42 @@ export function effectBelongsToActiveFace(
     const o1 = norm(oraclePair[1]);
     const dNorm = norm(desc);
     if (dNorm.length >= 8) {
+      // 3a. Check line-anchored ability match FIRST so a front-face static line ("Instant and sorcery spells you cast cost {1} less to cast.")
+      // NEVER falsely matches an embedded back-face loyalty clause ("+1: Until your next turn, instant and sorcery spells you cast cost {1} less to cast.")!
+      const lines0 = oraclePair[0].split(/\r?\n/).map(norm).filter(Boolean);
+      const lines1 = oraclePair[1].split(/\r?\n/).map(norm).filter(Boolean);
+      const line0 = lines0.some((l) => l === dNorm || l.startsWith(dNorm));
+      const line1 = lines1.some((l) => l === dNorm || l.startsWith(dNorm));
+      if (line0 && !line1) return activeIdx === 0;
+      if (line1 && !line0) return activeIdx === 1;
+
+      // 3b. Check exact full-string match next to avoid 48-char prefix collisions between faces (e.g. Sygg / Ashling / Brigid)!
+      const exact0 = o0.includes(dNorm);
+      const exact1 = o1.includes(dNorm);
+      if (exact0 && !exact1) return activeIdx === 0;
+      if (exact1 && !exact0) return activeIdx === 1;
+      if (exact0 && exact1) {
+        if (allEffects) {
+          const sameDescIndices = allEffects
+            .map((e, idx) => (norm(e.description ?? '') === dNorm && e.timing === eff.timing ? idx : -1))
+            .filter((idx) => idx !== -1);
+          // If only 1 compiled effect carries this shared text (printed on both faces), keep it active on BOTH faces!
+          if (sameDescIndices.length <= 1) return true;
+          const myIdx = allEffects.findIndex((e) => e.id === eff.id);
+          // Identical ability compiled twice (e.g. Tovolar draw trigger): 1st -> face 0, 2nd -> face 1
+          if (myIdx !== -1 && myIdx !== sameDescIndices[0]) {
+            return activeIdx === 1;
+          }
+          return activeIdx === 0;
+        }
+        return true;
+      }
+      // 3c. Fall back to 48-char prefix probe ONLY when neither face matched the full description string
       const probe = dNorm.length > 48 ? dNorm.slice(0, 48) : dNorm;
-      const in0 = o0.includes(dNorm) || o0.includes(probe);
-      const in1 = o1.includes(dNorm) || o1.includes(probe);
+      const in0 = o0.includes(probe);
+      const in1 = o1.includes(probe);
       if (in0 && !in1) return activeIdx === 0;
       if (in1 && !in0) return activeIdx === 1;
-      if (in0 && in1 && allEffects) {
-        // Identical ability printed on both faces (e.g. Tovolar draw trigger): 1st -> face 0, 2nd -> face 1
-        const myIdx = allEffects.findIndex((e) => e.id === eff.id);
-        const firstSameIdx = allEffects.findIndex(
-          (e) => norm(e.description ?? '') === dNorm && e.timing === eff.timing
-        );
-        if (myIdx !== -1 && firstSameIdx !== -1 && myIdx !== firstSameIdx) {
-          return activeIdx === 1;
-        }
-        return activeIdx === 0;
-      }
     }
     // Check unique mana cost signature (e.g. "{X}{R}{G}:", "{3}{B}:", "{4}{U}{B}{R}:")
     const costMatch = desc.match(/^(\{[^}]+\}(?:\{[^}]+\})*(?:,\s*\{T\})?)\s*:/i);
@@ -428,10 +448,7 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
   ) {
     return true;
   }
-  if (instance.activeFaceIndex !== undefined && instance.card.cardFaces?.[instance.activeFaceIndex]) {
-    return instance.card.cardFaces[instance.activeFaceIndex].typeLine.toLowerCase().includes('creature');
-  }
-  return isCreature(instance.card) || isCrewedVehicle(instance, turnNumber);
+  return getActiveFaceTypeLine(instance).toLowerCase().includes('creature') || isCrewedVehicle(instance, turnNumber);
 }
 
 export function isInstant(card: CardData): boolean {
