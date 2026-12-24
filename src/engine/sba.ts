@@ -262,6 +262,7 @@ export function moveCardToZone(
     removeInternalTag(card, 'evoke_pending');
     removeInternalTag(card, 'flashback_cast');
     removeInternalTag(card, 'unblockable_eot');
+    removeInternalTag(card, 'dealt_first_strike_damage');
     removeInternalTag(card, 'just_detached_from');
 
     // Detach any attachments pointing to this permanent (preserve LKI tag for "equipped/enchanted creature dies" triggers!)
@@ -513,6 +514,20 @@ export function eliminatePlayer(
     }
   }
   state.stack = keptStack;
+
+  // Remove any active combat attackers targeting the eliminated player (CR 800.4a)
+  const removedAtkIds = new Set(
+    state.combat.attackers
+      .filter((a) => a.defendingPlayerId === player.id)
+      .map((a) => a.attackerId)
+  );
+  if (removedAtkIds.size > 0) {
+    state.combat.attackers = state.combat.attackers.filter((a) => a.defendingPlayerId !== player.id);
+    state.combat.blockers = state.combat.blockers.filter((b) => !removedAtkIds.has(b.blockingAttackerId));
+    if (state.combat.attackers.length === 0) {
+      state.combat.active = false;
+    }
+  }
 
   // CR 800.4a: Clean up battlefield permanents owned or controlled by eliminated player
   const bfSnapshot = [...state.zones.battlefield];

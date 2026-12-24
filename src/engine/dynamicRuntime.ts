@@ -2174,6 +2174,11 @@ const KNOWN_COMBAT_AND_STATIC_KEYWORDS = [
   'vigilance',
   'defender',
   'unblockable',
+  'fear',
+  'intimidate',
+  'skulk',
+  'shadow',
+  'horsemanship',
   'forestwalk',
   'islandwalk',
   'swampwalk',
@@ -4290,6 +4295,73 @@ function executeDynamicInternal(
         );
       }
       return isRecognizedInnerScriptId(inner, depth + 1);
+    }
+
+    // 2b. Kaalia of the Vast: put an Angel, Demon, or Dragon creature card from hand onto the battlefield tapped and attacking
+    if (scriptId === 'v4:static:ability:kaalia_cheat_hand') {
+      const handIds = state.zones.hands[controllerId] ?? [];
+      const candidates = handIds
+        .map((id) => state.cards[id])
+        .filter((c): c is CardInstance => {
+          if (!c || !isCreature(c.card)) return false;
+          const tl = c.card.typeLine.toLowerCase();
+          return (
+            tl.includes('angel') ||
+            tl.includes('demon') ||
+            tl.includes('dragon') ||
+            hasKeyword(c.card.keywords, 'changeling')
+          );
+        })
+        .sort(
+          (a, b) =>
+            b.card.cmc - a.card.cmc ||
+            parseStatNumber(b.card.power) - parseStatNumber(a.card.power)
+        );
+
+      const chosen = candidates[0];
+      if (chosen) {
+        const kaaliaAtk = state.combat.attackers.find(
+          (a) => a.attackerId === stackItem.sourceInstanceId
+        );
+        const targetRef = stackItem.targets.find((t) => t.type === 'player');
+        const defendingPlayerId =
+          kaaliaAtk?.defendingPlayerId ??
+          (targetRef && targetRef.type === 'player' ? targetRef.playerId : undefined) ??
+          state.players.find((p) => p.id !== controllerId && !p.eliminated)?.id;
+        const defender = defendingPlayerId
+          ? state.players.find((p) => p.id === defendingPlayerId && !p.eliminated)
+          : undefined;
+
+        moveCardToZone(state, chosen.instanceId, 'battlefield', {
+          toOwnerId: controllerId,
+          tapped: true,
+          events,
+          onEnteredBattlefield: (enteredId) => {
+            cb.fireTrigger(state, 'etb', { sourceInstanceId: enteredId }, events);
+          },
+        });
+
+        // CR 508.4: Put onto battlefield tapped and attacking that opponent (does NOT fire 'attacks' triggers!)
+        if (state.combat.active && defender && chosen.zone === 'battlefield') {
+          state.combat.attackers.push({
+            attackerId: chosen.instanceId,
+            defendingPlayerId: defender.id,
+            blockerIds: [],
+            blocked: false,
+          });
+        }
+
+        const msg = `${stackItem.cardName} puts ${chosen.card.name} onto the battlefield tapped${
+          state.combat.active && defender ? ` and attacking ${defender.name}` : ''
+        }.`;
+        events.push(msg);
+        appendLog(state, 'combat', msg, {
+          actorPlayerId: controllerId,
+          cardName: chosen.card.name,
+          instanceId: chosen.instanceId,
+        });
+      }
+      return true;
     }
 
     // 3. Static no-op on stack (enforced continuously by static evaluators; strict kind allowlist!)

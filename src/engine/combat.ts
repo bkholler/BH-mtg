@@ -1,12 +1,16 @@
-import type { CombatAttacker, CombatBlocker, GameState } from '@/types';
+import type { CardInstance, CombatAttacker, CombatBlocker, GameState, ManaColor } from '@/types';
 import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
+  hasActiveLayerEffects,
   hasKeyword,
   isActiveCreature,
+  isArtifact,
+  isLand,
   isPlaneswalker,
 } from './cardUtils';
 import { fireTriggers } from './effects';
+import { evaluateCardCharacteristics } from './layers';
 import {
   handleMonarchCombatTransfer,
   validateGoadAttackDeclarations,
@@ -18,6 +22,35 @@ import {
   isPhasedOut,
 } from './replacements';
 import { appendLog, hasInternalTag, runStateBasedActions, setInternalTag } from './sba';
+
+/** Check whether a battlefield permanent is currently an active Planeswalker (respecting DFC active faces). */
+export function isActivePlaneswalker(inst: CardInstance): boolean {
+  if (inst.zone !== 'battlefield' || inst.faceDown || isPhasedOut(inst)) return false;
+  if (inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]) {
+    return inst.card.cardFaces[inst.activeFaceIndex].typeLine.toLowerCase().includes('planeswalker');
+  }
+  if (inst.card.cardFaces && inst.card.cardFaces.length > 0 && inst.card.cardFaces[0]?.typeLine) {
+    return inst.card.cardFaces[0].typeLine.toLowerCase().includes('planeswalker');
+  }
+  return isPlaneswalker(inst.card);
+}
+
+/** Return all opposing Planeswalker instanceIds legally attackable by `playerId` right now. */
+export function getAttackablePlaneswalkers(state: GameState, playerId: string): string[] {
+  if (state.status !== 'playing') return [];
+  const livingOppIds = new Set(
+    state.players.filter((p) => p.id !== playerId && !p.eliminated).map((p) => p.id)
+  );
+  const out: string[] = [];
+  for (const id of state.zones.battlefield) {
+    const inst = state.cards[id];
+    if (!inst || !livingOppIds.has(inst.controllerId)) continue;
+    if (isActivePlaneswalker(inst)) {
+      out.push(id);
+    }
+  }
+  return out;
+}
 
 /**
  * Check whether `defenderId` has already submitted a `DECLARE_BLOCKERS` declaration
@@ -81,69 +114,314 @@ export function getEligibleBlockers(state: GameState, playerId: string): string[
   );
   if (incomingAttackers.length === 0) return [];
 
-  const eligible: string[] = [];
+  const candidateBlockers: string[] = [];
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId || !isActiveCreature(inst, state.turnNumber)) continue;
     if (inst.tapped) continue;
-
-    const canBlockAtLeastOne = incomingAttackers.some((atk) =>
-      canCreatureBlockAttacker(state, id, atk.attackerId)
-    );
-    if (canBlockAtLeastOne) {
-      eligible.push(id);
-    }
+    candidateBlockers.push(id);
   }
-  return eligible;
+
+  // Respect Menace (CR 702.110): a lone blocker cannot legally block a Menace attacker alone
+  const legallyBlockableAttackers = incomingAttackers.filter((atk) => {
+    const legalForAtk = candidateBlockers.filter((bid) =>
+      canCreatureBlockAttacker(state, bid, atk.attackerId)
+    );
+    const atkKws = getEffectiveKeywords(state, atk.attackerId);
+    if (hasKeyword(atkKws, 'menace')) {
+      return legalForAtk.length >= 2;
+    }
+    return legalForAtk.length >= 1;
+  });
+
+  if (legallyBlockableAttackers.length === 0) return [];
+
+  return candidateBlockers.filter((id) =>
+    legallyBlockableAttackers.some((atk) => canCreatureBlockAttacker(state, id, atk.attackerId))
+  );
 }
 
-/** Check keyword evasion rules (Flying / Reach) for a single blocker -> attacker pair. */
+const LANDWALK_SUBTYPES: Array<{ keyword: string; subtype: string; label: string }> = [
+  { keyword: 'plainswalk', subtype: 'plains', label: 'Plainswalk' },
+  { keyword: 'islandwalk', subtype: 'island', label: 'Islandwalk' },
+  { keyword: 'swampwalk', subtype: 'swamp', label: 'Swampwalk' },
+  { keyword: 'mountainwalk', subtype: 'mountain', label: 'Mountainwalk' },
+  { keyword: 'forestwalk', subtype: 'forest', label: 'Forestwalk' },
+];
+
+const PROTECTION_COLOR_MAP: Array<{ keyword: string; color: ManaColor; label: string }> = [
+  { keyword: 'protection from white', color: 'W', label: 'Protection from white' },
+  { keyword: 'protection from blue', color: 'U', label: 'Protection from blue' },
+  { keyword: 'protection from black', color: 'B', label: 'Protection from black' },
+  { keyword: 'protection from red', color: 'R', label: 'Protection from red' },
+  { keyword: 'protection from green', color: 'G', label: 'Protection from green' },
+];
+
+function getActiveOracleText(inst: CardInstance): string {
+  if (inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]?.oracleText) {
+    return inst.card.cardFaces[inst.activeFaceIndex].oracleText ?? '';
+  }
+  return inst.card.oracleText ?? '';
+}
+
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Pure CR blocking legality evaluator returning `null` if `blockerId` can legally block
+ * `attackerId`, or a concise human-readable reason string if blocking is prohibited.
+ * Enforces: Phasing, Tapped, Decayed / Can't block, Unblockable, Power-gated evasion,
+ * Flying / Reach, Shadow, Horsemanship, Skulk, Fear, Intimidate, Landwalk, and Protection.
+ */
+export function getBlockIneligibilityReason(
+  state: GameState,
+  blockerId: string,
+  attackerId: string
+): string | null {
+  const blocker = state.cards[blockerId];
+  const attacker = state.cards[attackerId];
+  if (!blocker || !attacker) return 'Invalid creature';
+  if (blocker.zone !== 'battlefield' || attacker.zone !== 'battlefield') return 'Not on battlefield';
+  if (isPhasedOut(blocker) || isPhasedOut(attacker)) return 'Phased out';
+  if (!isActiveCreature(blocker, state.turnNumber) || !isActiveCreature(attacker, state.turnNumber)) {
+    return 'Not a creature';
+  }
+  if (blocker.tapped) return 'Tapped';
+
+  const boardHasLayers = hasActiveLayerEffects(state);
+  const atkChars = boardHasLayers ? evaluateCardCharacteristics(state, attackerId) : null;
+  const blkChars = boardHasLayers ? evaluateCardCharacteristics(state, blockerId) : null;
+
+  const atkKws = getEffectiveKeywords(state, attackerId);
+  const blkKws = getEffectiveKeywords(state, blockerId);
+  const atkColors: ManaColor[] = atkChars ? atkChars.colors : attacker.card.colors;
+  const blkColors: ManaColor[] = blkChars ? blkChars.colors : blocker.card.colors;
+  const blkIsArtifact = blkChars ? blkChars.isArtifact : isArtifact(blocker.card);
+
+  // Blocker "can't block" rules (Decayed CR 702.147a, EOT tags, intrinsic oracle text)
+  if (hasKeyword(blkKws, 'decayed')) {
+    return 'Decayed (cannot block)';
+  }
+  if (hasInternalTag(blocker, 'cant_block_eot')) {
+    return 'Cannot block this turn';
+  }
+  if (!blkChars?.abilitiesRemoved) {
+    const blkOracle = getActiveOracleText(blocker).toLowerCase();
+    const blkFullEsc = escapeRegexLiteral(blocker.card.name.toLowerCase());
+    const blkShort = blocker.card.name.includes(',')
+      ? blocker.card.name.split(',')[0].trim().toLowerCase()
+      : '';
+    const blkShortEsc = blkShort.length >= 3 ? `|${escapeRegexLiteral(blkShort)}` : '';
+    if (
+      new RegExp(
+        `(?:^|\\n)(?:(?:${blkFullEsc}${blkShortEsc}|this creature)\\s+)?can't block(?:\\s+and\\s+can't\\s+be\\s+blocked)?\\.?$`,
+        'm'
+      ).test(blkOracle)
+    ) {
+      return 'Cannot block';
+    }
+  }
+
+  // Unblockable checks: keyword (`Unblockable`), EOT tags, intrinsic oracle text, power-gated evasion, attached unblockable
+  if (hasInternalTag(attacker, 'unblockable_eot') || hasKeyword(atkKws, 'unblockable')) {
+    return 'Unblockable';
+  }
+
+  if (!atkChars?.abilitiesRemoved) {
+    const atkOracle = getActiveOracleText(attacker).toLowerCase();
+    const atkFullEsc = escapeRegexLiteral(attacker.card.name.toLowerCase());
+    const atkShort = attacker.card.name.includes(',')
+      ? attacker.card.name.split(',')[0].trim().toLowerCase()
+      : '';
+    const atkShortEsc = atkShort.length >= 3 ? `|${escapeRegexLiteral(atkShort)}` : '';
+    if (
+      new RegExp(
+        `(?:^|\\n)(?:(?:${atkFullEsc}${atkShortEsc}|this creature)(?:\\s+can't block and)?\\s+)?can't be blocked\\.?$`,
+        'm'
+      ).test(atkOracle)
+    ) {
+      return 'Unblockable';
+    }
+
+    const powerLteMatch = atkOracle.match(/can't be blocked by creatures with power (\d+) or less/);
+    if (powerLteMatch) {
+      const maxPower = parseInt(powerLteMatch[1], 10);
+      const blkPt = getEffectivePowerToughness(state, blockerId);
+      if (blkPt && blkPt.power <= maxPower) {
+        return `Unblockable (power ≤ ${maxPower})`;
+      }
+    }
+
+    const powerGteMatch = atkOracle.match(/can't be blocked by creatures with power (\d+) or greater/);
+    if (powerGteMatch) {
+      const minPower = parseInt(powerGteMatch[1], 10);
+      const blkPt = getEffectivePowerToughness(state, blockerId);
+      if (blkPt && blkPt.power >= minPower) {
+        return `Unblockable (power ≥ ${minPower})`;
+      }
+    }
+  }
+
+  for (const bfId of state.zones.battlefield) {
+    const att = state.cards[bfId];
+    if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
+      if (boardHasLayers && evaluateCardCharacteristics(state, bfId)?.abilitiesRemoved) {
+        continue;
+      }
+      const attName = att.card.name.toLowerCase();
+      const attOracle = getActiveOracleText(att).toLowerCase();
+      if (
+        attName === 'whispersilk cloak' ||
+        /(?:equipped|enchanted) creature can't be blocked\b/.test(attOracle)
+      ) {
+        return 'Unblockable';
+      }
+    }
+  }
+
+  // Flying / Reach (CR 702.9 / 702.17)
+  if (hasKeyword(atkKws, 'flying')) {
+    if (!hasKeyword(blkKws, 'flying') && !hasKeyword(blkKws, 'reach')) {
+      return 'Flying';
+    }
+  }
+
+  // Shadow (CR 702.28): creatures with shadow can only block or be blocked by creatures with shadow
+  const atkHasShadow = hasKeyword(atkKws, 'shadow');
+  const blkHasShadow = hasKeyword(blkKws, 'shadow');
+  if (atkHasShadow && !blkHasShadow) {
+    return 'Shadow';
+  }
+  if (!atkHasShadow && blkHasShadow) {
+    return 'Shadow (blocker only blocks shadow)';
+  }
+
+  // Horsemanship (CR 702.31)
+  if (hasKeyword(atkKws, 'horsemanship') && !hasKeyword(blkKws, 'horsemanship')) {
+    return 'Horsemanship';
+  }
+
+  // Skulk (CR 702.118): can't be blocked by creatures with greater power
+  if (hasKeyword(atkKws, 'skulk')) {
+    const atkPt = getEffectivePowerToughness(state, attackerId);
+    const blkPt = getEffectivePowerToughness(state, blockerId);
+    if (atkPt && blkPt && blkPt.power > atkPt.power) {
+      return 'Skulk';
+    }
+  }
+
+  // Fear (CR 702.36): can't be blocked except by artifact creatures and/or black creatures
+  if (hasKeyword(atkKws, 'fear') && !blkIsArtifact && !blkColors.includes('B')) {
+    return 'Fear';
+  }
+
+  // Intimidate (CR 702.13): can't be blocked except by artifact creatures and/or creatures sharing a color
+  if (
+    hasKeyword(atkKws, 'intimidate') &&
+    !blkIsArtifact &&
+    !blkColors.some((c) => atkColors.includes(c))
+  ) {
+    return 'Intimidate';
+  }
+
+  // Landwalk (CR 702.14)
+  for (const lw of LANDWALK_SUBTYPES) {
+    if (!hasKeyword(atkKws, lw.keyword)) continue;
+    const defenderControlsMatchingLand = state.zones.battlefield.some((bfId) => {
+      const perm = state.cards[bfId];
+      if (!perm || isPhasedOut(perm) || perm.controllerId !== blocker.controllerId) return false;
+      if (boardHasLayers) {
+        const chars = evaluateCardCharacteristics(state, bfId);
+        if (!chars || !chars.isLand) return false;
+        return chars.subtypes.some((s) => s.toLowerCase() === lw.subtype);
+      }
+      return isLand(perm.card) && perm.card.typeLine.toLowerCase().includes(lw.subtype);
+    });
+    if (defenderControlsMatchingLand) {
+      return lw.label;
+    }
+  }
+
+  // Protection (CR 702.16e — DEBT: cannot be blocked by creatures matching the protected quality)
+  // Note: Scryfall stores generic "Protection" in `card.keywords` while the actual quality lives in
+  // oracle text (e.g. "Protection from red and from black", "Protection from everything") or on
+  // attached Equipment/Auras (e.g. Sword of Feast and Famine).
+  const COLOR_WORD_TO_CODE: Record<string, ManaColor> = {
+    white: 'W',
+    blue: 'U',
+    black: 'B',
+    red: 'R',
+    green: 'G',
+  };
+  const checkProtectionText = (text: string): string | null => {
+    if (/\bprotection from (?:everything|creatures)\b/.test(text)) {
+      return 'Protection';
+    }
+    if (/\bprotection from all colors\b/.test(text) && blkColors.length > 0) {
+      return 'Protection from all colors';
+    }
+    if (/\bprotection from multicolored\b/.test(text) && blkColors.length >= 2) {
+      return 'Protection from multicolored';
+    }
+    if (/\bprotection from monocolored\b/.test(text) && blkColors.length === 1) {
+      return 'Protection from monocolored';
+    }
+    if (/\bprotection from artifacts\b/.test(text) && blkIsArtifact) {
+      return 'Protection from artifacts';
+    }
+    const colorProtRegex =
+      /\bprotection from (white|blue|black|red|green)(?:\s+and\s+(?:from\s+)?(white|blue|black|red|green))?/g;
+    let m: RegExpExecArray | null;
+    while ((m = colorProtRegex.exec(text)) !== null) {
+      const c1 = COLOR_WORD_TO_CODE[m[1]];
+      if (c1 && blkColors.includes(c1)) {
+        return `Protection from ${m[1]}`;
+      }
+      if (m[2]) {
+        const c2 = COLOR_WORD_TO_CODE[m[2]];
+        if (c2 && blkColors.includes(c2)) {
+          return `Protection from ${m[2]}`;
+        }
+      }
+    }
+    return null;
+  };
+
+  for (const prot of PROTECTION_COLOR_MAP) {
+    if (hasKeyword(atkKws, prot.keyword) && blkColors.includes(prot.color)) {
+      return prot.label;
+    }
+  }
+  if (!atkChars?.abilitiesRemoved) {
+    const oracleProt = checkProtectionText(getActiveOracleText(attacker).toLowerCase());
+    if (oracleProt) return oracleProt;
+  }
+  for (const bfId of state.zones.battlefield) {
+    const att = state.cards[bfId];
+    if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
+      if (boardHasLayers && evaluateCardCharacteristics(state, bfId)?.abilitiesRemoved) {
+        continue;
+      }
+      const attOracle = getActiveOracleText(att).toLowerCase();
+      const grantedMatch = attOracle.match(/(?:equipped|enchanted) creature[^.\n]*\b(protection from [^.\n]+)/);
+      if (grantedMatch) {
+        const attProt = checkProtectionText(grantedMatch[1]);
+        if (attProt) return attProt;
+      }
+    }
+  }
+
+  return null;
+}
+
+/** Check all evasion & blocking legality rules for a single blocker -> attacker pair. */
 export function canCreatureBlockAttacker(
   state: GameState,
   blockerId: string,
   attackerId: string
 ): boolean {
-  const blocker = state.cards[blockerId];
-  const attacker = state.cards[attackerId];
-  if (!blocker || !attacker) return false;
-  if (blocker.zone !== 'battlefield' || attacker.zone !== 'battlefield') return false;
-  if (!isActiveCreature(blocker, state.turnNumber) || !isActiveCreature(attacker, state.turnNumber)) return false;
-  if (blocker.tapped) return false;
-
-  const atkKws = getEffectiveKeywords(state, attackerId);
-  const blkKws = getEffectiveKeywords(state, blockerId);
-
-  if (hasKeyword(atkKws, 'flying')) {
-    if (!hasKeyword(blkKws, 'flying') && !hasKeyword(blkKws, 'reach')) {
-      return false;
-    }
-  }
-
-  // Unblockable checks: Rogue's Passage / temp EOT unblockable, Whispersilk Cloak / attached unblockable, intrinsic unblockable
-  if (hasInternalTag(attacker, 'unblockable_eot')) {
-    return false;
-  }
-  const atkOracle = (attacker.card.oracleText ?? '').toLowerCase();
-  if (
-    new RegExp(`(?:^|\\n)(?:${attacker.card.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}|this creature) can't be blocked\\.?$`, 'm').test(atkOracle)
-  ) {
-    return false;
-  }
-  for (const bfId of state.zones.battlefield) {
-    const att = state.cards[bfId];
-    if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
-      const attName = att.card.name.toLowerCase();
-      const attOracle = (att.card.oracleText ?? '').toLowerCase();
-      if (
-        attName === 'whispersilk cloak' ||
-        /(?:equipped|enchanted) creature can't be blocked\b/.test(attOracle)
-      ) {
-        return false;
-      }
-    }
-  }
-
-  return true;
+  return getBlockIneligibilityReason(state, blockerId, attackerId) === null;
 }
 
 /** Validate and execute `DECLARE_ATTACKERS` on mutable draft `state` (CR 508.1). */
@@ -198,13 +476,7 @@ export function executeDeclareAttackers(
     // Validate defendingPlaneswalkerId if provided (CR 508.1b & CR 702.26b phasing)
     if (decl.defendingPlaneswalkerId) {
       const pw = state.cards[decl.defendingPlaneswalkerId];
-      if (
-        !pw ||
-        pw.zone !== 'battlefield' ||
-        isPhasedOut(pw) ||
-        !isPlaneswalker(pw.card) ||
-        pw.controllerId !== defender.id
-      ) {
+      if (!pw || !isActivePlaneswalker(pw) || pw.controllerId !== defender.id) {
         return {
           ok: false,
           error: 'Target defending planeswalker is invalid, phased out, or not controlled by that defending player.',
@@ -228,7 +500,16 @@ export function executeDeclareAttackers(
     return { ok: false, error: goadCheck.error ?? 'Goaded creature must attack a legal opponent.' };
   }
 
+  // Set active combat state BEFORE firing attack triggers so attack triggers (e.g. Kaalia, Exalted, own_attacking) see live attackers!
+  state.combat = {
+    active: combatAttackers.length > 0,
+    attackers: combatAttackers,
+    blockers: [],
+    damageAssigned: false,
+  };
+
   // Tap attackers (unless Vigilance) and fire attack triggers
+  const attackBatchKeys = new Set<string>();
   for (const atk of combatAttackers) {
     const inst = state.cards[atk.attackerId];
     if (!inst) continue;
@@ -236,15 +517,19 @@ export function executeDeclareAttackers(
     if (!hasKeyword(kws, 'vigilance')) {
       inst.tapped = true;
     }
-    fireTriggers(state, 'attacks', { sourceInstanceId: atk.attackerId, actorPlayerId: playerId }, events);
+    fireTriggers(
+      state,
+      'attacks',
+      {
+        sourceInstanceId: atk.attackerId,
+        actorPlayerId: playerId,
+        targetPlayerId: atk.defendingPlayerId,
+        attackingPlaneswalker: Boolean(atk.defendingPlaneswalkerId),
+        batchedTriggerKeys: attackBatchKeys,
+      },
+      events
+    );
   }
-
-  state.combat = {
-    active: combatAttackers.length > 0,
-    attackers: combatAttackers,
-    blockers: [],
-    damageAssigned: false,
-  };
 
   if (combatAttackers.length > 0) {
     const summary = combatAttackers
@@ -310,10 +595,11 @@ export function executeDeclareBlockers(
       return { ok: false, error: 'Target attacker is not attacking you.' };
     }
 
-    if (!canCreatureBlockAttacker(state, decl.blockerId, decl.blockingAttackerId)) {
+    const blockReason = getBlockIneligibilityReason(state, decl.blockerId, decl.blockingAttackerId);
+    if (blockReason !== null) {
       const bName = blocker.card.name;
       const aName = state.cards[decl.blockingAttackerId]?.card.name ?? decl.blockingAttackerId;
-      return { ok: false, error: `${bName} cannot legally block ${aName}.` };
+      return { ok: false, error: `${bName} cannot legally block ${aName} (${blockReason}).` };
     }
 
     seenBlockers.add(decl.blockerId);
@@ -470,7 +756,16 @@ export function resolveCombatDamage(
     const atkKws = getEffectiveKeywords(state, atk.attackerId);
     const atkHasFS = hasKeyword(atkKws, 'first strike');
     const atkHasDS = hasKeyword(atkKws, 'double strike');
-    const atkDealsNow = isFirstStrikeStep ? atkHasFS || atkHasDS : !atkHasFS || atkHasDS;
+    const atkDealtFS = hasInternalTag(atkCard, 'dealt_first_strike_damage');
+    // CR 510.4: In the second combat damage step, creatures that didn't deal first-strike damage OR have Double Strike deal damage
+    const atkDealsNow = isFirstStrikeStep
+      ? atkHasFS || atkHasDS
+      : state.combat.damageAssigned
+        ? !atkDealtFS || atkHasDS
+        : !atkHasFS || atkHasDS;
+    if (isFirstStrikeStep && atkDealsNow) {
+      setInternalTag(atkCard, 'dealt_first_strike_damage', '1');
+    }
     const atkHasTrample = hasKeyword(atkKws, 'trample');
     const atkHasDeathtouch = hasKeyword(atkKws, 'deathtouch');
     const atkHasLifelink = hasKeyword(atkKws, 'lifelink');
@@ -492,7 +787,8 @@ export function resolveCombatDamage(
       if (defendingPw) {
         return addPlaneswalkerDamage(defendingPw.instanceId, amount, atkCard.card.name, atk.attackerId);
       }
-      if (!atk.defendingPlaneswalkerId) {
+      // CR 702.19d: If attacking a planeswalker that left the battlefield, only Trample carries excess damage over to the defending player
+      if (!atk.defendingPlaneswalkerId || atkHasTrample) {
         const rep = applyDamageReplacements(
           state,
           atk.attackerId,
@@ -571,7 +867,15 @@ export function resolveCombatDamage(
       const blkKws = getEffectiveKeywords(state, blkId);
       const blkHasFS = hasKeyword(blkKws, 'first strike');
       const blkHasDS = hasKeyword(blkKws, 'double strike');
-      const blkDealsNow = isFirstStrikeStep ? blkHasFS || blkHasDS : !blkHasFS || blkHasDS;
+      const blkDealtFS = hasInternalTag(blkCard, 'dealt_first_strike_damage');
+      const blkDealsNow = isFirstStrikeStep
+        ? blkHasFS || blkHasDS
+        : state.combat.damageAssigned
+          ? !blkDealtFS || blkHasDS
+          : !blkHasFS || blkHasDS;
+      if (isFirstStrikeStep && blkDealsNow) {
+        setInternalTag(blkCard, 'dealt_first_strike_damage', '1');
+      }
 
       if (blkDealsNow && blkPt && blkPt.power > 0) {
         const blkHasDeathtouch = hasKeyword(blkKws, 'deathtouch');
@@ -652,22 +956,33 @@ export function resolveCombatDamage(
 
   state.combat.damageAssigned = true;
 
-  // 2. Run State-Based Actions IMMEDIATELY after combat damage & Lifelink (CR 704.3)
-  runStateBasedActions(state, events, (deadId, deadCtrl) => {
-    fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events);
-  });
-
-  // 3. Fire triggered abilities & Monarch transfer onto stack AFTER SBAs (CR 510.3a & CR 722.2)
+  // 2. Capture & fire combat-damage / lifelink triggers and Monarch transfer BEFORE lethal combat SBAs
+  // remove dying creatures from the battlefield (CR 510.3a / CR 603.2 / CR 722.2).
+  // Use a per-step `batchedTriggerKeys` set so "one or more creatures..." triggers fire once per
+  // damaged player while per-creature triggers (e.g. Toski, Edric, Coastal Piracy) still fire per hit.
+  const combatDamageBatchKeys = new Set<string>();
   for (const pd of actuallyDamagedPlayers) {
     handleMonarchCombatTransfer(state, pd.sourceControllerId, pd.playerId, events);
     fireTriggers(
       state,
       'deals_combat_damage_to_player',
-      { sourceInstanceId: pd.sourceInstanceId, targetPlayerId: pd.playerId },
+      {
+        sourceInstanceId: pd.sourceInstanceId,
+        targetPlayerId: pd.playerId,
+        damageAmount: pd.amount,
+        batchedTriggerKeys: combatDamageBatchKeys,
+      },
       events
     );
   }
   for (const controllerId of actuallyGainedLifePlayers) {
     fireTriggers(state, 'gain_life', { actorPlayerId: controllerId }, events);
   }
+
+  // 3. Run State-Based Actions IMMEDIATELY after combat damage & trigger capture (CR 704.3):
+  // kills lethally damaged creatures (firing 'dies' triggers), destroys 0-loyalty planeswalkers,
+  // and eliminates players at <=0 life / >=21 commander damage (cleaning up eliminated players' stack items).
+  runStateBasedActions(state, events, (deadId, deadCtrl) => {
+    fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events);
+  });
 }

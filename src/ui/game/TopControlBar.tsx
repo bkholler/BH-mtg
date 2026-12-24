@@ -9,9 +9,14 @@ import {
   Undo2,
   Wrench,
 } from 'lucide-react';
+import {
+  getGoadConstraints,
+  hasDefenderDeclaredBlockers,
+  hasFirstStrikeDamageStep,
+} from '@/engine';
 import type { GameAction, GameRoom, GameState } from '@/types';
 import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
-import { PHASE_RAIL, STEP_LABELS } from './helpers';
+import { COMBAT_SUBSTEP_SHORT, PHASE_RAIL, STEP_LABELS } from './helpers';
 import { TableSettingsPopover } from './TableSettingsPopover';
 
 export interface TopControlBarProps {
@@ -58,9 +63,46 @@ export function TopControlBar({
   const isMyTurn = activePlayer?.id === myPlayerId;
   const isPlaying = gameState.status === 'playing';
 
+  const hasGoadedMustAttack =
+    isPlaying &&
+    isMyTurn &&
+    gameState.step === 'declare_attackers' &&
+    gameState.combat.attackers.length === 0 &&
+    gameState.zones.battlefield.some((id) => {
+      const c = gameState.cards[id];
+      return Boolean(c && c.controllerId === myPlayerId && getGoadConstraints(gameState, id).mustAttack);
+    });
+
+  const isUndeclaredDefender =
+    isPlaying &&
+    gameState.step === 'declare_blockers' &&
+    gameState.combat.attackers.some((a) => a.defendingPlayerId === myPlayerId) &&
+    !hasDefenderDeclaredBlockers(gameState, myPlayerId);
+
+  const combatHasFirstStrike =
+    isPlaying && gameState.phase === 'combat' && hasFirstStrikeDamageStep(gameState);
+
   const primaryPassLabel = (() => {
     if (gameState.stack.length > 0) return 'Pass / Resolve';
-    if (!isMyTurn) return 'Pass Priority';
+    if (isUndeclaredDefender) return 'No Blocks / Pass';
+    if (!isMyTurn) {
+      switch (gameState.step) {
+        case 'beginning_of_combat':
+          return 'Pass to Attackers';
+        case 'declare_attackers':
+          return gameState.combat.attackers.length > 0 ? 'Pass to Blockers' : 'Pass Priority';
+        case 'declare_blockers':
+          return combatHasFirstStrike ? 'Pass to First Strike' : 'Pass to Damage';
+        case 'first_strike_damage':
+          return 'Pass to Combat Dmg';
+        case 'combat_damage':
+          return 'Pass to End Combat';
+        case 'end_of_combat':
+          return 'Pass to Main 2';
+        default:
+          return 'Pass Priority';
+      }
+    }
     switch (gameState.step) {
       case 'upkeep':
         return 'To Draw';
@@ -71,9 +113,10 @@ export function TopControlBar({
       case 'beginning_of_combat':
         return 'To Attackers';
       case 'declare_attackers':
-        return gameState.combat.attackers.length > 0 ? 'To Blockers' : 'Skip Combat';
+        if (gameState.combat.attackers.length > 0) return 'To Blockers';
+        return hasGoadedMustAttack ? 'Must Attack (Goad)' : 'Skip Combat';
       case 'declare_blockers':
-        return 'To Damage';
+        return combatHasFirstStrike ? 'To First Strike' : 'To Damage';
       case 'first_strike_damage':
         return 'To Combat Dmg';
       case 'combat_damage':
@@ -183,8 +226,8 @@ export function TopControlBar({
         {PHASE_RAIL.map((item) => {
           const isCurrent = item.steps.includes(gameState.step);
           const subStepLabel =
-            isCurrent && item.id === 'combat' && gameState.step !== 'beginning_of_combat'
-              ? STEP_LABELS[gameState.step]
+            isCurrent && item.id === 'combat'
+              ? COMBAT_SUBSTEP_SHORT[gameState.step] ?? STEP_LABELS[gameState.step]
               : null;
 
           return (

@@ -22,6 +22,15 @@ export {
   getPlayerBoardPower,
 } from './cardUtils';
 
+export {
+  canCreatureBlockAttacker,
+  getBlockIneligibilityReason,
+  getAttackablePlaneswalkers,
+  hasDefenderDeclaredBlockers,
+  hasFirstStrikeDamageStep,
+  isActivePlaneswalker,
+} from './combat';
+
 export { parseManaCost, canPayManaCost } from './mana';
 
 export { compileCard, getCardAutomationTier } from './compiler';

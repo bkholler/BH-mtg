@@ -76,6 +76,7 @@ import {
   phaseInPlayerBoard,
   resolveCascade,
   resolveEvokeSacrifice,
+  validateGoadAttackDeclarations,
 } from './mechanics';
 import {
   activateLoyaltyAbility,
@@ -940,6 +941,7 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     inst.tempGrantedKeywords = [];
     removeInternalTag(inst, 'deathtouch_damaged');
     removeInternalTag(inst, 'unblockable_eot');
+    removeInternalTag(inst, 'dealt_first_strike_damage');
 
     const prevCtrl = getInternalTagValue(inst, 'return_control_eot');
     if (prevCtrl !== null) {
@@ -1128,10 +1130,18 @@ function advanceToNextStep(state: GameState, events: string[]): void {
         state.priorityPlayerIndex = state.activePlayerIndex;
       } else {
         setStep(state, 'declare_blockers');
-        // Give initial priority to the first defending player so they can declare blockers immediately
-        const firstDefenderId = state.combat.attackers[0].defendingPlayerId;
-        const defenderIdx = state.players.findIndex((p) => p.id === firstDefenderId && !p.eliminated);
-        state.priorityPlayerIndex = defenderIdx !== -1 ? defenderIdx : state.activePlayerIndex;
+        // CR 509.1: Give initial priority to the first living defending player in APNAP turn order
+        const attackedPlayerIds = new Set(state.combat.attackers.map((a) => a.defendingPlayerId));
+        let firstDefIdx = -1;
+        for (let offset = 1; offset <= state.players.length; offset++) {
+          const idx = (state.activePlayerIndex + offset) % state.players.length;
+          const cand = state.players[idx];
+          if (cand && !cand.eliminated && attackedPlayerIds.has(cand.id)) {
+            firstDefIdx = idx;
+            break;
+          }
+        }
+        state.priorityPlayerIndex = firstDefIdx !== -1 ? firstDefIdx : state.activePlayerIndex;
       }
       break;
     }
@@ -1163,14 +1173,27 @@ function advanceToNextStep(state: GameState, events: string[]): void {
     }
 
     case 'end_of_combat': {
+      for (const id of state.zones.battlefield) {
+        const inst = state.cards[id];
+        if (inst) removeInternalTag(inst, 'dealt_first_strike_damage');
+      }
       state.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
       // Check for granted extra combat phase across ALL cards owned/controlled by active player (Aurelia & v4:extra_combat)
+      const parseExtraCombatCount = (raw: string | null): number => {
+        if (!raw) return 0;
+        const turnPrefix = `${state.turnNumber}:`;
+        if (raw === String(state.turnNumber)) return 1;
+        if (raw.startsWith(turnPrefix)) {
+          return Math.max(0, parseInt(raw.slice(turnPrefix.length), 10) || 0);
+        }
+        return 0;
+      };
       const extraCombatSource = active
         ? Object.values(state.cards).find(
             (c) =>
               c &&
               (c.controllerId === active.id || c.ownerId === active.id) &&
-              getInternalTagValue(c, 'aurelia_extra_combat') === String(state.turnNumber)
+              parseExtraCombatCount(getInternalTagValue(c, 'aurelia_extra_combat')) > 0
           )
         : undefined;
       const dynamicExtraCombatCard =
@@ -1183,7 +1206,12 @@ function advanceToNextStep(state: GameState, events: string[]): void {
             )
           : undefined;
       if (extraCombatSource) {
-        removeInternalTag(extraCombatSource, 'aurelia_extra_combat');
+        const rem = parseExtraCombatCount(getInternalTagValue(extraCombatSource, 'aurelia_extra_combat')) - 1;
+        if (rem > 0) {
+          setInternalTag(extraCombatSource, 'aurelia_extra_combat', `${state.turnNumber}:${rem}`);
+        } else {
+          removeInternalTag(extraCombatSource, 'aurelia_extra_combat');
+        }
         setStep(state, 'beginning_of_combat');
         state.priorityPlayerIndex = state.activePlayerIndex;
         const msg = `${extraCombatSource.card.name} begins an additional combat phase!`;
@@ -1287,6 +1315,20 @@ function processPassPriority(
 ): { manualAssistNeeded?: EngineStepResult['manualAssistNeeded'] } {
   let manualAssistNeeded: EngineStepResult['manualAssistNeeded'];
 
+  // If a defending player passes priority with an empty stack in declare_blockers without having declared blockers,
+  // record their 0-blocker declaration cleanly so multiplayer priority never ping-pongs back to them (CR 509.1).
+  if (
+    state.step === 'declare_blockers' &&
+    state.stack.length === 0 &&
+    state.combat.attackers.some((a) => a.defendingPlayerId === playerId) &&
+    !hasDefenderDeclaredBlockers(state, playerId)
+  ) {
+    const defPlayer = state.players.find((p) => p.id === playerId);
+    const msg = `${defPlayer?.name ?? playerId} declares no blockers.`;
+    events.push(msg);
+    appendLog(state, 'combat', msg, { actorPlayerId: playerId });
+  }
+
   if (!state.passedPriorityPlayerIds.includes(playerId)) {
     state.passedPriorityPlayerIds.push(playerId);
   }
@@ -1342,6 +1384,16 @@ function processPassPriority(
       const hasResponse =
         legal.castableSpellIds.length > 0 || legal.activatablePermanentIds.length > 0;
       if (!hasResponse) {
+        if (
+          state.step === 'declare_blockers' &&
+          state.stack.length === 0 &&
+          state.combat.attackers.some((a) => a.defendingPlayerId === nextPlayer.id) &&
+          !hasDefenderDeclaredBlockers(state, nextPlayer.id)
+        ) {
+          const msg = `${nextPlayer.name} declares no blockers.`;
+          events.push(msg);
+          appendLog(state, 'combat', msg, { actorPlayerId: nextPlayer.id });
+        }
         state.passedPriorityPlayerIds.push(nextPlayer.id);
         continue;
       }
@@ -3042,6 +3094,10 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       const res = executeDeclareAttackers(next, player.id, action.attackers, events);
       if (!res.ok) return fail(res.error ?? 'Invalid attacker declaration.');
       next.passedPriorityPlayerIds = [];
+      // CR 508.8: If no creatures are declared as attackers, skip declare_blockers & combat damage cleanly to end_of_combat
+      if (action.attackers.length === 0) {
+        setStep(next, 'end_of_combat');
+      }
       next.priorityPlayerIndex = next.activePlayerIndex;
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
@@ -3055,18 +3111,26 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       const res = executeDeclareBlockers(next, player.id, action.blockers, events);
       if (!res.ok) return fail(res.error ?? 'Invalid blocker declaration.');
 
-      // Advance priority to next defending player who has NOT yet declared blockers this combat, else active player
-      const otherDefenders = Array.from(
-        new Set(next.combat.attackers.map((a) => a.defendingPlayerId))
-      ).filter((did) => did !== player.id && !hasDefenderDeclaredBlockers(next, did));
+      // CR 509.1: Advance priority to next living defending player in APNAP order who has NOT yet declared blockers, else active player
+      const attackedIds = new Set(next.combat.attackers.map((a) => a.defendingPlayerId));
+      let nextDefIdx = -1;
+      for (let offset = 1; offset <= next.players.length; offset++) {
+        const idx = (next.activePlayerIndex + offset) % next.players.length;
+        const cand = next.players[idx];
+        if (
+          cand &&
+          !cand.eliminated &&
+          cand.id !== player.id &&
+          attackedIds.has(cand.id) &&
+          !hasDefenderDeclaredBlockers(next, cand.id)
+        ) {
+          nextDefIdx = idx;
+          break;
+        }
+      }
 
       next.passedPriorityPlayerIds = [];
-      if (otherDefenders.length > 0) {
-        const nextDefIdx = next.players.findIndex((p) => p.id === otherDefenders[0] && !p.eliminated);
-        next.priorityPlayerIndex = nextDefIdx !== -1 ? nextDefIdx : next.activePlayerIndex;
-      } else {
-        next.priorityPlayerIndex = next.activePlayerIndex;
-      }
+      next.priorityPlayerIndex = nextDefIdx !== -1 ? nextDefIdx : next.activePlayerIndex;
 
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
@@ -3076,6 +3140,18 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
     case 'PASS_PRIORITY': {
       if (!hasPriority) return fail('You do not currently hold priority.');
+      // CR 701.38b / 508.1d: Active player cannot bypass Goad by passing out of declare_attackers with 0 attackers
+      if (
+        next.step === 'declare_attackers' &&
+        isActive &&
+        next.combat.attackers.length === 0 &&
+        next.stack.length === 0
+      ) {
+        const goadCheck = validateGoadAttackDeclarations(next, player.id, []);
+        if (!goadCheck.ok) {
+          return fail(goadCheck.error ?? 'Goaded creature must attack this combat.');
+        }
+      }
       next.actionSequence += 1;
       const { manualAssistNeeded } = processPassPriority(next, player.id, events);
       return { state: next, ok: true, events, manualAssistNeeded };
@@ -3083,6 +3159,17 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
     case 'ADVANCE_STEP': {
       if (!hasPriority) return fail('You do not currently hold priority.');
+      if (
+        next.step === 'declare_attackers' &&
+        isActive &&
+        next.combat.attackers.length === 0 &&
+        next.stack.length === 0
+      ) {
+        const goadCheck = validateGoadAttackDeclarations(next, player.id, []);
+        if (!goadCheck.ok) {
+          return fail(goadCheck.error ?? 'Goaded creature must attack this combat.');
+        }
+      }
       next.actionSequence += 1;
       // In Solo Goldfish (1 alive player) with empty stack, immediately advance step
       if (getAlivePlayers(next).length === 1 && next.stack.length === 0) {

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   BookOpen,
   Check,
@@ -13,10 +14,20 @@ import {
   Heart,
   Layers,
   Shield,
+  Sparkles,
   Swords,
   X,
 } from 'lucide-react';
-import { getEffectiveKeywords, getEffectivePowerToughness, getPlayerBoardPower } from '@/engine';
+import {
+  getBlockIneligibilityReason,
+  getCurrentLoyalty,
+  getEffectiveKeywords,
+  getEffectivePowerToughness,
+  getGoadConstraints,
+  getPlayerBoardPower,
+  hasDefenderDeclaredBlockers,
+  hasFirstStrikeDamageStep,
+} from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
 import type { CardInstance, GameAction, GameState, TargetRef } from '@/types';
 import { BattlefieldCard, StackedLandTile } from './BattlefieldCard';
@@ -32,13 +43,20 @@ import {
   type CardDragPayload,
 } from './dragTypes';
 import {
+  decodeAttackTargetKey,
+  encodeAttackTargetKey,
+  formatAttackTargetName,
   formatTargetRef,
   getCardArtUrl,
   getCardFullImageUrl,
   getCommanderPlaymatStyle,
   getDedicatedZoneCategory,
+  getRecentCombatDamageSummary,
   isBasicLandType,
+  isSameAttackTarget,
   ManaPips,
+  STEP_LABELS,
+  type DraftAttackTarget,
   type SpellTargetPromptSpec,
 } from './helpers';
 
@@ -67,12 +85,14 @@ export interface YourBattlefieldProps {
   castableSpellIds: Set<string>;
   canAttackIds: Set<string>;
   canBlockIds: Set<string>;
+  hasPriority: boolean;
   /** Combat assignment draft state */
-  draftAttackers: Record<string, string>;
-  defaultDefenderId: string | null;
-  onChangeDefaultDefender: (playerId: string) => void;
+  draftAttackers: Record<string, DraftAttackTarget>;
+  defaultAttackTarget: DraftAttackTarget | null;
+  attackablePlaneswalkerIds?: Set<string>;
+  onChangeDefaultAttackTarget: (target: DraftAttackTarget) => void;
   onToggleDraftAttacker: (attackerId: string) => void;
-  onAssignAttackerDefender: (attackerId: string, defenderId: string) => void;
+  onAssignAttackerTarget: (attackerId: string, target: DraftAttackTarget) => void;
   onAttackAll: () => void;
   onClearAttackers: () => void;
   onConfirmAttackers: () => void;
@@ -119,11 +139,13 @@ export function YourBattlefield({
   castableSpellIds,
   canAttackIds,
   canBlockIds,
+  hasPriority,
   draftAttackers,
-  defaultDefenderId,
-  onChangeDefaultDefender,
+  defaultAttackTarget,
+  attackablePlaneswalkerIds,
+  onChangeDefaultAttackTarget,
   onToggleDraftAttacker,
-  onAssignAttackerDefender,
+  onAssignAttackerTarget,
   onAttackAll,
   onClearAttackers,
   onConfirmAttackers,
@@ -169,6 +191,12 @@ export function YourBattlefield({
   const myLifeDelta = playerLifeDeltas[myPlayerId];
   const playmatStyle = getCommanderPlaymatStyle(gameState, myPlayerId, playmatTint, tableTheme);
 
+  const isBeginningOfCombat =
+    gameState.status === 'playing' &&
+    gameState.step === 'beginning_of_combat' &&
+    isMyTurn &&
+    livingOpponents.length > 0;
+
   const isDeclareAttackers =
     gameState.status === 'playing' &&
     gameState.step === 'declare_attackers' &&
@@ -193,7 +221,56 @@ export function YourBattlefield({
   const isDeclareBlockers =
     gameState.status === 'playing' &&
     gameState.step === 'declare_blockers' &&
+    hasPriority &&
+    !hasDefenderDeclaredBlockers(gameState, myPlayerId) &&
     incomingAttackers.length > 0;
+
+  const isWaitingOtherBlockers =
+    gameState.status === 'playing' &&
+    gameState.step === 'declare_blockers' &&
+    gameState.combat.attackers.length > 0 &&
+    !isDeclareBlockers;
+
+  const attackablePlaneswalkers = useMemo(() => {
+    if (!attackablePlaneswalkerIds || attackablePlaneswalkerIds.size === 0) return [];
+    const list: Array<{ instance: CardInstance; controllerName: string; loyalty: number }> = [];
+    for (const opp of livingOpponents) {
+      for (const pwId of attackablePlaneswalkerIds) {
+        const pw = gameState.cards[pwId];
+        if (!pw || pw.controllerId !== opp.id) continue;
+        const loyalty = getCurrentLoyalty(pw);
+        list.push({ instance: pw, controllerName: opp.name, loyalty });
+      }
+    }
+    return list;
+  }, [attackablePlaneswalkerIds, gameState.cards, livingOpponents]);
+
+  const goadedAttackersInfo = useMemo(() => {
+    if (!isDeclareAttackers) return [];
+    const list: Array<{ instanceId: string; name: string; goaderNames: string[] }> = [];
+    for (const id of canAttackIds) {
+      const info = getGoadConstraints(gameState, id);
+      if (!info.isGoaded) continue;
+      const card = gameState.cards[id];
+      if (!card) continue;
+      const goaderNames = info.goadedByPlayerIds
+        .map((gid) => gameState.players.find((p) => p.id === gid)?.name)
+        .filter((n): n is string => Boolean(n));
+      list.push({ instanceId: id, name: card.card.name, goaderNames });
+    }
+    return list;
+  }, [canAttackIds, gameState, isDeclareAttackers]);
+
+  const recentCombatDamage = useMemo(() => {
+    if (
+      gameState.step !== 'first_strike_damage' &&
+      gameState.step !== 'combat_damage' &&
+      gameState.step !== 'end_of_combat'
+    ) {
+      return [];
+    }
+    return getRecentCombatDamageSummary(gameState);
+  }, [gameState]);
 
   const myPermanents = useMemo(
     () =>
@@ -418,16 +495,37 @@ export function YourBattlefield({
   });
 
   const renderCard = (inst: CardInstance, cardSize: 'sm' | 'md' = 'md') => {
-    const defenderId = draftAttackers[inst.instanceId];
-    const defenderName = defenderId
-      ? gameState.players.find((p) => p.id === defenderId)?.name
+    const draftTarget = draftAttackers[inst.instanceId];
+    const defenderName = draftTarget
+      ? formatAttackTargetName(gameState, draftTarget)
       : undefined;
     const blockingAttackerId = draftBlockers[inst.instanceId];
     const blockingName = blockingAttackerId
       ? gameState.cards[blockingAttackerId]?.card.name
       : undefined;
     const isActiveAttacker = gameState.combat.attackers.some((a) => a.attackerId === inst.instanceId);
-    const isActiveBlocker = gameState.combat.blockers.some((b) => b.blockerId === inst.instanceId);
+    const activeBlock = gameState.combat.blockers.find((b) => b.blockerId === inst.instanceId);
+    const isActiveBlocker = Boolean(activeBlock);
+
+    // 1-based damage-assignment order badge when 2+ blockers share the same attacker
+    let blockOrderIndex: number | undefined;
+    if (blockingAttackerId) {
+      const siblingDraftIds = Object.entries(draftBlockers)
+        .filter(([, atkId]) => atkId === blockingAttackerId)
+        .map(([bId]) => bId);
+      if (siblingDraftIds.length > 1) {
+        const idx = siblingDraftIds.indexOf(inst.instanceId);
+        if (idx >= 0) blockOrderIndex = idx + 1;
+      }
+    } else if (activeBlock) {
+      const atk = gameState.combat.attackers.find(
+        (a) => a.attackerId === activeBlock.blockingAttackerId,
+      );
+      if (atk && atk.blockerIds.length > 1) {
+        const idx = atk.blockerIds.indexOf(inst.instanceId);
+        if (idx >= 0) blockOrderIndex = idx + 1;
+      }
+    }
 
     return (
       <BattlefieldCard
@@ -444,13 +542,14 @@ export function YourBattlefield({
         canTapForMana={canTapForManaIds.has(inst.instanceId)}
         canActivate={activatablePermanentIds.has(inst.instanceId)}
         canAttack={isDeclareAttackers && canAttackIds.has(inst.instanceId)}
-        isDraftAttacker={Boolean(defenderId)}
+        isDraftAttacker={Boolean(draftTarget)}
         draftDefenderName={defenderName}
         canBlock={isDeclareBlockers && canBlockIds.has(inst.instanceId)}
         isDraftBlocker={Boolean(blockingAttackerId)}
         draftBlockingName={blockingName}
         isActiveAttacker={isActiveAttacker}
         isActiveBlocker={isActiveBlocker}
+        blockOrderIndex={blockOrderIndex}
         isTargetable={isCardTargetable(inst)}
         isTargeted={isCardTargeted(inst.instanceId)}
         draggableCard
@@ -467,6 +566,19 @@ export function YourBattlefield({
   const cmdThreshold = gameState.settings.commanderDamageThreshold;
   const draftAttackerEntries = Object.entries(draftAttackers);
   const draftBlockerEntries = Object.entries(draftBlockers);
+  const draftTotalPower = draftAttackerEntries.reduce((sum, [atkId]) => {
+    const pt = getEffectivePowerToughness(gameState, atkId);
+    return sum + Math.max(0, pt?.power ?? 0);
+  }, 0);
+  const hasIncompleteMenaceDraft = useMemo(() => {
+    if (!isDeclareBlockers) return false;
+    return incomingAttackers.some((atk) => {
+      const kws = getEffectiveKeywords(gameState, atk.attackerId);
+      if (!kws.some((k) => k.toLowerCase() === 'menace')) return false;
+      const count = draftBlockerEntries.filter(([, targetAtkId]) => targetAtkId === atk.attackerId).length;
+      return count === 1;
+    });
+  }, [draftBlockerEntries, gameState, incomingAttackers, isDeclareBlockers]);
 
   // Right-flank zone piles
   const cmdZoneIds = gameState.zones.command[myPlayerId] ?? [];
@@ -730,6 +842,25 @@ export function YourBattlefield({
         </div>
       )}
 
+      {/* Contextual Combat Banner: Beginning of Combat */}
+      {isBeginningOfCombat && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b shrink-0 text-xs"
+          style={{
+            backgroundColor: 'rgba(251, 191, 36, 0.1)',
+            borderColor: 'rgba(251, 191, 36, 0.35)',
+          }}
+        >
+          <div className="flex items-center gap-2 flex-wrap">
+            <Swords className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-warning)' }} />
+            <strong style={{ color: 'var(--text-primary)' }}>Beginning of Combat</strong>
+            <span style={{ color: 'var(--text-secondary)' }}>
+              — Cast instant-speed combat tricks or click &ldquo;To Attackers&rdquo; (Space) to choose attackers.
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Contextual Combat Banner: Declare Attackers */}
       {isDeclareAttackers && (
         <div
@@ -743,24 +874,39 @@ export function YourBattlefield({
             <Swords className="w-4 h-4 shrink-0" style={{ color: 'var(--status-damage)' }} />
             <strong style={{ color: 'var(--text-primary)' }}>Declare Attackers</strong>
             <span style={{ color: 'var(--text-secondary)' }}>
-              ({canAttackIds.size} eligible) — Click creatures to toggle attack.
+              ({canAttackIds.size} eligible) — Click creatures to attack or drag them onto an opponent / Planeswalker.
             </span>
+            {draftAttackerEntries.length > 0 && (
+              <span
+                className="rounded px-1.5 py-0.5 font-mono text-[11px] font-bold"
+                style={{
+                  backgroundColor: 'rgba(248, 113, 113, 0.22)',
+                  color: 'var(--status-damage)',
+                }}
+              >
+                {draftAttackerEntries.length}⚔ · {draftTotalPower} Pwr
+              </span>
+            )}
 
             {livingOpponents.length > 0 && (
               <div className="inline-flex items-center gap-1 flex-wrap">
                 <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                  Defending player:
+                  Attack target:
                 </span>
                 {livingOpponents.map((opp) => {
-                  const assignedCount = draftAttackerEntries.filter(([, defId]) => defId === opp.id).length;
+                  const target: DraftAttackTarget = { defendingPlayerId: opp.id };
+                  const assignedCount = draftAttackerEntries.filter(([, t]) =>
+                    isSameAttackTarget(t, target),
+                  ).length;
+                  const isSelectedTarget = isSameAttackTarget(defaultAttackTarget, target);
                   return (
                     <button
                       key={opp.id}
                       type="button"
-                      onClick={() => onChangeDefaultDefender(opp.id)}
+                      onClick={() => onChangeDefaultAttackTarget(target)}
                       className="rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
                       style={
-                        defaultDefenderId === opp.id
+                        isSelectedTarget
                           ? { backgroundColor: 'var(--status-damage)', color: '#120909' }
                           : {
                               backgroundColor: 'var(--bg-elevated)',
@@ -770,6 +916,39 @@ export function YourBattlefield({
                       }
                     >
                       {opp.name} ({opp.life})
+                      {assignedCount > 0 ? ` · ${assignedCount}⚔` : ''}
+                    </button>
+                  );
+                })}
+                {attackablePlaneswalkers.map(({ instance: pw, controllerName, loyalty }) => {
+                  const target: DraftAttackTarget = {
+                    defendingPlayerId: pw.controllerId,
+                    defendingPlaneswalkerId: pw.instanceId,
+                  };
+                  const assignedCount = draftAttackerEntries.filter(([, t]) =>
+                    isSameAttackTarget(t, target),
+                  ).length;
+                  const isSelectedTarget = isSameAttackTarget(defaultAttackTarget, target);
+                  return (
+                    <button
+                      key={pw.instanceId}
+                      type="button"
+                      onClick={() => onChangeDefaultAttackTarget(target)}
+                      aria-label={`Attack Planeswalker ${pw.card.name}`}
+                      title={`Attack ${controllerName}'s Planeswalker ${pw.card.name} (${loyalty} loyalty)`}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+                      style={
+                        isSelectedTarget
+                          ? { backgroundColor: 'var(--status-warning)', color: '#120909' }
+                          : {
+                              backgroundColor: 'rgba(251, 191, 36, 0.14)',
+                              color: 'var(--status-warning)',
+                              border: '1px solid rgba(251, 191, 36, 0.45)',
+                            }
+                      }
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      ◆ {pw.card.name} ({loyalty})
                       {assignedCount > 0 ? ` · ${assignedCount}⚔` : ''}
                     </button>
                   );
@@ -791,8 +970,8 @@ export function YourBattlefield({
                 }}
               >
                 Attack All ({canAttackIds.size})
-                {defaultDefenderId
-                  ? ` → ${livingOpponents.find((o) => o.id === defaultDefenderId)?.name ?? ''}`
+                {defaultAttackTarget
+                  ? ` → ${formatAttackTargetName(gameState, defaultAttackTarget)}`
                   : ''}
               </button>
             )}
@@ -823,39 +1002,76 @@ export function YourBattlefield({
             </button>
           </div>
 
-          {draftAttackerEntries.length > 0 && livingOpponents.length > 1 && (
-            <div className="w-full flex items-center gap-2 flex-wrap pt-1 border-t" style={{ borderColor: 'rgba(248, 113, 113, 0.25)' }}>
-              {draftAttackerEntries.map(([attackerId, defenderId]) => {
-                const card = gameState.cards[attackerId];
-                if (!card) return null;
-                return (
-                  <div
-                    key={attackerId}
-                    className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px]"
-                    style={{
-                      backgroundColor: 'var(--bg-surface)',
-                      border: '1px solid var(--border-subtle)',
-                    }}
-                  >
-                    <span style={{ color: 'var(--text-primary)' }}>{card.card.name}</span>
-                    <span style={{ color: 'var(--text-muted)' }}>→</span>
-                    <select
-                      value={defenderId}
-                      onChange={(e) => onAssignAttackerDefender(attackerId, e.target.value)}
-                      className="rounded px-1 py-0.5 text-[11px] outline-none"
-                      style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
-                    >
-                      {livingOpponents.map((opp) => (
-                        <option key={opp.id} value={opp.id}>
-                          {opp.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                );
-              })}
+          {goadedAttackersInfo.length > 0 && (
+            <div
+              className="w-full flex items-center gap-1.5 flex-wrap pt-1 border-t text-[11px]"
+              style={{ borderColor: 'rgba(251, 191, 36, 0.28)', color: 'var(--status-warning)' }}
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <strong>Goaded:</strong>
+              {goadedAttackersInfo.map((g) => (
+                <span key={g.instanceId}>
+                  {g.name} must attack
+                  {g.goaderNames.length > 0 ? ` (other than ${g.goaderNames.join(', ')} if able)` : ''}.
+                </span>
+              ))}
             </div>
           )}
+
+          {draftAttackerEntries.length > 0 &&
+            (livingOpponents.length > 1 || attackablePlaneswalkers.length > 0) && (
+              <div
+                className="w-full flex items-center gap-2 flex-wrap pt-1 border-t"
+                style={{ borderColor: 'rgba(248, 113, 113, 0.25)' }}
+              >
+                {draftAttackerEntries.map(([attackerId, target]) => {
+                  const card = gameState.cards[attackerId];
+                  if (!card) return null;
+                  return (
+                    <div
+                      key={attackerId}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px]"
+                      style={{
+                        backgroundColor: 'var(--bg-surface)',
+                        border: '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      <span style={{ color: 'var(--text-primary)' }}>{card.card.name}</span>
+                      <span style={{ color: 'var(--text-muted)' }}>→</span>
+                      <select
+                        aria-label={`Attack target for ${card.card.name}`}
+                        value={encodeAttackTargetKey(target)}
+                        onChange={(e) =>
+                          onAssignAttackerTarget(attackerId, decodeAttackTargetKey(e.target.value))
+                        }
+                        className="rounded px-1 py-0.5 text-[11px] outline-none"
+                        style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
+                      >
+                        {livingOpponents.map((opp) => (
+                          <option
+                            key={opp.id}
+                            value={encodeAttackTargetKey({ defendingPlayerId: opp.id })}
+                          >
+                            {opp.name}
+                          </option>
+                        ))}
+                        {attackablePlaneswalkers.map(({ instance: pw, controllerName, loyalty }) => (
+                          <option
+                            key={pw.instanceId}
+                            value={encodeAttackTargetKey({
+                              defendingPlayerId: pw.controllerId,
+                              defendingPlaneswalkerId: pw.instanceId,
+                            })}
+                          >
+                            ◆ {pw.card.name} ({controllerName}, {loyalty} loyal)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
         </div>
       )}
 
@@ -876,6 +1092,25 @@ export function YourBattlefield({
             <span style={{ color: 'var(--text-secondary)' }}>
               — Cast instant-speed responses or click &ldquo;To Blockers&rdquo; (Space) to continue combat.
             </span>
+            {gameState.combat.attackers.map((atk) => {
+              const c = gameState.cards[atk.attackerId];
+              return (
+                <span
+                  key={atk.attackerId}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]"
+                  style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)' }}
+                >
+                  <strong>{c?.card.name ?? 'Attacker'}</strong>
+                  <span style={{ color: 'var(--text-muted)' }}>→</span>
+                  <span>
+                    {formatAttackTargetName(gameState, {
+                      defendingPlayerId: atk.defendingPlayerId,
+                      defendingPlaneswalkerId: atk.defendingPlaneswalkerId,
+                    })}
+                  </span>
+                </span>
+              );
+            })}
           </div>
         </div>
       )}
@@ -890,14 +1125,26 @@ export function YourBattlefield({
           }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs">
-              <Shield className="w-4 h-4" style={{ color: 'var(--accent-hover)' }} />
+            <div className="flex items-center gap-2 flex-wrap text-xs">
+              <Shield className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-hover)' }} />
               <strong style={{ color: 'var(--text-primary)' }}>Declare Blockers</strong>
               <span style={{ color: 'var(--text-secondary)' }}>
                 {selectedBlockerId
-                  ? `Selected ${gameState.cards[selectedBlockerId]?.card.name ?? 'blocker'} — click an incoming attacker below to assign.`
-                  : 'Click one of your highlighted creatures below, then click an incoming attacker.'}
+                  ? `Selected ${gameState.cards[selectedBlockerId]?.card.name ?? 'blocker'} — click a legal incoming attacker below (or on the board) to block.`
+                  : 'Click one of your highlighted creatures below, then click an incoming attacker (or drag a blocker onto one).'}
               </span>
+              {hasIncompleteMenaceDraft && (
+                <span
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                  style={{
+                    backgroundColor: 'rgba(251, 191, 36, 0.2)',
+                    color: 'var(--status-warning)',
+                  }}
+                >
+                  <AlertTriangle className="w-3 h-3" />
+                  Menace requires 2+ blockers
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-1.5">
               {draftBlockerEntries.length > 0 && (
@@ -930,9 +1177,17 @@ export function YourBattlefield({
               if (!inst) return null;
               const pt = getEffectivePowerToughness(gameState, inst.instanceId);
               const kws = getEffectiveKeywords(gameState, inst.instanceId);
+              const hasMenace = kws.some((k) => k.toLowerCase() === 'menace');
               const assignedBlockers = draftBlockerEntries.filter(
                 ([, targetAtkId]) => targetAtkId === atk.attackerId,
               );
+              const blockReason = selectedBlockerId
+                ? getBlockIneligibilityReason(gameState, selectedBlockerId, atk.attackerId)
+                : null;
+              const canAssignSelected = Boolean(selectedBlockerId && !blockReason);
+              const pwTarget = atk.defendingPlaneswalkerId
+                ? gameState.cards[atk.defendingPlaneswalkerId]
+                : undefined;
 
               return (
                 <button
@@ -940,23 +1195,57 @@ export function YourBattlefield({
                   type="button"
                   onClick={() => {
                     if (selectedBlockerId) {
-                      onAssignBlockerToAttacker(selectedBlockerId, atk.attackerId);
+                      if (!blockReason) {
+                        onAssignBlockerToAttacker(selectedBlockerId, atk.attackerId);
+                      }
                     } else {
                       onInspectPin(atk.attackerId);
                     }
                   }}
+                  onDragOver={(e) => {
+                    const payload = activeDrag ?? getActiveCardDrag();
+                    if (
+                      payload &&
+                      payload.source === 'battlefield' &&
+                      canBlockIds.has(payload.instanceId) &&
+                      !getBlockIneligibilityReason(gameState, payload.instanceId, atk.attackerId)
+                    ) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                    }
+                  }}
+                  onDrop={(e) => {
+                    const payload = decodeCardDrag(e);
+                    if (
+                      payload &&
+                      payload.source === 'battlefield' &&
+                      canBlockIds.has(payload.instanceId) &&
+                      !getBlockIneligibilityReason(gameState, payload.instanceId, atk.attackerId)
+                    ) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onAssignBlockerToAttacker(payload.instanceId, atk.attackerId);
+                      clearCardDrag();
+                      onCardDragChange?.(null);
+                    }
+                  }}
                   onMouseEnter={() => onInspectHover(atk.attackerId)}
                   onMouseLeave={() => onInspectHover(null)}
-                  className="flex items-center gap-2 rounded-[var(--radius-sm)] border px-2.5 py-1.5 text-left shrink-0 cursor-pointer"
+                  className={`flex items-center gap-2 rounded-[var(--radius-sm)] border px-2.5 py-1.5 text-left shrink-0 cursor-pointer ${
+                    blockReason ? 'opacity-60' : ''
+                  }`}
                   style={{
                     backgroundColor: 'var(--bg-surface)',
-                    borderColor: selectedBlockerId
+                    borderColor: canAssignSelected
                       ? 'var(--status-warning)'
-                      : 'rgba(248, 113, 113, 0.5)',
+                      : blockReason
+                        ? 'var(--border-subtle)'
+                        : 'rgba(248, 113, 113, 0.5)',
                   }}
+                  title={blockReason ? `Cannot block: ${blockReason}` : undefined}
                 >
                   <div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
                         {inst.card.name}
                       </span>
@@ -970,10 +1259,36 @@ export function YourBattlefield({
                           {pt.power}/{pt.toughness}
                         </span>
                       )}
+                      <span
+                        className="rounded px-1 py-0.5 text-[9px] font-semibold"
+                        style={{
+                          backgroundColor: pwTarget
+                            ? 'rgba(251, 191, 36, 0.16)'
+                            : 'rgba(248, 113, 113, 0.14)',
+                          color: pwTarget ? 'var(--status-warning)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        → {pwTarget ? `◆ ${pwTarget.card.name}` : 'You'}
+                      </span>
                     </div>
                     {kws.length > 0 && (
                       <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                         {kws.join(', ')}
+                      </div>
+                    )}
+                    {blockReason && (
+                      <div className="text-[10px] font-semibold mt-0.5" style={{ color: 'var(--status-damage)' }}>
+                        Can&apos;t block: {blockReason}
+                      </div>
+                    )}
+                    {canAssignSelected && (
+                      <div className="text-[10px] font-semibold mt-0.5" style={{ color: 'var(--status-warning)' }}>
+                        Click to assign block
+                      </div>
+                    )}
+                    {hasMenace && assignedBlockers.length === 1 && (
+                      <div className="text-[10px] font-semibold mt-0.5" style={{ color: 'var(--status-warning)' }}>
+                        Menace: needs 1 more blocker (1/2)
                       </div>
                     )}
                     {assignedBlockers.length > 0 && (
@@ -981,7 +1296,7 @@ export function YourBattlefield({
                         <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                           Blocked by:
                         </span>
-                        {assignedBlockers.map(([blockerId]) => {
+                        {assignedBlockers.map(([blockerId], idx) => {
                           const bName = gameState.cards[blockerId]?.card.name ?? 'Blocker';
                           return (
                             <span
@@ -1006,6 +1321,7 @@ export function YourBattlefield({
                               }}
                               title="Click to unassign blocker"
                             >
+                              {assignedBlockers.length > 1 ? `#${idx + 1} ` : ''}
                               {bName} ×
                             </span>
                           );
@@ -1020,59 +1336,110 @@ export function YourBattlefield({
         </div>
       )}
 
-      {/* Active Combat Summary */}
-      {gameState.combat.active &&
+      {/* Waiting for defending players / Blockers locked summary */}
+      {isWaitingOtherBlockers && (
+        <div
+          className="flex flex-wrap items-center gap-2 px-3 py-1.5 border-b shrink-0 text-[11px]"
+          style={{
+            backgroundColor: 'rgba(59, 130, 246, 0.1)',
+            borderColor: 'rgba(59, 130, 246, 0.32)',
+          }}
+        >
+          <Shield className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+          <strong style={{ color: 'var(--text-primary)' }}>Declare Blockers</strong>
+          <span style={{ color: 'var(--text-secondary)' }}>
+            {(() => {
+              const prioPlayer = gameState.players[gameState.priorityPlayerIndex];
+              if (prioPlayer && prioPlayer.id !== myPlayerId) {
+                return `— Waiting on ${prioPlayer.name} to declare blockers or pass.`;
+              }
+              const nextStepLabel = hasFirstStrikeDamageStep(gameState)
+                ? 'To First Strike'
+                : 'To Damage';
+              return `— Blockers set. Cast instant-speed responses or click "${nextStepLabel}" (Space).`;
+            })()}
+          </span>
+        </div>
+      )}
+
+      {/* Active Combat / Damage Substep Summary + Damage Feedback Recap */}
+      {((gameState.combat.active &&
         gameState.combat.attackers.length > 0 &&
         gameState.step !== 'declare_attackers' &&
-        gameState.step !== 'declare_blockers' && (
-          <div
-            className="flex flex-wrap items-center gap-2 px-3 py-1.5 border-b shrink-0 text-[11px]"
-            style={{
-              backgroundColor: 'rgba(248, 113, 113, 0.08)',
-              borderColor: 'rgba(248, 113, 113, 0.28)',
-            }}
+        gameState.step !== 'declare_blockers') ||
+        recentCombatDamage.length > 0) && (
+        <div
+          className="flex flex-wrap items-center gap-2 px-3 py-1.5 border-b shrink-0 text-[11px]"
+          style={{
+            backgroundColor: 'rgba(248, 113, 113, 0.08)',
+            borderColor: 'rgba(248, 113, 113, 0.28)',
+          }}
+        >
+          <span
+            className="inline-flex items-center gap-1 font-semibold uppercase text-[10px]"
+            style={{ color: 'var(--status-damage)' }}
           >
-            <span className="inline-flex items-center gap-1 font-semibold uppercase text-[10px]" style={{ color: 'var(--status-damage)' }}>
-              <Swords className="w-3.5 h-3.5" />
-              Active Combat
+            <Swords className="w-3.5 h-3.5" />
+            {STEP_LABELS[gameState.step]}
+          </span>
+          {gameState.combat.attackers.map((atk) => {
+            const attackerCard = gameState.cards[atk.attackerId];
+            const targetLabel = formatAttackTargetName(gameState, {
+              defendingPlayerId: atk.defendingPlayerId,
+              defendingPlaneswalkerId: atk.defendingPlaneswalkerId,
+            });
+            const blockerLabels = atk.blockerIds
+              .map((bId, idx) => {
+                const name = gameState.cards[bId]?.card.name;
+                if (!name) return null;
+                return atk.blockerIds.length > 1 ? `#${idx + 1} ${name}` : name;
+              })
+              .filter(Boolean);
+            const pt = attackerCard
+              ? getEffectivePowerToughness(gameState, attackerCard.instanceId)
+              : null;
+            return (
+              <span
+                key={atk.attackerId}
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5"
+                style={{
+                  backgroundColor: 'var(--bg-surface)',
+                  border: '1px solid rgba(255,255,255,0.08)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <strong>{attackerCard?.card.name ?? 'Attacker'}</strong>
+                {pt && (
+                  <span className="font-mono text-[10px]" style={{ color: 'var(--status-damage)' }}>
+                    ({pt.power}/{pt.toughness})
+                  </span>
+                )}
+                <span style={{ color: 'var(--text-muted)' }}>→</span>
+                <span>{targetLabel}</span>
+                {blockerLabels.length > 0 && (
+                  <span style={{ color: 'var(--accent-hover)' }}>
+                    [Blocked: {blockerLabels.join(', ')}]
+                  </span>
+                )}
+              </span>
+            );
+          })}
+          {recentCombatDamage.map((summary, idx) => (
+            <span
+              key={`dmg-${idx}-${summary}`}
+              data-testid="combat-damage-recap-chip"
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium"
+              style={{
+                backgroundColor: 'rgba(248, 113, 113, 0.16)',
+                color: '#fecaca',
+                border: '1px solid rgba(248, 113, 113, 0.35)',
+              }}
+            >
+              {summary}
             </span>
-            {gameState.combat.attackers.map((atk) => {
-              const attackerCard = gameState.cards[atk.attackerId];
-              const defender = gameState.players.find((p) => p.id === atk.defendingPlayerId);
-              const blockerNames = atk.blockerIds
-                .map((bId) => gameState.cards[bId]?.card.name)
-                .filter(Boolean);
-              const pt = attackerCard
-                ? getEffectivePowerToughness(gameState, attackerCard.instanceId)
-                : null;
-              return (
-                <span
-                  key={atk.attackerId}
-                  className="inline-flex items-center gap-1 rounded px-2 py-0.5"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    border: '1px solid rgba(255,255,255,0.08)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <strong>{attackerCard?.card.name ?? 'Attacker'}</strong>
-                  {pt && (
-                    <span className="font-mono text-[10px]" style={{ color: 'var(--status-damage)' }}>
-                      ({pt.power}/{pt.toughness})
-                    </span>
-                  )}
-                  <span style={{ color: 'var(--text-muted)' }}>→</span>
-                  <span>{defender?.name ?? 'Player'}</span>
-                  {blockerNames.length > 0 && (
-                    <span style={{ color: 'var(--accent-hover)' }}>
-                      [Blocked: {blockerNames.join(', ')}]
-                    </span>
-                  )}
-                </span>
-              );
-            })}
-          </div>
-        )}
+          ))}
+        </div>
+      )}
 
       {/* =================================================================
           DEFAULT TABLETOP ZONE GEOMETRY

@@ -400,6 +400,30 @@ export function detectVfxDiff(
         });
       }
 
+      // Detect Planeswalker loyalty damage during combat or direct damage
+      const prevLoyalty = prevCard.counters['loyalty'] ?? 0;
+      const nextLoyalty = nextCard.counters['loyalty'] ?? 0;
+      const loyaltyLoss = prevLoyalty - nextLoyalty;
+      if (loyaltyLoss > 0 && nextCard.card.typeLine.toLowerCase().includes('planeswalker')) {
+        const isDamageHit =
+          next.phase === 'combat' ||
+          newLogs.some(
+            (l) =>
+              l.category === 'damage' &&
+              (l.instanceId === id || l.cardName === nextCard.card.name),
+          );
+        if (isDamageHit) {
+          setPulse(id, 'damage');
+          pushEvent('combat_damage', `pw-${id}`, {
+            label: `${nextCard.card.name} -${loyaltyLoss} Loyalty`,
+            detail: `Loyalty: ${nextLoyalty}`,
+            targetInstanceId: id,
+            targetPlayerId: nextCard.controllerId,
+            amount: loyaltyLoss,
+          });
+        }
+      }
+
       const prevPlus = prevCard.counters['+1/+1'] ?? 0;
       const nextPlus = nextCard.counters['+1/+1'] ?? 0;
       const plusDelta = nextPlus - prevPlus;
@@ -615,6 +639,19 @@ export function detectVfxDiff(
         prev.step === 'first_strike_damage';
 
       const cmdDmgIncreased = hasCommanderDamageIncrease(prevPlayer, nextPlayer);
+      let cmdDetailSuffix = '';
+      if (cmdDmgIncreased) {
+        let maxNewCmd = 0;
+        for (const [cmdId, nextDmg] of Object.entries(nextPlayer.commanderDamageTaken)) {
+          const prevDmg = prevPlayer.commanderDamageTaken[cmdId] ?? 0;
+          if (nextDmg > prevDmg && nextDmg > maxNewCmd) {
+            maxNewCmd = nextDmg;
+          }
+        }
+        if (maxNewCmd > 0) {
+          cmdDetailSuffix = ` · Cmd dmg: ${maxNewCmd}/${next.settings.commanderDamageThreshold}`;
+        }
+      }
       const combatLogHit = newLogs.some(
         (entry) =>
           /combat damage/i.test(entry.message) &&
@@ -626,7 +663,7 @@ export function detectVfxDiff(
         label: isCombat
           ? `${nextPlayer.name} -${lost} Combat`
           : `${nextPlayer.name} -${lost} Life`,
-        detail: `Life total: ${nextPlayer.life}`,
+        detail: `Life total: ${nextPlayer.life}${cmdDetailSuffix}`,
         targetPlayerId: nextPlayer.id,
         amount: lost,
       });

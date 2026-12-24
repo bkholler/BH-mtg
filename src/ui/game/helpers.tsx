@@ -61,6 +61,75 @@ export const STEP_LABELS: Record<Step, string> = {
   cleanup: 'Cleanup',
 };
 
+/** Compact combat substep chip labels shown inside the TopControlBar phase rail. */
+export const COMBAT_SUBSTEP_SHORT: Partial<Record<Step, string>> = {
+  beginning_of_combat: 'Begin',
+  declare_attackers: 'Attackers',
+  declare_blockers: 'Blockers',
+  first_strike_damage: 'First Strike',
+  combat_damage: 'Damage',
+  end_of_combat: 'End',
+};
+
+/** Represents a drafted or active attack destination: either a defending player or a defending Planeswalker. */
+export interface DraftAttackTarget {
+  defendingPlayerId: string;
+  defendingPlaneswalkerId?: string;
+}
+
+export function encodeAttackTargetKey(target: DraftAttackTarget): string {
+  return target.defendingPlaneswalkerId
+    ? `${target.defendingPlayerId}::pw::${target.defendingPlaneswalkerId}`
+    : target.defendingPlayerId;
+}
+
+export function decodeAttackTargetKey(key: string): DraftAttackTarget {
+  const sepIdx = key.indexOf('::pw::');
+  if (sepIdx !== -1) {
+    return {
+      defendingPlayerId: key.slice(0, sepIdx),
+      defendingPlaneswalkerId: key.slice(sepIdx + 6),
+    };
+  }
+  return { defendingPlayerId: key };
+}
+
+export function isSameAttackTarget(
+  a: DraftAttackTarget | null | undefined,
+  b: DraftAttackTarget | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.defendingPlayerId === b.defendingPlayerId &&
+    (a.defendingPlaneswalkerId ?? undefined) === (b.defendingPlaneswalkerId ?? undefined)
+  );
+}
+
+export function formatAttackTargetName(state: GameState, target: DraftAttackTarget): string {
+  if (target.defendingPlaneswalkerId) {
+    const pw = state.cards[target.defendingPlaneswalkerId];
+    return pw ? `◆ ${pw.card.name}` : '◆ Planeswalker';
+  }
+  return state.players.find((p) => p.id === target.defendingPlayerId)?.name ?? 'Opponent';
+}
+
+/** Collect damage log messages emitted during the current combat phase for clean inline combat feedback. */
+export function getRecentCombatDamageSummary(state: GameState): string[] {
+  const results: string[] = [];
+  for (let i = state.log.length - 1; i >= 0; i--) {
+    const entry = state.log[i];
+    if (entry.turn !== state.turnNumber) break;
+    if (entry.category === 'combat' && entry.message.includes('declares attackers')) break;
+    if (
+      entry.category === 'damage' &&
+      (entry.step === 'first_strike_damage' || entry.step === 'combat_damage')
+    ) {
+      results.push(entry.message);
+    }
+  }
+  return results.reverse();
+}
+
 export const MANA_COLORS: ManaColor[] = ['W', 'U', 'B', 'R', 'G', 'C'];
 
 export const MANA_TOKEN_VAR: Record<ManaColor, string> = {

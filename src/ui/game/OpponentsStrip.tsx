@@ -12,7 +12,7 @@ import {
   Swords,
   X,
 } from 'lucide-react';
-import { getPlayerBoardPower } from '@/engine';
+import { getBlockIneligibilityReason, getPlayerBoardPower } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
 import type { CardInstance, GameAction, GameState, PlayerState, TargetRef } from '@/types';
 import { BattlefieldCard, StackedLandTile } from './BattlefieldCard';
@@ -30,6 +30,8 @@ import {
   getCommanderPlaymatStyle,
   getDedicatedZoneCategory,
   isBasicLandType,
+  isSameAttackTarget,
+  type DraftAttackTarget,
 } from './helpers';
 
 export interface OpponentsStripProps {
@@ -44,11 +46,15 @@ export interface OpponentsStripProps {
   expandedOpponentId: string | null;
   onToggleExpandOpponent: (playerId: string) => void;
   onInspectFullBoard: (playerId: string) => void;
-  selectedDefenderId?: string | null;
-  draftAttackers?: Record<string, string>;
+  selectedAttackTarget?: DraftAttackTarget | null;
+  draftAttackers?: Record<string, DraftAttackTarget>;
+  attackablePlaneswalkerIds?: Set<string>;
   isDeclareAttackersActive?: boolean;
-  onSelectDefender?: (playerId: string) => void;
-  onAssignAttackerDefender?: (attackerId: string, defenderId: string) => void;
+  onSelectAttackTarget?: (target: DraftAttackTarget) => void;
+  onAssignAttackerTarget?: (attackerId: string, target: DraftAttackTarget) => void;
+  isDeclareBlockersActive?: boolean;
+  selectedBlockerId?: string | null;
+  onAssignBlockerToAttacker?: (blockerId: string, attackerId: string) => void;
   isPlayerTargetable: (playerId: string) => boolean;
   isPlayerTargeted: (playerId: string) => boolean;
   onTargetPlayer: (playerId: string) => void;
@@ -79,11 +85,15 @@ export function OpponentsStrip({
   expandedOpponentId,
   onToggleExpandOpponent,
   onInspectFullBoard,
-  selectedDefenderId,
+  selectedAttackTarget,
   draftAttackers = {},
+  attackablePlaneswalkerIds = EMPTY_SET,
   isDeclareAttackersActive = false,
-  onSelectDefender,
-  onAssignAttackerDefender,
+  onSelectAttackTarget,
+  onAssignAttackerTarget,
+  isDeclareBlockersActive = false,
+  selectedBlockerId = null,
+  onAssignBlockerToAttacker,
   isPlayerTargetable,
   isPlayerTargeted,
   onTargetPlayer,
@@ -222,9 +232,17 @@ export function OpponentsStrip({
     const targetable = isPlayerTargetable(opp.id);
     const targeted = isPlayerTargeted(opp.id);
     const isAttackTarget = isDeclareAttackersActive && !opp.eliminated;
-    const isSelectedDefender = isAttackTarget && selectedDefenderId === opp.id;
+    const isSelectedDefender =
+      isAttackTarget &&
+      selectedAttackTarget?.defendingPlayerId === opp.id &&
+      !selectedAttackTarget.defendingPlaneswalkerId;
     const draftedOnOppCount = isAttackTarget
-      ? Object.values(draftAttackers).filter((defId) => defId === opp.id).length
+      ? Object.values(draftAttackers).filter((t) => t.defendingPlayerId === opp.id).length
+      : 0;
+    const draftedOnOppPwCount = isAttackTarget
+      ? Object.values(draftAttackers).filter(
+          (t) => t.defendingPlayerId === opp.id && Boolean(t.defendingPlaneswalkerId),
+        ).length
       : 0;
     const lifeDelta = playerLifeDeltas[opp.id];
 
@@ -292,14 +310,39 @@ export function OpponentsStrip({
     const handleHeaderAction = () => {
       if (targetable) {
         onTargetPlayer(opp.id);
-      } else if (isAttackTarget && onSelectDefender) {
-        onSelectDefender(opp.id);
+      } else if (isAttackTarget && onSelectAttackTarget) {
+        onSelectAttackTarget({ defendingPlayerId: opp.id });
       } else {
         onToggleExpandOpponent(opp.id);
       }
     };
 
     const handleDropOnOppCard = (payload: CardDragPayload, targetInstance: CardInstance) => {
+      if (
+        payload.source === 'battlefield' &&
+        isAttackTarget &&
+        onAssignAttackerTarget &&
+        attackablePlaneswalkerIds.has(targetInstance.instanceId)
+      ) {
+        onAssignAttackerTarget(payload.instanceId, {
+          defendingPlayerId: opp.id,
+          defendingPlaneswalkerId: targetInstance.instanceId,
+        });
+        return;
+      }
+      if (
+        payload.source === 'battlefield' &&
+        isDeclareBlockersActive &&
+        onAssignBlockerToAttacker &&
+        gameState.combat.attackers.some(
+          (a) => a.attackerId === targetInstance.instanceId && a.defendingPlayerId === myPlayerId,
+        )
+      ) {
+        if (getBlockIneligibilityReason(gameState, payload.instanceId, targetInstance.instanceId) === null) {
+          onAssignBlockerToAttacker(payload.instanceId, targetInstance.instanceId);
+        }
+        return;
+      }
       if ((payload.source === 'hand' || payload.source === 'command') && onDropCardToCast) {
         onDropCardToCast(payload, { type: 'card', instanceId: targetInstance.instanceId });
       }
@@ -307,6 +350,41 @@ export function OpponentsStrip({
 
     const renderPermCard = (perm: CardInstance) => {
       const canTarget = isCardTargetable(perm);
+      const isAttackablePw = isAttackTarget && attackablePlaneswalkerIds.has(perm.instanceId);
+      const isSelectedPw =
+        isAttackablePw &&
+        isSameAttackTarget(selectedAttackTarget, {
+          defendingPlayerId: opp.id,
+          defendingPlaneswalkerId: perm.instanceId,
+        });
+      const draftedOnPwCount = isAttackablePw
+        ? Object.values(draftAttackers).filter(
+            (t) => t.defendingPlaneswalkerId === perm.instanceId,
+          ).length
+        : 0;
+      const isIncomingAttackerOnMe =
+        isDeclareBlockersActive &&
+        Boolean(selectedBlockerId) &&
+        gameState.combat.attackers.some(
+          (a) => a.attackerId === perm.instanceId && a.defendingPlayerId === myPlayerId,
+        );
+      const blkReason =
+        isIncomingAttackerOnMe && selectedBlockerId
+          ? getBlockIneligibilityReason(gameState, selectedBlockerId, perm.instanceId)
+          : null;
+
+      const primaryHandler = canTarget
+        ? onTargetCard
+        : isAttackablePw && onSelectAttackTarget
+          ? (card: CardInstance) =>
+              onSelectAttackTarget({
+                defendingPlayerId: opp.id,
+                defendingPlaneswalkerId: card.instanceId,
+              })
+          : isIncomingAttackerOnMe && selectedBlockerId && onAssignBlockerToAttacker && blkReason === null
+            ? (card: CardInstance) => onAssignBlockerToAttacker(selectedBlockerId, card.instanceId)
+            : undefined;
+
       return (
         <BattlefieldCard
           key={perm.instanceId}
@@ -320,12 +398,21 @@ export function OpponentsStrip({
           animationsEnabled={animationsEnabled}
           isActiveAttacker={gameState.combat.attackers.some((a) => a.attackerId === perm.instanceId)}
           isActiveBlocker={gameState.combat.blockers.some((b) => b.blockerId === perm.instanceId)}
+          isAttackablePlaneswalker={isAttackablePw}
+          isSelectedAttackTarget={isSelectedPw}
+          draftedAttackersOnThisCount={draftedOnPwCount}
+          isSelectableIncomingAttacker={isIncomingAttackerOnMe}
+          blockIneligibilityReason={blkReason}
           isTargetable={canTarget}
           isTargeted={isCardTargeted(perm.instanceId)}
-          onDropOnCard={onDropCardToCast ? handleDropOnOppCard : undefined}
+          onDropOnCard={
+            onDropCardToCast || isAttackablePw || isDeclareBlockersActive
+              ? handleDropOnOppCard
+              : undefined
+          }
           onInspectHover={onInspectHover}
           onInspectPin={onInspectPin}
-          onPrimaryAction={canTarget ? onTargetCard : undefined}
+          onPrimaryAction={primaryHandler}
           onDispatchAction={onDispatchAction}
         />
       );
@@ -345,7 +432,7 @@ export function OpponentsStrip({
             onDropCardToCast && drag && (drag.source === 'hand' || drag.source === 'command'),
           );
           const isAttackDrop = Boolean(
-            isAttackTarget && onAssignAttackerDefender && drag && drag.source === 'battlefield',
+            isAttackTarget && onAssignAttackerTarget && drag && drag.source === 'battlefield',
           );
           if (!isCastDrop && !isAttackDrop) {
             return;
@@ -361,10 +448,10 @@ export function OpponentsStrip({
           setDragOverOppId(null);
           const payload = decodeCardDrag(e);
           if (!payload) return;
-          if (isAttackTarget && onAssignAttackerDefender && payload.source === 'battlefield') {
+          if (isAttackTarget && onAssignAttackerTarget && payload.source === 'battlefield') {
             e.preventDefault();
             e.stopPropagation();
-            onAssignAttackerDefender(payload.instanceId, opp.id);
+            onAssignAttackerTarget(payload.instanceId, { defendingPlayerId: opp.id });
             clearCardDrag();
             return;
           }
@@ -378,8 +465,8 @@ export function OpponentsStrip({
         onClick={() => {
           if (targetable) {
             onTargetPlayer(opp.id);
-          } else if (isAttackTarget && onSelectDefender) {
-            onSelectDefender(opp.id);
+          } else if (isAttackTarget && onSelectAttackTarget) {
+            onSelectAttackTarget({ defendingPlayerId: opp.id });
           }
         }}
         className={`relative flex flex-col rounded-[var(--radius-md)] border overflow-hidden transition-all ${
@@ -482,7 +569,7 @@ export function OpponentsStrip({
               >
                 <Swords className="w-2.5 h-2.5" />
                 {draftedOnOppCount > 0
-                  ? `Attacking (${draftedOnOppCount})`
+                  ? `Attacking (${draftedOnOppCount}${draftedOnOppPwCount > 0 ? ' · PW' : ''})`
                   : isSelectedDefender
                     ? 'Attack Target'
                     : 'Click to Attack'}
@@ -760,6 +847,42 @@ export function OpponentsStrip({
 
         const renderFocusedCard = (perm: CardInstance) => {
           const canTarget = isCardTargetable(perm);
+          const isAttackablePw =
+            isDeclareAttackersActive && !opp.eliminated && attackablePlaneswalkerIds.has(perm.instanceId);
+          const isSelectedPw =
+            isAttackablePw &&
+            isSameAttackTarget(selectedAttackTarget, {
+              defendingPlayerId: opp.id,
+              defendingPlaneswalkerId: perm.instanceId,
+            });
+          const draftedOnPwCount = isAttackablePw
+            ? Object.values(draftAttackers).filter(
+                (t) => t.defendingPlaneswalkerId === perm.instanceId,
+              ).length
+            : 0;
+          const isIncomingAttackerOnMe =
+            isDeclareBlockersActive &&
+            Boolean(selectedBlockerId) &&
+            gameState.combat.attackers.some(
+              (a) => a.attackerId === perm.instanceId && a.defendingPlayerId === myPlayerId,
+            );
+          const blkReason =
+            isIncomingAttackerOnMe && selectedBlockerId
+              ? getBlockIneligibilityReason(gameState, selectedBlockerId, perm.instanceId)
+              : null;
+
+          const primaryHandler = canTarget
+            ? onTargetCard
+            : isAttackablePw && onSelectAttackTarget
+              ? (card: CardInstance) =>
+                  onSelectAttackTarget({
+                    defendingPlayerId: opp.id,
+                    defendingPlaneswalkerId: card.instanceId,
+                  })
+              : isIncomingAttackerOnMe && selectedBlockerId && onAssignBlockerToAttacker && blkReason === null
+                ? (card: CardInstance) => onAssignBlockerToAttacker(selectedBlockerId, card.instanceId)
+                : undefined;
+
           return (
             <BattlefieldCard
               key={`focus-${perm.instanceId}`}
@@ -773,12 +896,37 @@ export function OpponentsStrip({
               animationsEnabled={animationsEnabled}
               isActiveAttacker={gameState.combat.attackers.some((a) => a.attackerId === perm.instanceId)}
               isActiveBlocker={gameState.combat.blockers.some((b) => b.blockerId === perm.instanceId)}
+              isAttackablePlaneswalker={isAttackablePw}
+              isSelectedAttackTarget={isSelectedPw}
+              draftedAttackersOnThisCount={draftedOnPwCount}
+              isSelectableIncomingAttacker={isIncomingAttackerOnMe}
+              blockIneligibilityReason={blkReason}
               isTargetable={canTarget}
               isTargeted={isCardTargeted(perm.instanceId)}
               onDropOnCard={
-                onDropCardToCast
+                onDropCardToCast || isAttackablePw || isDeclareBlockersActive
                   ? (payload, targetInst) => {
-                      if (payload.source === 'hand' || payload.source === 'command') {
+                      if (
+                        payload.source === 'battlefield' &&
+                        isAttackablePw &&
+                        onAssignAttackerTarget
+                      ) {
+                        onAssignAttackerTarget(payload.instanceId, {
+                          defendingPlayerId: opp.id,
+                          defendingPlaneswalkerId: targetInst.instanceId,
+                        });
+                        return;
+                      }
+                      if (
+                        payload.source === 'battlefield' &&
+                        isDeclareBlockersActive &&
+                        onAssignBlockerToAttacker &&
+                        getBlockIneligibilityReason(gameState, payload.instanceId, targetInst.instanceId) === null
+                      ) {
+                        onAssignBlockerToAttacker(payload.instanceId, targetInst.instanceId);
+                        return;
+                      }
+                      if ((payload.source === 'hand' || payload.source === 'command') && onDropCardToCast) {
                         onDropCardToCast(payload, { type: 'card', instanceId: targetInst.instanceId });
                       }
                     }
@@ -786,7 +934,7 @@ export function OpponentsStrip({
               }
               onInspectHover={onInspectHover}
               onInspectPin={onInspectPin}
-              onPrimaryAction={canTarget ? onTargetCard : undefined}
+              onPrimaryAction={primaryHandler}
               onDispatchAction={onDispatchAction}
             />
           );
@@ -849,13 +997,14 @@ export function OpponentsStrip({
               </div>
 
               <div className="flex items-center gap-1.5">
-                {isDeclareAttackersActive && !opp.eliminated && onSelectDefender && (
+                {isDeclareAttackersActive && !opp.eliminated && onSelectAttackTarget && (
                   <button
                     type="button"
-                    onClick={() => onSelectDefender(opp.id)}
+                    onClick={() => onSelectAttackTarget({ defendingPlayerId: opp.id })}
                     className="inline-flex items-center gap-1 rounded px-2.5 py-0.5 text-[10px] font-bold cursor-pointer"
                     style={
-                      selectedDefenderId === opp.id
+                      selectedAttackTarget?.defendingPlayerId === opp.id &&
+                      !selectedAttackTarget.defendingPlaneswalkerId
                         ? { backgroundColor: 'var(--status-damage)', color: '#120909' }
                         : {
                             backgroundColor: 'rgba(248, 113, 113, 0.18)',
@@ -865,7 +1014,8 @@ export function OpponentsStrip({
                     }
                   >
                     <Swords className="w-3 h-3" />
-                    {selectedDefenderId === opp.id
+                    {selectedAttackTarget?.defendingPlayerId === opp.id &&
+                    !selectedAttackTarget.defendingPlaneswalkerId
                       ? `Attacking ${opp.name}`
                       : `Attack ${opp.name}`}
                   </button>

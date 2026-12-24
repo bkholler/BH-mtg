@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlaskConical, RotateCcw, Trophy, Users, Zap } from 'lucide-react';
-import { getLegalActions } from '@/engine';
+import {
+  getAttackablePlaneswalkers,
+  getLegalActions,
+  hasDefenderDeclaredBlockers,
+} from '@/engine';
 import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
 import type {
   CardInstance,
@@ -20,6 +24,7 @@ import {
   isLandType,
   matchesBattlefieldTargetSpec,
   STEP_LABELS,
+  type DraftAttackTarget,
 } from './helpers';
 import { MulliganOverlay } from './MulliganOverlay';
 import { OpponentBoardModal } from './OpponentBoardModal';
@@ -101,8 +106,8 @@ export function GameTableView({
   } | null>(null);
 
   // Combat UI draft state
-  const [draftAttackers, setDraftAttackers] = useState<Record<string, string>>({});
-  const [defaultDefenderId, setDefaultDefenderId] = useState<string | null>(null);
+  const [draftAttackers, setDraftAttackers] = useState<Record<string, DraftAttackTarget>>({});
+  const [defaultAttackTarget, setDefaultAttackTarget] = useState<DraftAttackTarget | null>(null);
   const [defenderExplicitlyChosen, setDefenderExplicitlyChosen] = useState(false);
   const [bulkAttackAllActive, setBulkAttackAllActive] = useState(false);
   const [draftBlockers, setDraftBlockers] = useState<Record<string, string>>({});
@@ -137,6 +142,11 @@ export function GameTableView({
     [gameState.players, myPlayerId],
   );
 
+  const attackablePlaneswalkerIds = useMemo(
+    () => new Set(getAttackablePlaneswalkers(gameState, myPlayerId)),
+    [gameState, myPlayerId],
+  );
+
   const activePlayer = gameState.players[gameState.activePlayerIndex];
   const isDeclareAttackersActive =
     gameState.status === 'playing' &&
@@ -145,15 +155,28 @@ export function GameTableView({
     activePlayer?.id === myPlayerId &&
     livingOpponents.length > 0;
 
+  const isDeclareBlockersActive =
+    gameState.status === 'playing' &&
+    gameState.step === 'declare_blockers' &&
+    legalActions.hasPriority &&
+    !hasDefenderDeclaredBlockers(gameState, myPlayerId) &&
+    gameState.combat.active &&
+    gameState.combat.attackers.some((a) => a.defendingPlayerId === myPlayerId);
+
   useEffect(() => {
     if (livingOpponents.length === 0) {
-      setDefaultDefenderId(null);
+      setDefaultAttackTarget(null);
       return;
     }
-    if (!defaultDefenderId || !livingOpponents.some((o) => o.id === defaultDefenderId)) {
-      setDefaultDefenderId(livingOpponents[0].id);
+    const targetValid =
+      defaultAttackTarget &&
+      livingOpponents.some((o) => o.id === defaultAttackTarget.defendingPlayerId) &&
+      (!defaultAttackTarget.defendingPlaneswalkerId ||
+        attackablePlaneswalkerIds.has(defaultAttackTarget.defendingPlaneswalkerId));
+    if (!targetValid) {
+      setDefaultAttackTarget({ defendingPlayerId: livingOpponents[0].id });
     }
-  }, [livingOpponents, defaultDefenderId]);
+  }, [attackablePlaneswalkerIds, defaultAttackTarget, livingOpponents]);
 
   useEffect(() => {
     if (gameState.step !== 'declare_attackers' || gameState.combat.attackers.length > 0) {
@@ -210,11 +233,36 @@ export function GameTableView({
         !gameState.pendingChoice &&
         !zoneViewer &&
         !fullBoardOpponentId &&
-        !pendingCast &&
-        legalActions.canPassPriority
+        !pendingCast
       ) {
-        e.preventDefault();
-        onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
+        if (isDeclareAttackersActive && Object.keys(draftAttackers).length > 0) {
+          e.preventDefault();
+          const attackers = Object.entries(draftAttackers).map(([attackerId, target]) => ({
+            attackerId,
+            defendingPlayerId: target.defendingPlayerId,
+            ...(target.defendingPlaneswalkerId
+              ? { defendingPlaneswalkerId: target.defendingPlaneswalkerId }
+              : {}),
+          }));
+          onDispatchAction({ type: 'DECLARE_ATTACKERS', playerId: myPlayerId, attackers });
+          setDraftAttackers({});
+          setDefenderExplicitlyChosen(false);
+          setBulkAttackAllActive(false);
+        } else if (isDeclareBlockersActive && Object.keys(draftBlockers).length > 0) {
+          e.preventDefault();
+          const blockers = Object.entries(draftBlockers).map(
+            ([blockerId, blockingAttackerId]) => ({
+              blockerId,
+              blockingAttackerId,
+            }),
+          );
+          onDispatchAction({ type: 'DECLARE_BLOCKERS', playerId: myPlayerId, blockers });
+          setDraftBlockers({});
+          setSelectedBlockerId(null);
+        } else if (legalActions.canPassPriority) {
+          e.preventDefault();
+          onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
+        }
       }
     };
 
@@ -222,10 +270,14 @@ export function GameTableView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     assistOpen,
+    draftAttackers,
+    draftBlockers,
     expandedOpponentId,
     fullBoardOpponentId,
     gameState.pendingChoice,
     gameState.status,
+    isDeclareAttackersActive,
+    isDeclareBlockersActive,
     legalActions.canPassPriority,
     myPlayerId,
     onDispatchAction,
@@ -497,22 +549,28 @@ export function GameTableView({
     setPendingCast(null);
   }, [myPlayerId, onDispatchAction, pendingCast]);
 
-  const handleSelectDefender = useCallback(
-    (defenderId: string) => {
-      if (!livingOpponents.some((o) => o.id === defenderId)) return;
-      setDefaultDefenderId(defenderId);
+  const handleSelectAttackTarget = useCallback(
+    (target: DraftAttackTarget) => {
+      if (!livingOpponents.some((o) => o.id === target.defendingPlayerId)) return;
+      if (
+        target.defendingPlaneswalkerId &&
+        !attackablePlaneswalkerIds.has(target.defendingPlaneswalkerId)
+      ) {
+        return;
+      }
+      setDefaultAttackTarget(target);
       setDraftAttackers((prev) => {
         const draftedIds = Object.keys(prev);
         if (draftedIds.length === 0) return prev;
         const hasUnselectedEligible = legalActions.canAttackIds.some((id) => !prev[id]);
         // Reassign existing drafted attackers when:
         // 1. User clicked "Attack All", OR
-        // 2. User clicked creatures BEFORE ever choosing an opponent, OR
+        // 2. User clicked creatures BEFORE ever choosing a target, OR
         // 3. All eligible creatures are already drafted (so there are none left to assign separately).
         if (bulkAttackAllActive || !defenderExplicitlyChosen || !hasUnselectedEligible) {
-          const reassigned: Record<string, string> = {};
+          const reassigned: Record<string, DraftAttackTarget> = {};
           for (const id of draftedIds) {
-            reassigned[id] = defenderId;
+            reassigned[id] = target;
           }
           return reassigned;
         }
@@ -520,19 +578,31 @@ export function GameTableView({
       });
       setDefenderExplicitlyChosen(true);
     },
-    [bulkAttackAllActive, defenderExplicitlyChosen, legalActions.canAttackIds, livingOpponents],
+    [
+      attackablePlaneswalkerIds,
+      bulkAttackAllActive,
+      defenderExplicitlyChosen,
+      legalActions.canAttackIds,
+      livingOpponents,
+    ],
   );
 
-  const handleAssignAttackerDefender = useCallback(
-    (attackerId: string, defenderId: string) => {
-      if (!livingOpponents.some((o) => o.id === defenderId)) return;
+  const handleAssignAttackerTarget = useCallback(
+    (attackerId: string, target: DraftAttackTarget) => {
+      if (!livingOpponents.some((o) => o.id === target.defendingPlayerId)) return;
+      if (
+        target.defendingPlaneswalkerId &&
+        !attackablePlaneswalkerIds.has(target.defendingPlaneswalkerId)
+      ) {
+        return;
+      }
       if (!canAttackSet.has(attackerId)) return;
-      setDefaultDefenderId(defenderId);
+      setDefaultAttackTarget(target);
       setDefenderExplicitlyChosen(true);
       setBulkAttackAllActive(false);
-      setDraftAttackers((prev) => ({ ...prev, [attackerId]: defenderId }));
+      setDraftAttackers((prev) => ({ ...prev, [attackerId]: target }));
     },
-    [canAttackSet, livingOpponents],
+    [attackablePlaneswalkerIds, canAttackSet, livingOpponents],
   );
 
   const handleToggleDraftAttacker = useCallback(
@@ -544,29 +614,36 @@ export function GameTableView({
           delete next[attackerId];
           return next;
         }
-        const defender = defaultDefenderId ?? livingOpponents[0]?.id;
-        if (!defender) return prev;
-        return { ...prev, [attackerId]: defender };
+        const fallbackTarget: DraftAttackTarget | undefined =
+          defaultAttackTarget ??
+          (livingOpponents[0] ? { defendingPlayerId: livingOpponents[0].id } : undefined);
+        if (!fallbackTarget) return prev;
+        return { ...prev, [attackerId]: fallbackTarget };
       });
     },
-    [defaultDefenderId, livingOpponents],
+    [defaultAttackTarget, livingOpponents],
   );
 
   const handleAttackAll = useCallback(() => {
-    const defender = defaultDefenderId ?? livingOpponents[0]?.id;
-    if (!defender) return;
-    const next: Record<string, string> = {};
+    const target: DraftAttackTarget | undefined =
+      defaultAttackTarget ??
+      (livingOpponents[0] ? { defendingPlayerId: livingOpponents[0].id } : undefined);
+    if (!target) return;
+    const next: Record<string, DraftAttackTarget> = {};
     for (const id of legalActions.canAttackIds) {
-      next[id] = defender;
+      next[id] = target;
     }
     setBulkAttackAllActive(true);
     setDraftAttackers(next);
-  }, [defaultDefenderId, legalActions.canAttackIds, livingOpponents]);
+  }, [defaultAttackTarget, legalActions.canAttackIds, livingOpponents]);
 
   const handleConfirmAttackers = useCallback(() => {
-    const attackers = Object.entries(draftAttackers).map(([attackerId, defendingPlayerId]) => ({
+    const attackers = Object.entries(draftAttackers).map(([attackerId, target]) => ({
       attackerId,
-      defendingPlayerId,
+      defendingPlayerId: target.defendingPlayerId,
+      ...(target.defendingPlaneswalkerId
+        ? { defendingPlaneswalkerId: target.defendingPlaneswalkerId }
+        : {}),
     }));
     onDispatchAction({
       type: 'DECLARE_ATTACKERS',
@@ -845,6 +922,8 @@ export function GameTableView({
             gameState={gameState}
             vfx={vfx}
             enabled={prefs.animations}
+            draftAttackers={isDeclareAttackersActive ? draftAttackers : undefined}
+            draftBlockers={isDeclareBlockersActive ? draftBlockers : undefined}
           />
 
           {/* Flat 2D Opponents Strip in Focus layout so HUD headers & Hover-to-Enlarge overlay stay razor-sharp (zero 3D skew) */}
@@ -863,11 +942,15 @@ export function GameTableView({
                 setExpandedOpponentId((prev) => (prev === id ? null : id))
               }
               onInspectFullBoard={setFullBoardOpponentId}
-              selectedDefenderId={defaultDefenderId}
+              selectedAttackTarget={defaultAttackTarget}
               draftAttackers={draftAttackers}
+              attackablePlaneswalkerIds={attackablePlaneswalkerIds}
               isDeclareAttackersActive={isDeclareAttackersActive}
-              onSelectDefender={handleSelectDefender}
-              onAssignAttackerDefender={handleAssignAttackerDefender}
+              onSelectAttackTarget={handleSelectAttackTarget}
+              onAssignAttackerTarget={handleAssignAttackerTarget}
+              isDeclareBlockersActive={isDeclareBlockersActive}
+              selectedBlockerId={selectedBlockerId}
+              onAssignBlockerToAttacker={handleAssignBlockerToAttacker}
               isPlayerTargetable={isPlayerTargetable}
               isPlayerTargeted={isPlayerTargeted}
               onTargetPlayer={(playerId) => applyPendingTarget({ type: 'player', playerId })}
@@ -898,22 +981,32 @@ export function GameTableView({
                   animationsEnabled={prefs.animations}
                   pinnedCardId={pinnedCardId}
                   canPassPriority={legalActions.canPassPriority}
+                  hasPriority={legalActions.hasPriority}
                   canTapForManaIds={tapForManaSet}
                   activatablePermanentIds={activatableSet}
                   castableSpellIds={castableSpellSet}
                   canAttackIds={canAttackSet}
                   canBlockIds={canBlockSet}
                   draftAttackers={draftAttackers}
-                  defaultDefenderId={defaultDefenderId}
-                  onChangeDefaultDefender={handleSelectDefender}
+                  defaultAttackTarget={defaultAttackTarget}
+                  attackablePlaneswalkerIds={attackablePlaneswalkerIds}
+                  onChangeDefaultAttackTarget={handleSelectAttackTarget}
                   onToggleDraftAttacker={handleToggleDraftAttacker}
-                  onAssignAttackerDefender={handleAssignAttackerDefender}
+                  onAssignAttackerTarget={handleAssignAttackerTarget}
                   onAttackAll={handleAttackAll}
+                  onClearAttackers={() => {
+                    setDraftAttackers({});
+                    setBulkAttackAllActive(false);
+                  }}
                   onConfirmAttackers={handleConfirmAttackers}
                   draftBlockers={draftBlockers}
                   selectedBlockerId={selectedBlockerId}
                   onSelectBlocker={setSelectedBlockerId}
                   onAssignBlockerToAttacker={handleAssignBlockerToAttacker}
+                  onClearBlockers={() => {
+                    setDraftBlockers({});
+                    setSelectedBlockerId(null);
+                  }}
                   onConfirmBlockers={handleConfirmBlockers}
                   pendingCast={pendingCast}
                   onConfirmPendingCast={confirmPendingCast}
@@ -950,11 +1043,13 @@ export function GameTableView({
                   castableSpellIds={castableSpellSet}
                   canAttackIds={canAttackSet}
                   canBlockIds={canBlockSet}
+                  hasPriority={legalActions.hasPriority}
                   draftAttackers={draftAttackers}
-                  defaultDefenderId={defaultDefenderId}
-                  onChangeDefaultDefender={handleSelectDefender}
+                  defaultAttackTarget={defaultAttackTarget}
+                  attackablePlaneswalkerIds={attackablePlaneswalkerIds}
+                  onChangeDefaultAttackTarget={handleSelectAttackTarget}
                   onToggleDraftAttacker={handleToggleDraftAttacker}
-                  onAssignAttackerDefender={handleAssignAttackerDefender}
+                  onAssignAttackerTarget={handleAssignAttackerTarget}
                   onAttackAll={handleAttackAll}
                   onClearAttackers={() => {
                     setDraftAttackers({});

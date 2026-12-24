@@ -18,6 +18,7 @@ import {
 } from './combat';
 import { compileCard } from './compiler';
 import { getRequiredTargetKind } from './effects';
+import { getGoadConstraints } from './mechanics';
 import { applyAction, getLegalActions } from './reducer';
 import { canTargetPermanent } from './sba';
 
@@ -370,6 +371,11 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
           };
         }
       }
+      return {
+        type: 'DECLARE_BLOCKERS',
+        playerId: botPlayerId,
+        blockers: [],
+      };
     }
     return { type: 'PASS_PRIORITY', playerId: botPlayerId };
   }
@@ -402,6 +408,16 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
 
       const declarations: Array<{ attackerId: string; defendingPlayerId: string }> = [];
       for (const atkId of eligible) {
+        const goad = getGoadConstraints(state, atkId);
+        if (goad.mustAttack && goad.requiredDefendingPlayerIds.length > 0) {
+          const legalTarget =
+            rankedOpponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id)) ??
+            opponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id));
+          if (legalTarget) {
+            declarations.push({ attackerId: atkId, defendingPlayerId: legalTarget.id });
+            continue;
+          }
+        }
         const pt = getEffectivePowerToughness(state, atkId);
         if (!pt || pt.power <= 0) continue;
         const kws = getEffectiveKeywords(state, atkId);
