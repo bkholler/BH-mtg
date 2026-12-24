@@ -1,4 +1,5 @@
 import type {
+  CardData,
   CardInstance,
   CompiledCardEffect,
   Deck,
@@ -8,6 +9,7 @@ import type {
   GameState,
   GameStateSnapshot,
   ManaColor,
+  ManaPool,
   MatchPlayerResult,
   MatchRecord,
   Phase,
@@ -15,6 +17,7 @@ import type {
   StackItem,
   Step,
   TargetRef,
+  ZoneType,
 } from '@/types';
 import {
   createFallbackCardData,
@@ -77,6 +80,7 @@ import {
 import {
   activateLoyaltyAbility,
   canActivateLoyaltyAbility,
+  getStartingLoyalty,
   parseLoyaltyAbilities,
 } from './planeswalkers';
 import {
@@ -1848,9 +1852,10 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     return { state: next, ok: true, events };
   }
 
-  // Tabletop Assist Manual Actions (always available!)
+  // Tabletop Assist & Rules Sandbox Manual Actions (always available!)
   if (
     action.type.startsWith('MANUAL_') ||
+    action.type.startsWith('SANDBOX_') ||
     action.type === 'UNTAP_ALL'
   ) {
     recordUndoSnapshot(next, `Manual action: ${action.type}`);
@@ -2091,10 +2096,246 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           const c = next.cards[id];
           if (c && c.controllerId === targetId) {
             c.tapped = false;
+            c.summoningSick = false;
           }
         }
         const target = next.players.find((p) => p.id === targetId);
         const msg = `[Tabletop Assist] Untapped all permanents controlled by ${target?.name ?? targetId}.`;
+        events.push(msg);
+        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
+        break;
+      }
+
+      case 'SANDBOX_SPAWN_CARD': {
+        const target = next.players.find((p) => p.id === action.targetPlayerId);
+        if (!target) return fail('Target player not found.');
+        const count = Math.max(1, Math.min(10, Math.floor(action.count ?? 1)));
+        const { tier } = compileCard(action.card);
+        const targetZone: ZoneType = action.zone === 'stack' ? 'hand' : action.zone;
+        const markCommander = Boolean(action.isCommander || targetZone === 'command');
+
+        for (let i = 0; i < count; i++) {
+          const id = `sbx_${next.actionSequence}_${i}_${Object.keys(next.cards).length}`;
+          const counters: Record<string, number> = {};
+          if (targetZone === 'battlefield' && isPlaneswalker(action.card)) {
+            const startLoyalty = getStartingLoyalty(action.card);
+            if (startLoyalty > 0) {
+              counters.loyalty = startLoyalty;
+            }
+          }
+
+          const inst: CardInstance = {
+            instanceId: id,
+            card: action.card,
+            ownerId: target.id,
+            controllerId: target.id,
+            zone: targetZone,
+            tapped: targetZone === 'battlefield' ? Boolean(action.tapped) : false,
+            summoningSick:
+              targetZone === 'battlefield' && isCreature(action.card)
+                ? Boolean(action.summoningSick)
+                : false,
+            damageMarked: 0,
+            counters,
+            powerMod: 0,
+            toughnessMod: 0,
+            tempPowerMod: 0,
+            tempToughnessMod: 0,
+            isCommander: markCommander,
+            isToken: false,
+            automationTier: tier,
+            grantedKeywords: [],
+            tempGrantedKeywords: [],
+            enteredBattlefieldTurn: targetZone === 'battlefield' ? next.turnNumber : undefined,
+          };
+
+          next.cards[id] = inst;
+
+          if (targetZone === 'battlefield') {
+            next.zones.battlefield.push(id);
+            if (action.triggerEtb) {
+              fireTriggers(next, 'etb', { sourceInstanceId: id, actorPlayerId: target.id }, events);
+            }
+          } else if (targetZone === 'hand') {
+            if (!next.zones.hands[target.id]) next.zones.hands[target.id] = [];
+            next.zones.hands[target.id].push(id);
+          } else if (targetZone === 'graveyard') {
+            if (!next.zones.graveyards[target.id]) next.zones.graveyards[target.id] = [];
+            next.zones.graveyards[target.id].push(id);
+          } else if (targetZone === 'exile') {
+            next.zones.exile.push(id);
+          } else if (targetZone === 'command') {
+            if (!next.zones.command[target.id]) next.zones.command[target.id] = [];
+            next.zones.command[target.id].push(id);
+          } else if (targetZone === 'library') {
+            if (!next.zones.libraries[target.id]) next.zones.libraries[target.id] = [];
+            next.zones.libraries[target.id].unshift(id);
+          }
+
+          if (markCommander && !target.commanders.includes(id)) {
+            target.commanders.push(id);
+            target.commanderTax[id] = target.commanderTax[id] ?? 0;
+          }
+        }
+
+        const msg = `[Sandbox] Spawned ${count > 1 ? `${count}x ` : ''}${action.card.name} to ${target.name}'s ${targetZone}.`;
+        events.push(msg);
+        appendLog(next, 'manual', msg, {
+          actorPlayerId: action.playerId,
+          cardName: action.card.name,
+          isManualOverride: true,
+        });
+        break;
+      }
+
+      case 'SANDBOX_ADD_MANA': {
+        const target = next.players.find((p) => p.id === action.targetPlayerId);
+        if (!target) return fail('Target player not found.');
+        if (action.clear) {
+          target.manaPool = createEmptyManaPool();
+        }
+        const colors: ManaColor[] = ['W', 'U', 'B', 'R', 'G', 'C'];
+        const addedParts: string[] = [];
+        for (const color of colors) {
+          const delta = action.mana[color] ?? 0;
+          if (delta !== 0) {
+            target.manaPool[color] = Math.max(0, (target.manaPool[color] ?? 0) + delta);
+            addedParts.push(`${delta > 0 ? '+' : ''}${delta}{${color}}`);
+          }
+        }
+        const msg = action.clear && addedParts.length === 0
+          ? `[Sandbox] Cleared ${target.name}'s mana pool.`
+          : `[Sandbox] Adjusted ${target.name}'s mana (${addedParts.join(' ') || 'updated'}).`;
+        events.push(msg);
+        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
+        break;
+      }
+
+      case 'SANDBOX_SET_PHASE': {
+        next.status = 'playing';
+        for (const p of next.players) {
+          p.hasKeptHand = true;
+        }
+        if (action.activePlayerId) {
+          const idx = next.players.findIndex((p) => p.id === action.activePlayerId);
+          if (idx >= 0) {
+            next.activePlayerIndex = idx;
+          }
+        }
+        const activeP = next.players[next.activePlayerIndex];
+        if (action.resetLandPlays !== false && activeP) {
+          const extra = getExtraLandDropsForPlayer(next, activeP.id);
+          activeP.landPlaysPerTurn = 1 + extra;
+          activeP.landPlaysRemaining = activeP.landPlaysPerTurn;
+        }
+        setStep(next, action.step);
+        if (action.priorityPlayerId) {
+          const pIdx = next.players.findIndex((p) => p.id === action.priorityPlayerId);
+          next.priorityPlayerIndex = pIdx >= 0 ? pIdx : next.activePlayerIndex;
+        } else {
+          next.priorityPlayerIndex = next.activePlayerIndex;
+        }
+        if (
+          action.step === 'beginning_of_combat' ||
+          action.step === 'declare_attackers' ||
+          action.step === 'declare_blockers'
+        ) {
+          next.combat.active = true;
+        } else if (
+          action.step !== 'first_strike_damage' &&
+          action.step !== 'combat_damage' &&
+          action.step !== 'end_of_combat'
+        ) {
+          next.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
+        }
+        const msg = `[Sandbox] Jumped to ${action.step.replace(/_/g, ' ')} (${activeP?.name ?? 'Active player'}'s turn).`;
+        events.push(msg);
+        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
+        break;
+      }
+
+      case 'SANDBOX_REMOVE_CARD': {
+        const card = next.cards[action.instanceId];
+        if (!card) return fail('Card not found.');
+        removePermanentFromCombat(next, action.instanceId);
+        next.stack = next.stack.filter((s) => s.sourceInstanceId !== action.instanceId);
+        next.zones.battlefield = next.zones.battlefield.filter((id) => id !== action.instanceId);
+        next.zones.exile = next.zones.exile.filter((id) => id !== action.instanceId);
+        for (const p of next.players) {
+          next.zones.hands[p.id] = (next.zones.hands[p.id] ?? []).filter((id) => id !== action.instanceId);
+          next.zones.graveyards[p.id] = (next.zones.graveyards[p.id] ?? []).filter((id) => id !== action.instanceId);
+          next.zones.libraries[p.id] = (next.zones.libraries[p.id] ?? []).filter((id) => id !== action.instanceId);
+          next.zones.command[p.id] = (next.zones.command[p.id] ?? []).filter((id) => id !== action.instanceId);
+          p.commanders = p.commanders.filter((id) => id !== action.instanceId);
+          delete p.commanderTax[action.instanceId];
+        }
+        delete next.cards[action.instanceId];
+        const msg = `[Sandbox] Removed ${card.card.name} from the game.`;
+        events.push(msg);
+        appendLog(next, 'manual', msg, {
+          actorPlayerId: action.playerId,
+          cardName: card.card.name,
+          isManualOverride: true,
+        });
+        break;
+      }
+
+      case 'SANDBOX_RESET_BOARD': {
+        const removedIds = new Set<string>([
+          ...next.zones.battlefield,
+          ...next.zones.exile,
+          ...Object.values(next.zones.graveyards).flat(),
+          ...(action.clearHands ? Object.values(next.zones.hands).flat() : []),
+        ]);
+        for (const item of next.stack) {
+          if (item.sourceInstanceId) removedIds.add(item.sourceInstanceId);
+        }
+        next.zones.battlefield = [];
+        next.zones.exile = [];
+        next.stack = [];
+        next.pendingChoice = null;
+        next.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
+        next.status = 'playing';
+        next.winnerId = undefined;
+        next.winnerIds = undefined;
+        next.completedAt = undefined;
+        setStep(next, 'precombat_main');
+        next.activePlayerIndex = 0;
+        next.priorityPlayerIndex = 0;
+
+        for (const p of next.players) {
+          next.zones.graveyards[p.id] = [];
+          if (action.clearHands) next.zones.hands[p.id] = [];
+          p.life = action.resetLife ?? next.settings.startingLife;
+          p.poison = 0;
+          p.commanderDamageTaken = {};
+          p.eliminated = false;
+          p.eliminatedReason = undefined;
+          p.eliminationOrder = undefined;
+          p.hasKeptHand = true;
+          p.landPlaysRemaining = 1;
+          p.landPlaysPerTurn = 1;
+          p.cardsCastThisTurn = 0;
+        }
+        for (const rid of removedIds) {
+          const inst = next.cards[rid];
+          if (inst?.isCommander) {
+            inst.zone = 'command';
+            inst.tapped = false;
+            inst.damageMarked = 0;
+            inst.counters = {};
+            inst.powerMod = 0;
+            inst.toughnessMod = 0;
+            inst.tempPowerMod = 0;
+            inst.tempToughnessMod = 0;
+            if (!next.zones.command[inst.ownerId]?.includes(rid)) {
+              next.zones.command[inst.ownerId] = [...(next.zones.command[inst.ownerId] ?? []), rid];
+            }
+          } else {
+            delete next.cards[rid];
+          }
+        }
+        const msg = '[Sandbox] Reset battlefield, stack, graveyards, and life totals.';
         events.push(msg);
         appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
         break;
@@ -2968,5 +3209,123 @@ export function buildMatchRecordFromGame(
     players,
     startedAt: state.startedAt,
     completedAt,
+  };
+}
+
+export interface SandboxCardPlacement {
+  card: CardData;
+  zone: ZoneType;
+  count?: number;
+  tapped?: boolean;
+  summoningSick?: boolean;
+  isCommander?: boolean;
+}
+
+export interface CreateSandboxPlayerInput {
+  id: string;
+  uid: string;
+  name: string;
+  isBot?: boolean;
+  botDifficulty?: 'casual' | 'standard';
+  deck: Deck;
+  life?: number;
+  startingMana?: Partial<ManaPool>;
+  clearOpeningHand?: boolean;
+  placements?: SandboxCardPlacement[];
+}
+
+export interface CreateSandboxGameOptions {
+  roomId?: string;
+  players: CreateSandboxPlayerInput[];
+  settings?: Partial<GameSettings>;
+  startingStep?: Step;
+  rngSeed?: number;
+}
+
+/**
+ * Create a ready-to-play Rules Sandbox `GameState` that skips the Mulligan phase, starts
+ * directly in Main Phase 1 (or any chosen step), and populates custom hands, boards,
+ * commanders, life totals, and floating mana for every seat.
+ */
+export function createSandboxGame(options: CreateSandboxGameOptions): GameState {
+  let state = createGame({
+    roomId: options.roomId ?? 'sandbox-local',
+    players: options.players.map((p) => ({
+      id: p.id,
+      uid: p.uid,
+      name: p.name,
+      isBot: p.isBot,
+      botDifficulty: p.botDifficulty,
+      deck: p.deck,
+    })),
+    settings: {
+      ...DEFAULT_GAME_SETTINGS,
+      allowUndo: true,
+      ...(options.settings ?? {}),
+    },
+    rngSeed: options.rngSeed,
+  });
+
+  const actorId = options.players[0]?.id ?? 'p1';
+  const step: Step = options.startingStep ?? 'precombat_main';
+
+  // Skip mulligan cleanly into active turn 1 main phase
+  const next = deepCloneState(state);
+  next.status = 'playing';
+  next.turnNumber = 1;
+  next.activePlayerIndex = 0;
+  next.priorityPlayerIndex = 0;
+  setStep(next, step);
+
+  for (const pOpt of options.players) {
+    const player = next.players.find((p) => p.id === pOpt.id);
+    if (!player) continue;
+    player.hasKeptHand = true;
+    player.landPlaysRemaining = 1;
+    player.landPlaysPerTurn = 1;
+    if (typeof pOpt.life === 'number' && Number.isFinite(pOpt.life)) {
+      player.life = pOpt.life;
+    }
+    if (pOpt.clearOpeningHand) {
+      const handIds = [...(next.zones.hands[player.id] ?? [])];
+      next.zones.hands[player.id] = [];
+      for (const hid of handIds) {
+        if (next.cards[hid]) {
+          next.cards[hid].zone = 'library';
+          next.zones.libraries[player.id].push(hid);
+        }
+      }
+    }
+    if (pOpt.startingMana) {
+      const colors: ManaColor[] = ['W', 'U', 'B', 'R', 'G', 'C'];
+      for (const c of colors) {
+        const amt = pOpt.startingMana[c] ?? 0;
+        if (amt > 0) player.manaPool[c] = amt;
+      }
+    }
+  }
+  state = next;
+
+  for (const pOpt of options.players) {
+    for (const placement of pOpt.placements ?? []) {
+      const res = applyAction(state, {
+        type: 'SANDBOX_SPAWN_CARD',
+        playerId: actorId,
+        targetPlayerId: pOpt.id,
+        card: placement.card,
+        zone: placement.zone,
+        count: placement.count ?? 1,
+        tapped: placement.tapped ?? false,
+        summoningSick: placement.summoningSick ?? false,
+        isCommander: placement.isCommander,
+      });
+      if (res.ok) state = res.state;
+    }
+  }
+
+  // Clear setup undo snapshots so Undo cleanly rolls back user's own test actions
+  return {
+    ...state,
+    undoHistory: [],
   };
 }

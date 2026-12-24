@@ -7,9 +7,13 @@
 export {
   DEFAULT_GAME_SETTINGS,
   createGame,
+  createSandboxGame,
   applyAction,
   getLegalActions,
   buildMatchRecordFromGame,
+  type CreateSandboxGameOptions,
+  type CreateSandboxPlayerInput,
+  type SandboxCardPlacement,
 } from './reducer';
 
 export {

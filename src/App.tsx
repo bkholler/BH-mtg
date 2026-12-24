@@ -13,6 +13,7 @@ import {
   applyAction,
   buildMatchRecordFromGame,
   createGame,
+  createSandboxGame,
   getLegalActions,
   mergePrivateView,
   runBotLoop,
@@ -22,6 +23,7 @@ import { AuthGate } from '@/ui/auth/AuthGate';
 import { AppShell, type AppTab } from '@/ui/layout/AppShell';
 import { DeckbuilderView } from '@/ui/deckbuilder/DeckbuilderView';
 import { LobbyView } from '@/ui/lobby/LobbyView';
+import { SandboxView, type SandboxLaunchConfig } from '@/ui/sandbox/SandboxView';
 import { StatsView } from '@/ui/stats/StatsView';
 import { GameTableView } from '@/ui/game';
 
@@ -50,6 +52,12 @@ export function validateRoomActionIntent(
     return {
       ok: false,
       error: 'Unauthorized action sender: only the room host may respond to undo requests',
+    };
+  }
+  if (intent.action.type.startsWith('SANDBOX_') && intent.senderUid !== room.hostUid) {
+    return {
+      ok: false,
+      error: 'Unauthorized action sender: sandbox actions are only allowed for the room host',
     };
   }
   return { ok: true };
@@ -91,6 +99,14 @@ function AuthenticatedApp({
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [activeRoom, setActiveRoom] = useState<GameRoom | null>(null);
   const [inTableView, setInTableView] = useState(false);
+
+  // Local-only Rules Sandbox session (zero Firestore traffic, never pollutes Pod Stats)
+  const [sandboxSession, setSandboxSession] = useState<{
+    room: GameRoom;
+    state: GameState;
+    initialState: GameState;
+    controlledPlayerId: string;
+  } | null>(null);
 
   // Authoritative host state + non-host private view
   const [hostFullState, setHostFullState] = useState<GameState | null>(null);
@@ -569,6 +585,173 @@ function AuthenticatedApp({
     return () => window.clearTimeout(timer);
   }, [actionError]);
 
+  const handleLaunchSandbox = useCallback(
+    (config: SandboxLaunchConfig) => {
+      const now = new Date().toISOString();
+      const players = Array.from({ length: config.seatCount }, (_, idx) => {
+        const pid = idx === 0 ? user.uid : `sandbox-opp-${idx}`;
+        const isBot = Boolean(config.seatIsBot[idx]);
+        const name =
+          idx === 0
+            ? user.displayName
+            : isBot
+              ? `Opponent ${idx} (Bot)`
+              : `Opponent ${idx}`;
+        return {
+          id: pid,
+          uid: pid,
+          name,
+          isBot,
+          botDifficulty: isBot ? ('standard' as const) : undefined,
+          deck: config.seatDecks[idx],
+          life: config.startingLife,
+          startingMana: config.startingMana,
+          clearOpeningHand: config.clearOpeningHands,
+          placements: config.placements
+            .filter((p) => p.seatIndex === idx)
+            .map((p) => ({
+              card: p.card,
+              zone: p.zone,
+              count: p.count,
+              tapped: p.tapped,
+              isCommander: p.isCommander,
+            })),
+        };
+      });
+
+      const roomId = `sandbox-${Date.now()}`;
+      const initialState = createSandboxGame({
+        roomId,
+        players,
+        settings: {
+          ...DEFAULT_GAME_SETTINGS,
+          startingLife: config.startingLife,
+          allowUndo: true,
+        },
+      });
+
+      const sandboxRoom: GameRoom = {
+        id: roomId,
+        code: 'LAB',
+        name: config.title,
+        hostUid: user.uid,
+        hostName: user.displayName,
+        status: 'playing',
+        maxPlayers: config.seatCount,
+        settings: initialState.settings,
+        seats: players.map((p, idx) => ({
+          seatIndex: idx,
+          playerId: p.id,
+          uid: p.uid,
+          displayName: p.name,
+          isBot: p.isBot,
+          botDifficulty: p.botDifficulty,
+          deckId: p.deck.id,
+          deckName: p.deck.name,
+          commanderNames: p.deck.commanders.map((c) => c.cardName),
+          ready: true,
+          connected: true,
+        })),
+        actionSequence: initialState.actionSequence,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      setActionError(null);
+      setSandboxSession({
+        room: sandboxRoom,
+        state: initialState,
+        initialState,
+        controlledPlayerId: players[0].id,
+      });
+    },
+    [user.uid, user.displayName]
+  );
+
+  const handleDispatchSandboxAction = useCallback((action: GameAction) => {
+    setSandboxSession((prev) => {
+      if (!prev) return prev;
+      const result = applyAction(prev.state, action);
+      if (!result.ok) {
+        if (result.error) setActionError(result.error);
+        return prev;
+      }
+      setActionError(null);
+      let nextState = result.state;
+
+      // In local Test Lab, auto-approve Undo requests immediately for instant 1-click rollback
+      if (
+        action.type === 'REQUEST_UNDO' &&
+        nextState.pendingChoice?.kind === 'undo_approval'
+      ) {
+        const approved = applyAction(nextState, {
+          type: 'RESPOND_UNDO',
+          playerId: nextState.players[0].id,
+          choiceId: nextState.pendingChoice.id,
+          approved: true,
+        });
+        if (approved.ok) {
+          nextState = approved.state;
+        }
+      }
+
+      return { ...prev, state: nextState };
+    });
+  }, []);
+
+  // Run smooth AI bot steps for bot seats inside Sandbox mode (manual seats stay 100% under user control)
+  useEffect(() => {
+    if (!sandboxSession) return;
+    if (sandboxSession.state.status === 'finished') return;
+    if (!needsBotStep(sandboxSession.state)) return;
+
+    const timer = window.setTimeout(() => {
+      setSandboxSession((prev) => {
+        if (!prev || prev.state.status === 'finished') return prev;
+        const stepped = runBotLoop(prev.state, 1);
+        if (stepped.actionsExecuted > 0) {
+          return { ...prev, state: stepped.state };
+        }
+        return prev;
+      });
+    }, 280);
+
+    return () => window.clearTimeout(timer);
+  }, [sandboxSession]);
+
+  // Render local Rules Sandbox / Test Lab table when active
+  if (sandboxSession) {
+    return (
+      <GameTableView
+        room={sandboxSession.room}
+        gameState={sandboxSession.state}
+        myPlayerId={sandboxSession.controlledPlayerId}
+        isHost
+        sandboxMode
+        onSwitchSandboxSeat={(playerId) =>
+          setSandboxSession((prev) => (prev ? { ...prev, controlledPlayerId: playerId } : prev))
+        }
+        onResetSandbox={() =>
+          setSandboxSession((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  state: prev.initialState,
+                  controlledPlayerId: prev.initialState.players[0]?.id ?? prev.controlledPlayerId,
+                }
+              : prev
+          )
+        }
+        actionFeedback={actionError}
+        onDispatchAction={handleDispatchSandboxAction}
+        onExitGame={() => {
+          setSandboxSession(null);
+          setActiveTab('sandbox');
+        }}
+      />
+    );
+  }
+
   // Render full-viewport Commander Game Table when an active match is running or showing Victory Summary
   if (
     inTableView &&
@@ -632,6 +815,15 @@ function AuthenticatedApp({
           onDeleteDeck={handleDeleteDeck}
           onQuickSoloGoldfish={handleQuickSoloGoldfish}
           onQuickBotPod={handleQuickBotPod}
+        />
+      )}
+
+      {activeTab === 'sandbox' && (
+        <SandboxView
+          user={user}
+          decks={decks}
+          sharedDecks={sharedDecks}
+          onLaunchSandbox={handleLaunchSandbox}
         />
       )}
 

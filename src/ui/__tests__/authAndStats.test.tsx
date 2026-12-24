@@ -563,6 +563,52 @@ describe('Full App shell integration', () => {
       expect(screen.getByText(/Opening Hand/i)).toBeInTheDocument();
     });
   });
+
+  it('launches Interactive Test Lab Sandbox, switches control seats, spawns cards live, and injects mana', async () => {
+    const whitelist = authService.getLocalDevWhitelist();
+    const friend = whitelist[0];
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(friend.email)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText(friend.email));
+
+    // Open Test Lab tab
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Test Lab/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Test Lab/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Interactive Rules Testing Lab/i)).toBeInTheDocument();
+    });
+
+    // Launch Instant 2P Blank Sandbox -> lands straight in GameTableView with Sandbox Controls strip
+    fireEvent.click(screen.getByRole('button', { name: /Instant 2P Blank Sandbox/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Sandbox Controls/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Spawn Cards \/ Setup/i })).toBeInTheDocument();
+    });
+
+    // Switch controlled seat to Opponent 1
+    fireEvent.click(screen.getByRole('button', { name: /^Opponent 1$/i }));
+
+    // Open Spawn Cards / Setup drawer and quick-spawn Sol Ring onto Opponent 1's battlefield
+    fireEvent.click(screen.getByRole('button', { name: /Spawn Cards \/ Setup/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Spawn Any Card \(Live Scryfall\)/i)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /\+ Sol Ring/i }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText(/Spawned Sol Ring/i).length).toBeGreaterThanOrEqual(1);
+      expect(
+        screen.getByText(/\[Sandbox\] Spawned Sol Ring to Opponent 1's battlefield/i)
+      ).toBeInTheDocument();
+    });
+  });
 });
 
 describe('Security hardening: host intent authorization and image URL sanitization', () => {
@@ -677,6 +723,24 @@ describe('Security hardening: host intent authorization and image URL sanitizati
             playerId: 'p-guest',
             choiceId: 'undo-1',
             approved: true,
+          },
+        })
+      ).ok
+    ).toBe(false);
+
+    // Non-host attempting to invoke SANDBOX_SPAWN_CARD in a multiplayer room must be rejected
+    expect(
+      validateRoomActionIntent(
+        MOCK_ROOM,
+        makeIntent({
+          senderUid: 'uid-guest',
+          playerId: 'p-guest',
+          action: {
+            type: 'SANDBOX_SPAWN_CARD',
+            playerId: 'p-guest',
+            targetPlayerId: 'p-guest',
+            card: SOL_RING_CARD,
+            zone: 'battlefield',
           },
         })
       ).ok

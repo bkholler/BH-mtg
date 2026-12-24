@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Trophy } from 'lucide-react';
+import { FlaskConical, RotateCcw, Trophy, Users, Zap } from 'lucide-react';
 import { getLegalActions } from '@/engine';
 import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
 import type {
@@ -38,6 +38,9 @@ export interface GameTableViewProps {
   gameState: GameState;
   myPlayerId: string;
   isHost: boolean;
+  sandboxMode?: boolean;
+  onSwitchSandboxSeat?: (playerId: string) => void;
+  onResetSandbox?: () => void;
   actionFeedback?: string | null;
   onDispatchAction: (action: GameAction) => void;
   onExitGame: () => void;
@@ -48,6 +51,9 @@ export function GameTableView({
   gameState,
   myPlayerId,
   isHost,
+  sandboxMode = false,
+  onSwitchSandboxSeat,
+  onResetSandbox,
   actionFeedback,
   onDispatchAction,
   onExitGame,
@@ -597,6 +603,154 @@ export function GameTableView({
         onExitGame={onExitGame}
       />
 
+      {/* 1.5 Sandbox Seat Switcher & Quick Controls Strip (Test Lab mode only) */}
+      {sandboxMode && (
+        <div
+          aria-label="Sandbox Controls"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b text-xs shrink-0"
+          style={{
+            backgroundColor: 'rgba(59, 130, 246, 0.08)',
+            borderColor: 'rgba(59, 130, 246, 0.3)',
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider"
+              style={{
+                backgroundColor: 'rgba(59, 130, 246, 0.2)',
+                color: 'var(--accent-hover)',
+              }}
+            >
+              <FlaskConical className="w-3 h-3" />
+              Test Lab
+            </span>
+            <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+              <Users className="w-3 h-3" />
+              Control Seat:
+            </span>
+            {gameState.players.map((p) => {
+              const isControlled = p.id === myPlayerId;
+              const isPrioritySeat = gameState.players[gameState.priorityPlayerIndex]?.id === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  disabled={p.isBot || !onSwitchSandboxSeat}
+                  onClick={() => onSwitchSandboxSeat?.(p.id)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default"
+                  style={
+                    isControlled
+                      ? {
+                          backgroundColor: 'var(--accent-primary)',
+                          color: '#ffffff',
+                        }
+                      : {
+                          backgroundColor: 'var(--bg-elevated)',
+                          color: 'var(--text-primary)',
+                          border: '1px solid var(--border-strong)',
+                        }
+                  }
+                  title={
+                    p.isBot
+                      ? `${p.name} is controlled by AI Bot`
+                      : `Switch perspective and controls to ${p.name}`
+                  }
+                >
+                  {isPrioritySeat && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full"
+                      style={{
+                        backgroundColor: isControlled ? '#ffffff' : 'var(--status-success)',
+                      }}
+                      title="Has Priority"
+                    />
+                  )}
+                  {p.name}
+                  {p.isBot ? ' (Bot)' : ''}
+                </button>
+              );
+            })}
+            {(() => {
+              const prioPlayer = gameState.players[gameState.priorityPlayerIndex];
+              if (
+                prioPlayer &&
+                !prioPlayer.isBot &&
+                prioPlayer.id !== myPlayerId &&
+                onSwitchSandboxSeat
+              ) {
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onSwitchSandboxSeat(prioPlayer.id)}
+                    className="px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: 'rgba(34, 197, 94, 0.16)',
+                      color: 'var(--status-success)',
+                      border: '1px solid rgba(34, 197, 94, 0.4)',
+                    }}
+                  >
+                    Jump to Priority ({prioPlayer.name})
+                  </button>
+                );
+              }
+              return null;
+            })()}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() =>
+                onDispatchAction({
+                  type: 'SANDBOX_ADD_MANA',
+                  playerId: myPlayerId,
+                  targetPlayerId: myPlayerId,
+                  mana: { W: 10, U: 10, B: 10, R: 10, G: 10, C: 10 },
+                })
+              }
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--status-warning)',
+                border: '1px solid var(--border-strong)',
+              }}
+              title="Add +10 mana of every color to active controlled seat"
+            >
+              <Zap className="w-3 h-3" />
+              +10 Mana
+            </button>
+            <button
+              type="button"
+              onClick={() => setAssistOpen(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded text-[11px] font-semibold cursor-pointer"
+              style={{
+                backgroundColor: 'var(--accent-primary)',
+                color: '#ffffff',
+              }}
+            >
+              <FlaskConical className="w-3 h-3" />
+              Spawn Cards / Setup
+            </button>
+            {onResetSandbox && (
+              <button
+                type="button"
+                onClick={onResetSandbox}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-secondary)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+                title="Reset scenario back to initial setup"
+              >
+                <RotateCcw className="w-3 h-3" />
+                Reset Scenario
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Reopen Victory Summary bar if user is reviewing final board */}
       {gameState.status === 'finished' && dismissedVictoryOverlay && (
         <div
@@ -910,6 +1064,7 @@ export function GameTableView({
         gameState={gameState}
         myPlayerId={myPlayerId}
         selectedCardId={pinnedCardId}
+        sandboxMode={sandboxMode}
         onDispatchAction={onDispatchAction}
       />
 

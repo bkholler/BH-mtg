@@ -544,7 +544,47 @@ export type GameAction =
       instanceId: string;
       customGroup: string | null;
     }
-  | { type: 'UNTAP_ALL'; playerId: string; targetPlayerId?: string };
+  | { type: 'UNTAP_ALL'; playerId: string; targetPlayerId?: string }
+
+  // Interactive Rules Sandbox / Test Lab Actions (host / local sandbox only)
+  | {
+      type: 'SANDBOX_SPAWN_CARD';
+      playerId: string;
+      targetPlayerId: string;
+      card: CardData;
+      zone: ZoneType;
+      count?: number;
+      tapped?: boolean;
+      summoningSick?: boolean;
+      isCommander?: boolean;
+      triggerEtb?: boolean;
+    }
+  | {
+      type: 'SANDBOX_ADD_MANA';
+      playerId: string;
+      targetPlayerId: string;
+      mana: Partial<ManaPool>;
+      clear?: boolean;
+    }
+  | {
+      type: 'SANDBOX_SET_PHASE';
+      playerId: string;
+      step: Step;
+      activePlayerId?: string;
+      priorityPlayerId?: string;
+      resetLandPlays?: boolean;
+    }
+  | {
+      type: 'SANDBOX_REMOVE_CARD';
+      playerId: string;
+      instanceId: string;
+    }
+  | {
+      type: 'SANDBOX_RESET_BOARD';
+      playerId: string;
+      clearHands?: boolean;
+      resetLife?: number;
+    };
 
 /** Result of executing a single GameAction in the deterministic rules engine. */
 export interface EngineStepResult {

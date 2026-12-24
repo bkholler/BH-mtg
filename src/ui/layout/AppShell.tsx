@@ -1,10 +1,10 @@
 import type { ReactNode } from 'react';
-import { BarChart3, Layers, LogOut, Play, Shield, Swords, Terminal } from 'lucide-react';
+import { BarChart3, FlaskConical, Layers, LogOut, Play, Shield, Swords, Terminal } from 'lucide-react';
 import type { GameRoom, UserProfile } from '@/types';
 import { useTableDisplayPrefs } from '@/ui/game/displayPrefs';
 import { TableSettingsPopover } from '@/ui/game/TableSettingsPopover';
 
-export type AppTab = 'lobby' | 'decks' | 'stats';
+export type AppTab = 'lobby' | 'decks' | 'sandbox' | 'stats';
 
 export interface AppShellProps {
   activeTab: AppTab;
@@ -20,6 +20,7 @@ export interface AppShellProps {
 const NAV_ITEMS: Array<{ id: AppTab; label: string; icon: typeof Play }> = [
   { id: 'lobby', label: 'Play / Lobby', icon: Play },
   { id: 'decks', label: 'Decks', icon: Layers },
+  { id: 'sandbox', label: 'Test Lab', icon: FlaskConical },
   { id: 'stats', label: 'Pod Stats', icon: BarChart3 },
 ];
 
