@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { getBlockIneligibilityReason, getPlayerBoardPower } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
-import type { CardInstance, GameAction, GameState, PlayerState, RoomTablePing, TargetRef } from '@/types';
+import type { BotDifficulty, CardInstance, GameAction, GameState, PlayerState, RoomTablePing, TargetRef } from '@/types';
 import {
   BattlefieldCard,
   createTouchContextEvent,
@@ -85,6 +85,33 @@ export interface OpponentsStripProps {
 const EMPTY_SET = new Set<string>();
 const HOVER_ENTER_MS = 150;
 const HOVER_LEAVE_MS = 180;
+
+function formatBotDifficultyBadge(difficulty?: BotDifficulty): {
+  label: string;
+  color: string;
+  bg: string;
+} {
+  const resolved: BotDifficulty = difficulty ?? 'standard';
+  if (resolved === 'casual') {
+    return {
+      label: 'Casual',
+      color: 'var(--status-success)',
+      bg: 'rgba(52, 211, 153, 0.12)',
+    };
+  }
+  if (resolved === 'competitive') {
+    return {
+      label: 'Competitive',
+      color: 'var(--status-damage)',
+      bg: 'rgba(248, 113, 113, 0.14)',
+    };
+  }
+  return {
+    label: 'Standard',
+    color: 'var(--text-muted)',
+    bg: 'rgba(255, 255, 255, 0.05)',
+  };
+}
 
 export function OpponentsStrip({
   gameState,
@@ -614,16 +641,20 @@ export function OpponentsStrip({
             >
               {opp.name}
             </span>
-            {opp.isBot && (
-              <span
-                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold uppercase shrink-0"
-                style={{ backgroundColor: 'rgba(255, 255, 255, 0.05)', color: 'var(--text-muted)' }}
-                title="AI Bot"
-              >
-                <Bot className="w-2.5 h-2.5" />
-                <span className="hidden 2xl:inline">Bot</span>
-              </span>
-            )}
+            {opp.isBot && (() => {
+              const badge = formatBotDifficultyBadge(opp.botDifficulty);
+              return (
+                <span
+                  data-testid={`opponent-bot-badge-${opp.id}`}
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-semibold uppercase shrink-0"
+                  style={{ backgroundColor: badge.bg, color: badge.color }}
+                  title={`Bot · ${badge.label}`}
+                >
+                  <Bot className="w-2.5 h-2.5" />
+                  <span className="hidden 2xl:inline">Bot · {badge.label}</span>
+                </span>
+              );
+            })()}
             {isDisconnected && (
               <span
                 data-testid={`seat-disconnected-badge-${opp.id}`}
@@ -1112,6 +1143,19 @@ export function OpponentsStrip({
             >
               <div className="flex items-center gap-2.5 flex-wrap text-xs">
                 <strong style={{ color: 'var(--text-primary)' }}>{opp.name} — Enlarged Board</strong>
+                {opp.isBot && (() => {
+                  const badge = formatBotDifficultyBadge(opp.botDifficulty);
+                  return (
+                    <span
+                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
+                      style={{ backgroundColor: badge.bg, color: badge.color }}
+                      title={`Bot · ${badge.label}`}
+                    >
+                      <Bot className="w-3 h-3" />
+                      Bot · {badge.label}
+                    </span>
+                  );
+                })()}
                 {disconnectedPlayerIds?.has(opp.id) && (
                   <span
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase"
