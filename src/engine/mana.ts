@@ -1,5 +1,5 @@
 import type { CardInstance, GameState, ManaColor, ManaCost, ManaPool } from '@/types';
-import { getActiveFaceTypeLine, getEffectiveKeywords, getEffectivePowerToughness, hasActiveLayerEffects, hasKeyword, isActiveLand } from './cardUtils';
+import { getActiveFaceTypeLine, getEffectiveKeywords, getEffectivePowerToughness, hasActiveLayerEffects, hasKeyword, isActiveCreature, isActiveLand } from './cardUtils';
 import { evaluateCardCharacteristics, evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import { isPhasedOut } from './replacements';
 import { getInternalTagValue } from './sba';
@@ -539,8 +539,9 @@ export function getManaSourceInfo(
   };
 
   const isCreatureCard = layerChars
-    ? layerChars.isCreature
-    : instance.card.typeLine.toLowerCase().includes('creature');
+    ? layerChars.isCreature ||
+      (instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined)
+    : isActiveCreature(instance, state.turnNumber);
   if (isCreatureCard && instance.summoningSick) {
     const effectiveKeywords = layerChars
       ? layerChars.keywords
@@ -1226,17 +1227,29 @@ function getPrintedManaSourceInfo(
     instance.card.producedMana.length > 0 &&
     sacOnlyTapManaLines.length === 0 &&
     !hasQuotedGrantedManaAbility &&
+    (isLandCard || oracle.trim().length === 0) &&
     !nonSacTapManaLines.some((l) => lineCostRequiresExtraMana(l) || /\bactivate\s+only\s+if\b/i.test(l))
   ) {
-    const unique = Array.from(new Set(instance.card.producedMana));
-    return {
-      instanceId: instance.instanceId,
-      colors: unique,
-      amount: 1,
-      anyColor: unique.filter((c) => c !== 'C').length >= 5,
-      requiresGenericInput: 0,
-      priority: isLandCard ? (unique.length === 1 ? 10 : 18) : 35,
-    };
+    const hasNonTapActivatedManaLine = oracleLines.some(
+      (line) =>
+        !isGrantedQuotedTapManaLine(line) &&
+        /:\s*add\s+/i.test(line) &&
+        !/\{t\}[^:]*:\s*add\s+/i.test(line)
+    );
+    const hasTriggeredManaLine = oracleLines.some((line) =>
+      /\b(?:when|whenever|at the beginning)\b[^.]*\badd\s+(?:\{[WUBRGC]\}|one|two|three|mana)/i.test(line)
+    );
+    if (!hasNonTapActivatedManaLine && !hasTriggeredManaLine) {
+      const unique = Array.from(new Set(instance.card.producedMana));
+      return {
+        instanceId: instance.instanceId,
+        colors: unique,
+        amount: 1,
+        anyColor: unique.filter((c) => c !== 'C').length >= 5,
+        requiresGenericInput: 0,
+        priority: isLandCard ? (unique.length === 1 ? 10 : 18) : 35,
+      };
+    }
   }
 
   return null;

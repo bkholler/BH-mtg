@@ -468,7 +468,7 @@ interface ExilePlayPermission {
   maralenId?: string;
 }
 
-function getExilePlayPermission(
+export function getExilePlayPermission(
   state: GameState,
   player: PlayerState,
   cardInst: CardInstance
@@ -868,7 +868,7 @@ function playerHasGlobalFlash(
 }
 
 /** Sum the total mana value of an effective (already-reduced) `ManaCost` for `any_mana_exile` generic payment. */
-function getReducedTotalManaCost(cost: ReturnType<typeof parseManaCost>): number {
+export function getReducedTotalManaCost(cost: ReturnType<typeof parseManaCost>): number {
   let total = cost.generic + cost.W + cost.U + cost.B + cost.R + cost.G + cost.C;
   if (cost.hybrid) {
     for (const h of cost.hybrid) {

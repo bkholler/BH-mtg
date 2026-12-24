@@ -170,9 +170,14 @@ export function useTouchLongPress(
   const consumeLongPressClick = useCallback(() => {
     if (firedRef.current || Date.now() - firedAtRef.current < 500) {
       firedRef.current = false;
+      firedAtRef.current = 0;
       return true;
     }
     return false;
+  }, []);
+
+  const isWithinLongPressWindow = useCallback(() => {
+    return firedRef.current || (firedAtRef.current > 0 && Date.now() - firedAtRef.current < 650);
   }, []);
 
   return {
@@ -183,6 +188,7 @@ export function useTouchLongPress(
       onTouchCancel: cancel,
     },
     consumeLongPressClick,
+    isWithinLongPressWindow,
   };
 }
 
@@ -249,12 +255,17 @@ export function useItemTouchLongPress<T>(
   const consumeLongPressClick = useCallback(() => {
     if (firedRef.current || Date.now() - firedAtRef.current < 500) {
       firedRef.current = false;
+      firedAtRef.current = 0;
       return true;
     }
     return false;
   }, []);
 
-  return { bind, consumeLongPressClick };
+  const isWithinLongPressWindow = useCallback(() => {
+    return firedRef.current || (firedAtRef.current > 0 && Date.now() - firedAtRef.current < 650);
+  }, []);
+
+  return { bind, consumeLongPressClick, isWithinLongPressWindow };
 }
 
 export function BattlefieldCard({
@@ -446,7 +457,7 @@ export function BattlefieldCard({
     borderColor = 'var(--accent-hover)';
     boxShadow = '0 0 0 2px rgba(96, 165, 250, 0.36)';
   } else if (isAutoTapPreview) {
-    borderColor = '#fbbf24';
+    borderColor = 'var(--status-warning)';
     boxShadow = '0 0 0 2px rgba(251, 191, 36, 0.85), 0 0 14px rgba(56, 189, 248, 0.45)';
   } else if (isSelectedAttackTarget || draftedAttackersOnThisCount > 0) {
     borderColor = 'var(--status-damage)';
@@ -2243,7 +2254,7 @@ export function StackedLandTile({
               borderColor: isTargetable
                 ? 'var(--accent-hover)'
                 : hasAutoTapPreview
-                  ? '#fbbf24'
+                  ? 'var(--status-warning)'
                   : untapped.length > 0
                     ? 'rgba(255, 255, 255, 0.16)'
                     : 'rgba(255, 255, 255, 0.08)',
@@ -2280,7 +2291,7 @@ export function StackedLandTile({
           <div className="pointer-events-none absolute inset-0 z-10">
             {hasAutoTapPreview && (
               <span
-                className="absolute top-1 left-1 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase leading-none shadow whitespace-nowrap"
+                className="absolute top-6 left-1 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase leading-none shadow whitespace-nowrap"
                 style={{
                   backgroundColor: 'rgba(245, 158, 11, 0.96)',
                   color: '#0c0e12',
@@ -2288,7 +2299,13 @@ export function StackedLandTile({
                 }}
               >
                 <Zap className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                {previewTapCount > 1 ? `Will Tap ×${previewTapCount}` : 'Will Tap'}
+                {size === 'xs'
+                  ? previewTapCount > 1
+                    ? `Tap ×${previewTapCount}`
+                    : 'Tap'
+                  : previewTapCount > 1
+                    ? `Will Tap ×${previewTapCount}`
+                    : 'Will Tap'}
               </span>
             )}
             <span
@@ -2367,7 +2384,7 @@ export function StackedLandTile({
         borderColor: isTargetable
           ? 'var(--accent-hover)'
           : hasAutoTapPreview
-            ? '#fbbf24'
+            ? 'var(--status-warning)'
             : untapped.length > 0
               ? 'rgba(255, 255, 255, 0.14)'
               : 'rgba(255, 255, 255, 0.06)',

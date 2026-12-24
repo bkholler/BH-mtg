@@ -1,10 +1,29 @@
-import type { GameState, Step } from '@/types';
-import { isLand } from './cardUtils';
+import type { CardInstance, GameState, PlayerState, Step } from '@/types';
+import {
+  getEffectiveKeywords,
+  hasFlash,
+  hasKeyword,
+  isActiveCreature,
+  isInstant,
+  isLand,
+} from './cardUtils';
 import { hasDefenderDeclaredBlockers } from './combat';
-import { computeAutoTapPlan, getTotalMana } from './mana';
+import { compileCard } from './compiler';
+import { computeAutoTapPlan, getTotalMana, parseManaCost } from './mana';
 import { isFullManualMode } from './manualActions';
-import { canActivateCycling, getGoadConstraints } from './mechanics';
-import { computeEffectiveSpellCost, getLegalActions } from './reducer';
+import {
+  canActivateCycling,
+  canCastWithEscape,
+  canCastWithFlashback,
+  getGoadConstraints,
+} from './mechanics';
+import {
+  computeEffectiveSpellCost,
+  getExilePlayPermission,
+  getLegalActions,
+  getReducedTotalManaCost,
+} from './reducer';
+import { isPhasedOut } from './replacements';
 
 export type PhaseStopScope = 'my' | 'opp';
 
@@ -33,9 +52,13 @@ export interface PriorityFlowState {
   yieldMode: YieldMode;
   targetStep?: Step;
   targetTurnNumber?: number;
+  /** Step on which 'until_phase' or 'until_response' was activated so phase stops only fire on subsequent steps. */
+  originStep?: Step;
   /** For 'until_my_turn': true once we've left the turn on which yield was activated (or started on an opponent's turn). */
   leftOriginTurn?: boolean;
-  /** Stack length when 'until_response' / 'until_phase' / 'resolve_stack' started so any new spell/ability breaks yield. */
+  /** Exact stack item IDs present when 'until_phase' / 'until_response' / 'resolve_stack' started so any newly added stack item breaks yield. */
+  baselineStackIds?: string[];
+  /** Stack length when 'until_response' / 'until_phase' / 'resolve_stack' started (kept in sync with baselineStackIds). */
   stackBaselineLength?: number;
   /** Active phase stops (e.g., { 'opp:end_step': true, 'my:upkeep': true }). */
   phaseStops: Partial<Record<PhaseStopKey, boolean>>;
@@ -88,6 +111,9 @@ export const VALID_PHASE_STOP_KEYS: ReadonlySet<PhaseStopKey> = new Set<PhaseSto
   ),
 );
 
+const FREE_ALT_COST_RE =
+  /(?:rather than pay this spell's mana cost|without paying (?:this spell's|its) mana cost)/i;
+
 function normalizeTriggerNames(names: readonly string[] | undefined): string[] {
   if (!names || names.length === 0) return [];
   const seen = new Set<string>();
@@ -123,8 +149,12 @@ export function createDefaultPriorityFlowState(
     ...(overrides?.targetTurnNumber !== undefined
       ? { targetTurnNumber: overrides.targetTurnNumber }
       : {}),
+    ...(overrides?.originStep !== undefined ? { originStep: overrides.originStep } : {}),
     ...(overrides?.leftOriginTurn !== undefined
       ? { leftOriginTurn: overrides.leftOriginTurn }
+      : {}),
+    ...(overrides?.baselineStackIds !== undefined
+      ? { baselineStackIds: [...overrides.baselineStackIds] }
       : {}),
     ...(overrides?.stackBaselineLength !== undefined
       ? { stackBaselineLength: overrides.stackBaselineLength }
@@ -141,7 +171,9 @@ export function cancelYieldMode(flow: PriorityFlowState): PriorityFlowState {
     flow.yieldMode === 'none' &&
     flow.targetStep === undefined &&
     flow.targetTurnNumber === undefined &&
+    flow.originStep === undefined &&
     flow.leftOriginTurn === undefined &&
+    flow.baselineStackIds === undefined &&
     flow.stackBaselineLength === undefined
   ) {
     return flow;
@@ -173,6 +205,8 @@ export function startYieldMode(
     return base;
   }
 
+  const stackIds = state.stack.map((s) => s.id);
+
   switch (mode) {
     case 'until_phase': {
       if (!targetStep || !isFutureStepInCurrentTurn(state.step, targetStep)) {
@@ -183,7 +217,9 @@ export function startYieldMode(
         yieldMode: 'until_phase',
         targetStep,
         targetTurnNumber: state.turnNumber,
-        stackBaselineLength: state.stack.length,
+        originStep: state.step,
+        baselineStackIds: stackIds,
+        stackBaselineLength: stackIds.length,
       };
     }
     case 'until_response':
@@ -191,7 +227,9 @@ export function startYieldMode(
         ...base,
         yieldMode: 'until_response',
         targetTurnNumber: state.turnNumber,
-        stackBaselineLength: state.stack.length,
+        originStep: state.step,
+        baselineStackIds: stackIds,
+        stackBaselineLength: stackIds.length,
       };
     case 'end_of_turn':
       return {
@@ -210,13 +248,14 @@ export function startYieldMode(
       };
     }
     case 'resolve_stack': {
-      if (state.stack.length === 0) {
+      if (stackIds.length === 0) {
         return base;
       }
       return {
         ...base,
         yieldMode: 'resolve_stack',
-        stackBaselineLength: state.stack.length,
+        baselineStackIds: stackIds,
+        stackBaselineLength: stackIds.length,
       };
     }
   }
@@ -269,6 +308,18 @@ export function removeYieldedTriggerName(
   };
 }
 
+function stringArraysEqual(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /** Structural equality helper so UI effects only call setState when `nextFlow` actually changed. */
 export function arePriorityFlowStatesEqual(
   a: PriorityFlowState,
@@ -278,15 +329,14 @@ export function arePriorityFlowStatesEqual(
     a.yieldMode !== b.yieldMode ||
     a.targetStep !== b.targetStep ||
     a.targetTurnNumber !== b.targetTurnNumber ||
+    a.originStep !== b.originStep ||
     a.leftOriginTurn !== b.leftOriginTurn ||
     a.stackBaselineLength !== b.stackBaselineLength ||
     a.autoYieldWhenTappedOut !== b.autoYieldWhenTappedOut ||
-    a.yieldedTriggerNames.length !== b.yieldedTriggerNames.length
+    !stringArraysEqual(a.baselineStackIds, b.baselineStackIds) ||
+    !stringArraysEqual(a.yieldedTriggerNames, b.yieldedTriggerNames)
   ) {
     return false;
-  }
-  for (let i = 0; i < a.yieldedTriggerNames.length; i++) {
-    if (a.yieldedTriggerNames[i] !== b.yieldedTriggerNames[i]) return false;
   }
   const aKeys = Object.keys(a.phaseStops).filter((k) => a.phaseStops[k as PhaseStopKey]);
   const bKeys = Object.keys(b.phaseStops).filter((k) => b.phaseStops[k as PhaseStopKey]);
@@ -347,6 +397,132 @@ function hasPlayableCyclingInHand(state: GameState, playerId: string): boolean {
   return false;
 }
 
+function canTapPermanentNow(state: GameState, inst: CardInstance): boolean {
+  if (inst.tapped) return false;
+  if (isActiveCreature(inst, state.turnNumber) && inst.summoningSick) {
+    return hasKeyword(getEffectiveKeywords(state, inst.instanceId), 'haste');
+  }
+  return true;
+}
+
+function hasUsableFreeOrUnmodeledActivatedAbility(
+  state: GameState,
+  player: PlayerState,
+  canTapAnyMana: boolean,
+): boolean {
+  const hasFloatingMana = getTotalMana(player.manaPool) > 0;
+  for (const id of state.zones.battlefield) {
+    const inst = state.cards[id];
+    if (!inst || inst.controllerId !== player.id || isPhasedOut(inst) || inst.faceDown) {
+      continue;
+    }
+
+    const compiled = compileCard(inst.card);
+    for (const eff of compiled.effects) {
+      if (eff.timing !== 'activated') continue;
+      if (!eff.id.startsWith('ext_act:')) continue;
+      const parts = eff.id.split(':');
+      if (parts.length < 3 || !parts[1]) continue;
+      if (/\bactivate only as a sorcery\b/i.test(eff.description)) continue;
+      if (eff.activationCost?.tap && !canTapPermanentNow(state, inst)) continue;
+      if (eff.activationCost?.mana) {
+        const actCost = parseManaCost(eff.activationCost.mana);
+        if (computeAutoTapPlan(state, player.id, actCost, 0, 0) === null) continue;
+      }
+      return true;
+    }
+
+    // Conservative check for uncompiled/partial/manual permanents with free instant-speed activated abilities
+    // (e.g. Ashnod's Altar, Phyrexian Altar, Viscera Seer, Sensei's Divining Top, Aether Vial).
+    if (inst.automationTier === 'partial' || inst.automationTier === 'manual' || compiled.tier === 'partial' || compiled.tier === 'manual') {
+      const activeOracle =
+        inst.activeFaceIndex !== undefined
+          ? inst.card.cardFaces?.[inst.activeFaceIndex]?.oracleText ?? inst.card.oracleText
+          : inst.card.oracleText;
+      if (!activeOracle) continue;
+
+      const lines = activeOracle.split(/\r?\n/);
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('(') || line.startsWith('"')) continue;
+        if (/\bactivate only as a sorcery\b/i.test(line)) continue;
+        // Strip quoted text granted to other objects before scanning for own colon
+        const unquoted = line.replace(/"[^"]*"/g, '');
+        const colonIdx = unquoted.indexOf(':');
+        if (colonIdx <= 0) continue;
+        const costPart = unquoted.slice(0, colonIdx);
+        const effectPart = unquoted.slice(colonIdx + 1).trim();
+        if (!effectPart) continue;
+        // Skip pure tap-for-mana abilities without extra costs (already handled by mana engine)
+        if (/^\{t\}$/i.test(costPart.trim()) && /^add\s+/i.test(effectPart)) continue;
+        // Loyalty abilities are sorcery-speed
+        if (/^[+\-\u2212]?\d+$|^[+\-\u2212]?x$/i.test(costPart.trim())) continue;
+        // Check {T} availability
+        if (/\{t\}/i.test(costPart) && !canTapPermanentNow(state, inst)) continue;
+        // Check mana pip requirements in cost
+        const requiresMana = /\{\d+\}|\{[WUBRGC]\}|\{[WUBRGC]\/[WUBRGC]\}|\{2\/[WUBRGC]\}|\{X\}/i.test(
+          costPart,
+        );
+        if (requiresMana && !canTapAnyMana && !hasFloatingMana) continue;
+        if (requiresMana) {
+          const parsedActCost = parseManaCost(costPart);
+          if (
+            (parsedActCost.cmc > 0 || parsedActCost.generic > 0) &&
+            computeAutoTapPlan(state, player.id, parsedActCost, 0, 0) === null
+          ) {
+            continue;
+          }
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Conservative F8 guard: returns true if the player has a graveyard Flashback/Escape play,
+ * an instant/flash card in hand payable with Phyrexian life or free alternate cost,
+ * or a controlled permanent with a usable instant-speed extended/uncompiled activated ability.
+ */
+function hasFreeOrUnmodeledInstantAction(
+  state: GameState,
+  player: PlayerState,
+  canTapAnyMana: boolean,
+): boolean {
+  // 1. Graveyard Flashback / Escape plays
+  for (const id of state.zones.graveyards[player.id] ?? []) {
+    if (canCastWithFlashback(state, player.id, id) || canCastWithEscape(state, player.id, id)) {
+      return true;
+    }
+  }
+
+  // 2. Instant/Flash cards in hand with Phyrexian mana payable with life OR free alternate-cost text
+  for (const id of state.zones.hands[player.id] ?? []) {
+    const inst = state.cards[id];
+    if (!inst || isLand(inst.card)) continue;
+    if (inst.faceDown && inst.card.name === 'Hidden Card') continue;
+    const instantSpeed =
+      isInstant(inst.card) || hasFlash(inst.card, getEffectiveKeywords(state, id));
+    if (!instantSpeed) continue;
+
+    const cost = parseManaCost(inst.card.manaCost);
+    if (cost.phyrexian && cost.phyrexian.length > 0 && player.life >= 2 * cost.phyrexian.length) {
+      return true;
+    }
+    if (FREE_ALT_COST_RE.test(inst.card.oracleText ?? '')) {
+      return true;
+    }
+  }
+
+  // 3. Controlled, phased-in permanent with usable instant-speed ext_act:<tag> or partial/manual activated ability
+  if (hasUsableFreeOrUnmodeledActivatedAbility(state, player, canTapAnyMana)) {
+    return true;
+  }
+
+  return false;
+}
+
 function hasGoadedCreatureMustAttack(state: GameState, playerId: string): boolean {
   const activePlayer = state.players[state.activePlayerIndex];
   if (
@@ -370,9 +546,21 @@ function isUndeclaredDefenderWithAttackers(state: GameState, playerId: string): 
   );
 }
 
+function hasNewStackItemSinceBaseline(
+  state: GameState,
+  flow: PriorityFlowState,
+): boolean {
+  if (flow.baselineStackIds !== undefined) {
+    const baselineSet = new Set(flow.baselineStackIds);
+    return state.stack.some((s) => !baselineSet.has(s.id));
+  }
+  return state.stack.length > (flow.stackBaselineLength ?? 0);
+}
+
 /**
  * Advance passive lifecycle transitions (e.g. noticing we left our origin turn on `until_my_turn`,
- * or canceling expired turn/stack yields) without ever triggering a pass.
+ * canceling expired turn/stack yields, or breaking on newly added stack IDs even while `!hasPriority`)
+ * without ever triggering a pass.
  */
 function reconcilePassiveFlowLifecycle(
   state: GameState,
@@ -382,38 +570,80 @@ function reconcilePassiveFlowLifecycle(
   const activePlayer = state.players[state.activePlayerIndex];
 
   if (flow.yieldMode === 'until_phase') {
+    const hitIntermediatePhaseStop =
+      flow.originStep !== undefined &&
+      state.step !== flow.originStep &&
+      hasActivePhaseStop(state, playerId, flow.phaseStops);
+
     if (
       !flow.targetStep ||
       (flow.targetTurnNumber !== undefined && state.turnNumber !== flow.targetTurnNumber) ||
       state.step === flow.targetStep ||
       !isFutureStepInCurrentTurn(state.step, flow.targetStep) ||
-      state.stack.length > (flow.stackBaselineLength ?? 0) ||
+      hitIntermediatePhaseStop ||
+      hasNewStackItemSinceBaseline(state, flow) ||
       state.stack.some((s) => s.controllerId !== playerId)
     ) {
       return { nextFlow: cancelYieldMode(flow), canceledReason: 'until_phase_ended' };
+    }
+    if (flow.baselineStackIds !== undefined && state.stack.length < flow.baselineStackIds.length) {
+      const remainingIds = state.stack.map((s) => s.id);
+      return {
+        nextFlow: {
+          ...flow,
+          phaseStops: { ...flow.phaseStops },
+          yieldedTriggerNames: [...flow.yieldedTriggerNames],
+          baselineStackIds: remainingIds,
+          stackBaselineLength: remainingIds.length,
+        },
+      };
     }
     return { nextFlow: flow };
   }
 
   if (flow.yieldMode === 'until_response') {
-    const baseline = flow.stackBaselineLength ?? 0;
-    const isNewOwnMain1 =
+    const turnRolledOver =
+      flow.targetTurnNumber !== undefined && state.turnNumber !== flow.targetTurnNumber;
+    const legacyNewOwnMain1 =
+      flow.targetTurnNumber === undefined &&
       activePlayer?.id === playerId &&
-      state.step === 'precombat_main' &&
-      (flow.targetTurnNumber === undefined || state.turnNumber !== flow.targetTurnNumber);
+      state.step === 'precombat_main';
     const attackedOnDeclareAttackers =
       state.step === 'declare_attackers' &&
       state.combat.attackers.some((a) => a.defendingPlayerId === playerId);
+    const hitSubsequentPhaseStop =
+      (flow.originStep === undefined || state.step !== flow.originStep) &&
+      hasActivePhaseStop(state, playerId, flow.phaseStops);
+    const newStackItem = hasNewStackItemSinceBaseline(state, flow);
+    const legacyOppOnStack =
+      flow.baselineStackIds === undefined &&
+      state.stack.some((s) => s.controllerId !== playerId);
 
     if (
-      state.stack.length > baseline ||
-      state.stack.some((s) => s.controllerId !== playerId) ||
+      turnRolledOver ||
+      legacyNewOwnMain1 ||
+      newStackItem ||
+      legacyOppOnStack ||
       attackedOnDeclareAttackers ||
-      isNewOwnMain1 ||
-      hasActivePhaseStop(state, playerId, flow.phaseStops)
+      hitSubsequentPhaseStop
     ) {
       return { nextFlow: cancelYieldMode(flow), canceledReason: 'until_response_broken' };
     }
+
+    // Prune resolved stack IDs from baseline so any subsequent spell/trigger breaks F4 cleanly
+    if (flow.baselineStackIds !== undefined && state.stack.length < flow.baselineStackIds.length) {
+      const remainingIds = state.stack.map((s) => s.id);
+      return {
+        nextFlow: {
+          ...flow,
+          phaseStops: { ...flow.phaseStops },
+          yieldedTriggerNames: [...flow.yieldedTriggerNames],
+          baselineStackIds: remainingIds,
+          stackBaselineLength: remainingIds.length,
+        },
+      };
+    }
+
     return { nextFlow: flow };
   }
 
@@ -452,6 +682,26 @@ function reconcilePassiveFlowLifecycle(
     if (state.stack.length === 0) {
       return { nextFlow: cancelYieldMode(flow), canceledReason: 'stack_empty' };
     }
+    if (flow.baselineStackIds !== undefined) {
+      const baselineSet = new Set(flow.baselineStackIds);
+      if (state.stack.some((s) => !baselineSet.has(s.id))) {
+        return { nextFlow: cancelYieldMode(flow), canceledReason: 'stack_changed' };
+      }
+      if (state.stack.length < flow.baselineStackIds.length) {
+        const remainingIds = state.stack.map((s) => s.id);
+        return {
+          nextFlow: {
+            ...flow,
+            phaseStops: { ...flow.phaseStops },
+            yieldedTriggerNames: [...flow.yieldedTriggerNames],
+            baselineStackIds: remainingIds,
+            stackBaselineLength: remainingIds.length,
+          },
+        };
+      }
+      return { nextFlow: flow };
+    }
+    // Legacy fallback when caller manually constructed flow with stackBaselineLength only
     const baseline = flow.stackBaselineLength ?? state.stack.length;
     const top = state.stack[state.stack.length - 1];
     if (state.stack.length > baseline && top && top.controllerId !== playerId) {
@@ -465,13 +715,13 @@ function reconcilePassiveFlowLifecycle(
 
 /**
  * Pure deterministic evaluator for all Priority & Phase-Flow QoL auto-yield modes:
- * 1. `until_phase` (Skip to Phase)
- * 2. `until_response` (F4 — Pass Until Response)
+ * 1. `until_phase` (Skip to Phase — respects intermediate Phase Stops & new stack items)
+ * 2. `until_response` (F4 — Pass Until Response within current turn, respects subsequent Phase Stops & new stack IDs)
  * 3. `end_of_turn` (Shift+Enter — Pass Rest of Turn)
  * 4. `until_my_turn` (F6 — Yield Until My Turn across full Commander rotation)
- * 5. `resolve_stack` (Resolve All Stack, breaking on opponent response)
- * 6. Per-card Trigger Yield (`yieldedTriggerNames`)
- * 7. Smart Auto-Yield When Tapped Out (`autoYieldWhenTappedOut` — MTGO F8)
+ * 5. `resolve_stack` (Resolve All Stack, breaking on any newly added stack item ID even while `!hasPriority`)
+ * 6. Per-card Trigger Yield (`yieldedTriggerNames`, skipping manual-resolution triggers)
+ * 7. Smart Auto-Yield When Tapped Out (`autoYieldWhenTappedOut` — MTGO F8 with conservative free-action & graveyard/activated guards)
  *
  * Enforces mandatory safety breakers (Full Manual, non-playing, no priority, pending choice,
  * Hold Full Control, undeclared defender in declare_blockers, Goad must-attack).
@@ -494,7 +744,7 @@ export function evaluatePriorityAutoYield(
     return { shouldPass: false, nextFlow: cancelYieldMode(flow), reason: 'player_unavailable' };
   }
 
-  // Reconcile passive lifecycle updates (e.g. turn rolled over, stack emptied, leftOriginTurn transitioned)
+  // Reconcile passive lifecycle updates BEFORE priority check (e.g. turn rolled over, stack changed/emptied, leftOriginTurn transitioned)
   const { nextFlow: reconciledFlow, canceledReason } = reconcilePassiveFlowLifecycle(
     state,
     playerId,
@@ -593,12 +843,14 @@ export function evaluatePriorityAutoYield(
     };
   }
 
-  // Mode 6: Per-Card Trigger Yield (yieldedTriggerNames)
+  // Mode 6: Per-Card Trigger Yield (yieldedTriggerNames — never auto-resolve manual-assist triggers!)
   if (state.stack.length > 0 && reconciledFlow.yieldedTriggerNames.length > 0) {
     const top = state.stack[state.stack.length - 1];
     if (
       top &&
       top.kind === 'triggered_ability' &&
+      !top.requiresManualResolution &&
+      top.automationTier !== 'manual' &&
       reconciledFlow.yieldedTriggerNames.includes(top.cardName.trim().toLowerCase())
     ) {
       return {
@@ -618,7 +870,8 @@ export function evaluatePriorityAutoYield(
     legal.castableSpellIds.length === 0 &&
     legal.activatablePermanentIds.length === 0 &&
     getTotalMana(player.manaPool) === 0 &&
-    !hasPlayableCyclingInHand(state, playerId)
+    !hasPlayableCyclingInHand(state, playerId) &&
+    !hasFreeOrUnmodeledInstantAction(state, player, legal.canTapForManaIds.length > 0)
   ) {
     const top = state.stack.length > 0 ? state.stack[state.stack.length - 1] : null;
     const topNeedsManualAttention = Boolean(
@@ -637,9 +890,10 @@ export function evaluatePriorityAutoYield(
 }
 
 /**
- * Pure deterministic auto-tap preview for hovering/selecting a spell in `hand`, `command`, `exile`, or `library`.
- * Uses the exact real `computeEffectiveSpellCost` and `computeAutoTapPlan` engine logic.
- * Returns `[]` if Full Manual mode, card missing/unowned, land card, unpayable, or already covered by floating mana.
+ * Pure deterministic auto-tap preview for hovering/selecting a castable spell in `hand`, `command`, `exile`, or `library`.
+ * Gated against `getLegalActions().castableSpellIds` for 100% timing/legality/target parity,
+ * uses the exact real `computeEffectiveSpellCost` and `computeAutoTapPlan` engine logic (including `any_mana_exile`),
+ * and sanitizes `xValue`. Returns `[]` if Full Manual mode, uncastable, land card, unpayable, or already covered by floating mana.
  */
 export function getAutoTapPreviewForCard(
   state: GameState,
@@ -648,6 +902,8 @@ export function getAutoTapPreviewForCard(
   xValue = 0,
 ): string[] {
   if (isFullManualMode(state) || state.status !== 'playing') return [];
+  if (!Number.isFinite(xValue) || xValue < 0) return [];
+  const safeX = Math.floor(xValue);
 
   const player = state.players.find((p) => p.id === playerId);
   if (!player || player.eliminated) return [];
@@ -657,20 +913,22 @@ export function getAutoTapPreviewForCard(
   if (cardInst.faceDown && cardInst.card.name === 'Hidden Card') return [];
   if (isLand(cardInst.card)) return [];
 
-  if (cardInst.zone === 'hand') {
-    if (!(state.zones.hands[playerId] ?? []).includes(instanceId)) return [];
-  } else if (cardInst.zone === 'command') {
-    if (!(state.zones.command[playerId] ?? []).includes(instanceId)) return [];
-  } else if (cardInst.zone === 'library') {
-    if (state.zones.libraries[playerId]?.[0] !== instanceId) return [];
-  } else if (cardInst.zone === 'exile') {
-    if (!state.zones.exile.includes(instanceId)) return [];
-  } else {
-    return [];
-  }
+  // 100% parity gate: only preview taps for spells that are genuinely castable right now
+  const legal = getLegalActions(state, playerId);
+  if (!legal.castableSpellIds.includes(instanceId)) return [];
 
   const { cost, additionalGeneric } = computeEffectiveSpellCost(state, player, cardInst);
-  const plan = computeAutoTapPlan(state, playerId, cost, additionalGeneric, Math.max(0, xValue));
+  let plan = computeAutoTapPlan(state, playerId, cost, additionalGeneric, safeX);
+
+  // Mirror reducer.ts `any_mana_exile` (Ragavan / Gonti / Hostage Taker) generic fallback
+  if (!plan && cardInst.zone === 'exile') {
+    const exilePerm = getExilePlayPermission(state, player, cardInst);
+    if (exilePerm.anyMana) {
+      const anyColorCost = { ...parseManaCost(''), generic: getReducedTotalManaCost(cost) };
+      plan = computeAutoTapPlan(state, playerId, anyColorCost, additionalGeneric, safeX);
+    }
+  }
+
   if (!plan || plan.taps.length === 0) return [];
 
   return Array.from(new Set(plan.taps.map((t) => t.instanceId)));

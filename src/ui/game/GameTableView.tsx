@@ -27,10 +27,13 @@ import {
   getAttackablePlaneswalkers,
   getAutoTapPreviewForCard,
   getLegalActions,
+  hasActivePhaseStop,
   hasDefenderDeclaredBlockers,
   isCardPermanentFace,
   isPureLandCard,
   removeYieldedTriggerName,
+  shouldAutoPassPriority,
+  shouldAutoSkipEmptyBeginningStep,
   startYieldMode,
   togglePhaseStop,
   type PhaseStopKey,
@@ -103,6 +106,10 @@ export interface GameTableViewProps {
   gameState: GameState;
   myPlayerId: string;
   isHost: boolean;
+  /** Non-host clients set this false while waiting for a fresh privateView matching gameState.actionSequence. */
+  isPrivateViewFresh?: boolean;
+  /** When true (regular live room matches), GameTableView also drives baseline Auto-Pass & Auto-Skip Empty Upkeep/Draw in its unified timer. */
+  enableBaselineAutoPass?: boolean;
   sandboxMode?: boolean;
   onSwitchSandboxSeat?: (playerId: string) => void;
   onResetSandbox?: () => void;
@@ -117,6 +124,8 @@ export function GameTableView({
   gameState,
   myPlayerId,
   isHost,
+  isPrivateViewFresh = true,
+  enableBaselineAutoPass = false,
   sandboxMode = false,
   onSwitchSandboxSeat,
   onResetSandbox,
@@ -147,6 +156,22 @@ export function GameTableView({
     }),
   );
   const lastYieldPassKeyRef = useRef<string | null>(null);
+  const lastAutoYieldPassKeyRef = useRef<string | null>(null);
+  const prevActionSequenceRef = useRef<number>(gameState.actionSequence);
+  const prevActionFeedbackRef = useRef<string | null | undefined>(actionFeedback);
+
+  const currentPassKey = `${gameState.gameId}:${gameState.actionSequence}:${gameState.step}:${gameState.priorityPlayerIndex}:${gameState.stack.length}`;
+
+  // Stamp unified dedupe ref on manual PASS_PRIORITY dispatches so pressing Space/Pass mid-timer never double-sends
+  const dispatchActionWithPassDedupe = useCallback(
+    (action: GameAction) => {
+      if (action.type === 'PASS_PRIORITY' && action.playerId === myPlayerId) {
+        lastYieldPassKeyRef.current = currentPassKey;
+      }
+      onDispatchAction(action);
+    },
+    [currentPassKey, myPlayerId, onDispatchAction],
+  );
 
   // Keep persisted F8 & Phase Stops synced into live PriorityFlowState
   useEffect(() => {
@@ -163,19 +188,55 @@ export function GameTableView({
   // Reset per-match yield mode & muted triggers when starting a new game
   useEffect(() => {
     lastYieldPassKeyRef.current = null;
+    lastAutoYieldPassKeyRef.current = null;
+    prevActionSequenceRef.current = gameState.actionSequence;
     setPriorityFlow((prev) =>
       createDefaultPriorityFlowState({
         autoYieldWhenTappedOut: prev.autoYieldWhenTappedOut,
         phaseStops: prev.phaseStops,
       }),
     );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gameState.gameId]);
+
+  // Reset flow & dedupe refs if state rolled back to an earlier actionSequence (Undo / Sandbox Reset Scenario)
+  useEffect(() => {
+    if (gameState.actionSequence < prevActionSequenceRef.current) {
+      lastYieldPassKeyRef.current = null;
+      lastAutoYieldPassKeyRef.current = null;
+      setPriorityFlow((prev) =>
+        createDefaultPriorityFlowState({
+          autoYieldWhenTappedOut: prev.autoYieldWhenTappedOut,
+          phaseStops: prev.phaseStops,
+        }),
+      );
+    }
+    prevActionSequenceRef.current = gameState.actionSequence;
+  }, [gameState.actionSequence]);
 
   // Cancel active yield mode when switching controlled seat (e.g. Sandbox seat switcher)
   useEffect(() => {
     lastYieldPassKeyRef.current = null;
+    lastAutoYieldPassKeyRef.current = null;
     setPriorityFlow((prev) => cancelYieldMode(prev));
   }, [myPlayerId]);
+
+  // Cancel active yield when entering Full Manual mode or when match is no longer playing
+  useEffect(() => {
+    if (gameState.settings.rulesMode === 'full_manual' || gameState.status !== 'playing') {
+      setPriorityFlow((prev) => cancelYieldMode(prev));
+    }
+  }, [gameState.settings.rulesMode, gameState.status]);
+
+  // Cancel active yield if actionFeedback turns non-null right after an auto-yield pass on this passKey
+  useEffect(() => {
+    const hadFeedback = Boolean(prevActionFeedbackRef.current);
+    const hasFeedback = Boolean(actionFeedback);
+    prevActionFeedbackRef.current = actionFeedback;
+    if (!hadFeedback && hasFeedback && lastAutoYieldPassKeyRef.current === currentPassKey) {
+      setPriorityFlow((prev) => cancelYieldMode(prev));
+    }
+  }, [actionFeedback, currentPassKey]);
 
   // Anti-flicker 65ms enter / 85ms leave hover-intent for Card Inspector (instant auto-tap land preview on desktop!)
   const handleInspectHover = useCallback((instanceId: string | null) => {
@@ -450,14 +511,12 @@ export function GameTableView({
   const handleStartYieldMode = useCallback(
     (mode: YieldMode, targetStep?: Step) => {
       if (isFullManual || gameState.status !== 'playing') return;
-      lastYieldPassKeyRef.current = null;
       setPriorityFlow((prev) => startYieldMode(gameState, myPlayerId, prev, mode, targetStep));
     },
     [gameState, isFullManual, myPlayerId],
   );
 
   const handleCancelYield = useCallback(() => {
-    lastYieldPassKeyRef.current = null;
     setPriorityFlow((prev) => cancelYieldMode(prev));
   }, []);
 
@@ -474,7 +533,6 @@ export function GameTableView({
   );
 
   const handleYieldTriggerName = useCallback((cardName: string) => {
-    lastYieldPassKeyRef.current = null;
     setPriorityFlow((prev) => addYieldedTriggerName(prev, cardName));
   }, []);
 
@@ -509,11 +567,11 @@ export function GameTableView({
     );
   }, [autoTapPreviewSource, gameState, myPlayerId]);
 
-  // Live Engine-Driven Priority Auto-Yield Loop (110ms visual glide tick, strict non-host freshness & dedupe)
+  // Unified Engine-Driven Auto-Yield & Baseline Auto-Pass Loop (single timer + dedupe ref, strict non-host freshness & Phase Stop enforcement)
   useEffect(() => {
     if (isFullManual || gameState.status !== 'playing') return;
 
-    // Non-host freshness guard: never auto-yield if publicState outpaced merged privateView
+    // Non-host freshness guard: never auto-yield or auto-pass while privateView is null/stale or hand is redacted
     if (!isHost) {
       const handIds = gameState.zones.hands[myPlayerId] ?? [];
       const hasRedactedHand = handIds.some(
@@ -521,12 +579,12 @@ export function GameTableView({
           id.startsWith(`hidden_hand_${myPlayerId}_`) ||
           gameState.cards[id]?.card.name === 'Hidden Card',
       );
-      if (room.actionSequence > gameState.actionSequence || hasRedactedHand) {
+      if (!isPrivateViewFresh || room.actionSequence > gameState.actionSequence || hasRedactedHand) {
         return;
       }
     }
 
-    const { shouldPass, nextFlow } = evaluatePriorityAutoYield(
+    const { shouldPass: shouldAutoYieldPass, nextFlow } = evaluatePriorityAutoYield(
       gameState,
       myPlayerId,
       priorityFlow,
@@ -536,23 +594,54 @@ export function GameTableView({
       setPriorityFlow(nextFlow);
     }
 
-    if (!shouldPass) return;
+    let delayMs: number | null = null;
+    let isAutoYield = false;
 
-    const passKey = `${gameState.gameId}:${gameState.actionSequence}:${gameState.step}:${gameState.priorityPlayerIndex}:${gameState.stack.length}`;
-    if (lastYieldPassKeyRef.current === passKey) return;
+    if (shouldAutoYieldPass) {
+      delayMs = 110;
+      isAutoYield = true;
+    } else if (
+      enableBaselineAutoPass &&
+      !gameState.pendingChoice &&
+      !hasActivePhaseStop(gameState, myPlayerId, nextFlow.phaseStops)
+    ) {
+      const myPlayer = gameState.players.find((p) => p.id === myPlayerId);
+      if (myPlayer && !myPlayer.isBot && !myPlayer.eliminated && !myPlayer.holdFullControl) {
+        const shouldBaselineAdvance = myPlayer.autoPass
+          ? shouldAutoPassPriority(gameState, myPlayerId, {
+              skipEmptyUpkeepDraw: prefs.autoSkipEmptyUpkeepDraw,
+            })
+          : prefs.autoSkipEmptyUpkeepDraw &&
+            shouldAutoSkipEmptyBeginningStep(gameState, myPlayerId);
+        if (shouldBaselineAdvance) {
+          delayMs = gameState.step === 'upkeep' || gameState.step === 'draw' ? 180 : 220;
+        }
+      }
+    }
+
+    if (delayMs === null) return;
+    if (lastYieldPassKeyRef.current === currentPassKey) return;
 
     const timer = window.setTimeout(() => {
-      lastYieldPassKeyRef.current = passKey;
+      if (lastYieldPassKeyRef.current === currentPassKey) return;
+      lastYieldPassKeyRef.current = currentPassKey;
+      if (isAutoYield) {
+        lastAutoYieldPassKeyRef.current = currentPassKey;
+      }
       onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
-    }, 110);
+    }, delayMs);
 
     return () => window.clearTimeout(timer);
   }, [
+    currentPassKey,
+    enableBaselineAutoPass,
     gameState,
     isFullManual,
     isHost,
+    isPrivateViewFresh,
     myPlayerId,
     onDispatchAction,
+    prefs.autoSkipEmptyUpkeepDraw,
     priorityFlow,
     room.actionSequence,
   ]);
@@ -659,28 +748,35 @@ export function GameTableView({
       }
 
       // Auto-Mode Priority Yield Hotkeys (Shift+Enter = Pass Rest of Turn, F4 = Pass Until Response, F6 = Yield Until My Turn)
+      const hasOpenPopoverOrDialog =
+        typeof document !== 'undefined' &&
+        Boolean(document.querySelector('[role="dialog"], [role="menu"]'));
       if (
+        !e.repeat &&
         !isFullManual &&
         gameState.status === 'playing' &&
         !gameState.pendingChoice &&
+        !activeVisiblePeek &&
+        mobileSidebarTab === null &&
         !zoneViewer &&
         !fullBoardOpponentId &&
         !pendingCast &&
         !cardContextMenu &&
         !libraryContextMenu &&
-        !assistOpen
+        !assistOpen &&
+        !hasOpenPopoverOrDialog
       ) {
         if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
           e.preventDefault();
           handleStartYieldMode('end_of_turn');
           return;
         }
-        if (e.key === 'F4' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === 'F4' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
           e.preventDefault();
           handleStartYieldMode('until_response');
           return;
         }
-        if (e.key === 'F6' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === 'F6' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
           e.preventDefault();
           handleStartYieldMode('until_my_turn');
           return;
@@ -802,7 +898,7 @@ export function GameTableView({
           setSelectedBlockerId(null);
         } else if (legalActions.canPassPriority) {
           e.preventDefault();
-          onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
+          dispatchActionWithPassDedupe({ type: 'PASS_PRIORITY', playerId: myPlayerId });
         }
       }
     };
@@ -810,8 +906,10 @@ export function GameTableView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    activeVisiblePeek,
     assistOpen,
     cardContextMenu,
+    dispatchActionWithPassDedupe,
     draftAttackers,
     draftBlockers,
     expandedOpponentId,
@@ -900,10 +998,10 @@ export function GameTableView({
         /\binstant\b/i.test(instance.card.typeLine) ||
         instance.card.keywords.some((k) => k.toLowerCase() === 'flash');
       if (!isInstantOrFlash && (!isMyTurn || !isMain || gameState.stack.length > 0)) {
-        return `${instance.card.name} is sorcery-speed â€” advance to your Main Phase with an empty stack (currently ${STEP_LABELS[gameState.step]}).`;
+        return `${instance.card.name} is sorcery-speed — advance to your Main Phase with an empty stack (currently ${STEP_LABELS[gameState.step]}).`;
       }
       const costText = instance.card.manaCost ? ` (${instance.card.manaCost})` : '';
-      return `Cannot cast ${instance.card.name}${costText} right now â€” check available mana/lands or legal targets.`;
+      return `Cannot cast ${instance.card.name}${costText} right now — check available mana/lands or legal targets.`;
     },
     [
       activePlayer?.id,
@@ -1342,7 +1440,7 @@ export function GameTableView({
         onStartYieldMode={handleStartYieldMode}
         onCancelYield={handleCancelYield}
         onTogglePhaseStop={handleTogglePhaseStop}
-        onDispatchAction={onDispatchAction}
+        onDispatchAction={dispatchActionWithPassDedupe}
         onExitGame={onExitGame}
       />
 
@@ -1955,7 +2053,7 @@ export function GameTableView({
         >
           <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: 'var(--status-warning)' }}>
             <Trophy className="w-3.5 h-3.5" />
-            Match finished â€” inspecting final board state.
+            Match finished — inspecting final board state.
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -2189,7 +2287,7 @@ export function GameTableView({
                     (gameState.step === 'upkeep' || gameState.step === 'draw')
                   ? {
                       tone: 'info',
-                      text: `${STEP_LABELS[gameState.step]} step â€” press Space or click "${gameState.step === 'upkeep' ? 'To Draw' : 'To Main 1'}" to reach Main 1 and play cards.`,
+                      text: `${STEP_LABELS[gameState.step]} step — press Space or click "${gameState.step === 'upkeep' ? 'To Draw' : 'To Main 1'}" to reach Main 1 and play cards.`,
                     }
                   : gameState.status === 'playing' &&
                       legalActions.hasPriority &&
@@ -2197,7 +2295,7 @@ export function GameTableView({
                       gameState.turnNumber <= 2
                     ? {
                         tone: 'info',
-                        text: 'Your Main Phase â€” click or drag any highlighted card in your hand (or Commander) onto the board to play it.',
+                        text: 'Your Main Phase — click or drag any highlighted card in your hand (or Commander) onto the board to play it.',
                       }
                     : null
             }
@@ -2248,7 +2346,7 @@ export function GameTableView({
           onCancelYield={handleCancelYield}
           onYieldTriggerName={handleYieldTriggerName}
           onRemoveYieldTriggerName={handleRemoveYieldTriggerName}
-          onDispatchAction={onDispatchAction}
+          onDispatchAction={dispatchActionWithPassDedupe}
         />
       </div>
 

@@ -44,15 +44,17 @@ export function TableSettingsPopover({
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
       }
     };
 
     window.addEventListener('mousedown', handlePointerDown);
-    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.removeEventListener('mousedown', handlePointerDown);
-      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [open]);
 
@@ -123,7 +125,7 @@ export function TableSettingsPopover({
         className={
           variant === 'shell'
             ? 'px-2.5 py-1.5 text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer hover:brightness-110'
-            : 'inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-semibold cursor-pointer transition-colors'
+            : 'inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 min-h-[30px] lg:min-h-0 text-[11px] font-semibold cursor-pointer transition-colors'
         }
         style={
           open

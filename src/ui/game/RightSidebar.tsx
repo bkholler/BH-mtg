@@ -390,19 +390,19 @@ export function RightSidebar({
         style={{ borderColor: 'var(--border-subtle)' }}
       >
         <div
-          className="flex items-center justify-between px-3 py-1.5"
+          className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-1.5"
           style={{
             backgroundColor: 'var(--bg-elevated)',
             borderBottom: lifoStack.length > 0 ? '1px solid var(--border-subtle)' : undefined,
           }}
         >
-          <div className="flex items-center gap-1.5">
-            <Layers className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
-            <h2 className="text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--text-primary)' }}>
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+            <h2 className="text-xs font-semibold uppercase tracking-wide truncate" style={{ color: 'var(--text-primary)' }}>
               The Stack (LIFO)
             </h2>
             <span
-              className="rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold"
+              className="rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold shrink-0"
               style={{
                 backgroundColor: gameState.stack.length > 0 ? 'var(--accent-primary)' : 'var(--bg-surface)',
                 color: gameState.stack.length > 0 ? '#fff' : 'var(--text-muted)',
@@ -411,7 +411,7 @@ export function RightSidebar({
               {gameState.stack.length}
             </span>
             {lifoStack.length === 0 && (
-              <span className="text-[11px] ml-1" style={{ color: 'var(--text-muted)' }}>
+              <span className="text-[11px] ml-1 whitespace-nowrap" style={{ color: 'var(--text-muted)' }}>
                 · Empty
               </span>
             )}
@@ -429,7 +429,7 @@ export function RightSidebar({
                       onResolveAllStack();
                     }
                   }}
-                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer transition-colors hover:brightness-110"
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap cursor-pointer transition-colors hover:brightness-110"
                   style={
                     priorityFlow?.yieldMode === 'resolve_stack'
                       ? {
@@ -449,20 +449,20 @@ export function RightSidebar({
                       : 'Pass priority repeatedly until the current stack empties (cancels if an opponent responds)'
                   }
                 >
-                  <FastForward className="w-3 h-3" />
+                  <FastForward className="w-3 h-3 shrink-0" />
                   {priorityFlow?.yieldMode === 'resolve_stack' ? 'Resolving…' : 'Resolve All'}
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId })}
-                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap cursor-pointer"
                 style={{
                   backgroundColor: 'var(--accent-primary)',
                   color: '#fff',
                 }}
               >
-                <Check className="w-3 h-3" />
+                <Check className="w-3 h-3 shrink-0" />
                 Pass / Resolve
               </button>
             </div>
@@ -484,7 +484,7 @@ export function RightSidebar({
               return (
                 <span
                   key={name}
-                  className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium border"
+                  className="inline-flex items-center gap-1 max-w-full rounded-full px-2 py-0.5 text-[10px] font-medium border"
                   style={{
                     backgroundColor: 'rgba(251, 191, 36, 0.14)',
                     borderColor: 'rgba(251, 191, 36, 0.4)',
@@ -492,13 +492,13 @@ export function RightSidebar({
                   }}
                 >
                   <VolumeX className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
-                  <span>Muted: {display}</span>
+                  <span className="truncate">Muted: {display}</span>
                   {onRemoveYieldTriggerName && (
                     <button
                       type="button"
                       onClick={() => onRemoveYieldTriggerName(name)}
                       aria-label={`Remove muted trigger ${display}`}
-                      className="rounded-full p-0.2 hover:bg-white/15 cursor-pointer"
+                      className="rounded-full p-1 sm:p-0.5 shrink-0 hover:bg-white/15 cursor-pointer"
                       style={{ color: 'inherit' }}
                       title={`Stop automatically yielding to ${display} triggers`}
                     >
@@ -616,6 +616,7 @@ export function RightSidebar({
                           return (
                             <button
                               type="button"
+                              aria-pressed={isYielded}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 if (isYielded) {

@@ -337,7 +337,7 @@ describe('Priority & Phase-Flow QoL UI Integration', () => {
       createdAtTurn: 3,
     };
 
-    render(
+    const { rerender } = render(
       <GameTableView
         room={buildRoom()}
         gameState={buildState({ stack: [triggerItem] })}
@@ -360,15 +360,37 @@ describe('Priority & Phase-Flow QoL UI Integration', () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(dispatch).toHaveBeenCalledWith({ type: 'PASS_PRIORITY', playerId: 'p1' });
 
-    // Cancel Resolve All, then click Always Yield to Soul Warden on the stack trigger
+    // Cancel Resolve All, then re-clicking a yield on the SAME unchanged actionSequence MUST NOT double-send mid-flight!
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByTestId('active-yield-pill')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: /Always yield to Soul Warden/i }));
+    const yieldTriggerBtn = screen.getByRole('button', { name: /Always yield to Soul Warden/i });
+    expect(yieldTriggerBtn).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(yieldTriggerBtn);
+    expect(screen.getByRole('button', { name: /Stop yielding to Soul Warden/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
     const mutedBar = screen.getByTestId('yielded-triggers-bar');
     expect(mutedBar).toHaveTextContent(/Muted: Soul Warden/i);
 
-    // Auto-yields immediately for matching trigger after 110ms tick
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    // Still 1 dispatch because actionSequence 5 already passed!
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    // Once host advances actionSequence to 6, auto-yields immediately for matching trigger!
+    rerender(
+      <GameTableView
+        room={buildRoom({ actionSequence: 6 })}
+        gameState={buildState({ actionSequence: 6, stack: [triggerItem] })}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={dispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
     act(() => {
       vi.advanceTimersByTime(120);
     });
@@ -594,5 +616,167 @@ describe('Priority & Phase-Flow QoL UI Integration', () => {
 
     fireEvent.mouseLeave(handBearBtn);
     expect(container.querySelectorAll('[data-auto-tap-preview="true"]')).toHaveLength(0);
+  });
+
+  it('Round 1 Regression #6 & #7: honors isPrivateViewFresh, honors Phase Stops on baseline auto-skip, and prevents duplicate Spacebar + timer PASS_PRIORITY', () => {
+    vi.useFakeTimers();
+    const dispatch = vi.fn<(a: GameAction) => void>();
+
+    // 1. Non-host with isPrivateViewFresh=false MUST NOT auto-pass even when hand is empty and enableBaselineAutoPass=true
+    const emptyUpkeep = buildState({
+      phase: 'beginning',
+      step: 'upkeep',
+      cards: {},
+      zones: {
+        libraries: { p1: [], p2: [], p3: [], p4: [] },
+        hands: { p1: [], p2: [], p3: [], p4: [] },
+        battlefield: [],
+        graveyards: { p1: [], p2: [], p3: [], p4: [] },
+        exile: [],
+        command: { p1: [], p2: [], p3: [], p4: [] },
+      },
+    });
+    const { rerender, container } = render(
+      <GameTableView
+        room={buildRoom()}
+        gameState={emptyUpkeep}
+        myPlayerId="p1"
+        isHost={false}
+        isPrivateViewFresh={false}
+        enableBaselineAutoPass
+        onDispatchAction={dispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+
+    // 2. With isPrivateViewFresh=true AND Phase Stop on my:upkeep -> baseline autoSkipEmptyUpkeepDraw MUST STOP!
+    const upkeepPill = container.querySelector('[data-phase-pill="upkeep"]') as HTMLButtonElement;
+    fireEvent.contextMenu(upkeepPill);
+    expect(upkeepPill).toHaveAttribute('data-phase-stop', 'true');
+
+    rerender(
+      <GameTableView
+        room={buildRoom()}
+        gameState={emptyUpkeep}
+        myPlayerId="p1"
+        isHost={false}
+        isPrivateViewFresh
+        enableBaselineAutoPass
+        onDispatchAction={dispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+
+    // 3. Clear stop -> baseline auto-skip schedules pass; pressing Space before 180ms stamps dedupe ref so only ONE PASS_PRIORITY fires!
+    fireEvent.contextMenu(upkeepPill);
+    expect(upkeepPill).toHaveAttribute('data-phase-stop', 'false');
+
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    fireEvent.keyDown(window, { key: ' ' });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('Round 1 Regression #8, #9, #10 & #15: touch long-press prevents double-toggle, capture-phase Escape preserves active yield, repeat/rollback/feedback lifecycle resets work, and Untap pill is disabled', () => {
+    vi.useFakeTimers();
+    const dispatch = vi.fn<(a: GameAction) => void>();
+    const { container, rerender } = render(
+      <GameTableView
+        room={buildRoom()}
+        gameState={buildState()}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={dispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // Inert Untap pill is disabled
+    const untapPill = container.querySelector('[data-phase-pill="untap"]') as HTMLButtonElement;
+    expect(untapPill).toBeDisabled();
+
+    // Regression #8: Touch long-press (450ms) on End pill + native Android contextmenu at 500ms does NOT double-toggle back off!
+    const endPill = container.querySelector('[data-phase-pill="end"]') as HTMLButtonElement;
+    fireEvent.touchStart(endPill, { touches: [{ clientX: 50, clientY: 20 }] });
+    act(() => {
+      vi.advanceTimersByTime(460);
+    });
+    expect(endPill).toHaveAttribute('data-phase-stop', 'true');
+    // Browser fires native contextmenu ~40ms later -> ignored!
+    fireEvent.contextMenu(endPill);
+    expect(endPill).toHaveAttribute('data-phase-stop', 'true');
+    // Lift finger & synthetic click -> consumed!
+    fireEvent.touchEnd(endPill);
+    fireEvent.click(endPill);
+    expect(endPill).toHaveAttribute('data-phase-stop', 'true');
+
+    // Regression #9: Activate F6, open Yield menu, press Escape -> closes ONLY menu and keeps active yield intact!
+    fireEvent.keyDown(window, { key: 'F6' });
+    const pill = screen.getByTestId('active-yield-pill');
+    expect(pill).toHaveAttribute('aria-label', 'Cancel Yielding → My Turn');
+
+    fireEvent.click(screen.getByTestId('yield-menu-trigger'));
+    expect(screen.getByRole('menu', { name: /Priority Yield Options/i })).toBeInTheDocument();
+
+    // First Escape closes menu ONLY
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu', { name: /Priority Yield Options/i })).not.toBeInTheDocument();
+    expect(screen.getByTestId('active-yield-pill')).toBeInTheDocument();
+
+    // Second Escape cancels active yield
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('active-yield-pill')).not.toBeInTheDocument();
+
+    // Regression #10a: Repeated keydown (e.repeat) does NOT trigger F6
+    fireEvent.keyDown(window, { key: 'F6', repeat: true });
+    expect(screen.queryByTestId('active-yield-pill')).not.toBeInTheDocument();
+
+    // Regression #10b: actionFeedback error after an auto-yield pass cancels active yield cleanly
+    fireEvent.keyDown(window, { key: 'F6' });
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    rerender(
+      <GameTableView
+        room={buildRoom()}
+        gameState={buildState()}
+        myPlayerId="p1"
+        isHost
+        actionFeedback="Cannot pass priority right now."
+        onDispatchAction={dispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('active-yield-pill')).not.toBeInTheDocument();
+
+    // Regression #10c: actionSequence rollback (Undo / Sandbox Reset) resets active yield & allows passing again
+    fireEvent.keyDown(window, { key: 'F6' });
+    expect(screen.getByTestId('active-yield-pill')).toBeInTheDocument();
+    rerender(
+      <GameTableView
+        room={buildRoom({ actionSequence: 2 })}
+        gameState={buildState({ actionSequence: 2 })}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={dispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('active-yield-pill')).not.toBeInTheDocument();
   });
 });

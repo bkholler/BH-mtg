@@ -19,8 +19,9 @@ import {
   togglePhaseStop,
   type PriorityFlowState,
 } from '../index';
-import { computeAutoTapPlan } from '../mana';
+import { computeAutoTapPlan, getManaSourceInfo } from '../mana';
 import { computeEffectiveSpellCost } from '../reducer';
+import { setInternalTag } from '../sba';
 import {
   advanceToStep,
   CARDS,
@@ -217,10 +218,10 @@ describe('Priority & Phase-Flow Pure Engine (priorityFlow.ts)', () => {
     expect(resAtk.shouldPass).toBe(false);
     expect(resAtk.nextFlow.yieldMode).toBe('none');
 
-    // 3. Active Phase Stop (opp:end_step) -> cancels
+    // 3. Active Phase Stop (opp:end_step) on same turn -> cancels (subsequent step)
     const oppEndStep = {
       ...state,
-      turnNumber: 2,
+      turnNumber: 1,
       activePlayerIndex: 1,
       priorityPlayerIndex: 0,
       phase: 'ending' as const,
@@ -230,16 +231,16 @@ describe('Priority & Phase-Flow Pure Engine (priorityFlow.ts)', () => {
     expect(resStop.shouldPass).toBe(false);
     expect(resStop.nextFlow.yieldMode).toBe('none');
 
-    // 4. New turn reaches p1's Main 1 -> cancels
-    const nextOwnMain1 = {
+    // 4. Turn rollover (Turn 2 begins) -> cancels immediately so F4 never bleeds into next turn!
+    const nextTurnUpkeep = {
       ...state,
-      turnNumber: 3,
-      activePlayerIndex: 0,
+      turnNumber: 2,
+      activePlayerIndex: 1,
       priorityPlayerIndex: 0,
-      phase: 'precombat_main' as const,
-      step: 'precombat_main' as Step,
+      phase: 'beginning' as const,
+      step: 'upkeep' as Step,
     };
-    const resNewTurn = evaluatePriorityAutoYield(nextOwnMain1, 'p1', flow);
+    const resNewTurn = evaluatePriorityAutoYield(nextTurnUpkeep, 'p1', flow);
     expect(resNewTurn.shouldPass).toBe(false);
     expect(resNewTurn.nextFlow.yieldMode).toBe('none');
   });
@@ -752,5 +753,373 @@ describe('Priority & Phase-Flow Pure Engine (priorityFlow.ts)', () => {
     if (oppHandCard) {
       expect(getAutoTapPreviewForCard(state, 'p1', oppHandCard)).toEqual([]);
     }
+  });
+
+  it('Round 1 Regression #1: resolve_stack cancels immediately on any new stack ID even while !hasPriority, at unchanged stack length, or when own trigger sits on top', () => {
+    let state = makePlaying2P(30);
+    state = advanceToStep(state, 'precombat_main', 1);
+
+    const item1 = makeTriggerStackItem('orig-1', 'p1', 'Soul Warden');
+    const item2 = makeTriggerStackItem('orig-2', 'p1', 'Ajani Pridemate');
+    const baseState = { ...state, stack: [item1, item2] };
+    const flow = startYieldMode(baseState, 'p1', createDefaultPriorityFlowState(), 'resolve_stack');
+    expect(flow.baselineStackIds).toEqual(['orig-1', 'orig-2']);
+
+    // Repro A: Opponent casts Counterspell while opponent still holds priority (!hasPriority)
+    const oppCastNoPrio = {
+      ...baseState,
+      priorityPlayerIndex: 1,
+      stack: [
+        item1,
+        item2,
+        {
+          id: 'opp-cs',
+          kind: 'spell' as const,
+          sourceInstanceId: 'src-cs',
+          controllerId: 'p2',
+          cardName: 'Counterspell',
+          targets: [],
+          automationTier: 'scripted' as const,
+          createdAtTurn: 1,
+        },
+      ],
+    };
+    const resA = evaluatePriorityAutoYield(oppCastNoPrio, 'p1', flow);
+    expect(resA.shouldPass).toBe(false);
+    expect(resA.nextFlow.yieldMode).toBe('none');
+
+    // Repro B: Atomic resolution pops orig-2 and pushes a new opponent trigger (stack length stays 2!)
+    const atomicSameLength = {
+      ...baseState,
+      stack: [item1, makeTriggerStackItem('opp-new-trig', 'p2', 'Blood Artist')],
+    };
+    const resB = evaluatePriorityAutoYield(atomicSameLength, 'p1', flow);
+    expect(resB.shouldPass).toBe(false);
+    expect(resB.nextFlow.yieldMode).toBe('none');
+
+    // Repro C: Opponent casts Counterspell AND your own permanent's trigger sits on top
+    const ownTriggerOnTop = {
+      ...baseState,
+      stack: [
+        item1,
+        item2,
+        {
+          id: 'opp-cs-2',
+          kind: 'spell' as const,
+          sourceInstanceId: 'src-cs-2',
+          controllerId: 'p2',
+          cardName: 'Counterspell',
+          targets: [],
+          automationTier: 'scripted' as const,
+          createdAtTurn: 1,
+        },
+        makeTriggerStackItem('own-rhystic', 'p1', 'Rhystic Study'),
+      ],
+    };
+    const resC = evaluatePriorityAutoYield(ownTriggerOnTop, 'p1', flow);
+    expect(resC.shouldPass).toBe(false);
+    expect(resC.nextFlow.yieldMode).toBe('none');
+  });
+
+  it('Round 1 Regression #2: mana.ts excludes non-tap sacrifice altars & summoning-sick animated lands, and getAutoTapPreviewForCard enforces castability, xValue sanitization & any_mana_exile', () => {
+    let state = makePlaying2P(31);
+    state = advanceToStep(state, 'precombat_main', 1);
+
+    const ashnodsAltar = makeCard({
+      name: "Ashnod's Altar",
+      manaCost: '{3}',
+      cmc: 3,
+      typeLine: 'Artifact',
+      oracleText: 'Sacrifice a creature: Add {C}{C}.',
+      producedMana: ['C'],
+    });
+    const phyrexianAltar = makeCard({
+      name: 'Phyrexian Altar',
+      manaCost: '{3}',
+      cmc: 3,
+      typeLine: 'Artifact',
+      oracleText: 'Sacrifice a creature: Add one mana of any color.',
+      producedMana: ['W', 'U', 'B', 'R', 'G'],
+    });
+    const kci = makeCard({
+      name: 'Krark-Clan Ironworks',
+      manaCost: '{4}',
+      cmc: 4,
+      typeLine: 'Artifact',
+      oracleText: 'Sacrifice an artifact: Add {C}{C}.',
+      producedMana: ['C'],
+    });
+
+    state = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: ashnodsAltar,
+      zone: 'battlefield',
+    });
+    state = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: phyrexianAltar,
+      zone: 'battlefield',
+    });
+    state = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: kci,
+      zone: 'battlefield',
+    });
+
+    for (const id of state.zones.battlefield) {
+      expect(getManaSourceInfo(state, state.cards[id], 'p1')).toBeNull();
+    }
+
+    // Animated land with basePowerOverride/baseToughnessOverride + summoningSick: true MUST NOT tap for mana
+    state = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: CARDS.forest,
+      zone: 'battlefield',
+    });
+    const animLandId = state.zones.battlefield.find((id) => state.cards[id].card.name === 'Forest')!;
+    const animState = structuredClone(state);
+    animState.cards[animLandId].basePowerOverride = 3;
+    animState.cards[animLandId].baseToughnessOverride = 3;
+    animState.cards[animLandId].summoningSick = true;
+    expect(getManaSourceInfo(animState, animState.cards[animLandId], 'p1')).toBeNull();
+
+    // Non-summoning-sick lands + castable spell + sanitization checks
+    state = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: CARDS.forest,
+      zone: 'battlefield',
+      count: 2,
+    });
+    state = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: CARDS.grizzlyBears,
+      zone: 'hand',
+    });
+    state = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: CARDS.swordsToPlowshares,
+      zone: 'hand',
+    });
+    state = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: CARDS.plains,
+      zone: 'battlefield',
+    });
+
+    const bearsId = state.zones.hands.p1.find((id) => state.cards[id].card.name === 'Grizzly Bears')!;
+    const swordsId = state.zones.hands.p1.find((id) => state.cards[id].card.name === 'Swords to Plowshares')!;
+
+    // Sorcery-speed spell on opponent's turn -> NOT castable -> []
+    const oppTurn = { ...state, activePlayerIndex: 1, priorityPlayerIndex: 0 };
+    expect(getAutoTapPreviewForCard(oppTurn, 'p1', bearsId)).toEqual([]);
+
+    // Swords to Plowshares with ZERO creatures on battlefield -> no legal targets -> []
+    expect(getAutoTapPreviewForCard(state, 'p1', swordsId)).toEqual([]);
+
+    // Invalid xValue (NaN / negative / Infinity) -> []
+    expect(getAutoTapPreviewForCard(state, 'p1', bearsId, Number.NaN)).toEqual([]);
+    expect(getAutoTapPreviewForCard(state, 'p1', bearsId, -2)).toEqual([]);
+    expect(getAutoTapPreviewForCard(state, 'p1', bearsId, Number.POSITIVE_INFINITY)).toEqual([]);
+
+    // Exiled opponent spell with `any_mana_exile` (e.g. Ragavan / Gonti): red spell paid with Forests!
+    const redBolt = makeCard({
+      name: 'Lightning Strike',
+      manaCost: '{1}{R}',
+      cmc: 2,
+      typeLine: 'Instant',
+      oracleText: 'Lightning Strike deals 3 damage to any target.',
+      colors: ['R'],
+      colorIdentity: ['R'],
+    });
+    const withExile = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p2',
+      targetPlayerId: 'p2',
+      card: redBolt,
+      zone: 'exile',
+    });
+    const exileBoltId = withExile.zones.exile.find((id) => withExile.cards[id].card.name === 'Lightning Strike')!;
+    setInternalTag(withExile.cards[exileBoltId], 'impulse_playable', `p1@${withExile.turnNumber}`);
+    setInternalTag(withExile.cards[exileBoltId], 'any_mana_exile', 'p1');
+    const exilePreview = getAutoTapPreviewForCard(withExile, 'p1', exileBoltId);
+    expect(exilePreview).toHaveLength(2);
+  });
+
+  it('Round 1 Regression #3 & #4: until_phase honors intermediate Phase Stops & new stack IDs; until_response honors originStep, baselineStackIds, and turn rollover', () => {
+    let state = makePlaying2P(32);
+    state = advanceToStep(state, 'precombat_main', 1);
+
+    // 1. until_phase: active stop on originStep does NOT self-cancel, but intermediate stop DOES cancel!
+    const stops = { 'my:precombat_main': true as const, 'my:beginning_of_combat': true as const };
+    const skipFlow = startYieldMode(
+      state,
+      'p1',
+      createDefaultPriorityFlowState({ phaseStops: stops }),
+      'until_phase',
+      'end_step',
+    );
+    expect(skipFlow.originStep).toBe('precombat_main');
+    expect(evaluatePriorityAutoYield(state, 'p1', skipFlow).shouldPass).toBe(true);
+
+    const begCombat = advanceToStep(state, 'beginning_of_combat', 1);
+    const hitStopRes = evaluatePriorityAutoYield(begCombat, 'p1', skipFlow);
+    expect(hitStopRes.shouldPass).toBe(false);
+    expect(hitStopRes.nextFlow.yieldMode).toBe('none');
+
+    // 2. until_response (F4) pressed on a stopped step passes through originStep + existing baseline stack item,
+    //    then stops on a subsequent stopped step OR any newly added stack item!
+    const existingOppSpell: StackItem = {
+      id: 'existing-opp-1',
+      kind: 'spell',
+      sourceInstanceId: 'src-e1',
+      controllerId: 'p2',
+      cardName: 'Opt',
+      targets: [],
+      automationTier: 'scripted',
+      createdAtTurn: 1,
+    };
+    const withExisting = { ...state, stack: [existingOppSpell] };
+    const f4Flow = startYieldMode(
+      withExisting,
+      'p1',
+      createDefaultPriorityFlowState({ phaseStops: stops }),
+      'until_response',
+    );
+    expect(f4Flow.originStep).toBe('precombat_main');
+    expect(f4Flow.baselineStackIds).toEqual(['existing-opp-1']);
+
+    // Still on originStep with only baseline item -> passes through!
+    expect(evaluatePriorityAutoYield(withExisting, 'p1', f4Flow).shouldPass).toBe(true);
+
+    // Subsequent stopped step (beginning_of_combat) -> cancels!
+    const f4HitStop = evaluatePriorityAutoYield(begCombat, 'p1', f4Flow);
+    expect(f4HitStop.shouldPass).toBe(false);
+    expect(f4HitStop.nextFlow.yieldMode).toBe('none');
+
+    // Any newly pushed stack item -> cancels!
+    const withNewItem = {
+      ...withExisting,
+      stack: [existingOppSpell, makeTriggerStackItem('new-trig-1', 'p1', 'Young Pyromancer')],
+    };
+    const f4HitNew = evaluatePriorityAutoYield(withNewItem, 'p1', f4Flow);
+    expect(f4HitNew.shouldPass).toBe(false);
+    expect(f4HitNew.nextFlow.yieldMode).toBe('none');
+  });
+
+  it('Round 1 Regression #5: F8 stops for Flashback/Escape, Phyrexian/free instants, and free/uncompiled activated abilities; trigger yield skips manual-assist triggers', () => {
+    let state = makePlaying2P(33);
+    state = advanceToStep(state, 'precombat_main', 2);
+    state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p2' });
+
+    const f8Flow = createDefaultPriorityFlowState({ autoYieldWhenTappedOut: true });
+    // Baseline: empty hand/board/GY -> F8 passes
+    expect(evaluatePriorityAutoYield(state, 'p1', f8Flow).shouldPass).toBe(true);
+
+    // 1. Phyrexian instant in hand (Surgical Extraction {B/P}) with life >= 2 -> F8 STOPS!
+    const surgical = makeCard({
+      name: 'Surgical Extraction',
+      manaCost: '{B/P}',
+      cmc: 1,
+      typeLine: 'Instant',
+      oracleText: 'Choose target card in a graveyard other than a basic land card.',
+      colors: ['B'],
+      colorIdentity: ['B'],
+    });
+    const withPhyrexian = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: surgical,
+      zone: 'hand',
+    });
+    expect(evaluatePriorityAutoYield(withPhyrexian, 'p1', f8Flow).shouldPass).toBe(false);
+
+    // 2. Free alternate-cost instant in hand (Fierce Guardianship) -> F8 STOPS!
+    const fierce = makeCard({
+      name: 'Fierce Guardianship',
+      manaCost: '{2}{U}',
+      cmc: 3,
+      typeLine: 'Instant',
+      oracleText: "If you control a commander, you may cast this spell without paying its mana cost.\nCounter target noncreature spell.",
+      colors: ['U'],
+      colorIdentity: ['U'],
+    });
+    const withFreeSpell = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: fierce,
+      zone: 'hand',
+    });
+    expect(evaluatePriorityAutoYield(withFreeSpell, 'p1', f8Flow).shouldPass).toBe(false);
+
+    // 3. Graveyard Flashback instant playable -> F8 STOPS!
+    const freeFlashback = makeCard({
+      name: 'Deep Analysis Free Test',
+      manaCost: '{1}{U}',
+      cmc: 2,
+      typeLine: 'Instant',
+      oracleText: 'Draw a card.\nFlashback {0}',
+      colors: ['U'],
+      colorIdentity: ['U'],
+    });
+    const withFlashback = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: freeFlashback,
+      zone: 'graveyard',
+    });
+    expect(evaluatePriorityAutoYield(withFlashback, 'p1', f8Flow).shouldPass).toBe(false);
+
+    // 4. Controlled untapped permanent with free instant-speed sacrifice ability (Viscera Seer) -> F8 STOPS!
+    const visceraSeer = makeCard({
+      name: 'Viscera Seer',
+      manaCost: '{B}',
+      cmc: 1,
+      typeLine: 'Creature — Vampire Wizard',
+      oracleText: 'Sacrifice a creature: Scry 1.',
+      colors: ['B'],
+      colorIdentity: ['B'],
+      power: '1',
+      toughness: '1',
+    });
+    const withSacOutlet = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      card: visceraSeer,
+      zone: 'battlefield',
+    });
+    expect(evaluatePriorityAutoYield(withSacOutlet, 'p1', f8Flow).shouldPass).toBe(false);
+
+    // 5. Mode 6 (yieldedTriggerNames) MUST NOT auto-pass a manual-assist triggered ability!
+    const trigFlow = addYieldedTriggerName(createDefaultPriorityFlowState(), 'Warp Trigger');
+    const manualTrigState = {
+      ...state,
+      stack: [
+        makeTriggerStackItem('mt-1', 'p2', 'Warp Trigger', {
+          automationTier: 'manual',
+          requiresManualResolution: true,
+        }),
+      ],
+    };
+    expect(evaluatePriorityAutoYield(manualTrigState, 'p1', trigFlow).shouldPass).toBe(false);
   });
 });

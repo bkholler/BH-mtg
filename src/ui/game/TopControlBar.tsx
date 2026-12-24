@@ -176,11 +176,13 @@ export function TopControlBar({
     if (!mobileMoreOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setMobileMoreOpen(false);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [mobileMoreOpen]);
 
   useEffect(() => {
@@ -192,14 +194,16 @@ export function TopControlBar({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setYieldMenuOpen(false);
       }
     };
     window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [yieldMenuOpen]);
 
@@ -288,7 +292,7 @@ export function TopControlBar({
 
   return (
     <header
-      className="relative z-30 flex flex-wrap xl:flex-nowrap items-center justify-between gap-1.5 lg:gap-2 px-2 py-1 lg:px-3 lg:py-1.5 min-h-[44px] border-b shrink-0 mtg-chrome-bar"
+      className="relative z-30 flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-1.5 lg:gap-2 px-2 py-1 lg:px-3 lg:py-1.5 min-h-[44px] border-b shrink-0 mtg-chrome-bar"
     >
       {/* Left: Room Title, Turn #, Active Player & Priority */}
       <div className="order-1 lg:order-1 flex items-center gap-1.5 lg:gap-2 min-w-0 shrink">
@@ -511,11 +515,22 @@ export function TopControlBar({
               );
             }
 
+            const pillAriaLabel = [
+              item.label,
+              isCurrent ? '(current)' : null,
+              isSkipTarget ? '— skip target' : null,
+              hasStop ? '— phase stop active' : null,
+            ]
+              .filter(Boolean)
+              .join(' ');
+
             return (
               <button
                 key={item.id}
                 type="button"
+                disabled={!isInteractive}
                 aria-current={isCurrent ? 'step' : undefined}
+                aria-label={pillAriaLabel}
                 data-phase-pill={item.id}
                 data-phase-stop={hasStop ? 'true' : 'false'}
                 data-skip-target={isSkipTarget ? 'true' : 'false'}
@@ -537,6 +552,7 @@ export function TopControlBar({
                 onContextMenu={(e) => {
                   if (!stopKey || !onTogglePhaseStop) return;
                   e.preventDefault();
+                  if (phaseStopLongPress.isWithinLongPressWindow()) return;
                   onTogglePhaseStop(stopKey);
                 }}
                 {...(stopKey && onTogglePhaseStop ? phaseStopLongPress.bind(stopKey) : {})}
@@ -570,7 +586,7 @@ export function TopControlBar({
                 {hasStop && (
                   <span
                     data-testid={`phase-stop-dot-${item.id}`}
-                    aria-label={`Phase stop active on ${item.label}`}
+                    aria-hidden="true"
                     className="w-1.5 h-1.5 rounded-full shrink-0"
                     style={{
                       backgroundColor: 'var(--status-warning)',
@@ -730,9 +746,9 @@ export function TopControlBar({
       </div>
 
       {/* Right: Primary Pass Action, Settings, Assist, and Secondary Controls (inline via lg:contents on desktop; overflow popover on <lg) */}
-      <div className="order-2 lg:order-3 flex items-center gap-1 lg:gap-1.5 shrink-0">
+      <div className="order-2 lg:order-3 flex flex-wrap items-center justify-end gap-1 lg:gap-1.5 max-w-full min-w-0 shrink">
         {isPlaying && (
-          <div data-tutorial-target="table-priority-controls" className="inline-flex items-center gap-1 sm:gap-1.5 lg:order-1">
+          <div data-tutorial-target="table-priority-controls" className="inline-flex flex-wrap items-center gap-1 sm:gap-1.5 max-w-full lg:order-1">
             <button
               type="button"
               disabled={!canPassPriority}
@@ -750,31 +766,35 @@ export function TopControlBar({
             </button>
 
             {/* Active Yield Status & 1-Click Cancel Pill (Auto mode) */}
-            {!isFullManual && priorityFlow && priorityFlow.yieldMode !== 'none' && onCancelYield && (
-              <button
-                type="button"
-                data-testid="active-yield-pill"
-                onClick={onCancelYield}
-                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 min-h-[30px] lg:min-h-0 text-[10px] sm:text-[11px] font-semibold whitespace-nowrap cursor-pointer transition-colors hover:brightness-110 max-w-[144px] sm:max-w-none"
-                style={
-                  priorityFlow.yieldMode === 'until_phase'
-                    ? {
-                        backgroundColor: 'rgba(59, 130, 246, 0.2)',
-                        color: 'var(--accent-hover)',
-                        border: '1px solid rgba(96, 165, 250, 0.55)',
-                      }
-                    : {
-                        backgroundColor: 'rgba(251, 191, 36, 0.18)',
-                        color: 'var(--status-warning)',
-                        border: '1px solid rgba(251, 191, 36, 0.5)',
-                      }
-                }
-                title="Active priority yield — click or press Escape to cancel"
-              >
-                <span className="truncate">{formatYieldStatusLabel(priorityFlow)}</span>
-                <X className="w-3 h-3 shrink-0" aria-hidden="true" />
-              </button>
-            )}
+            {!isFullManual && priorityFlow && priorityFlow.yieldMode !== 'none' && onCancelYield && (() => {
+              const yieldLabel = formatYieldStatusLabel(priorityFlow);
+              return (
+                <button
+                  type="button"
+                  data-testid="active-yield-pill"
+                  aria-label={`Cancel ${yieldLabel}`}
+                  onClick={onCancelYield}
+                  className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 min-h-[30px] lg:min-h-0 text-[10px] sm:text-[11px] font-semibold whitespace-nowrap cursor-pointer transition-colors hover:brightness-110 max-w-[136px] xl:max-w-[164px] 2xl:max-w-none"
+                  style={
+                    priorityFlow.yieldMode === 'until_phase'
+                      ? {
+                          backgroundColor: 'rgba(59, 130, 246, 0.2)',
+                          color: 'var(--accent-hover)',
+                          border: '1px solid rgba(96, 165, 250, 0.55)',
+                        }
+                      : {
+                          backgroundColor: 'rgba(251, 191, 36, 0.18)',
+                          color: 'var(--status-warning)',
+                          border: '1px solid rgba(251, 191, 36, 0.5)',
+                        }
+                  }
+                  title="Active priority yield — click or press Escape to cancel"
+                >
+                  <span className="truncate">{yieldLabel}</span>
+                  <X className="w-3 h-3 shrink-0" aria-hidden="true" />
+                </button>
+              );
+            })()}
 
             {/* Yield Control Dropdown Menu (Auto mode) */}
             {!isFullManual && onStartYieldMode && (
@@ -829,7 +849,7 @@ export function TopControlBar({
                     <div
                       role="menu"
                       aria-label="Priority Yield Options"
-                      className="fixed left-2 right-2 bottom-2 sm:left-auto sm:bottom-auto sm:absolute sm:right-0 sm:top-full sm:mt-1.5 w-auto sm:w-[252px] max-w-[calc(100vw-1rem)] rounded-[var(--radius-lg)] sm:rounded-[var(--radius-md)] border p-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-1.5 shadow-2xl space-y-1 z-50 mtg-popover-panel"
+                      className="fixed left-2 right-2 bottom-2 sm:left-0 sm:right-auto sm:bottom-auto sm:absolute lg:left-auto lg:right-0 sm:top-full sm:mt-1.5 w-auto sm:w-[252px] max-w-[calc(100vw-1rem)] max-h-[80dvh] sm:max-h-[calc(100dvh-4.5rem)] overflow-y-auto rounded-[var(--radius-lg)] sm:rounded-[var(--radius-md)] border p-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pb-1.5 shadow-2xl space-y-1 z-50 mtg-popover-panel"
                       style={{
                         backgroundColor: 'var(--mtg-popover-bg, var(--bg-surface))',
                         borderColor: 'var(--border-strong)',

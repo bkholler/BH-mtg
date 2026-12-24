@@ -22,8 +22,6 @@ import {
   createSandboxGame,
   mergePrivateView,
   runBotLoop,
-  shouldAutoPassPriority,
-  shouldAutoSkipEmptyBeginningStep,
 } from '@/engine';
 import { ALL_PUZZLES, getDailyPuzzles, getPuzzleCardLookup } from '@/data';
 import { deckService, roomService, statsService } from '@/services';
@@ -42,7 +40,6 @@ import {
 import { SandboxView, type SandboxLaunchConfig } from '@/ui/sandbox/SandboxView';
 import { StatsView } from '@/ui/stats/StatsView';
 import { GameTableView } from '@/ui/game';
-import { useTableDisplayPrefs } from '@/ui/game/displayPrefs';
 
 const BOT_NAMES = ['Aurelia Bot', 'Aesi Bot', 'Meren Bot', 'Niv-Mizzet Bot', 'Pod Bot'];
 
@@ -147,7 +144,6 @@ function AuthenticatedApp({
   const [privateView, setPrivateView] = useState<PlayerPrivateView | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [roomNotice, setRoomNotice] = useState<LobbyRoomNotice | null>(null);
-  const { prefs: tablePrefs } = useTableDisplayPrefs();
 
   const hostStateRef = useRef<GameState | null>(null);
   const activeRoomRef = useRef<GameRoom | null>(null);
@@ -157,7 +153,6 @@ function AuthenticatedApp({
   const recordedGameIdsRef = useRef<Set<string>>(new Set());
   const voluntaryLeaveRoomIdRef = useRef<string | null>(null);
   const loggedSeatPresenceRef = useRef<Map<string, boolean>>(new Map());
-  const lastAutoPassKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     hostStateRef.current = hostFullState;
@@ -475,7 +470,6 @@ function AuthenticatedApp({
 
       processedIntentIdsRef.current.clear();
       loggedSeatPresenceRef.current.clear();
-      lastAutoPassKeyRef.current = null;
       voluntaryLeaveRoomIdRef.current = null;
       setRoomNotice(null);
       const initialState = createGame({
@@ -514,7 +508,6 @@ function AuthenticatedApp({
 
       processedIntentIdsRef.current.clear();
       loggedSeatPresenceRef.current.clear();
-      lastAutoPassKeyRef.current = null;
       voluntaryLeaveRoomIdRef.current = null;
       setRoomNotice(null);
       const initialState = createGame({
@@ -625,7 +618,6 @@ function AuthenticatedApp({
 
       processedIntentIdsRef.current.clear();
       loggedSeatPresenceRef.current.clear();
-      lastAutoPassKeyRef.current = null;
       voluntaryLeaveRoomIdRef.current = null;
       setRoomNotice(null);
       const initialState = createGame({
@@ -683,7 +675,6 @@ function AuthenticatedApp({
     setPrivateView(null);
     setInTableView(false);
     processedIntentIdsRef.current.clear();
-    lastAutoPassKeyRef.current = null;
   }, [user.uid]);
 
   const handleExitGame = useCallback(() => {
@@ -703,59 +694,6 @@ function AuthenticatedApp({
     if (!activeRoom.publicState) return null;
     return mergePrivateView(activeRoom.publicState, privateView);
   }, [activeRoom, isHost, hostFullState, privateView]);
-
-  // Engine-driven smart phase flow (disabled in Full Manual Tabletop mode so players control every phase/step):
-  // - When Auto-Pass (`autoPass`) is ON: skips empty steps & opponent priority via `shouldAutoPassPriority`,
-  //   always stopping on Main 1, Combat (with creatures or instants), Main 2, End Step triggers/instants,
-  //   floating mana, cycling, manual stack items, and blocking windows.
-  // - When Auto-Pass is OFF: optionally skips empty Upkeep & Draw ONLY when the Table Settings toggle
-  //   `autoSkipEmptyUpkeepDraw` is ON and `shouldAutoSkipEmptyBeginningStep` confirms zero responses/triggers.
-  const hasPuzzleSession = Boolean(puzzleSession);
-  const hasSandboxSession = Boolean(sandboxSession);
-
-  useEffect(() => {
-    if (hasPuzzleSession || hasSandboxSession) return;
-    if (!inTableView || !playableGameState) return;
-    if (playableGameState.settings.rulesMode === 'full_manual') return;
-    if (playableGameState.status !== 'playing' || playableGameState.pendingChoice) return;
-    if (!isHost && (!privateView || privateView.actionSequence < playableGameState.actionSequence)) {
-      return;
-    }
-
-    const myPlayer = playableGameState.players.find((p) => p.id === myPlayerId);
-    if (!myPlayer || myPlayer.isBot || myPlayer.eliminated || myPlayer.holdFullControl) return;
-
-    const shouldAdvance = myPlayer.autoPass
-      ? shouldAutoPassPriority(playableGameState, myPlayerId, {
-          skipEmptyUpkeepDraw: tablePrefs.autoSkipEmptyUpkeepDraw,
-        })
-      : tablePrefs.autoSkipEmptyUpkeepDraw &&
-        shouldAutoSkipEmptyBeginningStep(playableGameState, myPlayerId);
-
-    if (!shouldAdvance) return;
-
-    const passKey = `${playableGameState.gameId}:${playableGameState.actionSequence}:${playableGameState.step}:${playableGameState.priorityPlayerIndex}`;
-    if (lastAutoPassKeyRef.current === passKey) return;
-
-    const delayMs =
-      playableGameState.step === 'upkeep' || playableGameState.step === 'draw' ? 180 : 220;
-
-    const timer = window.setTimeout(() => {
-      lastAutoPassKeyRef.current = passKey;
-      handleDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
-    }, delayMs);
-    return () => window.clearTimeout(timer);
-  }, [
-    hasPuzzleSession,
-    hasSandboxSession,
-    inTableView,
-    playableGameState,
-    isHost,
-    privateView,
-    myPlayerId,
-    tablePrefs.autoSkipEmptyUpkeepDraw,
-    handleDispatchAction,
-  ]);
 
   // Auto-clear engine action error after 4 seconds
   useEffect(() => {
@@ -1102,6 +1040,10 @@ function AuthenticatedApp({
         gameState={playableGameState}
         myPlayerId={myPlayerId}
         isHost={isHost}
+        isPrivateViewFresh={
+          isHost || Boolean(privateView && privateView.actionSequence >= playableGameState.actionSequence)
+        }
+        enableBaselineAutoPass
         actionFeedback={actionError}
         onDispatchAction={handleDispatchAction}
         onExitGame={handleExitGame}
