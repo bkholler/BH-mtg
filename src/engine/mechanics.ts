@@ -13,6 +13,7 @@ import {
   createTokenCardInstance,
   getEffectiveKeywords,
   getEffectivePowerToughness,
+  hasActiveLayerEffects,
   hasFlash,
   hasKeyword,
   isCreature,
@@ -22,6 +23,7 @@ import {
 } from './cardUtils';
 import { compileCard } from './compiler';
 import { drawCardsForPlayer, fireTriggers } from './effects';
+import { evaluateContinuousEffects } from './layers';
 import {
   computeAutoTapPlan,
   createEmptyManaPool,
@@ -1659,7 +1661,7 @@ export function resolvePopulate(
     tapped: false,
     turnNumber: state.turnNumber,
   });
-  tokenCopy.card.oracleText = sourceToken.card.oracleText;
+  tokenCopy.card = { ...tokenCopy.card, oracleText: sourceToken.card.oracleText };
 
   state.cards[newId] = tokenCopy;
   state.zones.battlefield.push(newId);
@@ -1847,12 +1849,23 @@ export function phaseInPlayerBoard(
   const toPhaseOut: string[] = [];
   const toPhaseInDirect: string[] = [];
 
+  // Lazily evaluate CR 613 battlefield layers AT MOST ONCE (prevents N full evaluations per untap step!)
+  let phaseLayerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
+  const getPhaseLayerMap = () => {
+    if (phaseLayerMap === undefined) {
+      phaseLayerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+    }
+    return phaseLayerMap;
+  };
+
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || inst.controllerId !== playerId) continue;
 
     if (!isPhasedOut(inst)) {
-      const kws = getEffectiveKeywords(state, id);
+      const kws = getEffectiveKeywords(state, id, getPhaseLayerMap());
       if (hasKeyword(kws, 'phasing')) {
         toPhaseOut.push(id);
       }
@@ -1868,33 +1881,35 @@ export function phaseInPlayerBoard(
   const phasedInIds: string[] = [];
   const phasedOutKeywordIds: string[] = [];
 
-  // Phase in directly phased-out permanents and their indirectly phased-out attachments
-  const phasedInHostSet = new Set(toPhaseInDirect);
-  for (const id of toPhaseInDirect) {
-    const inst = state.cards[id];
-    if (!inst) continue;
-    removeInternalTag(inst, PHASED_OUT_TAG);
-    delete inst.counters['__phased_out'];
-    delete inst.counters['phased_out'];
-    inst.phasedOut = undefined;
-    phasedInIds.push(id);
-  }
-
-  // CR 702.26g: Indirectly phased-out attachments phase in simultaneously with their host (transitively)
-  let foundAttached = true;
-  while (foundAttached) {
-    foundAttached = false;
-    for (const id of state.zones.battlefield) {
+  if (toPhaseInDirect.length > 0) {
+    // Phase in directly phased-out permanents and their indirectly phased-out attachments
+    const phasedInHostSet = new Set(toPhaseInDirect);
+    for (const id of toPhaseInDirect) {
       const inst = state.cards[id];
-      if (!inst || !isIndirectlyPhasedOut(inst)) continue;
-      if (inst.attachedTo && phasedInHostSet.has(inst.attachedTo)) {
-        removeInternalTag(inst, PHASED_OUT_TAG);
-        delete inst.counters['__phased_out'];
-        delete inst.counters['phased_out'];
-        inst.phasedOut = undefined;
-        phasedInHostSet.add(id);
-        phasedInIds.push(id);
-        foundAttached = true;
+      if (!inst) continue;
+      removeInternalTag(inst, PHASED_OUT_TAG);
+      delete inst.counters['__phased_out'];
+      delete inst.counters['phased_out'];
+      inst.phasedOut = undefined;
+      phasedInIds.push(id);
+    }
+
+    // CR 702.26g: Indirectly phased-out attachments phase in simultaneously with their host (transitively)
+    let foundAttached = true;
+    while (foundAttached) {
+      foundAttached = false;
+      for (const id of state.zones.battlefield) {
+        const inst = state.cards[id];
+        if (!inst || !isIndirectlyPhasedOut(inst)) continue;
+        if (inst.attachedTo && phasedInHostSet.has(inst.attachedTo)) {
+          removeInternalTag(inst, PHASED_OUT_TAG);
+          delete inst.counters['__phased_out'];
+          delete inst.counters['phased_out'];
+          inst.phasedOut = undefined;
+          phasedInHostSet.add(id);
+          phasedInIds.push(id);
+          foundAttached = true;
+        }
       }
     }
   }
@@ -2005,8 +2020,11 @@ export function createStandardArtifactToken(
     tapped: Boolean(options?.tapped),
     turnNumber: state.turnNumber,
   });
-  inst.card.oracleText = def.oracleText;
-  inst.card.producedMana = def.producedMana;
+  inst.card = {
+    ...inst.card,
+    oracleText: def.oracleText,
+    producedMana: def.producedMana ? [...def.producedMana] : undefined,
+  };
 
   state.cards[id] = inst;
   state.zones.battlefield.push(id);
