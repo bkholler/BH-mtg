@@ -51,6 +51,7 @@ export interface BattlefieldCardProps {
   instance: CardInstance;
   myPlayerId: string;
   isOwnPermanent: boolean;
+  isSpectator?: boolean;
   cardStyle?: CardDisplayStyle;
   size?: 'xs' | 'sm' | 'md' | 'lg';
   compact?: boolean;
@@ -260,6 +261,7 @@ export function BattlefieldCard({
   instance,
   myPlayerId,
   isOwnPermanent,
+  isSpectator = false,
   cardStyle = 'full',
   size,
   compact = false,
@@ -308,8 +310,8 @@ export function BattlefieldCard({
   );
 
   const isFullManual = gameState.settings.rulesMode === 'full_manual';
-  const showManualQuickBar = isOwnPermanent || isFullManual;
-  const canDragThisCard = Boolean(draggableCard ?? isOwnPermanent);
+  const showManualQuickBar = !isSpectator && (isOwnPermanent || isFullManual);
+  const canDragThisCard = !isSpectator && Boolean(draggableCard ?? isOwnPermanent);
 
   const handleDragStart = (e: React.DragEvent) => {
     if (!canDragThisCard) return;
@@ -328,7 +330,7 @@ export function BattlefieldCard({
   };
 
   const handleDragOver = (e: React.DragEvent) => {
-    if (!onDropOnCard) return;
+    if (isSpectator || !onDropOnCard) return;
     e.preventDefault();
     e.stopPropagation();
     setIsDragOverCard(true);
@@ -340,7 +342,7 @@ export function BattlefieldCard({
 
   const handleDrop = (e: React.DragEvent) => {
     setIsDragOverCard(false);
-    if (!onDropOnCard) return;
+    if (isSpectator || !onDropOnCard) return;
     const payload = decodeCardDrag(e);
     if (!payload || payload.instanceId === instance.instanceId) return;
     e.preventDefault();
@@ -482,6 +484,10 @@ export function BattlefieldCard({
   const handleCardClick = (e: React.MouseEvent) => {
     if (longPress.consumeLongPressClick()) {
       e.stopPropagation();
+      return;
+    }
+    if (isSpectator) {
+      onInspectPin(instance.instanceId);
       return;
     }
     if (onPrimaryAction) {

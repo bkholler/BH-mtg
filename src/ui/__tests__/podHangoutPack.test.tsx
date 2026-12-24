@@ -19,11 +19,14 @@ import { SAMPLE_DECKS } from '@/data';
 import {
   authService,
   buildMatchReplayFromGame,
+  buildReplayFilename,
+  enforceReplayPayloadBudget,
   exportReplayAsMarkdown,
   exportReplayAsText,
   replayService,
   roomService,
   statsService,
+  summarizeActionForReplay,
 } from '@/services';
 import { localStore } from '@/services/localStore';
 import { DeckbuilderView } from '@/ui/deckbuilder/DeckbuilderView';
@@ -676,5 +679,494 @@ describe('Pack C — 4. Table Cosmetics (Card Sleeves & Playmat Tint) & Quick Ta
     unsub();
     expect(latestPings).toHaveLength(1);
     expect(latestPings![0].pingId).toBe('thinking');
+  });
+});
+
+describe('Pack C — Round 1 Review Regression Coverage (Security, Replay, Cosmetics & Mobile)', () => {
+  it('blocks seated players from spectating, enforces 24-spectator cap without evicting, strips spectator when taking a seat, and preserves concurrent room updates on host publish', async () => {
+    const room = await roomService.createRoom({
+      host: HOST_USER,
+      name: 'Concurrency & Cap Room',
+      maxPlayers: 4,
+    });
+    expect(room.seatUids).toEqual([HOST_USER.uid]);
+
+    // Seated player cannot join as spectator
+    await expect(roomService.joinRoomAsSpectator(room.id, HOST_USER)).rejects.toThrow(
+      /already seated/i,
+    );
+
+    // Spectator joining a lobby seat is automatically stripped from spectators
+    await roomService.joinRoomAsSpectator(room.id, SPECTATOR_USER);
+    const joinedAsPlayer = await roomService.joinRoomByCode(room.code, SPECTATOR_USER);
+    expect(joinedAsPlayer.spectators?.some((s) => s.uid === SPECTATOR_USER.uid)).toBe(false);
+    expect(joinedAsPlayer.seatUids).toContain(SPECTATOR_USER.uid);
+
+    // Fill 24 spectators, then verify 25th is rejected without evicting spectator #0
+    for (let i = 0; i < 24; i += 1) {
+      await roomService.joinRoomAsSpectator(room.id, {
+        ...SPECTATOR_USER,
+        uid: `spec-${i}`,
+        email: `spec-${i}@pod.local`,
+        displayName: `Spec ${i}`,
+      });
+    }
+    await expect(
+      roomService.joinRoomAsSpectator(room.id, {
+        ...SPECTATOR_USER,
+        uid: 'spec-overflow',
+        email: 'overflow@pod.local',
+        displayName: 'Overflow',
+      }),
+    ).rejects.toThrow(/maximum of 24 spectators/i);
+
+    let afterCapRoom: GameRoom | null = null;
+    const unsub1 = roomService.subscribeRoom(room.id, (r) => {
+      afterCapRoom = r;
+    });
+    unsub1();
+    expect(afterCapRoom!.spectators).toHaveLength(24);
+    expect(afterCapRoom!.spectators![0].uid).toBe('spec-0');
+
+    // Host publishHostGameState must NOT clobber allowSpectatorHandView / spectators / recentPings
+    await roomService.setSpectatorHandVisibility(room.id, HOST_USER.uid, true);
+    await roomService.sendTablePing(
+      room.id,
+      { uid: HOST_USER.uid, playerId: HOST_USER.uid, displayName: HOST_USER.displayName },
+      'nice',
+      'Nice!',
+    );
+    const fullState = createGame({
+      roomId: room.id,
+      players: [
+        { id: HOST_USER.uid, uid: HOST_USER.uid, name: HOST_USER.displayName, deck: SAMPLE_DECKS[0] },
+        { id: SPECTATOR_USER.uid, uid: SPECTATOR_USER.uid, name: SPECTATOR_USER.displayName, deck: SAMPLE_DECKS[1] },
+      ],
+      rngSeed: 555,
+    });
+    await roomService.publishHostGameState(room.id, fullState);
+
+    let afterPublish: GameRoom | null = null;
+    const unsub2 = roomService.subscribeRoom(room.id, (r) => {
+      afterPublish = r;
+    });
+    unsub2();
+    expect(afterPublish!.allowSpectatorHandView?.[HOST_USER.uid]).toBe(true);
+    expect(afterPublish!.spectators).toHaveLength(24);
+    expect(afterPublish!.recentPings).toHaveLength(1);
+  });
+
+  it('hides Watch (Spectate) and shows Rejoin in LobbyView when the signed-in user is already seated in a playing room', async () => {
+    const created = await roomService.createRoom({
+      host: HOST_USER,
+      name: 'My Running Pod',
+      maxPlayers: 4,
+    });
+    const fullState = createGame({
+      roomId: created.id,
+      players: [{ id: HOST_USER.uid, uid: HOST_USER.uid, name: HOST_USER.displayName, deck: SAMPLE_DECKS[0] }],
+      rngSeed: 12,
+    });
+    await roomService.startRoomGame(created.id, fullState);
+
+    render(
+      <LobbyView
+        user={HOST_USER}
+        decks={[SAMPLE_DECKS[0]]}
+        activeRoom={null}
+        onRoomEntered={vi.fn()}
+        onLeaveRoom={vi.fn(async () => undefined)}
+        onStartRoomGame={vi.fn(async () => undefined)}
+        onQuickSoloGoldfish={vi.fn(async () => undefined)}
+        onQuickBotPod={vi.fn(async () => undefined)}
+      />,
+    );
+
+    expect(await screen.findByRole('button', { name: /^Rejoin$/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Watch \(Spectate\)/i })).not.toBeInTheDocument();
+  });
+
+  it('enforces complete client-side Spectator isolation across RightSidebar, ZoneViewerModal, Battlefield/Combat, QuadLayout, and VictoryOverlay', () => {
+    const { room, state } = buildPlayingFixture();
+    const combatManualState: GameState = {
+      ...state,
+      step: 'declare_attackers',
+      phase: 'combat',
+      settings: { ...state.settings, rulesMode: 'full_manual' },
+      stack: [
+        {
+          id: 'stk-manual-1',
+          kind: 'spell',
+          sourceInstanceId: 'fd-1',
+          controllerId: 'p1',
+          cardName: 'Chaos Warp',
+          targets: [],
+          automationTier: 'manual',
+          createdAtTurn: 1,
+        },
+      ],
+    };
+
+    const { container, rerender } = render(
+      <GameTableView
+        room={room}
+        gameState={combatManualState}
+        myPlayerId="p1"
+        isHost={false}
+        isSpectator
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // RightSidebar must hide Resolve with Tabletop Assist, Copy, and Done for spectators
+    expect(screen.queryByRole('button', { name: /Resolve with Tabletop Assist/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Done$/i })).not.toBeInTheDocument();
+
+    // Combat declare-attackers controls must NOT render for spectators
+    expect(screen.queryByRole('button', { name: /Confirm Attackers|No Attacks/i })).not.toBeInTheDocument();
+
+    // Battlefield permanents must NOT be draggable for spectators
+    const draggableCards = container.querySelectorAll('[data-card-style][draggable="true"]');
+    expect(draggableCards).toHaveLength(0);
+
+    // Open ZoneViewerModal on Library -> Draw 1, Peek Top 3, Shuffle, Search Full Library must be hidden
+    fireEvent.click(screen.getByTitle(/Inspect or search Library/i));
+    expect(screen.queryByRole('button', { name: /Draw 1/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Peek Top 3/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Shuffle/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Search Full Library/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /Close Library/i }));
+
+    // Switch to finished game -> VictoryOverlay must NOT show "Victory!" or "(You)" to a spectator
+    const finishedState: GameState = {
+      ...combatManualState,
+      status: 'finished',
+      winnerId: 'p1',
+      turnNumber: 6,
+    };
+    rerender(
+      <GameTableView
+        room={room}
+        gameState={finishedState}
+        myPlayerId="p1"
+        isHost={false}
+        isSpectator
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Ben Wins!')).toBeInTheDocument();
+    expect(screen.queryByText('Victory!')).not.toBeInTheDocument();
+    expect(screen.queryByText('(You)')).not.toBeInTheDocument();
+  });
+
+  it('redacts hidden/face-down cards in summarizeActionForReplay, bounds oversized replays under 650KB, and sanitizes filenames & Markdown', () => {
+    const { room, state } = buildPlayingFixture();
+    const secretCardId = state.zones.hands['p1'][0];
+    const secretName = state.cards[secretCardId].card.name;
+
+    // Hidden hand -> library move must NOT leak the card name
+    const hiddenMoveSummary = summarizeActionForReplay(state, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: secretCardId,
+      toZone: 'library',
+      position: 'top',
+    });
+    expect(hiddenMoveSummary).not.toContain(secretName);
+    expect(hiddenMoveSummary).toContain('a hidden card');
+
+    // Face-down battlefield placement must NOT leak the card name
+    const faceDownMoveSummary = summarizeActionForReplay(state, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: secretCardId,
+      toZone: 'battlefield',
+      faceDown: true,
+    });
+    expect(faceDownMoveSummary).not.toContain(secretName);
+    expect(faceDownMoveSummary).toContain('a hidden card');
+
+    // Payload budget: 1+ MB synthetic replay is cleanly trimmed to <= 650,000 bytes
+    const baseReplay = buildMatchReplayFromGame({
+      room: { ...room, name: 'Table | With\nNewline' },
+      gameState: {
+        ...state,
+        status: 'finished',
+        turnNumber: 120,
+        winnerId: 'p1',
+      },
+      savedByUid: HOST_USER.uid,
+    });
+    const hugeReplay: MatchReplay = {
+      ...baseReplay,
+      createdAt: '../../evil\n2026-03-10T10:00:00Z',
+      logEntries: Array.from({ length: 1500 }, (_, i) => ({
+        id: `big-${i}`,
+        turn: (i % 120) + 1,
+        phase: 'precombat_main' as const,
+        step: 'precombat_main' as const,
+        timestamp: '2026-03-10T10:00:00.000Z',
+        category: 'cast' as const,
+        message: `Entry ${i} | with pipe\nand break ` + 'X'.repeat(800),
+      })),
+    };
+    const bounded = enforceReplayPayloadBudget(hugeReplay);
+    expect(JSON.stringify(bounded).length).toBeLessThanOrEqual(650_000);
+    expect(bounded.turnCheckpoints.length).toBeLessThanOrEqual(100);
+
+    // Filename & Markdown sanitization
+    const filename = buildReplayFilename(hugeReplay, 'md');
+    expect(filename).not.toContain('..');
+    expect(filename).not.toContain('/');
+    expect(filename).toMatch(/^[a-z0-9-]+\.md$/);
+
+    const md = exportReplayAsMarkdown({
+      ...baseReplay,
+      players: baseReplay.players.map((p) => ({
+        ...p,
+        displayName: 'Alex | Breaker\nRow',
+      })),
+      logEntries: [
+        {
+          id: 'pipe-1',
+          turn: 1,
+          phase: 'precombat_main',
+          step: 'precombat_main',
+          timestamp: '2026-03-10T10:00:00.000Z',
+          category: 'chat',
+          message: 'Line 1\nLine 2 | pipe',
+        },
+      ],
+    });
+    expect(md).toContain('# Table | With Newline (120 Turns)');
+    expect(md).toContain('Alex \\| Breaker Row');
+    expect(md).toContain('Line 1 Line 2 | pipe');
+    expect(md).not.toContain('Line 1\nLine 2');
+  });
+
+  it('skips mulligan Turn 0 checkpoints and prunes stale future checkpoints on Undo rollback in GameTableView', async () => {
+    const { room, state } = buildPlayingFixture();
+    const mulliganState: GameState = {
+      ...state,
+      status: 'mulligan',
+      turnNumber: 0,
+      actionSequence: 1,
+      players: state.players.map((p) => ({ ...p, life: 40, hasKeptHand: false })),
+    };
+
+    const { rerender } = render(
+      <GameTableView
+        room={room}
+        gameState={mulliganState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // Advance to Turn 1 (life 38), then Turn 3 (life 30), then Undo back to Turn 1 (actionSequence drops)
+    const turn1State: GameState = {
+      ...state,
+      status: 'playing',
+      turnNumber: 1,
+      actionSequence: 3,
+      players: state.players.map((p, idx) => (idx === 0 ? { ...p, life: 38 } : p)),
+    };
+    rerender(
+      <GameTableView
+        room={room}
+        gameState={turn1State}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const turn3State: GameState = {
+      ...turn1State,
+      turnNumber: 3,
+      actionSequence: 9,
+      players: state.players.map((p, idx) => (idx === 0 ? { ...p, life: 30 } : p)),
+    };
+    rerender(
+      <GameTableView
+        room={room}
+        gameState={turn3State}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // Undo rollback to Turn 1, then finish on Turn 2 -> no ghost Turn 3 checkpoint or Turn 0 checkpoint remains
+    const undoneTurn1: GameState = {
+      ...turn1State,
+      turnNumber: 1,
+      actionSequence: 4,
+      players: state.players.map((p, idx) => (idx === 0 ? { ...p, life: 39 } : p)),
+    };
+    rerender(
+      <GameTableView
+        room={room}
+        gameState={undoneTurn1}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const finishedTurn2: GameState = {
+      ...undoneTurn1,
+      status: 'finished',
+      winnerId: 'p1',
+      turnNumber: 2,
+      actionSequence: 6,
+    };
+    rerender(
+      <GameTableView
+        room={room}
+        gameState={finishedTurn2}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Save Replay/i }));
+    await waitFor(async () => {
+      const saved = await replayService.listReplays();
+      expect(saved).toHaveLength(1);
+      expect(saved[0].turnCheckpoints.map((c) => c.turn)).toEqual([1, 2]);
+      expect(saved[0].turnCheckpoints[0].playerSnapshots[0].life).toBe(39);
+    });
+  });
+
+  it('shows inline error in VictoryOverlay on save failure, disables Save Replay in sandboxMode, and gates Delete Replay by owner in Firebase StatsView', async () => {
+    const { room, state } = buildPlayingFixture();
+    const finishedState: GameState = {
+      ...state,
+      status: 'finished',
+      winnerId: 'p1',
+      turnNumber: 4,
+    };
+
+    // Sandbox mode omits Save Replay button
+    const { unmount } = render(
+      <GameTableView
+        room={room}
+        gameState={finishedState}
+        myPlayerId="p1"
+        isHost
+        sandboxMode
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /Save Replay/i })).not.toBeInTheDocument();
+    unmount();
+
+    // Non-sandbox shows clear error alert if saveReplay rejects
+    vi.spyOn(replayService, 'saveReplay').mockRejectedValueOnce(new Error('Storage quota exceeded'));
+    render(
+      <GameTableView
+        room={room}
+        gameState={finishedState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Save Replay/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Storage quota exceeded/i);
+    });
+    cleanup();
+
+    // StatsView in Firebase mode hides Delete button for replays saved by another user
+    const otherReplay = buildMatchReplayFromGame({
+      room,
+      gameState: finishedState,
+      savedByUid: 'other-user-uid',
+      savedByName: 'Alex',
+    });
+    vi.spyOn(replayService, 'listReplays').mockResolvedValueOnce([otherReplay]);
+    vi.spyOn(statsService, 'getPodStats').mockResolvedValueOnce({
+      totalMatches: 0,
+      totalTurnsPlayed: 0,
+      averageMatchTurns: 0,
+      averageMatchDurationSeconds: 0,
+      players: [],
+      commanders: [],
+      mostPlayedCards: [],
+      mostCastCards: [],
+      recentMatches: [],
+    });
+
+    render(<StatsView user={HOST_USER} mode="firebase" />);
+    await waitFor(() => {
+      expect(screen.getByText(otherReplay.title)).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('button', { name: /Delete replay/i })).not.toBeInTheDocument();
+  });
+
+  it('orders CSS sleeve swatch overrides after ancestor rules, preserves library pile shadow, and ignores future-dated table pings', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/ui/game/tabletop.css'), 'utf8');
+    const lastAncestorIdx = css.lastIndexOf(":where([data-card-sleeve='crimson']) .mtg-card-back");
+    const firstSelfIdx = css.indexOf(".mtg-card-back[data-card-sleeve='classic']");
+    expect(lastAncestorIdx).toBeGreaterThan(-1);
+    expect(firstSelfIdx).toBeGreaterThan(lastAncestorIdx);
+    expect(css).toContain('.mtg-library-pile.mtg-card-back');
+
+    // Future-dated ping (+5 min) must be ignored by GameTableView
+    const { room, state } = buildPlayingFixture();
+    const roomWithFuturePing: GameRoom = {
+      ...room,
+      recentPings: [
+        {
+          id: 'ping-future',
+          senderUid: 'p2',
+          senderPlayerId: 'p2',
+          senderName: 'Alex',
+          pingId: 'nice',
+          message: 'Future Spoof!',
+          createdAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        },
+        {
+          id: 'ping-valid',
+          senderUid: 'p1',
+          senderPlayerId: 'p1',
+          senderName: 'Ben',
+          pingId: 'thinking',
+          message: 'Thinking…',
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    render(
+      <GameTableView
+        room={roomWithFuturePing}
+        gameState={state}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId('seat-ping-bubble-p2')).not.toBeInTheDocument();
+    const validBubble = screen.getByTestId('seat-ping-bubble-p1');
+    expect(validBubble).toHaveTextContent('Thinking…');
+    // Anchored inside seat bounds (`top-1`, never negative `-top-2.5` that clips inside overflow-hidden)
+    expect(validBubble.className).toContain('top-1');
+    expect(validBubble.className).not.toContain('-top-2.5');
   });
 });

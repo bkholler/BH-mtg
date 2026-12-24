@@ -114,6 +114,7 @@ export interface QuadTableLayoutProps {
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
+  isSpectator?: boolean;
   activePingsByPlayer?: Record<string, RoomTablePing>;
 }
 
@@ -173,6 +174,7 @@ export function QuadTableLayout({
   onLibraryContextMenu,
   onOpenZoneViewer,
   onDispatchAction,
+  isSpectator = false,
   activePingsByPlayer,
 }: QuadTableLayoutProps): React.JSX.Element {
   const [dragOverZone, setDragOverZone] = useState<string | null>(null);
@@ -206,12 +208,14 @@ export function QuadTableLayout({
   }
 
   const isBeginningOfCombat =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'beginning_of_combat' &&
     isMyTurn &&
     livingOpponents.length > 0;
 
   const isDeclareAttackers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_attackers' &&
     gameState.combat.attackers.length === 0 &&
@@ -222,6 +226,7 @@ export function QuadTableLayout({
     ? gameState.combat.attackers.filter((a) => a.defendingPlayerId === myPlayerId)
     : [];
   const isDeclareBlockers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_blockers' &&
     hasPriority &&
@@ -229,6 +234,7 @@ export function QuadTableLayout({
     incomingAttackers.length > 0;
 
   const isWaitingOtherBlockers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_blockers' &&
     gameState.combat.attackers.length > 0 &&
@@ -289,9 +295,10 @@ export function QuadTableLayout({
 
   const renderQuadrant = (player: PlayerState, isTopRow: boolean) => {
     const isMe = player.id === myPlayerId;
+    const isControlledSeat = isMe && !isSpectator;
     const isActive = activePlayer?.id === player.id;
-    const isDisconnected = !isMe && Boolean(disconnectedPlayerIds?.has(player.id));
-    const targetable = isPlayerTargetable(player.id);
+    const isDisconnected = !isControlledSeat && Boolean(disconnectedPlayerIds?.has(player.id));
+    const targetable = !isSpectator && isPlayerTargetable(player.id);
     const targeted = isPlayerTargeted(player.id);
     const isAttackTarget = !isMe && isDeclareAttackers && !player.eliminated;
     const isSelectedDefender =
@@ -350,6 +357,10 @@ export function QuadTableLayout({
       .filter((c) => c.damage > 0);
 
     const handleCardClick = (inst: CardInstance) => {
+      if (isSpectator) {
+        onInspectPin(inst.instanceId);
+        return;
+      }
       if (isCardTargetable(inst)) {
         onTargetCard(inst);
         return;
@@ -361,11 +372,11 @@ export function QuadTableLayout({
         });
         return;
       }
-      if (isMe && isDeclareAttackers && canAttackIds.has(inst.instanceId)) {
+      if (isControlledSeat && isDeclareAttackers && canAttackIds.has(inst.instanceId)) {
         onToggleDraftAttacker(inst.instanceId);
         return;
       }
-      if (isMe && isDeclareBlockers && canBlockIds.has(inst.instanceId)) {
+      if (isControlledSeat && isDeclareBlockers && canBlockIds.has(inst.instanceId)) {
         onSelectBlocker(selectedBlockerId === inst.instanceId ? null : inst.instanceId);
         return;
       }
@@ -380,7 +391,11 @@ export function QuadTableLayout({
         }
         return;
       }
-      if (isMe && canTapForManaIds.has(inst.instanceId) && getDedicatedZoneCategory(inst) === 'lands') {
+      if (
+        isControlledSeat &&
+        canTapForManaIds.has(inst.instanceId) &&
+        getDedicatedZoneCategory(inst) === 'lands'
+      ) {
         onDispatchAction({ type: 'TAP_FOR_MANA', playerId: myPlayerId, instanceId: inst.instanceId });
         return;
       }
@@ -388,7 +403,7 @@ export function QuadTableLayout({
     };
 
     const makeQuadTrayDrop = (zone: BoardZoneTarget) =>
-      !isMe
+      !isControlledSeat
         ? {}
         : {
             onDragOver: (e: React.DragEvent) => {
@@ -477,18 +492,19 @@ export function QuadTableLayout({
           gameState={gameState}
           instance={inst}
           myPlayerId={myPlayerId}
-          isOwnPermanent={isMe}
+          isOwnPermanent={isControlledSeat}
+          isSpectator={isSpectator}
           cardStyle={cardStyle}
           size="sm"
           vfxPulse={vfxCardPulses[inst.instanceId]}
           animationsEnabled={animationsEnabled}
           isSelected={pinnedCardId === inst.instanceId || selectedBlockerId === inst.instanceId}
-          canTapForMana={isMe && canTapForManaIds.has(inst.instanceId)}
-          canActivate={isMe && activatablePermanentIds.has(inst.instanceId)}
-          canAttack={isMe && isDeclareAttackers && canAttackIds.has(inst.instanceId)}
+          canTapForMana={isControlledSeat && canTapForManaIds.has(inst.instanceId)}
+          canActivate={isControlledSeat && activatablePermanentIds.has(inst.instanceId)}
+          canAttack={isControlledSeat && isDeclareAttackers && canAttackIds.has(inst.instanceId)}
           isDraftAttacker={Boolean(draftTarget)}
           draftDefenderName={draftTarget ? formatAttackTargetName(gameState, draftTarget) : undefined}
-          canBlock={isMe && isDeclareBlockers && canBlockIds.has(inst.instanceId)}
+          canBlock={isControlledSeat && isDeclareBlockers && canBlockIds.has(inst.instanceId)}
           isDraftBlocker={Boolean(blockingAttackerId)}
           draftBlockingName={
             blockingAttackerId ? gameState.cards[blockingAttackerId]?.card.name : undefined
@@ -501,54 +517,58 @@ export function QuadTableLayout({
           draftedAttackersOnThisCount={pwDraftedCount}
           isSelectableIncomingAttacker={isIncomingAttackerToMe && Boolean(selectedBlockerId)}
           blockIneligibilityReason={blockReason}
-          isTargetable={isCardTargetable(inst)}
+          isTargetable={!isSpectator && isCardTargetable(inst)}
           isTargeted={isCardTargeted(inst.instanceId)}
-          draggableCard={isMe}
-          onCardDragChange={onCardDragChange}
-          onDropOnCard={(payload, targetInst) => {
-            if (payload.source === 'hand' || payload.source === 'command') {
-              onDropCardToCast?.(payload, { type: 'card', instanceId: targetInst.instanceId });
-            } else if (
-              !isMe &&
-              isDeclareAttackers &&
-              payload.source === 'battlefield' &&
-              attackablePlaneswalkerIds?.has(targetInst.instanceId) &&
-              onAssignAttackerTarget
-            ) {
-              onAssignAttackerTarget(payload.instanceId, {
-                defendingPlayerId: targetInst.controllerId,
-                defendingPlaneswalkerId: targetInst.instanceId,
-              });
-            } else if (
-              !isMe &&
-              isDeclareBlockers &&
-              payload.source === 'battlefield' &&
-              canBlockIds.has(payload.instanceId) &&
-              incomingAttackers.some((a) => a.attackerId === targetInst.instanceId) &&
-              !getBlockIneligibilityReason(gameState, payload.instanceId, targetInst.instanceId)
-            ) {
-              onAssignBlockerToAttacker(payload.instanceId, targetInst.instanceId);
-            } else if (isMe && payload.source === 'battlefield') {
-              const dragged = gameState.cards[payload.instanceId];
-              if (!dragged || dragged.controllerId !== myPlayerId) return;
-              const tp = resolveBoardPlacement(targetInst);
-              const nextGroup =
-                tp.kind === 'custom'
-                  ? tp.groupName
-                  : computeCustomGroupForZoneDrop(dragged, tp.zone);
-              onDispatchAction({
-                type: 'SET_CUSTOM_GROUP',
-                playerId: myPlayerId,
-                instanceId: dragged.instanceId,
-                customGroup: nextGroup,
-              });
-            }
-          }}
+          draggableCard={isControlledSeat}
+          onCardDragChange={isControlledSeat ? onCardDragChange : undefined}
+          onDropOnCard={
+            isSpectator
+              ? undefined
+              : (payload, targetInst) => {
+                  if (payload.source === 'hand' || payload.source === 'command') {
+                    onDropCardToCast?.(payload, { type: 'card', instanceId: targetInst.instanceId });
+                  } else if (
+                    !isMe &&
+                    isDeclareAttackers &&
+                    payload.source === 'battlefield' &&
+                    attackablePlaneswalkerIds?.has(targetInst.instanceId) &&
+                    onAssignAttackerTarget
+                  ) {
+                    onAssignAttackerTarget(payload.instanceId, {
+                      defendingPlayerId: targetInst.controllerId,
+                      defendingPlaneswalkerId: targetInst.instanceId,
+                    });
+                  } else if (
+                    !isMe &&
+                    isDeclareBlockers &&
+                    payload.source === 'battlefield' &&
+                    canBlockIds.has(payload.instanceId) &&
+                    incomingAttackers.some((a) => a.attackerId === targetInst.instanceId) &&
+                    !getBlockIneligibilityReason(gameState, payload.instanceId, targetInst.instanceId)
+                  ) {
+                    onAssignBlockerToAttacker(payload.instanceId, targetInst.instanceId);
+                  } else if (isControlledSeat && payload.source === 'battlefield') {
+                    const dragged = gameState.cards[payload.instanceId];
+                    if (!dragged || dragged.controllerId !== myPlayerId) return;
+                    const tp = resolveBoardPlacement(targetInst);
+                    const nextGroup =
+                      tp.kind === 'custom'
+                        ? tp.groupName
+                        : computeCustomGroupForZoneDrop(dragged, tp.zone);
+                    onDispatchAction({
+                      type: 'SET_CUSTOM_GROUP',
+                      playerId: myPlayerId,
+                      instanceId: dragged.instanceId,
+                      customGroup: nextGroup,
+                    });
+                  }
+                }
+          }
           onInspectHover={onInspectHover}
           onInspectPin={onInspectPin}
           onPrimaryAction={handleCardClick}
-          onOpenCardMods={onOpenCardMods}
-          onCardContextMenu={onCardContextMenu}
+          onOpenCardMods={isSpectator ? undefined : onOpenCardMods}
+          onCardContextMenu={isSpectator ? undefined : onCardContextMenu}
           onDispatchAction={onDispatchAction}
         />
       );
@@ -575,17 +595,17 @@ export function QuadTableLayout({
               <StackedLandTile
                 key={`quad-land-${player.id}-${stack[0].card.name}`}
                 instances={stack}
-                canTapForManaIds={isMe ? canTapForManaIds : EMPTY_SET}
+                canTapForManaIds={isControlledSeat ? canTapForManaIds : EMPTY_SET}
                 myPlayerId={myPlayerId}
                 cardStyle={cardStyle}
                 size="xs"
-                readOnly={!isMe}
-                isTargetable={stack.some((s) => isCardTargetable(s))}
-                onCardDragChange={isMe ? onCardDragChange : undefined}
+                readOnly={!isControlledSeat}
+                isTargetable={!isSpectator && stack.some((s) => isCardTargetable(s))}
+                onCardDragChange={isControlledSeat ? onCardDragChange : undefined}
                 onInspectHover={onInspectHover}
                 onInspectPin={onInspectPin}
                 onTargetInstance={onTargetCard}
-                onCardContextMenu={onCardContextMenu}
+                onCardContextMenu={isSpectator ? undefined : onCardContextMenu}
                 onDispatchAction={onDispatchAction}
               />
             ))}
@@ -614,7 +634,7 @@ export function QuadTableLayout({
       </div>
     );
 
-    const isDraggingMyBoard = Boolean(isMe && activeDrag?.source === 'battlefield');
+    const isDraggingMyBoard = Boolean(isControlledSeat && activeDrag?.source === 'battlefield');
     const showArtifactsTray = artifacts.length > 0 || isDraggingMyBoard;
     const showEnchantmentsTray = enchantments.length + other.length > 0 || isDraggingMyBoard;
     const showSupportFlank = showArtifactsTray || showEnchantmentsTray;
@@ -677,7 +697,7 @@ export function QuadTableLayout({
       >
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="text-xs font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
-            {player.name} {isMe ? '(You)' : ''}
+            {player.name} {isControlledSeat ? '(You)' : ''}
           </span>
           {player.isBot && <Bot className="w-3 h-3 shrink-0" style={{ color: 'var(--text-muted)' }} />}
           {isDisconnected && (
@@ -824,7 +844,7 @@ export function QuadTableLayout({
         key={player.id}
         className="relative min-h-[168px] sm:min-h-[196px] lg:min-h-0 flex flex-col"
       >
-        {seatPing && <SeatPingBubble ping={seatPing} align="center" />}
+        {seatPing && <SeatPingBubble key={seatPing.id} ping={seatPing} align="center" />}
       <div
         className={`flex-1 flex flex-col rounded-[var(--radius-md)] border overflow-hidden min-h-0 ${
           player.eliminated ? 'opacity-55' : isDisconnected ? 'opacity-75' : ''
@@ -850,8 +870,9 @@ export function QuadTableLayout({
           else if (isAttackTarget) onChangeDefaultAttackTarget({ defendingPlayerId: player.id });
         }}
         onDragOver={(e) => {
+          if (isSpectator) return;
           const payload = activeDrag ?? getActiveCardDrag();
-          if (isMe && payload && (payload.source === 'hand' || payload.source === 'command')) {
+          if (isControlledSeat && payload && (payload.source === 'hand' || payload.source === 'command')) {
             e.preventDefault();
           } else if (isAttackTarget && onAssignAttackerTarget && payload && payload.source === 'battlefield') {
             e.preventDefault();
@@ -859,6 +880,7 @@ export function QuadTableLayout({
         }}
         onDrop={(e) => {
           setDragOverZone(null);
+          if (isSpectator) return;
           const payload = decodeCardDrag(e);
           if (!payload) return;
           if (isAttackTarget && onAssignAttackerTarget && payload.source === 'battlefield') {
@@ -869,7 +891,7 @@ export function QuadTableLayout({
             onCardDragChange?.(null);
             return;
           }
-          if (isMe && (payload.source === 'hand' || payload.source === 'command')) {
+          if (isControlledSeat && (payload.source === 'hand' || payload.source === 'command')) {
             e.preventDefault();
             onDropCardToCast?.(payload);
             clearCardDrag();
@@ -923,14 +945,14 @@ export function QuadTableLayout({
                 if (!cmd) return null;
                 const inCmd = cmdZoneIds.includes(cmdId);
                 const tax = player.commanderTax[cmdId] ?? 0;
-                const canCastMyCmd = isMe && inCmd && castableSpellIds.has(cmdId);
+                const canCastMyCmd = isControlledSeat && inCmd && castableSpellIds.has(cmdId);
                 return (
                   <button
                     key={cmdId}
                     type="button"
-                    draggable={isMe && inCmd}
+                    draggable={isControlledSeat && inCmd}
                     onDragStart={(e) => {
-                      if (!isMe || !inCmd) return;
+                      if (!isControlledSeat || !inCmd) return;
                       const payload: CardDragPayload = {
                         source: 'command',
                         instanceId: cmdId,
@@ -1200,7 +1222,8 @@ export function QuadTableLayout({
               </button>
             </>
           )}
-          {gameState.status === 'playing' &&
+          {!isSpectator &&
+            gameState.status === 'playing' &&
             gameState.step === 'declare_attackers' &&
             gameState.combat.attackers.length > 0 &&
             isMyTurn && (

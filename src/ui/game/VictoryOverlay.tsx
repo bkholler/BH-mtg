@@ -7,6 +7,7 @@ export interface VictoryOverlayProps {
   room: GameRoom;
   gameState: GameState;
   myPlayerId: string;
+  isSpectator?: boolean;
   onReviewBoard: () => void;
   onExitGame: () => void;
   /** Optional replay save & export actions offered right on the Victory screen. */
@@ -20,6 +21,7 @@ export function VictoryOverlay({
   room,
   gameState,
   myPlayerId,
+  isSpectator = false,
   onReviewBoard,
   onExitGame,
   savedReplay = null,
@@ -28,12 +30,18 @@ export function VictoryOverlay({
   onExportGameLog,
 }: VictoryOverlayProps): React.JSX.Element {
   const [savingReplay, setSavingReplay] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const handleSaveReplayClick = async () => {
     if (!onSaveReplay || savingReplay) return;
     setSavingReplay(true);
+    setSaveError(null);
     try {
       await onSaveReplay();
+    } catch (err) {
+      setSaveError(
+        err instanceof Error ? err.message : 'Could not save replay. Please try again or export locally.',
+      );
     } finally {
       setSavingReplay(false);
     }
@@ -83,7 +91,7 @@ export function VictoryOverlay({
           </div>
           <h2 className="text-xl sm:text-2xl font-bold tracking-tight" style={{ color: 'var(--text-primary)' }}>
             {winner
-              ? winner.id === myPlayerId
+              ? !isSpectator && winner.id === myPlayerId
                 ? 'Victory!'
                 : `${winner.name} Wins!`
               : 'Match Ended'}
@@ -144,7 +152,7 @@ export function VictoryOverlay({
                         <span className="text-sm font-semibold truncate" style={{ color: 'var(--text-primary)' }}>
                           {player.name}
                         </span>
-                        {player.id === myPlayerId && (
+                        {!isSpectator && player.id === myPlayerId && (
                           <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
                             (You)
                           </span>
@@ -273,6 +281,19 @@ export function VictoryOverlay({
                 >
                   .txt
                 </button>
+              </div>
+            )}
+            {saveError && (
+              <div
+                role="alert"
+                className="w-full rounded-[var(--radius-sm)] border px-2.5 py-1.5 text-[11px]"
+                style={{
+                  backgroundColor: 'rgba(248, 113, 113, 0.1)',
+                  borderColor: 'var(--status-damage)',
+                  color: 'var(--status-damage)',
+                }}
+              >
+                {saveError}
               </div>
             )}
           </div>

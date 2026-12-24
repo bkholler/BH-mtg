@@ -498,7 +498,7 @@ export function SampleHandModal({
                     borderRadius: 'var(--radius-md)',
                   }}
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 gap-y-1">
                     <h3 className="text-xs font-semibold uppercase tracking-wide flex items-center gap-1.5">
                       <Layers className="w-3.5 h-3.5" style={{ color: 'var(--status-buff)' }} />
                       Hypergeometric Land Curve Odds
@@ -570,7 +570,7 @@ export function SampleHandModal({
                     borderRadius: 'var(--radius-md)',
                   }}
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 gap-y-1">
                     <h3 className="text-xs font-semibold uppercase tracking-wide flex items-center gap-1.5">
                       <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
                       Color Source Hit Odds (T1–T4)
@@ -590,7 +590,7 @@ export function SampleHandModal({
                         const meta = COLOR_BAR_META[row.color];
                         return (
                           <div key={row.color} className="space-y-1">
-                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center justify-between gap-2 gap-y-1 text-[11px]">
                               <div className="flex items-center gap-1.5">
                                 <span
                                   className="w-4 h-4 rounded-full inline-flex items-center justify-center font-mono text-[10px] font-bold"

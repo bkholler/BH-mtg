@@ -26,6 +26,7 @@ export interface ZoneViewerModalProps {
   onInspectPin: (instanceId: string) => void;
   onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
   onDispatchAction: (action: GameAction) => void;
+  isSpectator?: boolean;
   onClose: () => void;
 }
 
@@ -40,6 +41,7 @@ export function ZoneViewerModal({
   onInspectPin,
   onCardContextMenu,
   onDispatchAction,
+  isSpectator = false,
   onClose,
 }: ZoneViewerModalProps): React.JSX.Element {
   const [query, setQuery] = useState('');
@@ -130,7 +132,7 @@ export function ZoneViewerModal({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-            {zone === 'library' && (isOwnZone || isFullManual) && (
+            {!isSpectator && zone === 'library' && (isOwnZone || isFullManual) && (
               <>
                 <button
                   type="button"
@@ -245,9 +247,11 @@ export function ZoneViewerModal({
               <p className="text-xs max-w-md" style={{ color: 'var(--text-secondary)' }}>
                 {zone === 'exile'
                   ? 'These exiled cards are face-down and hidden from you for multiplayer privacy.'
-                  : 'Library order is hidden for multiplayer privacy. Peek Top N or Search Full Library below to inspect cards privately (logged transparently to the table).'}
+                  : isSpectator
+                    ? 'Library order is hidden for multiplayer privacy.'
+                    : 'Library order is hidden for multiplayer privacy. Peek Top N or Search Full Library below to inspect cards privately (logged transparently to the table).'}
               </p>
-              {zone === 'library' && (
+              {!isSpectator && zone === 'library' && (
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   <button
                     type="button"
@@ -296,7 +300,7 @@ export function ZoneViewerModal({
             </div>
           ) : (
             <div className="space-y-2.5">
-              {zone === 'exile' && (
+              {!isSpectator && zone === 'exile' && (
                 <div className="flex flex-wrap items-center justify-start sm:justify-end gap-1.5 text-[10px] pb-1">
                   <span style={{ color: 'var(--text-muted)' }}>Quick Exile Counter:</span>
                   {['time', 'collection', 'void', 'cage', 'hit'].map((ctr) => (
@@ -392,7 +396,8 @@ export function ZoneViewerModal({
                       </div>
                     </button>
 
-                    {/* Quick Target / Full Manual Zone Move Buttons (works on OWN AND OPPONENT visible cards!) */}
+                    {/* Quick Target / Full Manual Zone Move Buttons (hidden in read-only Spectator Mode) */}
+                    {!isSpectator && (
                     <div className="flex items-center gap-1 flex-wrap">
                       {canTarget && onTargetCard && (
                         <button
@@ -579,7 +584,7 @@ export function ZoneViewerModal({
                               Command
                             </button>
                           )}
-                          {zone === 'exile' && (
+                          {!isSpectator && zone === 'exile' && (
                             <button
                               type="button"
                               onClick={() =>
@@ -606,6 +611,7 @@ export function ZoneViewerModal({
                         </>
                       )}
                     </div>
+                    )}
                   </div>
                 );
               })}

@@ -68,6 +68,8 @@ import {
 import { PlayerMarkersBar } from './PlayerMarkersBar';
 import { SeatPingBubble } from './tablePings';
 
+const EMPTY_ID_SET = new Set<string>();
+
 export interface PendingCastDraft {
   instanceId: string;
   cardName: string;
@@ -227,12 +229,14 @@ export function YourBattlefield({
   const playmatStyle = getCommanderPlaymatStyle(gameState, myPlayerId, playmatTint, tableTheme);
 
   const isBeginningOfCombat =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'beginning_of_combat' &&
     isMyTurn &&
     livingOpponents.length > 0;
 
   const isDeclareAttackers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_attackers' &&
     gameState.combat.attackers.length === 0 &&
@@ -240,6 +244,7 @@ export function YourBattlefield({
     livingOpponents.length > 0;
 
   const hasDeclaredAttackersWaitingBlockers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_attackers' &&
     gameState.combat.attackers.length > 0 &&
@@ -254,6 +259,7 @@ export function YourBattlefield({
   );
 
   const isDeclareBlockers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_blockers' &&
     hasPriority &&
@@ -261,6 +267,7 @@ export function YourBattlefield({
     incomingAttackers.length > 0;
 
   const isWaitingOtherBlockers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_blockers' &&
     gameState.combat.attackers.length > 0 &&
@@ -406,6 +413,10 @@ export function YourBattlefield({
   }, [gameState.players, gameState.cards, myPlayer, myPlayerId]);
 
   const handleOwnPermanentClick = (instance: CardInstance) => {
+    if (isSpectator) {
+      onInspectPin(instance.instanceId);
+      return;
+    }
     if (isCardTargetable(instance)) {
       onTargetCard(instance);
       return;
@@ -437,6 +448,7 @@ export function YourBattlefield({
   };
 
   const handleDropOnCard = (payload: CardDragPayload, targetInst: CardInstance) => {
+    if (isSpectator) return;
     if (payload.source === 'hand' || payload.source === 'command') {
       onDropCardToCast?.(payload, { type: 'card', instanceId: targetInst.instanceId });
       return;
@@ -473,7 +485,10 @@ export function YourBattlefield({
   const makeTrayDropHandlers = (
     trayKey: string,
     target: { kind: 'zone'; zone: BoardZoneTarget } | { kind: 'custom'; groupName: string } | { kind: 'new_group' },
-  ) => ({
+  ) =>
+    isSpectator
+      ? {}
+      : {
     onDragOver: (e: React.DragEvent) => {
       const payload = activeDrag ?? getActiveCardDrag();
       if (!payload) return;
@@ -527,7 +542,7 @@ export function YourBattlefield({
         onCardDragChange?.(null);
       }
     },
-  });
+  };
 
   const renderCard = (inst: CardInstance, cardSize: 'sm' | 'md' = 'md') => {
     const draftTarget = draftAttackers[inst.instanceId];
@@ -568,14 +583,15 @@ export function YourBattlefield({
         gameState={gameState}
         instance={inst}
         myPlayerId={myPlayerId}
-        isOwnPermanent
+        isOwnPermanent={!isSpectator}
+        isSpectator={isSpectator}
         cardStyle={cardStyle}
         size={cardSize}
         vfxPulse={vfxCardPulses[inst.instanceId]}
         animationsEnabled={animationsEnabled}
         isSelected={pinnedCardId === inst.instanceId || selectedBlockerId === inst.instanceId}
-        canTapForMana={canTapForManaIds.has(inst.instanceId)}
-        canActivate={activatablePermanentIds.has(inst.instanceId)}
+        canTapForMana={!isSpectator && canTapForManaIds.has(inst.instanceId)}
+        canActivate={!isSpectator && activatablePermanentIds.has(inst.instanceId)}
         canAttack={isDeclareAttackers && canAttackIds.has(inst.instanceId)}
         isDraftAttacker={Boolean(draftTarget)}
         draftDefenderName={defenderName}
@@ -587,14 +603,14 @@ export function YourBattlefield({
         blockOrderIndex={blockOrderIndex}
         isTargetable={isCardTargetable(inst)}
         isTargeted={isCardTargeted(inst.instanceId)}
-        draggableCard
-        onCardDragChange={onCardDragChange}
-        onDropOnCard={handleDropOnCard}
+        draggableCard={!isSpectator}
+        onCardDragChange={isSpectator ? undefined : onCardDragChange}
+        onDropOnCard={isSpectator ? undefined : handleDropOnCard}
         onInspectHover={onInspectHover}
         onInspectPin={onInspectPin}
-        onPrimaryAction={handleOwnPermanentClick}
-        onOpenCardMods={onOpenCardMods}
-        onCardContextMenu={onCardContextMenu}
+        onPrimaryAction={isSpectator ? (c) => onInspectPin(c.instanceId) : handleOwnPermanentClick}
+        onOpenCardMods={isSpectator ? undefined : onOpenCardMods}
+        onCardContextMenu={isSpectator ? undefined : onCardContextMenu}
         onDispatchAction={onDispatchAction}
       />
     );
@@ -682,7 +698,7 @@ export function YourBattlefield({
             borderColor: 'var(--border-subtle)',
           }}
         >
-          {activePing && <SeatPingBubble ping={activePing} align="left" />}
+          {activePing && <SeatPingBubble key={activePing.id} ping={activePing} align="left" />}
           <div className="flex items-center gap-1.5 sm:gap-2.5 md:gap-3 flex-wrap">
             <div className="flex items-center gap-1.5">
               <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
@@ -1722,16 +1738,17 @@ export function YourBattlefield({
                       <StackedLandTile
                         key={stack[0].card.name}
                         instances={stack}
-                        canTapForManaIds={canTapForManaIds}
+                        canTapForManaIds={isSpectator ? EMPTY_ID_SET : canTapForManaIds}
                         myPlayerId={myPlayerId}
                         cardStyle={cardStyle}
                         size="sm"
-                        isTargetable={stack.some((s) => isCardTargetable(s))}
-                        onCardDragChange={onCardDragChange}
+                        readOnly={isSpectator}
+                        isTargetable={!isSpectator && stack.some((s) => isCardTargetable(s))}
+                        onCardDragChange={isSpectator ? undefined : onCardDragChange}
                         onInspectHover={onInspectHover}
                         onInspectPin={onInspectPin}
                         onTargetInstance={onTargetCard}
-                        onCardContextMenu={onCardContextMenu}
+                        onCardContextMenu={isSpectator ? undefined : onCardContextMenu}
                         onDispatchAction={onDispatchAction}
                       />
                     ))}
@@ -1780,16 +1797,16 @@ export function YourBattlefield({
                     if (!inst) return null;
                     const inCmdZone = cmdZoneIds.includes(cmdId);
                     const tax = myPlayer?.commanderTax[cmdId] ?? 0;
-                    const canCast = inCmdZone && castableSpellIds.has(cmdId);
+                    const canCast = !isSpectator && inCmdZone && castableSpellIds.has(cmdId);
                     const fullImg = getCardFullImageUrl(inst.card);
                     const artCrop = getCardArtUrl(inst.card);
 
                     return (
                       <div
                         key={cmdId}
-                        draggable={inCmdZone}
+                        draggable={!isSpectator && inCmdZone}
                         onDragStart={(e) => {
-                          if (!inCmdZone) return;
+                          if (isSpectator || !inCmdZone) return;
                           const payload: CardDragPayload = {
                             source: 'command',
                             instanceId: cmdId,
@@ -1804,7 +1821,11 @@ export function YourBattlefield({
                           onCardDragChange?.(null);
                         }}
                         className={`w-[88px] rounded-[6px] border overflow-hidden flex flex-col transition-all ${
-                          inCmdZone ? 'cursor-grab active:cursor-grabbing' : 'opacity-60'
+                          !isSpectator && inCmdZone
+                            ? 'cursor-grab active:cursor-grabbing'
+                            : inCmdZone
+                              ? ''
+                              : 'opacity-60'
                         }`}
                         style={{
                           backgroundColor: 'var(--mtg-card-bg, #141821)',

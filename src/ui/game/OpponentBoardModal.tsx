@@ -39,6 +39,7 @@ export interface OpponentBoardModalProps {
   onOpenCardMods?: (instanceId: string) => void;
   onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
   onDispatchAction: (action: GameAction) => void;
+  isSpectator?: boolean;
   onClose: () => void;
 }
 
@@ -61,6 +62,7 @@ export function OpponentBoardModal({
   onOpenCardMods,
   onCardContextMenu,
   onDispatchAction,
+  isSpectator = false,
   onClose,
 }: OpponentBoardModalProps): React.JSX.Element | null {
   const [tab, setTab] = useState<ModalTab>('battlefield');
@@ -126,6 +128,7 @@ export function OpponentBoardModal({
         instance={inst}
         myPlayerId={myPlayerId}
         isOwnPermanent={false}
+        isSpectator={isSpectator}
         cardStyle={cardStyle}
         size="lg"
         vfxPulse={vfxCardPulses[inst.instanceId]}

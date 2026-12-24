@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronLeft,
@@ -93,6 +93,15 @@ export function ReplayViewerModal({
   const [turnScope, setTurnScope] = useState<TurnScopeFilter>('only_turn');
   const [categoryFilter, setCategoryFilter] = useState<'all' | 'cast' | 'combat' | 'manual' | 'chat'>('all');
   const [copiedFormat, setCopiedFormat] = useState<'md' | 'txt' | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeCheckpoint = checkpoints[Math.min(checkpointIdx, checkpoints.length - 1)] ?? checkpoints[0];
 
@@ -154,7 +163,13 @@ export function ReplayViewerModal({
         await navigator.clipboard.writeText(text);
       }
       setCopiedFormat(format);
-      window.setTimeout(() => setCopiedFormat(null), 1800);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedFormat(null);
+      }, 1800);
     } catch {
       setCopiedFormat(null);
     }
@@ -287,7 +302,7 @@ export function ReplayViewerModal({
           }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 disabled={checkpointIdx <= 0}

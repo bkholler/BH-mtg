@@ -234,20 +234,47 @@ async function persistRoomInternal(room: GameRoom): Promise<void> {
   broadcastLocalUpdate({ kind: 'room', roomId: room.id });
 }
 
+function extractHumanSeatUids(seats: RoomSeat[]): string[] {
+  const seen = new Set<string>();
+  const uids: string[] = [];
+  for (const s of seats) {
+    if (!s.isBot && s.uid && !seen.has(s.uid)) {
+      seen.add(s.uid);
+      uids.push(s.uid);
+    }
+  }
+  return uids;
+}
+
 /**
- * Update ONLY `seats` and `updatedAt` in Firestore so non-host players stay strictly
- * within the locked-down `firestore.rules` non-host allowlist (`['seats', 'updatedAt']`).
+ * Update ONLY `seats` (and `seatUids` / optional spectator removal during lobby) + `updatedAt`
+ * in Firestore so non-host players stay strictly within the locked-down `firestore.rules` allowlist.
  */
 async function updateRoomSeatsInternal(
   room: GameRoom,
   seats: RoomSeat[],
-  updatedAt: string
+  updatedAt: string,
+  options?: { updateSeatUids?: boolean; spectators?: RoomSpectator[] }
 ): Promise<GameRoom> {
-  const updated: GameRoom = { ...room, seats, updatedAt };
+  const nextSeatUids = options?.updateSeatUids ? extractHumanSeatUids(seats) : room.seatUids;
+  const updated: GameRoom = {
+    ...room,
+    seats,
+    ...(options?.updateSeatUids ? { seatUids: nextSeatUids } : {}),
+    ...(options?.spectators !== undefined ? { spectators: options.spectators } : {}),
+    updatedAt,
+  };
   if (isFirebaseConfigured()) {
     const db = getFirebaseDb();
     if (!db) throw new Error('Firestore is not initialized.');
-    await updateDoc(doc(db, 'rooms', room.id), stripUndefinedDeep({ seats, updatedAt }));
+    const patch: Record<string, unknown> = { seats, updatedAt };
+    if (options?.updateSeatUids) {
+      patch.seatUids = nextSeatUids;
+    }
+    if (options?.spectators !== undefined) {
+      patch.spectators = options.spectators;
+    }
+    await updateDoc(doc(db, 'rooms', room.id), stripUndefinedDeep(patch));
     return updated;
   }
   const map = readLocalRooms();
@@ -347,6 +374,7 @@ export const roomService = {
       isSoloGoldfish: isSolo || undefined,
       settings,
       seats: [hostSeat],
+      seatUids: [params.host.uid],
       publicState: null,
       actionSequence: 0,
       createdAt: now,
@@ -416,7 +444,15 @@ export const roomService = {
       connected: true,
     };
 
-    return updateRoomSeatsInternal(targetRoom, [...targetRoom.seats, newSeat], now);
+    const hadSpectatorEntry = (targetRoom.spectators ?? []).some((s) => s.uid === user.uid);
+    const cleanedSpectators = hadSpectatorEntry
+      ? (targetRoom.spectators ?? []).filter((s) => s.uid !== user.uid)
+      : undefined;
+
+    return updateRoomSeatsInternal(targetRoom, [...targetRoom.seats, newSeat], now, {
+      updateSeatUids: true,
+      ...(cleanedSpectators !== undefined ? { spectators: cleanedSpectators } : {}),
+    });
   },
 
   /** Join an active room (lobby or in-progress) as a read-only whitelisted spectator. */
@@ -428,15 +464,21 @@ export const roomService = {
     if (room.status === 'finished') {
       throw new Error('This Commander match has already finished.');
     }
+    if (room.seats.some((s) => !s.isBot && (s.uid === user.uid || s.playerId === user.uid))) {
+      throw new Error('You are already seated in this Commander room.');
+    }
 
     const now = new Date().toISOString();
     const existing = (room.spectators ?? []).filter((s) => s.uid !== user.uid);
+    if (existing.length >= 24) {
+      throw new Error('This room already has the maximum of 24 spectators.');
+    }
     const entry: RoomSpectator = {
       uid: user.uid,
       displayName: sanitizeImportText(user.displayName, 60) || 'Spectator',
       joinedAt: now,
     };
-    const nextSpectators = [...existing, entry].slice(-24);
+    const nextSpectators = [...existing, entry];
     return updateRoomSafeFieldInternal(room, 'spectators', nextSpectators, now);
   },
 
@@ -460,16 +502,31 @@ export const roomService = {
     if (!room) {
       throw new Error('Room not found.');
     }
+    const now = new Date().toISOString();
     const nextMap: Record<string, boolean> = {
       ...(room.allowSpectatorHandView ?? {}),
       [playerId]: Boolean(allow),
     };
-    return updateRoomSafeFieldInternal(
-      room,
-      'allowSpectatorHandView',
-      nextMap,
-      new Date().toISOString()
-    );
+    const updated: GameRoom = {
+      ...room,
+      allowSpectatorHandView: nextMap,
+      updatedAt: now,
+    };
+    if (isFirebaseConfigured()) {
+      const db = getFirebaseDb();
+      if (!db) throw new Error('Firestore is not initialized.');
+      // Dot-notation field-path update prevents concurrent toggles by two seats from clobbering each other
+      await updateDoc(doc(db, 'rooms', room.id), {
+        [`allowSpectatorHandView.${playerId}`]: Boolean(allow),
+        updatedAt: now,
+      });
+      return updated;
+    }
+    const map = readLocalRooms();
+    map[room.id] = updated;
+    writeLocalRooms(map);
+    broadcastLocalUpdate({ kind: 'room', roomId: room.id });
+    return updated;
   },
 
   /** Send a lightweight MTG Arena-style quick table ping synced across room participants. */
@@ -483,6 +540,12 @@ export const roomService = {
     if (!room) {
       throw new Error('Room not found.');
     }
+    const isSeated = room.seats.some(
+      (s) => !s.isBot && (s.uid === sender.uid || s.playerId === sender.playerId)
+    );
+    if (!isSeated) {
+      throw new Error('Only seated players may send table pings.');
+    }
     const now = new Date().toISOString();
     const ping: RoomTablePing = {
       id: generateId('ping'),
@@ -493,7 +556,8 @@ export const roomService = {
       message: sanitizeImportText(message, 80) || 'Ping!',
       createdAt: now,
     };
-    const nextPings = [...(room.recentPings ?? []).slice(-11), ping];
+    const prevPings = room.recentPings ?? [];
+    const nextPings = prevPings.length >= 12 ? [...prevPings.slice(1), ping] : [...prevPings, ping];
     await updateRoomSafeFieldInternal(room, 'recentPings', nextPings, now);
     return ping;
   },
@@ -555,9 +619,16 @@ export const roomService = {
         onView(null);
         return () => undefined;
       }
-      return onSnapshot(doc(db, 'rooms', roomId, 'privateViews', playerId), (snap) => {
-        onView(snap.exists() ? (snap.data() as PlayerPrivateView) : null);
-      });
+      return onSnapshot(
+        doc(db, 'rooms', roomId, 'privateViews', playerId),
+        (snap) => {
+          onView(snap.exists() ? (snap.data() as PlayerPrivateView) : null);
+        },
+        () => {
+          // Permission revoked (e.g. player disabled allowSpectatorHandView) -> clear view cleanly
+          onView(null);
+        }
+      );
     }
 
     ensureLocalSyncBridge();
@@ -700,6 +771,7 @@ export const roomService = {
     const updated: GameRoom = {
       ...room,
       seats: remaining,
+      seatUids: extractHumanSeatUids(remaining),
       updatedAt: new Date().toISOString(),
     };
     await persistRoomInternal(updated);
@@ -743,19 +815,23 @@ export const roomService = {
     });
     const now = new Date().toISOString();
     const nextStatus = fullState.status === 'finished' ? 'finished' : 'playing';
+    const nextSeatUids = extractHumanSeatUids(room.seats);
 
     if (isFirebaseConfigured()) {
       const db = getFirebaseDb();
       if (!db) throw new Error('Firestore is not initialized.');
 
-      const updatedRoom: GameRoom = {
-        ...room,
-        status: nextStatus,
-        publicState,
-        actionSequence: fullState.actionSequence,
-        updatedAt: now,
-      };
-      await setDoc(doc(db, 'rooms', roomId), stripUndefinedDeep(updatedRoom));
+      // Partial updateDoc avoids clobbering concurrent allowSpectatorHandView, spectators, or recentPings updates
+      await updateDoc(
+        doc(db, 'rooms', roomId),
+        stripUndefinedDeep({
+          status: nextStatus,
+          seatUids: nextSeatUids,
+          publicState,
+          actionSequence: fullState.actionSequence,
+          updatedAt: now,
+        })
+      );
 
       await Promise.all(
         Object.entries(privateViews).map(([playerId, view]) =>
@@ -768,14 +844,17 @@ export const roomService = {
       return;
     }
 
+    // Re-read fresh local room right before committing so we never overwrite concurrent fields
+    const rooms = readLocalRooms();
+    const latestRoom = rooms[roomId] ?? room;
     const updatedRoom: GameRoom = {
-      ...room,
+      ...latestRoom,
       status: nextStatus,
+      seatUids: nextSeatUids,
       publicState,
       actionSequence: fullState.actionSequence,
       updatedAt: now,
     };
-    const rooms = readLocalRooms();
     rooms[roomId] = updatedRoom;
     writeLocalRooms(rooms);
 
@@ -881,7 +960,7 @@ export const roomService = {
       const nextSeats = reindexSeats(
         room.seats.filter((s) => s.uid !== userUid && s.playerId !== userUid)
       );
-      await updateRoomSeatsInternal(room, nextSeats, now);
+      await updateRoomSeatsInternal(room, nextSeats, now, { updateSeatUids: true });
     } else {
       const nextSeats = room.seats.map((s) =>
         s.uid === userUid || s.playerId === userUid ? { ...s, connected: false, leftAt: now } : s

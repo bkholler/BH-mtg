@@ -50,7 +50,8 @@ const BOT_NAMES = ['Aurelia Bot', 'Aesi Bot', 'Meren Bot', 'Niv-Mizzet Bot', 'Po
 
 export function validateRoomActionIntent(
   room: GameRoom,
-  intent: RoomActionIntent
+  intent: RoomActionIntent,
+  hostState?: GameState | null
 ): { ok: true } | { ok: false; error: string } {
   if (!intent.senderUid || !intent.playerId || !intent.action || !intent.action.playerId) {
     return { ok: false, error: 'Unauthorized action sender' };
@@ -65,6 +66,9 @@ export function validateRoomActionIntent(
     return { ok: false, error: 'Unauthorized action sender' };
   }
   if (intent.playerId !== senderSeat.playerId || intent.action.playerId !== senderSeat.playerId) {
+    return { ok: false, error: 'Unauthorized action sender' };
+  }
+  if (hostState && !hostState.players.some((player) => player.id === intent.playerId)) {
     return { ok: false, error: 'Unauthorized action sender' };
   }
   if (intent.action.type === 'RESPOND_UNDO' && intent.senderUid !== room.hostUid) {
@@ -272,6 +276,8 @@ function AuthenticatedApp({
         setActiveRoomId(null);
         setHostFullState(null);
         setPrivateView(null);
+        setSpectatorViews({});
+        setSpectatedSeatId(null);
         setInTableView(false);
         return;
       }
@@ -373,6 +379,7 @@ function AuthenticatedApp({
       setSpectatorViews({});
       return;
     }
+    let active = true;
     const optedInIds = spectatorOptedInIdsKey.split(',').filter(Boolean);
     setSpectatorViews((prev) => {
       const next: Record<string, PlayerPrivateView | null> = {};
@@ -384,11 +391,13 @@ function AuthenticatedApp({
 
     const unsubs = optedInIds.map((pid) =>
       roomService.subscribePrivateView(activeRoomId, pid, (view) => {
+        if (!active) return;
         setSpectatorViews((prev) => ({ ...prev, [pid]: view }));
       })
     );
 
     return () => {
+      active = false;
       for (const unsub of unsubs) unsub();
     };
   }, [activeRoomId, isSpectator, spectatorOptedInIdsKey]);
@@ -412,7 +421,7 @@ function AuthenticatedApp({
         let stateChanged = false;
         for (const intent of unprocessed) {
           processedIntentIdsRef.current.add(intent.id);
-          const authCheck = validateRoomActionIntent(currentRoom, intent);
+          const authCheck = validateRoomActionIntent(currentRoom, intent, currentState);
           if (!authCheck.ok) {
             void roomService.markActionProcessed(currentRoom.id, intent.id, authCheck.error);
             continue;
@@ -777,6 +786,33 @@ function AuthenticatedApp({
     lastAutoPassKeyRef.current = null;
   }, [user.uid]);
 
+  // Best-effort spectator cleanup on page unload / tab close
+  useEffect(() => {
+    const handlePageHide = () => {
+      const room = activeRoomRef.current;
+      if (!room) return;
+      const seated = room.seats.some(
+        (s) => !s.isBot && (s.uid === user.uid || s.playerId === user.uid)
+      );
+      if (!seated) {
+        void roomService.leaveRoomAsSpectator(room.id, user.uid);
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    return () => window.removeEventListener('pagehide', handlePageHide);
+  }, [user.uid]);
+
+  const handleSignOutWithCleanup = useCallback(async () => {
+    if (activeRoomRef.current) {
+      try {
+        await handleLeaveRoom();
+      } catch {
+        // Still proceed with sign-out even if room cleanup fails offline
+      }
+    }
+    await onSignOut();
+  }, [handleLeaveRoom, onSignOut]);
+
   const handleExitGame = useCallback(() => {
     const finished =
       hostStateRef.current?.status === 'finished' ||
@@ -794,7 +830,7 @@ function AuthenticatedApp({
       const allowedMap = activeRoom.allowSpectatorHandView ?? {};
       for (const [pid, view] of Object.entries(spectatorViews)) {
         if (allowedMap[pid] === true && view) {
-          merged = mergePrivateView(merged, view);
+          merged = mergePrivateView(merged, view, { handOnly: true });
         }
       }
       return merged;
@@ -1233,7 +1269,7 @@ function AuthenticatedApp({
           setActiveTab('lobby');
         }
       }}
-      onSignOut={onSignOut}
+      onSignOut={handleSignOutWithCleanup}
     >
       {activeTab === 'lobby' && (
         <LobbyView
@@ -1247,6 +1283,8 @@ function AuthenticatedApp({
             setRoomNotice(null);
             voluntaryLeaveRoomIdRef.current = null;
             loggedSeatPresenceRef.current.clear();
+            setSpectatorViews({});
+            setSpectatedSeatId(null);
             activeRoomRef.current = room;
             setActiveRoomId(room.id);
             setActiveRoom(room);
@@ -1287,7 +1325,7 @@ function AuthenticatedApp({
         />
       )}
 
-      {activeTab === 'stats' && <StatsView />}
+      {activeTab === 'stats' && <StatsView user={user} mode={mode} />}
     </AppShell>
   );
 }

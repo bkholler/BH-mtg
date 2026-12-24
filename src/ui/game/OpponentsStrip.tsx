@@ -79,6 +79,7 @@ export interface OpponentsStripProps {
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
+  isSpectator?: boolean;
   activePingsByPlayer?: Record<string, RoomTablePing>;
 }
 
@@ -150,6 +151,7 @@ export function OpponentsStrip({
   onLibraryContextMenu,
   onOpenZoneViewer,
   onDispatchAction,
+  isSpectator = false,
   activePingsByPlayer,
 }: OpponentsStripProps): React.JSX.Element {
   const [hoveredOpponentId, setHoveredOpponentId] = useState<string | null>(null);
@@ -469,6 +471,7 @@ export function OpponentsStrip({
           instance={perm}
           myPlayerId={myPlayerId}
           isOwnPermanent={false}
+          isSpectator={isSpectator}
           cardStyle={cardStyle}
           size="xs"
           vfxPulse={vfxCardPulses[perm.instanceId]}
@@ -556,7 +559,7 @@ export function OpponentsStrip({
         }}
         className="relative min-w-[172px] max-w-[220px] shrink-0 md:min-w-0 md:max-w-none md:shrink"
       >
-        {seatPing && <SeatPingBubble ping={seatPing} align="center" />}
+        {seatPing && <SeatPingBubble key={seatPing.id} ping={seatPing} align="center" />}
       <div
         className={`relative h-full flex flex-col rounded-[var(--radius-md)] border overflow-hidden transition-all ${
           opp.eliminated ? 'opacity-55' : isDisconnected ? 'opacity-75' : ''
@@ -1068,6 +1071,7 @@ export function OpponentsStrip({
               instance={perm}
               myPlayerId={myPlayerId}
               isOwnPermanent={false}
+              isSpectator={isSpectator}
               cardStyle={cardStyle}
               size="sm"
               vfxPulse={vfxCardPulses[perm.instanceId]}

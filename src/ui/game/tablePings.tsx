@@ -38,7 +38,7 @@ export function SeatPingBubble({
       role="status"
       aria-live="polite"
       data-testid={`seat-ping-bubble-${ping.senderPlayerId}`}
-      className={`pointer-events-none absolute -top-2.5 ${alignClass} z-40 mtg-ping-bubble`}
+      className={`pointer-events-none absolute top-1 ${alignClass} z-40 mtg-ping-bubble`}
     >
       <div
         className="relative inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-semibold shadow-xl border whitespace-nowrap max-w-[230px]"

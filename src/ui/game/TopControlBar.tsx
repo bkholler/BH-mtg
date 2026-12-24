@@ -210,7 +210,7 @@ export function TopControlBar({
 
   return (
     <header
-      className="relative z-30 flex flex-wrap xl:flex-nowrap items-center justify-between gap-1.5 lg:gap-2 px-2 py-1 lg:px-3 lg:py-1.5 min-h-[44px] border-b shrink-0 mtg-chrome-bar"
+      className="relative z-30 flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-1.5 lg:gap-2 px-2 py-1 lg:px-3 lg:py-1.5 min-h-[44px] border-b shrink-0 mtg-chrome-bar"
     >
       {/* Left: Room Title, Turn #, Active Player & Priority */}
       <div className="order-1 lg:order-1 flex items-center gap-1.5 lg:gap-2 min-w-0 shrink">
@@ -335,7 +335,7 @@ export function TopControlBar({
       </div>
 
       {/* Center (Row 2 on <lg): Horizontally Scrollable Single-Line Phase Rail + Compact Mobile Drawer Triggers */}
-      <div className="order-3 lg:order-2 w-full lg:w-auto flex items-center justify-between gap-1.5 border-t border-white/5 pt-1 lg:border-t-0 lg:pt-0 min-w-0 shrink-0">
+      <div className="order-3 lg:order-2 w-full lg:w-auto flex items-center justify-between gap-1.5 border-t border-white/5 pt-1 lg:border-t-0 lg:pt-0 min-w-0 shrink">
         <nav
           aria-label="Turn Phases"
           className="flex items-center gap-1 lg:gap-0.5 overflow-x-auto no-scrollbar flex-nowrap max-w-full min-w-0 flex-1 lg:flex-none"
@@ -612,43 +612,50 @@ export function TopControlBar({
               title={pingCooldownActive ? 'Ping cooldown (2s)…' : 'Send a quick table ping'}
             >
               <Megaphone className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">Ping</span>
+              <span className="hidden 2xl:inline">Ping</span>
             </button>
 
             {pingPickerOpen && (
-              <div
-                role="menu"
-                aria-label="Quick Table Ping Presets"
-                className="absolute right-0 top-full mt-1.5 z-50 w-52 rounded-[var(--radius-md)] border p-1.5 shadow-2xl space-y-1 mtg-popover-panel"
-                style={{
-                  backgroundColor: 'var(--mtg-popover-bg, var(--bg-surface))',
-                  borderColor: 'var(--border-strong)',
-                }}
-              >
-                <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
-                  Quick Table Pings
+              <>
+                <div
+                  aria-hidden="true"
+                  onClick={() => setPingPickerOpen(false)}
+                  className="fixed inset-0 z-40 bg-black/50 backdrop-blur-[2px] sm:hidden"
+                />
+                <div
+                  role="menu"
+                  aria-label="Quick Table Ping Presets"
+                  className="fixed left-2 right-2 bottom-2 sm:left-auto sm:bottom-auto sm:absolute sm:right-0 sm:top-full sm:mt-1.5 z-50 w-auto sm:w-52 max-w-[calc(100vw-1rem)] rounded-[var(--radius-lg)] sm:rounded-[var(--radius-md)] border p-2 sm:p-1.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-1.5 shadow-2xl space-y-1 mtg-popover-panel"
+                  style={{
+                    backgroundColor: 'var(--mtg-popover-bg, var(--bg-surface))',
+                    borderColor: 'var(--border-strong)',
+                  }}
+                >
+                  <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                    Quick Table Pings
+                  </div>
+                  {QUICK_TABLE_PINGS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="menuitem"
+                      disabled={pingCooldownActive}
+                      onClick={() => {
+                        onSendPing(preset.id, preset.label);
+                        setPingPickerOpen(false);
+                      }}
+                      className="w-full text-left flex items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 text-xs font-medium hover:bg-white/10 cursor-pointer disabled:opacity-45"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: preset.accent }}
+                      />
+                      <span>{preset.label}</span>
+                    </button>
+                  ))}
                 </div>
-                {QUICK_TABLE_PINGS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    role="menuitem"
-                    disabled={pingCooldownActive}
-                    onClick={() => {
-                      onSendPing(preset.id, preset.label);
-                      setPingPickerOpen(false);
-                    }}
-                    className="w-full text-left flex items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-xs font-medium hover:bg-white/10 cursor-pointer disabled:opacity-45"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: preset.accent }}
-                    />
-                    <span>{preset.label}</span>
-                  </button>
-                ))}
-              </div>
+              </>
             )}
           </div>
         )}

@@ -332,5 +332,187 @@ describe('sampleHand pure deterministic engine', () => {
     expect(hypergeometricAtLeast(99, 0, 7, 1)).toBe(0);
     expect(hypergeometricAtLeast(99, 36, 7, 0)).toBe(1);
     expect(hypergeometricAtLeast(0, 0, 7, 1)).toBe(0);
+    expect(hypergeometricPMF(Number.NaN, 36, 7, 2)).toBe(0);
+    expect(hypergeometricPMF(99, Number.POSITIVE_INFINITY, 7, 2)).toBe(0);
+    expect(hypergeometricAtLeast(99, 36, Number.NaN, 2)).toBe(0);
+    expect(hypergeometricAtLeast(99, 36, 7, Number.NEGATIVE_INFINITY)).toBe(0);
+  });
+
+  it('rejects duplicate or unknown bottom UIDs in keepSampleHand', () => {
+    const deck = buildCommander99Deck(36);
+    const opening = createSampleHandSession(deck, 4040, { freeFirstMulligan: false });
+    const mull1 = mulliganSampleHand(deck, opening, 4041);
+    const mull2 = mulliganSampleHand(deck, mull1, 4042);
+    expect(mull2.cardsToBottom).toBe(2);
+
+    // Duplicate UID with matching length (2) must be rejected
+    const dupAttempt = keepSampleHand(mull2, [mull2.hand[0].uid, mull2.hand[0].uid]);
+    expect(dupAttempt.hasKept).toBe(false);
+    expect(dupAttempt.hand).toHaveLength(7);
+
+    // Unknown UID with matching length (2) must be rejected
+    const unknownAttempt = keepSampleHand(mull2, [mull2.hand[0].uid, 'nonexistent-uid']);
+    expect(unknownAttempt.hasKept).toBe(false);
+    expect(unknownAttempt.hand).toHaveLength(7);
+  });
+
+  it('clamps commander-identity mana rocks/lands, counts fetchlands, distinguishes transform vs modal DFCs, and skips sideboard/maybeboard', () => {
+    const commanderCard = makeCard({
+      name: 'Aurelia, the Warleader',
+      manaCost: '{2}{R}{R}{W}{W}',
+      cmc: 6,
+      typeLine: 'Legendary Creature — Angel',
+      colors: ['R', 'W'],
+      colorIdentity: ['R', 'W'],
+      canBeCommander: true,
+    });
+
+    const commandTowerWubrg = makeCard({
+      name: 'Command Tower',
+      typeLine: 'Land',
+      oracleText: "{T}: Add one mana of any color in your commander's color identity.",
+      producedMana: ['W', 'U', 'B', 'R', 'G'],
+    });
+    const arcaneSignetWubrg = makeCard({
+      name: 'Arcane Signet',
+      manaCost: '{2}',
+      cmc: 2,
+      typeLine: 'Artifact',
+      oracleText: "{T}: Add one mana of any color in your commander's color identity.",
+      producedMana: ['W', 'U', 'B', 'R', 'G'],
+    });
+    const aridMesa = makeCard({
+      name: 'Arid Mesa',
+      typeLine: 'Land',
+      oracleText: '{T}, Pay 1 life, Sacrifice Arid Mesa: Search your library for a Mountain or Plains card, put it onto the battlefield, then shuffle.',
+      producedMana: [],
+    });
+    const evolvingWilds = makeCard({
+      name: 'Evolving Wilds',
+      typeLine: 'Land',
+      oracleText: '{T}, Sacrifice Evolving Wilds: Search your library for a basic land card, put it onto the battlefield tapped, then shuffle.',
+      producedMana: [],
+    });
+    const growingRitesTransform = makeCard({
+      name: 'Growing Rites of Itlimoc // Itlimoc, Cradle of the Sun',
+      manaCost: '',
+      cmc: 3,
+      typeLine: 'Legendary Enchantment // Legendary Land',
+      layout: 'transform',
+      cardFaces: [
+        {
+          name: 'Growing Rites of Itlimoc',
+          manaCost: '{2}{W}',
+          typeLine: 'Legendary Enchantment',
+          oracleText: 'When Growing Rites of Itlimoc enters, look at the top four cards.',
+        },
+        {
+          name: 'Itlimoc, Cradle of the Sun',
+          manaCost: '',
+          typeLine: 'Legendary Land',
+          oracleText: '{T}: Add {W}.',
+        },
+      ],
+    });
+    const mdfcLand = makeCard({
+      name: 'Emeria\'s Call // Emeria, Shattered Skyclave',
+      manaCost: '',
+      cmc: 7,
+      typeLine: 'Sorcery // Land',
+      layout: 'modal_dfc',
+      cardFaces: [
+        {
+          name: "Emeria's Call",
+          manaCost: '{4}{W}{W}{W}',
+          typeLine: 'Sorcery',
+          oracleText: 'Create two 4/4 white Angel Warrior creature tokens.',
+        },
+        {
+          name: 'Emeria, Shattered Skyclave',
+          manaCost: '',
+          typeLine: 'Land',
+          oracleText: '{T}: Add {W}.',
+        },
+      ],
+    });
+    const plains = makeCard({
+      name: 'Plains',
+      typeLine: 'Basic Land — Plains',
+      oracleText: '({T}: Add {W}.)',
+      producedMana: ['W'],
+    });
+    const mountain = makeCard({
+      name: 'Mountain',
+      typeLine: 'Basic Land — Mountain',
+      oracleText: '({T}: Add {R}.)',
+      producedMana: ['R'],
+    });
+    const bolt = makeCard({
+      name: 'Lightning Bolt',
+      manaCost: '{R}',
+      cmc: 1,
+      typeLine: 'Instant',
+      colors: ['R'],
+      colorIdentity: ['R'],
+    });
+
+    const deck: Deck = {
+      id: 'deck-edge-cases',
+      name: 'Boros Edge Cases',
+      ownerUid: 'u1',
+      ownerName: 'Ben',
+      format: 'commander',
+      commanders: [
+        { cardName: commanderCard.name, quantity: 1, categories: ['Commander'], isCommander: true, card: commanderCard },
+      ],
+      cards: [
+        { cardName: 'Command Tower', quantity: 1, categories: ['Lands'], card: commandTowerWubrg },
+        { cardName: 'Arcane Signet', quantity: 1, categories: ['Ramp'], card: arcaneSignetWubrg },
+        { cardName: 'Arid Mesa', quantity: 1, categories: ['Lands'], card: aridMesa },
+        { cardName: 'Evolving Wilds', quantity: 1, categories: ['Lands'], card: evolvingWilds },
+        { cardName: 'Plains', quantity: 5, categories: ['Lands'], card: plains },
+        { cardName: 'Mountain', quantity: 5, categories: ['Lands'], card: mountain },
+        { cardName: growingRitesTransform.name, quantity: 1, categories: ['Enchantments'], card: growingRitesTransform },
+        { cardName: mdfcLand.name, quantity: 1, categories: ['Lands'], card: mdfcLand },
+        { cardName: 'Lightning Bolt', quantity: 4, categories: ['Removal'], card: bolt },
+        // Excluded non-library categories
+        { cardName: 'Sideboard Plains', quantity: 3, categories: ['Sideboard'], card: plains },
+        { cardName: 'Maybeboard Bolt', quantity: 2, categories: ['Maybeboard'], card: bolt },
+        { cardName: 'Considering Card', quantity: 1, categories: ['Considering'], card: bolt },
+        { cardName: 'Companion Card', quantity: 1, categories: ['Companion'], card: bolt },
+      ],
+      customCategories: ['Lands', 'Ramp', 'Enchantments', 'Removal'],
+      colorIdentity: ['R', 'W'],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const expanded = expandDeckLibrary(deck);
+    // 1 CT + 1 Signet + 1 Arid Mesa + 1 Evolving Wilds + 5 Plains + 5 Mountain + 1 Transform + 1 MDFC + 4 Bolt = 20
+    expect(expanded).toHaveLength(20);
+    expect(expanded.some((c) => c.cardName.includes('Sideboard'))).toBe(false);
+    expect(expanded.some((c) => c.cardName.includes('Maybeboard'))).toBe(false);
+    expect(expanded.some((c) => c.cardName.includes('Considering'))).toBe(false);
+    expect(expanded.some((c) => c.cardName.includes('Companion'))).toBe(false);
+
+    // Transform DFC is NOT an opening-hand land; MDFC with Land back face IS an opening-hand land
+    const transformCard = expanded.find((c) => c.cardName === growingRitesTransform.name);
+    const mdfcCard = expanded.find((c) => c.cardName === mdfcLand.name);
+    expect(transformCard?.isLand).toBe(false);
+    expect(transformCard?.manaCost).toBe('{2}{W}');
+    expect(mdfcCard?.isLand).toBe(true);
+
+    const odds = computeOpeningHandOdds(deck);
+    // Lands: 1 CT + 1 Arid Mesa + 1 Evolving Wilds + 5 Plains + 5 Mountain + 1 MDFC = 14
+    expect(odds.landCount).toBe(14);
+    // Clamped to Boros identity: NO U, B, or G rows emitted despite Command Tower & Arcane Signet having WUBRG producedMana!
+    expect(odds.colorOdds.map((r) => r.color)).toEqual(['W', 'R']);
+
+    // W sources: Command Tower (1) + Arcane Signet (1) + Arid Mesa (1) + Evolving Wilds (1) + 5 Plains + 1 MDFC = 10
+    const wRow = odds.colorOdds.find((r) => r.color === 'W')!;
+    expect(wRow.sources).toBe(10);
+    // R sources: Command Tower (1) + Arcane Signet (1) + Arid Mesa (1) + Evolving Wilds (1) + 5 Mountain = 9
+    const rRow = odds.colorOdds.find((r) => r.color === 'R')!;
+    expect(rRow.sources).toBe(9);
   });
 });

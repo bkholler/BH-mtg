@@ -70,6 +70,8 @@ export interface GameRoom {
   isSoloGoldfish?: boolean;
   settings: GameSettings;
   seats: RoomSeat[];
+  /** Canonical list of seated human UIDs (maintained during lobby, locked once match starts). */
+  seatUids?: string[];
   /** Live whitelisted spectators watching this room in read-only mode. */
   spectators?: RoomSpectator[];
   /** Per-player opt-in map allowing whitelisted spectators to see that player's hand (default false). */

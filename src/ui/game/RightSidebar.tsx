@@ -542,7 +542,7 @@ export function RightSidebar({
                   )}
 
                   {/* Prominent Tabletop Assist action for manual / partial top-of-stack items */}
-                  {isTop && (needsAssist || gameState.settings.rulesMode === 'full_manual') && (
+                  {!isSpectator && isTop && (needsAssist || gameState.settings.rulesMode === 'full_manual') && (
                     <div className="flex items-center gap-1 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
                       <button
                         type="button"

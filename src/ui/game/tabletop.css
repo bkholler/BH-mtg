@@ -448,6 +448,12 @@
 /*
  * Pure CSS Table Cosmetics — 6 Custom Card Sleeve Designs (Zero External Images)
  * Applied to face-down cards, Library piles, opponent hidden hands, and Settings previews.
+ *
+ * IMPORTANT CASCADE ORDER:
+ * 1. Base `.mtg-card-back` defaults
+ * 2. Low-specificity `:where([data-card-sleeve='...']) .mtg-card-back` (inherits from tabletop root)
+ * 3. Higher-specificity `.mtg-card-back[data-card-sleeve='...']` (always wins for swatch previews!)
+ * 4. `.mtg-library-pile.mtg-card-back` restores physical 3D stacked-deck box-shadow
  */
 .mtg-card-back {
   --sleeve-bg: #172033;
@@ -461,73 +467,165 @@
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
-.mtg-card-back[data-card-sleeve='classic'],
-[data-card-sleeve='classic'] .mtg-card-back {
+/* Ancestor-inherited sleeves (zero extra specificity via :where so self-attributed swatches always win) */
+:where([data-card-sleeve='classic']) .mtg-card-back {
   --sleeve-bg: #162138;
   --sleeve-border: rgba(217, 170, 99, 0.6);
   --sleeve-accent: var(--mana-u);
   background-color: #162138;
+  border-color: rgba(217, 170, 99, 0.6);
   background-image:
     radial-gradient(ellipse 56% 48% at 50% 50%, rgba(251, 191, 36, 0.28) 0%, rgba(59, 130, 246, 0.25) 56%, rgba(12, 18, 32, 0.95) 100%),
     repeating-linear-gradient(135deg, rgba(251, 191, 36, 0.06) 0px, rgba(251, 191, 36, 0.06) 1px, transparent 1px, transparent 9px);
 }
 
-.mtg-card-back[data-card-sleeve='obsidian'],
-[data-card-sleeve='obsidian'] .mtg-card-back {
+:where([data-card-sleeve='obsidian']) .mtg-card-back {
   --sleeve-bg: #11141a;
   --sleeve-border: rgba(148, 163, 184, 0.42);
   --sleeve-accent: var(--mana-c);
   background-color: #11141a;
+  border-color: rgba(148, 163, 184, 0.42);
   background-image:
     radial-gradient(circle at 50% 45%, rgba(148, 163, 184, 0.16) 0%, transparent 62%),
     repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.04) 0px, rgba(255, 255, 255, 0.04) 1px, transparent 1px, transparent 6px),
     repeating-linear-gradient(-45deg, rgba(255, 255, 255, 0.035) 0px, rgba(255, 255, 255, 0.035) 1px, transparent 1px, transparent 6px);
 }
 
-.mtg-card-back[data-card-sleeve='gilded'],
-[data-card-sleeve='gilded'] .mtg-card-back {
+:where([data-card-sleeve='gilded']) .mtg-card-back {
   --sleeve-bg: #261a0c;
   --sleeve-border: rgba(245, 196, 98, 0.68);
   --sleeve-accent: var(--status-warning);
   background-color: #261a0c;
+  border-color: rgba(245, 196, 98, 0.68);
   background-image:
     radial-gradient(ellipse 62% 54% at 50% 50%, rgba(251, 191, 36, 0.34) 0%, rgba(161, 98, 7, 0.2) 56%, rgba(24, 15, 6, 0.95) 100%),
     repeating-linear-gradient(60deg, rgba(251, 191, 36, 0.09) 0px, rgba(251, 191, 36, 0.09) 1px, transparent 1px, transparent 8px),
     repeating-linear-gradient(-60deg, rgba(251, 191, 36, 0.09) 0px, rgba(251, 191, 36, 0.09) 1px, transparent 1px, transparent 8px);
 }
 
-.mtg-card-back[data-card-sleeve='emerald'],
-[data-card-sleeve='emerald'] .mtg-card-back {
+:where([data-card-sleeve='emerald']) .mtg-card-back {
   --sleeve-bg: #0f2419;
   --sleeve-border: rgba(52, 211, 153, 0.54);
   --sleeve-accent: var(--mana-g);
   background-color: #0f2419;
+  border-color: rgba(52, 211, 153, 0.54);
   background-image:
     radial-gradient(ellipse 60% 52% at 50% 48%, rgba(52, 211, 153, 0.28) 0%, rgba(16, 105, 66, 0.24) 55%, rgba(8, 22, 15, 0.96) 100%),
     repeating-linear-gradient(30deg, rgba(76, 169, 115, 0.09) 0px, rgba(76, 169, 115, 0.09) 1px, transparent 1px, transparent 8px),
     repeating-linear-gradient(150deg, rgba(76, 169, 115, 0.07) 0px, rgba(76, 169, 115, 0.07) 1px, transparent 1px, transparent 8px);
 }
 
-.mtg-card-back[data-card-sleeve='arcane'],
-[data-card-sleeve='arcane'] .mtg-card-back {
+:where([data-card-sleeve='arcane']) .mtg-card-back {
   --sleeve-bg: #1a122e;
   --sleeve-border: rgba(167, 139, 250, 0.58);
   --sleeve-accent: var(--mana-b);
   background-color: #1a122e;
+  border-color: rgba(167, 139, 250, 0.58);
   background-image:
     repeating-radial-gradient(circle at 50% 50%, rgba(167, 139, 250, 0.16) 0px, rgba(167, 139, 250, 0.16) 1px, transparent 2px, transparent 9px),
     radial-gradient(circle at 50% 50%, rgba(96, 165, 250, 0.26) 0%, rgba(124, 58, 237, 0.24) 48%, rgba(16, 11, 30, 0.96) 100%);
 }
 
-.mtg-card-back[data-card-sleeve='crimson'],
-[data-card-sleeve='crimson'] .mtg-card-back {
+:where([data-card-sleeve='crimson']) .mtg-card-back {
   --sleeve-bg: #2a1014;
   --sleeve-border: rgba(248, 113, 113, 0.58);
   --sleeve-accent: var(--mana-r);
   background-color: #2a1014;
+  border-color: rgba(248, 113, 113, 0.58);
   background-image:
     radial-gradient(ellipse 60% 50% at 50% 50%, rgba(224, 100, 83, 0.34) 0%, rgba(153, 27, 27, 0.24) 55%, rgba(24, 8, 11, 0.96) 100%),
     repeating-linear-gradient(135deg, rgba(248, 113, 113, 0.1) 0px, rgba(248, 113, 113, 0.1) 2px, transparent 2px, transparent 10px);
+}
+
+/* Explicit self-attributed sleeve rules (always override ancestor tabletop sleeve for preview swatches!) */
+.mtg-card-back[data-card-sleeve='classic'] {
+  --sleeve-bg: #162138;
+  --sleeve-border: rgba(217, 170, 99, 0.6);
+  --sleeve-accent: var(--mana-u);
+  background-color: #162138;
+  border-color: rgba(217, 170, 99, 0.6);
+  background-image:
+    radial-gradient(ellipse 56% 48% at 50% 50%, rgba(251, 191, 36, 0.28) 0%, rgba(59, 130, 246, 0.25) 56%, rgba(12, 18, 32, 0.95) 100%),
+    repeating-linear-gradient(135deg, rgba(251, 191, 36, 0.06) 0px, rgba(251, 191, 36, 0.06) 1px, transparent 1px, transparent 9px);
+}
+
+.mtg-card-back[data-card-sleeve='obsidian'] {
+  --sleeve-bg: #11141a;
+  --sleeve-border: rgba(148, 163, 184, 0.42);
+  --sleeve-accent: var(--mana-c);
+  background-color: #11141a;
+  border-color: rgba(148, 163, 184, 0.42);
+  background-image:
+    radial-gradient(circle at 50% 45%, rgba(148, 163, 184, 0.16) 0%, transparent 62%),
+    repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.04) 0px, rgba(255, 255, 255, 0.04) 1px, transparent 1px, transparent 6px),
+    repeating-linear-gradient(-45deg, rgba(255, 255, 255, 0.035) 0px, rgba(255, 255, 255, 0.035) 1px, transparent 1px, transparent 6px);
+}
+
+.mtg-card-back[data-card-sleeve='gilded'] {
+  --sleeve-bg: #261a0c;
+  --sleeve-border: rgba(245, 196, 98, 0.68);
+  --sleeve-accent: var(--status-warning);
+  background-color: #261a0c;
+  border-color: rgba(245, 196, 98, 0.68);
+  background-image:
+    radial-gradient(ellipse 62% 54% at 50% 50%, rgba(251, 191, 36, 0.34) 0%, rgba(161, 98, 7, 0.2) 56%, rgba(24, 15, 6, 0.95) 100%),
+    repeating-linear-gradient(60deg, rgba(251, 191, 36, 0.09) 0px, rgba(251, 191, 36, 0.09) 1px, transparent 1px, transparent 8px),
+    repeating-linear-gradient(-60deg, rgba(251, 191, 36, 0.09) 0px, rgba(251, 191, 36, 0.09) 1px, transparent 1px, transparent 8px);
+}
+
+.mtg-card-back[data-card-sleeve='emerald'] {
+  --sleeve-bg: #0f2419;
+  --sleeve-border: rgba(52, 211, 153, 0.54);
+  --sleeve-accent: var(--mana-g);
+  background-color: #0f2419;
+  border-color: rgba(52, 211, 153, 0.54);
+  background-image:
+    radial-gradient(ellipse 60% 52% at 50% 48%, rgba(52, 211, 153, 0.28) 0%, rgba(16, 105, 66, 0.24) 55%, rgba(8, 22, 15, 0.96) 100%),
+    repeating-linear-gradient(30deg, rgba(76, 169, 115, 0.09) 0px, rgba(76, 169, 115, 0.09) 1px, transparent 1px, transparent 8px),
+    repeating-linear-gradient(150deg, rgba(76, 169, 115, 0.07) 0px, rgba(76, 169, 115, 0.07) 1px, transparent 1px, transparent 8px);
+}
+
+.mtg-card-back[data-card-sleeve='arcane'] {
+  --sleeve-bg: #1a122e;
+  --sleeve-border: rgba(167, 139, 250, 0.58);
+  --sleeve-accent: var(--mana-b);
+  background-color: #1a122e;
+  border-color: rgba(167, 139, 250, 0.58);
+  background-image:
+    repeating-radial-gradient(circle at 50% 50%, rgba(167, 139, 250, 0.16) 0px, rgba(167, 139, 250, 0.16) 1px, transparent 2px, transparent 9px),
+    radial-gradient(circle at 50% 50%, rgba(96, 165, 250, 0.26) 0%, rgba(124, 58, 237, 0.24) 48%, rgba(16, 11, 30, 0.96) 100%);
+}
+
+.mtg-card-back[data-card-sleeve='crimson'] {
+  --sleeve-bg: #2a1014;
+  --sleeve-border: rgba(248, 113, 113, 0.58);
+  --sleeve-accent: var(--mana-r);
+  background-color: #2a1014;
+  border-color: rgba(248, 113, 113, 0.58);
+  background-image:
+    radial-gradient(ellipse 60% 50% at 50% 50%, rgba(224, 100, 83, 0.34) 0%, rgba(153, 27, 27, 0.24) 55%, rgba(24, 8, 11, 0.96) 100%),
+    repeating-linear-gradient(135deg, rgba(248, 113, 113, 0.1) 0px, rgba(248, 113, 113, 0.1) 2px, transparent 2px, transparent 10px);
+}
+
+/* Preserve physical 3D stacked Library deck shadow when paired with .mtg-card-back */
+.mtg-library-pile.mtg-card-back {
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+    1px 2px 0 #1e2430,
+    2px 4px 0 #141923,
+    3px 6px 0 #1f2533,
+    4px 8px 0 #121620,
+    0 10px 22px rgba(0, 0, 0, 0.65);
+}
+
+.mtg-table-canvas[data-table-theme='rustic'] .mtg-library-pile.mtg-card-back {
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+    1px 2px 0 #3f2818,
+    2px 4px 0 #26170e,
+    3px 6px 0 #462c1a,
+    4px 8px 0 #1e120a,
+    0 12px 24px rgba(8, 4, 1, 0.76);
 }
 
 /* Quick Table Ping speech bubble entrance */

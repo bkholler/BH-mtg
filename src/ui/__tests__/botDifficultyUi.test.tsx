@@ -299,7 +299,7 @@ describe('AI Bot Difficulty Tiers UI & Room Service Threading', () => {
         gameState={state}
         myPlayerId="p1"
         cardStyle="full"
-        playmatTint="subtle"
+        playmatTint="default"
         vfxCardPulses={{}}
         playerLifeDeltas={{}}
         animationsEnabled={false}
@@ -333,7 +333,7 @@ describe('AI Bot Difficulty Tiers UI & Room Service Threading', () => {
         opponentId="p4"
         myPlayerId="p1"
         cardStyle="full"
-        playmatTint="subtle"
+        playmatTint="default"
         vfxCardPulses={{}}
         animationsEnabled={false}
         isCardTargetable={() => false}

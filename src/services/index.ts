@@ -10,6 +10,7 @@ export {
   buildMatchReplayFromGame,
   buildReplayFilename,
   captureTurnCheckpoint,
+  enforceReplayPayloadBudget,
   exportReplayAsMarkdown,
   exportReplayAsText,
   summarizeActionForReplay,

@@ -1582,7 +1582,11 @@ export function LobbyView({
               </p>
             ) : (
               <div className="space-y-2">
-                {activeRooms.map((room) => (
+                {activeRooms.map((room) => {
+                  const isAlreadySeated = room.seats.some(
+                    (s) => !s.isBot && (s.uid === user.uid || s.playerId === user.uid)
+                  );
+                  return (
                   <div
                     key={room.id}
                     className="p-3 border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3"
@@ -1643,7 +1647,21 @@ export function LobbyView({
                             borderRadius: 'var(--radius-sm)',
                           }}
                         >
-                          Join
+                          {isAlreadySeated ? 'Rejoin' : 'Join'}
+                        </button>
+                      ) : isAlreadySeated ? (
+                        <button
+                          type="button"
+                          disabled={joiningRoom}
+                          onClick={() => void handleJoinExisting(room.code)}
+                          className="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-3 py-2 sm:py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                          style={{
+                            backgroundColor: 'var(--accent-primary)',
+                            color: '#ffffff',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          Rejoin
                         </button>
                       ) : (
                         <span
@@ -1658,25 +1676,28 @@ export function LobbyView({
                           In Progress
                         </span>
                       )}
-                      <button
-                        type="button"
-                        disabled={joiningRoom}
-                        onClick={() => void handleSpectateExisting(room.id)}
-                        className="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-2.5 py-2 sm:py-1.5 text-xs font-medium border inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 shrink-0 hover:brightness-110"
-                        style={{
-                          backgroundColor: 'var(--bg-canvas)',
-                          borderColor: 'var(--border-strong)',
-                          color: 'var(--text-primary)',
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                        title={`Watch ${room.name} in read-only Spectator Mode`}
-                      >
-                        <Eye className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
-                        Watch (Spectate)
-                      </button>
+                      {!isAlreadySeated && (
+                        <button
+                          type="button"
+                          disabled={joiningRoom}
+                          onClick={() => void handleSpectateExisting(room.id)}
+                          className="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-2.5 py-2 sm:py-1.5 text-xs font-medium border inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 shrink-0 hover:brightness-110"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                          title={`Watch ${room.name} in read-only Spectator Mode`}
+                        >
+                          <Eye className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
+                          Watch (Spectate)
+                        </button>
+                      )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

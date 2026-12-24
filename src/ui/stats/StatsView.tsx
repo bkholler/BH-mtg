@@ -15,7 +15,7 @@ import {
   Trophy,
   Users,
 } from 'lucide-react';
-import type { MatchReplay, PodStatsSummary } from '@/types';
+import type { MatchReplay, PodStatsSummary, UserProfile } from '@/types';
 import {
   buildReplayFilename,
   exportReplayAsMarkdown,
@@ -53,10 +53,16 @@ function formatEliminationReason(reason?: string): string {
   return labels[reason] ?? reason;
 }
 
-export function StatsView() {
+export interface StatsViewProps {
+  user?: UserProfile;
+  mode?: 'firebase' | 'local-dev';
+}
+
+export function StatsView({ user, mode = 'local-dev' }: StatsViewProps = {}) {
   const [stats, setStats] = useState<PodStatsSummary | null>(null);
   const [replays, setReplays] = useState<MatchReplay[]>([]);
   const [activeReplay, setActiveReplay] = useState<MatchReplay | null>(null);
+  const [replayActionError, setReplayActionError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [cardTab, setCardTab] = useState<'included' | 'cast'>('included');
@@ -65,6 +71,7 @@ export function StatsView() {
   const loadStats = async () => {
     setLoading(true);
     setError(null);
+    setReplayActionError(null);
     try {
       const [data, savedReplays] = await Promise.all([
         statsService.getPodStats(),
@@ -80,10 +87,17 @@ export function StatsView() {
   };
 
   const handleDeleteReplay = async (replayId: string) => {
-    await replayService.deleteReplay(replayId);
-    setReplays((prev) => prev.filter((r) => r.id !== replayId));
-    if (activeReplay?.id === replayId) {
-      setActiveReplay(null);
+    setReplayActionError(null);
+    try {
+      await replayService.deleteReplay(replayId);
+      setReplays((prev) => prev.filter((r) => r.id !== replayId));
+      if (activeReplay?.id === replayId) {
+        setActiveReplay(null);
+      }
+    } catch (err) {
+      setReplayActionError(
+        err instanceof Error ? err.message : 'Could not delete replay. Only the creator can delete it.'
+      );
     }
   };
 
@@ -785,13 +799,31 @@ export function StatsView() {
           </span>
         </div>
 
+        {replayActionError && (
+          <div
+            role="alert"
+            className="mx-3.5 sm:mx-4 mt-3 px-3 py-2 border text-xs"
+            style={{
+              backgroundColor: 'rgba(248, 113, 113, 0.08)',
+              borderColor: 'var(--status-damage)',
+              color: 'var(--status-damage)',
+              borderRadius: 'var(--radius-sm)',
+            }}
+          >
+            {replayActionError}
+          </div>
+        )}
+
         {replays.length === 0 ? (
           <p className="p-6 text-xs text-center" style={{ color: 'var(--text-muted)' }}>
             No saved replays yet. Click &ldquo;Save Replay&rdquo; on the post-game victory screen to archive a match.
           </p>
         ) : (
           <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-            {replays.map((replay) => (
+            {replays.map((replay) => {
+              const canDelete =
+                mode === 'local-dev' || !user || replay.savedByUid === user.uid;
+              return (
               <div
                 key={replay.id}
                 className="px-3.5 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-3"
@@ -850,24 +882,27 @@ export function StatsView() {
                     <Download className="w-3.5 h-3.5" />
                     .md
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteReplay(replay.id)}
-                    aria-label={`Delete replay ${replay.title}`}
-                    className="p-1.5 border cursor-pointer hover:brightness-110"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--status-damage)',
-                      borderRadius: 'var(--radius-sm)',
-                    }}
-                    title="Delete saved replay"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {canDelete && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteReplay(replay.id)}
+                      aria-label={`Delete replay ${replay.title}`}
+                      className="p-1.5 border cursor-pointer hover:brightness-110"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--status-damage)',
+                        borderRadius: 'var(--radius-sm)',
+                      }}
+                      title="Delete saved replay"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>

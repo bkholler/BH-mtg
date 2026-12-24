@@ -33,7 +33,6 @@ import {
   exportReplayAsMarkdown,
   exportReplayAsText,
   replayService,
-  summarizeActionForReplay,
 } from '@/services';
 import { ReplayViewerModal } from '@/ui/replay/ReplayViewerModal';
 import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
@@ -48,7 +47,6 @@ import type {
   PuzzleDefinition,
   PuzzleOutcome,
   QuickTablePingId,
-  ReplayActionRecord,
   ReplayTurnCheckpoint,
   RoomSeat,
   RoomTablePing,
@@ -169,46 +167,52 @@ export function GameTableView({
 
   // Saved Match Replay & Turn Checkpoints tracking
   const turnCheckpointsRef = useRef<Map<number, ReplayTurnCheckpoint>>(new Map());
-  const actionHistoryRef = useRef<ReplayActionRecord[]>([]);
   const replayGameIdRef = useRef<string>(gameState.gameId);
+  const prevActionSequenceRef = useRef<number>(gameState.actionSequence);
   const [savedReplay, setSavedReplay] = useState<MatchReplay | null>(null);
-  const [replayModalOpen, setReplayModalOpen] = useState(false);
+  const [viewerReplay, setViewerReplay] = useState<MatchReplay | null>(null);
 
   useEffect(() => {
     if (replayGameIdRef.current !== gameState.gameId) {
       replayGameIdRef.current = gameState.gameId;
+      prevActionSequenceRef.current = gameState.actionSequence;
       turnCheckpointsRef.current = new Map();
-      actionHistoryRef.current = [];
       setSavedReplay(null);
-      setReplayModalOpen(false);
+      setViewerReplay(null);
+    } else if (gameState.actionSequence < prevActionSequenceRef.current) {
+      // Undo rollback or Sandbox Reset: discard stale future checkpoints & invalidated saved replay
+      setSavedReplay(null);
+      setViewerReplay(null);
+      if (gameState.actionSequence <= 1) {
+        turnCheckpointsRef.current = new Map();
+      } else {
+        for (const turnKey of Array.from(turnCheckpointsRef.current.keys())) {
+          if (turnKey >= gameState.turnNumber) {
+            turnCheckpointsRef.current.delete(turnKey);
+          }
+        }
+      }
     }
-    const turn = Math.max(1, gameState.turnNumber);
+    prevActionSequenceRef.current = gameState.actionSequence;
+
+    // Never record ghost Turn 0 / mulligan checkpoints before Turn 1 actually starts
+    if (gameState.status === 'mulligan' || gameState.turnNumber < 1) {
+      return;
+    }
+
+    const turn = gameState.turnNumber;
     if (!turnCheckpointsRef.current.has(turn) || gameState.status === 'finished') {
       turnCheckpointsRef.current.set(turn, captureTurnCheckpoint(gameState));
     }
   }, [gameState]);
 
-  // Strict read-only action guard for spectators + action history recording for replays
+  // Strict read-only action guard for spectators
   const safeDispatchAction = useCallback(
     (action: GameAction) => {
       if (isSpectator) return;
-      const actor = gameState.players.find((p) => p.id === action.playerId);
-      actionHistoryRef.current = [
-        ...actionHistoryRef.current.slice(-1499),
-        {
-          sequence: gameState.actionSequence + 1,
-          turn: gameState.turnNumber,
-          step: gameState.step,
-          timestamp: new Date().toISOString(),
-          playerId: action.playerId,
-          playerName: actor?.name ?? 'Player',
-          actionType: action.type,
-          summary: summarizeActionForReplay(gameState, action),
-        },
-      ];
       onDispatchAction(action);
     },
-    [isSpectator, gameState, onDispatchAction],
+    [isSpectator, onDispatchAction],
   );
 
   // Quick Table Pings (Arena-style throttled emotes synced via room.recentPings + local fallback)
@@ -216,6 +220,15 @@ export function GameTableView({
   const [pingCooldownActive, setPingCooldownActive] = useState(false);
   const [pingTick, setPingTick] = useState(0);
   const lastPingSentAtRef = useRef<number>(0);
+  const pingCooldownTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pingCooldownTimerRef.current !== null) {
+        window.clearTimeout(pingCooldownTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleSendQuickPing = useCallback(
     (pingId: QuickTablePingId, message: string) => {
@@ -224,7 +237,13 @@ export function GameTableView({
       if (now - lastPingSentAtRef.current < TABLE_PING_THROTTLE_MS) return;
       lastPingSentAtRef.current = now;
       setPingCooldownActive(true);
-      window.setTimeout(() => setPingCooldownActive(false), TABLE_PING_THROTTLE_MS);
+      if (pingCooldownTimerRef.current !== null) {
+        window.clearTimeout(pingCooldownTimerRef.current);
+      }
+      pingCooldownTimerRef.current = window.setTimeout(() => {
+        pingCooldownTimerRef.current = null;
+        setPingCooldownActive(false);
+      }, TABLE_PING_THROTTLE_MS);
 
       const sender = gameState.players.find((p) => p.id === myPlayerId);
       const localPing: RoomTablePing = {
@@ -249,7 +268,7 @@ export function GameTableView({
     const map: Record<string, RoomTablePing> = {};
     for (const ping of combined) {
       const ts = Date.parse(ping.createdAt);
-      if (Number.isNaN(ts) || now - ts > TABLE_PING_TTL_MS) continue;
+      if (Number.isNaN(ts) || ts > now + 30_000 || now - ts > TABLE_PING_TTL_MS) continue;
       const existing = map[ping.senderPlayerId];
       if (!existing || Date.parse(existing.createdAt) <= ts) {
         map[ping.senderPlayerId] = ping;
@@ -269,13 +288,13 @@ export function GameTableView({
 
   const buildCurrentReplay = useCallback((): MatchReplay => {
     const me = gameState.players.find((p) => p.id === myPlayerId);
+    // actionHistory is derived solely from the already-redacted public gameState.log inside buildMatchReplayFromGame
     return buildMatchReplayFromGame({
       room,
       gameState,
       savedByUid: savedByUid ?? me?.uid ?? myPlayerId,
       savedByName: savedByName ?? me?.name,
       turnCheckpoints: Array.from(turnCheckpointsRef.current.values()),
-      actionHistory: actionHistoryRef.current,
     });
   }, [gameState, myPlayerId, room, savedByName, savedByUid]);
 
@@ -716,7 +735,7 @@ export function GameTableView({
         const lower = e.key.toLowerCase();
         if (lower === 'd') {
           e.preventDefault();
-          onDispatchAction({
+          safeDispatchAction({
             type: 'MANUAL_DRAW',
             playerId: myPlayerId,
             targetPlayerId: myPlayerId,
@@ -726,7 +745,7 @@ export function GameTableView({
         }
         if (lower === 's') {
           e.preventDefault();
-          onDispatchAction({
+          safeDispatchAction({
             type: 'MANUAL_SHUFFLE_LIBRARY',
             playerId: myPlayerId,
             targetPlayerId: myPlayerId,
@@ -735,7 +754,7 @@ export function GameTableView({
         }
         if (lower === 'u') {
           e.preventDefault();
-          onDispatchAction({
+          safeDispatchAction({
             type: 'UNTAP_ALL',
             playerId: myPlayerId,
             targetPlayerId: myPlayerId,
@@ -744,7 +763,7 @@ export function GameTableView({
         }
         if (lower === 'i') {
           e.preventDefault();
-          onDispatchAction({
+          safeDispatchAction({
             type: 'MANUAL_ROLL_DIE',
             playerId: myPlayerId,
             sides: 20,
@@ -754,7 +773,7 @@ export function GameTableView({
         }
         if (lower === 'f') {
           e.preventDefault();
-          onDispatchAction({
+          safeDispatchAction({
             type: 'MANUAL_FLIP_COIN',
             playerId: myPlayerId,
             count: 1,
@@ -769,7 +788,7 @@ export function GameTableView({
         }
         if (lower === 'm') {
           e.preventDefault();
-          onDispatchAction({
+          safeDispatchAction({
             type: 'MANUAL_PEEK_LIBRARY',
             playerId: myPlayerId,
             targetPlayerId: myPlayerId,
@@ -781,7 +800,7 @@ export function GameTableView({
         }
         if (e.key === 'Enter') {
           e.preventDefault();
-          onDispatchAction({
+          safeDispatchAction({
             type: 'MANUAL_PASS_TURN',
             playerId: myPlayerId,
             untapActiveBoard: true,
@@ -809,7 +828,7 @@ export function GameTableView({
               ? { defendingPlaneswalkerId: target.defendingPlaneswalkerId }
               : {}),
           }));
-          onDispatchAction({ type: 'DECLARE_ATTACKERS', playerId: myPlayerId, attackers });
+          safeDispatchAction({ type: 'DECLARE_ATTACKERS', playerId: myPlayerId, attackers });
           setDraftAttackers({});
           setDefenderExplicitlyChosen(false);
           setBulkAttackAllActive(false);
@@ -821,12 +840,12 @@ export function GameTableView({
               blockingAttackerId,
             }),
           );
-          onDispatchAction({ type: 'DECLARE_BLOCKERS', playerId: myPlayerId, blockers });
+          safeDispatchAction({ type: 'DECLARE_BLOCKERS', playerId: myPlayerId, blockers });
           setDraftBlockers({});
           setSelectedBlockerId(null);
         } else if (legalActions.canPassPriority) {
           e.preventDefault();
-          onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
+          safeDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
         }
       }
     };
@@ -850,8 +869,8 @@ export function GameTableView({
     libraryContextMenu,
     mobileSidebarTab,
     myPlayerId,
-    onDispatchAction,
     pendingCast,
+    safeDispatchAction,
     selectedBlockerId,
     tutorial.isOpen,
     zoneViewer,
@@ -859,9 +878,10 @@ export function GameTableView({
 
   const initiateCastSpell = useCallback(
     (instance: CardInstance, fromZone: 'hand' | 'command') => {
+      if (isSpectator) return;
       const { targetSpec, needsX } = inspectCastRequirements(instance.card);
       if (!targetSpec && !needsX) {
-        onDispatchAction({
+        safeDispatchAction({
           type: 'CAST_SPELL',
           playerId: myPlayerId,
           instanceId: instance.instanceId,
@@ -892,7 +912,7 @@ export function GameTableView({
         setMobileSidebarTab('stack');
       }
     },
-    [gameState.players, gameState.zones.graveyards, myPlayerId, onDispatchAction],
+    [gameState.players, gameState.zones.graveyards, isSpectator, myPlayerId, safeDispatchAction],
   );
 
   const explainUnplayableCard = useCallback(
@@ -942,16 +962,17 @@ export function GameTableView({
   const handleClickHandCard = useCallback(
     (instance: CardInstance) => {
       setPinnedCardId(instance.instanceId);
+      if (isSpectator) return;
       if (isFullManual) {
         setClickNotice(null);
         if (isPureLandCard(instance.card)) {
-          onDispatchAction({
+          safeDispatchAction({
             type: 'PLAY_LAND',
             playerId: myPlayerId,
             instanceId: instance.instanceId,
           });
         } else {
-          onDispatchAction({
+          safeDispatchAction({
             type: 'CAST_SPELL',
             playerId: myPlayerId,
             instanceId: instance.instanceId,
@@ -962,7 +983,7 @@ export function GameTableView({
       }
       if (playableLandSet.has(instance.instanceId)) {
         setClickNotice(null);
-        onDispatchAction({
+        safeDispatchAction({
           type: 'PLAY_LAND',
           playerId: myPlayerId,
           instanceId: instance.instanceId,
@@ -976,15 +997,16 @@ export function GameTableView({
       }
       setClickNotice(explainUnplayableCard(instance));
     },
-    [castableSpellSet, explainUnplayableCard, initiateCastSpell, isFullManual, myPlayerId, onDispatchAction, playableLandSet],
+    [castableSpellSet, explainUnplayableCard, initiateCastSpell, isFullManual, isSpectator, myPlayerId, playableLandSet, safeDispatchAction],
   );
 
   const handleClickCastCommander = useCallback(
     (instance: CardInstance) => {
       setPinnedCardId(instance.instanceId);
+      if (isSpectator) return;
       if (isFullManual) {
         setClickNotice(null);
-        onDispatchAction({
+        safeDispatchAction({
           type: 'CAST_SPELL',
           playerId: myPlayerId,
           instanceId: instance.instanceId,
@@ -999,12 +1021,13 @@ export function GameTableView({
       }
       setClickNotice(explainUnplayableCard(instance));
     },
-    [castableSpellSet, explainUnplayableCard, initiateCastSpell, isFullManual, myPlayerId, onDispatchAction],
+    [castableSpellSet, explainUnplayableCard, initiateCastSpell, isFullManual, isSpectator, myPlayerId, safeDispatchAction],
   );
 
   // Drag-and-drop cast/play handler from Hand or Command Zone onto the Battlefield (or directly onto a target!)
   const handleDropCardToCast = useCallback(
     (payload: CardDragPayload, directTarget?: TargetRef) => {
+      if (isSpectator) return;
       const inst = gameState.cards[payload.instanceId];
       if (!inst) return;
       setPinnedCardId(inst.instanceId);
@@ -1012,7 +1035,7 @@ export function GameTableView({
       if (isFullManual) {
         setClickNotice(null);
         if (!isCardPermanentFace(inst.card, inst.activeFaceIndex)) {
-          onDispatchAction({
+          safeDispatchAction({
             type: 'CAST_SPELL',
             playerId: myPlayerId,
             instanceId: inst.instanceId,
@@ -1020,7 +1043,7 @@ export function GameTableView({
             targets: directTarget ? [directTarget] : undefined,
           });
         } else {
-          onDispatchAction({
+          safeDispatchAction({
             type: 'MANUAL_MOVE_CARD',
             playerId: myPlayerId,
             instanceId: inst.instanceId,
@@ -1033,7 +1056,7 @@ export function GameTableView({
 
       if (payload.source === 'hand' && playableLandSet.has(inst.instanceId)) {
         setClickNotice(null);
-        onDispatchAction({
+        safeDispatchAction({
           type: 'PLAY_LAND',
           playerId: myPlayerId,
           instanceId: inst.instanceId,
@@ -1051,7 +1074,7 @@ export function GameTableView({
               Boolean(gameState.cards[directTarget.instanceId]) &&
               matchesBattlefieldTargetSpec(gameState.cards[directTarget.instanceId], targetSpec));
           if (targetValid) {
-            onDispatchAction({
+            safeDispatchAction({
               type: 'CAST_SPELL',
               playerId: myPlayerId,
               instanceId: inst.instanceId,
@@ -1073,9 +1096,10 @@ export function GameTableView({
       gameState.cards,
       initiateCastSpell,
       isFullManual,
+      isSpectator,
       myPlayerId,
-      onDispatchAction,
       playableLandSet,
+      safeDispatchAction,
     ],
   );
 
@@ -1143,9 +1167,9 @@ export function GameTableView({
 
   const applyPendingTarget = useCallback(
     (target: TargetRef) => {
-      if (!pendingCast) return;
+      if (isSpectator || !pendingCast) return;
       if (!pendingCast.needsX) {
-        onDispatchAction({
+        safeDispatchAction({
           type: 'CAST_SPELL',
           playerId: myPlayerId,
           instanceId: pendingCast.instanceId,
@@ -1157,12 +1181,12 @@ export function GameTableView({
         setPendingCast((prev) => (prev ? { ...prev, targets: [target] } : null));
       }
     },
-    [myPlayerId, onDispatchAction, pendingCast],
+    [isSpectator, myPlayerId, pendingCast, safeDispatchAction],
   );
 
   const confirmPendingCast = useCallback(() => {
-    if (!pendingCast) return;
-    onDispatchAction({
+    if (isSpectator || !pendingCast) return;
+    safeDispatchAction({
       type: 'CAST_SPELL',
       playerId: myPlayerId,
       instanceId: pendingCast.instanceId,
@@ -1171,7 +1195,7 @@ export function GameTableView({
       xValue: pendingCast.needsX ? pendingCast.xValue : undefined,
     });
     setPendingCast(null);
-  }, [myPlayerId, onDispatchAction, pendingCast]);
+  }, [isSpectator, myPlayerId, pendingCast, safeDispatchAction]);
 
   const handleSelectAttackTarget = useCallback(
     (target: DraftAttackTarget) => {
@@ -1262,6 +1286,7 @@ export function GameTableView({
   }, [defaultAttackTarget, legalActions.canAttackIds, livingOpponents]);
 
   const handleConfirmAttackers = useCallback(() => {
+    if (isSpectator) return;
     const attackers = Object.entries(draftAttackers).map(([attackerId, target]) => ({
       attackerId,
       defendingPlayerId: target.defendingPlayerId,
@@ -1269,7 +1294,7 @@ export function GameTableView({
         ? { defendingPlaneswalkerId: target.defendingPlaneswalkerId }
         : {}),
     }));
-    onDispatchAction({
+    safeDispatchAction({
       type: 'DECLARE_ATTACKERS',
       playerId: myPlayerId,
       attackers,
@@ -1277,9 +1302,10 @@ export function GameTableView({
     setDraftAttackers({});
     setDefenderExplicitlyChosen(false);
     setBulkAttackAllActive(false);
-  }, [draftAttackers, myPlayerId, onDispatchAction]);
+  }, [draftAttackers, isSpectator, myPlayerId, safeDispatchAction]);
 
   const handleAssignBlockerToAttacker = useCallback((blockerId: string, attackerId: string) => {
+    if (isSpectator) return;
     setDraftBlockers((prev) => {
       if (!attackerId) {
         const next = { ...prev };
@@ -1289,21 +1315,22 @@ export function GameTableView({
       return { ...prev, [blockerId]: attackerId };
     });
     setSelectedBlockerId(null);
-  }, []);
+  }, [isSpectator]);
 
   const handleConfirmBlockers = useCallback(() => {
+    if (isSpectator) return;
     const blockers = Object.entries(draftBlockers).map(([blockerId, blockingAttackerId]) => ({
       blockerId,
       blockingAttackerId,
     }));
-    onDispatchAction({
+    safeDispatchAction({
       type: 'DECLARE_BLOCKERS',
       playerId: myPlayerId,
       blockers,
     });
     setDraftBlockers({});
     setSelectedBlockerId(null);
-  }, [draftBlockers, myPlayerId, onDispatchAction]);
+  }, [draftBlockers, isSpectator, myPlayerId, safeDispatchAction]);
 
   const defaultInspectCardId = useMemo(() => {
     const me = gameState.players.find((p) => p.id === myPlayerId);
@@ -1454,7 +1481,7 @@ export function GameTableView({
           gameState={gameState}
           myPlayerId={myPlayerId}
           tokenDialogTrigger={tokenDialogTrigger}
-          onDispatchAction={onDispatchAction}
+          onDispatchAction={safeDispatchAction}
           onClose={() => setManualToolbarOpen(false)}
         />
       )}
@@ -1996,7 +2023,7 @@ export function GameTableView({
             <button
               type="button"
               onClick={() =>
-                onDispatchAction({
+                safeDispatchAction({
                   type: 'SANDBOX_ADD_MANA',
                   playerId: myPlayerId,
                   targetPlayerId: myPlayerId,
@@ -2138,6 +2165,7 @@ export function GameTableView({
               onLibraryContextMenu={isSpectator ? undefined : handleLibraryContextMenu}
               onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
               onDispatchAction={safeDispatchAction}
+              isSpectator={isSpectator}
               activePingsByPlayer={activePingsByPlayer}
             />
           )}
@@ -2206,6 +2234,7 @@ export function GameTableView({
                   onLibraryContextMenu={isSpectator ? undefined : handleLibraryContextMenu}
                   onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
                   onDispatchAction={safeDispatchAction}
+                  isSpectator={isSpectator}
                   activePingsByPlayer={activePingsByPlayer}
                 />
               ) : (
@@ -2408,6 +2437,7 @@ export function GameTableView({
           }
           onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
           onDispatchAction={safeDispatchAction}
+          isSpectator={isSpectator}
           onClose={() => setFullBoardOpponentId(null)}
         />
       )}
@@ -2424,6 +2454,7 @@ export function GameTableView({
           onInspectPin={setPinnedCardId}
           onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
           onDispatchAction={safeDispatchAction}
+          isSpectator={isSpectator}
           onClose={() => setZoneViewer(null)}
         />
       )}
@@ -2485,19 +2516,20 @@ export function GameTableView({
           room={room}
           gameState={gameState}
           myPlayerId={effectivePlayerId}
+          isSpectator={isSpectator}
           onReviewBoard={() => setDismissedVictoryOverlay(true)}
           onExitGame={onExitGame}
           savedReplay={savedReplay}
-          onSaveReplay={handleSaveReplay}
-          onOpenReplayViewer={() => setReplayModalOpen(true)}
+          onSaveReplay={sandboxMode ? undefined : handleSaveReplay}
+          onOpenReplayViewer={() => setViewerReplay(savedReplay ?? buildCurrentReplay())}
           onExportGameLog={handleExportGameLog}
         />
       )}
 
-      {replayModalOpen && (
+      {viewerReplay && (
         <ReplayViewerModal
-          replay={savedReplay ?? buildCurrentReplay()}
-          onClose={() => setReplayModalOpen(false)}
+          replay={viewerReplay}
+          onClose={() => setViewerReplay(null)}
         />
       )}
 
