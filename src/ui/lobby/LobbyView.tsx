@@ -19,7 +19,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { Deck, GameRoom, GameSettings, RulesMode, UserProfile } from '@/types';
+import type { BotDifficulty, Deck, GameRoom, GameSettings, RulesMode, UserProfile } from '@/types';
 import { DEFAULT_GAME_SETTINGS } from '@/engine';
 import { roomService } from '@/services';
 import { ColorIdentityPips } from '@/ui/shared/ManaPips';
@@ -41,7 +41,68 @@ export interface LobbyViewProps {
   onLeaveRoom: () => Promise<void>;
   onStartRoomGame: (room: GameRoom) => Promise<void>;
   onQuickSoloGoldfish: (deck: Deck, rulesMode?: RulesMode) => Promise<void>;
-  onQuickBotPod: (deck: Deck, rulesMode?: RulesMode) => Promise<void>;
+  onQuickBotPod: (deck: Deck, rulesMode?: RulesMode, botDifficulty?: BotDifficulty) => Promise<void>;
+}
+
+const BOT_DIFFICULTY_OPTIONS: Array<{
+  value: BotDifficulty;
+  label: string;
+  chipLabel: string;
+  description: string;
+}> = [
+  {
+    value: 'casual',
+    label: 'Casual',
+    chipLabel: 'Casual',
+    description: 'Relaxed sorcery-speed bots — forgiving attacks and simple blocking.',
+  },
+  {
+    value: 'standard',
+    label: 'Standard',
+    chipLabel: 'Standard',
+    description: 'Balanced Commander bots — solid ramp, threats, counterspells, and favorable blocks.',
+  },
+  {
+    value: 'competitive',
+    label: 'Competitive',
+    chipLabel: 'Sharp',
+    description: 'Sharp optimal bots — archenemy targeting, lethal/21-cmd math, instant removal, and ability engines.',
+  },
+];
+
+function getBotDifficultyChipMeta(difficulty?: BotDifficulty): {
+  chipLabel: string;
+  fullLabel: string;
+  color: string;
+  bg: string;
+  border: string;
+} {
+  const resolved: BotDifficulty = difficulty ?? 'standard';
+  if (resolved === 'casual') {
+    return {
+      chipLabel: 'Casual',
+      fullLabel: 'Casual',
+      color: 'var(--status-success)',
+      bg: 'rgba(52, 211, 153, 0.12)',
+      border: 'rgba(52, 211, 153, 0.35)',
+    };
+  }
+  if (resolved === 'competitive') {
+    return {
+      chipLabel: 'Sharp',
+      fullLabel: 'Competitive',
+      color: 'var(--status-damage)',
+      bg: 'rgba(248, 113, 113, 0.14)',
+      border: 'rgba(248, 113, 113, 0.42)',
+    };
+  }
+  return {
+    chipLabel: 'Standard',
+    fullLabel: 'Standard',
+    color: 'var(--accent-hover)',
+    bg: 'var(--bg-canvas)',
+    border: 'var(--border-subtle)',
+  };
 }
 
 export function LobbyView({
@@ -60,6 +121,8 @@ export function LobbyView({
   const allAvailableDecks = useMemo(() => [...decks, ...sharedDecks], [decks, sharedDecks]);
   const [quickDeckId, setQuickDeckId] = useState<string>(allAvailableDecks[0]?.id ?? '');
   const [quickRulesMode, setQuickRulesMode] = useState<RulesMode>('auto');
+  const [quickBotDifficulty, setQuickBotDifficulty] = useState<BotDifficulty>('standard');
+  const [quickBotDifficultyTouched, setQuickBotDifficultyTouched] = useState(false);
   const [quickLaunching, setQuickLaunching] = useState<'solo' | 'bots' | null>(null);
 
   // Create room form
@@ -81,6 +144,7 @@ export function LobbyView({
   const [botDeckId, setBotDeckId] = useState<string>(
     allAvailableDecks[1]?.id ?? allAvailableDecks[0]?.id ?? ''
   );
+  const [botDifficulty, setBotDifficulty] = useState<BotDifficulty>('standard');
   const [waitingRoomNotices, setWaitingRoomNotices] = useState<LobbyRoomNotice[]>([]);
   const prevLobbyRoomRef = useRef<{ roomId: string; seats: GameRoom['seats'] } | null>(null);
   const waitingNoticeCounterRef = useRef(0);
@@ -211,7 +275,11 @@ export function LobbyView({
     setLobbyError(null);
     setQuickLaunching('bots');
     try {
-      await onQuickBotPod(selectedQuickDeck, quickRulesMode);
+      if (quickBotDifficultyTouched || quickBotDifficulty !== 'standard') {
+        await onQuickBotPod(selectedQuickDeck, quickRulesMode, quickBotDifficulty);
+      } else {
+        await onQuickBotPod(selectedQuickDeck, quickRulesMode);
+      }
     } catch (err) {
       setLobbyError(err instanceof Error ? err.message : 'Failed to start Bot Pod.');
     } finally {
@@ -304,7 +372,7 @@ export function LobbyView({
         allAvailableDecks.find((d) => d.id === botDeckId) ??
         allAvailableDecks[activeRoom.seats.length % Math.max(1, allAvailableDecks.length)];
       const botNumber = activeRoom.seats.filter((s) => s.isBot).length + 1;
-      await roomService.addBotToRoom(activeRoom.id, `AI Bot ${botNumber}`, chosenDeck);
+      await roomService.addBotToRoom(activeRoom.id, `AI Bot ${botNumber}`, chosenDeck, botDifficulty);
     };
 
     const handleStart = async () => {
@@ -543,6 +611,24 @@ export function LobbyView({
                   >
                     {renderDeckOptions('Bot Deck: ')}
                   </select>
+                  <select
+                    aria-label="Bot difficulty selection"
+                    value={botDifficulty}
+                    onChange={(e) => setBotDifficulty(e.target.value as BotDifficulty)}
+                    className="flex-1 sm:flex-none min-w-0 sm:w-auto px-2.5 sm:px-2 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs border outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    {BOT_DIFFICULTY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        Bot AI: {opt.label}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     onClick={() => void handleAddBot()}
@@ -602,18 +688,36 @@ export function LobbyView({
                               Host
                             </span>
                           )}
-                          {seat.isBot && (
-                            <span
-                              className="text-[10px] px-1.5 py-0.5 border"
-                              style={{
-                                color: 'var(--accent-hover)',
-                                borderColor: 'var(--border-subtle)',
-                                borderRadius: 'var(--radius-sm)',
-                              }}
-                            >
-                              AI Bot
-                            </span>
-                          )}
+                          {seat.isBot && (() => {
+                            const chip = getBotDifficultyChipMeta(seat.botDifficulty);
+                            return (
+                              <>
+                                <span
+                                  className="text-[10px] px-1.5 py-0.5 border"
+                                  style={{
+                                    color: 'var(--accent-hover)',
+                                    borderColor: 'var(--border-subtle)',
+                                    borderRadius: 'var(--radius-sm)',
+                                  }}
+                                >
+                                  AI Bot
+                                </span>
+                                <span
+                                  data-testid={`bot-difficulty-chip-${seat.playerId}`}
+                                  title={`Bot Difficulty: ${chip.fullLabel}`}
+                                  className="text-[10px] px-1.5 py-0.5 font-medium border"
+                                  style={{
+                                    backgroundColor: chip.bg,
+                                    color: chip.color,
+                                    borderColor: chip.border,
+                                    borderRadius: 'var(--radius-sm)',
+                                  }}
+                                >
+                                  {chip.chipLabel}
+                                </span>
+                              </>
+                            );
+                          })()}
                         </div>
                         <div className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
                           {seat.deckName
@@ -991,6 +1095,58 @@ export function LobbyView({
                 ? 'Zero mana/timing/trigger blocks — play and resolve every card effect manually by hand.'
                 : 'Hybrid rules engine with automated triggers, stack, mana, and Tabletop Assist fallback.'}
             </span>
+          </div>
+
+          <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
+            <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Bot Difficulty:
+            </span>
+            <div
+              role="group"
+              aria-label="Quick launch bot difficulty"
+              className="grid grid-cols-3 sm:inline-flex w-full sm:w-auto p-0.5 border"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-strong)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              {BOT_DIFFICULTY_OPTIONS.map((opt) => {
+                const active = quickBotDifficulty === opt.value;
+                const activeBg =
+                  opt.value === 'casual'
+                    ? 'rgba(52, 211, 153, 0.22)'
+                    : opt.value === 'competitive'
+                      ? 'rgba(248, 113, 113, 0.22)'
+                      : 'var(--accent-primary)';
+                const activeColor =
+                  opt.value === 'casual'
+                    ? 'var(--status-success)'
+                    : opt.value === 'competitive'
+                      ? 'var(--status-damage)'
+                      : '#ffffff';
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={active}
+                    title={opt.description}
+                    onClick={() => {
+                      setQuickBotDifficulty(opt.value);
+                      setQuickBotDifficultyTouched(true);
+                    }}
+                    className="inline-flex items-center justify-center gap-1 px-2.5 sm:px-3 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs font-semibold leading-tight cursor-pointer transition-colors"
+                    style={{
+                      backgroundColor: active ? activeBg : 'transparent',
+                      color: active ? activeColor : 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
 

@@ -15,7 +15,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import type { CardData, Deck, ManaPool, RulesMode, UserProfile, ZoneType } from '@/types';
+import type { BotDifficulty, CardData, Deck, ManaPool, RulesMode, UserProfile, ZoneType } from '@/types';
 import { SAMPLE_CARDS_BY_NAME, SAMPLE_DECKS } from '@/data';
 import { getCardAutomationTier } from '@/engine';
 import { scryfallService } from '@/services';
@@ -39,6 +39,7 @@ export interface SandboxLaunchConfig {
   seatCount: 2 | 4;
   seatDecks: Deck[];
   seatIsBot: boolean[];
+  botDifficulty?: BotDifficulty;
   startingLife: number;
   startingMana: Partial<ManaPool>;
   clearOpeningHands: boolean;
@@ -233,6 +234,7 @@ export function SandboxView({
 
   // Custom sandbox configuration state
   const [rulesMode, setRulesMode] = useState<RulesMode>('auto');
+  const [botDifficulty, setBotDifficulty] = useState<BotDifficulty>('standard');
   const [seatCount, setSeatCount] = useState<2 | 4>(2);
   const [seatDeckIds, setSeatDeckIds] = useState<string[]>([
     '__blank__',
@@ -315,6 +317,7 @@ export function SandboxView({
       seatCount: count,
       seatDecks,
       seatIsBot,
+      botDifficulty: botOpponents ? botDifficulty : undefined,
       startingLife: 40,
       startingMana: TEN_EACH_MANA,
       clearOpeningHands: true,
@@ -336,6 +339,7 @@ export function SandboxView({
       seatCount,
       seatDecks,
       seatIsBot,
+      botDifficulty: opponentsAsBots ? botDifficulty : undefined,
       startingLife: Math.max(1, startingLife || 40),
       startingMana: startWithFullMana ? TEN_EACH_MANA : {},
       clearOpeningHands,
@@ -536,6 +540,60 @@ export function SandboxView({
                 : 'Launches with full automated rules engine active to test triggers, combat, and layers.'}
             </span>
           </div>
+
+          <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
+            <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Bot Difficulty:
+            </span>
+            <div
+              role="group"
+              aria-label="Sandbox bot difficulty"
+              className="grid grid-cols-3 sm:inline-flex w-full sm:w-auto p-0.5 border"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-strong)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              {(
+                [
+                  { value: 'casual' as const, label: 'Casual' },
+                  { value: 'standard' as const, label: 'Standard' },
+                  { value: 'competitive' as const, label: 'Competitive' },
+                ] satisfies Array<{ value: BotDifficulty; label: string }>
+              ).map((opt) => {
+                const active = botDifficulty === opt.value;
+                const activeBg =
+                  opt.value === 'casual'
+                    ? 'rgba(52, 211, 153, 0.22)'
+                    : opt.value === 'competitive'
+                      ? 'rgba(248, 113, 113, 0.22)'
+                      : 'var(--accent-primary)';
+                const activeColor =
+                  opt.value === 'casual'
+                    ? 'var(--status-success)'
+                    : opt.value === 'competitive'
+                      ? 'var(--status-damage)'
+                      : '#ffffff';
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setBotDifficulty(opt.value)}
+                    className="inline-flex items-center justify-center px-2.5 sm:px-3 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs font-semibold leading-tight cursor-pointer transition-colors"
+                    style={{
+                      backgroundColor: active ? activeBg : 'transparent',
+                      color: active ? activeColor : 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       </section>
 
@@ -705,6 +763,27 @@ export function SandboxView({
                 onChange={(e) => setOpponentsAsBots(e.target.checked)}
               />
             </label>
+            {opponentsAsBots && (
+              <label className="flex items-center justify-between gap-2 text-xs min-h-[36px] sm:min-h-0">
+                <span style={{ color: 'var(--text-secondary)' }}>AI Difficulty</span>
+                <select
+                  aria-label="Custom sandbox bot difficulty"
+                  value={botDifficulty}
+                  onChange={(e) => setBotDifficulty(e.target.value as BotDifficulty)}
+                  className="px-2 py-1 text-xs border outline-none"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--text-primary)',
+                    borderRadius: 'var(--radius-sm)',
+                  }}
+                >
+                  <option value="casual">Casual</option>
+                  <option value="standard">Standard</option>
+                  <option value="competitive">Competitive</option>
+                </select>
+              </label>
+            )}
           </div>
 
           <div

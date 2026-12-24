@@ -1,15 +1,29 @@
-import type { CardData, CardInstance, CompiledCardEffect, GameAction, GameState, PlayerState, TargetRef } from '@/types';
+import type {
+  BotDifficulty,
+  CardData,
+  CardInstance,
+  CompiledCardEffect,
+  GameAction,
+  GameState,
+  ManaPool,
+  PlayerState,
+  StackItem,
+  TargetRef,
+} from '@/types';
 import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasActiveLayerEffects,
   hasKeyword,
+  isActiveCreature,
   isArtifact,
   isAura,
   isCreature,
+  isEnchantment,
   isEquipment,
   isInstant,
   isLand,
+  isPlaneswalker,
   isSorcery,
 } from './cardUtils';
 import {
@@ -24,6 +38,12 @@ import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './l
 import { computeAutoTapPlan, getManaSourceInfo, getTotalMana, parseManaCost } from './mana';
 import { getGoadConstraints, getSelectedModeClauses, parseModalChoices } from './mechanics';
 import {
+  canActivateLoyaltyAbility,
+  getCurrentLoyalty,
+  parseLoyaltyAbilities,
+  type LoyaltyAbility,
+} from './planeswalkers';
+import {
   applyAction,
   computeEffectiveSpellCost,
   getLegalActions,
@@ -31,8 +51,21 @@ import {
   getLegalTargetsForCardSpell,
   getLegalTargetsForKind,
 } from './reducer';
-import { applyLifeChangeReplacements } from './replacements';
-import { canTargetPermanent } from './sba';
+import { applyLifeChangeReplacements, isPhasedOut } from './replacements';
+import { canTargetPermanent, hasInternalTag } from './sba';
+
+function getDifficulty(bot: PlayerState): BotDifficulty {
+  return bot.botDifficulty ?? 'standard';
+}
+
+function getNextLivingPlayerId(state: GameState, fromIndex: number): string | null {
+  const n = state.players.length;
+  for (let offset = 1; offset <= n; offset++) {
+    const p = state.players[(fromIndex + offset) % n];
+    if (p && !p.eliminated) return p.id;
+  }
+  return null;
+}
 
 function scoreCreatureThreat(
   state: GameState,
@@ -50,7 +83,95 @@ function scoreCreatureThreat(
   if (hasKeyword(kws, 'deathtouch')) score += 2;
   if (hasKeyword(kws, 'lifelink')) score += 1.5;
   if (hasKeyword(kws, 'double strike')) score += 3;
+  if (hasKeyword(kws, 'first strike')) score += 1.5;
+  if (hasKeyword(kws, 'infect')) score += 4;
+  if (hasKeyword(kws, 'indestructible')) score += 2.5;
   return score;
+}
+
+/**
+ * Table Archenemy threat score for an opponent:
+ * `(boardPower * 2 + nonlandPermanents * 1.5 + handSize + (commanderOnBoard ? 5 : 0) + life * 0.25)`
+ */
+function scoreOpponentThreat(
+  state: GameState,
+  opp: PlayerState,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): number {
+  let boardPower = 0;
+  let nonlandPermanents = 0;
+  let commanderOnBoard = false;
+
+  for (const id of state.zones.battlefield) {
+    const c = state.cards[id];
+    if (!c || c.controllerId !== opp.id || isPhasedOut(c)) continue;
+    if (!isLand(c.card)) {
+      nonlandPermanents += 1;
+    }
+    if (c.isCommander || opp.commanders.includes(id)) {
+      commanderOnBoard = true;
+    }
+    if (isActiveCreature(c, state.turnNumber)) {
+      const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+      boardPower += Math.max(0, pt?.power ?? 0);
+    }
+  }
+
+  const handSize = state.zones.hands[opp.id]?.length ?? 0;
+  return (
+    boardPower * 2 +
+    nonlandPermanents * 1.5 +
+    handSize +
+    (commanderOnBoard ? 5 : 0) +
+    opp.life * 0.25
+  );
+}
+
+function getArchenemyPlayerId(
+  state: GameState,
+  botId: string,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): string | null {
+  const opponents = state.players.filter((p) => p.id !== botId && !p.eliminated);
+  if (opponents.length === 0) return null;
+  const sorted = [...opponents].sort((a, b) => {
+    const diff = scoreOpponentThreat(state, b, boardLayerMap) - scoreOpponentThreat(state, a, boardLayerMap);
+    if (diff !== 0) return diff;
+    return a.seatIndex - b.seatIndex;
+  });
+  return sorted[0].id;
+}
+
+function getCreaturePoisonOnHit(
+  state: GameState,
+  instanceId: string,
+  kws: string[],
+  power: number,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): number {
+  if (power <= 0) return 0;
+  const strikes = hasKeyword(kws, 'double strike') ? 2 : 1;
+  let poison = 0;
+  if (hasKeyword(kws, 'infect')) {
+    poison += power * strikes;
+  }
+  for (const kw of kws) {
+    const m = kw.match(/^toxic\s+(\d+)$/i);
+    if (m) {
+      poison += parseInt(m[1], 10) * strikes;
+    }
+  }
+  const inst = state.cards[instanceId];
+  if (inst && !boardLayerMap?.[instanceId]?.abilitiesRemoved) {
+    const oracle = inst.card.oracleText ?? '';
+    if (poison === 0) {
+      const toxicMatch = oracle.match(/\btoxic\s+(\d+)\b/i);
+      if (toxicMatch) {
+        poison += parseInt(toxicMatch[1], 10) * strikes;
+      }
+    }
+  }
+  return poison;
 }
 
 function isHostileAuraCard(card: CardData): boolean {
@@ -84,7 +205,7 @@ function isPositiveTargetSpell(card: CardData, compiledEffects: CompiledCardEffe
     return !isHostileAuraCard(card);
   }
   const oracle = (card.oracleText ?? '').toLowerCase();
-  if (/\b(?:destroy|exile|deals?\s+(?:\d+|x)\s+damage|-\d+\/-\d+|fight|bite|goad|tap target)\b/.test(oracle)) {
+  if (/\b(?:destroy|exile|deals?\s+(?:\d+|x)\s+damage|-\d+\/-\d+|fight|bite|goad|tap target|return target .+ to its owner's hand)\b/.test(oracle)) {
     return false;
   }
   return compiledEffects.some((e) =>
@@ -108,15 +229,21 @@ function isRampCard(card: CardInstance): boolean {
   if (
     lower === 'sol ring' ||
     lower === 'arcane signet' ||
+    lower === 'mana vault' ||
+    lower === 'mana crypt' ||
     lower === 'cultivate' ||
     lower === "kodama's reach" ||
     lower === 'rampant growth' ||
     lower === 'farseek' ||
+    lower === 'nature\'s lore' ||
+    lower === 'three visits' ||
     lower === 'mind stone' ||
     lower === 'fellwar stone' ||
     lower === 'chromatic lantern' ||
     lower === 'llanowar elves' ||
     lower === 'birds of paradise' ||
+    lower === 'elvish mystic' ||
+    lower === 'fyndhorn elves' ||
     lower === 'sakura-tribe elder' ||
     lower.includes('signet') ||
     lower.includes('talisman')
@@ -128,6 +255,70 @@ function isRampCard(card: CardInstance): boolean {
     (e) =>
       e.timing === 'mana_ability' ||
       e.actions.some((a) => a.type === 'ramp_basic_land' || a.type === 'extra_land_drop')
+  );
+}
+
+function isBoardWipeCard(card: CardData): boolean {
+  const oracle = (card.oracleText ?? '').toLowerCase();
+  const nameLower = card.name.toLowerCase();
+  if (
+    nameLower === 'wrath of god' ||
+    nameLower === 'damnation' ||
+    nameLower === 'blasphemous act' ||
+    nameLower === 'toxic deluge' ||
+    nameLower === 'farewell' ||
+    nameLower === 'day of judgment' ||
+    nameLower === 'austere command' ||
+    nameLower === 'vanquish the horde' ||
+    nameLower === 'supreme verdict' ||
+    nameLower === 'merciless eviction' ||
+    nameLower === 'in garruk\'s wake'
+  ) {
+    return true;
+  }
+  return /\b(?:destroy|exile)\s+all\s+(?:creatures|nonland permanents|permanents)\b|\bdeals?\s+\d+\s+damage\s+to\s+each\s+creature\b/i.test(
+    oracle
+  );
+}
+
+function isDrawEngineCard(card: CardData): boolean {
+  const lower = card.name.toLowerCase();
+  if (
+    lower === 'rhystic study' ||
+    lower === 'mystic remora' ||
+    lower === 'smothering tithe' ||
+    lower === 'sylvan library' ||
+    lower === 'phyrexian arena' ||
+    lower === 'guardian project' ||
+    lower === 'necropotence' ||
+    lower === 'esper sentinel' ||
+    lower === 'the one ring' ||
+    lower === 'beast whisperer' ||
+    lower === 'skullclamp'
+  ) {
+    return true;
+  }
+  const compiled = compileCard(card);
+  return compiled.effects.some(
+    (e) => e.timing === 'triggered' && e.actions.some((a) => a.type === 'draw')
+  );
+}
+
+function isWinconCard(card: CardData): boolean {
+  const lower = card.name.toLowerCase();
+  return (
+    lower === 'craterhoof behemoth' ||
+    lower === 'triumph of the hordes' ||
+    lower === 'torment of hailfire' ||
+    lower === 'exsanguinate' ||
+    lower === 'cyclonic rift' ||
+    lower === 'aetherflux reservoir' ||
+    lower === "thassa's oracle" ||
+    lower === 'tooth and nail' ||
+    lower === 'finale of devastation' ||
+    lower === 'akroma\'s will' ||
+    lower === 'overwhelming stampede' ||
+    lower === 'insurrection'
   );
 }
 
@@ -152,7 +343,11 @@ function isRemovalSpell(card: CardInstance): boolean {
             a.scriptId === 'gain_control_creature' ||
             a.scriptId === 'gain_control_creature_eot' ||
             a.scriptId === 'gain_control_permanent' ||
-            a.scriptId === 'gain_control_nonland_permanent'))
+            a.scriptId === 'gain_control_nonland_permanent' ||
+            a.scriptId.startsWith('v4:destroy') ||
+            a.scriptId.startsWith('v4:exile') ||
+            a.scriptId.startsWith('v4:bounce') ||
+            a.scriptId.startsWith('v4:damage')))
     )
   );
 }
@@ -169,12 +364,188 @@ function isCounterspell(card: CardInstance): boolean {
   );
 }
 
+/**
+ * Inspect whether a removal spell can meaningfully remove `targetInst`
+ * (e.g. don't cast a destroy-only spell at an Indestructible creature, or Lightning Bolt at a 5/5).
+ */
+function canRemovalSpellAffectTarget(
+  state: GameState,
+  card: CardData,
+  compiledEffects: CompiledCardEffect[],
+  targetInst: CardInstance,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  const targetKws = getEffectiveKeywords(state, targetInst.instanceId, boardLayerMap);
+  const isTargetIndestructible = hasKeyword(targetKws, 'indestructible');
+
+  const actions = compiledEffects.flatMap((e) => e.actions);
+  const hasExileOrBounceOrSteal = actions.some(
+    (a) =>
+      a.type === 'exile' ||
+      a.type === 'bounce' ||
+      (a.type === 'scripted_handler' &&
+        (a.scriptId === 'swords_to_plowshares' ||
+          a.scriptId === 'path_to_exile' ||
+          a.scriptId === 'chaos_warp' ||
+          a.scriptId === 'cyclonic_rift' ||
+          a.scriptId === 'control_magic' ||
+          a.scriptId.startsWith('gain_control') ||
+          a.scriptId.startsWith('v4:exile') ||
+          a.scriptId.startsWith('v4:bounce')))
+  );
+  if (hasExileOrBounceOrSteal) return true;
+
+  const hasDestroy = actions.some(
+    (a) =>
+      a.type === 'destroy' ||
+      (a.type === 'scripted_handler' &&
+        (a.scriptId === 'beast_within' ||
+          a.scriptId === 'generous_gift' ||
+          a.scriptId.startsWith('v4:destroy')))
+  );
+  if (hasDestroy) {
+    return !isTargetIndestructible;
+  }
+
+  // Pure damage removal (Lightning Bolt, Abrade, etc.): check if damage kills target creature
+  const damageActions = actions.filter(
+    (a): a is Extract<typeof a, { type: 'deal_damage' }> => a.type === 'deal_damage'
+  );
+  if (damageActions.length > 0 && isCreature(targetInst.card)) {
+    if (isTargetIndestructible) return false;
+    const totalDmg = damageActions.reduce((sum, a) => sum + a.amount, 0);
+    const pt = getEffectivePowerToughness(state, targetInst.instanceId, boardLayerMap);
+    if (pt && totalDmg > 0 && pt.remainingToughness > totalDmg) {
+      return false;
+    }
+  }
+
+  // Oracle fallback for -N/-N removal
+  const minusMatch = (card.oracleText ?? '').match(/gets -(\d+)\/-(\d+)/i);
+  if (minusMatch && isCreature(targetInst.card)) {
+    const tghDrop = parseInt(minusMatch[2], 10);
+    const pt = getEffectivePowerToughness(state, targetInst.instanceId, boardLayerMap);
+    if (pt && tghDrop < pt.remainingToughness) return false;
+  }
+
+  return true;
+}
+
+/** Check direct fixed damage amount a spell can deal to a player (for lethal burn detection). */
+function getDirectPlayerBurnAmount(card: CardData, compiledEffects: CompiledCardEffect[]): number {
+  const reqKind = getRequiredTargetKindForCard(card, compiledEffects);
+  if (reqKind !== 'any' && reqKind !== 'player') return 0;
+  let dmg = 0;
+  for (const eff of compiledEffects) {
+    if (eff.timing !== 'spell_resolution') continue;
+    for (const act of eff.actions) {
+      if (act.type === 'deal_damage' && (act.target === 'any' || act.target === 'player')) {
+        dmg += act.amount;
+      } else if (act.type === 'lose_life' && act.target === 'target_player') {
+        dmg += act.amount;
+      }
+    }
+  }
+  return dmg;
+}
+
+/**
+ * Competitive counterspell evaluator: counters high-CMC (>= 3), commanders, lethal spells,
+ * removal aimed at our high-value permanents, board wipes hurting our board, or game-ending staples.
+ * Avoids wasting counterspells on harmless 1-2 mana cantrips / mana dorks unless lethal.
+ */
+function shouldCompetitiveCounterSpell(
+  state: GameState,
+  bot: PlayerState,
+  item: StackItem,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  if (item.controllerId === bot.id) return false;
+
+  const srcInst = state.cards[item.sourceInstanceId];
+  // 1. Always counter opposing Commanders!
+  if (srcInst?.isCommander) return true;
+
+  const card = item.card;
+  if (!card) return false;
+
+  const compiled = item.compiledEffects ?? compileCard(card).effects;
+
+  // 2. Counter lethal spells targeting us or draining/damaging everyone for lethal
+  for (const eff of compiled) {
+    for (const act of eff.actions) {
+      if (act.type === 'deal_damage' || act.type === 'lose_life') {
+        const amt = act.amount > 0 ? act.amount : (item.xValue ?? 0);
+        const hitsBot =
+          act.target === 'each_opponent' ||
+          act.target === 'each_player' ||
+          item.targets.some((t) => t.type === 'player' && t.playerId === bot.id);
+        if (hitsBot && amt >= bot.life) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // 3. Counter opposing counterspells targeting our spells on the stack
+  const countersOurSpell = item.targets.some(
+    (t) => t.type === 'stack' && state.stack.find((s) => s.id === t.stackItemId)?.controllerId === bot.id
+  );
+  if (countersOurSpell) return true;
+
+  // 4. Counter hostile removal targeting our Commander or high-threat creature/permanent
+  const targetsOurKeyPerm = item.targets.some((t) => {
+    if (t.type !== 'card') return false;
+    const targetCard = state.cards[t.instanceId];
+    if (!targetCard || targetCard.controllerId !== bot.id) return false;
+    return targetCard.isCommander || scoreCreatureThreat(state, t.instanceId, boardLayerMap) >= 10;
+  });
+  if (targetsOurKeyPerm && !isPositiveTargetSpell(card, compiled)) {
+    return true;
+  }
+
+  // 5. Counter board wipes when we have a meaningful board
+  if (isBoardWipeCard(card)) {
+    const ownCreatures = state.zones.battlefield.filter((id) => {
+      const c = state.cards[id];
+      return c && !isPhasedOut(c) && c.controllerId === bot.id && isCreature(c.card);
+    });
+    if (ownCreatures.length >= 2 || ownCreatures.some((id) => state.cards[id]?.isCommander)) {
+      return true;
+    }
+  }
+
+  // 6. Counter high-impact low-CMC wincons / tutors (Demonic Tutor, Vampiric Tutor, Cyclonic Rift, Thassa's Oracle)
+  const nameLower = card.name.toLowerCase();
+  if (
+    isWinconCard(card) ||
+    nameLower === 'demonic tutor' ||
+    nameLower === 'vampiric tutor' ||
+    nameLower === 'underworld breach' ||
+    nameLower === 'ad nauseam'
+  ) {
+    return true;
+  }
+
+  // 7. Counter high-CMC spells (>= 3)
+  if ((card.cmc ?? 0) >= 3) {
+    return true;
+  }
+
+  // Save counterspells from wasting on 1-2 mana cantrips (Opt, Ponder, Brainstorm) or minor plays
+  return false;
+}
+
 function chooseTargetForBotSpell(
   state: GameState,
   botId: string,
   card: CardInstance,
+  difficulty: BotDifficulty,
   boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): TargetRef[] | null {
+  const bot = state.players.find((p) => p.id === botId);
+  if (!bot) return null;
+
   // Cast-time modal spells (Abrade, Warping Wail, Over the Edge, Collective Resistance) defer mode & target
   // selection to `RESOLVE_CHOICE` (`modal` -> `targeting`); verify at least one sensible legal mode exists!
   const modalSpec = parseModalChoices(card.card.oracleText ?? '', card.card.typeLine);
@@ -220,6 +591,29 @@ function chooseTargetForBotSpell(
     reqKind === 'instant_spell' ||
     reqKind === 'sorcery_spell'
   ) {
+    if (difficulty === 'casual') return null;
+
+    if (difficulty === 'competitive') {
+      const archenemyId = getArchenemyPlayerId(state, botId, boardLayerMap);
+      const scoredStack = legalTargets
+        .filter((r): r is { type: 'stack'; stackItemId: string } => r.type === 'stack')
+        .map((ref) => {
+          const item = state.stack.find((s) => s.id === ref.stackItemId);
+          if (!item || !shouldCompetitiveCounterSpell(state, bot, item, boardLayerMap)) {
+            return { ref, score: -1 };
+          }
+          let score = (item.card?.cmc ?? 0) * 4;
+          if (state.cards[item.sourceInstanceId]?.isCommander) score += 30;
+          if (item.controllerId === archenemyId) score += 15;
+          if (item.card && isWinconCard(item.card)) score += 35;
+          if (item.card && isBoardWipeCard(item.card)) score += 20;
+          return { ref, score };
+        })
+        .filter((x) => x.score >= 0)
+        .sort((a, b) => b.score - a.score);
+      return scoredStack.length > 0 ? [scoredStack[0].ref] : null;
+    }
+
     for (const ref of legalTargets) {
       if (ref.type !== 'stack') continue;
       const item = state.stack.find((s) => s.id === ref.stackItemId);
@@ -232,12 +626,25 @@ function chooseTargetForBotSpell(
   }
 
   if (reqKind === 'player') {
+    const burnAmt = getDirectPlayerBurnAmount(card.card, compiled.effects);
     const oppRefs = legalTargets
       .filter((r): r is { type: 'player'; playerId: string } => r.type === 'player' && r.playerId !== botId)
       .sort((a, b) => {
         const pa = state.players.find((p) => p.id === a.playerId);
         const pb = state.players.find((p) => p.id === b.playerId);
-        return (pb?.life ?? 0) - (pa?.life ?? 0);
+        if (!pa || !pb) return 0;
+        if (difficulty === 'competitive') {
+          // Lethal burn takes absolute priority, otherwise target Table Archenemy
+          if (burnAmt > 0) {
+            const aLethal = pa.life <= burnAmt ? 1 : 0;
+            const bLethal = pb.life <= burnAmt ? 1 : 0;
+            if (aLethal !== bLethal) return bLethal - aLethal;
+          }
+          const diff = scoreOpponentThreat(state, pb, boardLayerMap) - scoreOpponentThreat(state, pa, boardLayerMap);
+          if (diff !== 0) return diff;
+          return pa.seatIndex - pb.seatIndex;
+        }
+        return (pb.life ?? 0) - (pa.life ?? 0);
       });
     return oppRefs.length > 0 ? [oppRefs[0]] : null;
   }
@@ -261,14 +668,31 @@ function chooseTargetForBotSpell(
   }
 
   const cardRefs = legalTargets.filter((r): r is { type: 'card'; instanceId: string } => r.type === 'card');
-  const scorePerm = (id: string) => {
+  const archenemyId = difficulty === 'competitive' ? getArchenemyPlayerId(state, botId, boardLayerMap) : null;
+  const oppThreatById = new Map<string, number>();
+  if (difficulty === 'competitive') {
+    for (const p of state.players) {
+      if (p.id !== botId && !p.eliminated) {
+        oppThreatById.set(p.id, scoreOpponentThreat(state, p, boardLayerMap));
+      }
+    }
+  }
+
+  const scorePerm = (id: string, forHostile: boolean) => {
     const c = state.cards[id];
     if (!c) return 0;
-    if (isCreature(c.card)) return scoreCreatureThreat(state, id, boardLayerMap) + 10;
-    return (c.card.cmc ?? 0) * 2 + (isLand(c.card) ? 1 : 5);
+    let base = isCreature(c.card)
+      ? scoreCreatureThreat(state, id, boardLayerMap) + 10
+      : (c.card.cmc ?? 0) * 2 + (isLand(c.card) ? 1 : 5) + (isDrawEngineCard(c.card) ? 10 : 0);
+    if (forHostile && difficulty === 'competitive') {
+      base += (oppThreatById.get(c.controllerId) ?? 0) * 0.35;
+      if (c.controllerId === archenemyId) base += 6;
+      if (c.isCommander) base += 6;
+    }
+    return base;
   };
 
-  // Positive buffs / own-target spells / beneficial Auras (e.g. Rancor, Combat Research, Utopia Sprawl, Snakeskin Veil, Tyvar's Stand)
+  // Positive buffs / own-target spells / beneficial Auras
   if (
     reqKind === 'own_creature' ||
     reqKind === 'own_land' ||
@@ -278,30 +702,125 @@ function chooseTargetForBotSpell(
   ) {
     const ownRefs = cardRefs
       .filter((r) => state.cards[r.instanceId]?.controllerId === botId)
-      .sort((a, b) => scorePerm(b.instanceId) - scorePerm(a.instanceId));
+      .sort((a, b) => scorePerm(b.instanceId, false) - scorePerm(a.instanceId, false));
     return ownRefs.length > 0 ? [ownRefs[0]] : null;
   }
 
+  // Competitive lethal burn to face before targeting a creature!
+  if (difficulty === 'competitive' && reqKind === 'any') {
+    const burnAmt = getDirectPlayerBurnAmount(card.card, compiled.effects);
+    if (burnAmt > 0) {
+      const lethalPlayer = legalTargets
+        .filter((r): r is { type: 'player'; playerId: string } => r.type === 'player' && r.playerId !== botId)
+        .find((r) => {
+          const p = state.players.find((pl) => pl.id === r.playerId);
+          return p && !p.eliminated && p.life <= burnAmt && !applyLifeChangeReplacements(state, p.id, -burnAmt).blocked;
+        });
+      if (lethalPlayer) return [lethalPlayer];
+    }
+  }
+
   // Hostile removal / debuff Auras / Control Magic: target highest-threat OPPONENT permanent
-  const oppRefs = cardRefs
-    .filter((r) => state.cards[r.instanceId]?.controllerId !== botId)
-    .sort((a, b) => scorePerm(b.instanceId) - scorePerm(a.instanceId));
+  let oppRefs = cardRefs.filter((r) => state.cards[r.instanceId]?.controllerId !== botId);
+  if (difficulty === 'competitive' && isRemovalSpell(card)) {
+    oppRefs = oppRefs.filter((r) => {
+      const targetInst = state.cards[r.instanceId];
+      return targetInst && canRemovalSpellAffectTarget(state, card.card, compiled.effects, targetInst, boardLayerMap);
+    });
+  }
+  oppRefs.sort((a, b) => scorePerm(b.instanceId, true) - scorePerm(a.instanceId, true));
   if (oppRefs.length > 0) {
     return [oppRefs[0]];
   }
 
-  // Fallback for `any` damage spell: target opponent with lowest life
+  // Fallback for `any` damage spell: target opponent with lowest life (or archenemy if competitive)
   if (reqKind === 'any') {
     const oppPlayerRefs = legalTargets
       .filter((r): r is { type: 'player'; playerId: string } => r.type === 'player' && r.playerId !== botId)
       .sort((a, b) => {
         const pa = state.players.find((p) => p.id === a.playerId);
         const pb = state.players.find((p) => p.id === b.playerId);
-        return (pa?.life ?? 999) - (pb?.life ?? 999);
+        if (!pa || !pb) return 0;
+        if (difficulty === 'competitive') {
+          return (pa.life ?? 999) - (pb.life ?? 999) || pa.seatIndex - pb.seatIndex;
+        }
+        return (pa.life ?? 999) - (pb.life ?? 999);
       });
     if (oppPlayerRefs.length > 0) return [oppPlayerRefs[0]];
   }
 
+  return null;
+}
+
+function chooseTargetsForAbilityEffects(
+  state: GameState,
+  botId: string,
+  abilityCard: CardData,
+  compiledEffects: CompiledCardEffect[],
+  difficulty: BotDifficulty,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): TargetRef[] | null {
+  const reqKind = getRequiredTargetKind(compiledEffects);
+  if (!reqKind) return [];
+
+  const legalTargets = getLegalTargetsForKind(state, botId, reqKind, boardLayerMap);
+  if (legalTargets.length === 0) return null;
+
+  const positive =
+    reqKind === 'own_creature' ||
+    reqKind === 'own_land' ||
+    reqKind === 'own_permanent' ||
+    reqKind === 'forest' ||
+    isPositiveTargetSpell(abilityCard, compiledEffects);
+
+  if (reqKind === 'player') {
+    const oppRefs = legalTargets
+      .filter((r): r is { type: 'player'; playerId: string } => r.type === 'player' && r.playerId !== botId)
+      .sort((a, b) => {
+        const pa = state.players.find((p) => p.id === a.playerId);
+        const pb = state.players.find((p) => p.id === b.playerId);
+        if (!pa || !pb) return 0;
+        if (difficulty === 'competitive') {
+          return scoreOpponentThreat(state, pb, boardLayerMap) - scoreOpponentThreat(state, pa, boardLayerMap);
+        }
+        return pb.life - pa.life;
+      });
+    // For beneficial "target player draws / looks at top card", target self if oracle is beneficial
+    if (/\b(?:draws?|gains?\s+\d+\s+life|looks?\s+at\s+the\s+top)\b/i.test(abilityCard.oracleText ?? '') && !/\bloses?\b/i.test(abilityCard.oracleText ?? '')) {
+      const selfRef = legalTargets.find((r) => r.type === 'player' && r.playerId === botId);
+      if (selfRef) return [selfRef];
+    }
+    return oppRefs.length > 0 ? [oppRefs[0]] : null;
+  }
+
+  const cardRefs = legalTargets.filter((r): r is { type: 'card'; instanceId: string } => r.type === 'card');
+  if (positive) {
+    const ownRefs = cardRefs
+      .filter((r) => state.cards[r.instanceId]?.controllerId === botId)
+      .sort((a, b) => scoreCreatureThreat(state, b.instanceId, boardLayerMap) - scoreCreatureThreat(state, a.instanceId, boardLayerMap));
+    return ownRefs.length > 0 ? [ownRefs[0]] : null;
+  }
+
+  const archenemyId = difficulty === 'competitive' ? getArchenemyPlayerId(state, botId, boardLayerMap) : null;
+  const oppRefs = cardRefs
+    .filter((r) => state.cards[r.instanceId]?.controllerId !== botId)
+    .sort((a, b) => {
+      const ca = state.cards[a.instanceId];
+      const cb = state.cards[b.instanceId];
+      const sa =
+        (ca && isCreature(ca.card) ? scoreCreatureThreat(state, a.instanceId, boardLayerMap) : (ca?.card.cmc ?? 0) * 2) +
+        (ca?.controllerId === archenemyId ? 8 : 0);
+      const sb =
+        (cb && isCreature(cb.card) ? scoreCreatureThreat(state, b.instanceId, boardLayerMap) : (cb?.card.cmc ?? 0) * 2) +
+        (cb?.controllerId === archenemyId ? 8 : 0);
+      return sb - sa;
+    });
+  if (oppRefs.length > 0) return [oppRefs[0]];
+
+  if (reqKind === 'any') {
+    const oppPlayer = legalTargets.find((r) => r.type === 'player' && r.playerId !== botId);
+    if (oppPlayer) return [oppPlayer];
+  }
   return null;
 }
 
@@ -317,6 +836,8 @@ function canBotPayActivatedEffect(
     const parts = eff.id.split(':');
     if (parts.length >= 3 && parts[1].length > 0) return false;
   }
+  if (eff.id.startsWith('ext_loyalty:')) return false;
+
   if (eff.activationCost?.tap) {
     if (perm.tapped) return false;
     if (
@@ -329,10 +850,25 @@ function canBotPayActivatedEffect(
   }
   if (eff.activationCost?.mana) {
     const actCost = parseManaCost(eff.activationCost.mana);
-    if (computeAutoTapPlan(state, bot.id, actCost, 0, 0, boardLayerMap) === null) return false;
+    const plan = computeAutoTapPlan(state, bot.id, actCost, 0, 0, boardLayerMap);
+    if (plan === null) return false;
+    // CRITICAL: If ability costs BOTH {mana} AND {T} (e.g. Rogue's Passage {4}, {T}),
+    // verify other mana sources can pay the mana cost without tapping `perm` itself!
+    if (eff.activationCost.tap && plan.taps.some((t) => t.instanceId === perm.instanceId)) {
+      const withoutSelfState: GameState = {
+        ...state,
+        cards: {
+          ...state.cards,
+          [perm.instanceId]: { ...perm, tapped: true },
+        },
+      };
+      if (computeAutoTapPlan(withoutSelfState, bot.id, actCost, 0, 0, boardLayerMap) === null) {
+        return false;
+      }
+    }
   }
   if (eff.activationCost?.life && eff.activationCost.life > 0) {
-    if (bot.life < eff.activationCost.life) return false;
+    if (bot.life <= eff.activationCost.life) return false;
     if (applyLifeChangeReplacements(state, bot.id, -eff.activationCost.life).blocked) return false;
   }
   if (
@@ -382,6 +918,1597 @@ function computeMaxAffordableX(
 }
 
 /**
+ * Pure two-phase combat simulator (First Strike + Regular Damage) for evaluating blocks.
+ * Accurately handles First Strike, Double Strike, Deathtouch, Trample, Lifelink, and Indestructible.
+ */
+interface SimulatedBlockOutcome {
+  attackerDies: boolean;
+  dyingBlockerIds: string[];
+  damageToPlayer: number;
+  unblockedDamageToPlayer: number;
+  preventedDamage: number;
+  defenderLifelinkGain: number;
+}
+
+function simulateCombatBlock(
+  state: GameState,
+  attackerId: string,
+  blockerIds: string[],
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): SimulatedBlockOutcome {
+  const atkPt = getEffectivePowerToughness(state, attackerId, boardLayerMap);
+  const atkKws = getEffectiveKeywords(state, attackerId, boardLayerMap);
+  const aPow = Math.max(0, atkPt?.power ?? 0);
+  const aRemTgh = Math.max(0, atkPt?.remainingToughness ?? 0);
+  const aFS = hasKeyword(atkKws, 'first strike');
+  const aDS = hasKeyword(atkKws, 'double strike');
+  const aDT = hasKeyword(atkKws, 'deathtouch');
+  const aTrample = hasKeyword(atkKws, 'trample');
+  const aInd = hasKeyword(atkKws, 'indestructible');
+  const unblockedDamageToPlayer = aPow * (aDS ? 2 : 1);
+
+  if (blockerIds.length === 0) {
+    return {
+      attackerDies: false,
+      dyingBlockerIds: [],
+      damageToPlayer: unblockedDamageToPlayer,
+      unblockedDamageToPlayer,
+      preventedDamage: 0,
+      defenderLifelinkGain: 0,
+    };
+  }
+
+  const blockers = blockerIds.map((id) => {
+    const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+    const kws = getEffectiveKeywords(state, id, boardLayerMap);
+    return {
+      id,
+      power: Math.max(0, pt?.power ?? 0),
+      remTgh: Math.max(0, pt?.remainingToughness ?? 0),
+      fs: hasKeyword(kws, 'first strike'),
+      ds: hasKeyword(kws, 'double strike'),
+      dt: hasKeyword(kws, 'deathtouch'),
+      ll: hasKeyword(kws, 'lifelink'),
+      ind: hasKeyword(kws, 'indestructible'),
+      dmgTaken: 0,
+      dtTaken: false,
+      dead: false,
+    };
+  });
+
+  let atkDmgTaken = 0;
+  let atkDtTaken = false;
+  let atkDead = false;
+  let damageToPlayer = 0;
+  let defenderLifelinkGain = 0;
+
+  const hasFSPhase = aFS || aDS || blockers.some((b) => b.fs || b.ds);
+
+  const runStrikePhase = (isFirstStrikePhase: boolean) => {
+    const atkStrikes = !atkDead && (isFirstStrikePhase ? aFS || aDS : !aFS || aDS);
+    const aliveBlockers = blockers.filter((b) => !b.dead);
+
+    if (atkStrikes && aPow > 0) {
+      let remPow = aPow;
+      if (aliveBlockers.length === 0) {
+        if (aTrample) {
+          damageToPlayer += remPow;
+        }
+      } else {
+        for (let i = 0; i < aliveBlockers.length && remPow > 0; i++) {
+          const b = aliveBlockers[i];
+          const needed = Math.max(0, aDT ? 1 : b.remTgh - b.dmgTaken);
+          const isLast = i === aliveBlockers.length - 1;
+          const assigned = isLast && !aTrample ? remPow : Math.min(remPow, needed);
+          if (assigned > 0) {
+            b.dmgTaken += assigned;
+            if (aDT) b.dtTaken = true;
+            remPow -= assigned;
+          }
+        }
+        if (remPow > 0 && aTrample) {
+          damageToPlayer += remPow;
+        }
+      }
+    }
+
+    if (!atkDead) {
+      for (const b of aliveBlockers) {
+        const bStrikes = isFirstStrikePhase ? b.fs || b.ds : !b.fs || b.ds;
+        if (bStrikes && b.power > 0) {
+          atkDmgTaken += b.power;
+          if (b.dt) atkDtTaken = true;
+          if (b.ll) defenderLifelinkGain += b.power;
+        }
+      }
+    }
+
+    // Apply SBA between First Strike and Regular Damage
+    if (!aInd && (atkDmgTaken >= aRemTgh || atkDtTaken)) {
+      atkDead = true;
+    }
+    for (const b of aliveBlockers) {
+      if (!b.ind && (b.dmgTaken >= b.remTgh || b.dtTaken)) {
+        b.dead = true;
+      }
+    }
+  };
+
+  if (hasFSPhase) {
+    runStrikePhase(true);
+  }
+  runStrikePhase(false);
+
+  return {
+    attackerDies: atkDead,
+    dyingBlockerIds: blockers.filter((b) => b.dead).map((b) => b.id),
+    damageToPlayer,
+    unblockedDamageToPlayer,
+    preventedDamage: Math.max(0, unblockedDamageToPlayer - damageToPlayer),
+    defenderLifelinkGain,
+  };
+}
+
+/**
+ * Compute optimal blocking declarations for all 3 difficulty tiers.
+ */
+function computeBotBlockers(
+  state: GameState,
+  bot: PlayerState,
+  difficulty: BotDifficulty,
+  boardLayerMap: Record<string, ComputedCardCharacteristics> | null
+): Array<{ blockerId: string; blockingAttackerId: string }> {
+  const incoming = state.combat.attackers.filter((a) => a.defendingPlayerId === bot.id);
+  const availableBlockers = getEligibleBlockers(state, bot.id);
+  if (incoming.length === 0 || availableBlockers.length === 0) return [];
+
+  const cmdThreshold = state.settings.commanderDamageThreshold;
+  const poisonThreshold = state.settings.poisonThreshold;
+
+  const atkMeta = incoming.map((atk) => {
+    const inst = state.cards[atk.attackerId];
+    const pt = getEffectivePowerToughness(state, atk.attackerId, boardLayerMap);
+    const kws = getEffectiveKeywords(state, atk.attackerId, boardLayerMap);
+    const power = Math.max(0, pt?.power ?? 0);
+    const unblockedDmg = power * (hasKeyword(kws, 'double strike') ? 2 : 1);
+    const poison = getCreaturePoisonOnHit(state, atk.attackerId, kws, power, boardLayerMap);
+    const isCommander = Boolean(inst?.isCommander);
+    const priorCmdDmg = isCommander ? (bot.commanderDamageTaken[atk.attackerId] ?? 0) : 0;
+    const isCmdLethal = isCommander && priorCmdDmg + unblockedDmg >= cmdThreshold;
+    const isPoisonLethal = poison > 0 && bot.poison + poison >= poisonThreshold;
+    const threat = scoreCreatureThreat(state, atk.attackerId, boardLayerMap);
+    const menace = hasKeyword(kws, 'menace');
+    const trample = hasKeyword(kws, 'trample');
+    return {
+      atk,
+      attackerId: atk.attackerId,
+      power,
+      unblockedDmg,
+      poison,
+      isCommander,
+      priorCmdDmg,
+      isCmdLethal,
+      isPoisonLethal,
+      threat,
+      menace,
+      trample,
+    };
+  });
+
+  const totalIncomingDmg = atkMeta.reduce((sum, a) => sum + a.unblockedDmg, 0);
+  const totalIncomingPoison = atkMeta.reduce((sum, a) => sum + a.poison, 0);
+  const isLethalIncoming =
+    totalIncomingDmg >= bot.life ||
+    atkMeta.some((a) => a.isCmdLethal) ||
+    (totalIncomingPoison > 0 && bot.poison + totalIncomingPoison >= poisonThreshold);
+
+  const blocks: Array<{ blockerId: string; blockingAttackerId: string }> = [];
+  const usedBlockers = new Set<string>();
+
+  // TIER 1: CASUAL — Only blocks to survive or prevent direct lethal; skips complex favorable trades/double-blocks
+  if (difficulty === 'casual') {
+    if (!isLethalIncoming) {
+      return [];
+    }
+    const sorted = [...atkMeta].sort((a, b) => {
+      const aLethal = a.isCmdLethal || a.isPoisonLethal ? 1 : 0;
+      const bLethal = b.isCmdLethal || b.isPoisonLethal ? 1 : 0;
+      return bLethal - aLethal || b.unblockedDmg - a.unblockedDmg;
+    });
+    let remainingDmg = totalIncomingDmg;
+    let remainingPoison = totalIncomingPoison;
+
+    for (const a of sorted) {
+      const stillLethal =
+        remainingDmg >= bot.life ||
+        a.isCmdLethal ||
+        (remainingPoison > 0 && bot.poison + remainingPoison >= poisonThreshold);
+      if (!stillLethal) break;
+
+      const cands = availableBlockers
+        .filter((bid) => !usedBlockers.has(bid) && canCreatureBlockAttacker(state, bid, a.attackerId))
+        .sort((x, y) => scoreCreatureThreat(state, x, boardLayerMap) - scoreCreatureThreat(state, y, boardLayerMap));
+
+      if (a.menace) {
+        if (cands.length >= 2) {
+          const sim = simulateCombatBlock(state, a.attackerId, [cands[0], cands[1]], boardLayerMap);
+          blocks.push(
+            { blockerId: cands[0], blockingAttackerId: a.attackerId },
+            { blockerId: cands[1], blockingAttackerId: a.attackerId }
+          );
+          usedBlockers.add(cands[0]);
+          usedBlockers.add(cands[1]);
+          remainingDmg -= sim.preventedDamage;
+          if (sim.damageToPlayer === 0) remainingPoison -= a.poison;
+        }
+      } else if (cands.length >= 1) {
+        const sim = simulateCombatBlock(state, a.attackerId, [cands[0]], boardLayerMap);
+        blocks.push({ blockerId: cands[0], blockingAttackerId: a.attackerId });
+        usedBlockers.add(cands[0]);
+        remainingDmg -= sim.preventedDamage;
+        if (sim.damageToPlayer === 0) remainingPoison -= a.poison;
+      }
+    }
+    return blocks;
+  }
+
+  // TIER 2: STANDARD — Balanced favorable blocking + Menace double-blocks + chump when lethal
+  if (difficulty === 'standard') {
+    const sorted = [...atkMeta].sort(
+      (a, b) =>
+        (b.isCmdLethal ? 1 : 0) - (a.isCmdLethal ? 1 : 0) ||
+        b.threat - a.threat ||
+        b.unblockedDmg - a.unblockedDmg
+    );
+
+    for (const a of sorted) {
+      const candidates = availableBlockers.filter(
+        (bid) => !usedBlockers.has(bid) && canCreatureBlockAttacker(state, bid, a.attackerId)
+      );
+      if (candidates.length === 0) continue;
+      if (a.menace && candidates.length < 2) continue;
+
+      if (a.menace) {
+        if (isLethalIncoming || a.isCmdLethal || a.power >= 4) {
+          blocks.push(
+            { blockerId: candidates[0], blockingAttackerId: a.attackerId },
+            { blockerId: candidates[1], blockingAttackerId: a.attackerId }
+          );
+          usedBlockers.add(candidates[0]);
+          usedBlockers.add(candidates[1]);
+        }
+        continue;
+      }
+
+      const favorable = candidates.find((bid) => {
+        const sim = simulateCombatBlock(state, a.attackerId, [bid], boardLayerMap);
+        const survives = !sim.dyingBlockerIds.includes(bid);
+        return (
+          survives ||
+          (sim.attackerDies && a.threat >= scoreCreatureThreat(state, bid, boardLayerMap))
+        );
+      });
+
+      const chosenBlocker =
+        favorable ??
+        (isLethalIncoming || a.isCmdLethal || (a.isCommander && a.power >= 5)
+          ? [...candidates].sort(
+              (x, y) => scoreCreatureThreat(state, x, boardLayerMap) - scoreCreatureThreat(state, y, boardLayerMap)
+            )[0]
+          : undefined);
+
+      if (chosenBlocker) {
+        blocks.push({ blockerId: chosenBlocker, blockingAttackerId: a.attackerId });
+        usedBlockers.add(chosenBlocker);
+      }
+    }
+    return blocks;
+  }
+
+  // TIER 3: COMPETITIVE — Sharp combat math: kills/survives/gang-blocks + lethal/cmd/poison prevention
+  const assignedByAttacker = new Map<string, string[]>();
+  for (const a of atkMeta) assignedByAttacker.set(a.attackerId, []);
+
+  const sorted = [...atkMeta].sort((a, b) => {
+    const aUrgent = (a.isCmdLethal ? 2 : 0) + (a.isPoisonLethal ? 2 : 0) + (a.isCommander ? 1 : 0);
+    const bUrgent = (b.isCmdLethal ? 2 : 0) + (b.isPoisonLethal ? 2 : 0) + (b.isCommander ? 1 : 0);
+    if (aUrgent !== bUrgent) return bUrgent - aUrgent;
+    if (b.threat !== a.threat) return b.threat - a.threat;
+    return b.unblockedDmg - a.unblockedDmg;
+  });
+
+  // Pass 1: Value blocks (surviving kills, clean walls, favorable 1-for-1 trades, profitable 2-blocker gang-blocks)
+  for (const a of sorted) {
+    const cands = availableBlockers
+      .filter((bid) => !usedBlockers.has(bid) && canCreatureBlockAttacker(state, bid, a.attackerId))
+      .sort((x, y) => scoreCreatureThreat(state, x, boardLayerMap) - scoreCreatureThreat(state, y, boardLayerMap));
+    if (cands.length === 0) continue;
+
+    if (!a.menace) {
+      // 1a. Best single blocker that kills attacker AND survives (pick cheapest one)
+      const strictWin = cands.find((bid) => {
+        const sim = simulateCombatBlock(state, a.attackerId, [bid], boardLayerMap);
+        return sim.attackerDies && sim.dyingBlockerIds.length === 0;
+      });
+      if (strictWin) {
+        assignedByAttacker.get(a.attackerId)!.push(strictWin);
+        usedBlockers.add(strictWin);
+        continue;
+      }
+
+      // 1b. Blocker that survives without dying and prevents meaningful damage (wall)
+      const cleanWall = cands.find((bid) => {
+        const sim = simulateCombatBlock(state, a.attackerId, [bid], boardLayerMap);
+        return sim.dyingBlockerIds.length === 0 && (sim.preventedDamage >= 2 || sim.defenderLifelinkGain > 0);
+      });
+      if (cleanWall) {
+        assignedByAttacker.get(a.attackerId)!.push(cleanWall);
+        usedBlockers.add(cleanWall);
+        continue;
+      }
+
+      // 1c. Favorable 1-for-1 kill trade (e.g. 1/1 Deathtouch kills 6/6, or kills opposing Commander)
+      let bestTrade: { bid: string; gain: number } | null = null;
+      for (const bid of cands) {
+        const sim = simulateCombatBlock(state, a.attackerId, [bid], boardLayerMap);
+        if (!sim.attackerDies) continue;
+        const blkThreat = scoreCreatureThreat(state, bid, boardLayerMap);
+        const gain = a.threat - blkThreat + (a.isCommander ? 4 : 0);
+        if (gain >= -1 && (!bestTrade || gain > bestTrade.gain)) {
+          bestTrade = { bid, gain };
+        }
+      }
+      if (bestTrade) {
+        assignedByAttacker.get(a.attackerId)!.push(bestTrade.bid);
+        usedBlockers.add(bestTrade.bid);
+        continue;
+      }
+    }
+
+    // 1d. Profitable 2-blocker gang-block (works for BOTH Menace and large non-Menace threats/commanders!)
+    if (cands.length >= 2) {
+      let bestPair: { pair: [string, string]; score: number } | null = null;
+      // Evaluate pairs among up to 8 candidates for bounded deterministic O(1) runtime
+      const pool = cands.slice(0, 8);
+      for (let i = 0; i < pool.length; i++) {
+        for (let j = i + 1; j < pool.length; j++) {
+          const pair: [string, string] = [pool[i], pool[j]];
+          const sim = simulateCombatBlock(state, a.attackerId, pair, boardLayerMap);
+          if (!sim.attackerDies) continue;
+          const lostThreat = sim.dyingBlockerIds.reduce(
+            (sum, id) => sum + scoreCreatureThreat(state, id, boardLayerMap),
+            0
+          );
+          const profit = a.threat + (a.isCommander ? 5 : 0) - lostThreat;
+          if (profit > 0 && (!bestPair || profit > bestPair.score)) {
+            bestPair = { pair, score: profit };
+          }
+        }
+      }
+      if (bestPair) {
+        assignedByAttacker.get(a.attackerId)!.push(bestPair.pair[0], bestPair.pair[1]);
+        usedBlockers.add(bestPair.pair[0]);
+        usedBlockers.add(bestPair.pair[1]);
+      }
+    }
+  }
+
+  // Pass 2: Lethal-Prevention Pass (life, 21 commander damage, 10 poison, and Trample overflow!)
+  const computeProjectedLethality = () => {
+    let lifeDmg = 0;
+    let poisonDmg = 0;
+    let defenderLifelink = 0;
+    const lethalCmdIds = new Set<string>();
+
+    for (const a of atkMeta) {
+      const assigned = assignedByAttacker.get(a.attackerId) ?? [];
+      const sim = simulateCombatBlock(state, a.attackerId, assigned, boardLayerMap);
+      lifeDmg += sim.damageToPlayer;
+      defenderLifelink += sim.defenderLifelinkGain;
+      if (a.isCommander && a.priorCmdDmg + sim.damageToPlayer >= cmdThreshold) {
+        lethalCmdIds.add(a.attackerId);
+      }
+      if (a.poison > 0 && sim.damageToPlayer > 0) {
+        // Poison deals full on hit if unblocked or tramples through
+        poisonDmg += a.poison;
+      }
+    }
+    const diesToLife = lifeDmg >= bot.life + defenderLifelink;
+    const diesToPoison = poisonDmg > 0 && bot.poison + poisonDmg >= poisonThreshold;
+    return {
+      lifeDmg,
+      defenderLifelink,
+      lethalCmdIds,
+      diesToLife,
+      diesToPoison,
+      isLethal: diesToLife || lethalCmdIds.size > 0 || diesToPoison,
+    };
+  };
+
+  for (let iter = 0; iter < availableBlockers.length; iter++) {
+    const proj = computeProjectedLethality();
+    if (!proj.isLethal) break;
+
+    let bestMove: { attackerId: string; addBlockers: string[]; score: number } | null = null;
+
+    for (const a of atkMeta) {
+      const currentAssigned = assignedByAttacker.get(a.attackerId) ?? [];
+      // If already blocked and NOT trample, adding more blockers prevents 0 extra damage
+      if (currentAssigned.length > 0 && !a.trample) continue;
+
+      const curSim = simulateCombatBlock(state, a.attackerId, currentAssigned, boardLayerMap);
+      if (curSim.damageToPlayer <= 0) continue;
+
+      const unusedCands = availableBlockers
+        .filter((bid) => !usedBlockers.has(bid) && canCreatureBlockAttacker(state, bid, a.attackerId))
+        .sort((x, y) => scoreCreatureThreat(state, x, boardLayerMap) - scoreCreatureThreat(state, y, boardLayerMap));
+
+      if (a.menace && currentAssigned.length === 0) {
+        if (unusedCands.length < 2) continue;
+        const pair = [unusedCands[0], unusedCands[1]];
+        const nextSim = simulateCombatBlock(state, a.attackerId, pair, boardLayerMap);
+        const saved = curSim.damageToPlayer - nextSim.damageToPlayer + (nextSim.defenderLifelinkGain - curSim.defenderLifelinkGain);
+        if (saved <= 0) continue;
+        const urgency =
+          (proj.lethalCmdIds.has(a.attackerId) ? 200 : 0) +
+          (proj.diesToPoison && a.poison > 0 ? 200 : 0) +
+          saved * 10 -
+          (scoreCreatureThreat(state, pair[0], boardLayerMap) + scoreCreatureThreat(state, pair[1], boardLayerMap));
+        if (!bestMove || urgency > bestMove.score) {
+          bestMove = { attackerId: a.attackerId, addBlockers: pair, score: urgency };
+        }
+      } else {
+        for (const bid of unusedCands) {
+          const nextSim = simulateCombatBlock(state, a.attackerId, [...currentAssigned, bid], boardLayerMap);
+          const saved =
+            curSim.damageToPlayer -
+            nextSim.damageToPlayer +
+            (nextSim.defenderLifelinkGain - curSim.defenderLifelinkGain);
+          if (saved <= 0) continue;
+          const urgency =
+            (proj.lethalCmdIds.has(a.attackerId) && a.priorCmdDmg + nextSim.damageToPlayer < cmdThreshold ? 250 : 0) +
+            (proj.diesToPoison && a.poison > 0 && nextSim.damageToPlayer === 0 ? 250 : 0) +
+            saved * 12 +
+            (nextSim.attackerDies ? 15 : 0) -
+            scoreCreatureThreat(state, bid, boardLayerMap) * 0.8;
+          if (!bestMove || urgency > bestMove.score) {
+            bestMove = { attackerId: a.attackerId, addBlockers: [bid], score: urgency };
+          }
+        }
+      }
+    }
+
+    if (!bestMove) break;
+    assignedByAttacker.get(bestMove.attackerId)!.push(...bestMove.addBlockers);
+    for (const bid of bestMove.addBlockers) usedBlockers.add(bid);
+  }
+
+  for (const [attackerId, blockerIds] of assignedByAttacker) {
+    for (const blockerId of blockerIds) {
+      blocks.push({ blockerId, blockingAttackerId: attackerId });
+    }
+  }
+  return blocks;
+}
+
+/**
+ * Evaluate guaranteed minimum combat damage / commander damage / poison against `opp`
+ * even under optimal blocking by `opp`'s untapped legal blockers.
+ */
+function checkGuaranteedLethalOnOpponent(
+  state: GameState,
+  eligibleIds: string[],
+  opp: PlayerState,
+  boardLayerMap: Record<string, ComputedCardCharacteristics> | null
+): { isLethal: boolean; attackerIds: string[] } {
+  const positiveAttackers = eligibleIds.filter((id) => {
+    const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+    return pt && pt.power > 0;
+  });
+  if (positiveAttackers.length === 0) return { isLethal: false, attackerIds: [] };
+
+  const oppBlockers = state.zones.battlefield.filter((id) => {
+    const c = state.cards[id];
+    return c && !isPhasedOut(c) && c.controllerId === opp.id && isActiveCreature(c, state.turnNumber) && !c.tapped;
+  });
+
+  const cmdThreshold = state.settings.commanderDamageThreshold;
+  const poisonThreshold = state.settings.poisonThreshold;
+
+  interface AtkSpec {
+    id: string;
+    power: number;
+    unblockedDmg: number;
+    trample: boolean;
+    deathtouch: boolean;
+    doubleStrike: boolean;
+    menace: boolean;
+    isCommander: boolean;
+    poison: number;
+    legalBlockerIds: string[];
+    unblockable: boolean;
+  }
+
+  const specs: AtkSpec[] = positiveAttackers.map((id) => {
+    const c = state.cards[id];
+    const pt = getEffectivePowerToughness(state, id, boardLayerMap)!;
+    const kws = getEffectiveKeywords(state, id, boardLayerMap);
+    const doubleStrike = hasKeyword(kws, 'double strike');
+    const menace = hasKeyword(kws, 'menace');
+    const legalBlockerIds = oppBlockers.filter((bid) => canCreatureBlockAttacker(state, bid, id));
+    const unblockable = menace ? legalBlockerIds.length < 2 : legalBlockerIds.length === 0;
+    return {
+      id,
+      power: pt.power,
+      unblockedDmg: pt.power * (doubleStrike ? 2 : 1),
+      trample: hasKeyword(kws, 'trample'),
+      deathtouch: hasKeyword(kws, 'deathtouch'),
+      doubleStrike,
+      menace,
+      isCommander: Boolean(c?.isCommander),
+      poison: getCreaturePoisonOnHit(state, id, kws, pt.power, boardLayerMap),
+      legalBlockerIds,
+      unblockable,
+    };
+  });
+
+  // Worst-case defender assignment: defender assigns legal blockers to neutralize biggest threats first
+  const remainingBlockers = new Set(oppBlockers);
+  const blockable = specs
+    .filter((s) => !s.unblockable)
+    .sort((a, b) => b.unblockedDmg - a.unblockedDmg || (b.isCommander ? 1 : 0) - (a.isCommander ? 1 : 0));
+
+  let guaranteedLifeDmg = 0;
+  let guaranteedPoison = 0;
+  let maxOppLifelinkGain = 0;
+  const guaranteedCmdDmg = new Map<string, number>();
+
+  const recordDamage = (s: AtkSpec, dmg: number) => {
+    if (dmg <= 0) return;
+    guaranteedLifeDmg += dmg;
+    if (s.isCommander) {
+      guaranteedCmdDmg.set(s.id, (guaranteedCmdDmg.get(s.id) ?? 0) + dmg);
+    }
+    if (s.poison > 0) {
+      guaranteedPoison += s.poison;
+    }
+  };
+
+  // All unblockable attackers always connect!
+  for (const s of specs.filter((x) => x.unblockable)) {
+    recordDamage(s, s.unblockedDmg);
+  }
+
+  // Assign defender's legal blockers worst-case to blockable attackers
+  for (const s of blockable) {
+    const avail = s.legalBlockerIds.filter((bid) => remainingBlockers.has(bid));
+    const needed = s.menace ? 2 : 1;
+    if (avail.length < needed) {
+      recordDamage(s, s.unblockedDmg);
+      continue;
+    }
+
+    // Worst case for us: defender uses highest-toughness blocker against Trample, or lifelink blocker to gain life
+    const picked = [...avail]
+      .sort((a, b) => {
+        const pa = getEffectivePowerToughness(state, a, boardLayerMap);
+        const pb = getEffectivePowerToughness(state, b, boardLayerMap);
+        const ka = getEffectiveKeywords(state, a, boardLayerMap);
+        const kb = getEffectiveKeywords(state, b, boardLayerMap);
+        const aScore = (s.trample ? (pa?.remainingToughness ?? 0) * 3 : 0) + (hasKeyword(ka, 'lifelink') ? (pa?.power ?? 0) * 4 : 0);
+        const bScore = (s.trample ? (pb?.remainingToughness ?? 0) * 3 : 0) + (hasKeyword(kb, 'lifelink') ? (pb?.power ?? 0) * 4 : 0);
+        return bScore - aScore;
+      })
+      .slice(0, needed);
+
+    for (const bid of picked) remainingBlockers.delete(bid);
+    const sim = simulateCombatBlock(state, s.id, picked, boardLayerMap);
+    recordDamage(s, sim.damageToPlayer);
+    maxOppLifelinkGain += sim.defenderLifelinkGain;
+  }
+
+  const lifeBlocked = applyLifeChangeReplacements(state, opp.id, -guaranteedLifeDmg).blocked;
+  const isLifeLethal = !lifeBlocked && guaranteedLifeDmg >= opp.life + maxOppLifelinkGain;
+  const isPoisonLethal = guaranteedPoison > 0 && opp.poison + guaranteedPoison >= poisonThreshold;
+  let isCmdLethal = false;
+  for (const [cmdId, dmg] of guaranteedCmdDmg) {
+    if ((opp.commanderDamageTaken[cmdId] ?? 0) + dmg >= cmdThreshold) {
+      isCmdLethal = true;
+      break;
+    }
+  }
+
+  if (!isLifeLethal && !isPoisonLethal && !isCmdLethal) {
+    return { isLethal: false, attackerIds: [] };
+  }
+
+  // If unblockables ALONE already achieve lethal (life, cmd, or poison), only commit those unblockables (plus any needed);
+  // otherwise commit the full overwhelming wave so defender's blockers are forced to run out!
+  const unblockables = specs.filter((s) => s.unblockable);
+  const unblockableLife = unblockables.reduce((sum, s) => sum + s.unblockedDmg, 0);
+  const unblockablePoison = unblockables.reduce((sum, s) => sum + s.poison, 0);
+  const unblockableCmdLethal = unblockables.some(
+    (s) => s.isCommander && (opp.commanderDamageTaken[s.id] ?? 0) + s.unblockedDmg >= cmdThreshold
+  );
+  if (
+    (!lifeBlocked && unblockableLife >= opp.life) ||
+    (unblockablePoison > 0 && opp.poison + unblockablePoison >= poisonThreshold) ||
+    unblockableCmdLethal
+  ) {
+    return { isLethal: true, attackerIds: unblockables.map((s) => s.id) };
+  }
+
+  return { isLethal: true, attackerIds: specs.map((s) => s.id) };
+}
+
+/**
+ * Compute attacker declarations for all 3 difficulty tiers (always strictly enforcing Goad!).
+ */
+function computeBotAttackers(
+  state: GameState,
+  bot: PlayerState,
+  difficulty: BotDifficulty,
+  boardLayerMap: Record<string, ComputedCardCharacteristics> | null
+): Array<{ attackerId: string; defendingPlayerId: string }> {
+  const eligible = getEligibleAttackers(state, bot.id);
+  const opponents = state.players.filter((p) => p.id !== bot.id && !p.eliminated);
+  if (eligible.length === 0 || opponents.length === 0) return [];
+
+  const countUntappedBlockers = (oppId: string) =>
+    state.zones.battlefield.filter((id) => {
+      const c = state.cards[id];
+      return c && !isPhasedOut(c) && c.controllerId === oppId && isActiveCreature(c, state.turnNumber) && !c.tapped;
+    }).length;
+
+  const getOppLegalBlockers = (oppId: string, atkId: string) =>
+    state.zones.battlefield.filter((id) => {
+      const c = state.cards[id];
+      return (
+        c &&
+        !isPhasedOut(c) &&
+        c.controllerId === oppId &&
+        isActiveCreature(c, state.turnNumber) &&
+        !c.tapped &&
+        canCreatureBlockAttacker(state, id, atkId)
+      );
+    });
+
+  // For Competitive: rank opponents by Archenemy threat score; for Casual/Standard: fewest untapped blockers then lowest life
+  const rankedOpponents =
+    difficulty === 'competitive'
+      ? [...opponents].sort((a, b) => {
+          const diff = scoreOpponentThreat(state, b, boardLayerMap) - scoreOpponentThreat(state, a, boardLayerMap);
+          if (diff !== 0) return diff;
+          return a.life - b.life || a.seatIndex - b.seatIndex;
+        })
+      : [...opponents].sort(
+          (a, b) =>
+            countUntappedBlockers(a.id) - countUntappedBlockers(b.id) ||
+            a.life - b.life ||
+            a.seatIndex - b.seatIndex
+        );
+
+  const declarations: Array<{ attackerId: string; defendingPlayerId: string }> = [];
+  const committedAttackers = new Set<string>();
+
+  // Step 1 (ALL tiers): Satisfy mandatory Goad attack constraints FIRST so legality is 100% invariant
+  for (const atkId of eligible) {
+    const goad = getGoadConstraints(state, atkId);
+    if (goad.mustAttack && goad.requiredDefendingPlayerIds.length > 0) {
+      const legalTarget =
+        rankedOpponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id)) ??
+        opponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id));
+      if (legalTarget) {
+        declarations.push({ attackerId: atkId, defendingPlayerId: legalTarget.id });
+        committedAttackers.add(atkId);
+      }
+    }
+  }
+
+  // Step 2 (COMPETITIVE ONLY): Check for guaranteed lethal (life / 21 commander damage / 10 poison)
+  // against any opponent (prioritizing lethal on highest-threat opponent first!)
+  if (difficulty === 'competitive') {
+    const remainingEligible = eligible.filter((id) => !committedAttackers.has(id));
+    for (const opp of rankedOpponents) {
+      const stillFree = remainingEligible.filter((id) => !committedAttackers.has(id));
+      if (stillFree.length === 0) break;
+      const lethal = checkGuaranteedLethalOnOpponent(state, stillFree, opp, boardLayerMap);
+      if (lethal.isLethal && lethal.attackerIds.length > 0) {
+        for (const atkId of lethal.attackerIds) {
+          declarations.push({ attackerId: atkId, defendingPlayerId: opp.id });
+          committedAttackers.add(atkId);
+        }
+      }
+    }
+
+    // Remaining non-lethal attackers: prioritize Table Archenemy first if safe/profitable, else next-highest threat
+    for (const atkId of eligible) {
+      if (committedAttackers.has(atkId)) continue;
+      const pt = getEffectivePowerToughness(state, atkId, boardLayerMap);
+      if (!pt || pt.power <= 0) continue;
+      const kws = getEffectiveKeywords(state, atkId, boardLayerMap);
+      const inst = state.cards[atkId];
+
+      let chosenOppId: string | null = null;
+      for (const opp of rankedOpponents) {
+        const legalBlockers = getOppLegalBlockers(opp.id, atkId);
+        const menaceUnblockable = hasKeyword(kws, 'menace') && legalBlockers.length < 2;
+        if (legalBlockers.length === 0 || menaceUnblockable || hasKeyword(kws, 'indestructible')) {
+          chosenOppId = opp.id;
+          break;
+        }
+
+        // Check worst-case 1v1 combat outcome against opp's best single legal blocker
+        const survivesAllSingleBlocks = legalBlockers.every((bid) => {
+          const sim = simulateCombatBlock(state, atkId, [bid], boardLayerMap);
+          return !sim.attackerDies;
+        });
+        if (survivesAllSingleBlocks) {
+          chosenOppId = opp.id;
+          break;
+        }
+
+        // Profitable if every legal blocker that kills us also dies and has >= our threat, OR Vigilance with favorable/equal trade
+        const worstCaseStillFavorable = legalBlockers.every((bid) => {
+          const sim = simulateCombatBlock(state, atkId, [bid], boardLayerMap);
+          if (!sim.attackerDies) return true;
+          return (
+            sim.dyingBlockerIds.includes(bid) &&
+            scoreCreatureThreat(state, bid, boardLayerMap) >= scoreCreatureThreat(state, atkId, boardLayerMap) - 1
+          );
+        });
+        if (worstCaseStillFavorable && (pt.power >= 3 || inst?.isCommander || hasKeyword(kws, 'vigilance'))) {
+          chosenOppId = opp.id;
+          break;
+        }
+
+        // Overwhelming swarm advantage: if we have >= 2 more attackers than opp has untapped blockers
+        const oppTotalUntapped = countUntappedBlockers(opp.id);
+        if (eligible.length >= oppTotalUntapped + 2 && pt.power >= 2 && !inst?.isCommander) {
+          chosenOppId = opp.id;
+          break;
+        }
+      }
+
+      if (chosenOppId) {
+        declarations.push({ attackerId: atkId, defendingPlayerId: chosenOppId });
+        committedAttackers.add(atkId);
+      }
+    }
+
+    return declarations;
+  }
+
+  // TIER 1 (CASUAL) & TIER 2 (STANDARD)
+  const targetOpp = rankedOpponents[0];
+  const oppAllUntappedBlockers = state.zones.battlefield.filter((id) => {
+    const c = state.cards[id];
+    return c && !isPhasedOut(c) && c.controllerId === targetOpp.id && isActiveCreature(c, state.turnNumber) && !c.tapped;
+  });
+  const oppMaxBlockerPower = oppAllUntappedBlockers.reduce((max, id) => {
+    const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+    return Math.max(max, pt?.power ?? 0);
+  }, 0);
+
+  for (const atkId of eligible) {
+    if (committedAttackers.has(atkId)) continue;
+    const pt = getEffectivePowerToughness(state, atkId, boardLayerMap);
+    if (!pt || pt.power <= 0) continue;
+    const kws = getEffectiveKeywords(state, atkId, boardLayerMap);
+    const legalBlockers = getOppLegalBlockers(targetOpp.id, atkId);
+    const legalMaxPower = legalBlockers.reduce((max, id) => {
+      const bPt = getEffectivePowerToughness(state, id, boardLayerMap);
+      return Math.max(max, bPt?.power ?? 0);
+    }, 0);
+    const hasDeathtouchBlocker = legalBlockers.some((id) =>
+      hasKeyword(getEffectiveKeywords(state, id, boardLayerMap), 'deathtouch')
+    );
+
+    if (difficulty === 'casual') {
+      // Conservative: NEVER attacks into larger/equal untapped blockers unless evasive (Flying/Indestructible/Vigilance), even at power >= 3!
+      const isEvasiveOrSafe =
+        legalBlockers.length === 0 ||
+        hasKeyword(kws, 'indestructible') ||
+        hasKeyword(kws, 'vigilance') ||
+        (hasKeyword(kws, 'flying') && legalBlockers.length === 0) ||
+        (oppMaxBlockerPower === 0) ||
+        (pt.toughness > legalMaxPower && !hasDeathtouchBlocker);
+      if (isEvasiveOrSafe) {
+        declarations.push({ attackerId: atkId, defendingPlayerId: targetOpp.id });
+      }
+    } else {
+      // Standard: solid balanced attacks into weak/open opponents with >= 3 power threats
+      const safe =
+        legalBlockers.length === 0 ||
+        oppMaxBlockerPower === 0 ||
+        hasKeyword(kws, 'flying') ||
+        hasKeyword(kws, 'indestructible') ||
+        hasKeyword(kws, 'vigilance') ||
+        pt.toughness > legalMaxPower ||
+        pt.power >= 3;
+      if (safe) {
+        declarations.push({ attackerId: atkId, defendingPlayerId: targetOpp.id });
+      }
+    }
+  }
+
+  return declarations;
+}
+
+/**
+ * Competitive instant-speed removal, lethal burn, draw, and end-step interaction on opponents' turns.
+ */
+function tryCompetitiveOpponentTurnInteraction(
+  state: GameState,
+  bot: PlayerState,
+  legal: ReturnType<typeof getLegalActions>,
+  boardLayerMap: Record<string, ComputedCardCharacteristics> | null
+): GameAction | null {
+  if (state.stack.length > 0) return null;
+
+  const isCombatWindow =
+    (state.step === 'declare_attackers' && state.combat.attackers.length > 0) ||
+    (state.step === 'declare_blockers' && state.combat.attackers.length > 0);
+  const isPreTurnEndStep =
+    state.step === 'end_step' &&
+    getNextLivingPlayerId(state, state.activePlayerIndex) === bot.id;
+
+  if (!isCombatWindow && !isPreTurnEndStep) return null;
+
+  const archenemyId = getArchenemyPlayerId(state, bot.id, boardLayerMap);
+  const cmdThreshold = state.settings.commanderDamageThreshold;
+  const poisonThreshold = state.settings.poisonThreshold;
+
+  // Sort castable instants by lowest CMC first so cheap removal (Swords, Path, Bolt) fires before expensive ones
+  const sortedInstants = [...legal.castableSpellIds].sort((a, b) => {
+    const ca = state.cards[a];
+    const cb = state.cards[b];
+    return (ca?.card.cmc ?? 99) - (cb?.card.cmc ?? 99);
+  });
+
+  // 1. Check direct lethal burn to finish an opponent immediately
+  for (const spellId of sortedInstants) {
+    const inst = state.cards[spellId];
+    if (!inst || isCounterspell(inst)) continue;
+    const compiled = compileCard(inst.card);
+    const burnAmt = getDirectPlayerBurnAmount(inst.card, compiled.effects);
+    if (burnAmt <= 0) continue;
+    const reqKind = getRequiredTargetKindForCard(inst.card, compiled.effects);
+    if (!reqKind) continue;
+    const legalTargets = getLegalTargetsForCardSpell(state, bot.id, inst, reqKind, boardLayerMap);
+    const killTarget = legalTargets.find((ref) => {
+      if (ref.type !== 'player' || ref.playerId === bot.id) return false;
+      const opp = state.players.find((p) => p.id === ref.playerId);
+      return opp && !opp.eliminated && opp.life <= burnAmt && !applyLifeChangeReplacements(state, opp.id, -burnAmt).blocked;
+    });
+    if (killTarget) {
+      return {
+        type: 'CAST_SPELL',
+        playerId: bot.id,
+        instanceId: spellId,
+        targets: [killTarget],
+      };
+    }
+  }
+
+  // 2. Combat Window: snipe highest-threat incoming attacker (or archenemy attacking commander)
+  if (isCombatWindow) {
+    const incomingOnMe = state.combat.attackers.filter((a) => a.defendingPlayerId === bot.id);
+    const totalIncomingDmg = incomingOnMe.reduce((sum, a) => {
+      const pt = getEffectivePowerToughness(state, a.attackerId, boardLayerMap);
+      const kws = getEffectiveKeywords(state, a.attackerId, boardLayerMap);
+      return sum + Math.max(0, pt?.power ?? 0) * (hasKeyword(kws, 'double strike') ? 2 : 1);
+    }, 0);
+    const lethalOnMe = totalIncomingDmg >= bot.life;
+
+    const candidateAttackers = state.combat.attackers
+      .map((atk) => {
+        const c = state.cards[atk.attackerId];
+        if (!c || c.controllerId === bot.id) return { atk, score: -1 };
+        const pt = getEffectivePowerToughness(state, atk.attackerId, boardLayerMap);
+        const kws = getEffectiveKeywords(state, atk.attackerId, boardLayerMap);
+        const power = Math.max(0, pt?.power ?? 0);
+        const dmg = power * (hasKeyword(kws, 'double strike') ? 2 : 1);
+        const poison = getCreaturePoisonOnHit(state, atk.attackerId, kws, power, boardLayerMap);
+        const threat = scoreCreatureThreat(state, atk.attackerId, boardLayerMap);
+        const attackingMe = atk.defendingPlayerId === bot.id;
+        const cmdLethal =
+          attackingMe && c.isCommander && (bot.commanderDamageTaken[atk.attackerId] ?? 0) + dmg >= cmdThreshold;
+        const poisonLethal = attackingMe && poison > 0 && bot.poison + poison >= poisonThreshold;
+
+        let score = -1;
+        if (attackingMe) {
+          // Always remove lethal/commander/dangerous attackers aimed at us
+          if (lethalOnMe || cmdLethal || poisonLethal || c.isCommander || power >= 3 || threat >= 7) {
+            score =
+              threat +
+              (lethalOnMe ? 80 : 0) +
+              (cmdLethal || poisonLethal ? 120 : 0) +
+              (c.isCommander ? 25 : 0) +
+              (atk.blocked ? -10 : 15);
+          }
+        } else if (c.controllerId === archenemyId && (c.isCommander || threat >= 12)) {
+          // Snipe archenemy's attacking commander / massive threat
+          score = threat + (c.isCommander ? 18 : 0);
+        }
+        return { atk, score };
+      })
+      .filter((x) => x.score >= 0)
+      .sort((a, b) => b.score - a.score);
+
+    if (candidateAttackers.length > 0) {
+      for (const spellId of sortedInstants) {
+        const inst = state.cards[spellId];
+        if (!inst || isCounterspell(inst) || !isRemovalSpell(inst)) continue;
+        if (isBoardWipeCard(inst.card)) continue;
+
+        const { cost } = computeEffectiveSpellCost(state, bot, inst, boardLayerMap);
+        let xValue: number | undefined;
+        if (cost.xCount > 0) {
+          const bestX = computeMaxAffordableX(state, bot, inst, boardLayerMap);
+          if (bestX < 1) continue;
+          xValue = bestX;
+        }
+
+        const compiled = compileCard(inst.card);
+        const reqKind = getRequiredTargetKindForCard(inst.card, compiled.effects);
+        if (!reqKind) continue;
+        const legalTargets = getLegalTargetsForCardSpell(state, bot.id, inst, reqKind, boardLayerMap);
+
+        for (const cand of candidateAttackers) {
+          const targetInst = state.cards[cand.atk.attackerId];
+          if (!targetInst) continue;
+          const isLegalTarget = legalTargets.some(
+            (ref) => ref.type === 'card' && ref.instanceId === cand.atk.attackerId
+          );
+          if (!isLegalTarget) continue;
+          if (!canRemovalSpellAffectTarget(state, inst.card, compiled.effects, targetInst, boardLayerMap)) {
+            continue;
+          }
+          return {
+            type: 'CAST_SPELL',
+            playerId: bot.id,
+            instanceId: spellId,
+            targets: [{ type: 'card', instanceId: cand.atk.attackerId }],
+            xValue,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  // 3. End Step right before bot's turn: fire instant removal at archenemy's commander/major threat,
+  //    or cast instant card draw, or tap value engines (Krenko / fetch lands) before untapping!
+  if (isPreTurnEndStep) {
+    // 3a. Instant-speed removal at archenemy commander / high threat / value engine
+    for (const spellId of sortedInstants) {
+      const inst = state.cards[spellId];
+      if (!inst || isCounterspell(inst) || !isRemovalSpell(inst)) continue;
+      if (isBoardWipeCard(inst.card)) continue;
+
+      const { cost } = computeEffectiveSpellCost(state, bot, inst, boardLayerMap);
+      let xValue: number | undefined;
+      if (cost.xCount > 0) {
+        const bestX = computeMaxAffordableX(state, bot, inst, boardLayerMap);
+        if (bestX < 1) continue;
+        xValue = bestX;
+      }
+
+      const compiled = compileCard(inst.card);
+      const reqKind = getRequiredTargetKindForCard(inst.card, compiled.effects);
+      if (!reqKind) continue;
+      const legalTargets = getLegalTargetsForCardSpell(state, bot.id, inst, reqKind, boardLayerMap);
+      const bestTarget = legalTargets
+        .filter((r): r is { type: 'card'; instanceId: string } => r.type === 'card')
+        .map((ref) => {
+          const c = state.cards[ref.instanceId];
+          if (!c || c.controllerId === bot.id) return { ref, score: -1 };
+          if (!canRemovalSpellAffectTarget(state, inst.card, compiled.effects, c, boardLayerMap)) {
+            return { ref, score: -1 };
+          }
+          const isHighValueNonCreature = !isCreature(c.card) && (isDrawEngineCard(c.card) || isPlaneswalker(c.card));
+          const threat = isCreature(c.card) ? scoreCreatureThreat(state, c.instanceId, boardLayerMap) : 0;
+          const worthRemoving =
+            c.isCommander ||
+            threat >= 10 ||
+            (c.controllerId === archenemyId && threat >= 7) ||
+            isHighValueNonCreature;
+          if (!worthRemoving) return { ref, score: -1 };
+          return {
+            ref,
+            score:
+              threat +
+              (c.isCommander ? 18 : 0) +
+              (c.controllerId === archenemyId ? 10 : 0) +
+              (isHighValueNonCreature ? 14 : 0),
+          };
+        })
+        .filter((x) => x.score >= 0)
+        .sort((a, b) => b.score - a.score)[0];
+
+      if (bestTarget) {
+        return {
+          type: 'CAST_SPELL',
+          playerId: bot.id,
+          instanceId: spellId,
+          targets: [bestTarget.ref],
+          xValue,
+        };
+      }
+    }
+
+    // 3b. Instant-speed card draw (Opt, Brainstorm, Fact or Fiction, etc.) when deck has cards
+    const libCount = state.zones.libraries[bot.id]?.length ?? 0;
+    if (libCount >= 3) {
+      for (const spellId of sortedInstants) {
+        const inst = state.cards[spellId];
+        if (!inst || isCounterspell(inst) || isRemovalSpell(inst)) continue;
+        const compiled = compileCard(inst.card);
+        const drawsCards = compiled.effects.some(
+          (e) => e.timing === 'spell_resolution' && e.actions.some((a) => a.type === 'draw')
+        );
+        if (!drawsCards) continue;
+        const { cost } = computeEffectiveSpellCost(state, bot, inst, boardLayerMap);
+        let xValue: number | undefined;
+        if (cost.xCount > 0) {
+          const bestX = computeMaxAffordableX(state, bot, inst, boardLayerMap);
+          if (bestX < 1) continue;
+          xValue = bestX;
+        }
+        const targets = chooseTargetForBotSpell(state, bot.id, inst, 'competitive', boardLayerMap);
+        if (targets !== null) {
+          return {
+            type: 'CAST_SPELL',
+            playerId: bot.id,
+            instanceId: spellId,
+            targets: targets.length > 0 ? targets : undefined,
+            xValue,
+          };
+        }
+      }
+    }
+
+    // 3c. End-step tap value engines (Krenko, fetch lands, tap-to-draw / token generators)
+    for (const permId of legal.activatablePermanentIds) {
+      const perm = state.cards[permId];
+      if (!perm || isPlaneswalker(perm.card)) continue;
+      const compiled = compileCard(perm.card);
+
+      const endStepEff = compiled.effects.find(
+        (e) =>
+          e.timing === 'activated' &&
+          !e.actions.some((a) => a.type === 'equip') &&
+          canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap) &&
+          (e.actions.some((a) => a.type === 'ramp_basic_land') ||
+            (Boolean(e.activationCost?.tap) &&
+              e.actions.some(
+                (a) =>
+                  a.type === 'create_token' ||
+                  (a.type === 'draw' && libCount >= 3) ||
+                  (a.type === 'scripted_handler' && a.scriptId === 'krenko_goblins')
+              )))
+      );
+      if (endStepEff) {
+        const targets = chooseTargetsForAbilityEffects(
+          state,
+          bot.id,
+          perm.card,
+          [endStepEff],
+          'competitive',
+          boardLayerMap
+        );
+        if (targets !== null) {
+          return {
+            type: 'ACTIVATE_ABILITY',
+            playerId: bot.id,
+            instanceId: permId,
+            effectId: endStepEff.id,
+            targets: targets.length > 0 ? targets : undefined,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Activate Rogue's Passage / Access Tunnel (`cant_be_blocked_eot`) before combat
+ * targeting the bot's biggest attack-ready creature or commander.
+ */
+function tryActivatePrecombatEvasion(
+  state: GameState,
+  bot: PlayerState,
+  legal: ReturnType<typeof getLegalActions>,
+  boardLayerMap: Record<string, ComputedCardCharacteristics> | null
+): GameAction | null {
+  const opponents = state.players.filter((p) => p.id !== bot.id && !p.eliminated);
+  if (opponents.length === 0) return null;
+
+  for (const permId of legal.activatablePermanentIds) {
+    const perm = state.cards[permId];
+    if (!perm) continue;
+    const compiled = compileCard(perm.card);
+    const evasionEff = compiled.effects.find(
+      (e) =>
+        e.timing === 'activated' &&
+        e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'cant_be_blocked_eot') &&
+        canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap)
+    );
+    if (!evasionEff) continue;
+
+    // Check optional power ceiling (e.g. Access Tunnel: "power 3 or less")
+    const powerCapMatch = evasionEff.description.match(/power\s+(\d+)\s+or\s+less/i);
+    const maxPowerCap = powerCapMatch ? parseInt(powerCapMatch[1], 10) : Infinity;
+
+    const attackReadyCreatures = state.zones.battlefield
+      .filter((id) => {
+        const c = state.cards[id];
+        if (!c || isPhasedOut(c) || c.controllerId !== bot.id || !isActiveCreature(c, state.turnNumber)) {
+          return false;
+        }
+        if (c.tapped) return false;
+        const kws = getEffectiveKeywords(state, id, boardLayerMap);
+        if (hasKeyword(kws, 'defender')) return false;
+        if (c.summoningSick && !hasKeyword(kws, 'haste')) return false;
+        if (hasKeyword(kws, 'unblockable') || hasInternalTag(c, 'unblockable_eot')) return false;
+        if (!canTargetPermanent(state, id, bot.id, boardLayerMap)) return false;
+        const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+        if (!pt || pt.power < 3 || pt.power > maxPowerCap) return false;
+        // Only spend mana on Rogue's Passage when at least one opponent actually has an untapped legal blocker!
+        const hasAnyBlocker = state.zones.battlefield.some((bid) => {
+          const b = state.cards[bid];
+          return (
+            b &&
+            !isPhasedOut(b) &&
+            b.controllerId !== bot.id &&
+            isActiveCreature(b, state.turnNumber) &&
+            !b.tapped &&
+            canCreatureBlockAttacker(state, bid, id)
+          );
+        });
+        return hasAnyBlocker;
+      })
+      .sort((a, b) => {
+        const ca = state.cards[a];
+        const cb = state.cards[b];
+        const pa = getEffectivePowerToughness(state, a, boardLayerMap)?.power ?? 0;
+        const pb = getEffectivePowerToughness(state, b, boardLayerMap)?.power ?? 0;
+        const aScore = pa * 3 + (ca?.isCommander ? 15 : 0) + scoreCreatureThreat(state, a, boardLayerMap);
+        const bScore = pb * 3 + (cb?.isCommander ? 15 : 0) + scoreCreatureThreat(state, b, boardLayerMap);
+        return bScore - aScore;
+      });
+
+    if (attackReadyCreatures.length > 0) {
+      return {
+        type: 'ACTIVATE_ABILITY',
+        playerId: bot.id,
+        instanceId: permId,
+        effectId: evasionEff.id,
+        targets: [{ type: 'card', instanceId: attackReadyCreatures[0] }],
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Evaluate and select a Planeswalker loyalty activation for `standard` (+) or `competitive` (+/0/-).
+ */
+function tryActivatePlaneswalkerAbility(
+  state: GameState,
+  bot: PlayerState,
+  perm: CardInstance,
+  difficulty: BotDifficulty,
+  boardLayerMap: Record<string, ComputedCardCharacteristics> | null
+): GameAction | null {
+  if (difficulty === 'casual') return null;
+
+  const abilities = parseLoyaltyAbilities(perm.card);
+  if (abilities.length === 0) return null;
+
+  const currentLoyalty = getCurrentLoyalty(perm);
+  const oppMaxThreat = state.zones.battlefield.reduce((max, id) => {
+    const c = state.cards[id];
+    if (!c || isPhasedOut(c) || c.controllerId === bot.id || !isActiveCreature(c, state.turnNumber)) {
+      return max;
+    }
+    return Math.max(max, scoreCreatureThreat(state, id, boardLayerMap));
+  }, 0);
+
+  let bestChoice: { ability: LoyaltyAbility; targets: TargetRef[]; score: number } | null = null;
+
+  for (const ability of abilities) {
+    if (ability.isX) continue;
+    if (difficulty === 'standard' && ability.delta <= 0) continue;
+    if (!canActivateLoyaltyAbility(state, bot.id, perm.instanceId, ability.index)) continue;
+
+    // Compile the ability text identically to planeswalkers.ts to resolve any required targets
+    const syntheticCard: CardData = {
+      ...perm.card,
+      name: `${perm.card.name} (Loyalty Ability)`,
+      typeLine: 'Sorcery',
+      oracleText: ability.text,
+      keywords: [],
+    };
+    const compiled = compileCard(syntheticCard);
+    const resolutionEffects = compiled.effects.filter((e) => e.timing === 'spell_resolution');
+    const targets = chooseTargetsForAbilityEffects(
+      state,
+      bot.id,
+      syntheticCard,
+      resolutionEffects,
+      difficulty,
+      boardLayerMap
+    );
+    if (targets === null) continue;
+
+    if (difficulty === 'standard') {
+      const score = 50 + ability.delta * 5;
+      if (!bestChoice || score > bestChoice.score) {
+        bestChoice = { ability, targets, score };
+      }
+      continue;
+    }
+
+    // Competitive scoring across +, 0, and - loyalty abilities
+    const survives = currentLoyalty + ability.delta > 0;
+    const textLower = ability.text.toLowerCase();
+    const isRemoval =
+      resolutionEffects.some((e) =>
+        e.actions.some(
+          (a) =>
+            a.type === 'destroy' ||
+            a.type === 'exile' ||
+            a.type === 'bounce' ||
+            a.type === 'deal_damage'
+        )
+      ) || /\b(?:destroy|exile|return target|deals?\s+\d+\s+damage)\b/.test(textLower);
+    const isDrawOrToken =
+      resolutionEffects.some((e) =>
+        e.actions.some(
+          (a) => a.type === 'draw' || a.type === 'create_token' || a.type === 'ramp_basic_land'
+        )
+      ) || /\b(?:draw\s+(?:a|\w+|\d+)\s+cards?|create\s+.+token)\b/.test(textLower);
+    const isUltimate = ability.delta <= -5 && /\b(?:emblem|extra turn|exile all|search your library)\b/.test(textLower);
+
+    let score = -1;
+    if (isUltimate && (survives || currentLoyalty >= Math.abs(ability.delta))) {
+      score = 100;
+    } else if (isRemoval && oppMaxThreat >= 10 && targets.length > 0) {
+      score = survives ? 92 : oppMaxThreat >= 14 ? 75 : -1;
+    } else if (isDrawOrToken && ability.delta >= 0) {
+      score = 88 + ability.delta * 3;
+    } else if (isDrawOrToken && ability.delta < 0 && survives) {
+      score = 82;
+    } else if (ability.delta > 0) {
+      score = 70 + ability.delta * 4;
+    } else if (ability.delta === 0) {
+      score = isDrawOrToken ? 84 : 55;
+    } else if (ability.delta < 0 && survives && isRemoval && oppMaxThreat >= 6 && targets.length > 0) {
+      score = 78;
+    }
+
+    if (score >= 0 && (!bestChoice || score > bestChoice.score)) {
+      bestChoice = { ability, targets, score };
+    }
+  }
+
+  if (!bestChoice) return null;
+
+  return {
+    type: 'ACTIVATE_ABILITY',
+    playerId: bot.id,
+    instanceId: perm.instanceId,
+    abilityIndex: bestChoice.ability.index,
+    targets: bestChoice.targets.length > 0 ? bestChoice.targets : undefined,
+  };
+}
+
+/**
+ * Evaluate main-phase activated abilities for all 3 tiers.
+ */
+function tryMainPhaseActivatedAbilities(
+  state: GameState,
+  bot: PlayerState,
+  legal: ReturnType<typeof getLegalActions>,
+  difficulty: BotDifficulty,
+  boardLayerMap: Record<string, ComputedCardCharacteristics> | null
+): GameAction | null {
+  const libCount = state.zones.libraries[bot.id]?.length ?? 0;
+
+  // 1. Competitive precombat Rogue's Passage / Access Tunnel before combat
+  if (difficulty === 'competitive' && state.step === 'precombat_main') {
+    const evasionAction = tryActivatePrecombatEvasion(state, bot, legal, boardLayerMap);
+    if (evasionAction) return evasionAction;
+  }
+
+  // 2. Planeswalker loyalty abilities (Standard: + only; Competitive: optimal +/0/-; Casual: skipped!)
+  if (difficulty !== 'casual') {
+    for (const permId of legal.activatablePermanentIds) {
+      const perm = state.cards[permId];
+      if (!perm || !isPlaneswalker(perm.card)) continue;
+      const pwAction = tryActivatePlaneswalkerAbility(state, bot, perm, difficulty, boardLayerMap);
+      if (pwAction) return pwAction;
+    }
+  }
+
+  // 3. Competitive Skullclamp on 1-toughness tokens/creatures (draws 2 cards!)
+  if (difficulty === 'competitive' && libCount >= 2) {
+    for (const permId of legal.activatablePermanentIds) {
+      const perm = state.cards[permId];
+      if (!perm || perm.card.name.toLowerCase() !== 'skullclamp') continue;
+      const compiled = compileCard(perm.card);
+      const equipEff = compiled.effects.find(
+        (e) =>
+          e.timing === 'activated' &&
+          e.actions.some((a) => a.type === 'equip') &&
+          canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap)
+      );
+      if (!equipEff) continue;
+
+      const clampVictim = state.zones.battlefield
+        .filter((id) => {
+          const c = state.cards[id];
+          if (
+            !c ||
+            isPhasedOut(c) ||
+            c.controllerId !== bot.id ||
+            !isActiveCreature(c, state.turnNumber) ||
+            c.isCommander ||
+            id === permId ||
+            id === perm.attachedTo ||
+            !canTargetPermanent(state, id, bot.id, boardLayerMap)
+          ) {
+            return false;
+          }
+          const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+          return pt !== null && pt.toughness === 1;
+        })
+        .sort((a, b) => {
+          const ca = state.cards[a];
+          const cb = state.cards[b];
+          // Prefer tokens first, then lowest threat
+          const tokenDiff = (cb?.isToken ? 1 : 0) - (ca?.isToken ? 1 : 0);
+          if (tokenDiff !== 0) return tokenDiff;
+          return scoreCreatureThreat(state, a, boardLayerMap) - scoreCreatureThreat(state, b, boardLayerMap);
+        })[0];
+
+      if (clampVictim) {
+        return {
+          type: 'ACTIVATE_ABILITY',
+          playerId: bot.id,
+          instanceId: permId,
+          effectId: equipEff.id,
+          targets: [{ type: 'card', instanceId: clampVictim }],
+        };
+      }
+    }
+  }
+
+  // 4. Unattached Equipment + Ramp Fetch Sacrifices (all tiers)
+  for (const permId of legal.activatablePermanentIds) {
+    const perm = state.cards[permId];
+    if (!perm) continue;
+    const compiled = compileCard(perm.card);
+
+    if (!perm.attachedTo) {
+      const affordableEquipEff = compiled.effects.find(
+        (e) =>
+          e.timing === 'activated' &&
+          e.actions.some((a) => a.type === 'equip') &&
+          canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap)
+      );
+      if (affordableEquipEff) {
+        const isSkullclamp = perm.card.name.toLowerCase() === 'skullclamp';
+        const bestCreature = state.zones.battlefield
+          .filter((id) => {
+            const c = state.cards[id];
+            if (
+              !c ||
+              isPhasedOut(c) ||
+              c.controllerId !== bot.id ||
+              !isActiveCreature(c, state.turnNumber) ||
+              id === permId ||
+              !canTargetPermanent(state, id, bot.id, boardLayerMap)
+            ) {
+              return false;
+            }
+            // Don't accidentally kill our own Commander or sole creature with Skullclamp in Casual/Standard
+            if (isSkullclamp) {
+              const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+              if (c.isCommander && pt && pt.toughness <= 1) return false;
+              if (difficulty === 'casual' && pt && pt.toughness <= 1) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => scoreCreatureThreat(state, b, boardLayerMap) - scoreCreatureThreat(state, a, boardLayerMap))[0];
+
+        if (bestCreature) {
+          return {
+            type: 'ACTIVATE_ABILITY',
+            playerId: bot.id,
+            instanceId: permId,
+            effectId: affordableEquipEff.id,
+            targets: [{ type: 'card', instanceId: bestCreature }],
+          };
+        }
+      }
+    }
+
+    // Activate ramp sacrifice abilities (Evolving Wilds, Terramorphic Expanse, Sakura-Tribe Elder)
+    const rampEff = compiled.effects.find(
+      (e) =>
+        e.timing === 'activated' &&
+        e.actions.some((a) => a.type === 'ramp_basic_land') &&
+        canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap)
+    );
+    if (rampEff) {
+      return {
+        type: 'ACTIVATE_ABILITY',
+        playerId: bot.id,
+        instanceId: permId,
+        effectId: rampEff.id,
+      };
+    }
+  }
+
+  // 5. Competitive proactive value / token / draw / sacrifice activated abilities
+  if (difficulty !== 'competitive') return null;
+
+  const myLands = state.zones.battlefield.filter((id) => {
+    const c = state.cards[id];
+    return c && !isPhasedOut(c) && c.controllerId === bot.id && isLand(c.card);
+  }).length;
+  const myHandSize = state.zones.hands[bot.id]?.length ?? 0;
+
+  for (const permId of legal.activatablePermanentIds) {
+    const perm = state.cards[permId];
+    if (!perm || isPlaneswalker(perm.card)) continue;
+    const compiled = compileCard(perm.card);
+
+    for (const eff of compiled.effects) {
+      if (eff.timing !== 'activated') continue;
+      if (eff.actions.some((a) => a.type === 'equip' || a.type === 'ramp_basic_land')) continue;
+      if (!canBotPayActivatedEffect(state, bot, perm, eff, boardLayerMap)) continue;
+
+      // 5a. Krenko, Mob Boss & tap token generators
+      const isKrenko = eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'krenko_goblins');
+      if (isKrenko) {
+        return {
+          type: 'ACTIVATE_ABILITY',
+          playerId: bot.id,
+          instanceId: permId,
+          effectId: eff.id,
+        };
+      }
+
+      // 5b. Ashnod's Altar / Phyrexian Altar (`altar_sac_mana:*`):
+      // Mirror runtimeHandlers.ts: checks FIRST creature controlled by bot on battlefield so it NEVER sacrifices commander!
+      const altarAct = eff.actions.find(
+        (a): a is Extract<typeof a, { type: 'scripted_handler' }> =>
+          a.type === 'scripted_handler' && a.scriptId.startsWith('altar_sac_mana:')
+      );
+      if (altarAct) {
+        const firstOwnCreature = state.zones.battlefield
+          .map((id) => state.cards[id])
+          .find((c) => c && !isPhasedOut(c) && c.controllerId === bot.id && isCreature(c.card));
+        if (!firstOwnCreature) continue;
+        const firstPt = getEffectivePowerToughness(state, firstOwnCreature.instanceId, boardLayerMap);
+        const isExpendableToken =
+          firstOwnCreature.isToken && !firstOwnCreature.isCommander && (firstPt?.power ?? 0) <= 2;
+        if (!isExpendableToken) continue;
+
+        const hasAristocratsPayoff = state.zones.battlefield.some((id) => {
+          const c = state.cards[id];
+          if (!c || isPhasedOut(c) || c.controllerId !== bot.id) return false;
+          const n = c.card.name.toLowerCase();
+          return (
+            n === 'blood artist' ||
+            n === 'zulaport cutthroat' ||
+            n === 'cruel celebrant' ||
+            n === 'bastion of remembrance' ||
+            n === 'syr konrad, the grim' ||
+            n === 'falkenrath noble'
+          );
+        });
+
+        // Also check if +2 {C} (or +1 color) unlocks a currently unaffordable spell from hand/command zone!
+        let unlocksSpell = false;
+        if (!hasAristocratsPayoff) {
+          const bonusPool: ManaPool = { ...bot.manaPool };
+          if (altarAct.scriptId === 'altar_sac_mana:cc') {
+            bonusPool.C += 2;
+          } else {
+            const cmdId = bot.commanders[0];
+            const cmdColors = cmdId ? state.cards[cmdId]?.card.colorIdentity.filter((c) => c !== 'C') : [];
+            const col = (cmdColors && cmdColors[0]) || 'G';
+            bonusPool[col] += 1;
+          }
+          const boostedState: GameState = {
+            ...state,
+            players: state.players.map((p) => (p.id === bot.id ? { ...p, manaPool: bonusPool } : p)),
+            cards: {
+              ...state.cards,
+              [firstOwnCreature.instanceId]: { ...firstOwnCreature, tapped: true },
+            },
+          };
+          const candSpellIds = [
+            ...(state.zones.hands[bot.id] ?? []),
+            ...(state.zones.command[bot.id] ?? []),
+          ];
+          for (const sid of candSpellIds) {
+            if (legal.castableSpellIds.includes(sid)) continue;
+            const sc = state.cards[sid];
+            if (!sc || isLand(sc.card) || isCounterspell(sc)) continue;
+            const { cost, additionalGeneric } = computeEffectiveSpellCost(state, bot, sc, boardLayerMap);
+            if (cost.xCount > 0) continue;
+            if (computeAutoTapPlan(boostedState, bot.id, cost, additionalGeneric, 0, boardLayerMap) !== null) {
+              unlocksSpell = true;
+              break;
+            }
+          }
+        }
+
+        if (hasAristocratsPayoff || unlocksSpell) {
+          return {
+            type: 'ACTIVATE_ABILITY',
+            playerId: bot.id,
+            instanceId: permId,
+            effectId: eff.id,
+          };
+        }
+        continue;
+      }
+
+      // 5c. Finite-cost value sinks (must have tap, mana, or safe sacrificeSelf so zero infinite loops!)
+      const hasFiniteCost = Boolean(eff.activationCost?.tap || eff.activationCost?.mana || eff.activationCost?.sacrificeSelf);
+      if (!hasFiniteCost) continue;
+      // Avoid paying life below 6 life
+      if (eff.activationCost?.life && bot.life - eff.activationCost.life < 6) continue;
+      // Avoid sacrificing non-expendable permanents unless Mind Stone / Clue draw when flooded
+      if (eff.activationCost?.sacrificeSelf) {
+        const isDrawSac = eff.actions.some((a) => a.type === 'draw');
+        if (!isDrawSac || myLands < 5 || myHandSize > 3 || libCount < 3) continue;
+      }
+
+      const isValueAbility = eff.actions.some(
+        (a) =>
+          a.type === 'create_token' ||
+          (a.type === 'draw' && libCount >= 3) ||
+          a.type === 'scry' ||
+          a.type === 'surveil' ||
+          (a.type === 'add_counters' && a.counterType === '+1/+1') ||
+          (a.type === 'pump_until_eot' && state.step === 'precombat_main')
+      );
+      if (!isValueAbility) continue;
+
+      const targets = chooseTargetsForAbilityEffects(
+        state,
+        bot.id,
+        perm.card,
+        [eff],
+        'competitive',
+        boardLayerMap
+      );
+      if (targets === null) continue;
+
+      return {
+        type: 'ACTIVATE_ABILITY',
+        playerId: bot.id,
+        instanceId: permId,
+        effectId: eff.id,
+        targets: targets.length > 0 ? targets : undefined,
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
  * Compute the next smart heuristic `GameAction` for `botPlayerId`, or `null` if the bot
  * has no action to take right now.
  */
@@ -391,9 +2518,15 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
   const bot = state.players.find((p) => p.id === botPlayerId);
   if (!bot || bot.eliminated) return null;
 
+  const difficulty = getDifficulty(bot);
+
   // 1. Resolve PendingChoice if targeted at this bot
   if (state.pendingChoice && state.pendingChoice.playerId === botPlayerId) {
     const choice = state.pendingChoice;
+    const boardLayerMap = hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
+
     switch (choice.kind) {
       case 'undo_approval':
         return {
@@ -414,9 +2547,34 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
 
       case 'discard': {
         const hand = choice.candidateInstanceIds ?? state.zones.hands[botPlayerId] ?? [];
-        const sorted = [...hand].sort(
-          (a, b) => (state.cards[b]?.card.cmc ?? 0) - (state.cards[a]?.card.cmc ?? 0)
-        );
+        const myLands = state.zones.battlefield.filter((id) => {
+          const c = state.cards[id];
+          return c && !isPhasedOut(c) && c.controllerId === botPlayerId && isLand(c.card);
+        }).length;
+        const handLandCount = hand.filter((id) => state.cards[id] && isLand(state.cards[id].card)).length;
+
+        const sorted = [...hand].sort((a, b) => {
+          const ca = state.cards[a];
+          const cb = state.cards[b];
+          if (!ca || !cb) return 0;
+          if (difficulty === 'competitive') {
+            // Lowest keep-value gets discarded FIRST
+            const keepValue = (c: CardInstance) => {
+              if (isLand(c.card)) {
+                return myLands >= 5 && handLandCount > 1 ? 5 : myLands < 4 ? 85 : 35;
+              }
+              let v = 50;
+              if (isRampCard(c) && myLands < 5) v += 30;
+              if (isCounterspell(c) || isRemovalSpell(c)) v += 20;
+              if (isWinconCard(c.card) && myLands >= 4) v += 25;
+              // Penalize uncastable high-CMC cards
+              if (c.card.cmc > myLands + 3) v -= (c.card.cmc - myLands) * 8;
+              return v;
+            };
+            return keepValue(ca) - keepValue(cb);
+          }
+          return (cb.card.cmc ?? 0) - (ca.card.cmc ?? 0);
+        });
         return {
           type: 'RESOLVE_CHOICE',
           playerId: botPlayerId,
@@ -429,18 +2587,47 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
         const candidates = choice.candidateInstanceIds ?? [];
         const myLands = state.zones.battlefield.filter((id) => {
           const c = state.cards[id];
-          return c && c.controllerId === botPlayerId && isLand(c.card);
+          return c && !isPhasedOut(c) && c.controllerId === botPlayerId && isLand(c.card);
         }).length;
+        const handLands = (state.zones.hands[botPlayerId] ?? []).filter(
+          (id) => state.cards[id] && isLand(state.cards[id].card)
+        ).length;
         const bottomIds: string[] = [];
         const topIds: string[] = [];
+
         for (const cid of candidates) {
           const c = state.cards[cid];
           if (!c) continue;
-          const keep =
-            (isLand(c.card) && myLands < 5) || (!isLand(c.card) && myLands >= 3);
+          let keep: boolean;
+          if (difficulty === 'competitive') {
+            if (isLand(c.card)) {
+              keep = myLands < 4 && handLands === 0 ? true : myLands < 3 && handLands <= 1;
+            } else {
+              const playableSoon = c.card.cmc <= myLands + 2 || isRampCard(c);
+              const highImpact =
+                isRemovalSpell(c) || isDrawEngineCard(c.card) || (isWinconCard(c.card) && myLands >= 4);
+              keep = playableSoon || (highImpact && myLands >= 3);
+            }
+          } else {
+            keep = (isLand(c.card) && myLands < 5) || (!isLand(c.card) && myLands >= 3);
+          }
           if (keep) topIds.push(cid);
           else bottomIds.push(cid);
         }
+
+        if (difficulty === 'competitive' && topIds.length > 1) {
+          // Put immediately needed land or lowest-CMC impactful play on top (index 0)
+          topIds.sort((a, b) => {
+            const ca = state.cards[a];
+            const cb = state.cards[b];
+            if (!ca || !cb) return 0;
+            const aNeedLand = isLand(ca.card) && myLands < 4 && handLands === 0 ? 100 : 0;
+            const bNeedLand = isLand(cb.card) && myLands < 4 && handLands === 0 ? 100 : 0;
+            if (aNeedLand !== bNeedLand) return bNeedLand - aNeedLand;
+            return (ca.card.cmc ?? 0) - (cb.card.cmc ?? 0);
+          });
+        }
+
         return {
           type: 'RESOLVE_CHOICE',
           playerId: botPlayerId,
@@ -452,10 +2639,80 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
 
       case 'tutor': {
         const opts = choice.options;
-        // Prefer ramp early, high-impact creature/spell later
+        if (difficulty === 'competitive' && opts.length > 0) {
+          const myLands = state.zones.battlefield.filter((id) => {
+            const c = state.cards[id];
+            return c && !isPhasedOut(c) && c.controllerId === botPlayerId && isLand(c.card);
+          }).length;
+          const ownCreatures = state.zones.battlefield.filter((id) => {
+            const c = state.cards[id];
+            return c && !isPhasedOut(c) && c.controllerId === botPlayerId && isActiveCreature(c, state.turnNumber);
+          }).length;
+          let oppCreatures = 0;
+          let oppTotalPower = 0;
+          let oppMaxThreat = 0;
+          for (const id of state.zones.battlefield) {
+            const c = state.cards[id];
+            if (!c || isPhasedOut(c) || c.controllerId === botPlayerId || !isActiveCreature(c, state.turnNumber)) {
+              continue;
+            }
+            oppCreatures += 1;
+            const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+            oppTotalPower += Math.max(0, pt?.power ?? 0);
+            oppMaxThreat = Math.max(oppMaxThreat, scoreCreatureThreat(state, id, boardLayerMap));
+          }
+          const myHandSize = state.zones.hands[botPlayerId]?.length ?? 0;
+
+          const scoredOpts = [...opts].sort((a, b) => {
+            const scoreTutorOpt = (o: (typeof opts)[number]) => {
+              const inst = o.instanceId ? state.cards[o.instanceId] : undefined;
+              if (!inst) return 0;
+              const c = inst.card;
+              let s = 10;
+
+              // Behind on board -> Board Wipe!
+              if (isBoardWipeCard(c) && (oppCreatures >= ownCreatures + 2 || oppTotalPower >= bot.life * 0.55)) {
+                s += 110;
+              }
+              // Ready to win -> Finisher / Wincon!
+              if (isWinconCard(c) && (myLands >= 5 || ownCreatures >= 3)) {
+                s += 105;
+              }
+              // Early game -> Fast ramp (Sol Ring, Arcane Signet, etc.)
+              if (myLands < 4 && isRampCard(inst)) {
+                s += c.name.toLowerCase() === 'sol ring' ? 100 : 85;
+              }
+              // Scary opposing creature/commander -> Cheap targeted removal!
+              if (oppMaxThreat >= 12 && isRemovalSpell(inst) && !isBoardWipeCard(c)) {
+                s += 95 - Math.min(20, c.cmc * 3);
+              }
+              // Low on cards -> Card draw engine!
+              if (myHandSize <= 2 && isDrawEngineCard(c)) {
+                s += 80;
+              }
+              // General high-value card bonuses
+              if (isDrawEngineCard(c)) s += 20;
+              if (isRampCard(inst) && c.cmc <= 2) s += 15;
+              if (isCreature(c)) s += 12 + Math.min(10, c.cmc);
+              // Prefer castable soon
+              if (c.cmc <= myLands + 2) s += 10;
+              return s;
+            };
+            return scoreTutorOpt(b) - scoreTutorOpt(a);
+          });
+
+          const picked = scoredOpts[0];
+          return {
+            type: 'RESOLVE_CHOICE',
+            playerId: botPlayerId,
+            choiceId: choice.id,
+            selectedIds: picked ? [picked.id] : [],
+          };
+        }
+
         const picked =
           opts.find((o) => o.label.toLowerCase() === 'sol ring') ??
-          opts.find((o) => o.instanceId && isCreature(state.cards[o.instanceId].card)) ??
+          opts.find((o) => o.instanceId && state.cards[o.instanceId] && isCreature(state.cards[o.instanceId].card)) ??
           opts[0];
         return {
           type: 'RESOLVE_CHOICE',
@@ -466,7 +2723,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       }
 
       case 'modal': {
-        // Pick ONLY valid modes that currently have legal targets (defensively filters even if choice wasn't pre-filtered)
+        // Pick ONLY valid modes that currently have legal targets
         const stackItem = state.stack.find((s) => s.id === choice.stackItemId);
         let candidateOpts = choice.options;
         if (stackItem?.card) {
@@ -485,7 +2742,6 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
           }
         }
         const picked = candidateOpts.slice(0, choice.minSelections).map((o) => o.id);
-        // Defensive fallback: if a manually-constructed allowDuplicates choice had fewer options than minSelections
         while (picked.length < choice.minSelections && candidateOpts.length > 0) {
           picked.push(candidateOpts[picked.length % candidateOpts.length].id);
         }
@@ -506,6 +2762,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
               stackItem.compiledEffects ?? compileCard(stackItem.card).effects
             )
         );
+        const archenemyId = difficulty === 'competitive' ? getArchenemyPlayerId(state, botPlayerId, boardLayerMap) : null;
         const scoredOpts = [...choice.options].sort((a, b) => {
           const scoreOpt = (o: (typeof choice.options)[number]) => {
             if (o.target?.type === 'card') {
@@ -513,10 +2770,17 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
               if (!c) return 0;
               const isOwn = c.controllerId === botPlayerId;
               const sideBonus = wantOwn ? (isOwn ? 100 : 0) : isOwn ? 0 : 100;
-              return sideBonus + (isCreature(c.card) ? scoreCreatureThreat(state, c.instanceId) : c.card.cmc);
+              const archenemyBonus = !wantOwn && !isOwn && c.controllerId === archenemyId ? 10 : 0;
+              return (
+                sideBonus +
+                archenemyBonus +
+                (isCreature(c.card) ? scoreCreatureThreat(state, c.instanceId, boardLayerMap) : c.card.cmc)
+              );
             }
             if (o.target?.type === 'player') {
-              return o.target.playerId !== botPlayerId ? 80 : 0;
+              if (o.target.playerId === botPlayerId) return 0;
+              if (difficulty === 'competitive' && o.target.playerId === archenemyId) return 95;
+              return 80;
             }
             return 50;
           };
@@ -533,6 +2797,19 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
 
       case 'manual_resolve':
       case 'mulligan_bottom': {
+        if (choice.kind === 'mulligan_bottom' && difficulty === 'competitive') {
+          const scored = [...choice.options].sort((a, b) => {
+            const ca = a.instanceId ? state.cards[a.instanceId] : undefined;
+            const cb = b.instanceId ? state.cards[b.instanceId] : undefined;
+            return (cb?.card.cmc ?? 0) - (ca?.card.cmc ?? 0);
+          });
+          return {
+            type: 'RESOLVE_CHOICE',
+            playerId: botPlayerId,
+            choiceId: choice.id,
+            selectedIds: scored.slice(0, choice.minSelections).map((o) => o.id),
+          };
+        }
         const picked = choice.options.slice(0, choice.minSelections).map((o) => o.id);
         return {
           type: 'RESOLVE_CHOICE',
@@ -544,10 +2821,9 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     }
   }
 
-  // 2. London Mulligan decision
+  // 2. London Mulligan decision (distinct thresholds per difficulty tier)
   if (state.status === 'mulligan') {
     if (bot.hasKeptHand) return null;
-    // In Full Manual mode, bots act as passive dummy seats: keep opening hand cleanly
     if (state.settings.rulesMode === 'full_manual') {
       return { type: 'KEEP_HAND', playerId: botPlayerId, bottomInstanceIds: [] };
     }
@@ -555,8 +2831,36 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     const landIds = handIds.filter((id) => state.cards[id] && isLand(state.cards[id].card));
     const nonLandIds = handIds.filter((id) => !landIds.includes(id));
 
-    const shouldKeep =
-      bot.mulliganCount >= 2 || (landIds.length >= 2 && landIds.length <= 5) || handIds.length < 7;
+    let shouldKeep: boolean;
+    if (difficulty === 'casual') {
+      // Soft mulligan: keeps 1–6 lands; max 1 mulligan
+      shouldKeep =
+        bot.mulliganCount >= 1 || (landIds.length >= 1 && landIds.length <= 6) || handIds.length < 7;
+    } else if (difficulty === 'competitive') {
+      // Sharp mulligan: prefers 2–4 lands + ramp/playable early curve (<= 3 CMC); up to 3 mulligans
+      const hasRamp = nonLandIds.some((id) => state.cards[id] && isRampCard(state.cards[id]));
+      const hasEarlyCurve = nonLandIds.some((id) => {
+        const c = state.cards[id];
+        return c && (isRampCard(c) || c.card.cmc <= 3);
+      });
+      if (bot.mulliganCount >= 3 || handIds.length < 7) {
+        shouldKeep = true;
+      } else if (landIds.length <= 1 || landIds.length >= 6) {
+        shouldKeep = false;
+      } else if (bot.mulliganCount === 0) {
+        shouldKeep =
+          (landIds.length >= 2 && landIds.length <= 4 && hasEarlyCurve) ||
+          (landIds.length === 5 && hasRamp);
+      } else {
+        shouldKeep =
+          (landIds.length >= 2 && landIds.length <= 4) ||
+          (landIds.length === 5 && hasEarlyCurve);
+      }
+    } else {
+      // Standard: keeps 2–5 land hands; max 2 mulligans
+      shouldKeep =
+        bot.mulliganCount >= 2 || (landIds.length >= 2 && landIds.length <= 5) || handIds.length < 7;
+    }
 
     if (!shouldKeep) {
       return { type: 'TAKE_MULLIGAN', playerId: botPlayerId };
@@ -566,11 +2870,24 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       0,
       bot.mulliganCount - (state.settings.freeFirstMulligan ? 1 : 0)
     );
+    const surplusLands = difficulty === 'competitive'
+      ? (landIds.length > 3 ? landIds.slice(3) : [])
+      : (landIds.length > 4 ? landIds.slice(4) : []);
+    const sortedNonLandsForBottom = [...nonLandIds].sort((a, b) => {
+      const ca = state.cards[a];
+      const cb = state.cards[b];
+      if (!ca || !cb) return 0;
+      if (difficulty === 'competitive') {
+        // Keep ramp and low-CMC early plays; bottom highest-CMC slow cards first
+        const aKeep = (isRampCard(ca) ? 100 : 0) - ca.card.cmc * 5;
+        const bKeep = (isRampCard(cb) ? 100 : 0) - cb.card.cmc * 5;
+        return aKeep - bKeep;
+      }
+      return (cb.card.cmc ?? 0) - (ca.card.cmc ?? 0);
+    });
     const bottomCandidates = [
-      ...(landIds.length > 4 ? landIds.slice(4) : []),
-      ...[...nonLandIds].sort(
-        (a, b) => (state.cards[b]?.card.cmc ?? 0) - (state.cards[a]?.card.cmc ?? 0)
-      ),
+      ...surplusLands,
+      ...sortedNonLandsForBottom,
       ...landIds,
     ];
     const bottomInstanceIds = Array.from(new Set(bottomCandidates)).slice(0, requiredBottom);
@@ -588,7 +2905,6 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     return null;
   }
 
-  // In Full Manual mode, never auto-dump cards for free; bot passes priority cleanly
   if (state.settings.rulesMode === 'full_manual') {
     return { type: 'PASS_PRIORITY', playerId: botPlayerId };
   }
@@ -600,158 +2916,15 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
   const activePlayer = state.players[state.activePlayerIndex];
   const isActive = activePlayer?.id === botPlayerId;
 
-  // 3a. Declare Blockers (when bot is defending incoming attackers and hasn't declared blockers yet)
-  if (state.step === 'declare_blockers') {
-    const incoming = state.combat.attackers.filter((a) => a.defendingPlayerId === botPlayerId);
-    const alreadyDeclared = hasDefenderDeclaredBlockers(state, botPlayerId);
-    if (incoming.length > 0 && !alreadyDeclared) {
-      const availableBlockers = getEligibleBlockers(state, botPlayerId);
-      if (availableBlockers.length > 0) {
-        const blocks: Array<{ blockerId: string; blockingAttackerId: string }> = [];
-        const usedBlockers = new Set<string>();
-
-        const totalIncomingPower = incoming.reduce((sum, a) => {
-          const pt = getEffectivePowerToughness(state, a.attackerId);
-          return sum + Math.max(0, pt?.power ?? 0);
-        }, 0);
-        const isLethalIncoming = totalIncomingPower >= bot.life;
-
-        // Sort attackers by highest threat first
-        const sortedIncoming = [...incoming].sort(
-          (a, b) => scoreCreatureThreat(state, b.attackerId) - scoreCreatureThreat(state, a.attackerId)
-        );
-
-        for (const atk of sortedIncoming) {
-          const atkPt = getEffectivePowerToughness(state, atk.attackerId);
-          const atkKws = getEffectiveKeywords(state, atk.attackerId);
-          const needsTwo = hasKeyword(atkKws, 'menace');
-          const candidates = availableBlockers.filter(
-            (bid) => !usedBlockers.has(bid) && canCreatureBlockAttacker(state, bid, atk.attackerId)
-          );
-          if (candidates.length === 0) continue;
-          if (needsTwo && candidates.length < 2) continue;
-
-          if (needsTwo) {
-            if (isLethalIncoming || (atkPt?.power ?? 0) >= 4) {
-              blocks.push(
-                { blockerId: candidates[0], blockingAttackerId: atk.attackerId },
-                { blockerId: candidates[1], blockingAttackerId: atk.attackerId }
-              );
-              usedBlockers.add(candidates[0]);
-              usedBlockers.add(candidates[1]);
-            }
-            continue;
-          }
-
-          // Prefer a blocker that survives combat or trades favorably; chump block if lethal incoming
-          const favorable = candidates.find((bid) => {
-            const bPt = getEffectivePowerToughness(state, bid);
-            if (!bPt || !atkPt) return false;
-            const survives = bPt.toughness > atkPt.power && !hasKeyword(atkKws, 'deathtouch');
-            const killsAttacker =
-              bPt.power >= atkPt.toughness || hasKeyword(getEffectiveKeywords(state, bid), 'deathtouch');
-            return survives || (killsAttacker && scoreCreatureThreat(state, atk.attackerId) >= scoreCreatureThreat(state, bid));
-          });
-
-          const chosenBlocker =
-            favorable ??
-            (isLethalIncoming || (state.cards[atk.attackerId]?.isCommander && (atkPt?.power ?? 0) >= 5)
-              ? [...candidates].sort((a, b) => scoreCreatureThreat(state, a) - scoreCreatureThreat(state, b))[0]
-              : undefined);
-
-          if (chosenBlocker) {
-            blocks.push({ blockerId: chosenBlocker, blockingAttackerId: atk.attackerId });
-            usedBlockers.add(chosenBlocker);
-          }
-        }
-
-        if (blocks.length > 0) {
-          return {
-            type: 'DECLARE_BLOCKERS',
-            playerId: botPlayerId,
-            blockers: blocks,
-          };
-        }
-      }
-      return {
-        type: 'DECLARE_BLOCKERS',
-        playerId: botPlayerId,
-        blockers: [],
-      };
-    }
-    return { type: 'PASS_PRIORITY', playerId: botPlayerId };
-  }
-
-  // 3b. Declare Attackers
-  if (state.step === 'declare_attackers' && isActive && state.combat.attackers.length === 0) {
-    const eligible = getEligibleAttackers(state, botPlayerId);
-    const opponents = state.players.filter((p) => p.id !== botPlayerId && !p.eliminated);
-    if (eligible.length > 0 && opponents.length > 0) {
-      // Pick opponent with fewest untapped blockers, breaking ties by lowest life
-      const rankedOpponents = [...opponents].sort((a, b) => {
-        const aBlockers = state.zones.battlefield.filter((id) => {
-          const c = state.cards[id];
-          return c && c.controllerId === a.id && isCreature(c.card) && !c.tapped;
-        }).length;
-        const bBlockers = state.zones.battlefield.filter((id) => {
-          const c = state.cards[id];
-          return c && c.controllerId === b.id && isCreature(c.card) && !c.tapped;
-        }).length;
-        return aBlockers - bBlockers || a.life - b.life;
-      });
-
-      const targetOpp = rankedOpponents[0];
-      const oppMaxBlockerPower = state.zones.battlefield.reduce((max, id) => {
-        const c = state.cards[id];
-        if (!c || c.controllerId !== targetOpp.id || !isCreature(c.card) || c.tapped) return max;
-        const pt = getEffectivePowerToughness(state, id);
-        return Math.max(max, pt?.power ?? 0);
-      }, 0);
-
-      const declarations: Array<{ attackerId: string; defendingPlayerId: string }> = [];
-      for (const atkId of eligible) {
-        const goad = getGoadConstraints(state, atkId);
-        if (goad.mustAttack && goad.requiredDefendingPlayerIds.length > 0) {
-          const legalTarget =
-            rankedOpponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id)) ??
-            opponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id));
-          if (legalTarget) {
-            declarations.push({ attackerId: atkId, defendingPlayerId: legalTarget.id });
-            continue;
-          }
-        }
-        const pt = getEffectivePowerToughness(state, atkId);
-        if (!pt || pt.power <= 0) continue;
-        const kws = getEffectiveKeywords(state, atkId);
-        const safe =
-          oppMaxBlockerPower === 0 ||
-          hasKeyword(kws, 'flying') ||
-          hasKeyword(kws, 'indestructible') ||
-          hasKeyword(kws, 'vigilance') ||
-          pt.toughness > oppMaxBlockerPower ||
-          (bot.botDifficulty !== 'casual' && pt.power >= 3);
-        if (safe) {
-          declarations.push({ attackerId: atkId, defendingPlayerId: targetOpp.id });
-        }
-      }
-
-      if (declarations.length > 0) {
-        return {
-          type: 'DECLARE_ATTACKERS',
-          playerId: botPlayerId,
-          attackers: declarations,
-        };
-      }
-    }
-    return { type: 'PASS_PRIORITY', playerId: botPlayerId };
-  }
-
-  // 3c. Stack interaction (counter big opposing spells if bot holds counterspell)
+  // 3a. Stack interaction (counterspells on opposing spells — skipped entirely by Casual!)
   if (state.stack.length > 0) {
+    if (difficulty === 'casual') {
+      return { type: 'PASS_PRIORITY', playerId: botPlayerId };
+    }
     for (const spellId of legal.castableSpellIds) {
       const card = state.cards[spellId];
       if (!card || !isCounterspell(card)) continue;
-      const targets = chooseTargetForBotSpell(state, botPlayerId, card, boardLayerMap);
+      const targets = chooseTargetForBotSpell(state, botPlayerId, card, difficulty, boardLayerMap);
       if (targets && targets.length > 0) {
         return {
           type: 'CAST_SPELL',
@@ -764,14 +2937,76 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     return { type: 'PASS_PRIORITY', playerId: botPlayerId };
   }
 
-  // 3d. Main Phase decisions (when active & stack is empty)
+  // 3b. Declare Blockers (and post-blocker / no-blocker competitive instant removal!)
+  if (state.step === 'declare_blockers') {
+    const incoming = state.combat.attackers.filter((a) => a.defendingPlayerId === botPlayerId);
+    const alreadyDeclared = hasDefenderDeclaredBlockers(state, botPlayerId);
+    const availableBlockers = getEligibleBlockers(state, botPlayerId);
+
+    // Competitive: if we have no legal blockers (or already declared blockers) and hold instant removal, snipe attacker BEFORE combat damage!
+    if (
+      difficulty === 'competitive' &&
+      !isActive &&
+      (alreadyDeclared || incoming.length === 0 || availableBlockers.length === 0)
+    ) {
+      const instantPlay = tryCompetitiveOpponentTurnInteraction(state, bot, legal, boardLayerMap);
+      if (instantPlay) return instantPlay;
+    }
+
+    if (incoming.length > 0 && !alreadyDeclared) {
+      const blocks = computeBotBlockers(state, bot, difficulty, boardLayerMap);
+      return {
+        type: 'DECLARE_BLOCKERS',
+        playerId: botPlayerId,
+        blockers: blocks,
+      };
+    }
+    return { type: 'PASS_PRIORITY', playerId: botPlayerId };
+  }
+
+  // 3c. Beginning of Combat (Competitive: Rogue's Passage before Declare Attackers if entered directly)
+  if (state.step === 'beginning_of_combat' && isActive && difficulty === 'competitive') {
+    const evasionAction = tryActivatePrecombatEvasion(state, bot, legal, boardLayerMap);
+    if (evasionAction) return evasionAction;
+  }
+
+  // 3d. Declare Attackers
+  if (state.step === 'declare_attackers') {
+    if (isActive && state.combat.attackers.length === 0) {
+      const declarations = computeBotAttackers(state, bot, difficulty, boardLayerMap);
+      if (declarations.length > 0) {
+        return {
+          type: 'DECLARE_ATTACKERS',
+          playerId: botPlayerId,
+          attackers: declarations,
+        };
+      }
+      return { type: 'PASS_PRIORITY', playerId: botPlayerId };
+    }
+
+    // Competitive opponent-turn combat interaction during declare_attackers (after opponent declared attackers!)
+    if (!isActive && difficulty === 'competitive' && state.combat.attackers.length > 0) {
+      const instantPlay = tryCompetitiveOpponentTurnInteraction(state, bot, legal, boardLayerMap);
+      if (instantPlay) return instantPlay;
+    }
+
+    return { type: 'PASS_PRIORITY', playerId: botPlayerId };
+  }
+
+  // 3e. Opponent End-Step Interaction (Competitive only: instant removal, instant draw, Krenko/fetch before own turn!)
+  if (!isActive && difficulty === 'competitive' && state.step === 'end_step') {
+    const instantPlay = tryCompetitiveOpponentTurnInteraction(state, bot, legal, boardLayerMap);
+    if (instantPlay) return instantPlay;
+  }
+
+  // 3f. Main Phase decisions (when active & stack is empty)
   if (isActive && (state.step === 'precombat_main' || state.step === 'postcombat_main')) {
-    // Priority 1: Play a land (prefer rainbow lands and colors missing from battlefield)
+    // Priority 1: Play a land (prefer rainbow lands, missing colors, and untapped lands)
     if (legal.canPlayLand && legal.playableLandIds.length > 0) {
       const existingColors = new Set<string>();
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
-        if (c && c.controllerId === botPlayerId && isLand(c.card)) {
+        if (c && !isPhasedOut(c) && c.controllerId === botPlayerId && isLand(c.card)) {
           for (const m of c.card.producedMana ?? []) existingColors.add(m);
         }
       }
@@ -782,7 +3017,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
         const nameLower = c.card.name.toLowerCase();
         if (nameLower === 'command tower') score += 20;
         const entersTapped = /enters(?: the battlefield)? tapped/i.test(c.card.oracleText ?? '');
-        if (!entersTapped) score += 5;
+        if (!entersTapped) score += difficulty === 'competitive' ? 8 : 5;
         const produced = c.card.producedMana ?? [];
         if (produced.some((m) => !existingColors.has(m))) score += 12;
         score += produced.length;
@@ -792,16 +3027,41 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       return { type: 'PLAY_LAND', playerId: botPlayerId, instanceId: bestLand };
     }
 
-    // Priority 2: Cast spells in strategic order:
-    // Ramp -> Commander -> Creatures / Auras / Enchantments / Artifacts -> Draw -> Removal (if opponent has threats)
+    // Priority 2: Cast spells in strategic order
     if (legal.castableSpellIds.length > 0) {
+      const ownCreatures = state.zones.battlefield.filter((bid) => {
+        const c = state.cards[bid];
+        return c && !isPhasedOut(c) && c.controllerId === botPlayerId && isActiveCreature(c, state.turnNumber);
+      });
+      const oppCreatures = state.zones.battlefield.filter((bid) => {
+        const c = state.cards[bid];
+        return c && !isPhasedOut(c) && c.controllerId !== botPlayerId && isActiveCreature(c, state.turnNumber);
+      });
+      const ownCount = ownCreatures.length;
+      const oppCount = oppCreatures.length;
+      const ownTotalPower = ownCreatures.reduce(
+        (sum, id) => sum + Math.max(0, getEffectivePowerToughness(state, id, boardLayerMap)?.power ?? 0),
+        0
+      );
+      const oppTotalPower = oppCreatures.reduce(
+        (sum, id) => sum + Math.max(0, getEffectivePowerToughness(state, id, boardLayerMap)?.power ?? 0),
+        0
+      );
+      const oppMaxThreat = oppCreatures.reduce(
+        (max, id) => Math.max(max, scoreCreatureThreat(state, id, boardLayerMap)),
+        0
+      );
+      const myLands = state.zones.battlefield.filter((bid) => {
+        const c = state.cards[bid];
+        return c && !isPhasedOut(c) && c.controllerId === botPlayerId && isLand(c.card);
+      }).length;
+
       const scored = legal.castableSpellIds
         .map((id) => {
           const inst = state.cards[id];
           if (!inst) return { id, priority: -1, targets: null as TargetRef[] | null, xValue: undefined as number | undefined };
           if (isCounterspell(inst)) return { id, priority: -1, targets: null, xValue: undefined };
 
-          // Compute excess available mana for {X} spells; skip casting {X} spells when max affordable X === 0!
           const { cost } = computeEffectiveSpellCost(state, bot, inst, boardLayerMap);
           let xValue: number | undefined;
           if (cost.xCount > 0) {
@@ -812,28 +3072,77 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
             xValue = bestX;
           }
 
-          const targets = chooseTargetForBotSpell(state, botPlayerId, inst, boardLayerMap);
+          const targets = chooseTargetForBotSpell(state, botPlayerId, inst, difficulty, boardLayerMap);
           if (targets === null) return { id, priority: -1, targets: null, xValue: undefined };
 
           let priority = 30;
-          if (isRampCard(inst)) priority = 90;
-          else if (inst.isCommander && inst.zone === 'command') priority = 80;
-          else if (isCreature(inst.card)) priority = 65 + Math.min(10, inst.card.cmc);
-          else if (isAura(inst.card)) priority = 58;
-          else if (isEquipment(inst.card) || isArtifact(inst.card)) priority = 55;
-          else if (isRemovalSpell(inst)) {
-            // Avoid casting board wipe when bot is ahead on creatures
-            const isWipe = /all creatures/i.test(inst.card.oracleText ?? '');
-            const ownCount = state.zones.battlefield.filter(
-              (bid) => state.cards[bid]?.controllerId === botPlayerId && isCreature(state.cards[bid].card)
-            ).length;
-            const oppCount = state.zones.battlefield.filter(
-              (bid) => state.cards[bid]?.controllerId !== botPlayerId && isCreature(state.cards[bid].card)
-            ).length;
-            if (isWipe && oppCount <= ownCount) {
-              return { id, priority: -1, targets: null, xValue: undefined };
+          if (difficulty === 'competitive') {
+            const isWipe = isBoardWipeCard(inst.card);
+            const compiled = compileCard(inst.card);
+            const burnAmt = getDirectPlayerBurnAmount(inst.card, compiled.effects);
+            const isLethalBurn =
+              burnAmt > 0 &&
+              targets.some((t) => {
+                if (t.type !== 'player' || t.playerId === botPlayerId) return false;
+                const opp = state.players.find((p) => p.id === t.playerId);
+                return Boolean(opp && opp.life <= burnAmt);
+              });
+
+            if (isLethalBurn) {
+              priority = 120;
+            } else if (isWipe) {
+              if (oppCount >= ownCount + 2 || oppTotalPower >= ownTotalPower + 8) {
+                priority = 92;
+              } else {
+                return { id, priority: -1, targets: null, xValue: undefined };
+              }
+            } else if (isRampCard(inst)) {
+              priority = myLands < 5 ? 95 : 70;
+            } else if (inst.isCommander && inst.zone === 'command') {
+              priority = 86;
+            } else if (isDrawEngineCard(inst.card)) {
+              priority = 84;
+            } else if (isPlaneswalker(inst.card)) {
+              priority = 82;
+            } else if (isWinconCard(inst.card) && ownCount >= 2 && state.step === 'precombat_main') {
+              priority = 96;
+            } else if (isCreature(inst.card)) {
+              const hasteBonus =
+                state.step === 'precombat_main' && hasKeyword(inst.card.keywords, 'haste') ? 10 : 0;
+              priority = 70 + Math.min(10, inst.card.cmc) + hasteBonus;
+            } else if (isRemovalSpell(inst)) {
+              // Hold instant-speed targeted removal on own turn unless opponent has a major threat (>= 10) or commander!
+              if (isInstant(inst.card)) {
+                const targetInst =
+                  targets[0]?.type === 'card' ? state.cards[targets[0].instanceId] : undefined;
+                const urgentTarget =
+                  Boolean(targetInst?.isCommander) ||
+                  oppMaxThreat >= 12 ||
+                  (targetInst && scoreCreatureThreat(state, targetInst.instanceId, boardLayerMap) >= 10);
+                priority = urgentTarget ? 72 : -1;
+              } else {
+                priority = targets.length > 0 || oppCount > 0 ? 76 : -1;
+              }
+            } else if (isAura(inst.card)) {
+              priority = 62;
+            } else if (isEquipment(inst.card) || isArtifact(inst.card) || isEnchantment(inst.card)) {
+              priority = 60;
             }
-            priority = targets.length > 0 || oppCount > 0 ? 50 : -1;
+          } else {
+            // Casual & Standard main-phase sequencing
+            if (isRampCard(inst)) priority = 90;
+            else if (inst.isCommander && inst.zone === 'command') priority = 80;
+            else if (isPlaneswalker(inst.card)) priority = 72;
+            else if (isCreature(inst.card)) priority = 65 + Math.min(10, inst.card.cmc);
+            else if (isAura(inst.card)) priority = 58;
+            else if (isEquipment(inst.card) || isArtifact(inst.card)) priority = 55;
+            else if (isRemovalSpell(inst)) {
+              const isWipe = isBoardWipeCard(inst.card);
+              if (isWipe && oppCount <= ownCount) {
+                return { id, priority: -1, targets: null, xValue: undefined };
+              }
+              priority = targets.length > 0 || oppCount > 0 ? 50 : -1;
+            }
           }
 
           return { id, priority, targets, xValue };
@@ -846,67 +3155,15 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
           type: 'CAST_SPELL',
           playerId: botPlayerId,
           instanceId: scored[0].id,
-          targets: scored[0].targets ?? undefined,
+          targets: scored[0].targets && scored[0].targets.length > 0 ? scored[0].targets : undefined,
           xValue: scored[0].xValue,
         };
       }
     }
 
-    // Priority 3: Activate unattached Equipment or ramp-sacrifice creatures (verifying EACH specific ability's cost!)
-    for (const permId of legal.activatablePermanentIds) {
-      const perm = state.cards[permId];
-      if (!perm) continue;
-      const compiled = compileCard(perm.card);
-
-      // Equip unattached equipment to strongest creature (check THAT specific equip/reconfigure ability is payable!)
-      if (!perm.attachedTo) {
-        const affordableEquipEff = compiled.effects.find(
-          (e) =>
-            e.timing === 'activated' &&
-            e.actions.some((a) => a.type === 'equip') &&
-            canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap)
-        );
-        if (affordableEquipEff) {
-          const bestCreature = state.zones.battlefield
-            .filter((id) => {
-              const c = state.cards[id];
-              return (
-                c &&
-                c.controllerId === botPlayerId &&
-                isCreature(c.card) &&
-                id !== permId &&
-                canTargetPermanent(state, id, botPlayerId, boardLayerMap)
-              );
-            })
-            .sort((a, b) => scoreCreatureThreat(state, b, boardLayerMap) - scoreCreatureThreat(state, a, boardLayerMap))[0];
-          if (bestCreature) {
-            return {
-              type: 'ACTIVATE_ABILITY',
-              playerId: botPlayerId,
-              instanceId: permId,
-              effectId: affordableEquipEff.id,
-              targets: [{ type: 'card', instanceId: bestCreature }],
-            };
-          }
-        }
-      }
-
-      // Activate ramp sacrifice abilities (Evolving Wilds, Terramorphic Expanse, Sakura-Tribe Elder)
-      const rampEff = compiled.effects.find(
-        (e) =>
-          e.timing === 'activated' &&
-          e.actions.some((a) => a.type === 'ramp_basic_land') &&
-          canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap)
-      );
-      if (rampEff) {
-        return {
-          type: 'ACTIVATE_ABILITY',
-          playerId: botPlayerId,
-          instanceId: permId,
-          effectId: rampEff.id,
-        };
-      }
-    }
+    // Priority 3: Activated Abilities (tiered: Casual = equip/fetch; Standard = +PW loyalty; Competitive = full suite!)
+    const actAction = tryMainPhaseActivatedAbilities(state, bot, legal, difficulty, boardLayerMap);
+    if (actAction) return actAction;
   }
 
   return { type: 'PASS_PRIORITY', playerId: botPlayerId };

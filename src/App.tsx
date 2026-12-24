@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  BotDifficulty,
   Deck,
   GameAction,
   GameRoom,
@@ -520,7 +521,11 @@ function AuthenticatedApp({
 
   // Quick 4-Player Pod vs. 3 AI Bots launch
   const handleQuickBotPod = useCallback(
-    async (playerDeck: Deck, rulesMode: RulesMode = 'auto') => {
+    async (
+      playerDeck: Deck,
+      rulesMode: RulesMode = 'auto',
+      botDifficulty: BotDifficulty = 'standard'
+    ) => {
       const otherDecks = decks.filter((d) => d.id !== playerDeck.id);
       const botDecks: Deck[] = [];
       for (let i = 0; i < 3; i += 1) {
@@ -548,7 +553,7 @@ function AuthenticatedApp({
         uid: string;
         name: string;
         isBot: boolean;
-        botDifficulty: 'standard';
+        botDifficulty: BotDifficulty;
         deck: Deck;
       }> = [];
 
@@ -556,13 +561,13 @@ function AuthenticatedApp({
         const bDeck = botDecks[i];
         const cmdShort = bDeck.commanders[0]?.cardName.split(',')[0];
         const botName = cmdShort ? `${cmdShort} (Bot)` : BOT_NAMES[i];
-        await roomService.addBotToRoom(room.id, botName, bDeck);
+        await roomService.addBotToRoom(room.id, botName, bDeck, botDifficulty);
         botPlayers.push({
           id: `bot-${i + 1}`,
           uid: `bot-${i + 1}`,
           name: botName,
           isBot: true,
-          botDifficulty: 'standard',
+          botDifficulty,
           deck: bDeck,
         });
       }
@@ -585,6 +590,7 @@ function AuthenticatedApp({
           id: seatedBots[idx]?.playerId ?? bp.id,
           uid: seatedBots[idx]?.uid ?? seatedBots[idx]?.playerId ?? bp.uid,
           name: seatedBots[idx]?.displayName ?? bp.name,
+          botDifficulty: seatedBots[idx]?.botDifficulty ?? bp.botDifficulty,
         })),
       ];
 
@@ -740,7 +746,7 @@ function AuthenticatedApp({
           uid: pid,
           name,
           isBot,
-          botDifficulty: isBot ? ('standard' as const) : undefined,
+          botDifficulty: isBot ? (config.botDifficulty ?? 'standard') : undefined,
           deck: config.seatDecks[idx],
           life: config.startingLife,
           startingMana: config.startingMana,
