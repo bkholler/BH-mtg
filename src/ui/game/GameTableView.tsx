@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Flag, FlaskConical, LogOut, RotateCcw, Trophy, UserCheck, Users, WifiOff, X, Zap } from 'lucide-react';
+import { Eye, Flag, FlaskConical, LogOut, RotateCcw, Trophy, UserCheck, Users, WifiOff, X, Zap } from 'lucide-react';
 import {
   getAttackablePlaneswalkers,
   getLegalActions,
@@ -7,6 +7,16 @@ import {
   isCardPermanentFace,
   isPureLandCard,
 } from '@/engine';
+import {
+  buildMatchReplayFromGame,
+  buildReplayFilename,
+  captureTurnCheckpoint,
+  exportReplayAsMarkdown,
+  exportReplayAsText,
+  replayService,
+  summarizeActionForReplay,
+} from '@/services';
+import { ReplayViewerModal } from '@/ui/replay/ReplayViewerModal';
 import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
 import { TutorialOverlay, useTutorial } from '@/ui/tutorial';
 import type {
@@ -14,7 +24,12 @@ import type {
   GameAction,
   GameRoom,
   GameState,
+  MatchReplay,
+  QuickTablePingId,
+  ReplayActionRecord,
+  ReplayTurnCheckpoint,
   RoomSeat,
+  RoomTablePing,
   StackItem,
   TargetRef,
 } from '@/types';
@@ -40,6 +55,7 @@ import { OpponentsStrip } from './OpponentsStrip';
 import { PendingChoiceModal } from './PendingChoiceModal';
 import { QuadTableLayout } from './QuadTableLayout';
 import { RightSidebar, type MobileSidebarTab } from './RightSidebar';
+import { TABLE_PING_THROTTLE_MS, TABLE_PING_TTL_MS } from './tablePings';
 import { TabletopAssistDrawer, type AssistTab } from './TabletopAssistDrawer';
 import { TopControlBar } from './TopControlBar';
 import { VictoryOverlay } from './VictoryOverlay';
@@ -59,6 +75,13 @@ export interface GameTableViewProps {
   gameState: GameState;
   myPlayerId: string;
   isHost: boolean;
+  isSpectator?: boolean;
+  onSwitchSpectatedSeat?: (playerId: string) => void;
+  allowSpectatorHandView?: boolean;
+  onToggleSpectatorHandView?: (allow: boolean) => void;
+  onSendTablePing?: (pingId: QuickTablePingId, message: string) => void;
+  savedByUid?: string;
+  savedByName?: string;
   sandboxMode?: boolean;
   onSwitchSandboxSeat?: (playerId: string) => void;
   onResetSandbox?: () => void;
@@ -72,6 +95,13 @@ export function GameTableView({
   gameState,
   myPlayerId,
   isHost,
+  isSpectator = false,
+  onSwitchSpectatedSeat,
+  allowSpectatorHandView,
+  onToggleSpectatorHandView,
+  onSendTablePing,
+  savedByUid,
+  savedByName,
   sandboxMode = false,
   onSwitchSandboxSeat,
   onResetSandbox,
@@ -79,8 +109,173 @@ export function GameTableView({
   onDispatchAction,
   onExitGame,
 }: GameTableViewProps): React.JSX.Element {
-  // Persistent user display preferences (Full Card vs Arena Art Tile, 3D Focus / 4-Player Full Quad / 3D Tilted Quad, Playmat Tint, Animations)
+  // Persistent user display preferences (Full Card vs Arena Art Tile, Card Sleeves, Playmat Tint, Animations)
   const { prefs, updatePrefs, applyPreset, resetPrefs } = useTableDisplayPrefs();
+
+  // Spectators can locally switch which seat sits at the bottom of Focus view
+  const [localSpectatedSeatId, setLocalSpectatedSeatId] = useState<string>(myPlayerId);
+  useEffect(() => {
+    setLocalSpectatedSeatId(myPlayerId);
+  }, [myPlayerId]);
+
+  const effectivePlayerId = useMemo(() => {
+    if (!isSpectator) return myPlayerId;
+    if (gameState.players.some((p) => p.id === localSpectatedSeatId)) {
+      return localSpectatedSeatId;
+    }
+    return gameState.players[0]?.id ?? myPlayerId;
+  }, [isSpectator, myPlayerId, localSpectatedSeatId, gameState.players]);
+
+  const spectatorCount = room.spectators?.length ?? (isSpectator ? 1 : 0);
+  const effectiveAllowSpectatorHand =
+    allowSpectatorHandView ?? Boolean(room.allowSpectatorHandView?.[myPlayerId]);
+  const spectatorCanSeeFocusedHand = Boolean(
+    isSpectator && room.allowSpectatorHandView?.[effectivePlayerId],
+  );
+
+  // Saved Match Replay & Turn Checkpoints tracking
+  const turnCheckpointsRef = useRef<Map<number, ReplayTurnCheckpoint>>(new Map());
+  const actionHistoryRef = useRef<ReplayActionRecord[]>([]);
+  const replayGameIdRef = useRef<string>(gameState.gameId);
+  const [savedReplay, setSavedReplay] = useState<MatchReplay | null>(null);
+  const [replayModalOpen, setReplayModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (replayGameIdRef.current !== gameState.gameId) {
+      replayGameIdRef.current = gameState.gameId;
+      turnCheckpointsRef.current = new Map();
+      actionHistoryRef.current = [];
+      setSavedReplay(null);
+      setReplayModalOpen(false);
+    }
+    const turn = Math.max(1, gameState.turnNumber);
+    if (!turnCheckpointsRef.current.has(turn) || gameState.status === 'finished') {
+      turnCheckpointsRef.current.set(turn, captureTurnCheckpoint(gameState));
+    }
+  }, [gameState]);
+
+  // Strict read-only action guard for spectators + action history recording for replays
+  const safeDispatchAction = useCallback(
+    (action: GameAction) => {
+      if (isSpectator) return;
+      const actor = gameState.players.find((p) => p.id === action.playerId);
+      actionHistoryRef.current = [
+        ...actionHistoryRef.current.slice(-1499),
+        {
+          sequence: gameState.actionSequence + 1,
+          turn: gameState.turnNumber,
+          step: gameState.step,
+          timestamp: new Date().toISOString(),
+          playerId: action.playerId,
+          playerName: actor?.name ?? 'Player',
+          actionType: action.type,
+          summary: summarizeActionForReplay(gameState, action),
+        },
+      ];
+      onDispatchAction(action);
+    },
+    [isSpectator, gameState, onDispatchAction],
+  );
+
+  // Quick Table Pings (Arena-style throttled emotes synced via room.recentPings + local fallback)
+  const [localPings, setLocalPings] = useState<RoomTablePing[]>([]);
+  const [pingCooldownActive, setPingCooldownActive] = useState(false);
+  const [pingTick, setPingTick] = useState(0);
+  const lastPingSentAtRef = useRef<number>(0);
+
+  const handleSendQuickPing = useCallback(
+    (pingId: QuickTablePingId, message: string) => {
+      if (isSpectator) return;
+      const now = Date.now();
+      if (now - lastPingSentAtRef.current < TABLE_PING_THROTTLE_MS) return;
+      lastPingSentAtRef.current = now;
+      setPingCooldownActive(true);
+      window.setTimeout(() => setPingCooldownActive(false), TABLE_PING_THROTTLE_MS);
+
+      const sender = gameState.players.find((p) => p.id === myPlayerId);
+      const localPing: RoomTablePing = {
+        id: `local-ping-${now}`,
+        senderUid: sender?.uid ?? myPlayerId,
+        senderPlayerId: myPlayerId,
+        senderName: sender?.name ?? 'You',
+        pingId,
+        message,
+        createdAt: new Date(now).toISOString(),
+      };
+      setLocalPings((prev) => [...prev.slice(-11), localPing]);
+      onSendTablePing?.(pingId, message);
+    },
+    [isSpectator, gameState.players, myPlayerId, onSendTablePing],
+  );
+
+  const activePingsByPlayer = useMemo<Record<string, RoomTablePing>>(() => {
+    void pingTick;
+    const now = Date.now();
+    const combined = [...(room.recentPings ?? []), ...localPings];
+    const map: Record<string, RoomTablePing> = {};
+    for (const ping of combined) {
+      const ts = Date.parse(ping.createdAt);
+      if (Number.isNaN(ts) || now - ts > TABLE_PING_TTL_MS) continue;
+      const existing = map[ping.senderPlayerId];
+      if (!existing || Date.parse(existing.createdAt) <= ts) {
+        map[ping.senderPlayerId] = ping;
+      }
+    }
+    return map;
+  }, [room.recentPings, localPings, pingTick]);
+
+  const activePingCount = Object.keys(activePingsByPlayer).length;
+  useEffect(() => {
+    if (activePingCount === 0) return;
+    const timer = window.setInterval(() => {
+      setPingTick((t) => t + 1);
+    }, 600);
+    return () => window.clearInterval(timer);
+  }, [activePingCount]);
+
+  const buildCurrentReplay = useCallback((): MatchReplay => {
+    const me = gameState.players.find((p) => p.id === myPlayerId);
+    return buildMatchReplayFromGame({
+      room,
+      gameState,
+      savedByUid: savedByUid ?? me?.uid ?? myPlayerId,
+      savedByName: savedByName ?? me?.name,
+      turnCheckpoints: Array.from(turnCheckpointsRef.current.values()),
+      actionHistory: actionHistoryRef.current,
+    });
+  }, [gameState, myPlayerId, room, savedByName, savedByUid]);
+
+  const handleSaveReplay = useCallback(async (): Promise<MatchReplay | null> => {
+    if (savedReplay) return savedReplay;
+    const built = buildCurrentReplay();
+    const persisted = await replayService.saveReplay(built);
+    setSavedReplay(persisted);
+    return persisted;
+  }, [buildCurrentReplay, savedReplay]);
+
+  const handleExportGameLog = useCallback(
+    (format: 'md' | 'txt') => {
+      const targetReplay = savedReplay ?? buildCurrentReplay();
+      const content =
+        format === 'md'
+          ? exportReplayAsMarkdown(targetReplay)
+          : exportReplayAsText(targetReplay);
+      if (typeof document !== 'undefined' && typeof URL !== 'undefined') {
+        const blob = new Blob([content], {
+          type: format === 'md' ? 'text/markdown;charset=utf-8' : 'text/plain;charset=utf-8',
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = buildReplayFilename(targetReplay, format);
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }
+    },
+    [buildCurrentReplay, savedReplay],
+  );
 
   // Client-side mechanic & keyword VFX diff hook
   const vfx = useGameVfx(gameState, prefs.animations);
@@ -144,30 +339,38 @@ export function GameTableView({
     setManualToolbarOpen(isFullManual && !compactPhone);
   }, [isFullManual]);
 
-  const showManualToolbar = manualToolbarOpen;
+  const showManualToolbar = !isSpectator && manualToolbarOpen;
 
-  const handleCardContextMenu = useCallback((e: React.MouseEvent, instance: CardInstance) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setLibraryContextMenu(null);
-    setPinnedCardId(instance.instanceId);
-    setCardContextMenu({
-      instanceId: instance.instanceId,
-      x: e.clientX,
-      y: e.clientY,
-    });
-  }, []);
+  const handleCardContextMenu = useCallback(
+    (e: React.MouseEvent, instance: CardInstance) => {
+      if (isSpectator) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setLibraryContextMenu(null);
+      setPinnedCardId(instance.instanceId);
+      setCardContextMenu({
+        instanceId: instance.instanceId,
+        x: e.clientX,
+        y: e.clientY,
+      });
+    },
+    [isSpectator],
+  );
 
-  const handleLibraryContextMenu = useCallback((e: React.MouseEvent, targetPlayerId: string) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setCardContextMenu(null);
-    setLibraryContextMenu({
-      targetPlayerId,
-      x: e.clientX,
-      y: e.clientY,
-    });
-  }, []);
+  const handleLibraryContextMenu = useCallback(
+    (e: React.MouseEvent, targetPlayerId: string) => {
+      if (isSpectator) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setCardContextMenu(null);
+      setLibraryContextMenu({
+        targetPlayerId,
+        x: e.clientX,
+        y: e.clientY,
+      });
+    },
+    [isSpectator],
+  );
 
   const activeVisiblePeek = useMemo(() => {
     const peeks = gameState.activePeeks ?? [];
@@ -329,10 +532,22 @@ export function GameTableView({
     return () => window.clearTimeout(t);
   }, [clickNotice]);
 
-  // Read legal actions straight from the deterministic rules engine
+  // Read legal actions straight from the deterministic rules engine (empty/non-interactive for spectators)
   const legalActions = useMemo(
-    () => getLegalActions(gameState, myPlayerId),
-    [gameState, myPlayerId],
+    () =>
+      isSpectator
+        ? {
+            hasPriority: false,
+            canPassPriority: false,
+            playableLandIds: [] as string[],
+            castableSpellIds: [] as string[],
+            canTapForManaIds: [] as string[],
+            activatablePermanentIds: [] as string[],
+            canAttackIds: [] as string[],
+            canBlockIds: [] as string[],
+          }
+        : getLegalActions(gameState, myPlayerId),
+    [gameState, isSpectator, myPlayerId],
   );
 
   const playableLandSet = useMemo(() => new Set(legalActions.playableLandIds), [legalActions.playableLandIds]);
@@ -440,6 +655,8 @@ export function GameTableView({
         }
         return;
       }
+
+      if (isSpectator) return;
 
       // Cockatrice-style Full Manual Tabletop hotkeys (Ctrl+D/S/U/I/F/T/M/Enter)
       if (isFullManual && gameState.status === 'playing' && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
@@ -575,6 +792,7 @@ export function GameTableView({
     isDeclareAttackersActive,
     isDeclareBlockersActive,
     isFullManual,
+    isSpectator,
     legalActions.canPassPriority,
     libraryContextMenu,
     mobileSidebarTab,
@@ -1061,6 +1279,7 @@ export function GameTableView({
       data-table-perspective={prefs.perspective}
       data-table-layout={prefs.layout}
       data-card-style-pref={prefs.cardStyle}
+      data-card-sleeve={prefs.cardSleeve}
       data-playmat-tint-pref={prefs.playmatTint}
       data-auto-skip-upkeep-draw={prefs.autoSkipEmptyUpkeepDraw ? 'on' : 'off'}
     >
@@ -1068,7 +1287,7 @@ export function GameTableView({
       <TopControlBar
         room={room}
         gameState={gameState}
-        myPlayerId={myPlayerId}
+        myPlayerId={effectivePlayerId}
         hasPriority={legalActions.hasPriority}
         canPassPriority={legalActions.canPassPriority}
         assistOpen={assistOpen}
@@ -1077,6 +1296,7 @@ export function GameTableView({
         onApplyPreset={applyPreset}
         onResetPrefs={resetPrefs}
         onToggleAssist={() => {
+          if (isSpectator) return;
           setAssistInitialTab(undefined);
           setAssistOpen((prev) => !prev);
         }}
@@ -1086,12 +1306,94 @@ export function GameTableView({
         }
         hasPinnedCard={Boolean(pinnedCardId)}
         manualToolbarOpen={showManualToolbar}
-        onToggleManualToolbar={() => setManualToolbarOpen((prev) => !prev)}
+        onToggleManualToolbar={() => {
+          if (isSpectator) return;
+          setManualToolbarOpen((prev) => !prev);
+        }}
         guideOpen={tutorial.isOpen}
         onOpenGuide={() => tutorial.openTour('table')}
-        onDispatchAction={onDispatchAction}
+        onDispatchAction={safeDispatchAction}
         onExitGame={onExitGame}
+        isSpectator={isSpectator}
+        spectatorCount={spectatorCount}
+        allowSpectatorHandView={effectiveAllowSpectatorHand}
+        onToggleSpectatorHandView={isSpectator ? undefined : onToggleSpectatorHandView}
+        onSendPing={isSpectator ? undefined : handleSendQuickPing}
+        pingCooldownActive={pingCooldownActive}
       />
+
+      {/* 1.15 Read-Only Live Spectator Banner & Seat Perspective Switcher */}
+      {isSpectator && (
+        <div
+          data-testid="spectator-banner"
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b text-xs shrink-0"
+          style={{
+            backgroundColor: 'rgba(59, 130, 246, 0.12)',
+            borderColor: 'rgba(59, 130, 246, 0.35)',
+          }}
+        >
+          <div className="flex items-center gap-2 flex-wrap">
+            <span
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-semibold"
+              style={{
+                backgroundColor: 'var(--bg-elevated)',
+                color: 'var(--accent-hover)',
+                border: '1px solid rgba(96, 165, 250, 0.45)',
+              }}
+            >
+              <Eye className="w-3.5 h-3.5 shrink-0" />
+              Spectating &middot; {spectatorCount} {spectatorCount === 1 ? 'viewer' : 'viewers'}
+            </span>
+            <span className="text-[11px] hidden sm:inline" style={{ color: 'var(--text-secondary)' }}>
+              Read-only mode
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+              View Seat:
+            </span>
+            {gameState.players.map((p) => {
+              const selected = p.id === effectivePlayerId;
+              const handShared = Boolean(room.allowSpectatorHandView?.[p.id]);
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setLocalSpectatedSeatId(p.id);
+                    onSwitchSpectatedSeat?.(p.id);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer transition-colors"
+                  style={
+                    selected
+                      ? {
+                          backgroundColor: 'var(--accent-primary)',
+                          color: '#ffffff',
+                        }
+                      : {
+                          backgroundColor: 'var(--bg-elevated)',
+                          color: 'var(--text-primary)',
+                          border: '1px solid var(--border-subtle)',
+                        }
+                  }
+                  title={
+                    handShared
+                      ? `${p.name} (sharing hand with spectators)`
+                      : `${p.name} (hand private)`
+                  }
+                >
+                  <span>{p.name}</span>
+                  {handShared && (
+                    <Eye className="w-3 h-3 shrink-0" style={{ color: selected ? '#ffffff' : 'var(--status-buff)' }} />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* 1.25 Full Manual Tabletop Toolbar (always visible in Full Manual mode; toggleable anytime in Auto mode) */}
       {showManualToolbar && gameState.status === 'playing' && (
@@ -1380,7 +1682,7 @@ export function GameTableView({
           {prefs.layout !== 'quad' && (
             <OpponentsStrip
               gameState={gameState}
-              myPlayerId={myPlayerId}
+              myPlayerId={effectivePlayerId}
               disconnectedPlayerIds={disconnectedPlayerIds}
               cardStyle={prefs.cardStyle}
               playmatTint={prefs.playmatTint}
@@ -1396,27 +1698,28 @@ export function GameTableView({
               selectedAttackTarget={defaultAttackTarget}
               draftAttackers={draftAttackers}
               attackablePlaneswalkerIds={attackablePlaneswalkerIds}
-              isDeclareAttackersActive={isDeclareAttackersActive}
+              isDeclareAttackersActive={!isSpectator && isDeclareAttackersActive}
               onSelectAttackTarget={handleSelectAttackTarget}
               onAssignAttackerTarget={handleAssignAttackerTarget}
-              isDeclareBlockersActive={isDeclareBlockersActive}
+              isDeclareBlockersActive={!isSpectator && isDeclareBlockersActive}
               selectedBlockerId={selectedBlockerId}
               onAssignBlockerToAttacker={handleAssignBlockerToAttacker}
-              isPlayerTargetable={isPlayerTargetable}
+              isPlayerTargetable={isSpectator ? () => false : isPlayerTargetable}
               isPlayerTargeted={isPlayerTargeted}
               onTargetPlayer={(playerId) => applyPendingTarget({ type: 'player', playerId })}
-              isCardTargetable={isCardTargetable}
+              isCardTargetable={isSpectator ? () => false : isCardTargetable}
               isCardTargeted={isCardTargeted}
               onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
-              activeDrag={activeDrag}
-              onDropCardToCast={handleDropCardToCast}
+              activeDrag={isSpectator ? null : activeDrag}
+              onDropCardToCast={isSpectator ? undefined : handleDropCardToCast}
               onInspectHover={handleInspectHover}
               onInspectPin={setPinnedCardId}
-              onOpenCardMods={handleOpenCardMods}
-              onCardContextMenu={handleCardContextMenu}
-              onLibraryContextMenu={handleLibraryContextMenu}
+              onOpenCardMods={isSpectator ? undefined : handleOpenCardMods}
+              onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
+              onLibraryContextMenu={isSpectator ? undefined : handleLibraryContextMenu}
               onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
-              onDispatchAction={onDispatchAction}
+              onDispatchAction={safeDispatchAction}
+              activePingsByPlayer={activePingsByPlayer}
             />
           )}
 
@@ -1426,7 +1729,7 @@ export function GameTableView({
               {prefs.layout === 'quad' ? (
                 <QuadTableLayout
                   gameState={gameState}
-                  myPlayerId={myPlayerId}
+                  myPlayerId={effectivePlayerId}
                   disconnectedPlayerIds={disconnectedPlayerIds}
                   cardStyle={prefs.cardStyle}
                   playmatTint={prefs.playmatTint}
@@ -1463,32 +1766,33 @@ export function GameTableView({
                     setSelectedBlockerId(null);
                   }}
                   onConfirmBlockers={handleConfirmBlockers}
-                  pendingCast={pendingCast}
+                  pendingCast={isSpectator ? null : pendingCast}
                   onConfirmPendingCast={confirmPendingCast}
                   onCancelPendingCast={() => setPendingCast(null)}
-                  isPlayerTargetable={isPlayerTargetable}
+                  isPlayerTargetable={isSpectator ? () => false : isPlayerTargetable}
                   isPlayerTargeted={isPlayerTargeted}
                   onTargetPlayer={(playerId) => applyPendingTarget({ type: 'player', playerId })}
-                  isCardTargetable={isCardTargetable}
+                  isCardTargetable={isSpectator ? () => false : isCardTargetable}
                   isCardTargeted={isCardTargeted}
                   onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
-                  onClickCastCommander={handleClickCastCommander}
-                  activeDrag={activeDrag}
-                  onCardDragChange={setActiveDrag}
-                  onDropCardToCast={handleDropCardToCast}
+                  onClickCastCommander={isSpectator ? (inst) => setPinnedCardId(inst.instanceId) : handleClickCastCommander}
+                  activeDrag={isSpectator ? null : activeDrag}
+                  onCardDragChange={isSpectator ? undefined : setActiveDrag}
+                  onDropCardToCast={isSpectator ? undefined : handleDropCardToCast}
                   onInspectFullBoard={setFullBoardOpponentId}
                   onInspectHover={handleInspectHover}
                   onInspectPin={setPinnedCardId}
-                  onOpenCardMods={handleOpenCardMods}
-                  onCardContextMenu={handleCardContextMenu}
-                  onLibraryContextMenu={handleLibraryContextMenu}
+                  onOpenCardMods={isSpectator ? undefined : handleOpenCardMods}
+                  onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
+                  onLibraryContextMenu={isSpectator ? undefined : handleLibraryContextMenu}
                   onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
-                  onDispatchAction={onDispatchAction}
+                  onDispatchAction={safeDispatchAction}
+                  activePingsByPlayer={activePingsByPlayer}
                 />
               ) : (
                 <YourBattlefield
                   gameState={gameState}
-                  myPlayerId={myPlayerId}
+                  myPlayerId={effectivePlayerId}
                   cardStyle={prefs.cardStyle}
                   playmatTint={prefs.playmatTint}
                   tableTheme={prefs.tableTheme}
@@ -1523,7 +1827,7 @@ export function GameTableView({
                     setSelectedBlockerId(null);
                   }}
                   onConfirmBlockers={handleConfirmBlockers}
-                  pendingCast={pendingCast}
+                  pendingCast={isSpectator ? null : pendingCast}
                   onChangePendingCastX={(x) =>
                     setPendingCast((prev) => (prev ? { ...prev, xValue: x } : null))
                   }
@@ -1532,20 +1836,22 @@ export function GameTableView({
                   }
                   onConfirmPendingCast={confirmPendingCast}
                   onCancelPendingCast={() => setPendingCast(null)}
-                  isCardTargetable={isCardTargetable}
+                  isCardTargetable={isSpectator ? () => false : isCardTargetable}
                   isCardTargeted={isCardTargeted}
                   onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
-                  onClickCastCommander={handleClickCastCommander}
-                  activeDrag={activeDrag}
-                  onCardDragChange={setActiveDrag}
-                  onDropCardToCast={handleDropCardToCast}
+                  onClickCastCommander={isSpectator ? (inst) => setPinnedCardId(inst.instanceId) : handleClickCastCommander}
+                  activeDrag={isSpectator ? null : activeDrag}
+                  onCardDragChange={isSpectator ? undefined : setActiveDrag}
+                  onDropCardToCast={isSpectator ? undefined : handleDropCardToCast}
                   onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
                   onInspectHover={handleInspectHover}
                   onInspectPin={setPinnedCardId}
-                  onOpenCardMods={handleOpenCardMods}
-                  onCardContextMenu={handleCardContextMenu}
-                  onLibraryContextMenu={handleLibraryContextMenu}
-                  onDispatchAction={onDispatchAction}
+                  onOpenCardMods={isSpectator ? undefined : handleOpenCardMods}
+                  onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
+                  onLibraryContextMenu={isSpectator ? undefined : handleLibraryContextMenu}
+                  onDispatchAction={safeDispatchAction}
+                  isSpectator={isSpectator}
+                  activePing={activePingsByPlayer[effectivePlayerId] ?? null}
                 />
               )}
             </div>
@@ -1554,88 +1860,98 @@ export function GameTableView({
           {/* Crisp 2D Bottom Fanned Hand & Mana Pool Dock */}
           <HandAndZonesDock
             gameState={gameState}
-            myPlayerId={myPlayerId}
+            myPlayerId={effectivePlayerId}
             cardStyle={prefs.cardStyle}
             showCompactZones={prefs.layout === 'quad'}
             playableLandIds={playableLandSet}
             castableSpellIds={castableSpellSet}
+            isSpectator={isSpectator}
+            spectatorCanSeeHand={spectatorCanSeeFocusedHand}
             statusHint={
-              actionFeedback || clickNotice
-                ? { tone: 'warning', text: actionFeedback ?? clickNotice ?? '' }
-                : gameState.status === 'playing' &&
-                    legalActions.hasPriority &&
-                    activePlayer?.id === myPlayerId &&
-                    (gameState.step === 'upkeep' || gameState.step === 'draw')
-                  ? {
-                      tone: 'info',
-                      text: `${STEP_LABELS[gameState.step]} step — press Space or click "${gameState.step === 'upkeep' ? 'To Draw' : 'To Main 1'}" to reach Main 1 and play cards.`,
-                    }
+              isSpectator
+                ? null
+                : actionFeedback || clickNotice
+                  ? { tone: 'warning', text: actionFeedback ?? clickNotice ?? '' }
                   : gameState.status === 'playing' &&
                       legalActions.hasPriority &&
-                      (playableLandSet.size > 0 || castableSpellSet.size > 0) &&
-                      gameState.turnNumber <= 2
+                      activePlayer?.id === myPlayerId &&
+                      (gameState.step === 'upkeep' || gameState.step === 'draw')
                     ? {
                         tone: 'info',
-                        text: 'Your Main Phase — click or drag any highlighted card in your hand (or Commander) onto the board to play it.',
+                        text: `${STEP_LABELS[gameState.step]} step — press Space or click "${gameState.step === 'upkeep' ? 'To Draw' : 'To Main 1'}" to reach Main 1 and play cards.`,
                       }
-                    : null
+                    : gameState.status === 'playing' &&
+                        legalActions.hasPriority &&
+                        (playableLandSet.size > 0 || castableSpellSet.size > 0) &&
+                        gameState.turnNumber <= 2
+                      ? {
+                          tone: 'info',
+                          text: 'Your Main Phase — click or drag any highlighted card in your hand (or Commander) onto the board to play it.',
+                        }
+                      : null
             }
-            onCardDragChange={setActiveDrag}
+            onCardDragChange={isSpectator ? undefined : setActiveDrag}
             onInspectHover={handleInspectHover}
             onInspectPin={setPinnedCardId}
-            onCardContextMenu={handleCardContextMenu}
-            onLibraryContextMenu={handleLibraryContextMenu}
-            onClickHandCard={handleClickHandCard}
-            onClickCastCommander={handleClickCastCommander}
+            onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
+            onLibraryContextMenu={isSpectator ? undefined : handleLibraryContextMenu}
+            onClickHandCard={isSpectator ? (inst) => setPinnedCardId(inst.instanceId) : handleClickHandCard}
+            onClickCastCommander={isSpectator ? (inst) => setPinnedCardId(inst.instanceId) : handleClickCastCommander}
             onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
-            onDispatchAction={onDispatchAction}
+            onDispatchAction={safeDispatchAction}
           />
         </main>
 
         {/* Right Sidebar: LIFO Stack + Card Inspector + Game Log/Chat (Desktop docked; Mobile slide-over sheet) */}
         <RightSidebar
           gameState={gameState}
-          myPlayerId={myPlayerId}
+          myPlayerId={effectivePlayerId}
           canPassPriority={legalActions.canPassPriority}
           inspectedCardId={inspectedCardId}
           isPinned={Boolean(pinnedCardId && !hoveredCardId)}
           mobileActiveTab={mobileSidebarTab}
           onChangeMobileTab={setMobileSidebarTab}
-          onOpenCardActions={(instanceId) => {
-            setLibraryContextMenu(null);
-            setPinnedCardId(instanceId);
-            const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-            const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
-            setCardContextMenu({
-              instanceId,
-              x: Math.max(12, Math.round(vw / 2 - 132)),
-              y: Math.max(48, Math.round(vh / 2 - 220)),
-            });
-          }}
+          onOpenCardActions={
+            isSpectator
+              ? undefined
+              : (instanceId) => {
+                  setLibraryContextMenu(null);
+                  setPinnedCardId(instanceId);
+                  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+                  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+                  setCardContextMenu({
+                    instanceId,
+                    x: Math.max(12, Math.round(vw / 2 - 132)),
+                    y: Math.max(48, Math.round(vh / 2 - 220)),
+                  });
+                }
+          }
           onTogglePin={setPinnedCardId}
           onInspectHover={handleInspectHover}
           onHoverStackItem={setHoveredStackItem}
-          isStackItemTargetable={isStackItemTargetable}
+          isStackItemTargetable={isSpectator ? () => false : isStackItemTargetable}
           isStackItemTargeted={isStackItemTargeted}
           onTargetStackItem={(item) => applyPendingTarget({ type: 'stack', stackItemId: item.id })}
           onOpenTabletopAssist={() => {
+            if (isSpectator) return;
             setMobileSidebarTab(null);
             setAssistOpen(true);
           }}
-          onDispatchAction={onDispatchAction}
+          onDispatchAction={safeDispatchAction}
+          isSpectator={isSpectator}
         />
       </div>
 
       {/* Overlays & Drawers */}
-      {gameState.status === 'mulligan' && (
+      {!isSpectator && gameState.status === 'mulligan' && (
         <MulliganOverlay
           gameState={gameState}
           myPlayerId={myPlayerId}
-          onDispatchAction={onDispatchAction}
+          onDispatchAction={safeDispatchAction}
         />
       )}
 
-      {gameState.pendingChoice && gameState.status === 'playing' && (
+      {!isSpectator && gameState.pendingChoice && gameState.status === 'playing' && (
         <PendingChoiceModal
           gameState={gameState}
           choice={gameState.pendingChoice}
@@ -1644,7 +1960,7 @@ export function GameTableView({
           minimized={minimizedManualChoice}
           onSetMinimized={setMinimizedManualChoice}
           onOpenTabletopAssist={() => setAssistOpen(true)}
-          onDispatchAction={onDispatchAction}
+          onDispatchAction={safeDispatchAction}
         />
       )}
 
@@ -1652,23 +1968,27 @@ export function GameTableView({
         <OpponentBoardModal
           gameState={gameState}
           opponentId={fullBoardOpponentId}
-          myPlayerId={myPlayerId}
+          myPlayerId={effectivePlayerId}
           cardStyle={prefs.cardStyle}
           playmatTint={prefs.playmatTint}
           tableTheme={prefs.tableTheme}
           vfxCardPulses={vfx.cardPulses}
           animationsEnabled={prefs.animations}
-          isCardTargetable={isCardTargetable}
+          isCardTargetable={isSpectator ? () => false : isCardTargetable}
           isCardTargeted={isCardTargeted}
           onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
           onInspectHover={handleInspectHover}
           onInspectPin={setPinnedCardId}
-          onOpenCardMods={(id) => {
-            setFullBoardOpponentId(null);
-            handleOpenCardMods(id);
-          }}
-          onCardContextMenu={handleCardContextMenu}
-          onDispatchAction={onDispatchAction}
+          onOpenCardMods={
+            isSpectator
+              ? undefined
+              : (id) => {
+                  setFullBoardOpponentId(null);
+                  handleOpenCardMods(id);
+                }
+          }
+          onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
+          onDispatchAction={safeDispatchAction}
           onClose={() => setFullBoardOpponentId(null)}
         />
       )}
@@ -1678,39 +1998,39 @@ export function GameTableView({
           gameState={gameState}
           playerId={zoneViewer.playerId}
           zone={zoneViewer.zone}
-          myPlayerId={myPlayerId}
-          isCardTargetable={isCardTargetable}
+          myPlayerId={effectivePlayerId}
+          isCardTargetable={isSpectator ? () => false : isCardTargetable}
           onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
           onInspectHover={handleInspectHover}
           onInspectPin={setPinnedCardId}
-          onCardContextMenu={handleCardContextMenu}
-          onDispatchAction={onDispatchAction}
+          onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
+          onDispatchAction={safeDispatchAction}
           onClose={() => setZoneViewer(null)}
         />
       )}
 
-      {cardContextMenu && (
+      {!isSpectator && cardContextMenu && (
         <CardContextMenu
           gameState={gameState}
           menu={cardContextMenu}
           myPlayerId={myPlayerId}
           onClose={() => setCardContextMenu(null)}
           onOpenCardMods={handleOpenCardMods}
-          onDispatchAction={onDispatchAction}
+          onDispatchAction={safeDispatchAction}
         />
       )}
 
-      {libraryContextMenu && (
+      {!isSpectator && libraryContextMenu && (
         <LibraryContextMenu
           gameState={gameState}
           menu={libraryContextMenu}
           myPlayerId={myPlayerId}
           onClose={() => setLibraryContextMenu(null)}
-          onDispatchAction={onDispatchAction}
+          onDispatchAction={safeDispatchAction}
         />
       )}
 
-      {activeVisiblePeek && (
+      {!isSpectator && activeVisiblePeek && (
         <ManualPeekModal
           gameState={gameState}
           peek={activeVisiblePeek}
@@ -1722,30 +2042,43 @@ export function GameTableView({
               prev.includes(activeVisiblePeek.id) ? prev : [...prev, activeVisiblePeek.id],
             )
           }
-          onDispatchAction={onDispatchAction}
+          onDispatchAction={safeDispatchAction}
         />
       )}
 
-      <TabletopAssistDrawer
-        open={assistOpen}
-        onClose={() => setAssistOpen(false)}
-        gameState={gameState}
-        myPlayerId={myPlayerId}
-        selectedCardId={pinnedCardId}
-        initialTab={assistInitialTab}
-        sandboxMode={sandboxMode}
-        manualToolbarOpen={showManualToolbar}
-        onToggleManualToolbar={() => setManualToolbarOpen((prev) => !prev)}
-        onDispatchAction={onDispatchAction}
-      />
+      {!isSpectator && (
+        <TabletopAssistDrawer
+          open={assistOpen}
+          onClose={() => setAssistOpen(false)}
+          gameState={gameState}
+          myPlayerId={myPlayerId}
+          selectedCardId={pinnedCardId}
+          initialTab={assistInitialTab}
+          sandboxMode={sandboxMode}
+          manualToolbarOpen={showManualToolbar}
+          onToggleManualToolbar={() => setManualToolbarOpen((prev) => !prev)}
+          onDispatchAction={safeDispatchAction}
+        />
+      )}
 
       {gameState.status === 'finished' && !dismissedVictoryOverlay && (
         <VictoryOverlay
           room={room}
           gameState={gameState}
-          myPlayerId={myPlayerId}
+          myPlayerId={effectivePlayerId}
           onReviewBoard={() => setDismissedVictoryOverlay(true)}
           onExitGame={onExitGame}
+          savedReplay={savedReplay}
+          onSaveReplay={handleSaveReplay}
+          onOpenReplayViewer={() => setReplayModalOpen(true)}
+          onExportGameLog={handleExportGameLog}
+        />
+      )}
+
+      {replayModalOpen && (
+        <ReplayViewerModal
+          replay={savedReplay ?? buildCurrentReplay()}
+          onClose={() => setReplayModalOpen(false)}
         />
       )}
 

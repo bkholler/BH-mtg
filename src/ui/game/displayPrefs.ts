@@ -4,16 +4,63 @@ import { localStore } from '@/services/localStore';
 export type CardDisplayStyle = 'full' | 'arena';
 export type TableLayoutMode = 'focus' | 'quad';
 export type TablePerspectiveMode = 'tilt3d' | 'flat2d';
-export type PlaymatTintMode = 'subtle' | 'matte';
+export type CardSleeveStyle = 'classic' | 'obsidian' | 'gilded' | 'emerald' | 'arcane' | 'crimson';
+export type PlaymatTintMode = 'default' | 'slate' | 'forest' | 'velvet' | 'amber' | 'midnight';
 export type TableTheme = 'obsidian' | 'rustic';
 
 /** The 3 first-class 1-click tabletop view presets in the top HUD. */
 export type TableViewPreset = 'focus3d' | 'quad2d' | 'quad3d';
 
+export const CARD_SLEEVE_OPTIONS: Array<{
+  id: CardSleeveStyle;
+  label: string;
+  description: string;
+}> = [
+  { id: 'classic', label: 'Classic', description: 'Cobalt oval crest with warm brass trim' },
+  { id: 'obsidian', label: 'Obsidian', description: 'Matte carbon crosshatch with silver inlay' },
+  { id: 'gilded', label: 'Gilded', description: 'Antique brass diamond filigree lattice' },
+  { id: 'emerald', label: 'Emerald', description: 'Sylvan jade canopy with woven border' },
+  { id: 'arcane', label: 'Arcane', description: 'Astral amethyst concentric rune rings' },
+  { id: 'crimson', label: 'Crimson', description: 'Ember velvet chevron crest' },
+];
+
+export const PLAYMAT_TINT_OPTIONS: Array<{
+  id: PlaymatTintMode;
+  label: string;
+  swatch: string;
+  description: string;
+}> = [
+  { id: 'default', label: 'Default', swatch: 'linear-gradient(135deg, #3b82f6, #34d399)', description: 'Commander color-identity ambient glow' },
+  { id: 'slate', label: 'Slate', swatch: '#475569', description: 'Clean neutral matte slate felt' },
+  { id: 'forest', label: 'Forest', swatch: '#1f6f4a', description: 'Deep sylvan emerald tabletop wash' },
+  { id: 'velvet', label: 'Velvet', swatch: '#6d3b8e', description: 'Royal violet velvet tabletop wash' },
+  { id: 'amber', label: 'Amber', swatch: '#b46924', description: 'Warm candlelit bronze-amber glow' },
+  { id: 'midnight', label: 'Midnight', swatch: '#1d3b75', description: 'Deep starry midnight cosmic wash' },
+];
+
+const VALID_CARD_SLEEVES = new Set<CardSleeveStyle>([
+  'classic',
+  'obsidian',
+  'gilded',
+  'emerald',
+  'arcane',
+  'crimson',
+]);
+
+const VALID_PLAYMAT_TINTS = new Set<PlaymatTintMode>([
+  'default',
+  'slate',
+  'forest',
+  'velvet',
+  'amber',
+  'midnight',
+]);
+
 export interface TableDisplayPrefs {
   cardStyle: CardDisplayStyle;
   layout: TableLayoutMode;
   perspective: TablePerspectiveMode;
+  cardSleeve: CardSleeveStyle;
   playmatTint: PlaymatTintMode;
   tableTheme: TableTheme;
   animations: boolean;
@@ -25,7 +72,8 @@ export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
   cardStyle: 'full',
   layout: 'focus',
   perspective: 'tilt3d',
-  playmatTint: 'subtle',
+  cardSleeve: 'classic',
+  playmatTint: 'default',
   tableTheme: 'obsidian',
   animations: true,
   autoSkipEmptyUpkeepDraw: true,
@@ -53,6 +101,25 @@ export function getPresetPatch(preset: TableViewPreset): Partial<TableDisplayPre
 const STORAGE_KEY = 'bh-mtg:table-display-prefs:v1';
 const PREFS_SYNC_EVENT = 'bh-mtg:display-prefs-changed';
 
+function normalizePlaymatTint(raw: unknown): PlaymatTintMode {
+  if (typeof raw === 'string') {
+    if (VALID_PLAYMAT_TINTS.has(raw as PlaymatTintMode)) {
+      return raw as PlaymatTintMode;
+    }
+    // Graceful backward compatibility with v1 saved prefs ('subtle' | 'matte')
+    if (raw === 'matte') return 'slate';
+    if (raw === 'subtle') return 'default';
+  }
+  return DEFAULT_DISPLAY_PREFS.playmatTint;
+}
+
+function normalizeCardSleeve(raw: unknown): CardSleeveStyle {
+  if (typeof raw === 'string' && VALID_CARD_SLEEVES.has(raw as CardSleeveStyle)) {
+    return raw as CardSleeveStyle;
+  }
+  return DEFAULT_DISPLAY_PREFS.cardSleeve;
+}
+
 function readStoredPrefs(): TableDisplayPrefs {
   try {
     const raw = localStore.getItem(STORAGE_KEY);
@@ -62,7 +129,8 @@ function readStoredPrefs(): TableDisplayPrefs {
       cardStyle: parsed.cardStyle === 'arena' ? 'arena' : 'full',
       layout: parsed.layout === 'quad' ? 'quad' : 'focus',
       perspective: parsed.perspective === 'flat2d' ? 'flat2d' : 'tilt3d',
-      playmatTint: parsed.playmatTint === 'matte' ? 'matte' : 'subtle',
+      cardSleeve: normalizeCardSleeve(parsed.cardSleeve),
+      playmatTint: normalizePlaymatTint(parsed.playmatTint),
       tableTheme: parsed.tableTheme === 'rustic' ? 'rustic' : 'obsidian',
       animations: typeof parsed.animations === 'boolean' ? parsed.animations : true,
       autoSkipEmptyUpkeepDraw:

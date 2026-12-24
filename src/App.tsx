@@ -5,6 +5,7 @@ import type {
   GameRoom,
   GameState,
   PlayerPrivateView,
+  QuickTablePingId,
   RoomActionIntent,
   RulesMode,
   UserProfile,
@@ -117,9 +118,11 @@ function AuthenticatedApp({
     controlledPlayerId: string;
   } | null>(null);
 
-  // Authoritative host state + non-host private view
+  // Authoritative host state + non-host private view + spectator opted-in private views
   const [hostFullState, setHostFullState] = useState<GameState | null>(null);
   const [privateView, setPrivateView] = useState<PlayerPrivateView | null>(null);
+  const [spectatorViews, setSpectatorViews] = useState<Record<string, PlayerPrivateView | null>>({});
+  const [spectatedSeatId, setSpectatedSeatId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [roomNotice, setRoomNotice] = useState<LobbyRoomNotice | null>(null);
   const { prefs: tablePrefs } = useTableDisplayPrefs();
@@ -175,11 +178,22 @@ function AuthenticatedApp({
 
   const isHost = Boolean(activeRoom && activeRoom.hostUid === user.uid);
 
+  const isSeatedPlayer = Boolean(
+    activeRoom?.seats.some((s) => !s.isBot && (s.uid === user.uid || s.playerId === user.uid))
+  );
+  const isSpectator = Boolean(activeRoom && !isSeatedPlayer);
+
   const myPlayerId = useMemo(() => {
     if (!activeRoom) return user.uid;
+    if (isSpectator) {
+      if (spectatedSeatId && activeRoom.seats.some((s) => s.playerId === spectatedSeatId)) {
+        return spectatedSeatId;
+      }
+      return activeRoom.publicState?.players[0]?.id ?? activeRoom.seats[0]?.playerId ?? user.uid;
+    }
     const seat = activeRoom.seats.find((s) => s.uid === user.uid && !s.isBot);
     return seat?.playerId ?? user.uid;
-  }, [activeRoom, user.uid]);
+  }, [activeRoom, isSpectator, spectatedSeatId, user.uid]);
 
   const commitHostGameState = useCallback(
     (room: GameRoom, nextState: GameState) => {
@@ -295,10 +309,10 @@ function AuthenticatedApp({
     return unsubscribe;
   }, [activeRoomId, user.uid, commitHostGameState]);
 
-  // Non-host private view subscription (keep subscription stable across publicState updates)
+  // Non-host seated player private view subscription (keep subscription stable across publicState updates)
   const hasActiveRoom = Boolean(activeRoom);
   useEffect(() => {
-    if (!activeRoomId || !hasActiveRoom || isHost) {
+    if (!activeRoomId || !hasActiveRoom || isHost || isSpectator) {
       setPrivateView(null);
       return;
     }
@@ -306,7 +320,42 @@ function AuthenticatedApp({
       setPrivateView(view);
     });
     return unsubscribe;
-  }, [activeRoomId, hasActiveRoom, isHost, myPlayerId]);
+  }, [activeRoomId, hasActiveRoom, isHost, isSpectator, myPlayerId]);
+
+  // Spectator opted-in private views: subscribe ONLY to players who explicitly enabled allowSpectatorHandView
+  const spectatorOptedInIdsKey = useMemo(() => {
+    if (!isSpectator || !activeRoom?.allowSpectatorHandView) return '';
+    return Object.entries(activeRoom.allowSpectatorHandView)
+      .filter(([, allowed]) => allowed === true)
+      .map(([pid]) => pid)
+      .sort()
+      .join(',');
+  }, [isSpectator, activeRoom?.allowSpectatorHandView]);
+
+  useEffect(() => {
+    if (!activeRoomId || !isSpectator || !spectatorOptedInIdsKey) {
+      setSpectatorViews({});
+      return;
+    }
+    const optedInIds = spectatorOptedInIdsKey.split(',').filter(Boolean);
+    setSpectatorViews((prev) => {
+      const next: Record<string, PlayerPrivateView | null> = {};
+      for (const pid of optedInIds) {
+        if (pid in prev) next[pid] = prev[pid];
+      }
+      return next;
+    });
+
+    const unsubs = optedInIds.map((pid) =>
+      roomService.subscribePrivateView(activeRoomId, pid, (view) => {
+        setSpectatorViews((prev) => ({ ...prev, [pid]: view }));
+      })
+    );
+
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  }, [activeRoomId, isSpectator, spectatorOptedInIdsKey]);
 
   // Host action-intent subscription (processes remote player intents deterministically)
   useEffect(() => {
@@ -611,11 +660,15 @@ function AuthenticatedApp({
     [decks, user]
   );
 
-  // Unified Action Dispatcher for GameTableView
+  // Unified Action Dispatcher for GameTableView (strictly blocked for read-only spectators)
   const handleDispatchAction = useCallback(
     (action: GameAction) => {
       const currentRoom = activeRoomRef.current;
       if (!currentRoom) return;
+      const seated = currentRoom.seats.some(
+        (s) => !s.isBot && (s.uid === user.uid || s.playerId === user.uid)
+      );
+      if (!seated) return;
 
       if (currentRoom.hostUid === user.uid) {
         const currentState = hostStateRef.current;
@@ -635,17 +688,49 @@ function AuthenticatedApp({
     [user.uid, myPlayerId, commitHostGameState]
   );
 
+  const handleToggleSpectatorHandView = useCallback(
+    (allow: boolean) => {
+      const currentRoom = activeRoomRef.current;
+      if (!currentRoom || isSpectator) return;
+      void roomService.setSpectatorHandVisibility(currentRoom.id, myPlayerId, allow);
+    },
+    [isSpectator, myPlayerId]
+  );
+
+  const handleSendTablePing = useCallback(
+    (pingId: QuickTablePingId, message: string) => {
+      const currentRoom = activeRoomRef.current;
+      if (!currentRoom || isSpectator) return;
+      void roomService.sendTablePing(
+        currentRoom.id,
+        { uid: user.uid, playerId: myPlayerId, displayName: user.displayName },
+        pingId,
+        message
+      );
+    },
+    [isSpectator, myPlayerId, user.displayName, user.uid]
+  );
+
   const handleLeaveRoom = useCallback(async () => {
     const room = activeRoomRef.current;
     if (room) {
       voluntaryLeaveRoomIdRef.current = room.id;
-      await roomService.leaveOrCloseRoom(room.id, user.uid);
+      const seated = room.seats.some(
+        (s) => !s.isBot && (s.uid === user.uid || s.playerId === user.uid)
+      );
+      if (seated) {
+        await roomService.leaveOrCloseRoom(room.id, user.uid);
+      } else {
+        await roomService.leaveRoomAsSpectator(room.id, user.uid);
+      }
     }
     activeRoomRef.current = null;
     setActiveRoomId(null);
     setActiveRoom(null);
     setHostFullState(null);
     setPrivateView(null);
+    setSpectatorViews({});
+    setSpectatedSeatId(null);
     setInTableView(false);
     processedIntentIdsRef.current.clear();
     lastAutoPassKeyRef.current = null;
@@ -662,21 +747,32 @@ function AuthenticatedApp({
   // Compute playable gameState for GameTableView
   const playableGameState = useMemo<GameState | null>(() => {
     if (!activeRoom) return null;
+    if (isSpectator) {
+      if (!activeRoom.publicState) return null;
+      let merged = activeRoom.publicState;
+      const allowedMap = activeRoom.allowSpectatorHandView ?? {};
+      for (const [pid, view] of Object.entries(spectatorViews)) {
+        if (allowedMap[pid] === true && view) {
+          merged = mergePrivateView(merged, view);
+        }
+      }
+      return merged;
+    }
     if (isHost) {
       return hostFullState ?? activeRoom.publicState ?? null;
     }
     if (!activeRoom.publicState) return null;
     return mergePrivateView(activeRoom.publicState, privateView);
-  }, [activeRoom, isHost, hostFullState, privateView]);
+  }, [activeRoom, isHost, isSpectator, hostFullState, privateView, spectatorViews]);
 
-  // Engine-driven smart phase flow (disabled in Full Manual Tabletop mode so players control every phase/step):
+  // Engine-driven smart phase flow (disabled for spectators and in Full Manual Tabletop mode):
   // - When Auto-Pass (`autoPass`) is ON: skips empty steps & opponent priority via `shouldAutoPassPriority`,
   //   always stopping on Main 1, Combat (with creatures or instants), Main 2, End Step triggers/instants,
   //   floating mana, cycling, manual stack items, and blocking windows.
   // - When Auto-Pass is OFF: optionally skips empty Upkeep & Draw ONLY when the Table Settings toggle
   //   `autoSkipEmptyUpkeepDraw` is ON and `shouldAutoSkipEmptyBeginningStep` confirms zero responses/triggers.
   useEffect(() => {
-    if (!inTableView || !playableGameState) return;
+    if (!inTableView || !playableGameState || isSpectator) return;
     if (playableGameState.settings.rulesMode === 'full_manual') return;
     if (playableGameState.status !== 'playing' || playableGameState.pendingChoice) return;
     if (!isHost && (!privateView || privateView.actionSequence < playableGameState.actionSequence)) {
@@ -710,6 +806,7 @@ function AuthenticatedApp({
     inTableView,
     playableGameState,
     isHost,
+    isSpectator,
     privateView,
     myPlayerId,
     tablePrefs.autoSkipEmptyUpkeepDraw,
@@ -904,6 +1001,13 @@ function AuthenticatedApp({
         gameState={playableGameState}
         myPlayerId={myPlayerId}
         isHost={isHost}
+        isSpectator={isSpectator}
+        onSwitchSpectatedSeat={setSpectatedSeatId}
+        allowSpectatorHandView={Boolean(activeRoom.allowSpectatorHandView?.[myPlayerId])}
+        onToggleSpectatorHandView={isSpectator ? undefined : handleToggleSpectatorHandView}
+        onSendTablePing={isSpectator ? undefined : handleSendTablePing}
+        savedByUid={user.uid}
+        savedByName={user.displayName}
         actionFeedback={actionError}
         onDispatchAction={handleDispatchAction}
         onExitGame={handleExitGame}
@@ -942,6 +1046,9 @@ function AuthenticatedApp({
             activeRoomRef.current = room;
             setActiveRoomId(room.id);
             setActiveRoom(room);
+            if (room.status === 'playing') {
+              setInTableView(true);
+            }
           }}
           onLeaveRoom={handleLeaveRoom}
           onStartRoomGame={handleStartRoomGame}

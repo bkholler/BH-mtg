@@ -25,7 +25,7 @@ import {
   hasFirstStrikeDamageStep,
 } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
-import type { CardInstance, GameAction, GameState, PlayerState, TargetRef } from '@/types';
+import type { CardInstance, GameAction, GameState, PlayerState, RoomTablePing, TargetRef } from '@/types';
 import {
   BattlefieldCard,
   createTouchContextEvent,
@@ -57,6 +57,7 @@ import {
   type DraftAttackTarget,
 } from './helpers';
 import { PlayerMarkersBar } from './PlayerMarkersBar';
+import { SeatPingBubble } from './tablePings';
 import type { PendingCastDraft } from './YourBattlefield';
 
 export interface QuadTableLayoutProps {
@@ -113,6 +114,7 @@ export interface QuadTableLayoutProps {
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
+  activePingsByPlayer?: Record<string, RoomTablePing>;
 }
 
 const EMPTY_SET = new Set<string>();
@@ -171,6 +173,7 @@ export function QuadTableLayout({
   onLibraryContextMenu,
   onOpenZoneViewer,
   onDispatchAction,
+  activePingsByPlayer,
 }: QuadTableLayoutProps): React.JSX.Element {
   const [dragOverZone, setDragOverZone] = useState<string | null>(null);
   const quadCmdLongPress = useItemTouchLongPress<CardInstance>(
@@ -771,8 +774,15 @@ export function QuadTableLayout({
           >
             Ex {exileCount}
           </button>
-          <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-            H{handCount}/
+          <span className="inline-flex items-center gap-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
+            {!isMe && handCount > 0 && (
+              <span className="inline-flex items-center -space-x-1" aria-hidden="true">
+                {Array.from({ length: Math.min(3, handCount) }).map((_, i) => (
+                  <span key={i} className="inline-block w-2 h-2.5 rounded-[1.5px] border mtg-card-back" />
+                ))}
+              </span>
+            )}
+            <span>H{handCount}/</span>
             <button
               type="button"
               onClick={(e) => {
@@ -807,10 +817,16 @@ export function QuadTableLayout({
       </div>
     );
 
+    const seatPing = activePingsByPlayer?.[player.id] ?? null;
+
     return (
       <div
         key={player.id}
-        className={`flex flex-col rounded-[var(--radius-md)] border overflow-hidden min-h-[168px] sm:min-h-[196px] lg:min-h-0 ${
+        className="relative min-h-[168px] sm:min-h-[196px] lg:min-h-0 flex flex-col"
+      >
+        {seatPing && <SeatPingBubble ping={seatPing} align="center" />}
+      <div
+        className={`flex-1 flex flex-col rounded-[var(--radius-md)] border overflow-hidden min-h-0 ${
           player.eliminated ? 'opacity-55' : isDisconnected ? 'opacity-75' : ''
         } ${isAttackTarget || targetable ? 'cursor-pointer' : ''}`}
         style={{
@@ -1003,6 +1019,7 @@ export function QuadTableLayout({
             )}
           </div>
         </div>
+      </div>
       </div>
     );
   };

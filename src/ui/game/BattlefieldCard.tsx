@@ -738,22 +738,18 @@ export function BattlefieldCard({
           >
             {isFaceDown ? (
               <div
-                className="w-full h-full p-1.5 flex flex-col items-center justify-between text-center"
-                style={{
-                  background:
-                    'radial-gradient(circle at 50% 45%, rgba(139, 92, 246, 0.22) 0%, #100e17 75%)',
-                }}
+                className="w-full h-full p-1.5 flex flex-col items-center justify-between text-center mtg-card-back"
               >
-                <span className="text-[8px] font-bold uppercase tracking-wider" style={{ color: '#c4b5fd' }}>
+                <span className="text-[8px] font-bold uppercase tracking-wider px-1 rounded" style={{ backgroundColor: 'rgba(11, 13, 17, 0.72)', color: '#e9d5ff' }}>
                   Face-Down
                 </span>
-                <div className="flex flex-col items-center gap-0.5">
-                  <EyeOff className="w-5 h-5 opacity-75" style={{ color: '#a78bfa' }} />
+                <div className="flex flex-col items-center gap-0.5 rounded px-2 py-1" style={{ backgroundColor: 'rgba(11, 13, 17, 0.65)' }}>
+                  <EyeOff className="w-5 h-5 opacity-85" style={{ color: '#c4b5fd' }} />
                   <span className="font-mono text-xs font-bold" style={{ color: 'var(--text-primary)' }}>
                     2/2
                   </span>
                 </div>
-                <span className="text-[8px] truncate max-w-full px-1" style={{ color: 'var(--text-muted)' }}>
+                <span className="text-[8px] truncate max-w-full px-1 rounded" style={{ backgroundColor: 'rgba(11, 13, 17, 0.72)', color: 'var(--text-secondary)' }}>
                   {canPrivatelyPeekFaceDown ? `👁 ${faceDisplay.name}` : 'Hidden Creature'}
                 </span>
               </div>
@@ -1458,9 +1454,9 @@ export function BattlefieldCard({
           style={{ backgroundColor: '#101319' }}
         >
           {isFaceDown ? (
-            <div className="w-full h-full flex flex-col items-center justify-center gap-0.5 px-2 text-center" style={{ background: 'radial-gradient(circle, rgba(139,92,246,0.22) 0%, #100e17 75%)' }}>
-              <EyeOff className="w-4 h-4" style={{ color: '#c4b5fd' }} />
-              <span className="text-[9px] truncate max-w-full" style={{ color: '#e9d5ff' }}>
+            <div className="w-full h-full flex flex-col items-center justify-center gap-0.5 px-2 text-center mtg-card-back">
+              <EyeOff className="w-4 h-4" style={{ color: '#e9d5ff' }} />
+              <span className="text-[9px] truncate max-w-full px-1 rounded" style={{ backgroundColor: 'rgba(11, 13, 17, 0.7)', color: '#e9d5ff' }}>
                 {canPrivatelyPeekFaceDown ? `👁 ${faceDisplay.name}` : 'Face-Down 2/2'}
               </span>
             </div>

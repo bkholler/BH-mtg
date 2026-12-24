@@ -358,7 +358,7 @@ describe('GameTableView', () => {
     expect(root.dataset.cardStylePref).toBe('full');
     expect(root.dataset.tableLayout).toBe('focus');
     expect(root.dataset.tablePerspective).toBe('tilt3d');
-    expect(root.dataset.playmatTintPref).toBe('subtle');
+    expect(root.dataset.playmatTintPref).toBe('default');
 
     // Dedicated zone trays: Artifacts, Enchantments, Creatures, Lands, Custom Group ("Ramp")
     expect(screen.getByText(/Artifacts \(1\)/i)).toBeInTheDocument();
@@ -412,9 +412,9 @@ describe('GameTableView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Flat Focus' }));
     expect(root.dataset.tablePerspective).toBe('flat2d');
 
-    // Toggle Playmat Tint -> Pure Matte (0%)
-    fireEvent.click(screen.getByRole('button', { name: 'Pure Matte (0%)' }));
-    expect(root.dataset.playmatTintPref).toBe('matte');
+    // Toggle Playmat Tint -> Slate
+    fireEvent.click(screen.getByRole('button', { name: 'Slate' }));
+    expect(root.dataset.playmatTintPref).toBe('slate');
 
     // Toggle Animations -> Reduced / Off (unmounts TableVfxLayer)
     fireEvent.click(screen.getByRole('button', { name: 'Reduced / Off' }));
@@ -424,7 +424,7 @@ describe('GameTableView', () => {
     fireEvent.click(screen.getByRole('button', { name: /Reset Defaults/i }));
     expect(root.dataset.cardStylePref).toBe('full');
     expect(root.dataset.tablePerspective).toBe('tilt3d');
-    expect(root.dataset.playmatTintPref).toBe('subtle');
+    expect(root.dataset.playmatTintPref).toBe('default');
     expect(screen.getByTestId('table-vfx-layer')).toBeInTheDocument();
   });
 

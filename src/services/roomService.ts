@@ -17,8 +17,11 @@ import type {
   GameSettings,
   GameState,
   PlayerPrivateView,
+  QuickTablePingId,
   RoomActionIntent,
   RoomSeat,
+  RoomSpectator,
+  RoomTablePing,
   UserProfile,
 } from '@/types';
 import { DEFAULT_GAME_SETTINGS, redactGameStateForPublic } from '@/engine';
@@ -253,6 +256,35 @@ async function updateRoomSeatsInternal(
   return updated;
 }
 
+/**
+ * Update a single strictly-allowlisted non-host room field (`spectators`,
+ * `allowSpectatorHandView`, or `recentPings`) alongside `updatedAt`.
+ */
+async function updateRoomSafeFieldInternal<
+  K extends 'spectators' | 'allowSpectatorHandView' | 'recentPings',
+>(
+  room: GameRoom,
+  field: K,
+  value: GameRoom[K],
+  updatedAt: string
+): Promise<GameRoom> {
+  const updated: GameRoom = { ...room, [field]: value, updatedAt };
+  if (isFirebaseConfigured()) {
+    const db = getFirebaseDb();
+    if (!db) throw new Error('Firestore is not initialized.');
+    await updateDoc(
+      doc(db, 'rooms', room.id),
+      stripUndefinedDeep({ [field]: value, updatedAt })
+    );
+    return updated;
+  }
+  const map = readLocalRooms();
+  map[room.id] = updated;
+  writeLocalRooms(map);
+  broadcastLocalUpdate({ kind: 'room', roomId: room.id });
+  return updated;
+}
+
 function reindexSeats(seats: RoomSeat[]): RoomSeat[] {
   return seats.map((seat, idx) => ({ ...seat, seatIndex: idx }));
 }
@@ -384,6 +416,85 @@ export const roomService = {
     };
 
     return updateRoomSeatsInternal(targetRoom, [...targetRoom.seats, newSeat], now);
+  },
+
+  /** Join an active room (lobby or in-progress) as a read-only whitelisted spectator. */
+  async joinRoomAsSpectator(roomId: string, user: UserProfile): Promise<GameRoom> {
+    const room = await getRoomInternal(roomId);
+    if (!room) {
+      throw new Error('Room not found.');
+    }
+    if (room.status === 'finished') {
+      throw new Error('This Commander match has already finished.');
+    }
+
+    const now = new Date().toISOString();
+    const existing = (room.spectators ?? []).filter((s) => s.uid !== user.uid);
+    const entry: RoomSpectator = {
+      uid: user.uid,
+      displayName: sanitizeImportText(user.displayName, 60) || 'Spectator',
+      joinedAt: now,
+    };
+    const nextSpectators = [...existing, entry].slice(-24);
+    return updateRoomSafeFieldInternal(room, 'spectators', nextSpectators, now);
+  },
+
+  /** Remove the given user from a room's spectator roster without altering game seats or closing the room. */
+  async leaveRoomAsSpectator(roomId: string, uid: string): Promise<void> {
+    const room = await getRoomInternal(roomId);
+    if (!room) return;
+    const prev = room.spectators ?? [];
+    if (!prev.some((s) => s.uid === uid)) return;
+    const nextSpectators = prev.filter((s) => s.uid !== uid);
+    await updateRoomSafeFieldInternal(room, 'spectators', nextSpectators, new Date().toISOString());
+  },
+
+  /** Per-player opt-in toggle controlling whether whitelisted spectators may see that player's hand (default false). */
+  async setSpectatorHandVisibility(
+    roomId: string,
+    playerId: string,
+    allow: boolean
+  ): Promise<GameRoom> {
+    const room = await getRoomInternal(roomId);
+    if (!room) {
+      throw new Error('Room not found.');
+    }
+    const nextMap: Record<string, boolean> = {
+      ...(room.allowSpectatorHandView ?? {}),
+      [playerId]: Boolean(allow),
+    };
+    return updateRoomSafeFieldInternal(
+      room,
+      'allowSpectatorHandView',
+      nextMap,
+      new Date().toISOString()
+    );
+  },
+
+  /** Send a lightweight MTG Arena-style quick table ping synced across room participants. */
+  async sendTablePing(
+    roomId: string,
+    sender: { uid: string; playerId: string; displayName: string },
+    pingId: QuickTablePingId,
+    message: string
+  ): Promise<RoomTablePing> {
+    const room = await getRoomInternal(roomId);
+    if (!room) {
+      throw new Error('Room not found.');
+    }
+    const now = new Date().toISOString();
+    const ping: RoomTablePing = {
+      id: generateId('ping'),
+      senderUid: sender.uid,
+      senderPlayerId: sender.playerId,
+      senderName: sanitizeImportText(sender.displayName, 60) || 'Player',
+      pingId,
+      message: sanitizeImportText(message, 80) || 'Ping!',
+      createdAt: now,
+    };
+    const nextPings = [...(room.recentPings ?? []).slice(-11), ping];
+    await updateRoomSafeFieldInternal(room, 'recentPings', nextPings, now);
+    return ping;
   },
 
   /** List active (lobby and in-progress) rooms, newest updated first. */

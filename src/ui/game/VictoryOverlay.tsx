@@ -1,6 +1,6 @@
-import React from 'react';
-import { Bot, Crown, Eye, LogOut, Trophy } from 'lucide-react';
-import type { GameRoom, GameState } from '@/types';
+import React, { useState } from 'react';
+import { Bot, Check, Crown, Download, Eye, Film, LogOut, Save, Trophy } from 'lucide-react';
+import type { GameRoom, GameState, MatchReplay } from '@/types';
 import { formatEliminationReason } from './helpers';
 
 export interface VictoryOverlayProps {
@@ -9,6 +9,11 @@ export interface VictoryOverlayProps {
   myPlayerId: string;
   onReviewBoard: () => void;
   onExitGame: () => void;
+  /** Optional replay save & export actions offered right on the Victory screen. */
+  savedReplay?: MatchReplay | null;
+  onSaveReplay?: () => Promise<MatchReplay | null>;
+  onOpenReplayViewer?: () => void;
+  onExportGameLog?: (format: 'md' | 'txt') => void;
 }
 
 export function VictoryOverlay({
@@ -17,7 +22,22 @@ export function VictoryOverlay({
   myPlayerId,
   onReviewBoard,
   onExitGame,
+  savedReplay = null,
+  onSaveReplay,
+  onOpenReplayViewer,
+  onExportGameLog,
 }: VictoryOverlayProps): React.JSX.Element {
+  const [savingReplay, setSavingReplay] = useState(false);
+
+  const handleSaveReplayClick = async () => {
+    if (!onSaveReplay || savingReplay) return;
+    setSavingReplay(true);
+    try {
+      await onSaveReplay();
+    } finally {
+      setSavingReplay(false);
+    }
+  };
   const winner =
     gameState.players.find((p) => p.id === gameState.winnerId) ??
     gameState.players.find((p) => !p.eliminated);
@@ -173,6 +193,90 @@ export function VictoryOverlay({
             })}
           </div>
         </div>
+
+        {/* Replay & Export Strip */}
+        {(onSaveReplay || onExportGameLog) && (
+          <div
+            className="px-3.5 sm:px-6 py-2.5 border-t flex flex-wrap items-center justify-between gap-2 shrink-0"
+            style={{
+              backgroundColor: 'var(--bg-canvas)',
+              borderColor: 'var(--border-subtle)',
+            }}
+          >
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {onSaveReplay && (
+                <button
+                  type="button"
+                  disabled={savingReplay || Boolean(savedReplay)}
+                  onClick={() => void handleSaveReplayClick()}
+                  className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] px-3 py-1.5 text-xs font-semibold border cursor-pointer disabled:opacity-75 hover:brightness-110"
+                  style={
+                    savedReplay
+                      ? {
+                          backgroundColor: 'rgba(34, 197, 94, 0.14)',
+                          borderColor: 'var(--status-success)',
+                          color: 'var(--status-success)',
+                        }
+                      : {
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }
+                  }
+                >
+                  {savedReplay ? <Check className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+                  {savedReplay ? 'Replay Saved' : savingReplay ? 'Saving…' : 'Save Replay'}
+                </button>
+              )}
+              {onOpenReplayViewer && (
+                <button
+                  type="button"
+                  onClick={onOpenReplayViewer}
+                  className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] px-3 py-1.5 text-xs font-medium border cursor-pointer hover:brightness-110"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--accent-hover)',
+                  }}
+                >
+                  <Film className="w-3.5 h-3.5" />
+                  Inspect Replay
+                </button>
+              )}
+            </div>
+
+            {onExportGameLog && (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onExportGameLog('md')}
+                  className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-xs font-medium border cursor-pointer hover:brightness-110"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export Game Log (.md)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onExportGameLog('txt')}
+                  className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1.5 text-xs font-medium border cursor-pointer hover:brightness-110"
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-muted)',
+                  }}
+                  title="Download plain-text game log"
+                >
+                  .txt
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Footer */}
         <div

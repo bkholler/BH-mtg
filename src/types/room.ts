@@ -31,6 +31,33 @@ export interface RoomSeat {
 
 export type RoomStatus = 'lobby' | 'playing' | 'finished';
 
+/** Whitelisted pod member watching a room in read-only Spectator Mode. */
+export interface RoomSpectator {
+  uid: string;
+  displayName: string;
+  joinedAt: string;
+}
+
+/** Preset lightweight MTG Arena-style table ping identifiers. */
+export type QuickTablePingId =
+  | 'thinking'
+  | 'in_response'
+  | 'nice'
+  | 'oops'
+  | 'pass_turn'
+  | 'good_game';
+
+/** Ephemeral table ping synced across multiplayer seats. */
+export interface RoomTablePing {
+  id: string;
+  senderUid: string;
+  senderPlayerId: string;
+  senderName: string;
+  pingId: QuickTablePingId;
+  message: string;
+  createdAt: string;
+}
+
 /** Multiplayer (2–6 player) or Solo Goldfish game room synced via Firestore or Local Dev store. */
 export interface GameRoom {
   id: string;
@@ -43,6 +70,12 @@ export interface GameRoom {
   isSoloGoldfish?: boolean;
   settings: GameSettings;
   seats: RoomSeat[];
+  /** Live whitelisted spectators watching this room in read-only mode. */
+  spectators?: RoomSpectator[];
+  /** Per-player opt-in map allowing whitelisted spectators to see that player's hand (default false). */
+  allowSpectatorHandView?: Record<string, boolean>;
+  /** Bounded recent quick table pings for live Arena-style speech bubbles. */
+  recentPings?: RoomTablePing[];
   /** Redacted public game state; each player's hidden cards come from PlayerPrivateView. */
   publicState?: GameState | null;
   actionSequence: number;

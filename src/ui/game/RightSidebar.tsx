@@ -49,6 +49,8 @@ export interface RightSidebarProps {
   onTargetStackItem: (item: StackItem) => void;
   onOpenTabletopAssist: () => void;
   onDispatchAction: (action: GameAction) => void;
+  /** When true, sidebar operates strictly read-only (hiding Pass/Assist/Chat inputs). */
+  isSpectator?: boolean;
 }
 
 type LogFilter = 'all' | 'cast' | 'combat' | 'manual' | 'chat';
@@ -133,6 +135,7 @@ export function RightSidebar({
   onTargetStackItem,
   onOpenTabletopAssist,
   onDispatchAction,
+  isSpectator = false,
 }: RightSidebarProps): React.JSX.Element {
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
   const [sizes, setSizes] = useState<SidebarLayoutSizes>(() => loadSidebarSizes());
@@ -396,7 +399,7 @@ export function RightSidebar({
               </span>
             )}
           </div>
-          {gameState.stack.length > 0 && canPassPriority && (
+          {gameState.stack.length > 0 && canPassPriority && !isSpectator && (
             <button
               type="button"
               onClick={() => onDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId })}
@@ -946,40 +949,42 @@ export function RightSidebar({
           <div ref={logEndRef} />
         </div>
 
-        {/* Table Chat Form */}
-        <form
-          onSubmit={handleSendChat}
-          className="flex items-center gap-1.5 px-2 py-1.5 border-t shrink-0"
-          style={{
-            backgroundColor: 'var(--bg-elevated)',
-            borderColor: 'var(--border-subtle)',
-          }}
-        >
-          <input
-            type="text"
-            value={chatInput}
-            onChange={(e) => setChatInput(e.target.value)}
-            placeholder="Table chat..."
-            className="flex-1 rounded-[var(--radius-sm)] px-2 py-1 text-xs outline-none"
+        {/* Table Chat Form (hidden in read-only Spectator Mode) */}
+        {!isSpectator && (
+          <form
+            onSubmit={handleSendChat}
+            className="flex items-center gap-1.5 px-2 py-1.5 border-t shrink-0"
             style={{
-              backgroundColor: 'var(--bg-canvas)',
-              color: 'var(--text-primary)',
-              border: '1px solid var(--border-subtle)',
+              backgroundColor: 'var(--bg-elevated)',
+              borderColor: 'var(--border-subtle)',
             }}
-          />
-          <button
-            type="submit"
-            disabled={!chatInput.trim()}
-            className="inline-flex items-center justify-center rounded-[var(--radius-sm)] p-1 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-            style={{
-              backgroundColor: 'var(--accent-primary)',
-              color: '#fff',
-            }}
-            title="Send chat message"
           >
-            <Send className="w-3.5 h-3.5" />
-          </button>
-        </form>
+            <input
+              type="text"
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              placeholder="Table chat..."
+              className="flex-1 rounded-[var(--radius-sm)] px-2 py-1 text-xs outline-none"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-subtle)',
+              }}
+            />
+            <button
+              type="submit"
+              disabled={!chatInput.trim()}
+              className="inline-flex items-center justify-center rounded-[var(--radius-sm)] p-1 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              style={{
+                backgroundColor: 'var(--accent-primary)',
+                color: '#fff',
+              }}
+              title="Send chat message"
+            >
+              <Send className="w-3.5 h-3.5" />
+            </button>
+          </form>
+        )}
       </div>
     </aside>
     </>

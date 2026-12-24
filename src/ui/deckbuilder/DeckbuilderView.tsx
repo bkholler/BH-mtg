@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Copy,
   Crown,
+  Dices,
   Download,
   FolderPlus,
   Globe,
@@ -45,6 +46,7 @@ import {
 } from '@/ui/shared/ManaPips';
 import { ArchidektImportModal } from './ArchidektImportModal';
 import { CardPrintingModal } from './CardPrintingModal';
+import { SampleHandModal } from './SampleHandModal';
 
 export interface DeckbuilderViewProps {
   user: UserProfile;
@@ -129,6 +131,7 @@ export function DeckbuilderView({
   const [groupBy, setGroupBy] = useState<DeckGroupBy>('category');
   const [newCategoryName, setNewCategoryName] = useState('');
   const [showImportModal, setShowImportModal] = useState(false);
+  const [showSampleHandModal, setShowSampleHandModal] = useState(false);
   const [exportText, setExportText] = useState<string | null>(null);
   const [copiedExport, setCopiedExport] = useState(false);
 
@@ -1221,6 +1224,22 @@ export function DeckbuilderView({
                         </button>
                       ))}
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowSampleHandModal(true)}
+                      className="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        borderColor: 'var(--border-strong)',
+                        color: 'var(--text-primary)',
+                        borderRadius: 'var(--radius-md)',
+                      }}
+                      title="Test opening hands, London Mulligans, and Turn 1–4 hypergeometric odds"
+                    >
+                      <Dices className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
+                      Sample Hand
+                    </button>
 
                     {isOwnDeck && (
                       <button
@@ -2369,6 +2388,14 @@ export function DeckbuilderView({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Sample Hand & Mulligan Tester Modal */}
+      {showSampleHandModal && draftDeck && (
+        <SampleHandModal
+          deck={draftDeck}
+          onClose={() => setShowSampleHandModal(false)}
+        />
       )}
 
       {/* Archidekt Import Modal */}

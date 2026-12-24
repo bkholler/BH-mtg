@@ -1,0 +1,446 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  setDoc,
+} from 'firebase/firestore';
+import type {
+  GameAction,
+  GameRoom,
+  GameState,
+  MatchReplay,
+  ReplayActionRecord,
+  ReplayPlayerCheckpoint,
+  ReplayPlayerSummary,
+  ReplayTurnCheckpoint,
+} from '@/types';
+import { getFirebaseDb, isFirebaseConfigured, stripUndefinedDeep } from './firebaseClient';
+import { localStore } from './localStore';
+
+const LOCAL_REPLAYS_KEY = 'bh-mtg:replays';
+const MAX_LOCAL_REPLAYS = 20;
+
+function generateReplayId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `replay-${crypto.randomUUID().slice(0, 12)}`;
+  }
+  return `replay-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function readLocalReplays(): MatchReplay[] {
+  try {
+    const raw = localStore.getItem(LOCAL_REPLAYS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as MatchReplay[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalReplays(replays: MatchReplay[]): void {
+  const sorted = [...replays]
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, MAX_LOCAL_REPLAYS);
+  localStore.setItem(LOCAL_REPLAYS_KEY, JSON.stringify(sorted));
+}
+
+function buildPlayerSnapshotsFromState(gameState: GameState): ReplayPlayerCheckpoint[] {
+  return gameState.players.map((p) => {
+    const cmdBySource: Record<string, number> = {};
+    let cmdTotal = 0;
+    for (const [cmdId, dmg] of Object.entries(p.commanderDamageTaken)) {
+      if (dmg > 0) {
+        const cmdName = gameState.cards[cmdId]?.card.name ?? cmdId;
+        cmdBySource[cmdName] = dmg;
+        cmdTotal += dmg;
+      }
+    }
+    const bfCount = gameState.zones.battlefield.filter(
+      (id) => gameState.cards[id]?.controllerId === p.id,
+    ).length;
+    return {
+      playerId: p.id,
+      displayName: p.name,
+      life: p.life,
+      poison: p.poison,
+      commanderDamageTotal: cmdTotal,
+      commanderDamageBySource: cmdBySource,
+      eliminated: p.eliminated,
+      handCount: gameState.zones.hands[p.id]?.length ?? 0,
+      battlefieldCount: bfCount,
+      graveyardCount: gameState.zones.graveyards[p.id]?.length ?? 0,
+    };
+  });
+}
+
+/** Captures a turn-level checkpoint snapshot from a live GameState for step-by-step replay scrubbing. */
+export function captureTurnCheckpoint(gameState: GameState): ReplayTurnCheckpoint {
+  const active = gameState.players[gameState.activePlayerIndex];
+  return {
+    turn: gameState.turnNumber,
+    activePlayerId: active?.id ?? gameState.players[0]?.id ?? '',
+    activePlayerName: active?.name ?? 'Unknown',
+    step: gameState.step,
+    timestamp: new Date().toISOString(),
+    logIndex: gameState.log.length,
+    playerSnapshots: buildPlayerSnapshotsFromState(gameState),
+  };
+}
+
+/** Produces a concise human-readable summary of a GameAction for replay action history. */
+export function summarizeActionForReplay(gameState: GameState, action: GameAction): string {
+  const cardName =
+    'instanceId' in action && action.instanceId
+      ? gameState.cards[action.instanceId]?.card.name
+      : undefined;
+
+  switch (action.type) {
+    case 'PLAY_LAND':
+      return `Played land ${cardName ?? ''}`.trim();
+    case 'CAST_SPELL':
+      return `Cast ${cardName ?? 'spell'}`;
+    case 'ACTIVATE_ABILITY':
+      return `Activated ${cardName ?? 'ability'}`;
+    case 'TAP_FOR_MANA':
+      return `Tapped ${cardName ?? 'mana source'} for mana`;
+    case 'DECLARE_ATTACKERS':
+      return `Declared ${action.attackers.length} attacker(s)`;
+    case 'DECLARE_BLOCKERS':
+      return `Declared ${action.blockers.length} blocker(s)`;
+    case 'PASS_PRIORITY':
+      return 'Passed priority';
+    case 'KEEP_HAND':
+      return 'Kept opening hand';
+    case 'TAKE_MULLIGAN':
+      return 'Took London Mulligan';
+    case 'CONCEDE':
+      return 'Conceded the match';
+    case 'SEND_CHAT':
+      return `Chat: ${action.message.slice(0, 80)}`;
+    case 'MANUAL_ADJUST_LIFE':
+      return action.setLife !== undefined
+        ? `Set life to ${action.setLife}`
+        : `Adjusted life by ${action.delta ?? 0}`;
+    case 'MANUAL_ADJUST_COMMANDER_DAMAGE':
+      return `Adjusted commander damage by ${action.delta}`;
+    case 'MANUAL_ADJUST_POISON':
+      return `Adjusted poison by ${action.delta}`;
+    case 'MANUAL_MOVE_CARD':
+      return `Moved ${cardName ?? 'card'} to ${action.toZone}`;
+    case 'MANUAL_CREATE_TOKEN':
+      return `Created ${action.count ?? 1}x ${action.name} token`;
+    default:
+      return action.type.replace(/_/g, ' ').toLowerCase();
+  }
+}
+
+/**
+ * Builds a complete, self-contained `MatchReplay` from a finished (or active) `GameState`,
+ * synthesizing per-turn checkpoints cleanly if incremental checkpoints were not recorded for every turn.
+ */
+export function buildMatchReplayFromGame(params: {
+  room: GameRoom;
+  gameState: GameState;
+  savedByUid: string;
+  savedByName?: string;
+  turnCheckpoints?: ReplayTurnCheckpoint[];
+  actionHistory?: ReplayActionRecord[];
+  title?: string;
+}): MatchReplay {
+  const { room, gameState, savedByUid, savedByName } = params;
+  const winner =
+    gameState.players.find((p) => p.id === gameState.winnerId) ??
+    (gameState.status === 'finished' ? gameState.players.find((p) => !p.eliminated) : undefined);
+
+  const players: ReplayPlayerSummary[] = gameState.players.map((p) => {
+    const cmdNames = p.commanders
+      .map((id) => gameState.cards[id]?.card.name)
+      .filter((n): n is string => Boolean(n));
+    const cmdDmg: Record<string, number> = {};
+    for (const [cmdId, dmg] of Object.entries(p.commanderDamageTaken)) {
+      if (dmg > 0) {
+        const name = gameState.cards[cmdId]?.card.name ?? cmdId;
+        cmdDmg[name] = dmg;
+      }
+    }
+    const casts = Object.values(p.cardsCastThisGame).reduce((sum, n) => sum + n, 0);
+    return {
+      playerId: p.id,
+      uid: p.uid,
+      displayName: p.name,
+      isBot: p.isBot,
+      seatIndex: p.seatIndex,
+      deckName: p.deckName,
+      commanders: cmdNames,
+      startingLife: gameState.settings.startingLife,
+      finalLife: p.life,
+      finalPoison: p.poison,
+      commanderDamageTaken: cmdDmg,
+      isWinner: Boolean(winner && p.id === winner.id),
+      eliminatedReason: p.eliminatedReason,
+      cardsCastCount: casts,
+    };
+  });
+
+  // Merge provided checkpoints with synthesized turn checkpoints so every turn in the log is scrubbable
+  const checkpointByTurn = new Map<number, ReplayTurnCheckpoint>();
+  for (const cp of params.turnCheckpoints ?? []) {
+    checkpointByTurn.set(cp.turn, cp);
+  }
+
+  const maxTurn = Math.max(
+    1,
+    gameState.turnNumber,
+    ...gameState.log.map((e) => e.turn),
+  );
+
+  // Ensure Turn 1 and final turn checkpoints always exist
+  if (!checkpointByTurn.has(1)) {
+    const firstTurnEntry = gameState.log.find((e) => e.turn === 1);
+    checkpointByTurn.set(1, {
+      turn: 1,
+      activePlayerId: gameState.players[0]?.id ?? '',
+      activePlayerName: gameState.players[0]?.name ?? 'Player 1',
+      step: firstTurnEntry?.step ?? 'untap',
+      timestamp: firstTurnEntry?.timestamp ?? gameState.startedAt,
+      logIndex: 0,
+      playerSnapshots: gameState.players.map((p) => ({
+        playerId: p.id,
+        displayName: p.name,
+        life: gameState.settings.startingLife,
+        poison: 0,
+        commanderDamageTotal: 0,
+        commanderDamageBySource: {},
+        eliminated: false,
+        handCount: 7,
+        battlefieldCount: 0,
+        graveyardCount: 0,
+      })),
+    });
+  }
+
+  for (let turn = 2; turn < maxTurn; turn += 1) {
+    if (!checkpointByTurn.has(turn)) {
+      const turnEntries = gameState.log.filter((e) => e.turn === turn);
+      if (turnEntries.length > 0) {
+        const prev = checkpointByTurn.get(turn - 1);
+        const actor = gameState.players.find((p) => p.id === turnEntries[0].actorPlayerId);
+        const firstIdx = gameState.log.findIndex((e) => e.turn === turn);
+        checkpointByTurn.set(turn, {
+          turn,
+          activePlayerId: actor?.id ?? prev?.activePlayerId ?? gameState.players[0]?.id ?? '',
+          activePlayerName: actor?.name ?? prev?.activePlayerName ?? 'Player',
+          step: turnEntries[0].step,
+          timestamp: turnEntries[0].timestamp,
+          logIndex: firstIdx >= 0 ? firstIdx : 0,
+          playerSnapshots: prev ? prev.playerSnapshots.map((s) => ({ ...s })) : buildPlayerSnapshotsFromState(gameState),
+        });
+      }
+    }
+  }
+
+  // Always capture accurate final state checkpoint at maxTurn
+  checkpointByTurn.set(maxTurn, {
+    ...captureTurnCheckpoint(gameState),
+    turn: maxTurn,
+    timestamp: gameState.completedAt ?? new Date().toISOString(),
+  });
+
+  const turnCheckpoints = Array.from(checkpointByTurn.values()).sort((a, b) => a.turn - b.turn);
+
+  const actionHistory: ReplayActionRecord[] =
+    params.actionHistory && params.actionHistory.length > 0
+      ? params.actionHistory
+      : gameState.log.map((entry, idx) => {
+          const actor = gameState.players.find((p) => p.id === entry.actorPlayerId);
+          return {
+            sequence: idx + 1,
+            turn: entry.turn,
+            step: entry.step,
+            timestamp: entry.timestamp,
+            playerId: entry.actorPlayerId ?? 'system',
+            playerName: actor?.name ?? 'System',
+            actionType: entry.category.toUpperCase(),
+            summary: entry.message,
+          };
+        });
+
+  const now = new Date().toISOString();
+  return {
+    id: generateReplayId(),
+    roomId: room.id,
+    title: params.title?.trim() || `${room.name} (${maxTurn} Turns)`,
+    createdAt: now,
+    savedByUid,
+    savedByName,
+    players,
+    winnerName: winner?.name,
+    totalTurns: maxTurn,
+    rulesMode: gameState.settings.rulesMode ?? 'auto',
+    turnCheckpoints,
+    logEntries: gameState.log.slice(-1500),
+    actionHistory: actionHistory.slice(-1500),
+  };
+}
+
+/** Sanitizes a replay title into a safe download filename (`.md` or `.txt`). */
+export function buildReplayFilename(replay: MatchReplay, format: 'md' | 'txt'): string {
+  const slug = replay.title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'commander-replay';
+  const datePart = replay.createdAt.slice(0, 10) || 'match';
+  return `${slug}-${datePart}.${format}`;
+}
+
+/** Exports a saved MatchReplay as a clean, readable plain-text play-by-play transcript. */
+export function exportReplayAsText(replay: MatchReplay): string {
+  const lines: string[] = [];
+  lines.push(`=== BH-MTG COMMANDER MATCH REPLAY ===`);
+  lines.push(`Title: ${replay.title}`);
+  lines.push(`Date: ${replay.createdAt}`);
+  lines.push(`Rules Mode: ${replay.rulesMode === 'full_manual' ? 'Full Manual Tabletop' : 'Auto Rules'}`);
+  lines.push(`Total Turns: ${replay.totalTurns}`);
+  if (replay.winnerName) {
+    lines.push(`Winner: ${replay.winnerName}`);
+  }
+  lines.push('');
+  lines.push('--- PLAYERS & STANDINGS ---');
+  for (const p of replay.players) {
+    const cmdText = p.commanders.length > 0 ? ` [${p.commanders.join(' & ')}]` : '';
+    const outcome = p.isWinner
+      ? 'WINNER'
+      : p.eliminatedReason
+        ? `Eliminated (${p.eliminatedReason})`
+        : 'Active';
+    lines.push(
+      `- ${p.displayName}${p.isBot ? ' (Bot)' : ''}${cmdText} | Life: ${p.finalLife} | Poison: ${p.finalPoison} | Casts: ${p.cardsCastCount} | ${outcome}`,
+    );
+  }
+  lines.push('');
+  lines.push('--- PLAY-BY-PLAY GAME LOG ---');
+  let currentTurn = -1;
+  for (const entry of replay.logEntries) {
+    if (entry.turn !== currentTurn) {
+      currentTurn = entry.turn;
+      lines.push('');
+      lines.push(`[Turn ${currentTurn}]`);
+    }
+    const timeShort = entry.timestamp.includes('T')
+      ? entry.timestamp.slice(11, 19)
+      : entry.timestamp;
+    const tag = entry.isManualOverride ? ' [ASSIST]' : '';
+    lines.push(`  (${timeShort}) [${entry.step}]${tag} ${entry.message}`);
+  }
+  return lines.join('\n').trim() + '\n';
+}
+
+/** Exports a saved MatchReplay as a structured GitHub-Flavored Markdown transcript. */
+export function exportReplayAsMarkdown(replay: MatchReplay): string {
+  const lines: string[] = [];
+  lines.push(`# ${replay.title}`);
+  lines.push('');
+  lines.push(`- **Date:** ${replay.createdAt}`);
+  lines.push(`- **Rules Mode:** ${replay.rulesMode === 'full_manual' ? 'Full Manual Tabletop' : 'Auto Rules'}`);
+  lines.push(`- **Total Turns:** ${replay.totalTurns}`);
+  lines.push(`- **Winner:** ${replay.winnerName ?? 'Undecided'}`);
+  lines.push('');
+  lines.push('## Final Standings');
+  lines.push('');
+  lines.push('| Player | Commander(s) | Final Life | Poison | Spells Cast | Result |');
+  lines.push('| :--- | :--- | ---: | ---: | ---: | :--- |');
+  for (const p of replay.players) {
+    const cmds = p.commanders.join(' & ') || p.deckName || '—';
+    const result = p.isWinner
+      ? '**Winner**'
+      : p.eliminatedReason
+        ? `Eliminated (${p.eliminatedReason})`
+        : 'Survived';
+    lines.push(
+      `| ${p.displayName}${p.isBot ? ' (Bot)' : ''} | ${cmds} | ${p.finalLife} | ${p.finalPoison} | ${p.cardsCastCount} | ${result} |`,
+    );
+  }
+  lines.push('');
+  lines.push('## Turn-by-Turn Play Log');
+
+  let currentTurn = -1;
+  for (const entry of replay.logEntries) {
+    if (entry.turn !== currentTurn) {
+      currentTurn = entry.turn;
+      lines.push('');
+      lines.push(`### Turn ${currentTurn}`);
+      lines.push('');
+    }
+    const badge = entry.isManualOverride ? ' *(Assist)*' : '';
+    lines.push(`- **\`${entry.step}\`**${badge}: ${entry.message}`);
+  }
+
+  return lines.join('\n').trim() + '\n';
+}
+
+export const replayService = {
+  MAX_LOCAL_REPLAYS,
+  captureTurnCheckpoint,
+  summarizeActionForReplay,
+  buildMatchReplayFromGame,
+  buildReplayFilename,
+  exportReplayAsText,
+  exportReplayAsMarkdown,
+
+  /** Save a MatchReplay to Firestore (`replays/{replayId}`) or bounded Local Dev storage (max 20). */
+  async saveReplay(replay: MatchReplay): Promise<MatchReplay> {
+    if (isFirebaseConfigured()) {
+      const db = getFirebaseDb();
+      if (!db) throw new Error('Firestore is not initialized.');
+      await setDoc(doc(db, 'replays', replay.id), stripUndefinedDeep(replay));
+      return replay;
+    }
+
+    const existing = readLocalReplays().filter((r) => r.id !== replay.id);
+    writeLocalReplays([replay, ...existing]);
+    return replay;
+  },
+
+  /** List saved replays newest-first. */
+  async listReplays(): Promise<MatchReplay[]> {
+    if (isFirebaseConfigured()) {
+      const db = getFirebaseDb();
+      if (!db) return [];
+      const snap = await getDocs(collection(db, 'replays'));
+      return snap.docs
+        .map((d) => d.data() as MatchReplay)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    }
+
+    return readLocalReplays().sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  },
+
+  /** Fetch a single saved replay by ID. */
+  async getReplay(replayId: string): Promise<MatchReplay | null> {
+    if (isFirebaseConfigured()) {
+      const db = getFirebaseDb();
+      if (!db) return null;
+      const snap = await getDoc(doc(db, 'replays', replayId));
+      return snap.exists() ? (snap.data() as MatchReplay) : null;
+    }
+
+    return readLocalReplays().find((r) => r.id === replayId) ?? null;
+  },
+
+  /** Delete a saved replay by ID. */
+  async deleteReplay(replayId: string): Promise<void> {
+    if (isFirebaseConfigured()) {
+      const db = getFirebaseDb();
+      if (!db) return;
+      await deleteDoc(doc(db, 'replays', replayId));
+      return;
+    }
+
+    const remaining = readLocalReplays().filter((r) => r.id !== replayId);
+    writeLocalReplays(remaining);
+  },
+};

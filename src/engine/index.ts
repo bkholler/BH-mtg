@@ -124,3 +124,20 @@ export {
   evaluateDynamicCostReduction,
   evaluateDynamicCondition,
 } from './dynamicRuntime';
+
+export {
+  mulberry32,
+  seededShuffle,
+  expandDeckLibrary,
+  hypergeometricPMF,
+  hypergeometricAtLeast,
+  computeOpeningHandOdds,
+  createSampleHandSession,
+  mulliganSampleHand,
+  keepSampleHand,
+  drawNextSampleCard,
+  type SampleHandCard,
+  type SampleHandState,
+  type ColorCurveOdds,
+  type OpeningHandOdds,
+} from './sampleHand';

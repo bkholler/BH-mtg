@@ -1,14 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bot,
   ChevronRight,
   Eye,
+  EyeOff,
   Flag,
   Hammer,
   Hand,
   HelpCircle,
   Layers,
   LogOut,
+  Megaphone,
   MessageSquare,
   Moon,
   MoreVertical,
@@ -23,10 +25,11 @@ import {
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
 } from '@/engine';
-import type { GameAction, GameRoom, GameState } from '@/types';
+import type { GameAction, GameRoom, GameState, QuickTablePingId } from '@/types';
 import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
 import { COMBAT_SUBSTEP_SHORT, PHASE_RAIL, STEP_LABELS } from './helpers';
 import type { MobileSidebarTab } from './RightSidebar';
+import { QUICK_TABLE_PINGS } from './tablePings';
 import { TableSettingsPopover } from './TableSettingsPopover';
 
 export interface TopControlBarProps {
@@ -50,6 +53,14 @@ export interface TopControlBarProps {
   onOpenGuide?: () => void;
   onDispatchAction: (action: GameAction) => void;
   onExitGame: () => void;
+  /** Live Spectator Mode & Privacy controls */
+  isSpectator?: boolean;
+  spectatorCount?: number;
+  allowSpectatorHandView?: boolean;
+  onToggleSpectatorHandView?: (allow: boolean) => void;
+  /** MTG Arena-style quick table pings */
+  onSendPing?: (pingId: QuickTablePingId, message: string) => void;
+  pingCooldownActive?: boolean;
 }
 
 export function TopControlBar({
@@ -73,9 +84,35 @@ export function TopControlBar({
   onOpenGuide,
   onDispatchAction,
   onExitGame,
+  isSpectator = false,
+  spectatorCount = 0,
+  allowSpectatorHandView = false,
+  onToggleSpectatorHandView,
+  onSendPing,
+  pingCooldownActive = false,
 }: TopControlBarProps): React.JSX.Element {
   const [confirmConcede, setConfirmConcede] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [pingPickerOpen, setPingPickerOpen] = useState(false);
+  const pingPickerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!pingPickerOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (pingPickerRef.current && !pingPickerRef.current.contains(e.target as Node)) {
+        setPingPickerOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPingPickerOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [pingPickerOpen]);
 
   useEffect(() => {
     if (!mobileMoreOpen) return;
@@ -303,7 +340,7 @@ export function TopControlBar({
           aria-label="Turn Phases"
           className="flex items-center gap-1 lg:gap-0.5 overflow-x-auto no-scrollbar flex-nowrap max-w-full min-w-0 flex-1 lg:flex-none"
         >
-        {isFullManual ? (
+        {isFullManual && !isSpectator ? (
           ([
             { step: 'untap' as const, label: 'Untap', title: 'Jump to Untap Step' },
             { step: 'upkeep' as const, label: 'Upkeep', title: 'Jump to Upkeep Step' },
@@ -496,7 +533,7 @@ export function TopControlBar({
               <span className="hidden sm:inline">Log</span>
             </button>
 
-            {onToggleManualToolbar && (isFullManual || manualToolbarOpen) && (
+            {onToggleManualToolbar && !isSpectator && (isFullManual || manualToolbarOpen) && (
               <button
                 type="button"
                 onClick={onToggleManualToolbar}
@@ -526,9 +563,9 @@ export function TopControlBar({
         )}
       </div>
 
-      {/* Right: Primary Pass Action, Settings, Assist, and Secondary Controls (inline via lg:contents on desktop; overflow popover on <lg) */}
+      {/* Right: Primary Pass Action, Pings, Settings, Assist, and Secondary Controls (inline via lg:contents on desktop; overflow popover on <lg) */}
       <div className="order-2 lg:order-3 flex items-center gap-1 lg:gap-1.5 shrink-0">
-        {isPlaying && (
+        {isPlaying && !isSpectator && (
           <div data-tutorial-target="table-priority-controls" className="inline-flex items-center gap-1.5 lg:order-1">
             <button
               type="button"
@@ -548,6 +585,105 @@ export function TopControlBar({
           </div>
         )}
 
+        {/* Quick Table Pings Picker (MTG Arena-style preset emotes, throttled ~2s) */}
+        {!isSpectator && onSendPing && (
+          <div ref={pingPickerRef} className="relative lg:order-3">
+            <button
+              type="button"
+              aria-expanded={pingPickerOpen}
+              aria-haspopup="menu"
+              aria-label="Quick Table Pings"
+              disabled={pingCooldownActive}
+              onClick={() => setPingPickerOpen((prev) => !prev)}
+              className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 min-h-[30px] lg:min-h-0 text-[11px] font-semibold cursor-pointer disabled:opacity-50 transition-colors"
+              style={
+                pingPickerOpen
+                  ? {
+                      backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.2))',
+                      color: 'var(--accent-hover)',
+                      border: '1px solid var(--mtg-accent-border, rgba(59, 130, 246, 0.5))',
+                    }
+                  : {
+                      backgroundColor: 'var(--bg-elevated)',
+                      color: 'var(--text-primary)',
+                      border: '1px solid var(--border-subtle)',
+                    }
+              }
+              title={pingCooldownActive ? 'Ping cooldown (2s)…' : 'Send a quick table ping'}
+            >
+              <Megaphone className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Ping</span>
+            </button>
+
+            {pingPickerOpen && (
+              <div
+                role="menu"
+                aria-label="Quick Table Ping Presets"
+                className="absolute right-0 top-full mt-1.5 z-50 w-52 rounded-[var(--radius-md)] border p-1.5 shadow-2xl space-y-1 mtg-popover-panel"
+                style={{
+                  backgroundColor: 'var(--mtg-popover-bg, var(--bg-surface))',
+                  borderColor: 'var(--border-strong)',
+                }}
+              >
+                <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>
+                  Quick Table Pings
+                </div>
+                {QUICK_TABLE_PINGS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="menuitem"
+                    disabled={pingCooldownActive}
+                    onClick={() => {
+                      onSendPing(preset.id, preset.label);
+                      setPingPickerOpen(false);
+                    }}
+                    className="w-full text-left flex items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-xs font-medium hover:bg-white/10 cursor-pointer disabled:opacity-45"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: preset.accent }}
+                    />
+                    <span>{preset.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Quick Seated-Player Spectator Hand Toggle Chip (visible when spectators are watching) */}
+        {!isSpectator && spectatorCount > 0 && onToggleSpectatorHandView && (
+          <button
+            type="button"
+            aria-pressed={allowSpectatorHandView}
+            onClick={() => onToggleSpectatorHandView(!allowSpectatorHandView)}
+            className="hidden md:inline-flex lg:order-4 items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[10px] font-semibold cursor-pointer"
+            style={
+              allowSpectatorHandView
+                ? {
+                    backgroundColor: 'rgba(52, 211, 153, 0.16)',
+                    color: 'var(--status-buff)',
+                    border: '1px solid rgba(52, 211, 153, 0.45)',
+                  }
+                : {
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-secondary)',
+                    border: '1px solid var(--border-subtle)',
+                  }
+            }
+            title={
+              allowSpectatorHandView
+                ? 'Spectators can currently see your hand (click to hide)'
+                : 'Your hand is hidden from spectators (click to share)'
+            }
+          >
+            {allowSpectatorHandView ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+            <span>{spectatorCount}</span>
+          </button>
+        )}
+
         {/* Consolidated Visual & Tabletop Settings Popover */}
         <div className="lg:order-4">
           <TableSettingsPopover
@@ -555,44 +691,48 @@ export function TopControlBar({
             onUpdatePrefs={onUpdatePrefs}
             onApplyPreset={onApplyPreset}
             onResetPrefs={onResetPrefs}
+            allowSpectatorHandView={allowSpectatorHandView}
+            onToggleSpectatorHandView={isSpectator ? undefined : onToggleSpectatorHandView}
             variant="topbar"
           />
         </div>
 
-        {/* Tabletop Assist Toggle */}
-        <button
-          type="button"
-          onClick={onToggleAssist}
-          className="lg:order-6 relative inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 min-h-[30px] lg:min-h-0 text-[11px] font-semibold cursor-pointer"
-          style={
-            assistOpen
-              ? {
-                  backgroundColor: 'rgba(251, 191, 36, 0.18)',
-                  color: 'var(--status-warning)',
-                  border: '1px solid rgba(251, 191, 36, 0.5)',
-                }
-              : {
-                  backgroundColor: 'var(--bg-elevated)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-subtle)',
-                }
-          }
-          title="Open Tabletop Assist manual controls"
-        >
-          <Wrench className="w-3.5 h-3.5" />
-          <span className="hidden lg:inline">Assist</span>
-          {manualStackCount > 0 && (
-            <span
-              className="inline-flex items-center justify-center h-4 min-w-4 rounded-full px-1 text-[9px] font-bold"
-              style={{
-                backgroundColor: 'var(--status-warning)',
-                color: '#0c0e12',
-              }}
-            >
-              {manualStackCount}
-            </span>
-          )}
-        </button>
+        {/* Tabletop Assist Toggle (hidden for read-only spectators) */}
+        {!isSpectator && (
+          <button
+            type="button"
+            onClick={onToggleAssist}
+            className="lg:order-6 relative inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 min-h-[30px] lg:min-h-0 text-[11px] font-semibold cursor-pointer"
+            style={
+              assistOpen
+                ? {
+                    backgroundColor: 'rgba(251, 191, 36, 0.18)',
+                    color: 'var(--status-warning)',
+                    border: '1px solid rgba(251, 191, 36, 0.5)',
+                  }
+                : {
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-subtle)',
+                  }
+            }
+            title="Open Tabletop Assist manual controls"
+          >
+            <Wrench className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Assist</span>
+            {manualStackCount > 0 && (
+              <span
+                className="inline-flex items-center justify-center h-4 min-w-4 rounded-full px-1 text-[9px] font-bold"
+                style={{
+                  backgroundColor: 'var(--status-warning)',
+                  color: '#0c0e12',
+                }}
+              >
+                {manualStackCount}
+              </span>
+            )}
+          </button>
+        )}
 
         {/* Mobile / Tablet Overflow Menu Trigger (<lg only) */}
         <button
@@ -635,7 +775,7 @@ export function TopControlBar({
               : 'hidden lg:contents'
           }
         >
-          {isPlaying && (
+          {isPlaying && !isSpectator && (
             <>
               <button
                 type="button"
@@ -693,7 +833,7 @@ export function TopControlBar({
           )}
 
           {/* Undo Request */}
-          {gameState.settings.allowUndo && isPlaying && (
+          {gameState.settings.allowUndo && isPlaying && !isSpectator && (
             <button
               type="button"
               disabled={!gameState.undoHistory || gameState.undoHistory.length === 0}
@@ -750,7 +890,7 @@ export function TopControlBar({
           )}
 
           {/* Concede */}
-          {isPlaying && myPlayer && !myPlayer.eliminated && (
+          {isPlaying && !isSpectator && myPlayer && !myPlayer.eliminated && (
             confirmConcede ? (
               <div className="lg:order-8 inline-flex items-center gap-1 w-full lg:w-auto">
                 <button

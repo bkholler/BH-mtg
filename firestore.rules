@@ -18,6 +18,42 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
     }
 
+    function isSpectatorHandAllowed(roomId, playerId) {
+      let roomData = get(/databases/$(database)/documents/rooms/$(roomId)).data;
+      return roomData.get('allowSpectatorHandView', {}).get(playerId, false) == true;
+    }
+
+    function isOwnSpectatorUpdate() {
+      let prev = resource.data.get('spectators', []);
+      let next = request.resource.data.spectators;
+      let added = next.removeAll(prev);
+      let removed = prev.removeAll(next);
+      return next is list
+        && next.size() <= 24
+        && added.size() <= 1
+        && removed.size() <= 1
+        && (added.size() == 0 || (added[0] is map && added[0].uid == request.auth.uid))
+        && (removed.size() == 0 || (removed[0] is map && removed[0].uid == request.auth.uid));
+    }
+
+    function isOwnSpectatorHandToggle() {
+      let prev = resource.data.get('allowSpectatorHandView', {});
+      let next = request.resource.data.allowSpectatorHandView;
+      return next is map
+        && next.diff(prev).affectedKeys().hasOnly([request.auth.uid])
+        && (!(request.auth.uid in next) || next[request.auth.uid] is bool);
+    }
+
+    function isOwnPingUpdate() {
+      let prev = resource.data.get('recentPings', []);
+      let next = request.resource.data.recentPings;
+      let added = next.removeAll(prev);
+      return next is list
+        && next.size() <= 20
+        && added.size() <= 1
+        && (added.size() == 0 || (added[0] is map && added[0].senderUid == request.auth.uid));
+    }
+
     // Email whitelist: authenticated users may check ONLY their own lowercase email doc.
     // Client writes are always denied; manage whitelist entries via Firebase Console or Admin SDK.
     match /whitelist/{emailId} {
@@ -62,16 +98,31 @@ service cloud.firestore {
           resource.data.hostUid == request.auth.uid
           || (
             request.resource.data.status == resource.data.status
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seats', 'updatedAt'])
+            && (
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seats', 'updatedAt'])
+              || (
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly(['spectators', 'updatedAt'])
+                && isOwnSpectatorUpdate()
+              )
+              || (
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly(['allowSpectatorHandView', 'updatedAt'])
+                && isOwnSpectatorHandToggle()
+              )
+              || (
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly(['recentPings', 'updatedAt'])
+                && isOwnPingUpdate()
+              )
+            )
           )
         );
       allow delete: if isWhitelisted()
         && resource.data.hostUid == request.auth.uid;
 
       // Per-player hidden information (hands, scry/tutor candidates)
+      // Whitelisted spectators can read ONLY when THAT player explicitly enabled allowSpectatorHandView.
       match /privateViews/{playerId} {
         allow get: if isWhitelisted()
-          && (request.auth.uid == playerId || isRoomHost(roomId));
+          && (request.auth.uid == playerId || isRoomHost(roomId) || isSpectatorHandAllowed(roomId, playerId));
         allow list: if false;
         allow write: if isWhitelisted() && isRoomHost(roomId);
       }
@@ -109,6 +160,18 @@ service cloud.firestore {
         && request.resource.data.recordedByUid == resource.data.recordedByUid;
       allow delete: if isWhitelisted()
         && resource.data.recordedByUid == request.auth.uid;
+    }
+
+    // Saved match replays & exportable game logs
+    match /replays/{replayId} {
+      allow read: if isWhitelisted();
+      allow create: if isWhitelisted()
+        && request.resource.data.savedByUid == request.auth.uid;
+      allow update: if isWhitelisted()
+        && resource.data.savedByUid == request.auth.uid
+        && request.resource.data.savedByUid == resource.data.savedByUid;
+      allow delete: if isWhitelisted()
+        && resource.data.savedByUid == request.auth.uid;
     }
 
     // Aggregated pod statistics snapshots

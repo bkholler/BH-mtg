@@ -5,3 +5,12 @@ export { archidektService } from './archidektService';
 export { deckService, getDeckVisibility } from './deckService';
 export { roomService } from './roomService';
 export { statsService, computePodStats } from './statsService';
+export {
+  replayService,
+  buildMatchReplayFromGame,
+  buildReplayFilename,
+  captureTurnCheckpoint,
+  exportReplayAsMarkdown,
+  exportReplayAsText,
+  summarizeActionForReplay,
+} from './replayService';

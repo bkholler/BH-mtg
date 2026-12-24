@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Eye,
   FastForward,
+  Layers,
   LayoutGrid,
   Monitor,
   Palette,
@@ -10,13 +12,21 @@ import {
   Trees,
   X,
 } from 'lucide-react';
-import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
+import {
+  CARD_SLEEVE_OPTIONS,
+  PLAYMAT_TINT_OPTIONS,
+  type TableDisplayPrefs,
+  type TableViewPreset,
+} from './displayPrefs';
 
 export interface TableSettingsPopoverProps {
   prefs: TableDisplayPrefs;
   onUpdatePrefs: (patch: Partial<TableDisplayPrefs>) => void;
   onApplyPreset: (preset: TableViewPreset) => void;
   onResetPrefs?: () => void;
+  /** Optional per-player opt-in toggle allowing whitelisted spectators to view this player's hand. */
+  allowSpectatorHandView?: boolean;
+  onToggleSpectatorHandView?: (allow: boolean) => void;
   /** Compact button style for in-game TopControlBar vs standard style for AppShell header. */
   variant?: 'topbar' | 'shell';
 }
@@ -26,6 +36,8 @@ export function TableSettingsPopover({
   onUpdatePrefs,
   onApplyPreset,
   onResetPrefs,
+  allowSpectatorHandView = false,
+  onToggleSpectatorHandView,
   variant = 'topbar',
 }: TableSettingsPopoverProps): React.JSX.Element {
   const [open, setOpen] = useState(false);
@@ -289,7 +301,46 @@ export function TableSettingsPopover({
             </div>
           </div>
 
-          {/* 4. Playmat Tint */}
+          {/* 4. Card Sleeves (Pure CSS Card Backs) */}
+          <div className="space-y-1">
+            <span
+              className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <Layers className="w-3 h-3" />
+              Card Sleeves
+            </span>
+            <div
+              role="group"
+              aria-label="Card Sleeves"
+              className="grid grid-cols-3 gap-1 rounded-[var(--radius-sm)] p-0.5"
+              style={segTrackStyle}
+            >
+              {CARD_SLEEVE_OPTIONS.map((opt) => {
+                const selected = prefs.cardSleeve === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => onUpdatePrefs({ cardSleeve: opt.id })}
+                    className="inline-flex items-center justify-center gap-1.5 rounded px-1.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[10px] font-medium cursor-pointer transition-colors"
+                    style={segOptionStyle(selected)}
+                    title={opt.description}
+                  >
+                    <span
+                      aria-hidden="true"
+                      data-card-sleeve={opt.id}
+                      className="w-3 h-4 rounded-[2px] border shrink-0 mtg-card-back"
+                    />
+                    <span className="truncate">{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 5. Playmat Tint */}
           <div className="space-y-1">
             <span
               className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide"
@@ -298,27 +349,66 @@ export function TableSettingsPopover({
               <Palette className="w-3 h-3" />
               Playmat Tint
             </span>
-            <div className="grid grid-cols-2 gap-1 rounded-[var(--radius-sm)] p-0.5" style={segTrackStyle}>
-              <button
-                type="button"
-                aria-pressed={prefs.playmatTint === 'subtle'}
-                onClick={() => onUpdatePrefs({ playmatTint: 'subtle' })}
-                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
-                style={segOptionStyle(prefs.playmatTint === 'subtle')}
-              >
-                Subtle (7%)
-              </button>
-              <button
-                type="button"
-                aria-pressed={prefs.playmatTint === 'matte'}
-                onClick={() => onUpdatePrefs({ playmatTint: 'matte' })}
-                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
-                style={segOptionStyle(prefs.playmatTint === 'matte')}
-              >
-                Pure Matte (0%)
-              </button>
+            <div
+              role="group"
+              aria-label="Playmat Tint"
+              className="grid grid-cols-3 gap-1 rounded-[var(--radius-sm)] p-0.5"
+              style={segTrackStyle}
+            >
+              {PLAYMAT_TINT_OPTIONS.map((opt) => {
+                const selected = prefs.playmatTint === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => onUpdatePrefs({ playmatTint: opt.id })}
+                    className="inline-flex items-center justify-center gap-1.5 rounded px-1.5 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-[10px] font-medium cursor-pointer transition-colors"
+                    style={segOptionStyle(selected)}
+                    title={opt.description}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/25"
+                      style={{ background: opt.swatch }}
+                    />
+                    <span className="truncate">{opt.label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
+
+          {/* Spectator Hand Privacy Opt-In (Seated Players Only) */}
+          {onToggleSpectatorHandView && (
+            <div
+              className="space-y-1 pt-1 border-t"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <span
+                className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <Eye className="w-3 h-3" />
+                Spectator Privacy
+              </span>
+              <label className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 cursor-pointer border" style={{ backgroundColor: 'var(--bg-canvas)', borderColor: allowSpectatorHandView ? 'var(--status-buff)' : 'var(--border-subtle)' }}>
+                <span className="text-[11px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                  Let spectators see my hand
+                </span>
+                <input
+                  type="checkbox"
+                  aria-label="Let spectators see my hand"
+                  checked={allowSpectatorHandView}
+                  onChange={(e) => onToggleSpectatorHandView(e.target.checked)}
+                  className="w-4 h-4 accent-[var(--accent-primary)] cursor-pointer"
+                />
+              </label>
+              <p className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                Off by default. Only whitelisted spectators may see your hidden hand when enabled.
+              </p>
+            </div>
+          )}
 
           {/* 5. Animations & VFX */}
           <div className="space-y-1">

@@ -29,7 +29,7 @@ import {
   hasFirstStrikeDamageStep,
 } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
-import type { CardInstance, GameAction, GameState, TargetRef } from '@/types';
+import type { CardInstance, GameAction, GameState, RoomTablePing, TargetRef } from '@/types';
 import {
   BattlefieldCard,
   createTouchContextEvent,
@@ -66,6 +66,7 @@ import {
   type SpellTargetPromptSpec,
 } from './helpers';
 import { PlayerMarkersBar } from './PlayerMarkersBar';
+import { SeatPingBubble } from './tablePings';
 
 export interface PendingCastDraft {
   instanceId: string;
@@ -132,6 +133,9 @@ export interface YourBattlefieldProps {
   onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onDispatchAction: (action: GameAction) => void;
+  /** Optional read-only spectator mode flag & active table ping speech bubble for this seat. */
+  isSpectator?: boolean;
+  activePing?: RoomTablePing | null;
 }
 
 export function YourBattlefield({
@@ -184,6 +188,8 @@ export function YourBattlefield({
   onCardContextMenu,
   onLibraryContextMenu,
   onDispatchAction,
+  isSpectator = false,
+  activePing = null,
 }: YourBattlefieldProps): React.JSX.Element {
   const [stackBasicLands, setStackBasicLands] = useState(true);
   const [collapsedZones, setCollapsedZones] = useState<Record<string, boolean>>({});
@@ -670,19 +676,20 @@ export function YourBattlefield({
       {/* Your Seat HUD Bar */}
       {myPlayer && (
         <div
-          className="flex flex-wrap items-center justify-between gap-1.5 md:gap-2 px-2 py-1 md:px-3 md:py-1.5 border-b shrink-0"
+          className="relative flex flex-wrap items-center justify-between gap-1.5 md:gap-2 px-2 py-1 md:px-3 md:py-1.5 border-b shrink-0"
           style={{
             backgroundColor: 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.72))',
             borderColor: 'var(--border-subtle)',
           }}
         >
+          {activePing && <SeatPingBubble ping={activePing} align="left" />}
           <div className="flex items-center gap-1.5 sm:gap-2.5 md:gap-3 flex-wrap">
             <div className="flex items-center gap-1.5">
               <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
                 {myPlayer.name}
               </span>
               <span className="text-[10px] uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-                (You)
+                {isSpectator ? '(Focused Seat)' : '(You)'}
               </span>
             </div>
 
@@ -1909,7 +1916,7 @@ export function YourBattlefield({
               </div>
             </div>
 
-            {/* Physical Stacked Library Pile */}
+            {/* Physical Stacked Library Pile (styled with active CSS Card Sleeve) */}
             <button
               type="button"
               onClick={() => {
@@ -1918,20 +1925,16 @@ export function YourBattlefield({
               }}
               onContextMenu={(e) => onLibraryContextMenu?.(e, myPlayerId)}
               {...libLongPress.handlers}
-              className="w-[96px] lg:w-full rounded-[7px] border px-2 py-1.5 flex items-center justify-between gap-1.5 mtg-library-pile cursor-pointer transition-transform hover:-translate-y-0.5"
-              style={{
-                background: 'var(--mtg-library-bg, linear-gradient(145deg, #1b2230 0%, #10141c 100%))',
-                borderColor: 'var(--border-subtle)',
-              }}
+              className="w-[96px] lg:w-full rounded-[7px] border px-2 py-1.5 flex items-center justify-between gap-1.5 mtg-library-pile mtg-card-back cursor-pointer transition-transform hover:-translate-y-0.5"
               title="Inspect or search Library (Tabletop Assist)"
             >
               <div className="flex items-center gap-1.5">
                 <BookOpen className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
-                <span className="text-[10px] uppercase tracking-wider font-medium" style={{ color: 'var(--text-secondary)' }}>
+                <span className="text-[10px] uppercase tracking-wider font-medium" style={{ color: 'var(--text-primary)' }}>
                   Library
                 </span>
               </div>
-              <span className="font-mono text-sm font-bold leading-none" style={{ color: 'var(--text-primary)' }}>
+              <span className="font-mono text-sm font-bold leading-none px-1 rounded" style={{ backgroundColor: 'rgba(11, 13, 17, 0.65)', color: 'var(--text-primary)' }}>
                 {libraryCount}
               </span>
             </button>
