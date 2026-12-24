@@ -1,11 +1,11 @@
 import type { ReactNode } from 'react';
-import { BarChart3, FlaskConical, HelpCircle, Layers, LogOut, Play, Shield, Swords, Terminal } from 'lucide-react';
+import { BarChart3, FlaskConical, HelpCircle, Layers, LogOut, Play, Puzzle, Shield, Swords, Terminal } from 'lucide-react';
 import type { GameRoom, UserProfile } from '@/types';
 import { useTableDisplayPrefs } from '@/ui/game/displayPrefs';
 import { TableSettingsPopover } from '@/ui/game/TableSettingsPopover';
 import { TutorialOverlay, useTutorial } from '@/ui/tutorial';
 
-export type AppTab = 'lobby' | 'decks' | 'sandbox' | 'stats';
+export type AppTab = 'lobby' | 'decks' | 'puzzles' | 'sandbox' | 'stats';
 
 export interface AppShellProps {
   activeTab: AppTab;
@@ -21,6 +21,7 @@ export interface AppShellProps {
 const NAV_ITEMS: Array<{ id: AppTab; label: string; shortLabel: string; icon: typeof Play }> = [
   { id: 'lobby', label: 'Play / Lobby', shortLabel: 'Play', icon: Play },
   { id: 'decks', label: 'Decks', shortLabel: 'Decks', icon: Layers },
+  { id: 'puzzles', label: 'Daily Puzzles', shortLabel: 'Puzzles', icon: Puzzle },
   { id: 'sandbox', label: 'Test Lab', shortLabel: 'Lab', icon: FlaskConical },
   { id: 'stats', label: 'Pod Stats', shortLabel: 'Stats', icon: BarChart3 },
 ];
@@ -79,7 +80,7 @@ export function AppShell({
 
             <nav
               aria-label="Main navigation"
-              className="fixed bottom-0 inset-x-0 z-30 border-t flex items-stretch justify-around gap-1 px-1.5 max-md:safe-bottom shadow-[0_-4px_16px_rgba(0,0,0,0.35)] bg-[var(--bg-surface)] border-[var(--border-subtle)] md:static md:inset-auto md:z-auto md:border-t-0 md:flex-row md:items-center md:justify-start md:gap-0.5 lg:gap-1 md:p-0 md:shadow-none md:bg-transparent"
+              className="fixed bottom-0 inset-x-0 z-30 border-t flex items-stretch justify-around gap-0.5 sm:gap-1 px-1 sm:px-1.5 max-md:safe-bottom shadow-[0_-4px_16px_rgba(0,0,0,0.35)] bg-[var(--bg-surface)] border-[var(--border-subtle)] md:static md:inset-auto md:z-auto md:border-t-0 md:flex-row md:items-center md:justify-start md:gap-0.5 lg:gap-1 md:p-0 md:shadow-none md:bg-transparent"
             >
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
@@ -92,7 +93,7 @@ export function AppShell({
                     onClick={() => onSelectTab(item.id)}
                     aria-label={item.label}
                     aria-current={isActive ? 'page' : undefined}
-                    className="flex-1 md:flex-none min-w-0 min-h-[44px] md:min-h-0 my-1 md:my-0 px-1 py-1 md:px-2 lg:px-3 md:py-1.5 text-[11px] md:text-xs lg:text-sm font-medium flex flex-col md:flex-row items-center justify-center gap-0.5 md:gap-1.5 lg:gap-2 transition-colors cursor-pointer border"
+                    className="flex-1 md:flex-none min-w-0 min-h-[44px] md:min-h-0 my-1 md:my-0 px-0.5 sm:px-1 py-1 md:px-2 lg:px-2.5 xl:px-3 md:py-1.5 text-[11px] md:text-xs lg:text-sm font-medium flex flex-col md:flex-row items-center justify-center gap-0.5 md:gap-1.5 lg:gap-2 transition-colors cursor-pointer border"
                     style={{
                       backgroundColor: isActive ? 'var(--bg-elevated)' : 'transparent',
                       borderColor: isActive ? 'var(--border-strong)' : 'transparent',
@@ -107,11 +108,11 @@ export function AppShell({
                     />
                     <span
                       aria-hidden="true"
-                      className="md:hidden text-[10px] leading-tight truncate max-w-full"
+                      className="lg:hidden text-[10px] md:text-xs leading-tight md:leading-normal truncate max-w-full md:whitespace-nowrap"
                     >
                       {item.shortLabel}
                     </span>
-                    <span aria-hidden="true" className="hidden md:inline whitespace-nowrap">
+                    <span aria-hidden="true" className="hidden lg:inline whitespace-nowrap">
                       {item.label}
                     </span>
                   </button>

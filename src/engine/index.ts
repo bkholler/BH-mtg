@@ -110,6 +110,14 @@ export {
   MANUAL_STEP_TO_PHASE,
 } from './manualActions';
 
+export {
+  createPuzzleGame,
+  checkPuzzleOutcome,
+  advanceOpponentPriority,
+  computePuzzleDefenderBlocks,
+  verifyPuzzleSolution,
+} from './puzzle';
+
 export { EXTRA_SCRIPTED_STAPLE_NAMES } from './staplesExtra';
 export { TOP500_STAPLE_NAMES } from './staplesTop500';
 export { TOP2000_STAPLE_NAMES } from './staplesTop2000';
