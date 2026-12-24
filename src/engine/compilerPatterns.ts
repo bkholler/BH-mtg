@@ -4137,7 +4137,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
   // Special replacement sorcery: Decode Transmissions (Void — instead draw 2 and each opponent loses 2 life)
   if (
     (isInstant(card) || isSorcery(card)) &&
-    /void\s*—\s*if\s+a\s+nonland\s+permanent\s+left\s+the\s+battlefield\s+this\s+turn[\s\S]*instead\s+you\s+draw\s+two\s+cards\s+and\s+each\s+opponent\s+loses\s+2\s+life/i.test(
+    /void\s*—\s*if\s+a\s+nonland\s+permanent\s+left\s+the\s+battlefield\s+this\s+turn[\s\S]*instead\s+(?:you\s+)?draw\s+two\s+cards\s+and\s+each\s+opponent\s+loses\s+2\s+life/i.test(
       strippedOracle
     )
   ) {
@@ -4184,7 +4184,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
     // 0a. Graveyard-reanimation Auras (Dance of the Dead / Necromancy)
     if (
       isGyReanimateAuraCard &&
-      /^when\s+.+\s+enters[\s\S]*put\s+enchanted\s+creature\s+card\s+onto\s+the\s+battlefield/i.test(line)
+      /^when\s+.+\s+enters[\s\S]*(?:put|return)\s+enchanted\s+creature\s+card\s+(?:onto|to)\s+the\s+battlefield/i.test(line)
     ) {
       const entersTapped = /\btapped\b/i.test(line);
       totalSentences++;

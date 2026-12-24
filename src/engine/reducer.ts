@@ -150,6 +150,7 @@ import {
   eliminatePlayer,
   flushTriggerQueueAPNAP,
   getInternalTagValue,
+  getStablePlayerTagAnchor,
   isLegalAuraHost,
   moveCardToZone,
   recordInstantSorceryCastThisTurn,
@@ -228,9 +229,13 @@ function parseScriptedDescriptionCosts(
       (a) =>
         a.type === 'scripted_handler' &&
         (a.scriptId.startsWith('altar_sac_mana:') ||
-          a.scriptId.startsWith('sac_creature_') ||
-          a.scriptId.startsWith('v4:sac:') ||
-          a.scriptId === 'koma_sac_serpent')
+          a.scriptId.startsWith('sac_') ||
+          a.scriptId.includes('v4:sac:') ||
+          a.scriptId === 'v4:jitte_activate' ||
+          a.scriptId === 'v4:koma_sac_serpent' ||
+          a.scriptId === 'koma_sac_serpent' ||
+          a.scriptId === 'v4:sivriss_activate' ||
+          a.scriptId === 'commander_effect:bolas_citadel_drain')
     )
   ) {
     return [];
@@ -264,7 +269,7 @@ function parseScriptedDescriptionCosts(
       ) {
         continue;
       }
-      const m = rest.match(/^(another|a|an|one|two|three|four|five|six|\d+)\s+(.+)$/i);
+      const m = rest.match(/^(another|a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(.+)$/i);
       if (m) {
         const cntToken = m[1].toLowerCase();
         const isAnother = cntToken === 'another';
@@ -283,9 +288,9 @@ function parseScriptedDescriptionCosts(
       continue;
     }
 
-    // Remove counter cost ("Remove a counter from a creature you control", "Remove a +1/+1 counter from this creature")
+    // Remove counter cost ("Remove a counter from a creature you control", "Remove six +1/+1 counters from Karlov")
     const remMatch = part.match(
-      /^remove\s+(a|an|one|two|three|four|five|\d+)\s+(?:([+-]\d+\/[+-]\d+|[a-z]+)\s+)?counters?\s+from\s+(.+)$/i
+      /^remove\s+(a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:([+-]\d+\/[+-]\d+|[a-z]+)\s+)?counters?\s+from\s+(.+)$/i
     );
     if (remMatch) {
       const cnt = parseExtWordCount(remMatch[1]) ?? 1;
@@ -534,7 +539,12 @@ function cardMatchesExtFilter(
   rawFilter: string,
   checkBattlefieldActive: boolean
 ): boolean {
-  let f = rawFilter.trim().toLowerCase().replace(/^an?_/, '').replace(/_cards?$/, '');
+  let f = rawFilter
+    .trim()
+    .toLowerCase()
+    .replace(/^an?_/, '')
+    .replace(/_cards?$/, '')
+    .replace(/_and_or_/g, '_or_');
   if (f.includes('_or_')) {
     return f.split('_or_').some((part) => cardMatchesExtFilter(state, inst, part, checkBattlefieldActive));
   }
@@ -1991,15 +2001,18 @@ export function getLegalTargetsForKind(
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst) continue;
+    const isCrea = resolvedLayerMap?.[id]
+      ? resolvedLayerMap[id].isCreature
+      : isActiveCreature(inst, state.turnNumber);
     // Check O(1) type/controller filters BEFORE `canTargetPermanent` (avoids keyword/layer checks on mismatched types!)
-    if (kind === 'creature' && !isCreature(inst.card)) continue;
+    if (kind === 'creature' && !isCrea) continue;
     if (kind === 'artifact' && !isArtifact(inst.card)) continue;
     if (kind === 'enchantment' && !isEnchantment(inst.card)) continue;
     if (kind === 'artifact_or_enchantment' && !isArtifact(inst.card) && !isEnchantment(inst.card))
       continue;
-    if (kind === 'own_creature' && (inst.controllerId !== controllerId || !isCreature(inst.card)))
+    if (kind === 'own_creature' && (inst.controllerId !== controllerId || !isCrea))
       continue;
-    if (kind === 'opponent_creature' && (inst.controllerId === controllerId || !isCreature(inst.card)))
+    if (kind === 'opponent_creature' && (inst.controllerId === controllerId || !isCrea))
       continue;
     if (kind === 'land' && !isLand(inst.card)) continue;
     if (kind === 'own_land' && (inst.controllerId !== controllerId || !isLand(inst.card))) continue;
@@ -2012,17 +2025,17 @@ export function getLegalTargetsForKind(
     }
     if (kind === 'own_permanent' && inst.controllerId !== controllerId) continue;
     if (kind === 'nonland_permanent' && isLand(inst.card)) continue;
-    if (kind === 'creature_or_planeswalker' && !isCreature(inst.card) && !isPlaneswalker(inst.card))
+    if (kind === 'creature_or_planeswalker' && !isCrea && !isActivePlaneswalker(inst))
       continue;
     if (
       kind === 'creature_land_or_planeswalker' &&
-      !isCreature(inst.card) &&
+      !isCrea &&
       !isLand(inst.card) &&
-      !isPlaneswalker(inst.card)
+      !isActivePlaneswalker(inst)
     ) {
       continue;
     }
-    if (kind === 'any' && !isCreature(inst.card) && !isPlaneswalker(inst.card)) continue;
+    if (kind === 'any' && !isCrea && !isActivePlaneswalker(inst)) continue;
     if (!canTargetPermanent(state, id, controllerId, precomputedLayerMap)) continue;
     refs.push({ type: 'card', instanceId: id });
   }
@@ -2153,9 +2166,13 @@ function isValidExplicitTarget(
 
   if (!reqKind) return true;
 
+  const isCrea = layerMap?.[card.instanceId]
+    ? layerMap[card.instanceId].isCreature
+    : isActiveCreature(card, state.turnNumber);
+
   switch (reqKind) {
     case 'creature':
-      return isCreature(card.card);
+      return isCrea;
     case 'artifact':
       return isArtifact(card.card);
     case 'enchantment':
@@ -2165,9 +2182,9 @@ function isValidExplicitTarget(
     case 'nonland_permanent':
       return !isLand(card.card);
     case 'own_creature':
-      return isCreature(card.card) && card.controllerId === controllerId;
+      return isCrea && card.controllerId === controllerId;
     case 'opponent_creature':
-      return isCreature(card.card) && card.controllerId !== controllerId;
+      return isCrea && card.controllerId !== controllerId;
     case 'land':
       return isLand(card.card);
     case 'own_land':
@@ -2181,13 +2198,13 @@ function isValidExplicitTarget(
     case 'own_permanent':
       return card.controllerId === controllerId;
     case 'creature_or_planeswalker':
-      return isCreature(card.card) || isPlaneswalker(card.card);
+      return isCrea || isActivePlaneswalker(card);
     case 'creature_land_or_planeswalker':
-      return isCreature(card.card) || isLand(card.card) || isPlaneswalker(card.card);
+      return isCrea || isLand(card.card) || isActivePlaneswalker(card);
     case 'permanent':
       return true;
     case 'any':
-      return isCreature(card.card) || isPlaneswalker(card.card);
+      return isCrea || isActivePlaneswalker(card);
     default:
       return false;
   }
@@ -3137,10 +3154,12 @@ function advanceToNextStep(state: GameState, events: string[]): void {
             (e) =>
               e.id.startsWith(`saga_ch_${nextLore}`) ||
               e.id.includes(`_ch${nextLore}_`) ||
-              (nextLore === 1 && e.id.includes('_ch1_2_')) ||
-              (nextLore === 2 && e.id.includes('_ch1_2_')) ||
-              (nextLore === 2 && e.id.includes('_ch2_3_')) ||
-              (nextLore === 3 && e.id.includes('_ch2_3_'))
+              (nextLore === 1 && (e.id.includes('_ch1_2_') || e.id.includes('_ch_1_2_'))) ||
+              (nextLore === 2 && (e.id.includes('_ch1_2_') || e.id.includes('_ch_1_2_'))) ||
+              (nextLore === 2 && (e.id.includes('_ch2_3_') || e.id.includes('_ch_2_3_'))) ||
+              (nextLore === 3 && (e.id.includes('_ch2_3_') || e.id.includes('_ch_2_3_'))) ||
+              (nextLore === 3 && (e.id.includes('_ch3_4_') || e.id.includes('_ch_3_4_'))) ||
+              (nextLore === 4 && (e.id.includes('_ch3_4_') || e.id.includes('_ch_3_4_')))
           );
           for (const eff of chapterEffs) {
             state.stack.push({
@@ -5651,13 +5670,13 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       // Auto-tap required mana sources & deduct exact mana cost
       executeAutoTap(next, player, tapPlan.taps, events);
+      const manaBeforeW = player.manaPool.W;
+      const manaBeforeU = player.manaPool.U;
+      const manaBeforeB = player.manaPool.B;
+      const manaBeforeR = player.manaPool.R;
+      const manaBeforeG = player.manaPool.G;
       const manaBeforeTotal =
-        player.manaPool.W +
-        player.manaPool.U +
-        player.manaPool.B +
-        player.manaPool.R +
-        player.manaPool.G +
-        player.manaPool.C;
+        manaBeforeW + manaBeforeU + manaBeforeB + manaBeforeR + manaBeforeG + player.manaPool.C;
       const remainingPool = payManaCost(player.manaPool, costToPay, additionalGeneric, xValue);
       if (!remainingPool) {
         return fail('Mana payment failed unexpectedly.');
@@ -5670,8 +5689,15 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         remainingPool.G +
         remainingPool.C;
       const totalManaSpent = Math.max(0, manaBeforeTotal - manaAfterTotal);
+      const colorsSpent =
+        (manaBeforeW > remainingPool.W ? 1 : 0) +
+        (manaBeforeU > remainingPool.U ? 1 : 0) +
+        (manaBeforeB > remainingPool.B ? 1 : 0) +
+        (manaBeforeR > remainingPool.R ? 1 : 0) +
+        (manaBeforeG > remainingPool.G ? 1 : 0);
       player.manaPool = remainingPool;
       setInternalTag(cardInst, 'cast_mana_spent', String(totalManaSpent));
+      setInternalTag(cardInst, 'cast_colors_spent', String(colorsSpent));
 
       // Record Maralen once-per-turn free cast usage & clear exile play tags
       if (fromExile) {
@@ -6287,15 +6313,17 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           });
           fireTriggers(next, 'sacrifice', { sourceInstanceId: sid, actorPlayerId: player.id }, events);
         }
-        if (next.cards[perm.instanceId]) {
-          if (sacrificedPower !== undefined) {
-            setInternalTag(next.cards[perm.instanceId], 'last_sac_power', String(sacrificedPower));
-          }
-          if (sacrificedToughness !== undefined) {
-            setInternalTag(next.cards[perm.instanceId], 'last_sac_toughness', String(sacrificedToughness));
-          }
-          if (sacrificedManaValue !== undefined) {
-            setInternalTag(next.cards[perm.instanceId], 'last_sac_mv', String(sacrificedManaValue));
+        if (
+          stackItem &&
+          (sacrificedPower !== undefined || sacrificedToughness !== undefined || sacrificedManaValue !== undefined)
+        ) {
+          const lkiAnchor = getStablePlayerTagAnchor(next, player.id) ?? next.cards[perm.instanceId];
+          if (lkiAnchor) {
+            const safeId = stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_');
+            const pStr = sacrificedPower !== undefined ? String(sacrificedPower) : '';
+            const tStr = sacrificedToughness !== undefined ? String(sacrificedToughness) : '';
+            const mStr = sacrificedManaValue !== undefined ? String(sacrificedManaValue) : '';
+            setInternalTag(lkiAnchor, `sac_lki_${safeId}`, `${pStr},${tStr},${mStr}`);
           }
         }
       }

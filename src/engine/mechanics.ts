@@ -37,7 +37,11 @@ import {
   payManaCost,
 } from './mana';
 import { initPlaneswalkerCounters, LOYALTY_ACTIVATED_TURN_KEY } from './planeswalkers';
-import { applyLifeChangeReplacements } from './replacements';
+import {
+  applyCounterReplacements,
+  applyLifeChangeReplacements,
+  applyPlayerCounterReplacements,
+} from './replacements';
 import { shuffleArray } from './rng';
 import {
   appendLog,
@@ -1171,7 +1175,7 @@ export function resolveProliferate(
 
       const delta = options?.applyCounterReplacement
         ? Math.max(0, Math.floor(options.applyCounterReplacement(1, inst, counterType)))
-        : 1;
+        : applyCounterReplacements(state, id, counterType, 1, 'effect', { actingPlayerId: playerId }).finalAmount;
       if (delta > 0) {
         inst.counters[counterType] = count + delta;
         addedTypes.push(counterType);
@@ -1190,7 +1194,7 @@ export function resolveProliferate(
     if (p.poison > 0) {
       const poisonDelta = options?.applyPlayerCounterReplacement
         ? Math.max(0, Math.floor(options.applyPlayerCounterReplacement(1, pid, 'poison')))
-        : 1;
+        : applyPlayerCounterReplacements(state, pid, 'poison', 1, { actingPlayerId: playerId }).finalAmount;
       if (poisonDelta > 0) {
         p.poison += poisonDelta;
         proliferatedPlayers.push(pid);

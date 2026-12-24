@@ -6,10 +6,13 @@ import {
   isActiveCreature,
 } from '../cardUtils';
 import { compileCard } from '../compiler';
+import { compileExtendedCardWithCoverage } from '../compilerPatterns';
+import { getPlayerEnergy, getPlayerExperience } from '../dynamicRuntime';
 import { fireTriggers, getAuraRequiredTargetKind, resolveTopOfStack } from '../effects';
 import { evaluateCardCharacteristics, evaluateContinuousEffects } from '../layers';
+import { resolveProliferate } from '../mechanics';
 import { applyAction, createGame, getLegalActions } from '../reducer';
-import { moveCardToZone, recordTurnLifeChange } from '../sba';
+import { getInternalTagValue, moveCardToZone, recordTurnLifeChange, runStateBasedActions } from '../sba';
 import { makeCard } from './testHelpers';
 
 // ---------------------------------------------------------------------------
@@ -1228,21 +1231,850 @@ describe('Wave 2A Bucket 6: Zero Catastrophic Backtracking / ReDoS in Compiler',
       }),
     ];
 
-    // Warm JIT once
+    // Warm V8 JIT & regex tables (note: compileExtendedCardWithCoverage has ZERO internal cache!)
     for (const c of slowCards) {
-      compileCard({ ...c });
+      compileExtendedCardWithCoverage(c);
     }
 
-    // Measure uncached compile time (shallow clone bypasses WeakMap cache!)
+    // Measure TRUE uncached compile time via compileExtendedCardWithCoverage directly + uncached compileCard (unique name bypasses compilationCache!)
     let totalMs = 0;
     for (const c of slowCards) {
       const t0 = performance.now();
-      const res = compileCard({ ...c });
+      const res = compileExtendedCardWithCoverage(c);
       const dt = performance.now() - t0;
       totalMs += dt;
       expect(res.effects).toBeDefined();
-      expect(dt, `${c.name} took ${dt.toFixed(2)}ms (ReDoS threshold < 5ms)`).toBeLessThan(5);
+      expect(dt, `${c.name} took ${dt.toFixed(2)}ms uncached (ReDoS threshold < 5ms)`).toBeLessThan(5);
+
+      const t1 = performance.now();
+      const fullRes = compileCard({ ...c, name: `${c.name} #uncached_bench` });
+      const dtFull = performance.now() - t1;
+      expect(fullRes.effects).toBeDefined();
+      expect(dtFull, `${c.name} full compileCard uncached took ${dtFull.toFixed(2)}ms (< 5ms)`).toBeLessThan(5);
     }
-    expect(totalMs, `All 8 cards took ${totalMs.toFixed(2)}ms total (must be < 25ms)`).toBeLessThan(25);
+    expect(totalMs, `All 8 cards took ${totalMs.toFixed(2)}ms uncached total (must be < 25ms)`).toBeLessThan(25);
+  });
+});
+
+// ============================================================================
+// ROUND 2 ADVERSARIAL AUDIT REGRESSIONS (ALL 17 ITEMS)
+// ============================================================================
+
+describe('Wave 2A Round 2 Audit Regressions (Items #1-#17)', () => {
+  it('#1 CR 614.12: Humility and Dress Down suppress card-ability enters-with-counters & as-it-enters replacements while preserving intrinsic PW loyalty', () => {
+    // Under pre-existing Humility: creatures lose abilities at entry (0 counters, no Ixidron flip, no Shapeshifter/Whacker tags), survive as 1/1
+    const sHum = makeWave2aGame();
+    placeCard(sHum, 'p2', makeCard({
+      name: 'Humility',
+      typeLine: 'Enchantment',
+      oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.',
+    }), 'battlefield');
+    const bearId = placeCard(sHum, 'p2', makeCard({
+      name: 'Grizzly Bears',
+      typeLine: 'Creature — Bear',
+      power: '2',
+      toughness: '2',
+    }), 'battlefield');
+
+    const wbId = placeCard(sHum, 'p1', makeCard({
+      name: 'Walking Ballista',
+      typeLine: 'Artifact Creature — Construct',
+      manaCost: '{X}{X}',
+      power: '0',
+      toughness: '0',
+      oracleText: 'Walking Ballista enters with X +1/+1 counters on it.',
+    }), 'stack');
+    moveCardToZone(sHum, wbId, 'battlefield', { xValue: 3 });
+    runStateBasedActions(sHum, []);
+    expect(sHum.cards[wbId].zone).toBe('battlefield');
+    expect(sHum.cards[wbId].counters['+1/+1'] ?? 0).toBe(0);
+    expect(getEffectivePowerToughness(sHum, wbId)).toMatchObject({ power: 1, toughness: 1 });
+
+    const kalId = placeCard(sHum, 'p1', makeCard({
+      name: 'Kalonian Hydra',
+      typeLine: 'Creature — Hydra',
+      power: '0',
+      toughness: '0',
+      oracleText: 'Trample\nKalonian Hydra enters with four +1/+1 counters on it.',
+    }), 'stack');
+    moveCardToZone(sHum, kalId, 'battlefield');
+    expect(sHum.cards[kalId].counters['+1/+1'] ?? 0).toBe(0);
+
+    const ixiId = placeCard(sHum, 'p1', makeCard({
+      name: 'Ixidron',
+      typeLine: 'Creature — Illusion',
+      power: '*',
+      toughness: '*',
+      oracleText: 'As Ixidron enters, turn all other nontoken creatures face down.',
+    }), 'stack');
+    moveCardToZone(sHum, ixiId, 'battlefield');
+    expect(sHum.cards[bearId].faceDown).toBeFalsy();
+
+    const csId = placeCard(sHum, 'p1', makeCard({
+      name: 'Corrupted Shapeshifter',
+      typeLine: 'Creature — Shapeshifter',
+      power: '0',
+      toughness: '0',
+      oracleText: 'As this creature enters, it becomes your choice of a 3/3 creature with flying, a 2/5 creature with vigilance, or a 0/12 creature with defender.',
+    }), 'stack');
+    moveCardToZone(sHum, csId, 'battlefield');
+    expect(getInternalTagValue(sHum.cards[csId], 'corrupted_shape')).toBeNull();
+    expect(getEffectiveKeywords(sHum, csId)).not.toContain('Flying');
+
+    // Intrinsic CR 306.5b Nissa printed loyalty='X' STILL enters with X loyalty counters (and non-creature Jeska still gets loyalty under Humility!)
+    const nissaId = placeCard(sHum, 'p1', makeCard({
+      name: 'Nissa, Steward of Elements',
+      typeLine: 'Legendary Planeswalker — Nissa',
+      manaCost: '{X}{G}{U}',
+      loyalty: 'X',
+      oracleText: '+2: Scry 2.',
+    }), 'stack');
+    moveCardToZone(sHum, nissaId, 'battlefield', { xValue: 4 });
+    expect(sHum.cards[nissaId].counters['loyalty']).toBe(4);
+
+    // Under pre-existing Dress Down: 0/0 Walking Ballista, Kalonian Hydra, Modular, and Corrupted Shapeshifter get 0 counters/tags and DIE to SBA!
+    const sDD = makeWave2aGame();
+    placeCard(sDD, 'p2', makeCard({
+      name: 'Dress Down',
+      typeLine: 'Enchantment',
+      oracleText: 'Flash\nCreatures lose all abilities.',
+    }), 'battlefield');
+    const wbDd = placeCard(sDD, 'p1', makeCard({
+      name: 'Walking Ballista',
+      typeLine: 'Artifact Creature — Construct',
+      power: '0',
+      toughness: '0',
+      oracleText: 'Walking Ballista enters with X +1/+1 counters on it.',
+    }), 'stack');
+    moveCardToZone(sDD, wbDd, 'battlefield', { xValue: 3 });
+    const modDd = placeCard(sDD, 'p1', makeCard({
+      name: 'Arcbound Ravager',
+      typeLine: 'Artifact Creature — Beast',
+      power: '0',
+      toughness: '0',
+      oracleText: 'Modular 1',
+    }), 'stack');
+    moveCardToZone(sDD, modDd, 'battlefield');
+    const csDd = placeCard(sDD, 'p1', makeCard({
+      name: 'Corrupted Shapeshifter',
+      typeLine: 'Creature — Shapeshifter',
+      power: '0',
+      toughness: '0',
+      oracleText: 'As this creature enters, it becomes your choice of a 3/3 creature with flying.',
+    }), 'stack');
+    moveCardToZone(sDD, csDd, 'battlefield');
+    runStateBasedActions(sDD, []);
+    expect(sDD.cards[wbDd].zone).toBe('graveyard');
+    expect(sDD.cards[modDd].zone).toBe('graveyard');
+    expect(sDD.cards[csDd].zone).toBe('graveyard');
+  });
+
+  it('#2 Solemnity blocks ALL player counters (poison, energy, experience, rad, proliferate) while allowing PW loyalty, and face-down Solemnity does NOT block', () => {
+    const s = makeWave2aGame();
+    const solId = placeCard(s, 'p2', makeCard({
+      name: 'Solemnity',
+      typeLine: 'Enchantment',
+      oracleText: "Players can't get counters.\nCounters can't be put on artifacts, creatures, enchantments, or lands.",
+    }), 'battlefield');
+    s.players[1].poison = 2;
+
+    // Push player poison, energy, experience, rad, Meren experience, and proliferate
+    const srcId = placeCard(s, 'p1', makeCard({ name: 'Meren of Clan Nel Toth', typeLine: 'Legendary Creature — Human Shaman', power: '3', toughness: '4' }), 'battlefield');
+    s.stack.push(
+      {
+        id: 'stk_sol_poison',
+        kind: 'triggered_ability',
+        sourceInstanceId: srcId,
+        controllerId: 'p1',
+        cardName: 'Test Poison',
+        targets: [],
+        automationTier: 'compiled',
+        compiledEffects: [{ id: 't1', timing: 'triggered', actions: [{ type: 'scripted_handler', scriptId: 'v4:counters:each_opponent:poison:3' }], description: 'poison', tier: 'compiled' }],
+        createdAtTurn: s.turnNumber,
+      },
+      {
+        id: 'stk_sol_energy',
+        kind: 'triggered_ability',
+        sourceInstanceId: srcId,
+        controllerId: 'p1',
+        cardName: 'Test Energy',
+        targets: [],
+        automationTier: 'compiled',
+        compiledEffects: [{ id: 't2', timing: 'triggered', actions: [{ type: 'scripted_handler', scriptId: 'v4:energy:3' }], description: 'energy', tier: 'compiled' }],
+        createdAtTurn: s.turnNumber,
+      },
+      {
+        id: 'stk_sol_exp',
+        kind: 'triggered_ability',
+        sourceInstanceId: srcId,
+        controllerId: 'p1',
+        cardName: 'Test Exp',
+        targets: [],
+        automationTier: 'compiled',
+        compiledEffects: [{ id: 't3', timing: 'triggered', actions: [{ type: 'scripted_handler', scriptId: 'v4:experience:2' }], description: 'exp', tier: 'compiled' }],
+        createdAtTurn: s.turnNumber,
+      },
+      {
+        id: 'stk_sol_meren',
+        kind: 'triggered_ability',
+        sourceInstanceId: srcId,
+        controllerId: 'p1',
+        cardName: 'Meren of Clan Nel Toth',
+        targets: [],
+        automationTier: 'scripted',
+        compiledEffects: [{ id: 't4', timing: 'triggered', actions: [{ type: 'scripted_handler', scriptId: 'meren_experience' }], description: 'meren exp', tier: 'scripted' }],
+        createdAtTurn: s.turnNumber,
+      },
+      {
+        id: 'stk_sol_prolif',
+        kind: 'triggered_ability',
+        sourceInstanceId: srcId,
+        controllerId: 'p1',
+        cardName: 'Test Prolif',
+        targets: [],
+        automationTier: 'compiled',
+        compiledEffects: [{ id: 't5', timing: 'triggered', actions: [{ type: 'scripted_handler', scriptId: 'proliferate_all' }], description: 'prolif', tier: 'compiled' }],
+        createdAtTurn: s.turnNumber,
+      },
+      {
+        id: 'stk_sol_v4prolif',
+        kind: 'triggered_ability',
+        sourceInstanceId: srcId,
+        controllerId: 'p1',
+        cardName: 'Test v4 Prolif',
+        targets: [],
+        automationTier: 'compiled',
+        compiledEffects: [{ id: 't6', timing: 'triggered', actions: [{ type: 'scripted_handler', scriptId: 'v4:proliferate:1' }], description: 'prolif', tier: 'compiled' }],
+        createdAtTurn: s.turnNumber,
+      }
+    );
+    drainStack(s);
+    resolveProliferate(s, 'p1', [], ['p2']);
+
+    expect(s.players[1].poison).toBe(2); // Unchanged!
+    expect(getPlayerEnergy(s, 'p1')).toBe(0);
+    expect(getPlayerExperience(s, 'p1')).toBe(0);
+    expect(getInternalTagValue(s.cards[srcId], 'player_experience')).toBeNull();
+
+    // Planeswalker loyalty IS still allowed under Solemnity!
+    const jaceId = placeCard(s, 'p1', makeCard({
+      name: 'Jace, the Mind Sculptor',
+      typeLine: 'Legendary Planeswalker — Jace',
+      loyalty: '3',
+    }), 'stack');
+    moveCardToZone(s, jaceId, 'battlefield');
+    expect(s.cards[jaceId].counters['loyalty']).toBe(3);
+    resolveProliferate(s, 'p1', [jaceId], ['p2']);
+    expect(s.cards[jaceId].counters['loyalty']).toBe(4);
+    expect(s.players[1].poison).toBe(2);
+
+    // Turning Solemnity face down disables it!
+    s.cards[solId].faceDown = true;
+    resolveProliferate(s, 'p1', [], ['p2']);
+    expect(s.players[1].poison).toBe(3);
+  });
+
+  it('#3 & #4 Verazol clears stale cast_mana_spent when countered->reanimated, and Sunburst uses ONLY distinct colors spent', () => {
+    // 1. Verazol cast (4 mana), countered (stack -> graveyard), then reanimated (graveyard -> battlefield) -> 0/0 dies!
+    const sVer = makeWave2aGame();
+    const verCard = makeCard({
+      name: 'Verazol, the Split Current',
+      manaCost: '{X}{G}{U}',
+      cmc: 2,
+      typeLine: 'Legendary Creature — Serpent',
+      power: '0',
+      toughness: '0',
+      oracleText: 'Verazol, the Split Current enters with a +1/+1 counter on it for each mana spent to cast it.',
+    });
+    const verId = placeCard(sVer, 'p1', verCard, 'hand');
+    const castVer = applyAction(sVer, { type: 'CAST_SPELL', playerId: 'p1', instanceId: verId, xValue: 2 });
+    expect(castVer.ok).toBe(true);
+    expect(getInternalTagValue(castVer.state.cards[verId], 'cast_mana_spent')).toBe('4');
+    // Countered!
+    moveCardToZone(castVer.state, verId, 'graveyard');
+    expect(getInternalTagValue(castVer.state.cards[verId], 'cast_mana_spent')).toBeNull();
+    expect(getInternalTagValue(castVer.state.cards[verId], 'cast_colors_spent')).toBeNull();
+    // Reanimated from graveyard -> 0 counters -> dies!
+    moveCardToZone(castVer.state, verId, 'battlefield');
+    expect(castVer.state.cards[verId].counters['+1/+1'] ?? 0).toBe(0);
+    runStateBasedActions(castVer.state, []);
+    expect(castVer.state.cards[verId].zone).toBe('graveyard');
+
+    // 2. Sunburst: Etched Oracle cast with {C}{C}{C}{C} -> 0 counters -> dies!
+    const sSunC = makeWave2aGame();
+    sSunC.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 4 };
+    const eoC = placeCard(sSunC, 'p1', makeCard({
+      name: 'Etched Oracle',
+      manaCost: '{4}',
+      cmc: 4,
+      typeLine: 'Artifact Creature — Wizard',
+      power: '0',
+      toughness: '0',
+      oracleText: 'Sunburst (This enters with a +1/+1 counter on it for each color of mana spent to cast it.)\n{1}, Remove four +1/+1 counters from this creature: Target player draws three cards.',
+    }), 'hand');
+    const rEoC = applyAction(sSunC, { type: 'CAST_SPELL', playerId: 'p1', instanceId: eoC });
+    expect(rEoC.ok).toBe(true);
+    drainStack(rEoC.state);
+    expect(rEoC.state.cards[eoC].zone).toBe('graveyard');
+
+    // 3. Sunburst: Etched Oracle cast with {W}{U}{B}{R} -> 4 +1/+1 counters (survives!)
+    const sSun4 = makeWave2aGame();
+    sSun4.players[0].manaPool = { W: 1, U: 1, B: 1, R: 1, G: 0, C: 0 };
+    const eo4 = placeCard(sSun4, 'p1', makeCard({
+      name: 'Etched Oracle',
+      manaCost: '{4}',
+      cmc: 4,
+      typeLine: 'Artifact Creature — Wizard',
+      power: '0',
+      toughness: '0',
+      oracleText: 'Sunburst (This enters with a +1/+1 counter on it for each color of mana spent to cast it.)',
+    }), 'hand');
+    const rEo4 = applyAction(sSun4, { type: 'CAST_SPELL', playerId: 'p1', instanceId: eo4 });
+    expect(rEo4.ok).toBe(true);
+    drainStack(rEo4.state);
+    expect(rEo4.state.cards[eo4].zone).toBe('battlefield');
+    expect(rEo4.state.cards[eo4].counters['+1/+1']).toBe(4);
+
+    // 4. Sunburst: Engineered Explosives cast with X=3 using {W}{U}{B} -> 3 charge counters (NOT +1/+1!)
+    const sEE = makeWave2aGame();
+    sEE.players[0].manaPool = { W: 1, U: 1, B: 1, R: 0, G: 0, C: 0 };
+    const eeId = placeCard(sEE, 'p1', makeCard({
+      name: 'Engineered Explosives',
+      manaCost: '{X}',
+      cmc: 0,
+      typeLine: 'Artifact',
+      oracleText: 'Sunburst (This enters with a charge counter on it for each color of mana spent to cast it.)',
+    }), 'hand');
+    const rEE = applyAction(sEE, { type: 'CAST_SPELL', playerId: 'p1', instanceId: eeId, xValue: 3 });
+    expect(rEE.ok).toBe(true);
+    drainStack(rEE.state);
+    expect(rEE.state.cards[eeId].zone).toBe('battlefield');
+    expect(rEE.state.cards[eeId].counters['charge']).toBe(3);
+    expect(rEE.state.cards[eeId].counters['+1/+1']).toBeUndefined();
+  });
+
+  it('#5 & #6 Riot Piker, Rhythm of the Wild, unkicked Grunn, Noctis get 0 spurious counters, and DFC/MDFC only evaluates active face', () => {
+    const s = makeWave2aGame();
+    const riotPiker = placeCard(s, 'p1', makeCard({
+      name: 'Riot Piker',
+      typeLine: 'Creature — Goblin Berserker',
+      power: '2',
+      toughness: '1',
+      oracleText: 'First strike\nRiot Piker attacks each combat if able.',
+    }), 'stack');
+    moveCardToZone(s, riotPiker, 'battlefield');
+    expect(s.cards[riotPiker].counters['+1/+1'] ?? 0).toBe(0);
+
+    const rhythm = placeCard(s, 'p1', makeCard({
+      name: 'Rhythm of the Wild',
+      typeLine: 'Enchantment',
+      keywords: ['Riot'],
+      oracleText: "Creature spells you control can't be countered.\nNontoken creatures you control have riot.",
+    }), 'stack');
+    moveCardToZone(s, rhythm, 'battlefield');
+    expect(s.cards[rhythm].counters['+1/+1'] ?? 0).toBe(0);
+
+    const gruul = placeCard(s, 'p1', makeCard({
+      name: 'Gruul Spellbreaker',
+      typeLine: 'Creature — Ogre Warrior',
+      power: '3',
+      toughness: '3',
+      oracleText: 'Riot\nTrample',
+    }), 'stack');
+    moveCardToZone(s, gruul, 'battlefield');
+    expect(s.cards[gruul].counters['+1/+1']).toBe(1);
+
+    const grunn = placeCard(s, 'p1', makeCard({
+      name: 'Grunn, the Lonely King',
+      typeLine: 'Legendary Creature — Ape Warrior',
+      power: '5',
+      toughness: '5',
+      oracleText: 'Kicker {3}\nIf Grunn, the Lonely King was kicked, it enters the battlefield with five +1/+1 counters on it.',
+    }), 'stack');
+    moveCardToZone(s, grunn, 'battlefield');
+    expect(s.cards[grunn].counters['+1/+1'] ?? 0).toBe(0);
+
+    const noctis = placeCard(s, 'p1', makeCard({
+      name: 'Noctis, Prince of Lucis',
+      typeLine: 'Legendary Creature — Human Noble',
+      power: '4',
+      toughness: '3',
+      oracleText: 'You may cast artifact cards from your graveyard by paying 3 life rather than paying their mana costs. If you cast a spell this way, that artifact enters with a finality counter on it.',
+    }), 'stack');
+    moveCardToZone(s, noctis, 'battlefield');
+    expect(s.cards[noctis].counters['finality'] ?? 0).toBe(0);
+
+    // DFC / MDFC active face isolation: back-face enters-with-counters MUST NOT leak onto front face!
+    const dfcCard: CardData = {
+      ...makeCard({
+        name: 'Front Vanilla // Back Hydra',
+        layout: 'transform',
+        typeLine: 'Creature — Human // Creature — Hydra',
+        keywords: ['Riot'],
+        oracleText: 'Vigilance\n//\nRiot\nBack Hydra enters with four +1/+1 counters on it.',
+      }),
+      cardFaces: [
+        { name: 'Front Vanilla', typeLine: 'Creature — Human', oracleText: 'Vigilance', power: '2', toughness: '2', manaCost: '{1}{G}' },
+        { name: 'Back Hydra', typeLine: 'Creature — Hydra', oracleText: 'Riot\nBack Hydra enters with four +1/+1 counters on it.', power: '0', toughness: '0', manaCost: '' },
+      ],
+    };
+    const dfcFront = placeCard(s, 'p1', dfcCard, 'stack');
+    moveCardToZone(s, dfcFront, 'battlefield', { activeFaceIndex: 0 });
+    expect(s.cards[dfcFront].counters['+1/+1'] ?? 0).toBe(0);
+
+    const dfcBack = placeCard(s, 'p1', dfcCard, 'stack');
+    moveCardToZone(s, dfcBack, 'battlefield', { activeFaceIndex: 1 });
+    expect(s.cards[dfcBack].counters['+1/+1']).toBe(5); // 1 from Riot + 4 from enters with four!
+  });
+
+  it('#7, #8, #9, #10 Pack Rat is 1/1 (no double-count), token CDA works, Shapeshifter/Whacker survive later Dress Down, face-down hidden colors/subtypes ignored, and R1 polish', () => {
+    // #7 Pack Rat = 1/1 alone, 2/2 with 2nd Rat
+    const sRat = makeWave2aGame();
+    const prId = placeCard(sRat, 'p1', makeCard({
+      name: 'Pack Rat',
+      typeLine: 'Creature — Rat',
+      power: '*',
+      toughness: '*',
+      oracleText: "Pack Rat's power and toughness are each equal to the number of Rats you control.",
+    }), 'battlefield');
+    expect(getEffectivePowerToughness(sRat, prId)).toMatchObject({ power: 1, toughness: 1 });
+    placeCard(sRat, 'p1', makeCard({ name: 'Relentless Rats', typeLine: 'Creature — Rat', power: '2', toughness: '2' }), 'battlefield');
+    expect(getEffectivePowerToughness(sRat, prId)).toMatchObject({ power: 2, toughness: 2 });
+
+    // #7 "number of tokens you control" NOT misread as subtype 'token'
+    const tokCda = placeCard(sRat, 'p1', makeCard({
+      name: 'Token Avatar',
+      typeLine: 'Creature — Avatar',
+      power: '*',
+      toughness: '*',
+      oracleText: "Token Avatar's power and toughness are each equal to the number of tokens you control.",
+    }), 'battlefield');
+    placeCard(sRat, 'p1', makeCard({ name: 'Soldier', typeLine: 'Token Creature — Soldier', power: '1', toughness: '1' }), 'battlefield', { isToken: true });
+    placeCard(sRat, 'p1', makeCard({ name: 'Treasure', typeLine: 'Token Artifact — Treasure' }), 'battlefield', { isToken: true });
+    expect(getEffectivePowerToughness(sRat, tokCda)).toMatchObject({ power: 2, toughness: 2 });
+
+    // #8 Corrupted Shapeshifter & Vedalken Squirrel-Whacker under LATER Dress Down & LATER Humility
+    const sLate = makeWave2aGame();
+    const csId = placeCard(sLate, 'p1', makeCard({
+      name: 'Corrupted Shapeshifter',
+      typeLine: 'Creature — Shapeshifter',
+      power: '0',
+      toughness: '0',
+      oracleText: 'As this creature enters, it becomes your choice of a 3/3 creature with flying.',
+    }), 'stack');
+    moveCardToZone(sLate, csId, 'battlefield');
+    const whId = placeCard(sLate, 'p1', makeCard({
+      name: 'Vedalken Squirrel-Whacker',
+      typeLine: 'Creature — Vedalken',
+      power: '0',
+      toughness: '0',
+      oracleText: 'As Vedalken Squirrel-Whacker enters, roll two six-sided dice.',
+    }), 'stack');
+    moveCardToZone(sLate, whId, 'battlefield');
+    const whPtBefore = getEffectivePowerToughness(sLate, whId)!;
+    expect(whPtBefore.power).toBeGreaterThanOrEqual(1);
+    expect(whPtBefore.toughness).toBeGreaterThanOrEqual(1);
+    expect(getEffectiveKeywords(sLate, csId)).toContain('Flying');
+
+    // Dress Down enters LATER -> removes Flying on Shapeshifter, keeps 3/3 and Whacker's rolled P/T!
+    placeCard(sLate, 'p2', makeCard({
+      name: 'Dress Down',
+      typeLine: 'Enchantment',
+      oracleText: 'Flash\nCreatures lose all abilities.',
+    }), 'battlefield');
+    expect(getEffectivePowerToughness(sLate, csId)).toMatchObject({ power: 3, toughness: 3 });
+    expect(getEffectiveKeywords(sLate, csId)).not.toContain('Flying');
+    expect(getEffectivePowerToughness(sLate, whId)).toMatchObject(whPtBefore);
+
+    // Humility enters EVEN LATER -> timestamp overrides BOTH to 1/1!
+    sLate.turnNumber += 1;
+    placeCard(sLate, 'p2', makeCard({
+      name: 'Humility',
+      typeLine: 'Enchantment',
+      oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.',
+    }), 'battlefield');
+    expect(getEffectivePowerToughness(sLate, csId)).toMatchObject({ power: 1, toughness: 1 });
+    expect(getEffectivePowerToughness(sLate, whId)).toMatchObject({ power: 1, toughness: 1 });
+
+    // #9 Face-down creatures hide colors & subtypes from Chameleon Spirit, Ulasht, Unbreathing Horde
+    const sFd = makeWave2aGame();
+    const fdGreen = placeCard(sFd, 'p2', makeCard({ name: 'Green Beast', typeLine: 'Creature — Beast', power: '3', toughness: '3', colors: ['G'] }), 'battlefield');
+    sFd.cards[fdGreen].faceDown = true;
+    const fdRedGreen = placeCard(sFd, 'p1', makeCard({ name: 'Gruul Guy', typeLine: 'Creature — Warrior', power: '2', toughness: '2', colors: ['R', 'G'] }), 'battlefield');
+    sFd.cards[fdRedGreen].faceDown = true;
+    const fdZombie = placeCard(sFd, 'p1', makeCard({ name: 'Hidden Zombie', typeLine: 'Creature — Zombie', power: '2', toughness: '2', colors: ['B'] }), 'battlefield');
+    sFd.cards[fdZombie].faceDown = true;
+
+    const ulasht = placeCard(sFd, 'p1', makeCard({
+      name: 'Ulasht, the Hate Seed',
+      typeLine: 'Legendary Creature — Hellion Hydra',
+      power: '0',
+      toughness: '0',
+      oracleText: 'Ulasht, the Hate Seed enters with a +1/+1 counter on it for each other red creature you control and a +1/+1 counter on it for each other green creature you control.',
+    }), 'stack');
+    moveCardToZone(sFd, ulasht, 'battlefield');
+    expect(sFd.cards[ulasht].counters['+1/+1'] ?? 0).toBe(0);
+
+    const horde = placeCard(sFd, 'p1', makeCard({
+      name: 'Unbreathing Horde',
+      typeLine: 'Creature — Zombie',
+      power: '0',
+      toughness: '0',
+      oracleText: 'Unbreathing Horde enters with a +1/+1 counter on it for each other Zombie you control and each Zombie card in your graveyard.',
+    }), 'stack');
+    moveCardToZone(sFd, horde, 'battlefield');
+    expect(sFd.cards[horde].counters['+1/+1'] ?? 0).toBe(0);
+
+    const cham = placeCard(sFd, 'p1', makeCard({
+      name: 'Chameleon Spirit',
+      typeLine: 'Creature — Illusion Spirit',
+      power: '*',
+      toughness: '*',
+      oracleText: "As Chameleon Spirit enters, choose a color.\nChameleon Spirit's power and toughness are each equal to the number of permanents of the chosen color your opponents control.",
+    }), 'stack');
+    moveCardToZone(sFd, cham, 'battlefield');
+    expect(getEffectivePowerToughness(sFd, cham)).toMatchObject({ power: 0, toughness: 0 });
+
+    // #10 Off-battlefield Sewer Nemesis & Chameleon Spirit return 0 (CR 208.2a), Detritivore skips eliminated opponent, Apocalypse Hydra "enters the battlefield with"
+    const sPol = makeWave2aGame(3);
+    placeCard(sPol, 'p2', makeCard({ name: 'Command Tower', typeLine: 'Land' }), 'graveyard');
+    placeCard(sPol, 'p3', makeCard({ name: 'Reliquary Tower', typeLine: 'Land' }), 'graveyard');
+    sPol.players[2].eliminated = true;
+    const detrId = placeCard(sPol, 'p1', makeCard({
+      name: 'Detritivore',
+      typeLine: 'Creature — Lhurgoyf',
+      power: '*',
+      toughness: '*',
+      oracleText: "Detritivore's power and toughness are each equal to the number of nonbasic land cards in your opponents' graveyards.",
+    }), 'battlefield');
+    expect(getEffectivePowerToughness(sPol, detrId)).toMatchObject({ power: 1, toughness: 1 });
+
+    const sewerGy = placeCard(sPol, 'p1', makeCard({
+      name: 'Sewer Nemesis',
+      typeLine: 'Creature — Horror',
+      power: '*',
+      toughness: '*',
+      oracleText: "As Sewer Nemesis enters, choose a player.\nSewer Nemesis's power and toughness are each equal to the number of cards in the chosen player's graveyard.",
+    }), 'graveyard');
+    const chamGy = placeCard(sPol, 'p1', makeCard({
+      name: 'Chameleon Spirit',
+      typeLine: 'Creature — Illusion Spirit',
+      power: '*',
+      toughness: '*',
+      oracleText: "Chameleon Spirit's power and toughness are each equal to the number of permanents of the chosen color your opponents control.",
+    }), 'graveyard');
+    expect(evaluateCardCharacteristics(sPol, sewerGy)).toMatchObject({ power: 0, toughness: 0 });
+    expect(evaluateCardCharacteristics(sPol, chamGy)).toMatchObject({ power: 0, toughness: 0 });
+
+    const apoc = placeCard(sPol, 'p1', makeCard({
+      name: 'Apocalypse Hydra',
+      typeLine: 'Creature — Hydra',
+      power: '0',
+      toughness: '0',
+      oracleText: 'Apocalypse Hydra enters the battlefield with X +1/+1 counters on it. If X is 5 or more, it enters the battlefield with an additional X +1/+1 counters on it.',
+    }), 'stack');
+    moveCardToZone(sPol, apoc, 'battlefield', { xValue: 5 });
+    expect(sPol.cards[apoc].counters['+1/+1']).toBe(10);
+  });
+
+  it('#11 Zero double-sacrifice on v4:sac / Koma / Sivriss, zero double-counter-removal on Jitte, _and_or_ on Mondrak, six on Karlov', () => {
+    // 1. Ayara, First of Locthwain (`v4:multi:v4:sac:other_own_black_creature;;v4:draw:self:1`): sacrifices ONLY 1 creature (NOT 2!)
+    const sAy = makeWave2aGame();
+    const ayId = placeCard(sAy, 'p1', makeCard({ name: 'Ayara, First of Locthwain', typeLine: 'Legendary Creature — Elf Noble', power: '2', toughness: '3', colors: ['B'] }), 'battlefield');
+    const b1 = placeCard(sAy, 'p1', makeCard({ name: 'Black Thrull 1', typeLine: 'Creature — Thrull', power: '1', toughness: '1', colors: ['B'] }), 'battlefield');
+    const b2 = placeCard(sAy, 'p1', makeCard({ name: 'Black Thrull 2', typeLine: 'Creature — Thrull', power: '1', toughness: '1', colors: ['B'] }), 'battlefield');
+    const rAy = applyAction(sAy, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: ayId, abilityIndex: 0 });
+    expect(rAy.ok).toBe(true);
+    drainStack(rAy.state);
+    const deadCount = [b1, b2].filter((id) => rAy.state.cards[id].zone === 'graveyard').length;
+    expect(deadCount).toBe(1);
+
+    // 2. Elvish Reclaimer (`v4:multi:v4:sac:own_land;;...`): sacrifices ONLY 1 land!
+    const sEr = makeWave2aGame();
+    const erId = placeCard(sEr, 'p1', makeCard({ name: 'Elvish Reclaimer', typeLine: 'Creature — Elf Warrior', power: '1', toughness: '2', colors: ['G'] }), 'battlefield');
+    const l1 = placeCard(sEr, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'battlefield');
+    const l2 = placeCard(sEr, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'battlefield');
+    const rEr = applyAction(sEr, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: erId, abilityIndex: 0 });
+    expect(rEr.ok).toBe(true);
+    drainStack(rEr.state);
+    expect([l1, l2].filter((id) => rEr.state.cards[id].zone === 'graveyard').length).toBe(1);
+
+    // 3. Umezawa's Jitte: with 2 charge counters, activating removes ONLY 1 counter (1 remains, NOT 0!)
+    const sJit = makeWave2aGame();
+    const jitId = placeCard(sJit, 'p1', makeCard({ name: "Umezawa's Jitte", typeLine: 'Legendary Artifact — Equipment' }), 'battlefield', { counters: { charge: 2 } });
+    const rJit = applyAction(sJit, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: jitId, abilityIndex: 0 });
+    expect(rJit.ok).toBe(true);
+    drainStack(rJit.state);
+    expect(rJit.state.cards[jitId].counters['charge']).toBe(1);
+
+    // 4. Koma, Cosmos Serpent: with 2 Serpents, activating sacrifices ONLY 1 Serpent!
+    const sKoma = makeWave2aGame();
+    const komaId = placeCard(sKoma, 'p1', makeCard({ name: 'Koma, Cosmos Serpent', typeLine: 'Legendary Creature — Serpent', power: '6', toughness: '6', colors: ['G', 'U'] }), 'battlefield');
+    const serp1 = placeCard(sKoma, 'p1', makeCard({ name: "Koma's Coil", typeLine: 'Token Creature — Serpent', power: '3', toughness: '3', colors: ['U'] }), 'battlefield', { isToken: true });
+    const serp2 = placeCard(sKoma, 'p1', makeCard({ name: "Koma's Coil", typeLine: 'Token Creature — Serpent', power: '3', toughness: '3', colors: ['U'] }), 'battlefield', { isToken: true });
+    const rKoma = applyAction(sKoma, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: komaId, abilityIndex: 0 });
+    expect(rKoma.ok).toBe(true);
+    drainStack(rKoma.state);
+    const remainingSerps = [serp1, serp2].filter((id) => rKoma.state.cards[id]?.zone === 'battlefield').length;
+    expect(remainingSerps).toBe(1);
+
+    // 5. Mondrak, Glory Dominus (`Sacrifice two other artifacts and/or creatures`): rejects with 1, succeeds with 1 artifact + 1 creature!
+    const sMon = makeWave2aGame();
+    const monId = placeCard(sMon, 'p1', makeCard({ name: 'Mondrak, Glory Dominus', typeLine: 'Legendary Creature — Phyrexian Horror', power: '4', toughness: '4', colors: ['W'] }), 'battlefield');
+    const mArt = placeCard(sMon, 'p1', makeCard({ name: 'Sol Ring', typeLine: 'Artifact', cmc: 1 }), 'battlefield');
+    expect(applyAction(sMon, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: monId, abilityIndex: 0 }).ok).toBe(false);
+    const mCre = placeCard(sMon, 'p1', makeCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    const rMon = applyAction(sMon, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: monId, abilityIndex: 0 });
+    expect(rMon.ok).toBe(true);
+    expect(rMon.state.cards[mArt].zone).toBe('graveyard');
+    expect(rMon.state.cards[mCre].zone).toBe('graveyard');
+    drainStack(rMon.state);
+    expect(rMon.state.cards[monId].counters['indestructible']).toBe(1);
+
+    // 6. Karlov of the Ghost Council (`Remove six +1/+1 counters from Karlov`): rejects with 5, succeeds with 6!
+    const sKar = makeWave2aGame();
+    const karId = placeCard(sKar, 'p1', makeCard({ name: 'Karlov of the Ghost Council', typeLine: 'Legendary Creature — Spirit Advisor', power: '2', toughness: '2', colors: ['W', 'B'] }), 'battlefield', { counters: { '+1/+1': 5 } });
+    const oppCre = placeCard(sKar, 'p2', makeCard({ name: 'Opp Creature', typeLine: 'Creature — Beast', power: '4', toughness: '4' }), 'battlefield');
+    expect(applyAction(sKar, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: karId, abilityIndex: 0, targets: [{ type: 'card', instanceId: oppCre }] }).ok).toBe(false);
+    sKar.cards[karId].counters['+1/+1'] = 6;
+    const rKar = applyAction(sKar, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: karId, abilityIndex: 0, targets: [{ type: 'card', instanceId: oppCre }] });
+    expect(rKar.ok).toBe(true);
+    expect(rKar.state.cards[karId].counters['+1/+1']).toBeUndefined();
+    drainStack(rKar.state);
+    expect(rKar.state.cards[oppCre].zone).toBe('exile');
+  });
+
+  it('#12 Per-stack-item sacrificed LKI preserves stacked Jarad (10/10 + 1/1 = 11 dmg) AND Felothar killed in response (draw 7, discard 2)', () => {
+    // 1. Stacked Jarad: sac 10/10, then in response sac 1/1 -> opponent loses 1 + 10 = 11 life (NOT 2!)
+    const sJar = makeWave2aGame();
+    const jarId = placeCard(sJar, 'p1', makeCard({ name: 'Jarad, Golgari Lich Lord', typeLine: 'Legendary Creature — Zombie Elf', power: '2', toughness: '2' }), 'battlefield');
+    const big10 = placeCard(sJar, 'p1', makeCard({ name: 'Colossus 10/10', typeLine: 'Creature — Giant', power: '10', toughness: '10', cmc: 8 }), 'battlefield');
+    const r1 = applyAction(sJar, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: jarId, abilityIndex: 0 });
+    expect(r1.ok).toBe(true);
+    expect(r1.state.cards[big10].zone).toBe('graveyard');
+    const small1 = placeCard(r1.state, 'p1', makeCard({ name: 'Squire 1/1', typeLine: 'Creature — Human', power: '1', toughness: '1', cmc: 1 }), 'battlefield');
+    const r2 = applyAction(r1.state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: jarId, abilityIndex: 0 });
+    expect(r2.ok).toBe(true);
+    expect(r2.state.cards[small1].zone).toBe('graveyard');
+    expect(r2.state.stack.length).toBe(2);
+    drainStack(r2.state);
+    expect(r2.state.players[1].life).toBe(29); // 40 - 1 - 10 = 29!
+
+    // 2. Felothar killed in response to sacrificing a 2/7 Wall -> still draws 7 and discards 2 (net +5!)
+    const sFel = makeWave2aGame();
+    const felId = placeCard(sFel, 'p1', makeCard({ name: 'Felothar the Steadfast', typeLine: 'Legendary Creature — Human Warrior', power: '0', toughness: '5' }), 'battlefield');
+    const wall27 = placeCard(sFel, 'p1', makeCard({ name: 'Wall 2/7', typeLine: 'Creature — Wall', power: '2', toughness: '7' }), 'battlefield');
+    const handBefore = sFel.zones.hands.p1.length;
+    const rFel = applyAction(sFel, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: felId, abilityIndex: 0 });
+    expect(rFel.ok).toBe(true);
+    expect(rFel.state.cards[wall27].zone).toBe('graveyard');
+    // Kill Felothar in response BEFORE its ability resolves!
+    moveCardToZone(rFel.state, felId, 'graveyard');
+    expect(rFel.state.cards[felId].zone).toBe('graveyard');
+    drainStack(rFel.state);
+    expect(rFel.state.zones.hands.p1.length).toBe(handBefore + 5);
+  });
+
+  it('#13 & #14 Thunder of Unity triggers Chapter III in real turn progression, and zone-invariant anchor survives hand churn with empty commanders', () => {
+    const s = makeWave2aGame();
+    expect(s.players[0].commanders).toHaveLength(0); // Empty commanders!
+    const tuId = placeCard(s, 'p1', makeCard({
+      name: 'Thunder of Unity',
+      typeLine: 'Enchantment — Saga',
+      oracleText: '(As this Saga enters and after your draw step, add a lore counter. Sacrifice after III.)\nI — Draw two cards and you lose 2 life.\nII, III — Whenever a creature you control enters this turn, each opponent loses 1 life and you gain 1 life.',
+    }), 'battlefield', { counters: { lore: 2 } });
+
+    // Start in draw step and advance to precombat_main via real PASS_PRIORITY progression!
+    s.phase = 'beginning';
+    s.step = 'draw';
+    s.priorityPlayerIndex = 0;
+    s.passedPriorityPlayerIds = [];
+    let cur = applyAction(s, { type: 'PASS_PRIORITY', playerId: 'p1' }).state;
+    cur = applyAction(cur, { type: 'PASS_PRIORITY', playerId: 'p2' }).state;
+    expect(cur.step).toBe('precombat_main');
+    // Chapter III triggered onto stack & Saga sacrificed after final chapter!
+    expect(cur.cards[tuId].zone).toBe('graveyard');
+    expect(cur.stack.length).toBe(1);
+    drainStack(cur);
+
+    // Churn p1's hand (move former hands.p1[0] to graveyard) — zone-invariant anchor MUST NOT break!
+    if (cur.zones.hands.p1.length > 0) {
+      moveCardToZone(cur, cur.zones.hands.p1[0], 'graveyard');
+    }
+
+    // Creature entering under p1's control triggers Chapter III drain!
+    const bearId = placeCard(cur, 'p1', makeCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    fireTriggers(cur, 'etb', { sourceInstanceId: bearId, actorPlayerId: 'p1' }, []);
+    drainStack(cur);
+    expect(cur.players[1].life).toBe(39);
+    expect(cur.players[0].life).toBe(41);
+
+    // Decode Transmissions with empty commanders + churned hand STILL sees Void active after nonland left BF!
+    const artId = placeCard(cur, 'p1', makeCard({ name: 'Sol Ring', typeLine: 'Artifact' }), 'battlefield');
+    moveCardToZone(cur, artId, 'graveyard');
+    if (cur.zones.hands.p1.length > 0) {
+      moveCardToZone(cur, cur.zones.hands.p1[0], 'exile');
+    }
+    cur.players[0].manaPool = { W: 2, U: 2, B: 4, R: 2, G: 2, C: 2 };
+    const p1LifeBefore = cur.players[0].life;
+    const p2LifeBefore = cur.players[1].life;
+    const dtId = placeCard(cur, 'p1', makeCard({
+      name: 'Decode Transmissions',
+      manaCost: '{2}{B}',
+      typeLine: 'Sorcery',
+      oracleText: 'Draw two cards and you lose 2 life.\nVoid — If a nonland permanent left the battlefield this turn or a spell was warped this turn, instead draw two cards and each opponent loses 2 life.',
+    }), 'hand');
+    const rDt = applyAction(cur, { type: 'CAST_SPELL', playerId: 'p1', instanceId: dtId });
+    expect(rDt.ok).toBe(true);
+    drainStack(rDt.state);
+    expect(rDt.state.players[0].life).toBe(p1LifeBefore); // Void active: controller does NOT lose 2!
+    expect(rDt.state.players[1].life).toBe(p2LifeBefore - 2); // Opponent loses 2!
+  });
+
+  it('#15 Sheltered by Ghosts token LTB/ETB/stale-tag cleanup & Dance of the Dead CR 603.4 / fizzle integrity', () => {
+    // 1. Token copy of Sheltered by Ghosts exiles opponent's Elvish Visionary; when token dies, Elvish Visionary returns AND fires its ETB draw trigger!
+    const sSbg = makeWave2aGame();
+    const ownCre = placeCard(sSbg, 'p1', makeCard({ name: 'Own Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    const oppVis = placeCard(sSbg, 'p2', makeCard({
+      name: 'Elvish Visionary',
+      typeLine: 'Creature — Elf Shaman',
+      power: '1',
+      toughness: '1',
+      oracleText: 'When Elvish Visionary enters the battlefield, draw a card.',
+    }), 'battlefield');
+    const sbgTok = placeCard(sSbg, 'p1', makeCard({
+      name: 'Sheltered by Ghosts',
+      typeLine: 'Enchantment — Aura',
+      oracleText: 'Enchant creature you control\nWhen this Aura enters, exile target nonland permanent an opponent controls until this Aura leaves the battlefield.',
+    }), 'battlefield', { isToken: true });
+    sSbg.cards[sbgTok].attachedTo = ownCre;
+    fireTriggers(sSbg, 'etb', { sourceInstanceId: sbgTok, actorPlayerId: 'p1' }, []);
+    drainStack(sSbg);
+    expect(sSbg.cards[oppVis].zone).toBe('exile');
+    expect(getInternalTagValue(sSbg.cards[oppVis], 'exiled_until_leaves')).toBe(sbgTok);
+
+    const p2HandBefore = sSbg.zones.hands.p2.length;
+    // Destroy the token copy of Sheltered by Ghosts!
+    moveCardToZone(sSbg, sbgTok, 'graveyard');
+    expect(sSbg.cards[oppVis].zone).toBe('battlefield');
+    expect(sSbg.stack.length).toBeGreaterThanOrEqual(1); // Elvish Visionary ETB trigger queued!
+    drainStack(sSbg);
+    expect(sSbg.zones.hands.p2.length).toBe(p2HandBefore + 1);
+
+    // 2. Stale `exiled_until_leaves` cleared when card leaves exile early (e.g. exile -> graveyard)
+    const sStale = makeWave2aGame();
+    const host2 = placeCard(sStale, 'p1', makeCard({ name: 'Own Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    const oppArt = placeCard(sStale, 'p2', makeCard({ name: 'Sol Ring', typeLine: 'Artifact' }), 'battlefield');
+    const sbg2 = placeCard(sStale, 'p1', makeCard({
+      name: 'Sheltered by Ghosts',
+      typeLine: 'Enchantment — Aura',
+      oracleText: 'Enchant creature you control\nWhen this Aura enters, exile target nonland permanent an opponent controls until this Aura leaves the battlefield.',
+    }), 'battlefield');
+    sStale.cards[sbg2].attachedTo = host2;
+    fireTriggers(sStale, 'etb', { sourceInstanceId: sbg2, actorPlayerId: 'p1' }, []);
+    drainStack(sStale);
+    expect(sStale.cards[oppArt].zone).toBe('exile');
+    moveCardToZone(sStale, oppArt, 'graveyard'); // Pull from Eternity!
+    expect(getInternalTagValue(sStale.cards[oppArt], 'exiled_until_leaves')).toBeNull();
+    moveCardToZone(sStale, oppArt, 'exile'); // Unrelated later exile!
+    moveCardToZone(sStale, sbg2, 'graveyard');
+    expect(sStale.cards[oppArt].zone).toBe('exile'); // Must NOT return from unrelated exile!
+
+    // 3. Dance of the Dead destroyed BEFORE ETB resolves -> does NOT reanimate!
+    const sDotd1 = makeWave2aGame();
+    const gyCre1 = placeCard(sDotd1, 'p1', makeCard({ name: 'Runeclaw Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'graveyard');
+    const dotd1 = placeCard(sDotd1, 'p1', makeCard({
+      name: 'Dance of the Dead',
+      manaCost: '{1}{B}',
+      typeLine: 'Enchantment — Aura',
+      oracleText: 'Enchant creature card in a graveyard\nWhen this Aura enters, if it\'s on the battlefield, it loses "enchant creature card in a graveyard" and gains "enchant creature put onto the battlefield with this Aura." Return enchanted creature card to the battlefield tapped under your control and attach this Aura to it.',
+    }), 'hand');
+    const rD1 = applyAction(sDotd1, { type: 'CAST_SPELL', playerId: 'p1', instanceId: dotd1, targets: [{ type: 'card', instanceId: gyCre1 }] });
+    expect(rD1.ok).toBe(true);
+    // Resolve Dance of the Dead spell onto battlefield (putting its ETB trigger on stack)
+    resolveTopOfStack(rD1.state);
+    expect(rD1.state.cards[dotd1].zone).toBe('battlefield');
+    expect(rD1.state.stack.length).toBe(1);
+    // Destroy Dance of the Dead BEFORE its ETB trigger resolves!
+    moveCardToZone(rD1.state, dotd1, 'graveyard');
+    drainStack(rD1.state);
+    expect(rD1.state.cards[gyCre1].zone).toBe('graveyard'); // NOT reanimated!
+
+    // 4. Dance of the Dead explicit target exiled in response -> fizzles (NEVER steals a different creature from GY!)
+    const sDotd2 = makeWave2aGame();
+    const gyTarget = placeCard(sDotd2, 'p1', makeCard({ name: 'Target Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'graveyard');
+    const gyBystander = placeCard(sDotd2, 'p2', makeCard({ name: 'Bystander Dragon', typeLine: 'Creature — Dragon', power: '5', toughness: '5' }), 'graveyard');
+    const dotd2 = placeCard(sDotd2, 'p1', makeCard({
+      name: 'Dance of the Dead',
+      manaCost: '{1}{B}',
+      typeLine: 'Enchantment — Aura',
+      oracleText: 'Enchant creature card in a graveyard\nWhen this Aura enters, if it\'s on the battlefield, it loses "enchant creature card in a graveyard" and gains "enchant creature put onto the battlefield with this Aura." Return enchanted creature card to the battlefield tapped under your control and attach this Aura to it.',
+    }), 'battlefield');
+    fireTriggers(sDotd2, 'etb', { sourceInstanceId: dotd2, actorPlayerId: 'p1', spellTargets: [{ type: 'card', instanceId: gyTarget }] }, []);
+    // Exile explicit target before ETB resolves!
+    moveCardToZone(sDotd2, gyTarget, 'exile');
+    drainStack(sDotd2);
+    expect(sDotd2.cards[gyTarget].zone).toBe('exile');
+    expect(sDotd2.cards[gyBystander].zone).toBe('graveyard'); // NEVER stolen!
+  });
+
+  it('#16 Enduring Tenacity exiled from graveyard in response stays exiled, and returned noncreature Enchantment survives Wrath of God & rejects Murder', () => {
+    // 1. Exiled from graveyard in response to dies trigger -> does NOT return (CR 400.7)!
+    const sEx = makeWave2aGame();
+    const etEx = placeCard(sEx, 'p1', makeCard({
+      name: 'Enduring Tenacity',
+      typeLine: 'Enchantment Creature — Snake Glimmer',
+      power: '4',
+      toughness: '3',
+      oracleText: "Whenever you gain life, target opponent loses that much life.\nWhen Enduring Tenacity dies, if it was a creature, return it to the battlefield under its owner's control. It's an enchantment.",
+    }), 'battlefield');
+    moveCardToZone(sEx, etEx, 'graveyard', {
+      onDied: (deadId, deadCtrl) => fireTriggers(sEx, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, []),
+    });
+    expect(sEx.stack.length).toBe(1);
+    moveCardToZone(sEx, etEx, 'exile'); // Exiled in response!
+    drainStack(sEx);
+    expect(sEx.cards[etEx].zone).toBe('exile');
+
+    // 2. Returned noncreature Enchantment Enduring Tenacity survives Wrath of God & rejects Murder!
+    const sWipe = makeWave2aGame();
+    const etWipe = placeCard(sWipe, 'p1', makeCard({
+      name: 'Enduring Tenacity',
+      typeLine: 'Enchantment Creature — Snake Glimmer',
+      power: '4',
+      toughness: '3',
+      oracleText: "Whenever you gain life, target opponent loses that much life.\nWhen Enduring Tenacity dies, if it was a creature, return it to the battlefield under its owner's control. It's an enchantment.",
+    }), 'battlefield');
+    const bear = placeCard(sWipe, 'p1', makeCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    moveCardToZone(sWipe, etWipe, 'graveyard', {
+      onDied: (deadId, deadCtrl) => fireTriggers(sWipe, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, []),
+    });
+    drainStack(sWipe);
+    expect(sWipe.cards[etWipe].zone).toBe('battlefield');
+    expect(isActiveCreature(sWipe.cards[etWipe], sWipe.turnNumber)).toBe(false);
+
+    // Murder targeting noncreature Enchantment Enduring Tenacity MUST be rejected!
+    const murderId = placeCard(sWipe, 'p1', makeCard({
+      name: 'Murder',
+      manaCost: '{1}{B}{B}',
+      typeLine: 'Instant',
+      oracleText: 'Destroy target creature.',
+    }), 'hand');
+    expect(
+      applyAction(sWipe, { type: 'CAST_SPELL', playerId: 'p1', instanceId: murderId, targets: [{ type: 'card', instanceId: etWipe }] }).ok
+    ).toBe(false);
+
+    // Wrath of God destroys Grizzly Bears, leaves noncreature Enchantment Enduring Tenacity untouched!
+    const wrathId = placeCard(sWipe, 'p1', makeCard({
+      name: 'Wrath of God',
+      manaCost: '{2}{W}{W}',
+      typeLine: 'Sorcery',
+      oracleText: "Destroy all creatures. They can't be regenerated.",
+    }), 'hand');
+    const rWrath = applyAction(sWipe, { type: 'CAST_SPELL', playerId: 'p1', instanceId: wrathId });
+    expect(rWrath.ok).toBe(true);
+    drainStack(rWrath.state);
+    expect(rWrath.state.cards[bear].zone).toBe('graveyard');
+    expect(rWrath.state.cards[etWipe].zone).toBe('battlefield');
   });
 });

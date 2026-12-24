@@ -2328,8 +2328,9 @@ function evaluateCdaStarValue(
     return count;
   }
 
-  // Sewer Nemesis: cards in the chosen player's graveyard
+  // Sewer Nemesis: cards in the chosen player's graveyard (CR 208.2a: 0 off-battlefield since no player has been chosen)
   if (lowerName === 'sewer nemesis' || /cards in the chosen player's graveyard/i.test(oracle)) {
+    if (w.instance.zone !== 'battlefield') return 0;
     const chosenId = getStringNoteTag(w.instance.notes, '__chosen_player');
     if (chosenId && state.zones.graveyards[chosenId]) {
       return state.zones.graveyards[chosenId].length;
@@ -2416,7 +2417,7 @@ function evaluateCdaStarValue(
   if (lowerName === 'detritivore' || /number of nonbasic land cards in your opponents' graveyards/i.test(oracle)) {
     let count = 0;
     for (const p of state.players) {
-      if (p.id === controllerId) continue;
+      if (p.id === controllerId || p.eliminated) continue;
       for (const id of state.zones.graveyards[p.id] ?? []) {
         const c = state.cards[id];
         if (!c) continue;
@@ -2500,14 +2501,16 @@ function evaluateCdaStarValue(
     for (const bfId of state.zones.battlefield) {
       const perm = working.get(bfId);
       if (perm && !perm.phasedOut && perm.instance.controllerId === controllerId && isWorkingLand(perm)) {
-        names.add(perm.activeName.trim().toLowerCase());
+        const trimmedName = perm.activeName.trim().toLowerCase();
+        if (trimmedName) names.add(trimmedName);
       }
     }
     return names.size;
   }
 
-  // Chameleon Spirit: permanents of the chosen color your opponents control
+  // Chameleon Spirit: permanents of the chosen color your opponents control (CR 208.2a: 0 off-battlefield)
   if (lowerName === 'chameleon spirit' || /permanents of the chosen color your opponents control/i.test(oracle)) {
+    if (w.instance.zone !== 'battlefield') return 0;
     const chosenCol = getStringNoteTag(w.instance.notes, '__chosen_color') as ManaColor | undefined;
     if (chosenCol && (WUBRG_ORDER as readonly string[]).includes(chosenCol)) {
       let count = 0;
@@ -2597,7 +2600,20 @@ function evaluateCdaStarValue(
     };
     const subLower = irregulars[rawNoun] ?? rawNoun;
     const ownOnly = tribalCdaMatch[2].toLowerCase() === 'you control';
-    const nonTribeNouns = new Set(['card', 'creature', 'land', 'artifact', 'enchantment', 'permanent', 'planeswalker', 'counter']);
+    const nonTribeNouns = new Set([
+      'card',
+      'creature',
+      'land',
+      'artifact',
+      'enchantment',
+      'permanent',
+      'planeswalker',
+      'counter',
+      'token',
+      'spell',
+      'player',
+      'opponent',
+    ]);
     if (!nonTribeNouns.has(subLower) && subLower.length >= 3) {
       let count = 0;
       for (const bfId of state.zones.battlefield) {
@@ -2690,10 +2706,10 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
       continue;
     }
 
-    // All other Layer 7b sources only apply if their abilities were NOT removed in earlier layers
-    if (src.abilitiesRemoved) continue;
-
-    // Corrupted Shapeshifter (as-it-enters Layer 7b base P/T choice)
+    // Corrupted Shapeshifter & Vedalken Squirrel-Whacker: as-it-enters replacement-generated continuous
+    // Layer 7b effects (CR 611.2a). Pre-existing Humility/Dress Down suppresses stamping at entry via CR 614.12;
+    // once stamped, a LATER Dress Down removes abilities (Layer 6) without erasing this Layer 7b base P/T,
+    // while a LATER Humility still wins in Layer 7b by timestamp (CR 613.7)!
     const corruptedShape = getStringNoteTag(src.instance.notes, '__corrupted_shape');
     if (corruptedShape) {
       const ptMatch = corruptedShape.match(/^(\d+)\/(\d+)/);
@@ -2712,7 +2728,6 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
       }
     }
 
-    // Vedalken Squirrel-Whacker (as-it-enters 2d6 base P/T setting)
     const whackerP = getNumericNoteTag(src.instance.notes, '__whacker_p');
     const whackerT = getNumericNoteTag(src.instance.notes, '__whacker_t');
     if (whackerP !== undefined && whackerT !== undefined) {
@@ -2726,6 +2741,9 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
         description: `As-it-enters 2d6 sets base P/T to ${whackerP}/${whackerT}.`,
       });
     }
+
+    // All other Layer 7b sources only apply if their abilities were NOT removed in earlier layers
+    if (src.abilitiesRemoved) continue;
 
     // Godhead of Awe: Other creatures have base power and toughness 1/1
     if (lowerName === 'godhead of awe') {

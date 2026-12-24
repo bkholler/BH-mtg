@@ -20,6 +20,7 @@ import {
   hasActiveLayerEffects,
   hasKeyword,
   isActiveCreature,
+  isActiveLand,
   isArtifact,
   isAura,
   isBasicLand,
@@ -52,6 +53,7 @@ import {
   applyCounterReplacements,
   applyDamageReplacements,
   applyLifeChangeReplacements,
+  applyPlayerCounterReplacements,
   applyTokenReplacements,
   evaluateEnteredTapped,
   isPhasedOut,
@@ -162,6 +164,23 @@ registerZoneTriggerHooks({
           selfAbilitiesRemoved: dead.abilitiesRemoved,
           previousActiveFaceIndex: dead.previousActiveFaceIndex,
         },
+        events
+      );
+    }
+  },
+  onEnteredBattlefield: (state, instanceId, controllerId, events) => {
+    fireTriggers(
+      state,
+      'etb',
+      { sourceInstanceId: instanceId, actorPlayerId: controllerId },
+      events
+    );
+    const ent = state.cards[instanceId];
+    if (ent && ent.zone === 'battlefield' && isActiveLand(ent)) {
+      fireTriggers(
+        state,
+        'landfall',
+        { sourceInstanceId: instanceId, actorPlayerId: controllerId },
         events
       );
     }
@@ -4198,15 +4217,20 @@ function executeScriptedHandler(
       // Experience counters belong to the PLAYER (stored persistently via internal tag on Meren so zone changes never wipe them!)
       const meren = state.cards[stackItem.sourceInstanceId];
       if (meren) {
-        const prevExp = parseInt(getInternalTagValue(meren, 'player_experience') ?? '0', 10) || 0;
-        const nextExp = prevExp + 1;
-        setInternalTag(meren, 'player_experience', String(nextExp));
-        const msg = `${controller.name} gets an experience counter (total: ${nextExp}).`;
-        events.push(msg);
-        appendLog(state, 'ability', msg, {
-          actorPlayerId: controllerId,
-          cardName: 'Meren of Clan Nel Toth',
+        const rep = applyPlayerCounterReplacements(state, controllerId, 'experience', 1, {
+          actingPlayerId: controllerId,
         });
+        if (rep.finalAmount > 0) {
+          const prevExp = parseInt(getInternalTagValue(meren, 'player_experience') ?? '0', 10) || 0;
+          const nextExp = prevExp + rep.finalAmount;
+          setInternalTag(meren, 'player_experience', String(nextExp));
+          const msg = `${controller.name} gets ${rep.finalAmount} experience counter(s) (total: ${nextExp}).`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, {
+            actorPlayerId: controllerId,
+            cardName: 'Meren of Clan Nel Toth',
+          });
+        }
       }
       break;
     }
@@ -4917,7 +4941,9 @@ function executeAction(
         events.push(`${perm.card.name} is destroyed.`);
       };
 
-      const destroyBatchSimultaneously = (predicate: (c: CardInstance) => boolean) => {
+      const destroyBatchSimultaneously = (
+        predicate: (c: CardInstance, lm: Record<string, ComputedCardCharacteristics> | null) => boolean
+      ) => {
         // Snapshot all pre-wipe observers BEFORE moving anything to graveyard (CR 603.10a),
         // filtering out phased-out, face-down, and Layer 6 abilitiesRemoved permanents!
         const layerMap = hasActiveLayerEffects(state)
@@ -4932,7 +4958,7 @@ function executeAction(
         }
         const dyingPerms = [...state.zones.battlefield]
           .map((id) => state.cards[id])
-          .filter((c): c is CardInstance => Boolean(c && !isPhasedOut(c) && predicate(c)));
+          .filter((c): c is CardInstance => Boolean(c && !isPhasedOut(c) && predicate(c, layerMap)));
 
         const actuallyDied: Array<{
           instanceId: string;
@@ -4998,19 +5024,40 @@ function executeAction(
       };
 
       if (act.target === 'all_creatures') {
-        destroyBatchSimultaneously((c) => isCreature(c.card));
+        destroyBatchSimultaneously((c, lm) =>
+          lm?.[c.instanceId] ? lm[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber)
+        );
       } else if (act.target === 'all_artifacts') {
-        destroyBatchSimultaneously((c) => isArtifact(c.card));
+        destroyBatchSimultaneously((c, lm) =>
+          lm?.[c.instanceId] ? lm[c.instanceId].isArtifact : isArtifact(c.card)
+        );
       } else if (act.target === 'all_enchantments') {
-        destroyBatchSimultaneously((c) => isEnchantment(c.card));
+        destroyBatchSimultaneously((c, lm) =>
+          lm?.[c.instanceId] ? lm[c.instanceId].isEnchantment : isEnchantment(c.card)
+        );
       } else if (act.target === 'all_nonland_permanents') {
-        destroyBatchSimultaneously((c) => !isLand(c.card));
+        destroyBatchSimultaneously((c, lm) =>
+          lm?.[c.instanceId] ? !lm[c.instanceId].isLand : !isLand(c.card)
+        );
       } else {
+        const singleLm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
         const pred = (c: CardInstance) => {
-          if (act.target === 'target_creature') return isCreature(c.card);
-          if (act.target === 'target_artifact') return isArtifact(c.card);
-          if (act.target === 'target_enchantment') return isEnchantment(c.card);
-          if (act.target === 'target_nonland_permanent') return !isLand(c.card);
+          if (act.target === 'target_creature') {
+            return singleLm?.[c.instanceId]
+              ? singleLm[c.instanceId].isCreature
+              : isActiveCreature(c, state.turnNumber);
+          }
+          if (act.target === 'target_artifact') {
+            return singleLm?.[c.instanceId] ? singleLm[c.instanceId].isArtifact : isArtifact(c.card);
+          }
+          if (act.target === 'target_enchantment') {
+            return singleLm?.[c.instanceId] ? singleLm[c.instanceId].isEnchantment : isEnchantment(c.card);
+          }
+          if (act.target === 'target_nonland_permanent') {
+            return singleLm?.[c.instanceId] ? !singleLm[c.instanceId].isLand : !isLand(c.card);
+          }
           return true;
         };
         const target = getTargetPermanentFromRefs(state, stackItem.targets, controllerId, pred);
@@ -5020,10 +5067,18 @@ function executeAction(
     }
 
     case 'exile': {
+      const exileLm = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
       if (act.target === 'all_creatures') {
         for (const id of [...state.zones.battlefield]) {
           const c = state.cards[id];
-          if (c && !isPhasedOut(c) && isCreature(c.card)) moveCardToZone(state, id, 'exile', { events });
+          const isCrea = c
+            ? exileLm?.[id]
+              ? exileLm[id].isCreature
+              : isActiveCreature(c, state.turnNumber)
+            : false;
+          if (c && !isPhasedOut(c) && isCrea) moveCardToZone(state, id, 'exile', { events });
         }
       } else if (act.target === 'target_graveyard_card') {
         const ref = stackItem.targets.find((t) => t.type === 'card');
@@ -5035,8 +5090,14 @@ function executeAction(
         }
       } else {
         const pred = (c: CardInstance) => {
-          if (act.target === 'target_creature') return isCreature(c.card);
-          if (act.target === 'target_nonland_permanent') return !isLand(c.card);
+          if (act.target === 'target_creature') {
+            return exileLm?.[c.instanceId]
+              ? exileLm[c.instanceId].isCreature
+              : isActiveCreature(c, state.turnNumber);
+          }
+          if (act.target === 'target_nonland_permanent') {
+            return exileLm?.[c.instanceId] ? !exileLm[c.instanceId].isLand : !isLand(c.card);
+          }
           return true;
         };
         const target = getTargetPermanentFromRefs(state, stackItem.targets, controllerId, pred);
@@ -5057,9 +5118,18 @@ function executeAction(
           }
         }
       } else {
+        const bounceLm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
         const pred = (c: CardInstance) => {
-          if (act.target === 'target_creature') return isCreature(c.card);
-          if (act.target === 'target_nonland_permanent') return !isLand(c.card);
+          if (act.target === 'target_creature') {
+            return bounceLm?.[c.instanceId]
+              ? bounceLm[c.instanceId].isCreature
+              : isActiveCreature(c, state.turnNumber);
+          }
+          if (act.target === 'target_nonland_permanent') {
+            return bounceLm?.[c.instanceId] ? !bounceLm[c.instanceId].isLand : !isLand(c.card);
+          }
           return true;
         };
         const target = getTargetPermanentFromRefs(state, stackItem.targets, controllerId, pred);
@@ -6050,6 +6120,15 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
         instanceId: item.sourceInstanceId || undefined,
       });
     }
+  }
+
+  // Clean up per-stack-item sacrificed LKI tag after resolution
+  if (item.id) {
+    const safeId = item.id.replace(/[^a-zA-Z0-9_]/g, '_');
+    const lkiAnchor = getStablePlayerTagAnchor(state, item.controllerId);
+    if (lkiAnchor) removeInternalTag(lkiAnchor, `sac_lki_${safeId}`);
+    const srcCard = item.sourceInstanceId ? state.cards[item.sourceInstanceId] : undefined;
+    if (srcCard && srcCard !== lkiAnchor) removeInternalTag(srcCard, `sac_lki_${safeId}`);
   }
 
   runStateBasedActions(state, events, (deadId, deadCtrl) => {

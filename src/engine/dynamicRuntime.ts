@@ -34,13 +34,14 @@ import {
   parseStatNumber,
 } from './cardUtils';
 import { compileCard, compileModalModeClauses } from './compiler';
-import { evaluateContinuousEffects } from './layers';
+import { evaluateCardCharacteristics, evaluateContinuousEffects } from './layers';
 import { computeAutoTapPlan, createEmptyManaPool, parseManaCost, payManaCost } from './mana';
 import { damagePlaneswalker, getStartingLoyalty, initPlaneswalkerCounters } from './planeswalkers';
 import {
   applyCounterReplacements,
   applyDamageReplacements,
   applyLifeChangeReplacements,
+  applyPlayerCounterReplacements,
   applyTokenReplacements,
   evaluateEnteredTapped,
   isPhasedOut,
@@ -62,6 +63,7 @@ import {
   getLastLifeGained,
   getOpponentCreaturesExiledThisTurn,
   getSpellCopiesCreatedThisTurn,
+  getStablePlayerTagAnchor,
   getTokensCreatedThisTurn,
   hasPlayerAttackedThisTurn,
   isLegalAuraHost,
@@ -979,18 +981,8 @@ function getPlayerTagAnchor(
   playerId: string,
   preferredInstanceId?: string
 ): CardInstance | null {
-  const player = state.players.find((p) => p.id === playerId);
-  if (player && player.commanders.length > 0) {
-    const cmd = state.cards[player.commanders[0]];
-    if (cmd) return cmd;
-  }
-  if (preferredInstanceId) {
-    const pref = state.cards[preferredInstanceId];
-    if (pref && pref.ownerId === playerId && !pref.isToken) return pref;
-  }
-  for (const inst of Object.values(state.cards)) {
-    if (inst.ownerId === playerId && !inst.isToken) return inst;
-  }
+  const stable = getStablePlayerTagAnchor(state, playerId);
+  if (stable) return stable;
   return preferredInstanceId ? state.cards[preferredInstanceId] ?? null : null;
 }
 
@@ -1225,6 +1217,19 @@ export function evaluateDynamicMetric(
     return srcInst ? Math.max(0, getFastInstancePower(srcInst)) : 1;
   }
   if (m === 'sac_power' || m === 'sac_toughness' || m === 'sac_mv') {
+    if (stackItem?.id) {
+      const safeId = stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_');
+      const lkiAnchor = getStablePlayerTagAnchor(state, controllerId) ?? srcInst;
+      const rawLki = lkiAnchor ? getInternalTagValue(lkiAnchor, `sac_lki_${safeId}`) : null;
+      if (rawLki !== null) {
+        const [pStr, tStr, mStr] = rawLki.split(',');
+        const picked = m === 'sac_power' ? pStr : m === 'sac_toughness' ? tStr : mStr;
+        if (picked !== undefined && picked !== '') {
+          const num = parseInt(picked, 10);
+          if (!Number.isNaN(num)) return Math.max(0, num);
+        }
+      }
+    }
     if (srcInst) {
       const tagged = getInternalTagValue(srcInst, `last_${m}`);
       if (tagged !== null) {
@@ -2099,7 +2104,7 @@ const LAYER_HANDLED_CDA_PATTERNS: readonly RegExp[] = [
   /card types among cards in all graveyards/i,
   /equal to the number of lands you control/i,
   /equal to your life total/i,
-  /equal to the number of (?:plains|islands|swamps|mountains|forests) you control/i,
+  /equal to the number of (?:plains|islands|swamps|mountains|forests) (?:you control|on the battlefield)/i,
   /equal to the number of creatures you control/i,
   /equal to the number of creatures on the battlefield/i,
   /equal to the number of artifacts you control/i,
@@ -2111,7 +2116,48 @@ const LAYER_HANDLED_CDA_PATTERNS: readonly RegExp[] = [
   /equal to the number of cards in your graveyard/i,
   /equal to the number of instant and sorcery cards in your graveyard/i,
   /equal to the number of lands on the battlefield/i,
+  /cards in the chosen player's graveyard/i,
+  /half the highest life total among your opponents, rounded up/i,
+  /number of face-down creatures on the battlefield/i,
+  /20 minus the highest life total among players/i,
+  /number of snow permanents (?:you control|on the battlefield)/i,
+  /number of land cards in all graveyards/i,
+  /number of nonbasic land cards in your opponents' graveyards/i,
+  /number of zombies on the battlefield plus the number of zombie cards in all graveyards/i,
+  /twice the number of instant and sorcery cards in your graveyard/i,
+  /twice the number of cards in your hand/i,
+  /total number of cards in all players' hands/i,
+  /differently named lands you control/i,
+  /permanents of the chosen color your opponents control/i,
+  /equal to the number of (?:white|blue|black|red|green) permanents (?:you control|on the battlefield)/i,
 ];
+
+const LAYER_NON_TRIBE_CDA_NOUNS = new Set([
+  'card',
+  'creature',
+  'land',
+  'artifact',
+  'enchantment',
+  'permanent',
+  'planeswalker',
+  'counter',
+  'token',
+  'spell',
+  'player',
+  'opponent',
+]);
+
+function isLayerHandledCdaOracle(oracle: string): boolean {
+  if (LAYER_HANDLED_CDA_PATTERNS.some((re) => re.test(oracle))) return true;
+  const tribalMatch = oracle.match(/equal to the number of ([a-z]+?)s?\s+(on the battlefield|you control)/i);
+  if (tribalMatch) {
+    const rawNoun = tribalMatch[1].toLowerCase();
+    if (!LAYER_NON_TRIBE_CDA_NOUNS.has(rawNoun) && rawNoun.length >= 3) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function phraseToMetric(rawPhrase: string): string | null {
   const p = rawPhrase
@@ -3020,8 +3066,7 @@ export function evaluateDynamicStaticPTBonus(
   if (!target.faceDown && (hasStarPower || hasStarTough)) {
     const oracle = targetFace.oracleText;
     const isLayerHandled =
-      Boolean(options?.skipLayerHandledCdas) &&
-      LAYER_HANDLED_CDA_PATTERNS.some((re) => re.test(oracle));
+      Boolean(options?.skipLayerHandledCdas) && isLayerHandledCdaOracle(oracle);
     if (isLayerHandled) {
       selfStarCdaHandled = true;
     } else {
@@ -4135,16 +4180,7 @@ function recordLifeGainedThisTurn(state: GameState, playerId: string, amount: nu
 
 function applyVorinclexPoison(state: GameState, controllerId: string, baseAmt: number): number {
   if (baseAmt <= 0) return baseAmt;
-  let result = baseAmt;
-  for (const id of state.zones.battlefield) {
-    const perm = state.cards[id];
-    if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
-    if (perm.card.name.trim().toLowerCase() === 'vorinclex, monstrous raider') {
-      if (perm.controllerId === controllerId) result *= 2;
-      else result = Math.floor(result / 2);
-    }
-  }
-  return result;
+  return applyPlayerCounterReplacements(state, '', 'poison', baseAmt, { actingPlayerId: controllerId }).finalAmount;
 }
 
 const KNOWN_ACTION_SPLIT_PREFIXES =
@@ -4228,11 +4264,15 @@ function matchesPermanentFilter(
     if (inst.controllerId !== controllerId) return false;
   }
 
+  const isCreaNow = hasActiveLayerEffects(state, inst.instanceId)
+    ? (evaluateCardCharacteristics(state, inst.instanceId)?.isCreature ?? isActiveCreature(inst, state.turnNumber))
+    : isActiveCreature(inst, state.turnNumber);
+
   // Negated qualifiers
   if (f.includes('nonland') && isLand(card)) return false;
   if (f.includes('nonbasic') && isBasicLand(card)) return false;
   if (f.includes('nontoken') && inst.isToken) return false;
-  if (f.includes('noncreature') && isCreature(card)) return false;
+  if (f.includes('noncreature') && isCreaNow) return false;
   if (f.includes('nonartifact') && isArtifact(card)) return false;
   if (f.includes('nonenchantment') && isEnchantment(card)) return false;
   if (f.includes('nonlegendary') && isLegendary(card)) return false;
@@ -4320,7 +4360,7 @@ function matchesPermanentFilter(
     .replace(/nonenchantment/g, '');
 
   const typeChecks: boolean[] = [];
-  if (stripped.includes('creature')) typeChecks.push(isCreature(card) || Boolean(inst.faceDown));
+  if (stripped.includes('creature')) typeChecks.push(isCreaNow);
   if (stripped.includes('artifact')) typeChecks.push(isArtifact(card));
   if (stripped.includes('enchantment')) typeChecks.push(isEnchantment(card));
   if (stripped.includes('planeswalker')) typeChecks.push(isPlaneswalker(card));
@@ -6726,9 +6766,18 @@ function executeDynamicInternal(
         const rawDelta = parts[2] ?? '1';
         const sign = rawDelta.startsWith('-') ? -1 : 1;
         const mag = evaluateDynamicMetric(state, controllerId, rawDelta.replace(/^[+-]/, ''), stackItem);
+        const effMag =
+          sign > 0 && mag > 0
+            ? applyPlayerCounterReplacements(state, controllerId, 'energy', mag, {
+                actingPlayerId: controllerId,
+              }).finalAmount
+            : mag;
         const prev = getPlayerEnergy(state, controllerId);
-        const next = writePlayerNumericTag(state, controllerId, 'player_energy', prev + sign * mag, stackItem.sourceInstanceId);
-        const msg = `${controller.name} ${sign >= 0 ? 'gets' : 'pays'} ${mag} energy counter(s) (total: ${next}).`;
+        const next =
+          sign > 0 && effMag === 0
+            ? prev
+            : writePlayerNumericTag(state, controllerId, 'player_energy', prev + sign * effMag, stackItem.sourceInstanceId);
+        const msg = `${controller.name} ${sign >= 0 ? 'gets' : 'pays'} ${effMag} energy counter(s) (total: ${next}).`;
         events.push(msg);
         appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
         return true;
@@ -6738,9 +6787,18 @@ function executeDynamicInternal(
         const rawDelta = parts[2] ?? '1';
         const sign = rawDelta.startsWith('-') ? -1 : 1;
         const mag = evaluateDynamicMetric(state, controllerId, rawDelta.replace(/^[+-]/, ''), stackItem);
+        const effMag =
+          sign > 0 && mag > 0
+            ? applyPlayerCounterReplacements(state, controllerId, 'experience', mag, {
+                actingPlayerId: controllerId,
+              }).finalAmount
+            : mag;
         const prev = getPlayerExperience(state, controllerId);
-        const next = writePlayerNumericTag(state, controllerId, 'player_experience', prev + sign * mag, stackItem.sourceInstanceId);
-        const msg = `${controller.name} gets ${sign * mag} experience counter(s) (total: ${next}).`;
+        const next =
+          sign > 0 && effMag === 0
+            ? prev
+            : writePlayerNumericTag(state, controllerId, 'player_experience', prev + sign * effMag, stackItem.sourceInstanceId);
+        const msg = `${controller.name} gets ${sign * effMag} experience counter(s) (total: ${next}).`;
         events.push(msg);
         appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
         return true;
@@ -7007,16 +7065,21 @@ function executeDynamicInternal(
           );
           const ctLower = counterType.toLowerCase();
           for (const p of players) {
+            const effAmt =
+              amt > 0
+                ? applyPlayerCounterReplacements(state, p.id, ctLower, amt, {
+                    actingPlayerId: controllerId,
+                  }).finalAmount
+                : amt;
             if (ctLower === 'poison') {
-              const effAmt = amt > 0 ? applyVorinclexPoison(state, controllerId, amt) : amt;
               p.poison = Math.max(0, p.poison + effAmt);
             } else if (ctLower === 'energy') {
-              writePlayerNumericTag(state, p.id, 'player_energy', getPlayerEnergy(state, p.id) + amt);
+              writePlayerNumericTag(state, p.id, 'player_energy', getPlayerEnergy(state, p.id) + effAmt);
             } else if (ctLower === 'experience') {
-              writePlayerNumericTag(state, p.id, 'player_experience', getPlayerExperience(state, p.id) + amt);
+              writePlayerNumericTag(state, p.id, 'player_experience', getPlayerExperience(state, p.id) + effAmt);
             } else {
               const prev = readPlayerNumericTag(state, p.id, `player_${ctLower}`);
-              writePlayerNumericTag(state, p.id, `player_${ctLower}`, prev + amt);
+              writePlayerNumericTag(state, p.id, `player_${ctLower}`, prev + effAmt);
             }
           }
           events.push(`${stackItem.cardName} gives ${amt} ${counterType} counter(s) to ${players.length} player(s).`);
@@ -10490,10 +10553,19 @@ function executeScopedSacrifice(
     (t === 'planeswalker' && isPlaneswalker(c.card)) ||
     hasSubtype(c.card, t, state, c.controllerId);
 
+  const descLow = (stackItem.abilityText ?? '').toLowerCase();
+  const excludeSelf = scope === 'self' && /\bsacrifice\s+another\b/i.test(descLow);
+
   for (const p of players) {
     let sacced = 0;
-    for (const id of [...state.zones.battlefield]) {
+    const orderedBf = [...state.zones.battlefield].sort((a, b) => {
+      const aIsSrc = a === stackItem.sourceInstanceId ? 1 : 0;
+      const bIsSrc = b === stackItem.sourceInstanceId ? 1 : 0;
+      return aIsSrc - bIsSrc;
+    });
+    for (const id of orderedBf) {
       if (sacced >= count) break;
+      if (excludeSelf && id === stackItem.sourceInstanceId) continue;
       const c = state.cards[id];
       if (!c || isPhasedOut(c) || c.controllerId !== p.id) continue;
       const match = typeBranches.some((part) => matchesSacType(c, part));

@@ -32,6 +32,7 @@ import {
   applyCounterReplacements,
   applyDamageReplacements,
   applyLifeChangeReplacements,
+  applyPlayerCounterReplacements,
   applyTokenReplacements,
   isPhasedOut,
 } from './replacements';
@@ -1662,11 +1663,24 @@ export function executeExtendedScriptedHandler(
 
   // 16. Reanimate + lose life equal to MV / Animate Dead / Dance of the Dead / Victimize / Living Death
   if (scriptId === 'reanimate_lose_life' || scriptId === 'animate_dead_etb' || scriptId === 'dance_of_the_dead_etb') {
+    if (scriptId === 'dance_of_the_dead_etb' || scriptId === 'animate_dead_etb') {
+      // CR 603.4: "if it's on the battlefield, it loses 'enchant creature card in a graveyard'..."
+      const src = state.cards[stackItem.sourceInstanceId];
+      if (!src || src.zone !== 'battlefield') {
+        return true;
+      }
+    }
     const pools = state.players.map((p) => p.id);
     let chosenId: string | undefined;
     const explicit = stackItem.targets.find((t) => t.type === 'card');
-    if (explicit && explicit.type === 'card' && state.cards[explicit.instanceId]?.zone === 'graveyard') {
-      chosenId = explicit.instanceId;
+    if (explicit && explicit.type === 'card') {
+      const expCard = state.cards[explicit.instanceId];
+      if (expCard && expCard.zone === 'graveyard' && isCreature(expCard.card)) {
+        chosenId = explicit.instanceId;
+      } else {
+        // Explicit target left graveyard or is illegal -> fizzle (CR 608.2b), NEVER silently reanimate a different creature!
+        return true;
+      }
     }
     if (!chosenId) {
       for (const pid of pools) {
@@ -1840,7 +1854,12 @@ export function executeExtendedScriptedHandler(
     }
     for (const opp of state.players) {
       if (opp.id !== controllerId && !opp.eliminated && opp.poison > 0) {
-        opp.poison += 1;
+        const pRep = applyPlayerCounterReplacements(state, opp.id, 'poison', 1, {
+          actingPlayerId: controllerId,
+        });
+        if (pRep.finalAmount > 0) {
+          opp.poison += pRep.finalAmount;
+        }
       }
     }
     events.push(`${controller.name} proliferates.`);
@@ -3940,9 +3959,10 @@ export function executeExtendedScriptedHandler(
   }
 
   // Enduring Glimmer cycle: return to battlefield under owner's control as an enchantment (not a creature)
+  // CR 400.7: Must still be in the graveyard when the dies trigger resolves (if exiled in response, does NOT return!).
   if (scriptId === 'enduring_return_enchantment') {
     const selfCard = state.cards[stackItem.sourceInstanceId];
-    if (selfCard && selfCard.zone !== 'battlefield') {
+    if (selfCard && selfCard.zone === 'graveyard') {
       moveCardToZone(state, selfCard.instanceId, 'battlefield', {
         toOwnerId: selfCard.ownerId,
         events,
