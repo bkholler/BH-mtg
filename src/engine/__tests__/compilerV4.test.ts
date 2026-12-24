@@ -24,6 +24,7 @@ const ALLOWED_SCRIPT_PREFIXES = [
   'v4:static:cost_reduce:',
   'v4:static:ability:',
   'v4:static:cost_reduce_first:',
+  'v4:class_level_up:',
   'v4:token_copy:',
   'v4:spell_copy:',
   'v4:discover:',

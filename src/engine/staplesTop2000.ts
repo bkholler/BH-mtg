@@ -344,7 +344,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Growing Rites of Itlimoc // Itlimoc, Cradle of the Sun',
     () => [
       trigEff('t2k_growing_rites_etb', 'etb', [sh('v4:look_top:4:1:creature:hand')], 'When Growing Rites of Itlimoc enters, look at top 4 cards and put a creature card into your hand.'),
-      trigEff('t2k_growing_rites_end', 'end_step', [sh('v4:cond:creatures_gte_4:v4:transform_self')], 'At the beginning of your end step, if you control four or more creatures, transform Growing Rites of Itlimoc.'),
+      trigEff('t2k_growing_rites_end', 'end_step', [sh('v4:cond:not_is_transformed:v4:cond:creatures_gte_4:v4:transform_self')], 'At the beginning of your end step, if you control four or more creatures, transform Growing Rites of Itlimoc.'),
       manaEff('t2k_itlimoc_g', [{ type: 'add_mana', colors: ['G'], amount: 1 }], '{T}: Add {G}.'),
       manaEff('t2k_itlimoc_cradle', [sh('v4:mana_scaled:G:own_creatures')], '{T}: Add {G} for each creature you control.'),
     ],

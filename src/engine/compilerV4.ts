@@ -3786,7 +3786,7 @@ export function parseV4FullLine(
           id: `v4_class_lvl_${classUpgrade[2]}_${++effectIdxRef.n}`,
           timing: 'activated',
           activationCost: { mana: classUpgrade[1] },
-          actions: [{ type: 'scripted_handler', scriptId: `v4:static:ability:class_level_${classUpgrade[2]}` }],
+          actions: [{ type: 'scripted_handler', scriptId: `v4:class_level_up:${classUpgrade[2]}` }],
           description: cleaned,
           tier: 'compiled',
         },

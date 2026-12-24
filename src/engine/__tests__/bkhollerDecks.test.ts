@@ -11,10 +11,11 @@ import {
   getEffectivePowerToughness,
   getLegalActions,
 } from '@/engine';
+import { hasFlash, isActiveAura, isActiveCreature } from '../cardUtils';
 import { getBlockIneligibilityReason } from '../combat';
 import { fireTriggers } from '../effects';
 import { getManaSourceInfo, parseManaCost } from '../mana';
-import { getInternalTagValue, moveCardToZone, runStateBasedActions } from '../sba';
+import { getInternalTagValue, moveCardToZone, runStateBasedActions, setInternalTag } from '../sba';
 import {
   advanceToStep,
   CARDS,
@@ -1304,20 +1305,21 @@ describe('bkholler Deck 1 — Radagast: Big Guys Cards', () => {
     expect(next.cards[gwennaId].counters['+1/+1']).toBe(1);
     expect(next.zones.hands['p1'].length).toBe(handBefore6); // -1 cast +1 Beanstalk draw
 
-    // Kogla activated ability with 0 Humans does NOT grant indestructible!
+    // Kogla activated ability with 0 Humans is REJECTED at activation time (CR 601.2c legal target)!
     const koglaActId = compileCard(KOGLA).effects.find((e) => e.timing === 'activated')!.id;
     for (const id of next.zones.battlefield) {
       if (next.cards[id].controllerId === 'p1' && next.cards[id].card.name === 'Forest') {
         next.cards[id].tapped = false;
       }
     }
-    next = mustApply(next, {
+    expect(getLegalActions(next, 'p1').activatablePermanentIds).not.toContain(koglaId);
+    const koglaReject = applyAction(next, {
       type: 'ACTIVATE_ABILITY',
       playerId: 'p1',
       instanceId: koglaId,
       effectId: koglaActId,
     });
-    next = resolveAllStack(next);
+    expect(koglaReject.ok).toBe(false);
     expect(getEffectiveKeywords(next, koglaId)).not.toContain('Indestructible');
   });
 
@@ -1693,10 +1695,10 @@ describe('bkholler Deck 3 — Chatterfang: Squirrel Stampede Cards', () => {
     expect(next.cards[ravId].counters['+1/+1']).toBe(1);
     expect(next.zones.hands['p1'].length).toBe(handBeforeRav + 1);
 
-    // 5. Verdant Command compiles ALL 4 modes cleanly (including loyalty ability counter)!
+    // 5. Verdant Command compiles ALL 4 modes cleanly (including strictly planeswalker loyalty ability counter)!
     const vcCompiled = compileCard(VERDANT_COMMAND);
     expect(vcCompiled.tier).toBe('compiled');
-    expect(JSON.stringify(vcCompiled.effects)).toContain('v4:counter:ability');
+    expect(JSON.stringify(vcCompiled.effects)).toContain('v4:counter:loyalty_ability');
   });
 
   it('Eldrazi Monument sacrifices itself at upkeep when controller has 0 creatures, and Morbid Opportunist triggers once per turn', () => {
@@ -1729,5 +1731,1358 @@ describe('bkholler Deck 3 — Chatterfang: Squirrel Stampede Cards', () => {
     expect(next.cards[oppBear2].zone).toBe('graveyard');
     // Morbid Opportunist triggered ONCE (not twice!) even though 2 Bears died!
     expect(next.zones.hands['p1'].length).toBe(handBeforeMp); // -1 cast +1 draw (NOT +2!)
+  });
+});
+
+// ============================================================================
+// 5. Round 2 Adversarial Regression Suite — All 22 Findings (Parts A, B, C)
+// ============================================================================
+
+const DANCING_DARK_DAWN = makeCard({
+  name: 'Dancing from Dark to Dawn',
+  manaCost: '{2}{G}{G}',
+  cmc: 4,
+  typeLine: 'Enchantment',
+  oracleText:
+    "Whenever you cast a spell during an opponent's turn, put X +1/+1 counters on target creature you control, where X is that spell's mana value.\nLandfall — Whenever a land you control enters, create a 2/2 green Bear creature token.",
+  colors: ['G'],
+  colorIdentity: ['G'],
+});
+
+const TAIL_SWIPE = makeCard({
+  name: 'Tail Swipe',
+  manaCost: '{G}',
+  cmc: 1,
+  typeLine: 'Instant',
+  oracleText:
+    "Choose target creature you control and target creature you don't control. If cast during your main phase, the creature you control gets +1/+1 until end of turn. Then those creatures fight.",
+  colors: ['G'],
+  colorIdentity: ['G'],
+});
+
+const APEX_ALTISAUR = makeCard({
+  name: 'Apex Altisaur',
+  manaCost: '{7}{G}{G}',
+  cmc: 9,
+  typeLine: 'Creature — Dinosaur',
+  oracleText:
+    "When Apex Altisaur enters, it fights up to one target creature you don't control.\nEnrage — Whenever Apex Altisaur is dealt damage, it fights up to one target creature you don't control.",
+  power: '10',
+  toughness: '10',
+  colors: ['G'],
+  colorIdentity: ['G'],
+});
+
+const HUMAN_A = makeCard({
+  name: 'Saffi Eriksdotter',
+  manaCost: '{G}{W}',
+  cmc: 2,
+  typeLine: 'Legendary Creature — Human Scout',
+  oracleText: '',
+  power: '2',
+  toughness: '2',
+  colors: ['G', 'W'],
+  colorIdentity: ['G', 'W'],
+});
+
+const HUMAN_B = makeCard({
+  name: 'Eternal Witness',
+  manaCost: '{1}{G}{G}',
+  cmc: 3,
+  typeLine: 'Creature — Human Shaman',
+  oracleText: '',
+  power: '2',
+  toughness: '1',
+  colors: ['G'],
+  colorIdentity: ['G'],
+});
+
+const THREE_TREE_CITY = makeCard({
+  name: 'Three Tree City',
+  manaCost: '',
+  cmc: 0,
+  typeLine: 'Legendary Land',
+  oracleText:
+    'As Three Tree City enters, choose a creature type.\n{T}: Add {C}.\n{2}, {T}: Choose a color. Add an amount of mana of that color equal to the number of creatures you control of the chosen type.',
+  colors: [],
+  colorIdentity: [],
+});
+
+const MIRRORHALL_MIMIC = makeCard({
+  name: 'Mirrorhall Mimic // Ghastly Mimicry',
+  manaCost: '{3}{U}',
+  cmc: 4,
+  typeLine: 'Creature — Spirit // Enchantment — Aura',
+  oracleText:
+    "You may have Mirrorhall Mimic enter as a copy of any creature on the battlefield, except it's a Spirit in addition to its other types.\nDisturb {3}{U}{U}\n//\nEnchant creature\nAt the beginning of your upkeep, create a token that's a copy of enchanted creature.",
+  power: '0',
+  toughness: '0',
+  colors: ['U'],
+  colorIdentity: ['U'],
+  cardFaces: [
+    {
+      name: 'Mirrorhall Mimic',
+      manaCost: '{3}{U}',
+      typeLine: 'Creature — Spirit',
+      oracleText:
+        "You may have Mirrorhall Mimic enter as a copy of any creature on the battlefield, except it's a Spirit in addition to its other types.\nDisturb {3}{U}{U}",
+      power: '0',
+      toughness: '0',
+      colors: ['U'],
+    },
+    {
+      name: 'Ghastly Mimicry',
+      manaCost: '',
+      typeLine: 'Enchantment — Aura',
+      oracleText: "Enchant creature\nAt the beginning of your upkeep, create a token that's a copy of enchanted creature.",
+      colors: ['U'],
+    },
+  ],
+});
+
+const PROGENITOR_MIMIC = makeCard({
+  name: 'Progenitor Mimic',
+  manaCost: '{4}{G}{U}',
+  cmc: 6,
+  typeLine: 'Creature — Shapeshifter',
+  oracleText:
+    'You may have Progenitor Mimic enter as a copy of any creature on the battlefield, except it has "At the beginning of your upkeep, if this creature isn\'t a token, create a token that\'s a copy of this creature."',
+  power: '0',
+  toughness: '0',
+  colors: ['G', 'U'],
+  colorIdentity: ['G', 'U'],
+});
+
+const MIRROR_IMAGE = makeCard({
+  name: 'Mirror Image',
+  manaCost: '{2}{U}',
+  cmc: 3,
+  typeLine: 'Creature — Shapeshifter',
+  oracleText: 'You may have Mirror Image enter as a copy of any creature you control.',
+  power: '0',
+  toughness: '0',
+  colors: ['U'],
+  colorIdentity: ['U'],
+});
+
+const VESUVAN_DOPPELGANGER = makeCard({
+  name: 'Vesuvan Doppelganger',
+  manaCost: '{3}{U}{U}',
+  cmc: 5,
+  typeLine: 'Creature — Shapeshifter',
+  oracleText:
+    'You may have Vesuvan Doppelganger enter as a copy of any creature on the battlefield, except it doesn\'t copy that creature\'s color and it has "At the beginning of your upkeep, you may have this creature become a copy of target creature, except it doesn\'t copy that creature\'s color and it has this ability."',
+  power: '0',
+  toughness: '0',
+  colors: ['U'],
+  colorIdentity: ['U'],
+});
+
+const RANGER_CLASS = makeCard({
+  name: 'Ranger Class',
+  manaCost: '{1}{G}',
+  cmc: 2,
+  typeLine: 'Enchantment — Class',
+  oracleText:
+    '(Gain the next level as a sorcery to add its ability.)\nWhen Ranger Class enters, create a 2/2 green Wolf creature token.\n{1}{G}: Level 2\nWhenever you attack, put a +1/+1 counter on target attacking creature.\n{3}{G}: Level 3\nYou may look at the top card of your library any time.\nYou may cast creature spells from the top of your library.',
+  colors: ['G'],
+  colorIdentity: ['G'],
+});
+
+const ANCIENT_SILVER_DRAGON = makeCard({
+  name: 'Ancient Silver Dragon',
+  manaCost: '{6}{U}{U}',
+  cmc: 8,
+  typeLine: 'Creature — Elder Dragon',
+  oracleText:
+    'Flying\nWhenever Ancient Silver Dragon deals combat damage to a player, roll a d20. Draw cards equal to the result. You have no maximum hand size for the rest of the game.',
+  power: '8',
+  toughness: '8',
+  colors: ['U'],
+  colorIdentity: ['U'],
+  keywords: ['Flying'],
+});
+
+const BRAMBLE_SOVEREIGN = makeCard({
+  name: 'Bramble Sovereign',
+  manaCost: '{2}{G}{G}',
+  cmc: 4,
+  typeLine: 'Creature — Dryad',
+  oracleText:
+    "Whenever another nontoken creature enters, you may pay {1}{G}. If you do, that creature's controller creates a token that's a copy of that creature.",
+  power: '4',
+  toughness: '4',
+  colors: ['G'],
+  colorIdentity: ['G'],
+});
+
+const UTOPIA_SPRAWL = makeCard({
+  name: 'Utopia Sprawl',
+  manaCost: '{G}',
+  cmc: 1,
+  typeLine: 'Enchantment — Aura',
+  oracleText:
+    'Enchant Forest\nAs Utopia Sprawl enters, choose a color.\nWhenever enchanted Forest is tapped for mana, its controller adds an additional one mana of the chosen color.',
+  colors: ['G'],
+  colorIdentity: ['G'],
+});
+
+const SWORDS_TO_PLOWSHARES = makeCard({
+  name: 'Swords to Plowshares',
+  manaCost: '{W}',
+  cmc: 1,
+  typeLine: 'Instant',
+  oracleText: 'Exile target creature. Its controller gains life equal to its power.',
+  colors: ['W'],
+  colorIdentity: ['W'],
+});
+
+const UNSUMMON = makeCard({
+  name: 'Unsummon',
+  manaCost: '{U}',
+  cmc: 1,
+  typeLine: 'Instant',
+  oracleText: "Return target creature to its owner's hand.",
+  colors: ['U'],
+  colorIdentity: ['U'],
+});
+
+const CHANGELING_OUTCAST = makeCard({
+  name: 'Changeling Outcast',
+  manaCost: '{B}',
+  cmc: 1,
+  typeLine: 'Creature — Shapeshifter',
+  oracleText: "Changeling\nChangeling Outcast can't block and can't be blocked.",
+  power: '1',
+  toughness: '1',
+  colors: ['B'],
+  colorIdentity: ['B'],
+  keywords: ['Changeling'],
+});
+
+const JACE_PW = makeCard({
+  name: 'Jace Beleren',
+  manaCost: '{1}{U}{U}',
+  cmc: 3,
+  typeLine: 'Legendary Planeswalker — Jace',
+  oracleText: '+2: Each player draws a card.\n-1: Target player draws a card.',
+  loyalty: '3',
+  colors: ['U'],
+  colorIdentity: ['U'],
+});
+
+const GLACIAL_CHASM = makeCard({
+  name: 'Glacial Chasm',
+  manaCost: '',
+  cmc: 0,
+  typeLine: 'Land',
+  oracleText:
+    "Cumulative upkeep—Pay 2 life.\nWhen Glacial Chasm enters, sacrifice a land.\nCreatures you control can't attack.\nPrevent all damage that would be dealt to you.",
+  colors: [],
+  colorIdentity: [],
+});
+
+const ANCIENT_TOMB = makeCard({
+  name: 'Ancient Tomb',
+  manaCost: '',
+  cmc: 0,
+  typeLine: 'Land',
+  oracleText: '{T}: Add {C}{C}. Ancient Tomb deals 2 damage to you.',
+  colors: [],
+  colorIdentity: [],
+});
+
+const SWIFTFOOT_BOOTS = makeCard({
+  name: 'Swiftfoot Boots',
+  manaCost: '{2}',
+  cmc: 2,
+  typeLine: 'Artifact — Equipment',
+  oracleText: 'Equipped creature has hexproof and haste.\nEquip {1}',
+  colors: [],
+  colorIdentity: [],
+});
+
+const DEATHTOUCH_PINGER = makeCard({
+  name: 'Cunning Sparkmage',
+  manaCost: '{2}{R}',
+  cmc: 3,
+  typeLine: 'Creature — Human Shaman',
+  oracleText: 'Deathtouch\n{T}: Cunning Sparkmage deals 1 damage to any target.',
+  power: '0',
+  toughness: '1',
+  colors: ['R'],
+  colorIdentity: ['R'],
+  keywords: ['Deathtouch'],
+});
+
+const VEDALKEN_ORRERY = makeCard({
+  name: 'Vedalken Orrery',
+  manaCost: '{4}',
+  cmc: 4,
+  typeLine: 'Artifact',
+  oracleText: 'You may cast spells as though they had flash.',
+  colors: [],
+  colorIdentity: [],
+});
+
+describe('Round 2 Adversarial Regressions — Part A (Items 1–10: Radagast & Deck 1)', () => {
+  it('[Items 1 & 2] hasFlash rejects "as though it had flash" on Radagast/Vedalken Orrery; MANUAL_PASS_TURN resets castSpellIdsThisTurn & creaturesDiedThisTurn without mutating prior snapshot', () => {
+    expect(hasFlash(RADAGAST)).toBe(false);
+    expect(hasFlash(VEDALKEN_ORRERY)).toBe(false);
+    expect(hasFlash(BRAZEN_BORROWER)).toBe(true);
+
+    const state = setupGame(RADAGAST, [BIG_BEAST, SMALL_ELF, VEDALKEN_ORRERY]);
+    const radCmdId = state.zones.command['p1'][0];
+    const orreryId = putInHand(state, 'p1', 'Vedalken Orrery');
+    for (let i = 0; i < 4; i++) {
+      const f = findCardId(state, 'p1', 'Forest', state.zones.battlefield);
+      moveCardToZone(state, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+
+    // Move to opponent's turn -> Radagast itself in Command Zone CANNOT be cast at instant speed!
+    let oppTurn = advanceToStep(state, 'precombat_main', 2);
+    oppTurn = mustApply(oppTurn, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    expect(canCastSpellAtInstantSpeed(oppTurn, 'p1', oppTurn.cards[radCmdId])).toBe(false);
+    expect(canCastSpellAtInstantSpeed(oppTurn, 'p1', oppTurn.cards[orreryId])).toBe(false);
+    expect(getLegalActions(oppTurn, 'p1').castableSpellIds).not.toContain(radCmdId);
+    expect(applyAction(oppTurn, { type: 'CAST_SPELL', playerId: 'p1', instanceId: radCmdId }).ok).toBe(false);
+
+    // Item 2: deepCloneState immutability + MANUAL_PASS_TURN reset
+    const s1 = setupGame(RADAGAST, [BIG_BEAST, SMALL_ELF]);
+    putOnBF(s1, 'p1', 'Radagast of Rhosgobel');
+    for (let i = 0; i < 4; i++) {
+      const f = findCardId(s1, 'p1', 'Forest', s1.zones.battlefield);
+      moveCardToZone(s1, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const elfId = putInHand(s1, 'p1', 'Woodland Mystic');
+    const beastId = putInHand(s1, 'p1', 'Rumbling Baloth');
+    const bearId = putOnBF(s1, 'p1', 'Grizzly Bears');
+
+    const beforeCastSnapshot = s1.players[0].castSpellIdsThisTurn?.slice() ?? [];
+    let afterCast = mustApply(s1, { type: 'CAST_SPELL', playerId: 'p1', instanceId: elfId });
+    afterCast = resolveAllStack(afterCast);
+    // Original state `s1` MUST NOT have been mutated by deepCloneState sharing!
+    expect(s1.players[0].castSpellIdsThisTurn?.length ?? 0).toBe(beforeCastSnapshot.length);
+    expect(afterCast.players[0].castSpellIdsThisTurn?.length).toBe(1);
+    expect(effectiveReduction(afterCast, 'p1', beastId)).toBe(0);
+
+    // Kill Grizzly Bears so creaturesDiedThisTurn > 0, then MANUAL_PASS_TURN -> both reset!
+    afterCast.cards[bearId].damageMarked = 2;
+    runStateBasedActions(afterCast, []);
+    expect(afterCast.turnStats?.creaturesDiedThisTurn ?? 0).toBeGreaterThanOrEqual(1);
+
+    const afterManualPass = mustApply(afterCast, { type: 'MANUAL_PASS_TURN', playerId: 'p1' });
+    expect(afterManualPass.players[0].castSpellIdsThisTurn).toEqual([]);
+    expect(afterManualPass.turnStats?.creaturesDiedThisTurn ?? 0).toBe(0);
+    expect(afterManualPass.creaturesDiedThisTurn ?? 0).toBe(0);
+    expect(effectiveReduction(afterManualPass, 'p1', beastId)).toBe(2);
+  });
+
+  it('[Items 3 & 4] Acolyte of Bahamut requires owned commander creature with abilities; Dancing from Dark to Dawn triggers ONLY on opponent turn & includes X-spell MV', () => {
+    // Item 3: Acolyte of Bahamut without commander creature -> 0 discount!
+    const state = setupGame(RADAGAST, [ACOLYTE_OF_BAHAMUT, RED_DRAGON, LIGNIFY]);
+    putOnBF(state, 'p1', 'Acolyte of Bahamut');
+    const dragonId = putInHand(state, 'p1', 'Shivan Dragon');
+    expect(effectiveReduction(state, 'p1', dragonId)).toBe(0);
+
+    // Put Radagast (owned commander creature) on BF -> Acolyte grants -2 (plus Radagast -2 = -4 total!)
+    const radId = putOnBF(state, 'p1', 'Radagast of Rhosgobel');
+    expect(effectiveReduction(state, 'p1', dragonId)).toBe(4);
+
+    // Lignify on commander removes abilities -> BOTH Radagast & Acolyte granted ability removed -> 0!
+    const ligId = putOnBF(state, 'p1', 'Lignify');
+    state.cards[ligId].attachedTo = radId;
+    expect(effectiveReduction(state, 'p1', dragonId)).toBe(0);
+
+    // Item 4: Dancing from Dark to Dawn triggers ONLY on opponent's turn (any spell) + counts X in MV!
+    const dState = setupGame(RADAGAST, [DANCING_DARK_DAWN, NEVERWINTER_HYDRA, WRAP_IN_VIGOR, ALCHEMISTS_REFUGE]);
+    putOnBF(dState, 'p1', 'Dancing from Dark to Dawn');
+    const bearId = putOnBF(dState, 'p1', 'Grizzly Bears');
+    for (let i = 0; i < 8; i++) {
+      const f = findCardId(dState, 'p1', 'Forest', dState.zones.battlefield);
+      moveCardToZone(dState, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const wrapId = putInHand(dState, 'p1', 'Wrap in Vigor'); // MV 2 Instant
+    const hydraId = putInHand(dState, 'p1', 'Neverwinter Hydra'); // {X}{X}{G}{G}, base MV 2
+
+    // Cast Wrap in Vigor on OWN turn -> MUST NOT trigger Dancing from Dark to Dawn!
+    let next = mustApply(dState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: wrapId });
+    next = resolveAllStack(next);
+    expect(next.cards[bearId].counters['+1/+1'] ?? 0).toBe(0);
+
+    // Move to opponent's turn (Turn 2) & cast Neverwinter Hydra with X=2 via Radagast Flash -> MV = 2 + 2*2 = 6!
+    putOnBF(next, 'p1', 'Radagast of Rhosgobel');
+    next = advanceToStep(next, 'precombat_main', 2);
+    for (const id of next.zones.battlefield) {
+      if (next.cards[id].controllerId === 'p1') next.cards[id].tapped = false;
+    }
+    next = mustApply(next, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    next = mustApply(next, { type: 'CAST_SPELL', playerId: 'p1', instanceId: hydraId, xValue: 2 });
+    next = resolveAllStack(next);
+    expect(next.cards[bearId].counters['+1/+1']).toBe(6);
+  });
+
+  it('[Items 5 & 6] Kogla only destroys defending player art/ench & honors explicit Human target; Tail Swipe buffs & fights same creature; dead Apex Altisaur fizzles fight', () => {
+    // Item 5: Kogla attacking p2 with p1 Sol Ring (and p2 having NO art/ench) does NOT destroy own Sol Ring!
+    const state = setupGame(RADAGAST, [KOGLA, CARDS.solRing, HUMAN_A, HUMAN_B], [CARDS.solRing]);
+    const koglaId = putOnBF(state, 'p1', 'Kogla, the Titan Ape');
+    const ownSolId = putOnBF(state, 'p1', 'Sol Ring');
+    const hA = putOnBF(state, 'p1', 'Saffi Eriksdotter');
+    const hB = putOnBF(state, 'p1', 'Eternal Witness');
+    for (let i = 0; i < 4; i++) {
+      const f = findCardId(state, 'p1', 'Forest', state.zones.battlefield);
+      moveCardToZone(state, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+
+    let next = advanceToStep(state, 'declare_attackers', 1);
+    next = mustApply(next, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: koglaId, defendingPlayerId: 'p2' }],
+    });
+    next = resolveAllStack(next);
+    expect(next.cards[ownSolId].zone).toBe('battlefield');
+
+    // Now put Sol Ring on p2 & attack on Turn 3 -> p2's Sol Ring IS destroyed while p1's survives!
+    const oppSolId = putOnBF(next, 'p2', 'Sol Ring');
+    next = advanceToStep(next, 'declare_attackers', 3);
+    next = mustApply(next, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: koglaId, defendingPlayerId: 'p2' }],
+    });
+    next = resolveAllStack(next);
+    expect(next.cards[oppSolId].zone).toBe('graveyard');
+    expect(next.cards[ownSolId].zone).toBe('battlefield');
+
+    // Kogla {1}{G} explicit target Human B bounces Human B specifically and leaves Human A on BF!
+    const koglaActId = compileCard(KOGLA).effects.find((e) => e.timing === 'activated')!.id;
+    next = mustApply(next, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: koglaId,
+      effectId: koglaActId,
+      targets: [{ type: 'card', instanceId: hB }],
+    });
+    next = resolveAllStack(next);
+    expect(next.cards[hB].zone).toBe('hand');
+    expect(next.cards[hA].zone).toBe('battlefield');
+    expect(getEffectiveKeywords(next, koglaId)).toContain('Indestructible');
+
+    // Item 6a: Tail Swipe buffs AND fights the SAME creature (4/4 -> 5/5 Baloth kills 5/5 Dragon, 1/1 Elf untouched!)
+    const fState = setupGame(RADAGAST, [TAIL_SWIPE, SMALL_ELF, BIG_BEAST], [RED_DRAGON]);
+    const elfId = putOnBF(fState, 'p1', 'Woodland Mystic'); // 1/1
+    const balothId = putOnBF(fState, 'p1', 'Rumbling Baloth'); // 4/4
+    const oppDragonId = putOnBF(fState, 'p2', 'Shivan Dragon'); // 5/5
+    putOnBF(fState, 'p1', 'Forest');
+    const swipeId = putInHand(fState, 'p1', 'Tail Swipe');
+    let fNext = mustApply(fState, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: swipeId,
+      targets: [{ type: 'card', instanceId: oppDragonId }],
+    });
+    fNext = resolveAllStack(fNext);
+    expect(fNext.cards[elfId].zone).toBe('battlefield');
+    expect(fNext.cards[elfId].damageMarked).toBe(0);
+    expect(fNext.cards[oppDragonId].zone).toBe('graveyard'); // 5/5 Baloth traded with 5/5 Dragon!
+    expect(fNext.cards[balothId].zone).toBe('graveyard');
+
+    // Item 6b: Dead Apex Altisaur fight trigger fizzles cleanly (CR 701.12b) — never forces Grizzly Bears to fight!
+    const aState = setupGame(RADAGAST, [APEX_ALTISAUR], [CARDS.serraAngel]);
+    const bearId = putOnBF(aState, 'p1', 'Grizzly Bears');
+    const oppAngel = putOnBF(aState, 'p2', 'Serra Angel');
+    for (let i = 0; i < 9; i++) {
+      const f = findCardId(aState, 'p1', 'Forest', aState.zones.battlefield);
+      moveCardToZone(aState, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const dinoId = putInHand(aState, 'p1', 'Apex Altisaur');
+    let aNext = mustApply(aState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: dinoId });
+    // Resolve Apex Altisaur spell so its ETB fight trigger is on the stack!
+    aNext = mustApply(aNext, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    aNext = mustApply(aNext, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    expect(aNext.stack.length).toBe(1);
+    // Remove Apex Altisaur before its ETB fight resolves!
+    moveCardToZone(aNext, dinoId, 'graveyard');
+    aNext = resolveAllStack(aNext);
+    expect(aNext.cards[bearId].zone).toBe('battlefield');
+    expect(aNext.cards[bearId].damageMarked).toBe(0);
+    expect(aNext.cards[oppAngel].zone).toBe('battlefield');
+    expect(aNext.cards[oppAngel].damageMarked).toBe(0);
+  });
+
+  it('[Items 7, 8, 9 & 10] Stuffy Doll/Apex Altisaur noncombat hooks & Layer 6 strip; Beorn Bear Layer 4 + timestamp; Elder Gargaroth block isolation; Kodama tag cleanup, Beanstalk X-MV, Selvala {G}', () => {
+    // Item 7: Lightning Bolt triggers Stuffy Doll & Apex Altisaur, and Lignify strips BOTH!
+    const sState = setupGame(RADAGAST, [STUFFY_DOLL, APEX_ALTISAUR, LIGNIFY], [LIGHTNING_BOLT, LIGHTNING_BOLT, CARDS.serraAngel]);
+    const dollId = putOnBF(sState, 'p1', 'Stuffy Doll');
+    setInternalTag(sState.cards[dollId], 'chosen_player', 'p2');
+    const dinoId = putOnBF(sState, 'p1', 'Apex Altisaur');
+    const oppAngel = putOnBF(sState, 'p2', 'Serra Angel');
+    const m1 = putOnBF(sState, 'p2', 'Mountain');
+    const m2 = putOnBF(sState, 'p2', 'Mountain', { exclude: [m1] });
+    const bolt1 = putInHand(sState, 'p2', 'Lightning Bolt');
+    const bolt2 = putInHand(sState, 'p2', 'Lightning Bolt', [bolt1]);
+    const p2Life0 = sState.players[1].life;
+
+    let next = mustApply(sState, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    next = mustApply(next, {
+      type: 'CAST_SPELL',
+      playerId: 'p2',
+      instanceId: bolt1,
+      targets: [{ type: 'card', instanceId: dollId }],
+    });
+    next = resolveAllStack(next);
+    expect(next.players[1].life).toBe(p2Life0 - 3);
+
+    // Bolt Apex Altisaur -> Enrage fights & kills Serra Angel!
+    next = mustApply(next, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    next = mustApply(next, {
+      type: 'CAST_SPELL',
+      playerId: 'p2',
+      instanceId: bolt2,
+      targets: [{ type: 'card', instanceId: dinoId }],
+    });
+    next = resolveAllStack(next);
+    expect(next.cards[oppAngel].zone).toBe('graveyard');
+
+    // Attach Lignify to Stuffy Doll -> Lightning Bolt deals 0 reflected damage to p2!
+    const ligId = putOnBF(next, 'p1', 'Lignify');
+    next.cards[ligId].attachedTo = dollId;
+    moveCardToZone(next, bolt1, 'hand', { toOwnerId: 'p2' });
+    next.cards[m1].tapped = false;
+    const p2LifeBeforeLig = next.players[1].life;
+    next = mustApply(next, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    next = mustApply(next, {
+      type: 'CAST_SPELL',
+      playerId: 'p2',
+      instanceId: bolt1,
+      targets: [{ type: 'card', instanceId: dollId }],
+    });
+    next = resolveAllStack(next);
+    expect(next.players[1].life).toBe(p2LifeBeforeLig);
+    void m2;
+
+    // Item 8: Beorn Layer 4 Bear subtype grants +2/+2 to non-Bear (preferring non-Bear over Beorn) & respects Kenrith timestamp!
+    const bState = setupGame(RADAGAST, [BEORN_THE_FIERCE, BIG_BEAST, KENRITHS_TRANSFORMATION]);
+    const beornId = putOnBF(bState, 'p1', 'Beorn the Fierce');
+    const balothId = putOnBF(bState, 'p1', 'Rumbling Baloth'); // 4/4 Beast
+    const bearId = putOnBF(bState, 'p1', 'Grizzly Bears'); // 2/2 Bear -> 4/4 with Beorn
+    expect(getEffectivePowerToughness(bState, bearId)?.power).toBe(4);
+    expect(getEffectivePowerToughness(bState, balothId)?.power).toBe(4);
+
+    // Kenrith's Transformation turns Grizzly Bears into 3/3 Elk -> loses Beorn's +2/+2 Bear buff!
+    const ktId = putOnBF(bState, 'p1', "Kenrith's Transformation");
+    bState.cards[ktId].attachedTo = bearId;
+    expect(getEffectivePowerToughness(bState, bearId)?.power).toBe(3);
+
+    // Beginning of Combat -> Beorn prefers non-Bear (Baloth or Elk), gives trample counter + Bear subtype -> gets +2/+2!
+    let bNext = advanceToStep(bState, 'beginning_of_combat', 1);
+    bNext = resolveAllStack(bNext);
+    // Beorn itself MUST NOT have been chosen when non-Bears exist!
+    expect(bNext.cards[beornId].counters['trample'] ?? 0).toBe(0);
+    const chosenBearTarget = (bNext.cards[balothId].counters['trample'] ?? 0) > 0 ? balothId : bearId;
+    expect(bNext.cards[chosenBearTarget].counters['trample']).toBe(1);
+    const expectedPow = chosenBearTarget === balothId ? 6 : 5; // 4+2=6 for Baloth, 3+2=5 for Kenrith Elk!
+    expect(getEffectivePowerToughness(bNext, chosenBearTarget)?.power).toBe(expectedPow);
+
+    // Item 9: Elder Gargaroth blocking does NOT trigger Beastmaster Ascension, and Lignify strips block trigger!
+    const gState = setupGame(RADAGAST, [BIG_BEAST], [ELDER_GARGAROTH, BEASTMASTER_ASCENSION, LIGNIFY]);
+    const atkBaloth = putOnBF(gState, 'p1', 'Rumbling Baloth');
+    const oppGarg = putOnBF(gState, 'p2', 'Elder Gargaroth');
+    const oppBma = putOnBF(gState, 'p2', 'Beastmaster Ascension');
+    let gNext = advanceToStep(gState, 'declare_attackers', 1);
+    gNext = mustApply(gNext, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: atkBaloth, defendingPlayerId: 'p2' }],
+    });
+    gNext = advanceToStep(gNext, 'declare_blockers', 1);
+    gNext = mustApply(gNext, {
+      type: 'DECLARE_BLOCKERS',
+      playerId: 'p2',
+      blockers: [{ blockerId: oppGarg, blockingAttackerId: atkBaloth }],
+    });
+    expect(gNext.stack.length).toBe(1);
+    expect(gNext.stack[0].cardName).toBe('Elder Gargaroth');
+    gNext = resolveAllStack(gNext);
+    expect(gNext.cards[oppBma].counters['quest'] ?? 0).toBe(0); // Beastmaster Ascension NEVER triggered!
+
+    // Lignified Elder Gargaroth blocking enqueues ZERO triggers!
+    const gState2 = setupGame(RADAGAST, [BIG_BEAST], [ELDER_GARGAROTH, LIGNIFY]);
+    const atkBaloth2 = putOnBF(gState2, 'p1', 'Rumbling Baloth');
+    const oppGarg2 = putOnBF(gState2, 'p2', 'Elder Gargaroth');
+    const oppLig2 = putOnBF(gState2, 'p2', 'Lignify');
+    gState2.cards[oppLig2].attachedTo = oppGarg2;
+    let gNext2 = advanceToStep(gState2, 'declare_attackers', 1);
+    gNext2 = mustApply(gNext2, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: atkBaloth2, defendingPlayerId: 'p2' }],
+    });
+    gNext2 = advanceToStep(gNext2, 'declare_blockers', 1);
+    gNext2 = mustApply(gNext2, {
+      type: 'DECLARE_BLOCKERS',
+      playerId: 'p2',
+      blockers: [{ blockerId: oppGarg2, blockingAttackerId: atkBaloth2 }],
+    });
+    expect(gNext2.stack.length).toBe(0);
+
+    // Item 10: Kodama tag cleanup + Up the Beanstalk X-spell MV + Selvala requires {G} (NOT {C})!
+    const kState = setupGame(RADAGAST, [KODAMA_EAST_TREE, UP_THE_BEANSTALK, NEVERWINTER_HYDRA, SELVALA, CARDS.solRing, BIG_BEAST]);
+    const bearK = putOnBF(kState, 'p1', 'Grizzly Bears');
+    setInternalTag(kState.cards[bearK], 'kodama_placed', '1');
+    moveCardToZone(kState, bearK, 'hand', { toOwnerId: 'p1' });
+    expect(getInternalTagValue(kState.cards[bearK], 'kodama_placed')).toBeNull();
+
+    // Selvala with ONLY Sol Ring ({C}{C}) -> CANNOT tap Selvala!
+    const selId = putOnBF(kState, 'p1', 'Selvala, Heart of the Wilds');
+    putOnBF(kState, 'p1', 'Rumbling Baloth');
+    putOnBF(kState, 'p1', 'Sol Ring');
+    const selInfo = getManaSourceInfo(kState, kState.cards[selId], 'p1');
+    expect(selInfo?.requiresColoredInput).toEqual(['G']);
+    expect(selInfo?.requiresGenericInput ?? 0).toBe(0);
+    expect(applyAction(kState, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: selId, color: 'G' }).ok).toBe(false);
+
+    // Add Forest ({G}) -> Selvala CAN tap using {G} and produces 4 {G}!
+    putOnBF(kState, 'p1', 'Forest');
+    const afterSel = mustApply(kState, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: selId, color: 'G' });
+    expect(afterSel.players[0].manaPool.G).toBe(4);
+
+    // Up the Beanstalk + Neverwinter Hydra with X=2 (MV 6 >= 5) puts Beanstalk trigger on stack and draws 1 card!
+    putOnBF(kState, 'p1', 'Up the Beanstalk');
+    for (let i = 0; i < 6; i++) {
+      const f = findCardId(kState, 'p1', 'Forest', kState.zones.battlefield);
+      moveCardToZone(kState, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const hydraB = putInHand(kState, 'p1', 'Neverwinter Hydra');
+    const handB = kState.zones.hands['p1'].length;
+    let bRes = mustApply(kState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: hydraB, xValue: 2 });
+    // Up the Beanstalk trigger is on top of stack ABOVE Neverwinter Hydra!
+    expect(bRes.stack.some((s) => s.cardName === 'Up the Beanstalk')).toBe(true);
+    // Resolve ONLY the Up the Beanstalk trigger (before Hydra enters & triggers Selvala!)
+    bRes = mustApply(bRes, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    bRes = mustApply(bRes, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    expect(bRes.zones.hands['p1'].length).toBe(handB); // -1 cast +1 Beanstalk draw!
+  });
+});
+
+describe('Round 2 Adversarial Regressions — Part B (Items 11–18: Volo & Chatterfang)', () => {
+  it('[Items 11, 12 & 13] Scurry Oak never loops on other creatures or -1/-1; Camellia ignores Squirrel tokens & triggers on Food tokens; Three Tree City tribal mana', () => {
+    // Item 11: Scurry Oak + Honored Dreyleader -> NO infinite loop, ignores -1/-1 counters!
+    const state = setupGame(CHATTERFANG, [SCURRY_OAK, HONORED_DREYLEADER, CAMELLIA, THREE_TREE_CITY]);
+    const oakId = putOnBF(state, 'p1', 'Scurry Oak');
+    const dreyId = putOnBF(state, 'p1', 'Honored Dreyleader');
+
+    // Counter on Honored Dreyleader -> 0 Squirrels from Scurry Oak!
+    let next = mustApply(state, {
+      type: 'MANUAL_ADD_COUNTER',
+      playerId: 'p1',
+      instanceId: dreyId,
+      counterType: '+1/+1',
+      delta: 1,
+    });
+    fireTriggers(next, 'counters_put', { sourceInstanceId: dreyId, actorPlayerId: 'p1', counterType: '+1/+1' }, []);
+    next = resolveAllStack(next);
+    expect(next.zones.battlefield.filter((id) => next.cards[id].card.name === 'Squirrel').length).toBe(0);
+
+    // -1/-1 counter on Scurry Oak -> 0 Squirrels!
+    fireTriggers(next, 'counters_put', { sourceInstanceId: oakId, actorPlayerId: 'p1', counterType: '-1/-1' }, []);
+    next = resolveAllStack(next);
+    expect(next.zones.battlefield.filter((id) => next.cards[id].card.name === 'Squirrel').length).toBe(0);
+
+    // +1/+1 counter on Scurry Oak -> creates exactly 1 Squirrel (Honored Dreyleader triggers without looping Scurry Oak!)
+    next.cards[oakId].counters['+1/+1'] = (next.cards[oakId].counters['+1/+1'] ?? 0) + 1;
+    fireTriggers(next, 'counters_put', { sourceInstanceId: oakId, actorPlayerId: 'p1', counterType: '+1/+1' }, []);
+    next = resolveAllStack(next);
+    expect(next.zones.battlefield.filter((id) => next.cards[id].card.name === 'Squirrel').length).toBe(1);
+    expect(next.cards[dreyId].counters['+1/+1']).toBe(2);
+
+    // Item 12: Camellia ignores sacrificed Squirrel token, triggers on sacrificed Food token!
+    putOnBF(next, 'p1', 'Camellia, the Seedmiser');
+    const sqId = next.zones.battlefield.find((id) => next.cards[id].card.name === 'Squirrel')!;
+    moveCardToZone(next, sqId, 'graveyard', { events: [] });
+    fireTriggers(next, 'sacrifice', { sourceInstanceId: sqId, actorPlayerId: 'p1' }, []);
+    next = resolveAllStack(next);
+    expect(next.zones.battlefield.filter((id) => next.cards[id].card.name === 'Squirrel').length).toBe(0);
+
+    // Create & sacrifice a Food token -> Camellia creates 1 Squirrel token!
+    next = mustApply(next, {
+      type: 'MANUAL_CREATE_TOKEN',
+      playerId: 'p1',
+      name: 'Food',
+      typeLine: 'Token Artifact — Food',
+      power: 0,
+      toughness: 0,
+      colors: [],
+      count: 1,
+    });
+    const foodId = next.zones.battlefield.find((id) => next.cards[id].card.name === 'Food')!;
+    moveCardToZone(next, foodId, 'graveyard', { events: [] });
+    fireTriggers(next, 'sacrifice', { sourceInstanceId: foodId, actorPlayerId: 'p1' }, []);
+    next = resolveAllStack(next);
+    expect(next.zones.battlefield.filter((id) => next.cards[id].card.name === 'Squirrel').length).toBe(1);
+
+    // Item 13: Three Tree City {2}, {T} produces 5 {G} with 5 Squirrels (and falls back to {C} with 0)!
+    const ttcState = setupGame(CHATTERFANG, [THREE_TREE_CITY]);
+    const ttcHandId = putInHand(ttcState, 'p1', 'Three Tree City');
+    // Create 5 Squirrel tokens BEFORE playing Three Tree City so ETB chooses 'squirrel'!
+    let tNext = mustApply(ttcState, {
+      type: 'MANUAL_CREATE_TOKEN',
+      playerId: 'p1',
+      name: 'Squirrel',
+      typeLine: 'Token Creature — Squirrel',
+      power: 1,
+      toughness: 1,
+      colors: ['G'],
+      count: 5,
+    });
+    const f1 = putOnBF(tNext, 'p1', 'Forest');
+    putOnBF(tNext, 'p1', 'Forest', { exclude: [f1] });
+    tNext = mustApply(tNext, { type: 'PLAY_LAND', playerId: 'p1', instanceId: ttcHandId });
+    expect(getInternalTagValue(tNext.cards[ttcHandId], 'chosen_type')?.toLowerCase()).toBe('squirrel');
+    const ttcInfo = getManaSourceInfo(tNext, tNext.cards[ttcHandId], 'p1');
+    expect(ttcInfo?.requiresGenericInput).toBe(2);
+    expect(ttcInfo?.amount).toBe(5);
+    expect(ttcInfo?.anyColor).toBe(true);
+    tNext = mustApply(tNext, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: ttcHandId, color: 'G' });
+    expect(tNext.players[0].manaPool.G).toBe(5);
+
+    // With 0 matching Squirrels, Three Tree City falls back to {T}: Add {C} (amount 1)!
+    const ttcEmpty = setupGame(CHATTERFANG, [THREE_TREE_CITY]);
+    const ttcEmptyId = putOnBF(ttcEmpty, 'p1', 'Three Tree City');
+    setInternalTag(ttcEmpty.cards[ttcEmptyId], 'chosen_type', 'squirrel');
+    const emptyInfo = getManaSourceInfo(ttcEmpty, ttcEmpty.cards[ttcEmptyId], 'p1');
+    expect(emptyInfo?.amount).toBe(1);
+    expect(emptyInfo?.colors).toEqual(['C']);
+  });
+
+  it('[Items 14 & 15] Mirrorhall Mimic // Ghastly Mimicry both faces, Progenitor Mimic upkeep copy, Phyrexian Metamorph copying Sol Ring, Clone-of-Clone, Legend Rule, Spark Double face-down, Vesuvan Doppelganger keyword clear', () => {
+    const state = setupGame(VOLO_GUIDE, [
+      MIRRORHALL_MIMIC,
+      PROGENITOR_MIMIC,
+      PHYREXIAN_METAMORPH,
+      SPARK_DOUBLE,
+      MIRROR_IMAGE,
+      VESUVAN_DOPPELGANGER,
+      BIG_BEAST,
+      CARDS.solRing,
+    ]);
+    for (let i = 0; i < 6; i++) {
+      const isl = findCardId(state, 'p1', 'Island', state.zones.battlefield);
+      moveCardToZone(state, isl, 'battlefield', { toOwnerId: 'p1' });
+    }
+    for (let i = 0; i < 6; i++) {
+      const f = findCardId(state, 'p1', 'Forest', state.zones.battlefield);
+      moveCardToZone(state, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+
+    // Item 14a: Front face Mirrorhall Mimic is a Creature (NOT Aura) and survives SBA copying 4/4 Baloth!
+    const balothId = putOnBF(state, 'p1', 'Rumbling Baloth');
+    const mhId = putInHand(state, 'p1', 'Mirrorhall Mimic // Ghastly Mimicry');
+    expect(isActiveAura(state.cards[mhId])).toBe(false);
+    let next = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: mhId });
+    next = resolveAllStack(next);
+    expect(next.cards[mhId].zone).toBe('battlefield');
+    expect(getEffectivePowerToughness(next, mhId)?.power).toBe(4);
+    expect(evaluateContinuousEffects(next)[mhId].subtypes).toContain('Spirit');
+
+    // Item 14b: Back face Ghastly Mimicry (activeFaceIndex=1) attached to Baloth is Aura (NOT 0/0 creature!) & survives SBA!
+    next.cards[mhId].activeFaceIndex = 1;
+    delete next.cards[mhId].counters['__sakashima_clone_active'];
+    next.cards[mhId].attachedTo = balothId;
+    expect(isActiveAura(next.cards[mhId])).toBe(true);
+    expect(isActiveCreature(next.cards[mhId], next.turnNumber)).toBe(false);
+    runStateBasedActions(next, []);
+    expect(next.cards[mhId].zone).toBe('battlefield');
+
+    // Item 15a: Progenitor Mimic copies 4/4 Baloth -> next upkeep creates surviving 4/4 token copy!
+    const pmId = putInHand(next, 'p1', 'Progenitor Mimic');
+    for (const id of next.zones.battlefield) {
+      if (next.cards[id].controllerId === 'p1') next.cards[id].tapped = false;
+    }
+    next = mustApply(next, { type: 'CAST_SPELL', playerId: 'p1', instanceId: pmId });
+    next = resolveAllStack(next);
+    expect(next.cards[pmId].zone).toBe('battlefield');
+    expect(getEffectivePowerToughness(next, pmId)?.power).toBe(4);
+    next = advanceToStep(next, 'upkeep', 3);
+    next = resolveAllStack(next);
+    const balothTokens = next.zones.battlefield
+      .map((id) => next.cards[id])
+      .filter((c) => c.controllerId === 'p1' && c.isToken && c.card.name === 'Rumbling Baloth');
+    expect(balothTokens.length).toBeGreaterThanOrEqual(1);
+    expect(getEffectivePowerToughness(next, balothTokens[0].instanceId)?.power).toBe(4);
+
+    // Item 15b: Phyrexian Metamorph copying Sol Ring (no creatures on BF) is noncreature Artifact, power=null, survives SBA!
+    const mState = setupGame(VOLO_GUIDE, [PHYREXIAN_METAMORPH, CARDS.solRing]);
+    putOnBF(mState, 'p1', 'Sol Ring');
+    for (let i = 0; i < 4; i++) {
+      const isl = findCardId(mState, 'p1', 'Island', mState.zones.battlefield);
+      moveCardToZone(mState, isl, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const metaId = putInHand(mState, 'p1', 'Phyrexian Metamorph');
+    let mNext = mustApply(mState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: metaId });
+    mNext = resolveAllStack(mNext);
+    expect(mNext.cards[metaId].zone).toBe('battlefield');
+    expect(isActiveCreature(mNext.cards[metaId], mNext.turnNumber)).toBe(false);
+    expect(evaluateContinuousEffects(mNext)[metaId].power).toBeNull();
+    expect(evaluateContinuousEffects(mNext)[metaId].isArtifact).toBe(true);
+
+    // Item 15c & 15d: Spark Double copying Legendary Volo survives Legend Rule; Mirror Image copying Legendary Volo triggers Legend Rule; Clone-of-Clone reads 3/2 (not 0/0)!
+    const lState = setupGame(VOLO_GUIDE, [SPARK_DOUBLE, MIRROR_IMAGE]);
+    const voloId = putOnBF(lState, 'p1', 'Volo, Guide to Monsters');
+    for (let i = 0; i < 6; i++) {
+      const isl = findCardId(lState, 'p1', 'Island', lState.zones.battlefield);
+      moveCardToZone(lState, isl, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const sdId = putInHand(lState, 'p1', 'Spark Double');
+    let lNext = mustApply(lState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: sdId });
+    lNext = resolveAllStack(lNext);
+    // BOTH Volo and nonlegendary Spark Double survive Legend Rule!
+    expect(lNext.cards[voloId].zone).toBe('battlefield');
+    expect(lNext.cards[sdId].zone).toBe('battlefield');
+    // Remove original Volo so ONLY Spark Double (a Clone!) is on BF -> Mirror Image cloning Spark Double reads 3/2 (NOT 0/0)!
+    moveCardToZone(lNext, voloId, 'hand', { toOwnerId: 'p1' });
+    const miId = putInHand(lNext, 'p1', 'Mirror Image');
+    for (const id of lNext.zones.battlefield) {
+      if (lNext.cards[id].controllerId === 'p1') lNext.cards[id].tapped = false;
+    }
+    lNext = mustApply(lNext, { type: 'CAST_SPELL', playerId: 'p1', instanceId: miId });
+    lNext = resolveAllStack(lNext);
+    expect(lNext.cards[miId].zone).toBe('battlefield');
+    expect(getEffectivePowerToughness(lNext, miId)?.power).toBe(3);
+
+    // Mirror Image copying Legendary Volo directly triggers Legend Rule!
+    const lState2 = setupGame(VOLO_GUIDE, [MIRROR_IMAGE]);
+    const volo2 = putOnBF(lState2, 'p1', 'Volo, Guide to Monsters');
+    for (let i = 0; i < 4; i++) {
+      const isl = findCardId(lState2, 'p1', 'Island', lState2.zones.battlefield);
+      moveCardToZone(lState2, isl, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const mi2 = putInHand(lState2, 'p1', 'Mirror Image');
+    let lNext2 = mustApply(lState2, { type: 'CAST_SPELL', playerId: 'p1', instanceId: mi2 });
+    lNext2 = resolveAllStack(lNext2);
+    const volosAlive = [volo2, mi2].filter((id) => lNext2.cards[id].zone === 'battlefield').length;
+    expect(volosAlive).toBe(1);
+
+    // Item 15e: Spark Double copying face-down 2/2 creature enters with +1/+1 counter (3/3)!
+    const fdState = setupGame(VOLO_GUIDE, [SPARK_DOUBLE]);
+    const fdBear = putOnBF(fdState, 'p1', 'Grizzly Bears');
+    fdState.cards[fdBear].faceDown = true;
+    for (let i = 0; i < 4; i++) {
+      const isl = findCardId(fdState, 'p1', 'Island', fdState.zones.battlefield);
+      moveCardToZone(fdState, isl, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const sdFd = putInHand(fdState, 'p1', 'Spark Double');
+    let fdNext = mustApply(fdState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: sdFd });
+    fdNext = resolveAllStack(fdNext);
+    expect(fdNext.cards[sdFd].counters['+1/+1']).toBe(1);
+    expect(getEffectivePowerToughness(fdNext, sdFd)?.power).toBe(3);
+
+    // Item 15f: Vesuvan Doppelganger clears stale keywords when switching from Serra Angel to Rumbling Baloth!
+    const vdState = setupGame(VOLO_GUIDE, [VESUVAN_DOPPELGANGER, BIG_BEAST], [CARDS.serraAngel]);
+    const oppAngel = putOnBF(vdState, 'p2', 'Serra Angel');
+    for (let i = 0; i < 5; i++) {
+      const isl = findCardId(vdState, 'p1', 'Island', vdState.zones.battlefield);
+      moveCardToZone(vdState, isl, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const vdId = putInHand(vdState, 'p1', 'Vesuvan Doppelganger');
+    let vdNext = mustApply(vdState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: vdId });
+    vdNext = resolveAllStack(vdNext);
+    expect(getEffectiveKeywords(vdNext, vdId)).toContain('Flying');
+    // Remove Serra Angel and place keywordless Rumbling Baloth -> next upkeep switches & clears Flying!
+    moveCardToZone(vdNext, oppAngel, 'graveyard');
+    putOnBF(vdNext, 'p1', 'Rumbling Baloth');
+    vdNext = advanceToStep(vdNext, 'upkeep', 3);
+    vdNext = resolveAllStack(vdNext);
+    expect(getEffectiveKeywords(vdNext, vdId)).not.toContain('Flying');
+  });
+
+  it('[Items 16 & 17] Ranger Class all 3 levels; Growing Rites never flips back; Ancient Silver Dragon emblem; Bramble Sovereign + Utopia Sprawl; God-Eternal Rhonas exile tuck; Chatterfang token-copy & X=0', () => {
+    // Item 16: Ranger Class Level 1 -> Level 2 -> Level 3!
+    const rState = setupGame(RADAGAST, [RANGER_CLASS, BIG_BEAST]);
+    for (let i = 0; i < 6; i++) {
+      const f = findCardId(rState, 'p1', 'Forest', rState.zones.battlefield);
+      moveCardToZone(rState, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const rcId = putInHand(rState, 'p1', 'Ranger Class');
+    const bearId = putOnBF(rState, 'p1', 'Grizzly Bears');
+    let rNext = mustApply(rState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: rcId });
+    rNext = resolveAllStack(rNext);
+    // ETB created 2/2 Wolf!
+    expect(rNext.zones.battlefield.some((id) => rNext.cards[id].card.name === 'Wolf')).toBe(true);
+    const rcEffects = compileCard(RANGER_CLASS).effects.filter((e) => e.timing === 'activated');
+    const l2Eff = rcEffects.find((e) => e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:class_level_up:2'))!;
+    const l3Eff = rcEffects.find((e) => e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:class_level_up:3'))!;
+    expect(l2Eff).toBeDefined();
+    expect(l3Eff).toBeDefined();
+    // Cannot jump straight to Level 3 at Level 1!
+    expect(applyAction(rNext, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: rcId, effectId: l3Eff.id }).ok).toBe(false);
+    // Attack at Level 1 -> NO +1/+1 counter!
+    rNext = advanceToStep(rNext, 'declare_attackers', 1);
+    rNext = mustApply(rNext, { type: 'DECLARE_ATTACKERS', playerId: 'p1', attackers: [{ attackerId: bearId, defendingPlayerId: 'p2' }] });
+    rNext = resolveAllStack(rNext);
+    expect(rNext.cards[bearId].counters['+1/+1'] ?? 0).toBe(0);
+
+    // Advance to Turn 3, level up to Level 2 -> attack DOES put +1/+1 counter!
+    rNext = advanceToStep(rNext, 'precombat_main', 3);
+    rNext = mustApply(rNext, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: rcId, effectId: l2Eff.id });
+    rNext = resolveAllStack(rNext);
+    expect(getInternalTagValue(rNext.cards[rcId], 'class_level')).toBe('2');
+    rNext = advanceToStep(rNext, 'declare_attackers', 3);
+    rNext = mustApply(rNext, { type: 'DECLARE_ATTACKERS', playerId: 'p1', attackers: [{ attackerId: bearId, defendingPlayerId: 'p2' }] });
+    rNext = resolveAllStack(rNext);
+    expect(rNext.cards[bearId].counters['+1/+1']).toBe(1);
+
+    // Postcombat main: level up to Level 3 -> can cast creature card from top of library!
+    rNext = advanceToStep(rNext, 'postcombat_main', 3);
+    for (const id of rNext.zones.battlefield) {
+      if (rNext.cards[id].controllerId === 'p1') rNext.cards[id].tapped = false;
+    }
+    rNext = mustApply(rNext, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: rcId, effectId: l3Eff.id });
+    rNext = resolveAllStack(rNext);
+    expect(getInternalTagValue(rNext.cards[rcId], 'class_level')).toBe('3');
+    const topBaloth = findCardId(rNext, 'p1', 'Rumbling Baloth');
+    moveCardToZone(rNext, topBaloth, 'library', { toOwnerId: 'p1', position: 'top' });
+    for (const id of rNext.zones.battlefield) {
+      if (rNext.cards[id].controllerId === 'p1') rNext.cards[id].tapped = false;
+    }
+    expect(getLegalActions(rNext, 'p1').castableSpellIds).toContain(topBaloth);
+
+    // Item 17a: Growing Rites transformed back face stays transformed at end step with 4+ creatures!
+    const grState = setupGame(VOLO_GUIDE, [GROWING_RITES]);
+    const grId = putOnBF(grState, 'p1', 'Growing Rites of Itlimoc // Itlimoc, Cradle of the Sun');
+    grState.cards[grId].activeFaceIndex = 1;
+    let grNext = mustApply(grState, {
+      type: 'MANUAL_CREATE_TOKEN',
+      playerId: 'p1',
+      name: 'Beast',
+      typeLine: 'Token Creature — Beast',
+      power: 3,
+      toughness: 3,
+      colors: ['G'],
+      count: 4,
+    });
+    grNext = advanceToStep(grNext, 'end_step', 1);
+    grNext = resolveAllStack(grNext);
+    expect(grNext.cards[grId].activeFaceIndex).toBe(1);
+
+    // Item 17b: Ancient Silver Dragon does NOT grant unlimited hand size until combat damage emblem!
+    const asdState = setupGame(VOLO_GUIDE, [ANCIENT_SILVER_DRAGON]);
+    const asdId = putOnBF(asdState, 'p1', 'Ancient Silver Dragon');
+    while (asdState.zones.hands['p1'].length < 9) {
+      const cId = asdState.zones.libraries['p1'][0];
+      moveCardToZone(asdState, cId, 'hand', { toOwnerId: 'p1' });
+    }
+    // Without hitting a player yet, cleanup trims hand to 7!
+    let asdNext = advanceToStep(asdState, 'upkeep', 2);
+    expect(asdNext.zones.hands['p1'].length).toBe(7);
+    // Attack on Turn 3 -> deals combat damage -> emblem granted -> cleanup keeps > 7 cards!
+    asdNext = advanceToStep(asdNext, 'declare_attackers', 3);
+    asdNext = mustApply(asdNext, { type: 'DECLARE_ATTACKERS', playerId: 'p1', attackers: [{ attackerId: asdId, defendingPlayerId: 'p2' }] });
+    asdNext = advanceToStep(asdNext, 'end_of_combat', 3);
+    asdNext = resolveAllStack(asdNext);
+    while (asdNext.zones.hands['p1'].length < 9) {
+      const cId = asdNext.zones.libraries['p1'][0];
+      moveCardToZone(asdNext, cId, 'hand', { toOwnerId: 'p1' });
+    }
+    const handAfterHit = asdNext.zones.hands['p1'].length;
+    asdNext = advanceToStep(asdNext, 'upkeep', 4);
+    expect(asdNext.zones.hands['p1'].length).toBe(handAfterHit);
+
+    // Item 17c: Bramble Sovereign does NOT pay for opponent creatures, and honors Utopia Sprawl bonusMana for own creatures!
+    const bsState = setupGame(VOLO_GUIDE, [BRAMBLE_SOVEREIGN, UTOPIA_SPRAWL, SMALL_ELF], [BIG_BEAST]);
+    putOnBF(bsState, 'p1', 'Bramble Sovereign');
+    const spForest = putOnBF(bsState, 'p1', 'Forest');
+    const spAura = putOnBF(bsState, 'p1', 'Utopia Sprawl');
+    bsState.cards[spAura].attachedTo = spForest;
+    setInternalTag(bsState.cards[spAura], 'chosen_color', 'G');
+    // Opponent puts Baloth on BF -> Bramble Sovereign MUST NOT tap p1's Forest or copy for opponent!
+    const oppBeast = putInHand(bsState, 'p2', 'Rumbling Baloth');
+    for (let i = 0; i < 4; i++) {
+      const p = findCardId(bsState, 'p2', 'Plains', bsState.zones.battlefield);
+      moveCardToZone(bsState, p, 'battlefield', { toOwnerId: 'p2' });
+    }
+    let bsNext = advanceToStep(bsState, 'precombat_main', 2);
+    bsNext.players[1].manaPool.G += 4;
+    bsNext = mustApply(bsNext, { type: 'CAST_SPELL', playerId: 'p2', instanceId: oppBeast });
+    bsNext = resolveAllStack(bsNext);
+    expect(bsNext.cards[spForest].tapped).toBe(false);
+    expect(bsNext.zones.battlefield.filter((id) => bsNext.cards[id].card.name === 'Rumbling Baloth').length).toBe(1);
+    // Own creature enters -> Bramble Sovereign taps ONLY the single Utopia Sprawl Forest ({G}{G}) to copy it!
+    bsNext = advanceToStep(bsNext, 'precombat_main', 3);
+    const elfBs = putInHand(bsNext, 'p1', 'Woodland Mystic');
+    bsNext.players[0].manaPool.G += 2;
+    bsNext = mustApply(bsNext, { type: 'CAST_SPELL', playerId: 'p1', instanceId: elfBs });
+    bsNext = resolveAllStack(bsNext);
+    expect(bsNext.cards[spForest].tapped).toBe(true);
+    expect(bsNext.zones.battlefield.filter((id) => bsNext.cards[id].card.name === 'Woodland Mystic').length).toBe(2);
+
+    // Item 17d: God-Eternal Rhonas tucks 3rd from top on EXILE, stays in hand on bounce!
+    const rhState = setupGame(VOLO_GUIDE, [GOD_ETERNAL_RHONAS], [SWORDS_TO_PLOWSHARES, UNSUMMON]);
+    const rhId = putOnBF(rhState, 'p1', 'God-Eternal Rhonas');
+    putOnBF(rhState, 'p2', 'Plains');
+    putOnBF(rhState, 'p2', 'Island');
+    const stpId = putInHand(rhState, 'p2', 'Swords to Plowshares');
+    const unsId = putInHand(rhState, 'p2', 'Unsummon');
+    let rhNext = mustApply(rhState, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    rhNext = mustApply(rhNext, { type: 'CAST_SPELL', playerId: 'p2', instanceId: stpId, targets: [{ type: 'card', instanceId: rhId }] });
+    rhNext = resolveAllStack(rhNext);
+    expect(rhNext.cards[rhId].zone).toBe('library');
+    expect(rhNext.zones.libraries['p1'][2]).toBe(rhId);
+    // Put back on BF and bounce with Unsummon -> stays in hand (NOT tucked)!
+    moveCardToZone(rhNext, rhId, 'battlefield', { toOwnerId: 'p1' });
+    rhNext = mustApply(rhNext, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    rhNext = mustApply(rhNext, { type: 'CAST_SPELL', playerId: 'p2', instanceId: unsId, targets: [{ type: 'card', instanceId: rhId }] });
+    rhNext = resolveAllStack(rhNext);
+    expect(rhNext.cards[rhId].zone).toBe('hand');
+
+    // Item 17e: Chatterfang + Progenitor Mimic token copy spawns extra Squirrel; X=0 sacrifices 0 Squirrels; avoids sacrificing target itself!
+    const cfState = setupGame(CHATTERFANG, [PROGENITOR_MIMIC, BIG_BEAST]);
+    const cfId = putOnBF(cfState, 'p1', 'Chatterfang, Squirrel General');
+    putOnBF(cfState, 'p1', 'Rumbling Baloth');
+    const pmCf = putInHand(cfState, 'p1', 'Progenitor Mimic');
+    for (let i = 0; i < 6; i++) {
+      const f = findCardId(cfState, 'p1', i < 3 ? 'Forest' : 'Island', cfState.zones.battlefield);
+      moveCardToZone(cfState, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+    let cfNext = mustApply(cfState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: pmCf });
+    cfNext = resolveAllStack(cfNext);
+    cfNext = advanceToStep(cfNext, 'upkeep', 3);
+    cfNext = resolveAllStack(cfNext);
+    expect(cfNext.zones.battlefield.filter((id) => cfNext.cards[id].isToken && cfNext.cards[id].card.name === 'Rumbling Baloth').length).toBe(1);
+    expect(cfNext.zones.battlefield.filter((id) => cfNext.cards[id].isToken && cfNext.cards[id].card.name === 'Squirrel').length).toBe(1);
+    // Activate Chatterfang with X=0 -> sacrifices 0 Squirrels!
+    cfNext = advanceToStep(cfNext, 'precombat_main', 3);
+    const swCf = putOnBF(cfNext, 'p1', 'Swamp');
+    const cfActId = compileCard(CHATTERFANG).effects.find((e) => e.timing === 'activated')!.id;
+    const sqBefore0 = cfNext.zones.battlefield.filter((id) => cfNext.cards[id].card.name === 'Squirrel').length;
+    cfNext = mustApply(cfNext, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: cfId,
+      effectId: cfActId,
+      xValue: 0,
+      targets: [{ type: 'card', instanceId: cfId }],
+    });
+    cfNext = resolveAllStack(cfNext);
+    expect(cfNext.zones.battlefield.filter((id) => cfNext.cards[id].card.name === 'Squirrel').length).toBe(sqBefore0);
+    // X=5 with only 2 Squirrels total -> rejected!
+    cfNext.cards[swCf].tapped = false;
+    expect(applyAction(cfNext, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: cfId, effectId: cfActId, xValue: 5 }).ok).toBe(false);
+    // Targeting Chatterfang itself with X=1 sacrifices the Squirrel token (keeping Chatterfang alive)!
+    cfNext = mustApply(cfNext, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: cfId,
+      effectId: cfActId,
+      xValue: 1,
+      targets: [{ type: 'card', instanceId: cfId }],
+    });
+    cfNext = resolveAllStack(cfNext);
+    expect(cfNext.cards[cfId].zone).toBe('battlefield');
+  });
+
+  it('[Item 18] Purple Worm morbid ignores Treasures; Lair of the Hydra rejects X=0 & summoning sickness; Odd Acorn Gang / Squirrel Nest / Camellia costs; Volo Adventure // & Changeling Journal; Verdant Command loyalty only', () => {
+    // 18a: Purple Worm ignores sacrificed Treasure token (noncreature)
+    const pwState = setupGame(VOLO_GUIDE, [PURPLE_WORM]);
+    const wormId = putInHand(pwState, 'p1', 'Purple Worm');
+    let pwNext = mustApply(pwState, {
+      type: 'MANUAL_CREATE_TOKEN',
+      playerId: 'p1',
+      name: 'Treasure',
+      typeLine: 'Token Artifact — Treasure',
+      power: 0,
+      toughness: 0,
+      colors: [],
+      count: 1,
+    });
+    const trId = pwNext.zones.battlefield.find((id) => pwNext.cards[id].card.name === 'Treasure')!;
+    pwNext.cards[trId].card = {
+      ...pwNext.cards[trId].card,
+      oracleText: '{T}, Sacrifice this artifact: Add one mana of any color.',
+    };
+    const trActId = compileCard(pwNext.cards[trId].card).effects.find((e) => e.timing === 'mana_ability' || e.timing === 'activated')?.id;
+    if (trActId) {
+      pwNext = mustApply(pwNext, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: trId, effectId: trActId });
+    } else {
+      pwNext.log.push({ id: 'log_sac_tr', turn: pwNext.turnNumber, phase: pwNext.phase, step: pwNext.step, category: 'zone', message: 'Ben sacrifices Treasure.', timestamp: '0', actorPlayerId: 'p1' });
+      moveCardToZone(pwNext, trId, 'graveyard');
+    }
+    expect(effectiveReduction(pwNext, 'p1', wormId)).toBe(0);
+
+    // 18b: Lair of the Hydra played THIS turn -> rejects X=0, animated with X=2 has summoningSick = true (CR 302.6)!
+    const lairState = setupGame(VOLO_GUIDE, [LAIR_OF_THE_HYDRA]);
+    const lairId = putInHand(lairState, 'p1', 'Lair of the Hydra');
+    for (let i = 0; i < 4; i++) {
+      const f = findCardId(lairState, 'p1', 'Forest', lairState.zones.battlefield);
+      moveCardToZone(lairState, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+    let lNext = mustApply(lairState, { type: 'PLAY_LAND', playerId: 'p1', instanceId: lairId });
+    lNext.cards[lairId].tapped = false;
+    const lairActId = compileCard(LAIR_OF_THE_HYDRA).effects.find((e) => e.timing === 'activated')!.id;
+    expect(applyAction(lNext, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: lairId, effectId: lairActId, xValue: 0 }).ok).toBe(false);
+    lNext = mustApply(lNext, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: lairId, effectId: lairActId, xValue: 2 });
+    lNext = resolveAllStack(lNext);
+    expect(lNext.cards[lairId].summoningSick).toBe(true);
+    expect(getEffectivePowerToughness(lNext, lairId)?.power).toBe(2);
+
+    // 18c: Odd Acorn Gang taps ANOTHER Squirrel when targeting Squirrel A; Squirrel Nest taps Forest at activation; Camellia rejects Forage with 0 Foods & <3 GY!
+    const sqState = setupGame(CHATTERFANG, [ODD_ACORN_GANG, SQUIRREL_NEST, CAMELLIA]);
+    const gangId = putOnBF(sqState, 'p1', 'The Odd Acorn Gang');
+    const mobSq = putOnBF(sqState, 'p1', 'Chatterfang, Squirrel General');
+    const gangActId = compileCard(ODD_ACORN_GANG).effects.find((e) => e.timing === 'activated')!.id;
+    let sqNext = mustApply(sqState, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: gangId,
+      effectId: gangActId,
+      targets: [{ type: 'card', instanceId: mobSq }],
+    });
+    sqNext = resolveAllStack(sqNext);
+    expect(sqNext.cards[mobSq].tapped).toBe(false);
+    expect(sqNext.cards[gangId].tapped).toBe(true);
+    expect(getEffectivePowerToughness(sqNext, mobSq)?.power).toBe(5); // 3+2!
+
+    // Squirrel Nest taps enchanted Forest AT ACTIVATION TIME!
+    const nestForest = putOnBF(sqNext, 'p1', 'Forest');
+    const nestId = putOnBF(sqNext, 'p1', 'Squirrel Nest');
+    sqNext.cards[nestId].attachedTo = nestForest;
+    const nestActId = compileCard(SQUIRREL_NEST).effects.find((e) => e.timing === 'activated')!.id;
+    sqNext = mustApply(sqNext, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: nestId, effectId: nestActId });
+    expect(sqNext.cards[nestForest].tapped).toBe(true); // Tapped BEFORE resolution!
+    sqNext = resolveAllStack(sqNext);
+    expect(sqNext.zones.battlefield.some((id) => sqNext.cards[id].isToken && sqNext.cards[id].card.name === 'Squirrel')).toBe(true);
+
+    // Camellia Forage rejected with 0 Foods & <3 GY cards!
+    const camId = putOnBF(sqNext, 'p1', 'Camellia, the Seedmiser');
+    const camActId = compileCard(CAMELLIA).effects.find((e) => e.timing === 'activated')!.id;
+    sqNext.players[0].manaPool.G += 2;
+    expect(applyAction(sqNext, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: camId, effectId: camActId }).ok).toBe(false);
+
+    // 18d: Volo's Journal notes a real type for Changeling & Adventure // doesn't pollute types!
+    const vState = setupGame(VOLO_GUIDE, [VOLO_ITINERANT, BRAZEN_BORROWER, CHANGELING_OUTCAST]);
+    const viId = putInHand(vState, 'p1', 'Volo, Itinerant Scholar');
+    for (let i = 0; i < 6; i++) {
+      const id = findCardId(vState, 'p1', i < 4 ? 'Island' : 'Swamp', vState.zones.battlefield);
+      moveCardToZone(vState, id, 'battlefield', { toOwnerId: 'p1' });
+    }
+    let vNext = mustApply(vState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: viId });
+    vNext = resolveAllStack(vNext);
+    const journalId = vNext.zones.battlefield.find((id) => vNext.cards[id].card.name === "Volo's Journal")!;
+    expect(journalId).toBeDefined();
+    const bbId = putInHand(vNext, 'p1', 'Brazen Borrower // Petty Theft');
+    const chId = putInHand(vNext, 'p1', 'Changeling Outcast');
+    for (const id of vNext.zones.battlefield) {
+      if (vNext.cards[id].controllerId === 'p1') vNext.cards[id].tapped = false;
+    }
+    vNext = mustApply(vNext, { type: 'CAST_SPELL', playerId: 'p1', instanceId: bbId });
+    vNext = resolveAllStack(vNext);
+    const notedAfterBB = (getInternalTagValue(vNext.cards[journalId], 'noted_types') ?? '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    expect(notedAfterBB.length).toBe(1);
+    expect(['faerie', 'rogue']).toContain(notedAfterBB[0]);
+    expect(notedAfterBB).not.toContain('adventure');
+    // Cast Changeling Outcast -> notes a SECOND distinct creature type!
+    vNext = mustApply(vNext, { type: 'CAST_SPELL', playerId: 'p1', instanceId: chId });
+    vNext = resolveAllStack(vNext);
+    const notedAfterCh = (getInternalTagValue(vNext.cards[journalId], 'noted_types') ?? '').split(',').filter(Boolean);
+    expect(notedAfterCh.length).toBe(2);
+
+    // 18e: Verdant Command mode 2 counters Planeswalker loyalty ability, NOT creature activated ability!
+    const vcState = setupGame(CHATTERFANG, [VERDANT_COMMAND, VERDANT_COMMAND], [ELVISH_PIPER, JACE_PW]);
+    const oppPiper = putOnBF(vcState, 'p2', 'Elvish Piper');
+    const oppJace = putOnBF(vcState, 'p2', 'Jace Beleren');
+    vcState.cards[oppJace].counters['loyalty'] = 3;
+    const f1 = putOnBF(vcState, 'p1', 'Forest');
+    const f2 = putOnBF(vcState, 'p1', 'Forest', { exclude: [f1] });
+    const vc1 = putInHand(vcState, 'p1', 'Verdant Command');
+    const vc2 = putInHand(vcState, 'p1', 'Verdant Command', [vc1]);
+    // Put Elvish Piper activated ability on stack -> Verdant Command mode 2 REJECTS explicit non-loyalty target AND never auto-counters it!
+    const piperEff = compileCard(ELVISH_PIPER).effects.find((e) => e.timing === 'activated')!;
+    let vcNext = mustApply(vcState, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    vcNext.players[1].manaPool.G += 1;
+    vcNext = mustApply(vcNext, { type: 'ACTIVATE_ABILITY', playerId: 'p2', instanceId: oppPiper, effectId: piperEff.id });
+    const piperStackId = vcNext.stack[0].id;
+    vcNext = mustApply(vcNext, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    expect(
+      applyAction(vcNext, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: vc1,
+        chosenModes: [1, 3],
+        targets: [{ type: 'stack', stackItemId: piperStackId }],
+      }).ok
+    ).toBe(false);
+    // Even cast with modes [1, 3] and no explicit stack target, mode 2 MUST NOT counter Piper's non-loyalty ability!
+    vcNext = mustApply(vcNext, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: vc1,
+      chosenModes: [1, 3],
+    });
+    // Resolve Verdant Command -> Piper ability MUST still be on stack!
+    vcNext = mustApply(vcNext, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    vcNext = mustApply(vcNext, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    expect(vcNext.stack.some((s) => s.id === piperStackId)).toBe(true);
+    vcNext = resolveAllStack(vcNext);
+
+    // Now put Jace loyalty ability on stack -> Verdant Command mode 2 DOES counter it!
+    vcNext = advanceToStep(vcNext, 'precombat_main', 2);
+    vcNext.cards[f1].tapped = false;
+    vcNext.cards[f2].tapped = false;
+    const jaceEff = compileCard(JACE_PW).effects.find((e) => e.timing === 'activated')!;
+    vcNext = mustApply(vcNext, { type: 'ACTIVATE_ABILITY', playerId: 'p2', instanceId: oppJace, effectId: jaceEff.id });
+    const jaceStackId = vcNext.stack[0].id;
+    vcNext = mustApply(vcNext, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    vcNext = mustApply(vcNext, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: vc2,
+      chosenModes: [1, 3],
+      targets: [{ type: 'stack', stackItemId: jaceStackId }],
+    });
+    vcNext = mustApply(vcNext, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    vcNext = mustApply(vcNext, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    expect(vcNext.stack.some((s) => s.id === jaceStackId)).toBe(false);
+  });
+});
+
+describe('Round 2 Adversarial Regressions — Part C (Items 19–22: Layers, Replacements & Hygiene)', () => {
+  it('[Items 19 & 20] Song of the Dryads nulls P/T, blocks illegally, detaches Equipment on SBA, and strips Beastmaster Ascension / Beorn static buffs; anthems apply to animated lands & skip enchantment-only Enduring Vitality', () => {
+    const state = setupGame(CHATTERFANG, [
+      SONG_OF_THE_DRYADS,
+      BEASTMASTER_ASCENSION,
+      BEORN_THE_FIERCE,
+      LAIR_OF_THE_HYDRA,
+      ENDURING_VITALITY,
+    ], [SWIFTFOOT_BOOTS]);
+    const oppAngel = putOnBF(state, 'p2', 'Serra Angel');
+    const oppBoots = putOnBF(state, 'p2', 'Swiftfoot Boots');
+    state.cards[oppBoots].attachedTo = oppAngel;
+    const sotdId = putOnBF(state, 'p1', 'Song of the Dryads');
+    state.cards[sotdId].attachedTo = oppAngel;
+
+    // Item 19: power/toughness null, isCreature false, Equipment detaches on SBA, CANNOT block!
+    const ch = evaluateContinuousEffects(state);
+    expect(ch[oppAngel].isCreature).toBe(false);
+    expect(ch[oppAngel].power).toBeNull();
+    expect(ch[oppAngel].toughness).toBeNull();
+    runStateBasedActions(state, []);
+    expect(state.cards[oppBoots].attachedTo).toBeUndefined();
+    const ownBear = putOnBF(state, 'p1', 'Grizzly Bears');
+    expect(getBlockIneligibilityReason(state, oppAngel, ownBear)).not.toBeNull();
+
+    // Item 20a: Song of the Dryads on Beastmaster Ascension (7 counters) strips +5/+5!
+    const bmaId = putOnBF(state, 'p1', 'Beastmaster Ascension');
+    state.cards[bmaId].counters['quest'] = 7;
+    expect(getEffectivePowerToughness(state, ownBear)?.power).toBe(7); // 2 + 5
+    state.cards[sotdId].attachedTo = bmaId;
+    expect(getEffectivePowerToughness(state, ownBear)?.power).toBe(2); // Stripped!
+
+    // Item 20b: Animated Lair of the Hydra gets Beastmaster Ascension +5/+5, enchantment-only Enduring Vitality does NOT!
+    state.cards[sotdId].attachedTo = oppAngel; // Free Beastmaster Ascension
+    const lairId = putOnBF(state, 'p1', 'Lair of the Hydra');
+    const evId = putOnBF(state, 'p1', 'Enduring Vitality');
+    setInternalTag(state.cards[evId], 'enduring_enchantment_only', '1');
+    for (let i = 0; i < 4; i++) {
+      const f = findCardId(state, 'p1', 'Forest', state.zones.battlefield);
+      moveCardToZone(state, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+    const lairActId = compileCard(LAIR_OF_THE_HYDRA).effects.find((e) => e.timing === 'activated')!.id;
+    let next = mustApply(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: lairId, effectId: lairActId, xValue: 2 });
+    next = resolveAllStack(next);
+    expect(getEffectivePowerToughness(next, lairId)?.power).toBe(7); // 2 + 5!
+    expect(evaluateContinuousEffects(next)[evId].isCreature).toBe(false);
+    expect(evaluateContinuousEffects(next)[evId].power).toBeNull();
+  });
+
+  it('[Items 21 & 22] CR 616.1 Glacial Chasm prevents BEFORE Ancient Adamantoise redirect; Ancient Tomb & Deathtouch redirect cleanly; face-down guards; Enduring Vitality bounce/recast & Jaheira Layer 6 guard', () => {
+    // Item 21a: Glacial Chasm + Ancient Adamantoise -> player damage prevented FIRST (CR 616.1), Turtle takes 0!
+    const state = setupGame(RADAGAST, [ANCIENT_ADAMANTOISE, GLACIAL_CHASM, ANCIENT_TOMB], [LIGHTNING_BOLT, DEATHTOUCH_PINGER]);
+    const turtleId = putOnBF(state, 'p1', 'Ancient Adamantoise');
+    const chasmId = putOnBF(state, 'p1', 'Glacial Chasm');
+    putOnBF(state, 'p2', 'Mountain');
+    const boltId = putInHand(state, 'p2', 'Lightning Bolt');
+    const p1Life0 = state.players[0].life;
+
+    let next = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    next = mustApply(next, { type: 'CAST_SPELL', playerId: 'p2', instanceId: boltId, targets: [{ type: 'player', playerId: 'p1' }] });
+    next = resolveAllStack(next);
+    expect(next.players[0].life).toBe(p1Life0);
+    expect(next.cards[turtleId].damageMarked).toBe(0);
+
+    // Item 21b: Remove Glacial Chasm -> Ancient Tomb pain damage redirects to Ancient Adamantoise!
+    moveCardToZone(next, chasmId, 'graveyard');
+    const tombId = putOnBF(next, 'p1', 'Ancient Tomb');
+    next = mustApply(next, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: tombId, color: 'C' });
+    expect(next.players[0].life).toBe(p1Life0);
+    expect(next.cards[turtleId].damageMarked).toBe(2);
+
+    // Item 21c: Face-down Ancient Adamantoise (fresh 2/2 with 0 damage) does NOT redirect damage!
+    next.cards[turtleId].damageMarked = 0;
+    next.cards[turtleId].faceDown = true;
+    next.cards[tombId].tapped = false;
+    next = mustApply(next, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: tombId, color: 'C' });
+    expect(next.players[0].life).toBe(p1Life0 - 2);
+    expect(next.cards[turtleId].damageMarked).toBe(0); // Unchanged!
+
+    // Item 21d: Deathtouch noncombat ping at p1 redirected to Ancient Adamantoise kills it via deathtouch_damaged!
+    next.cards[turtleId].faceDown = false;
+    const pingerId = putOnBF(next, 'p2', 'Cunning Sparkmage');
+    const pingActId = compileCard(DEATHTOUCH_PINGER).effects.find((e) => e.timing === 'activated')!.id;
+    next = mustApply(next, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    next = mustApply(next, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p2',
+      instanceId: pingerId,
+      effectId: pingActId,
+      targets: [{ type: 'player', playerId: 'p1' }],
+    });
+    next = resolveAllStack(next);
+    // Ancient Adamantoise died to Deathtouch -> exiled + 10 Treasures!
+    expect(next.cards[turtleId].zone).toBe('exile');
+
+    // Item 22a: Enduring Vitality bounced & recast restores its death trigger!
+    const evState = setupGame(VOLO_GUIDE, [ENDURING_VITALITY, JAHEIRA, LIGNIFY]);
+    const evId = putOnBF(evState, 'p1', 'Enduring Vitality');
+    setInternalTag(evState.cards[evId], 'enduring_enchantment_only', '1');
+    moveCardToZone(evState, evId, 'hand', { toOwnerId: 'p1' });
+    expect(getInternalTagValue(evState.cards[evId], 'died_as_enchantment_only')).toBeNull();
+    for (let i = 0; i < 4; i++) {
+      const f = findCardId(evState, 'p1', 'Forest', evState.zones.battlefield);
+      moveCardToZone(evState, f, 'battlefield', { toOwnerId: 'p1' });
+    }
+    let evNext = mustApply(evState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: evId });
+    evNext = resolveAllStack(evNext);
+    evNext.cards[evId].damageMarked = 3;
+    runStateBasedActions(evNext, [], (deadId, deadCtrl) =>
+      fireTriggers(evNext, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, [])
+    );
+    evNext = resolveAllStack(evNext);
+    expect(evNext.cards[evId].zone).toBe('battlefield');
+    expect(evaluateContinuousEffects(evNext)[evId].isCreature).toBe(false);
+
+    // Item 22b: Jaheira under Lignify (WITHOUT passing precomputedLayerMap!) strips token {G} mana grant!
+    const jahId = putOnBF(evNext, 'p1', 'Jaheira, Friend of the Forest');
+    evNext = mustApply(evNext, {
+      type: 'MANUAL_CREATE_TOKEN',
+      playerId: 'p1',
+      name: 'Squirrel',
+      typeLine: 'Token Creature — Squirrel',
+      power: 1,
+      toughness: 1,
+      colors: ['G'],
+      count: 1,
+    });
+    const sqTok = evNext.zones.battlefield.find((id) => evNext.cards[id].isToken && evNext.cards[id].card.name === 'Squirrel')!;
+    evNext.cards[sqTok].summoningSick = false;
+    expect(getManaSourceInfo(evNext, evNext.cards[sqTok], 'p1')?.colors).toContain('G');
+    // Lignify Jaheira AND remove Enduring Vitality so ONLY Jaheira could grant mana -> MUST return null!
+    moveCardToZone(evNext, evId, 'exile');
+    const ligJ = putOnBF(evNext, 'p1', 'Lignify');
+    evNext.cards[ligJ].attachedTo = jahId;
+    expect(getManaSourceInfo(evNext, evNext.cards[sqTok], 'p1')).toBeNull();
   });
 });

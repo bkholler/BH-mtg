@@ -1,4 +1,5 @@
 import type {
+  CardData,
   CardInstance,
   GameLogCategory,
   GameState,
@@ -73,6 +74,13 @@ export interface ZoneTriggerHooks {
     preDeathObservers: Array<{ instanceId: string; controllerId: string }>,
     events: string[]
   ) => void;
+}
+
+const deletedTokenSnapshotsByState = new WeakMap<GameState, Map<string, CardData>>();
+
+/** Retrieve the LKI `CardData` of a token deleted during the current state mutation (CR 603.10a). */
+export function getDeletedTokenCardSnapshot(state: GameState, instanceId: string): CardData | undefined {
+  return deletedTokenSnapshotsByState.get(state)?.get(instanceId);
 }
 
 let zoneTriggerHooks: ZoneTriggerHooks | null = null;
@@ -645,6 +653,12 @@ export function moveCardToZone(
 
   // CR 111.7 & 603.10a: Tokens leaving battlefield briefly enter destination (firing `dies` & `leaves_battlefield`) BEFORE ceasing to exist
   if (card.isToken && replacedZone !== 'battlefield') {
+    let snapMap = deletedTokenSnapshotsByState.get(state);
+    if (!snapMap) {
+      snapMap = new Map<string, CardData>();
+      deletedTokenSnapshotsByState.set(state, snapMap);
+    }
+    snapMap.set(instanceId, card.card);
     card.zone = replacedZone;
     if (fromZone === 'battlefield' && !options.isManualOverride) {
       zoneTriggerHooks?.onLeftBattlefield?.(state, instanceId, previousControllerId, options.events ?? []);

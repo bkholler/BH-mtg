@@ -44,6 +44,77 @@ import {
   shufflePlayerLibrary,
 } from './sba';
 
+/** Apply damage replacement outcome (Vigor counters, Ancient Adamantoise redirect, deathtouch) for creature damage. */
+function applyExtCreatureDamage(
+  state: GameState,
+  sourceId: string | null,
+  target: CardInstance,
+  amount: number,
+  hasDeathtouch: boolean,
+  events: string[],
+  cb: ExtendedRuntimeCallbacks
+): number {
+  const rep = applyDamageReplacements(state, sourceId, { kind: 'creature', id: target.instanceId }, amount, false);
+  if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
+    const vt = state.cards[rep.vigorTargetId];
+    if (vt && vt.zone === 'battlefield') {
+      const cRep = applyCounterReplacements(state, vt.instanceId, '+1/+1', rep.vigorCounterCount, 'effect');
+      if (cRep.finalAmount > 0) {
+        vt.counters['+1/+1'] = (vt.counters['+1/+1'] ?? 0) + cRep.finalAmount;
+      }
+    }
+    return 0;
+  }
+  if (rep.prevented || rep.finalAmount <= 0) return 0;
+  const actual =
+    rep.redirectToCreatureId && state.cards[rep.redirectToCreatureId]?.zone === 'battlefield'
+      ? state.cards[rep.redirectToCreatureId]
+      : target;
+  actual.damageMarked += rep.finalAmount;
+  if (hasDeathtouch) {
+    setInternalTag(actual, 'deathtouch_damaged', '1');
+  }
+  void events;
+  void cb;
+  return rep.finalAmount;
+}
+
+/** Apply damage replacement outcome (Vigor counters, Ancient Adamantoise redirect, life loss) for player damage. */
+function applyExtPlayerDamage(
+  state: GameState,
+  sourceId: string | null,
+  targetPlayer: GameState['players'][number],
+  amount: number,
+  hasDeathtouch: boolean
+): number {
+  const rep = applyDamageReplacements(state, sourceId, { kind: 'player', id: targetPlayer.id }, amount, false);
+  if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
+    const vt = state.cards[rep.vigorTargetId];
+    if (vt && vt.zone === 'battlefield') {
+      const cRep = applyCounterReplacements(state, vt.instanceId, '+1/+1', rep.vigorCounterCount, 'effect');
+      if (cRep.finalAmount > 0) {
+        vt.counters['+1/+1'] = (vt.counters['+1/+1'] ?? 0) + cRep.finalAmount;
+      }
+    }
+    return 0;
+  }
+  if (rep.prevented || rep.finalAmount <= 0) return 0;
+  if (rep.redirectToCreatureId && state.cards[rep.redirectToCreatureId]?.zone === 'battlefield') {
+    const redir = state.cards[rep.redirectToCreatureId];
+    redir.damageMarked += rep.finalAmount;
+    if (hasDeathtouch) {
+      setInternalTag(redir, 'deathtouch_damaged', '1');
+    }
+    return rep.finalAmount;
+  }
+  const lifeRep = applyLifeChangeReplacements(state, targetPlayer.id, -rep.finalAmount);
+  if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+    targetPlayer.life += lifeRep.finalDelta;
+    recordTurnLifeChange(state, targetPlayer.id, lifeRep.finalDelta);
+  }
+  return rep.finalAmount;
+}
+
 export interface ExtendedRuntimeCallbacks {
   drawCards: (state: GameState, playerId: string, count: number, events: string[]) => void;
   fireTrigger: (
@@ -1302,8 +1373,7 @@ export function executeExtendedScriptedHandler(
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && isCreature(c.card)) {
-          const rep = applyDamageReplacements(state, stackItem.sourceInstanceId, { kind: 'creature', id }, n, false);
-          if (!rep.prevented && rep.finalAmount > 0) c.damageMarked += rep.finalAmount;
+          applyExtCreatureDamage(state, stackItem.sourceInstanceId, c, n, false, events, cb);
         }
       }
       events.push(`Chain Reaction deals ${n} damage to each creature.`);
@@ -1371,27 +1441,13 @@ export function executeExtendedScriptedHandler(
           isCreature(tgt.card) &&
           canTargetPermanent(state, tgt.instanceId, controllerId)
         ) {
-          const rep = applyDamageReplacements(
-            state,
-            stackItem.sourceInstanceId,
-            { kind: 'creature', id: tgt.instanceId },
-            4,
-            false
-          );
-          if (!rep.prevented && rep.finalAmount > 0) tgt.damageMarked += rep.finalAmount;
+          applyExtCreatureDamage(state, stackItem.sourceInstanceId, tgt, 4, false, events, cb);
         }
       } else {
         for (const id of state.zones.battlefield) {
           const c = state.cards[id];
           if (c && !isPhasedOut(c) && c.controllerId !== controllerId && isCreature(c.card)) {
-            const rep = applyDamageReplacements(
-              state,
-              stackItem.sourceInstanceId,
-              { kind: 'creature', id },
-              4,
-              false
-            );
-            if (!rep.prevented && rep.finalAmount > 0) c.damageMarked += rep.finalAmount;
+            applyExtCreatureDamage(state, stackItem.sourceInstanceId, c, 4, false, events, cb);
           }
         }
       }
@@ -1520,14 +1576,7 @@ export function executeExtendedScriptedHandler(
     const kind = scriptId.split(':')[1] ?? 'any';
     if (kind === 'ancient_tomb') {
       controller.manaPool.C += 2;
-      const rep = applyDamageReplacements(state, stackItem.sourceInstanceId, { kind: 'player', id: controllerId }, 2, false);
-      if (!rep.prevented && rep.finalAmount > 0) {
-        const lifeRep = applyLifeChangeReplacements(state, controllerId, -rep.finalAmount);
-        if (!lifeRep.blocked) {
-          controller.life += lifeRep.finalDelta;
-          recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
-        }
-      }
+      applyExtPlayerDamage(state, stackItem.sourceInstanceId, controller, 2, false);
     } else if (kind === 'temple_false_god') {
       if (countMetric(state, controllerId, 'own_lands') >= 5) controller.manaPool.C += 2;
     } else if (kind === 'cabal_coffers') {
@@ -1569,7 +1618,9 @@ export function executeExtendedScriptedHandler(
       }
       const cmdColors = controller.commanders.flatMap((cid) => state.cards[cid]?.card.colorIdentity ?? []);
       const pick = (cmdColors.find((c) => c !== 'C') as ManaColor | undefined) ?? 'G';
-      controller.manaPool[pick] += Math.max(1, count);
+      if (count > 0) {
+        controller.manaPool[pick] += count;
+      }
     } else if (kind === 'selvala') {
       let maxPow = 0;
       for (const id of state.zones.battlefield) {
@@ -2084,14 +2135,7 @@ export function executeExtendedScriptedHandler(
   if (scriptId === 'orcish_bowmasters_trigger') {
     const opp = state.players.find((p) => p.id !== controllerId && !p.eliminated);
     if (opp) {
-      const dmg = applyDamageReplacements(state, stackItem.sourceInstanceId, { kind: 'player', id: opp.id }, 1, false);
-      if (!dmg.prevented && dmg.finalAmount > 0) {
-        const lifeRep = applyLifeChangeReplacements(state, opp.id, -dmg.finalAmount);
-        if (!lifeRep.blocked) {
-          opp.life += lifeRep.finalDelta;
-          recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
-        }
-      }
+      applyExtPlayerDamage(state, stackItem.sourceInstanceId, opp, 1, false);
     }
     const existingArmy = state.zones.battlefield
       .map((id) => state.cards[id])
@@ -2517,27 +2561,12 @@ export function executeExtendedScriptedHandler(
           if (id === t.instanceId) continue;
           const c = state.cards[id];
           if (c && !isPhasedOut(c) && isCreature(c.card)) {
-            const rep = applyDamageReplacements(state, t.instanceId, { kind: 'creature', id }, dmg, false);
-            if (!rep.prevented && rep.finalAmount > 0) {
-              c.damageMarked += rep.finalAmount;
-              totalDealt += rep.finalAmount;
-              if (hasDeathtouch) {
-                setInternalTag(c, 'deathtouch_damaged', '1');
-              }
-            }
+            totalDealt += applyExtCreatureDamage(state, t.instanceId, c, dmg, hasDeathtouch, events, cb);
           }
         }
         for (const opp of state.players) {
           if (opp.id !== controllerId && !opp.eliminated) {
-            const dmgRep = applyDamageReplacements(state, t.instanceId, { kind: 'player', id: opp.id }, dmg, false);
-            if (!dmgRep.prevented && dmgRep.finalAmount > 0) {
-              const lifeRep = applyLifeChangeReplacements(state, opp.id, -dmgRep.finalAmount);
-              if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
-                opp.life += lifeRep.finalDelta;
-                recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
-              }
-              totalDealt += dmgRep.finalAmount;
-            }
+            totalDealt += applyExtPlayerDamage(state, t.instanceId, opp, dmg, hasDeathtouch);
           }
         }
         if (hasLifelink && totalDealt > 0) {

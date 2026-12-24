@@ -1618,7 +1618,10 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     const tgtSpec = parseTargetSpecification(counterMatch[1]);
     if (!tgtSpec) {
       // Handle loyalty / activated / triggered ability counter clauses (e.g. Verdant Command)
-      if (/^target\s+(?:activated|triggered|loyalty)\s+ability\b/i.test(counterMatch[1])) {
+      if (/^target\s+loyalty\s+ability\b/i.test(counterMatch[1])) {
+        return [{ type: 'scripted_handler', scriptId: 'v4:counter:loyalty_ability' }];
+      }
+      if (/^target\s+(?:activated|triggered)\s+ability\b/i.test(counterMatch[1])) {
         return [{ type: 'scripted_handler', scriptId: 'v4:counter:ability' }];
       }
       // Handle Cleave / conditional spell counter clauses (e.g. Wash Away: "Counter target spell [that wasn't cast from its owner's hand].")

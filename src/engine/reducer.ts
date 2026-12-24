@@ -60,6 +60,7 @@ import {
   evaluateDynamicCostReduction,
   evaluateDynamicStaticKeywords,
   evaluateDynamicStaticPTBonus,
+  getPlayerEmblems,
   hasCastMatchingSpellThisTurn,
   matchesSpellCostFilter,
 } from './dynamicRuntime';
@@ -476,14 +477,28 @@ function getExtraLandDropsForPlayer(state: GameState, playerId: string): number 
 }
 
 function hasUnlimitedHandSize(state: GameState, playerId: string): boolean {
+  // Check persistent emblems / rest-of-game effects (e.g. Ancient Silver Dragon combat damage trigger!)
+  if (getPlayerEmblems(state, playerId).includes('no_max_hand_size')) {
+    return true;
+  }
   let layerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId) continue;
-    if (
-      inst.card.name.toLowerCase() !== 'reliquary tower' &&
-      !/no maximum hand size/i.test(inst.card.oracleText ?? '')
-    ) {
+    if (!inst || isPhasedOut(inst) || inst.faceDown || inst.controllerId !== playerId) continue;
+    const isReliquary = inst.card.name.trim().toLowerCase() === 'reliquary tower';
+    const hasStaticNoMax =
+      isReliquary ||
+      (inst.card.oracleText ?? '')
+        .split(/\r?\n/)
+        .some((line) => {
+          const low = line.trim().toLowerCase();
+          if (!low.includes('no maximum hand size')) return false;
+          // NEVER match triggered/temporary rest-of-game clauses (e.g. Ancient Silver Dragon before dealing damage!)
+          if (/^(?:when|whenever|at\s+the\s+beginning)\b/.test(low)) return false;
+          if (low.includes('for the rest of the game')) return false;
+          return true;
+        });
+    if (!hasStaticNoMax) {
       continue;
     }
     if (layerMap === undefined) {
@@ -1249,7 +1264,19 @@ function isValidExplicitTarget(
   }
   if (ref.type === 'stack') {
     const sItem = state.stack.find((s) => s.id === ref.stackItemId);
-    if (!sItem || sItem.kind !== 'spell') return false;
+    if (!sItem) return false;
+    if (sItem.kind === 'activated_ability' || sItem.kind === 'triggered_ability') {
+      const srcOracle = (sourceCardInst?.card.oracleText ?? '').toLowerCase();
+      const targetsLoyalty = /\bloyalty\s+ability\b/.test(srcOracle);
+      const targetsAbility =
+        targetsLoyalty || /\b(?:activated|triggered)\s+ability\b|\bability\b/.test(srcOracle);
+      if (!targetsAbility) return false;
+      if (targetsLoyalty) {
+        return sItem.kind === 'activated_ability' && Boolean(sItem.card && isPlaneswalker(sItem.card));
+      }
+      return true;
+    }
+    if (sItem.kind !== 'spell') return false;
     if (reqKind === 'noncreature_spell' && sItem.card && isCreature(sItem.card)) return false;
     if (reqKind === 'sorcery_spell' && (!sItem.card || !isSorcery(sItem.card))) return false;
     if (reqKind === 'instant_spell' && (!sItem.card || !isInstant(sItem.card))) return false;
@@ -1810,6 +1837,45 @@ export function getLegalActions(
           if (!sorceryTiming) return false;
           if (!checkHasOwnCreature()) return false;
         }
+        // Class level-up abilities (CR 716.2a): sorcery speed & strictly sequential (Level N requires current Level N-1!)
+        const classLvlAct = eff.actions.find(
+          (a): a is { type: 'scripted_handler'; scriptId: string } =>
+            a.type === 'scripted_handler' && a.scriptId.startsWith('v4:class_level_up:')
+        );
+        if (classLvlAct) {
+          if (!sorceryTiming) return false;
+          const targetLvl = parseInt(classLvlAct.scriptId.split(':')[2] ?? '2', 10) || 2;
+          const curLvl = parseInt(getInternalTagValue(c, 'class_level') ?? '1', 10) || 1;
+          if (curLvl !== targetLvl - 1) return false;
+        }
+        // Kogla, the Titan Ape: {1}{G} bounce requires controlling a targetable Human
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:kogla_bounce_human')) {
+          const hasOwnHuman = state.zones.battlefield.some((bid) => {
+            const b = state.cards[bid];
+            if (!b || isPhasedOut(b) || b.controllerId !== playerId || bid === id) return false;
+            const bChars = boardLayerMap?.[bid];
+            const isHuman = bChars
+              ? bChars.subtypes.some((s) => s.toLowerCase() === 'human') || hasKeyword(bChars.keywords, 'changeling')
+              : getActiveFaceTypeLine(b).toLowerCase().includes('human') ||
+                hasKeyword(b.card.keywords ?? [], 'changeling');
+            return isHuman && canTargetPermanent(state, bid, playerId, boardLayerMap);
+          });
+          if (!hasOwnHuman) return false;
+        }
+        // Camellia, the Seedmiser: Forage requires a Food you control OR 3+ cards in graveyard
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:camellia_forage')) {
+          const hasFood = state.zones.battlefield.some((bid) => {
+            const b = state.cards[bid];
+            return Boolean(
+              b &&
+                !isPhasedOut(b) &&
+                b.controllerId === playerId &&
+                getActiveFaceTypeLine(b).toLowerCase().includes('food')
+            );
+          });
+          const has3Gy = (state.zones.graveyards[playerId]?.length ?? 0) >= 3;
+          if (!hasFood && !has3Gy) return false;
+        }
         // Squirrel Nest: requires attached untapped land on battlefield
         if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:squirrel_nest_token')) {
           const attachedLand = c.attachedTo ? state.cards[c.attachedTo] : undefined;
@@ -1843,13 +1909,18 @@ export function getLegalActions(
         }
         if (eff.activationCost?.mana) {
           const actCost = parseManaCost(eff.activationCost.mana);
+          const minX =
+            actCost.xCount > 0 &&
+            eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId.startsWith('v4:animate_land:'))
+              ? 1
+              : 0;
           if (
             computeAutoTapPlan(
               state,
               playerId,
               actCost,
               0,
-              0,
+              minX,
               boardLayerMap,
               highTideCount,
               sortedManaSources
@@ -2818,6 +2889,57 @@ function processPassPriority(
   return { manualAssistNeeded };
 }
 
+function applyReducerPlayerDamage(
+  state: GameState,
+  sourceInst: CardInstance,
+  player: PlayerState,
+  amount: number,
+  events: string[]
+): void {
+  const dmgRep = applyDamageReplacements(
+    state,
+    sourceInst.instanceId,
+    { kind: 'player', id: player.id },
+    amount,
+    false
+  );
+  if (dmgRep.vigorTargetId && dmgRep.vigorCounterCount && dmgRep.vigorCounterCount > 0) {
+    const vt = state.cards[dmgRep.vigorTargetId];
+    if (vt && vt.zone === 'battlefield') {
+      const cRep = applyCounterReplacements(state, vt.instanceId, '+1/+1', dmgRep.vigorCounterCount, 'effect');
+      if (cRep.finalAmount > 0) {
+        vt.counters['+1/+1'] = (vt.counters['+1/+1'] ?? 0) + cRep.finalAmount;
+        fireTriggers(state, 'counters_put', { sourceInstanceId: vt.instanceId, actorPlayerId: vt.controllerId, counterType: '+1/+1' }, events);
+      }
+    }
+    return;
+  }
+  if (dmgRep.prevented || dmgRep.finalAmount <= 0) return;
+  if (dmgRep.redirectToCreatureId && state.cards[dmgRep.redirectToCreatureId]?.zone === 'battlefield') {
+    const redir = state.cards[dmgRep.redirectToCreatureId];
+    redir.damageMarked += dmgRep.finalAmount;
+    if (hasKeyword(getEffectiveKeywords(state, sourceInst.instanceId), 'deathtouch')) {
+      setInternalTag(redir, 'deathtouch_damaged', '1');
+    }
+    events.push(`${sourceInst.card.name}'s ${dmgRep.finalAmount} damage to ${player.name} is redirected to ${redir.card.name}.`);
+    return;
+  }
+  const lifeRep = applyLifeChangeReplacements(state, player.id, -dmgRep.finalAmount);
+  if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+    player.life += lifeRep.finalDelta;
+    recordTurnLifeChange(state, player.id, lifeRep.finalDelta);
+    if (lifeRep.finalDelta < 0) {
+      fireTriggers(
+        state,
+        'lose_life',
+        { actorPlayerId: player.id, xValue: Math.abs(lifeRep.finalDelta) },
+        events
+      );
+    }
+  }
+  events.push(`${sourceInst.card.name} deals ${dmgRep.finalAmount} damage to ${player.name}.`);
+}
+
 function executeAutoTap(
   state: GameState,
   player: PlayerState,
@@ -2851,29 +2973,7 @@ function executeAutoTap(
       }
     }
     if (tap.painDamage && tap.painDamage > 0) {
-      const dmgRep = applyDamageReplacements(
-        state,
-        src.instanceId,
-        { kind: 'player', id: player.id },
-        tap.painDamage,
-        false
-      );
-      if (!dmgRep.prevented && dmgRep.finalAmount > 0) {
-        const lifeRep = applyLifeChangeReplacements(state, player.id, -dmgRep.finalAmount);
-        if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
-          player.life += lifeRep.finalDelta;
-          recordTurnLifeChange(state, player.id, lifeRep.finalDelta);
-          if (lifeRep.finalDelta < 0) {
-            fireTriggers(
-              state,
-              'lose_life',
-              { actorPlayerId: player.id, xValue: Math.abs(lifeRep.finalDelta) },
-              events
-            );
-          }
-        }
-        events.push(`${src.card.name} deals ${dmgRep.finalAmount} damage to ${player.name}.`);
-      }
+      applyReducerPlayerDamage(state, src, player, tap.painDamage, events);
     }
     fireTriggers(
       state,
@@ -4346,6 +4446,42 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         tapped: entersTapped,
         events,
         onEnteredBattlefield: (enteredId) => {
+          // Three Tree City: Choose a creature type as it enters the battlefield
+          if (land.card.name.trim().toLowerCase() === 'three tree city' && !getInternalTagValue(land, 'chosen_type')) {
+            const counts = new Map<string, number>();
+            const countCardSubs = (c: CardInstance, weight: number) => {
+              if (!isCreature(c.card)) return;
+              const tl = getActiveFaceTypeLine(c).split('//')[0];
+              const dash = tl.indexOf('—');
+              if (dash === -1) return;
+              for (const raw of tl.slice(dash + 1).split(/\s+/)) {
+                const sub = raw.trim();
+                if (sub) counts.set(sub, (counts.get(sub) ?? 0) + weight);
+              }
+            };
+            for (const bid of next.zones.battlefield) {
+              const b = next.cards[bid];
+              if (b && !isPhasedOut(b) && b.controllerId === player.id) countCardSubs(b, 3);
+            }
+            for (const hid of next.zones.hands[player.id] ?? []) {
+              const h = next.cards[hid];
+              if (h) countCardSubs(h, 2);
+            }
+            for (const lid of next.zones.libraries[player.id] ?? []) {
+              const l = next.cards[lid];
+              if (l) countCardSubs(l, 1);
+            }
+            let bestType = 'Squirrel';
+            let bestScore = 0;
+            for (const [sub, sc] of counts) {
+              if (sc > bestScore) {
+                bestScore = sc;
+                bestType = sub;
+              }
+            }
+            setInternalTag(land, 'chosen_type', bestType);
+          }
+
           // CR 714.3a: Land Sagas (e.g. Urza's Saga) enter with a lore counter and trigger Chapter I immediately
           if (land.card.typeLine.toLowerCase().includes('saga')) {
             const rep = applyCounterReplacements(next, enteredId, 'lore', 1, 'etb');
@@ -4394,25 +4530,65 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       }
       const perm = next.cards[action.instanceId];
       if (!perm) return fail('Permanent not found.');
-      const info = getManaSourceInfo(next, perm, player.id);
+      let info = getManaSourceInfo(next, perm, player.id);
       if (!info) {
         return fail(`${perm.card.name} cannot be tapped for mana right now.`);
       }
 
-      // Validate generic activation input (e.g. Ravnica Signets require {1}) BEFORE mutating state or snapshotting
+      // Validate colored & generic activation inputs (e.g. Selvala requires {G}; Signets require {1}; Three Tree City requires {2} or falls back to {C})
       let poolAfterSignetInput = player.manaPool;
-      if (info.requiresGenericInput > 0) {
-        const genericCost = parseManaCost(`{${info.requiresGenericInput}}`);
-        const afterPay = payManaCost(player.manaPool, genericCost);
-        if (!afterPay) {
-          return fail(`${perm.card.name} requires {${info.requiresGenericInput}} to activate.`);
+      let inputAutoTapPlan: ReturnType<typeof computeAutoTapPlan> | null = null;
+      let inputAutoTapCost: ReturnType<typeof parseManaCost> | null = null;
+      const reqColors = info.requiresColoredInput ?? [];
+      const needsInput = info.requiresGenericInput > 0 || reqColors.length > 0;
+      if (needsInput) {
+        const inputStr = `${info.requiresGenericInput > 0 ? `{${info.requiresGenericInput}}` : ''}${reqColors.map((c) => `{${c}}`).join('')}`;
+        const inputCost = parseManaCost(inputStr);
+        const wantsThreeTreeColorless =
+          perm.card.name.trim().toLowerCase() === 'three tree city' && action.color === 'C';
+        const afterPay = wantsThreeTreeColorless ? null : payManaCost(player.manaPool, inputCost);
+        if (afterPay) {
+          poolAfterSignetInput = afterPay;
+        } else {
+          // Try auto-tapping other mana sources (excluding `perm` itself) to pay the activation fuel (e.g. {G} for Selvala or {2} for Three Tree City)
+          let autoPlan: ReturnType<typeof computeAutoTapPlan> | null = null;
+          if (!wantsThreeTreeColorless) {
+            const prevTapped = perm.tapped;
+            perm.tapped = true;
+            autoPlan = computeAutoTapPlan(next, player.id, inputCost);
+            perm.tapped = prevTapped;
+          }
+          if (autoPlan) {
+            inputAutoTapPlan = autoPlan;
+            inputAutoTapCost = inputCost;
+          } else if (perm.card.name.trim().toLowerCase() === 'three tree city') {
+            // Fall back cleanly to Three Tree City's free `{T}: Add {C}.` mode!
+            info = {
+              instanceId: perm.instanceId,
+              colors: ['C'],
+              amount: 1,
+              anyColor: false,
+              requiresGenericInput: 0,
+              priority: 12,
+            };
+          } else {
+            return fail(`${perm.card.name} requires ${inputStr} to activate.`);
+          }
         }
-        poolAfterSignetInput = afterPay;
       }
 
       recordUndoSnapshot(next, `${player.name} taps ${perm.card.name}`);
       next.actionSequence += 1;
-      player.manaPool = poolAfterSignetInput;
+      if (inputAutoTapPlan && inputAutoTapCost) {
+        executeAutoTap(next, player, inputAutoTapPlan.taps, events);
+        const afterFuel = payManaCost(player.manaPool, inputAutoTapCost);
+        if (!afterFuel) {
+          return fail(`${perm.card.name} could not pay activation mana cost.`);
+        }
+        player.manaPool = afterFuel;
+      } else {
+        player.manaPool = poolAfterSignetInput;
+      }
       perm.tapped = true;
 
       if (info.producesMultiBundle) {
@@ -4460,29 +4636,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           info.painDamage > 0 &&
           (!info.painColors || info.painColors.includes(chosenColor));
         if (dealsPain && info.painDamage) {
-          const dmgRep = applyDamageReplacements(
-            next,
-            perm.instanceId,
-            { kind: 'player', id: player.id },
-            info.painDamage,
-            false
-          );
-          if (!dmgRep.prevented && dmgRep.finalAmount > 0) {
-            const lifeRep = applyLifeChangeReplacements(next, player.id, -dmgRep.finalAmount);
-            if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
-              player.life += lifeRep.finalDelta;
-              recordTurnLifeChange(next, player.id, lifeRep.finalDelta);
-              if (lifeRep.finalDelta < 0) {
-                fireTriggers(
-                  next,
-                  'lose_life',
-                  { actorPlayerId: player.id, xValue: Math.abs(lifeRep.finalDelta) },
-                  events
-                );
-              }
-            }
-            events.push(`${perm.card.name} deals ${dmgRep.finalAmount} damage to ${player.name}.`);
-          }
+          applyReducerPlayerDamage(next, perm, player, info.painDamage, events);
         }
 
         const msg = `${player.name} taps ${perm.card.name} for ${producedAmount} {${chosenColor}}.`;
@@ -4937,11 +5091,122 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
+      // Class level-up abilities (CR 716.2a): sorcery speed & strictly sequential
+      const classLvlAction = chosen.actions.find(
+        (a): a is { type: 'scripted_handler'; scriptId: string } =>
+          a.type === 'scripted_handler' && a.scriptId.startsWith('v4:class_level_up:')
+      );
+      if (classLvlAction) {
+        if (!isActive || !isMainPhase || next.stack.length > 0) {
+          return fail('Class level abilities can only be activated as a sorcery.');
+        }
+        const targetLvl = parseInt(classLvlAction.scriptId.split(':')[2] ?? '2', 10) || 2;
+        const curLvl = parseInt(getInternalTagValue(perm, 'class_level') ?? '1', 10) || 1;
+        if (curLvl !== targetLvl - 1) {
+          return fail(`${perm.card.name} must be Level ${targetLvl - 1} to advance to Level ${targetLvl}.`);
+        }
+      }
+
+      // Kogla, the Titan Ape: {1}{G} bounce requires controlling a legal Human target
+      const isKoglaBounce = chosen.actions.some(
+        (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:kogla_bounce_human'
+      );
+      if (isKoglaBounce) {
+        const isLegalOwnHuman = (cid: string): boolean => {
+          const b = next.cards[cid];
+          if (!b || b.zone !== 'battlefield' || isPhasedOut(b) || b.controllerId !== player.id) return false;
+          const isHuman =
+            getActiveFaceTypeLine(b).toLowerCase().includes('human') ||
+            hasKeyword(b.card.keywords ?? [], 'changeling') ||
+            /\bchangeling\b/i.test(b.card.oracleText ?? '');
+          return isHuman && canTargetPermanent(next, cid, player.id);
+        };
+        if (actTargets.length > 0) {
+          const ref = actTargets[0];
+          if (ref.type !== 'card' || !isLegalOwnHuman(ref.instanceId)) {
+            return fail('Kogla requires a target Human you control.');
+          }
+        } else {
+          const hasHuman = next.zones.battlefield.some((bid) => bid !== perm.instanceId && isLegalOwnHuman(bid));
+          if (!hasHuman) {
+            return fail('You must control a Human to activate Kogla.');
+          }
+        }
+      }
+
+      // Camellia, the Seedmiser: Forage requires a Food you control OR 3+ cards in graveyard
+      const isCamelliaForage = chosen.actions.some(
+        (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:camellia_forage'
+      );
+      if (isCamelliaForage) {
+        const hasFood = next.zones.battlefield.some((bid) => {
+          const b = next.cards[bid];
+          return Boolean(
+            b &&
+              !isPhasedOut(b) &&
+              b.controllerId === player.id &&
+              getActiveFaceTypeLine(b).toLowerCase().includes('food')
+          );
+        });
+        const has3Gy = (next.zones.graveyards[player.id]?.length ?? 0) >= 3;
+        if (!hasFood && !has3Gy) {
+          return fail('Camellia requires a Food or 3 cards in your graveyard to Forage.');
+        }
+      }
+
+      // Lair of the Hydra: X cannot be 0 (`v4:animate_land:*:X`)
+      const isAnimateLandX = chosen.actions.some(
+        (a) =>
+          a.type === 'scripted_handler' &&
+          a.scriptId.startsWith('v4:animate_land:') &&
+          a.scriptId.split(':')[4]?.toUpperCase() === 'X'
+      );
+      if (isAnimateLandX && action.xValue !== undefined && action.xValue <= 0) {
+        return fail(`${perm.card.name}: X must be 1 or greater.`);
+      }
+
+      // Chatterfang: validate explicit X <= number of Squirrels controlled (while allowing X=0!)
+      const isChatterfangAct = chosen.actions.some(
+        (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:chatterfang_pump'
+      );
+      if (isChatterfangAct && action.xValue !== undefined && action.xValue > 0) {
+        const sqCount = next.zones.battlefield.filter((bid) => {
+          const b = next.cards[bid];
+          return Boolean(
+            b &&
+              !isPhasedOut(b) &&
+              b.controllerId === player.id &&
+              (getActiveFaceTypeLine(b).toLowerCase().includes('squirrel') ||
+                hasKeyword(b.card.keywords ?? [], 'changeling'))
+          );
+        }).length;
+        if (action.xValue > sqCount) {
+          return fail(`Chatterfang requires sacrificing ${action.xValue} Squirrels (only ${sqCount} controlled).`);
+        }
+      }
+
       const isOddAcornPump = chosen.actions.some(
         (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:odd_acorn_gang_pump'
       );
-      if (isOddAcornPump && (!isActive || !isMainPhase || next.stack.length > 0)) {
-        return fail("The Odd Acorn Gang's ability can only be activated as a sorcery.");
+      if (isOddAcornPump) {
+        if (!isActive || !isMainPhase || next.stack.length > 0) {
+          return fail("The Odd Acorn Gang's ability can only be activated as a sorcery.");
+        }
+        const hasUntappedSq = next.zones.battlefield.some((bid) => {
+          const b = next.cards[bid];
+          return Boolean(
+            b &&
+              !isPhasedOut(b) &&
+              b.controllerId === player.id &&
+              !b.tapped &&
+              (getActiveFaceTypeLine(b).toLowerCase().includes('squirrel') ||
+                hasKeyword(b.card.keywords ?? [], 'changeling')) &&
+              (!b.summoningSick || hasKeyword(getEffectiveKeywords(next, bid), 'haste'))
+          );
+        });
+        if (!hasUntappedSq) {
+          return fail('The Odd Acorn Gang requires an untapped Squirrel without summoning sickness.');
+        }
       }
       const isSquirrelNestAct = chosen.actions.some(
         (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:squirrel_nest_token'
@@ -4984,7 +5249,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       const manaCost = cost?.mana ? parseManaCost(cost.mana) : null;
       const actXValue =
         manaCost && manaCost.xCount > 0
-          ? Math.max(1, action.xValue ?? 1)
+          ? isAnimateLandX
+            ? Math.max(1, action.xValue ?? 1)
+            : Math.max(0, action.xValue ?? 1)
           : action.xValue;
       if (manaCost) {
         tapPlan = computeAutoTapPlan(next, player.id, manaCost, 0, actXValue ?? 0);
@@ -5023,6 +5290,13 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         player.manaPool = rem;
       }
       if (cost?.tap) perm.tapped = true;
+      // Squirrel Nest taps its enchanted land as part of activation cost!
+      if (isSquirrelNestAct && perm.attachedTo) {
+        const attachedLand = next.cards[perm.attachedTo];
+        if (attachedLand && attachedLand.zone === 'battlefield') {
+          attachedLand.tapped = true;
+        }
+      }
       if (cost?.life) {
         const lifeRep = applyLifeChangeReplacements(next, player.id, -cost.life);
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {

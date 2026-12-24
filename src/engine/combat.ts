@@ -514,9 +514,6 @@ export function getBlockIneligibilityReason(
   if (!blocker || !attacker) return 'Invalid creature';
   if (blocker.zone !== 'battlefield' || attacker.zone !== 'battlefield') return 'Not on battlefield';
   if (isPhasedOut(blocker) || isPhasedOut(attacker)) return 'Phased out';
-  if (!isActiveCreature(blocker, state.turnNumber) || !isActiveCreature(attacker, state.turnNumber)) {
-    return 'Not a creature';
-  }
   if (blocker.tapped) return 'Tapped';
 
   const layerMap = ctx
@@ -528,6 +525,12 @@ export function getBlockIneligibilityReason(
         : null;
   const atkChars = layerMap?.[attackerId] ?? null;
   const blkChars = layerMap?.[blockerId] ?? null;
+
+  const blkIsCreature = blkChars ? blkChars.isCreature : isActiveCreature(blocker, state.turnNumber);
+  const atkIsCreature = atkChars ? atkChars.isCreature : isActiveCreature(attacker, state.turnNumber);
+  if (!blkIsCreature || !atkIsCreature) {
+    return 'Not a creature';
+  }
 
   const atkKws = ctx ? ctx.getKeywords(attackerId) : getEffectiveKeywords(state, attackerId, layerMap);
   const blkKws = ctx ? ctx.getKeywords(blockerId) : getEffectiveKeywords(state, blockerId, layerMap);
@@ -956,11 +959,47 @@ export function executeDeclareBlockers(
   events.push(msg);
   appendLog(state, 'combat', msg, { actorPlayerId: playerId });
 
-  // Fire block triggers for creatures with "Whenever this creature attacks or blocks" (e.g. Elder Gargaroth)
+  // Fire block trigger ONLY for Elder Gargaroth directly (NEVER global fireTriggers('attacks'), which would
+  // falsely trigger Beastmaster Ascension or other attack triggers on block!)
   for (const decl of declarations) {
     const blk = state.cards[decl.blockerId];
-    if (blk && blk.card.name.trim().toLowerCase() === 'elder gargaroth') {
-      fireTriggers(state, 'attacks', { sourceInstanceId: blk.instanceId, actorPlayerId: playerId }, events);
+    if (
+      blk &&
+      !blk.faceDown &&
+      !blockCtx?.layerMap?.[blk.instanceId]?.abilitiesRemoved &&
+      blk.card.name.trim().toLowerCase() === 'elder gargaroth' &&
+      state.stack.length <= 40
+    ) {
+      state.stack.push({
+        id: `stk_block_${state.actionSequence}_${state.stack.length + 1}_${blk.instanceId}`,
+        kind: 'triggered_ability',
+        sourceInstanceId: blk.instanceId,
+        controllerId: blk.controllerId,
+        cardName: blk.card.name,
+        card: blk.card,
+        abilityText:
+          'Whenever Elder Gargaroth attacks or blocks, choose one — Create a 3/3 green Beast creature token; or you gain 3 life; or draw a card.',
+        targets: [],
+        automationTier: 'scripted',
+        compiledEffects: [
+          {
+            id: 'elder_gargaroth_block',
+            timing: 'triggered',
+            trigger: 'attacks',
+            actions: [{ type: 'scripted_handler', scriptId: 'v4:elder_gargaroth_choice' }],
+            description: 'Whenever Elder Gargaroth attacks or blocks, choose one — Create a 3/3 Beast; gain 3 life; or draw a card.',
+            tier: 'scripted',
+          },
+        ],
+        createdAtTurn: state.turnNumber,
+      });
+      const blkTrigMsg = `${blk.card.name}'s blocking trigger goes on the stack.`;
+      events.push(blkTrigMsg);
+      appendLog(state, 'ability', blkTrigMsg, {
+        actorPlayerId: blk.controllerId,
+        cardName: blk.card.name,
+        instanceId: blk.instanceId,
+      });
     }
   }
 
@@ -1651,29 +1690,57 @@ export function resolveCombatDamage(
     events.push(msg);
     appendLog(state, 'damage', msg, { cardName: inst.card.name, instanceId: id });
 
-    // Stuffy Doll: Whenever dealt damage, deals that much damage to the chosen player
+    // Stuffy Doll & Apex Altisaur combat damage hooks (respect faceDown + CR 613 Layer 6 ability removal!)
+    const hookBlocked = Boolean(inst.faceDown || combatLayerMap?.[id]?.abilitiesRemoved);
     const instLow = inst.card.name.trim().toLowerCase();
-    if (instLow === 'stuffy doll' && dmg.amount > 0) {
+    if (!hookBlocked && instLow === 'stuffy doll' && dmg.amount > 0) {
       const chosenPid =
         getInternalTagValue(inst, 'chosen_player') ??
         state.players.find((p) => p.id !== inst.controllerId && !p.eliminated)?.id;
       const chosenPlayer = chosenPid ? state.players.find((p) => p.id === chosenPid && !p.eliminated) : null;
       if (chosenPlayer) {
         const sdRep = applyDamageReplacements(state, id, { kind: 'player', id: chosenPlayer.id }, dmg.amount, false);
-        if (!sdRep.prevented && sdRep.finalAmount > 0) {
-          const lr = applyLifeChangeReplacements(state, chosenPlayer.id, -sdRep.finalAmount);
-          if (!lr.blocked && lr.finalDelta !== 0) {
-            chosenPlayer.life += lr.finalDelta;
+        if (sdRep.vigorTargetId && sdRep.vigorCounterCount && sdRep.vigorCounterCount > 0) {
+          const vt = state.cards[sdRep.vigorTargetId];
+          if (vt && vt.zone === 'battlefield') {
+            const cRep = applyCounterReplacements(state, vt.instanceId, '+1/+1', sdRep.vigorCounterCount, 'effect');
+            if (cRep.finalAmount > 0) {
+              vt.counters['+1/+1'] = (vt.counters['+1/+1'] ?? 0) + cRep.finalAmount;
+              fireTriggers(
+                state,
+                'counters_put',
+                { sourceInstanceId: vt.instanceId, actorPlayerId: vt.controllerId, counterType: '+1/+1' },
+                events
+              );
+            }
           }
-          const sdMsg = `Stuffy Doll deals ${sdRep.finalAmount} damage to ${chosenPlayer.name} (life: ${chosenPlayer.life}).`;
-          events.push(sdMsg);
-          appendLog(state, 'damage', sdMsg, { actorPlayerId: inst.controllerId, cardName: 'Stuffy Doll', instanceId: id });
+        } else if (!sdRep.prevented && sdRep.finalAmount > 0) {
+          if (sdRep.redirectToCreatureId && state.cards[sdRep.redirectToCreatureId]?.zone === 'battlefield') {
+            const redir = state.cards[sdRep.redirectToCreatureId];
+            redir.damageMarked += sdRep.finalAmount;
+            const sdKws = getEffectiveKeywords(state, id, combatLayerMap);
+            if (hasKeyword(sdKws, 'deathtouch')) {
+              setInternalTag(redir, 'deathtouch_damaged', '1');
+            }
+            const sdMsg = `Stuffy Doll's ${sdRep.finalAmount} damage to ${chosenPlayer.name} is redirected to ${redir.card.name}.`;
+            events.push(sdMsg);
+            appendLog(state, 'damage', sdMsg, { actorPlayerId: inst.controllerId, cardName: 'Stuffy Doll', instanceId: id });
+          } else {
+            const lr = applyLifeChangeReplacements(state, chosenPlayer.id, -sdRep.finalAmount);
+            if (!lr.blocked && lr.finalDelta !== 0) {
+              chosenPlayer.life += lr.finalDelta;
+              recordTurnLifeChange(state, chosenPlayer.id, lr.finalDelta);
+            }
+            const sdMsg = `Stuffy Doll deals ${sdRep.finalAmount} damage to ${chosenPlayer.name} (life: ${chosenPlayer.life}).`;
+            events.push(sdMsg);
+            appendLog(state, 'damage', sdMsg, { actorPlayerId: inst.controllerId, cardName: 'Stuffy Doll', instanceId: id });
+          }
         }
       }
     }
 
     // Apex Altisaur Enrage: Whenever dealt damage, fights up to one target opposing creature (capped at 3/turn)
-    if (instLow === 'apex altisaur' && dmg.amount > 0) {
+    if (!hookBlocked && instLow === 'apex altisaur' && dmg.amount > 0) {
       const enrageKey = `enrage_t${state.turnNumber}`;
       const used = parseInt(getInternalTagValue(inst, enrageKey) ?? '0', 10) || 0;
       if (used < 3 && state.stack.length <= 40) {

@@ -3232,16 +3232,67 @@ export function evaluateContinuousEffects(
       keywords.set(kwEntries[k][0], kwEntries[k][1]);
     }
 
+    // Layer 1 (CR 707.2): Copiable values for active Clones (Phyrexian Metamorph, Mirrorhall Mimic, Spark Double, etc.)
+    let activeName = base.activeName;
+    let supertypes = base.supertypes.length === 0 ? [] : base.supertypes.slice();
+    let cardTypes = base.cardTypes.length === 0 ? [] : base.cardTypes.slice();
+    let subtypes = base.subtypes.length === 0 ? [] : base.subtypes.slice();
+    let canonicalTypeLine: string | null = base.canonicalTypeLine;
+    let initPower = base.initialPower;
+    let initToughness = base.initialToughness;
+    if (
+      instance.zone === 'battlefield' &&
+      (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 &&
+      instance.notes
+    ) {
+      const readTag = (k: string): string | null => {
+        const prefix = `__${k}:`;
+        for (const part of instance.notes!.split(' | ')) {
+          const trimmed = part.trim();
+          if (trimmed.startsWith(prefix)) return trimmed.slice(prefix.length);
+        }
+        return null;
+      };
+      const copyName = readTag('sakashima_copy_name');
+      if (copyName) activeName = copyName;
+      const copyType = readTag('sakashima_copy_type');
+      if (copyType) {
+        const parsedCopy = parseTypeLineCached(copyType);
+        supertypes = parsedCopy.supertypes.slice();
+        cardTypes = parsedCopy.cardTypes.slice();
+        subtypes = parsedCopy.subtypes.slice();
+        canonicalTypeLine = parsedCopy.canonicalTypeLine;
+      }
+      const copyIsCrea = cardTypes.includes('Creature');
+      if (copyIsCrea) {
+        const cp = parseInt(readTag('sakashima_copy_pow') ?? '', 10);
+        const ct = parseInt(readTag('sakashima_copy_tgh') ?? '', 10);
+        if (!Number.isNaN(cp)) initPower = cp;
+        if (!Number.isNaN(ct)) initToughness = ct;
+      } else {
+        initPower = null;
+        initToughness = null;
+      }
+      keywords.clear();
+      const copyKws = readTag('sakashima_copy_kws');
+      if (copyKws) {
+        for (const rawKw of copyKws.split('|')) {
+          const trimmed = rawKw.trim();
+          if (trimmed) keywords.set(trimmed.toLowerCase(), trimmed);
+        }
+      }
+    }
+
     working.set(instanceId, {
       instance,
-      activeName: base.activeName,
+      activeName,
       activeOracleText: base.activeOracleText,
       activeManaCost: base.activeManaCost,
       isTokenPrefix: base.isTokenPrefix,
-      supertypes: base.supertypes.length === 0 ? [] : base.supertypes.slice(),
-      cardTypes: base.cardTypes.length === 0 ? [] : base.cardTypes.slice(),
-      subtypes: base.subtypes.length === 0 ? [] : base.subtypes.slice(),
-      canonicalTypeLine: base.canonicalTypeLine,
+      supertypes,
+      cardTypes,
+      subtypes,
+      canonicalTypeLine,
       colors: base.colors.length === 0 ? [] : base.colors.slice(),
       producedMana: base.producedMana.length === 0 ? [] : base.producedMana.slice(),
       layerGrantedMana: [],
@@ -3251,10 +3302,10 @@ export function evaluateContinuousEffects(
       abilitiesRemoved: false,
       powerSpec: base.powerSpec,
       toughnessSpec: base.toughnessSpec,
-      power: base.initialPower,
-      toughness: base.initialToughness,
-      basePower: base.initialPower,
-      baseToughness: base.initialToughness,
+      power: initPower,
+      toughness: initToughness,
+      basePower: initPower,
+      baseToughness: initToughness,
       phasedOut,
       bfIndex,
       timestamp: getPermanentTimestamp(instance, bfIndex),
@@ -3299,7 +3350,7 @@ export function evaluateContinuousEffects(
   const hadLayer4Effects = layer4Effects.length > 0;
   resolveLayerEffectsWithDependencies(layer4Effects, working);
 
-  // Manual Base P/T Overrides animate non-creature battlefield permanents (Vehicles, Manlands, Artifacts) in Layer 4
+  // Manual Base P/T Overrides and Crewed Vehicles animate non-creature battlefield permanents in Layer 4
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
     if (!w || w.phasedOut) continue;
@@ -3315,6 +3366,27 @@ export function evaluateContinuousEffects(
         sourceInstanceId: bfId,
         sourceName: 'Manual Base P/T Override',
         description: 'Animated as a Creature via manual base P/T override.',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
+      });
+    } else if (
+      !w.cardTypes.includes('Creature') &&
+      w.instance.notes &&
+      w.instance.notes.includes('__crewed_') &&
+      w.instance.notes
+        .split(' | ')
+        .some(
+          (p) =>
+            p.trim() === `__crewed_until_eot:${state.turnNumber}` ||
+            p.trim() === `__crewed_turn:${state.turnNumber}`
+        )
+    ) {
+      w.cardTypes.push('Creature');
+      w.canonicalTypeLine = null;
+      w.appliedEffects.push({
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: w.activeName,
+        description: 'Crewed Vehicle becomes an artifact creature until end of turn (CR 702.122).',
         timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
       });
     }

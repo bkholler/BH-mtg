@@ -194,10 +194,11 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
       return m[1].toLowerCase().includes('creature');
     }
   }
+  if (isCrewedVehicle(instance, turnNumber)) return true;
   if (instance.activeFaceIndex !== undefined) {
     return getActiveFaceTypeLine(instance).toLowerCase().includes('creature');
   }
-  return isCreature(instance.card) || isCrewedVehicle(instance, turnNumber);
+  return isCreature(instance.card);
 }
 
 /** Return true when `instance`'s currently active face is an Aura (handles DFCs like Mirrorhall Mimic // Ghastly Mimicry). */
@@ -492,6 +493,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
         inst.card.toughness?.includes('*') ||
         (inst.counters['__switch_pt'] ?? 0) > 0 ||
         (inst.counters['__phased_out'] ?? 0) > 0 ||
+        (inst.counters['__sakashima_clone_active'] ?? 0) > 0 ||
         (inst.notes &&
           (inst.notes.includes('__switch_pt') ||
             inst.notes.includes('phased_out') ||
@@ -515,6 +517,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
       perm.baseToughnessOverride !== undefined ||
       (perm.removedKeywords && perm.removedKeywords.length > 0) ||
       (perm.counters['__switch_pt'] ?? 0) > 0 ||
+      (perm.counters['__sakashima_clone_active'] ?? 0) > 0 ||
       Boolean(
         perm.notes &&
           (perm.notes.includes('__switch_pt') ||
