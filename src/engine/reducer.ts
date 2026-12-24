@@ -21,7 +21,6 @@ import type {
 } from '@/types';
 import {
   createFallbackCardData,
-  createTokenCardInstance,
   getEffectiveKeywords,
   hasActiveLayerEffects,
   hasFlash,
@@ -60,6 +59,18 @@ import {
   type RequiredTargetKind,
 } from './effects';
 import { evaluateCardCharacteristics } from './layers';
+import {
+  executeManualTabletopAction,
+  getFullManualLegalActions,
+  handleFullManualActivateAbility,
+  handleFullManualCastSpell,
+  handleFullManualDeclareAttackers,
+  handleFullManualDeclareBlockers,
+  handleFullManualPlayLand,
+  handleFullManualTapForMana,
+  isFullManualMode,
+  resolveFullManualStackItem,
+} from './manualActions';
 import {
   activateCycling,
   buildModalPendingChoice,
@@ -153,6 +164,7 @@ export const DEFAULT_GAME_SETTINGS: GameSettings = {
   allowUndo: true,
   softLegalityWarnings: true,
   format: 'commander',
+  rulesMode: 'auto',
 };
 
 const MAX_UNDO_SNAPSHOTS = 20;
@@ -181,6 +193,8 @@ function deepCloneState(state: GameState): GameState {
       counters: { ...c.counters },
       grantedKeywords: [...c.grantedKeywords],
       tempGrantedKeywords: c.tempGrantedKeywords ? [...c.tempGrantedKeywords] : undefined,
+      removedKeywords: c.removedKeywords ? [...c.removedKeywords] : undefined,
+      visibleToPlayerIds: c.visibleToPlayerIds ? [...c.visibleToPlayerIds] : undefined,
     };
   }
 
@@ -198,6 +212,8 @@ function deepCloneState(state: GameState): GameState {
     passedPriorityPlayerIds: [...state.passedPriorityPlayerIds],
     players: state.players.map((p) => ({
       ...p,
+      playerCounters: p.playerCounters ? { ...p.playerCounters } : undefined,
+      emblems: p.emblems ? p.emblems.map((e) => ({ ...e })) : undefined,
       commanderDamageTaken: { ...p.commanderDamageTaken },
       commanderTax: { ...p.commanderTax },
       manaPool: { ...p.manaPool },
@@ -246,6 +262,27 @@ function deepCloneState(state: GameState): GameState {
       : null,
     log: [...state.log],
     winnerIds: state.winnerIds ? [...state.winnerIds] : undefined,
+    markers: state.markers
+      ? {
+          ...state.markers,
+          ringLevelByPlayer: state.markers.ringLevelByPlayer
+            ? { ...state.markers.ringLevelByPlayer }
+            : undefined,
+          citysBlessingByPlayer: state.markers.citysBlessingByPlayer
+            ? { ...state.markers.citysBlessingByPlayer }
+            : undefined,
+          dungeonRoomByPlayer: state.markers.dungeonRoomByPlayer
+            ? { ...state.markers.dungeonRoomByPlayer }
+            : undefined,
+        }
+      : undefined,
+    activePeeks: state.activePeeks
+      ? state.activePeeks.map((pk) => ({
+          ...pk,
+          cardInstanceIds: [...pk.cardInstanceIds],
+        }))
+      : undefined,
+    extraTurnQueue: state.extraTurnQueue ? [...state.extraTurnQueue] : undefined,
     // Undo snapshots are immutable once created — shallow-copy array only (avoids O(N^2) JSON cloning!)
     undoHistory: state.undoHistory ? [...state.undoHistory] : undefined,
   };
@@ -699,6 +736,9 @@ export function getLegalActions(
   };
 
   if (state.status !== 'playing') return empty;
+  if (isFullManualMode(state)) {
+    return getFullManualLegalActions(state, playerId);
+  }
   const player = state.players.find((p) => p.id === playerId);
   if (!player || player.eliminated) return empty;
   if (state.pendingChoice !== null) return empty;
@@ -886,7 +926,10 @@ function beginNewTurn(state: GameState, events: string[]): void {
     return;
   }
 
-  emptyAllManaPools(state);
+  const fullManual = isFullManualMode(state);
+  if (!fullManual) {
+    emptyAllManaPools(state);
+  }
   setStep(state, 'untap');
   state.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
 
@@ -894,10 +937,12 @@ function beginNewTurn(state: GameState, events: string[]): void {
   events.push(turnMsg);
   appendLog(state, 'turn', turnMsg, { actorPlayerId: active.id });
 
-  // CR 502.1: Phasing in happens at the very beginning of active player's untap step BEFORE untapping!
-  phaseInPlayerBoard(state, active.id, events);
-  // CR 701.38b: Goad effects created by `active` expire as `active`'s next turn begins
-  clearExpiredGoadsForPlayer(state, active.id);
+  if (!fullManual) {
+    // CR 502.1: Phasing in happens at the very beginning of active player's untap step BEFORE untapping!
+    phaseInPlayerBoard(state, active.id, events);
+    // CR 701.38b: Goad effects created by `active` expire as `active`'s next turn begins
+    clearExpiredGoadsForPlayer(state, active.id);
+  }
 
   // Untap step (no priority in MTG): untap non-phased permanents, clear summoning sickness, reset land plays
   for (const id of state.zones.battlefield) {
@@ -911,7 +956,7 @@ function beginNewTurn(state: GameState, events: string[]): void {
     inst.summoningSick = false;
   }
 
-  const extraLands = getExtraLandDropsForPlayer(state, active.id);
+  const extraLands = fullManual ? 0 : getExtraLandDropsForPlayer(state, active.id);
   active.landPlaysPerTurn = 1 + extraLands;
   active.landPlaysRemaining = active.landPlaysPerTurn;
   // CR 702.40 (Storm): Reset cardsCastThisTurn = 0 for ALL players at the start of every turn!
@@ -919,18 +964,22 @@ function beginNewTurn(state: GameState, events: string[]): void {
     p.cardsCastThisTurn = 0;
   }
 
-  // Immediately advance from Untap -> Upkeep and fire upkeep triggers
+  // Immediately advance from Untap -> Upkeep
   setStep(state, 'upkeep');
   state.priorityPlayerIndex = state.activePlayerIndex;
-  fireTriggers(state, 'upkeep', { actorPlayerId: active.id }, events);
-  runStateBasedActions(state, events, (deadId, deadCtrl) =>
-    fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
-  );
+  if (!fullManual) {
+    fireTriggers(state, 'upkeep', { actorPlayerId: active.id }, events);
+    runStateBasedActions(state, events, (deadId, deadCtrl) =>
+      fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+    );
+  }
 }
 
 /** Finish cleanup step (after any required discard down to 7) and advance to the next player's turn. */
 function completeCleanupAndStartNextTurn(state: GameState, events: string[]): void {
-  // Clear marked damage, until-end-of-turn buffs/keywords, and temporary control steals (e.g. Act of Treason)
+  const fullManual = isFullManualMode(state);
+
+  // Clear marked damage, until-end-of-turn buffs/keywords, and (in auto mode) temporary control steals
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst) continue;
@@ -941,59 +990,87 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     removeInternalTag(inst, 'deathtouch_damaged');
     removeInternalTag(inst, 'unblockable_eot');
 
-    const prevCtrl = getInternalTagValue(inst, 'return_control_eot');
-    if (prevCtrl !== null) {
-      const prevPlayer = state.players.find((p) => p.id === prevCtrl && !p.eliminated);
-      const nextControllerId = prevPlayer ? prevPlayer.id : inst.ownerId;
-      if (inst.controllerId !== nextControllerId) {
-        inst.controllerId = nextControllerId;
-        inst.summoningSick = isCreature(inst.card);
-        removePermanentFromCombat(state, inst.instanceId);
+    if (!fullManual) {
+      const prevCtrl = getInternalTagValue(inst, 'return_control_eot');
+      if (prevCtrl !== null) {
+        const prevPlayer = state.players.find((p) => p.id === prevCtrl && !p.eliminated);
+        const nextControllerId = prevPlayer ? prevPlayer.id : inst.ownerId;
+        if (inst.controllerId !== nextControllerId) {
+          inst.controllerId = nextControllerId;
+          inst.summoningSick = isCreature(inst.card);
+          removePermanentFromCombat(state, inst.instanceId);
+        }
+        removeInternalTag(inst, 'return_control_eot');
+        const returnName =
+          state.players.find((p) => p.id === inst.controllerId)?.name ?? inst.controllerId;
+        const msg = `Control of ${inst.card.name} returns to ${returnName}.`;
+        events.push(msg);
+        appendLog(state, 'zone', msg, {
+          actorPlayerId: inst.controllerId,
+          cardName: inst.card.name,
+          instanceId: inst.instanceId,
+        });
       }
-      removeInternalTag(inst, 'return_control_eot');
-      const returnName =
-        state.players.find((p) => p.id === inst.controllerId)?.name ?? inst.controllerId;
-      const msg = `Control of ${inst.card.name} returns to ${returnName}.`;
-      events.push(msg);
-      appendLog(state, 'zone', msg, {
-        actorPlayerId: inst.controllerId,
-        cardName: inst.card.name,
-        instanceId: inst.instanceId,
-      });
     }
   }
 
-  emptyAllManaPools(state);
+  if (!fullManual) {
+    emptyAllManaPools(state);
+  }
   state.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
 
-  runStateBasedActions(state, events, (deadId, deadCtrl) =>
-    fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
-  );
-  if (state.status === 'finished') return;
-
-  // Check for granted extra turns (Time Warp / Nexus of Fate / v4:extra_turn)
-  let extraTurnPlayerIdx = -1;
-  const activePlayer = state.players[state.activePlayerIndex];
-  const candidatePlayers = activePlayer
-    ? [activePlayer, ...state.players.filter((p) => p.id !== activePlayer.id)]
-    : state.players;
-  for (const p of candidatePlayers) {
-    if (p.eliminated) continue;
-    const extraTurnCard = Object.values(state.cards).find(
-      (c) => c && c.ownerId === p.id && (parseInt(getInternalTagValue(c, 'player_extra_turns') ?? '0', 10) || 0) > 0
+  if (!fullManual) {
+    runStateBasedActions(state, events, (deadId, deadCtrl) =>
+      fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
     );
-    if (extraTurnCard) {
-      const remaining = (parseInt(getInternalTagValue(extraTurnCard, 'player_extra_turns') ?? '0', 10) || 0) - 1;
-      if (remaining > 0) {
-        setInternalTag(extraTurnCard, 'player_extra_turns', String(remaining));
-      } else {
-        removeInternalTag(extraTurnCard, 'player_extra_turns');
+    if (state.status === 'finished') return;
+  }
+
+  // Check manual extraTurnQueue first (FIFO), then granted auto extra turns
+  let extraTurnPlayerIdx = -1;
+  if (state.extraTurnQueue && state.extraTurnQueue.length > 0) {
+    while (state.extraTurnQueue.length > 0) {
+      const queuedId = state.extraTurnQueue.shift()!;
+      const idx = state.players.findIndex((pl) => pl.id === queuedId && !pl.eliminated);
+      if (idx !== -1) {
+        extraTurnPlayerIdx = idx;
+        const p = state.players[idx];
+        const msg = `${p.name} takes an extra turn!`;
+        events.push(msg);
+        appendLog(state, 'system', msg, { actorPlayerId: p.id });
+        break;
       }
-      extraTurnPlayerIdx = state.players.findIndex((pl) => pl.id === p.id);
-      const msg = `${p.name} takes an extra turn!`;
-      events.push(msg);
-      appendLog(state, 'system', msg, { actorPlayerId: p.id });
-      break;
+    }
+    if (state.extraTurnQueue.length === 0) state.extraTurnQueue = undefined;
+  }
+
+  if (extraTurnPlayerIdx === -1 && !fullManual) {
+    const activePlayer = state.players[state.activePlayerIndex];
+    const candidatePlayers = activePlayer
+      ? [activePlayer, ...state.players.filter((p) => p.id !== activePlayer.id)]
+      : state.players;
+    for (const p of candidatePlayers) {
+      if (p.eliminated) continue;
+      const extraTurnCard = Object.values(state.cards).find(
+        (c) =>
+          c &&
+          c.ownerId === p.id &&
+          (parseInt(getInternalTagValue(c, 'player_extra_turns') ?? '0', 10) || 0) > 0
+      );
+      if (extraTurnCard) {
+        const remaining =
+          (parseInt(getInternalTagValue(extraTurnCard, 'player_extra_turns') ?? '0', 10) || 0) - 1;
+        if (remaining > 0) {
+          setInternalTag(extraTurnCard, 'player_extra_turns', String(remaining));
+        } else {
+          removeInternalTag(extraTurnCard, 'player_extra_turns');
+        }
+        extraTurnPlayerIdx = state.players.findIndex((pl) => pl.id === p.id);
+        const msg = `${p.name} takes an extra turn!`;
+        events.push(msg);
+        appendLog(state, 'system', msg, { actorPlayerId: p.id });
+        break;
+      }
     }
   }
 
@@ -1008,32 +1085,37 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
 function advanceToNextStep(state: GameState, events: string[]): void {
   if (state.status !== 'playing') return;
 
-  emptyAllManaPools(state);
+  const fullManual = isFullManualMode(state);
+  if (!fullManual) {
+    emptyAllManaPools(state);
+  }
   const active = state.players[state.activePlayerIndex];
 
   switch (state.step) {
     case 'untap': {
       setStep(state, 'upkeep');
       state.priorityPlayerIndex = state.activePlayerIndex;
-      if (active) fireTriggers(state, 'upkeep', { actorPlayerId: active.id }, events);
+      if (!fullManual && active) fireTriggers(state, 'upkeep', { actorPlayerId: active.id }, events);
       break;
     }
 
     case 'upkeep': {
       setStep(state, 'draw');
       state.priorityPlayerIndex = state.activePlayerIndex;
-      // Commander Rule 103.8c: In 1v1 (2 players), starting player skips Turn 1 draw;
-      // in 3+ player Commander pods and Solo Goldfish (1 player), starting player draws on Turn 1.
-      const skipFirstTurnDraw = state.turnNumber === 1 && state.players.length === 2;
-      if (active && !active.eliminated && !skipFirstTurnDraw) {
-        drawCardsForPlayer(state, active.id, 1, events);
-      }
-      runStateBasedActions(state, events, (deadId, deadCtrl) =>
-        fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
-      );
-      if (state.status === 'playing' && active?.eliminated) {
-        state.activePlayerIndex = getNextAlivePlayerIndex(state, state.activePlayerIndex);
-        beginNewTurn(state, events);
+      if (!fullManual) {
+        // Commander Rule 103.8c: In 1v1 (2 players), starting player skips Turn 1 draw;
+        // in 3+ player Commander pods and Solo Goldfish (1 player), starting player draws on Turn 1.
+        const skipFirstTurnDraw = state.turnNumber === 1 && state.players.length === 2;
+        if (active && !active.eliminated && !skipFirstTurnDraw) {
+          drawCardsForPlayer(state, active.id, 1, events);
+        }
+        runStateBasedActions(state, events, (deadId, deadCtrl) =>
+          fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+        );
+        if (state.status === 'playing' && active?.eliminated) {
+          state.activePlayerIndex = getNextAlivePlayerIndex(state, state.activePlayerIndex);
+          beginNewTurn(state, events);
+        }
       }
       break;
     }
@@ -1042,7 +1124,7 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       setStep(state, 'precombat_main');
       state.priorityPlayerIndex = state.activePlayerIndex;
       // CR 714.3b: At the beginning of active player's precombat main phase, put a lore counter on each Saga they control and trigger matching chapter
-      if (active && !active.eliminated) {
+      if (!fullManual && active && !active.eliminated) {
         for (const bfId of [...state.zones.battlefield]) {
           const saga = state.cards[bfId];
           if (!saga || isPhasedOut(saga) || saga.controllerId !== active.id) continue;
@@ -1139,11 +1221,15 @@ function advanceToNextStep(state: GameState, events: string[]): void {
     case 'declare_blockers': {
       if (hasFirstStrikeDamageStep(state)) {
         setStep(state, 'first_strike_damage');
-        resolveCombatDamage(state, true, events);
+        if (!fullManual) {
+          resolveCombatDamage(state, true, events);
+        }
         state.priorityPlayerIndex = state.activePlayerIndex;
       } else {
         setStep(state, 'combat_damage');
-        resolveCombatDamage(state, false, events);
+        if (!fullManual) {
+          resolveCombatDamage(state, false, events);
+        }
         state.priorityPlayerIndex = state.activePlayerIndex;
       }
       break;
@@ -1151,7 +1237,9 @@ function advanceToNextStep(state: GameState, events: string[]): void {
 
     case 'first_strike_damage': {
       setStep(state, 'combat_damage');
-      resolveCombatDamage(state, false, events);
+      if (!fullManual) {
+        resolveCombatDamage(state, false, events);
+      }
       state.priorityPlayerIndex = state.activePlayerIndex;
       break;
     }
@@ -1218,7 +1306,7 @@ function advanceToNextStep(state: GameState, events: string[]): void {
     case 'postcombat_main': {
       setStep(state, 'end_step');
       state.priorityPlayerIndex = state.activePlayerIndex;
-      if (active) {
+      if (!fullManual && active) {
         handleMonarchEndStepDraw(state, active.id, events);
         fireTriggers(state, 'end_step', { actorPlayerId: active.id }, events);
       }
@@ -1227,8 +1315,8 @@ function advanceToNextStep(state: GameState, events: string[]): void {
 
     case 'end_step': {
       setStep(state, 'cleanup');
-      // Enforce max hand size 7 during cleanup (unless player controls Reliquary Tower, etc.)
-      if (active && !active.eliminated && !hasUnlimitedHandSize(state, active.id)) {
+      // Enforce max hand size 7 during cleanup in auto mode (unless player controls Reliquary Tower, etc.)
+      if (!fullManual && active && !active.eliminated && !hasUnlimitedHandSize(state, active.id)) {
         const hand = state.zones.hands[active.id] ?? [];
         if (hand.length > 7) {
           const excess = hand.length - 7;
@@ -1298,9 +1386,17 @@ function processPassPriority(
     if (allPassed) {
       state.passedPriorityPlayerIds = [];
       if (state.stack.length > 0) {
-        const res = resolveTopOfStack(state);
-        events.push(...res.events);
-        if (res.manualAssistNeeded) manualAssistNeeded = res.manualAssistNeeded;
+        const topItem = state.stack[state.stack.length - 1];
+        if (
+          isFullManualMode(state) ||
+          (topItem?.isCopy && topItem.card && !isInstant(topItem.card) && !isSorcery(topItem.card))
+        ) {
+          resolveFullManualStackItem(state, { mode: 'resolve' }, events);
+        } else {
+          const res = resolveTopOfStack(state);
+          events.push(...res.events);
+          if (res.manualAssistNeeded) manualAssistNeeded = res.manualAssistNeeded;
+        }
         if (state.status === 'finished') return { manualAssistNeeded };
 
         // Active player gets priority after every stack item resolves
@@ -1861,251 +1957,20 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     recordUndoSnapshot(next, `Manual action: ${action.type}`);
     next.actionSequence += 1;
 
+    if (action.type.startsWith('MANUAL_') || action.type === 'UNTAP_ALL') {
+      const manualRes = executeManualTabletopAction(next, action, events);
+      if (!manualRes.ok) {
+        return fail(manualRes.error ?? 'Manual tabletop action failed.');
+      }
+      if (!isFullManualMode(next)) {
+        runStateBasedActions(next, events, (deadId, deadCtrl) =>
+          fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+        );
+      }
+      return { state: next, ok: true, events };
+    }
+
     switch (action.type) {
-      case 'MANUAL_ADJUST_LIFE': {
-        const target = next.players.find((p) => p.id === action.targetPlayerId);
-        if (!target) return fail('Target player not found.');
-        target.life += action.delta;
-        const msg = `[Tabletop Assist] ${target.name}'s life adjusted by ${action.delta >= 0 ? '+' : ''}${action.delta} (now ${target.life}).`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
-        break;
-      }
-
-      case 'MANUAL_ADJUST_POISON': {
-        const target = next.players.find((p) => p.id === action.targetPlayerId);
-        if (!target) return fail('Target player not found.');
-        target.poison = Math.max(0, target.poison + action.delta);
-        const msg = `[Tabletop Assist] ${target.name}'s poison set to ${target.poison}.`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
-        break;
-      }
-
-      case 'MANUAL_ADJUST_COMMANDER_DAMAGE': {
-        const target = next.players.find((p) => p.id === action.targetPlayerId);
-        if (!target) return fail('Target player not found.');
-        const prev = target.commanderDamageTaken[action.commanderInstanceId] ?? 0;
-        const updated = Math.max(0, prev + action.delta);
-        target.commanderDamageTaken[action.commanderInstanceId] = updated;
-        const cmdName = next.cards[action.commanderInstanceId]?.card.name ?? 'Commander';
-        const msg = `[Tabletop Assist] ${target.name}'s commander damage from ${cmdName} set to ${updated}.`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
-        break;
-      }
-
-      case 'MANUAL_DRAW': {
-        const targetId = action.targetPlayerId ?? action.playerId;
-        const count = Math.max(0, action.count);
-        drawCardsForPlayer(next, targetId, count, events, true);
-        const target = next.players.find((p) => p.id === targetId);
-        const msg = `[Tabletop Assist] ${target?.name ?? targetId} drew ${count} card(s).`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
-        break;
-      }
-
-      case 'MANUAL_MILL': {
-        const targetId = action.targetPlayerId ?? action.playerId;
-        const lib = next.zones.libraries[targetId] ?? [];
-        const count = Math.min(Math.max(0, action.count), lib.length);
-        for (let i = 0; i < count; i++) {
-          const topId = next.zones.libraries[targetId][0];
-          if (topId) moveCardToZone(next, topId, 'graveyard', { events });
-        }
-        const target = next.players.find((p) => p.id === targetId);
-        const msg = `[Tabletop Assist] ${target?.name ?? targetId} milled ${count} card(s).`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
-        break;
-      }
-
-      case 'MANUAL_MOVE_CARD': {
-        const card = next.cards[action.instanceId];
-        if (!card) return fail('Card not found.');
-        const fromZone = card.zone;
-        const wasOnBattlefield = fromZone === 'battlefield';
-        const prevControllerId = card.controllerId;
-        const targetControllerId =
-          action.toZone === 'battlefield' && wasOnBattlefield
-            ? action.toOwnerId ?? (action.playerId !== prevControllerId ? action.playerId : prevControllerId)
-            : action.toOwnerId;
-
-        // Remove from stack if it was on the stack
-        next.stack = next.stack.filter((s) => s.sourceInstanceId !== action.instanceId);
-        moveCardToZone(next, action.instanceId, action.toZone, {
-          toOwnerId: targetControllerId,
-          position: action.position,
-          faceDown: action.faceDown,
-          tapped: action.tapped,
-          skipCommanderReplacement: true,
-          isManualOverride: true,
-          events,
-        });
-
-        const isControllerSteal =
-          wasOnBattlefield &&
-          action.toZone === 'battlefield' &&
-          targetControllerId !== undefined &&
-          targetControllerId !== prevControllerId;
-        const isHiddenToHidden =
-          (fromZone === 'hand' || fromZone === 'library') &&
-          (action.toZone === 'hand' || action.toZone === 'library');
-        const newControllerName =
-          next.players.find((p) => p.id === targetControllerId)?.name ?? targetControllerId;
-        const msg = isControllerSteal
-          ? `[Tabletop Assist] ${newControllerName} gained control of ${card.card.name}.`
-          : isHiddenToHidden
-          ? `[Tabletop Assist] Moved a hidden card to ${action.toZone}.`
-          : `[Tabletop Assist] Moved ${card.card.name} to ${action.toZone}.`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, {
-          actorPlayerId: action.playerId,
-          cardName: isHiddenToHidden ? undefined : card.card.name,
-          instanceId: isHiddenToHidden ? undefined : card.instanceId,
-          isManualOverride: true,
-        });
-        break;
-      }
-
-      case 'MANUAL_TOGGLE_TAP': {
-        const card = next.cards[action.instanceId];
-        if (!card) return fail('Card not found.');
-        card.tapped = action.tapped !== undefined ? action.tapped : !card.tapped;
-        const msg = `[Tabletop Assist] ${card.card.name} ${card.tapped ? 'tapped' : 'untapped'}.`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, {
-          actorPlayerId: action.playerId,
-          cardName: card.card.name,
-          instanceId: card.instanceId,
-          isManualOverride: true,
-        });
-        break;
-      }
-
-      case 'MANUAL_ADD_COUNTER': {
-        const card = next.cards[action.instanceId];
-        if (!card) return fail('Card not found.');
-        const updated = (card.counters[action.counterType] ?? 0) + action.delta;
-        if (updated <= 0) {
-          delete card.counters[action.counterType];
-        } else {
-          card.counters[action.counterType] = updated;
-        }
-        const msg = `[Tabletop Assist] ${card.card.name} ${action.counterType} counters: ${Math.max(0, updated)}.`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, {
-          actorPlayerId: action.playerId,
-          cardName: card.card.name,
-          instanceId: card.instanceId,
-          isManualOverride: true,
-        });
-        break;
-      }
-
-      case 'MANUAL_MODIFY_PT': {
-        const card = next.cards[action.instanceId];
-        if (!card) return fail('Card not found.');
-        if (action.untilEndOfTurn) {
-          card.tempPowerMod += action.powerDelta;
-          card.tempToughnessMod += action.toughnessDelta;
-        } else {
-          card.powerMod += action.powerDelta;
-          card.toughnessMod += action.toughnessDelta;
-        }
-        const msg = `[Tabletop Assist] ${card.card.name} gets ${action.powerDelta >= 0 ? '+' : ''}${action.powerDelta}/${action.toughnessDelta >= 0 ? '+' : ''}${action.toughnessDelta}${action.untilEndOfTurn ? ' until end of turn' : ''}.`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, {
-          actorPlayerId: action.playerId,
-          cardName: card.card.name,
-          instanceId: card.instanceId,
-          isManualOverride: true,
-        });
-        break;
-      }
-
-      case 'MANUAL_CREATE_TOKEN': {
-        const ctrlId = action.controllerId ?? action.playerId;
-        const count = Math.max(1, Math.min(25, action.count ?? 1));
-        for (let i = 0; i < count; i++) {
-          const tokId = `tok_manual_${next.actionSequence}_${i}_${Object.keys(next.cards).length}`;
-          next.cards[tokId] = createTokenCardInstance({
-            instanceId: tokId,
-            controllerId: ctrlId,
-            name: action.name,
-            power: action.power,
-            toughness: action.toughness,
-            colors: action.colors,
-            typeLine: action.typeLine ?? `Token Creature — ${action.name}`,
-            keywords: action.keywords,
-            tapped: action.tapped,
-            turnNumber: next.turnNumber,
-          });
-          next.zones.battlefield.push(tokId);
-        }
-        const msg = `[Tabletop Assist] Created ${count} ${action.power}/${action.toughness} ${action.name} token(s).`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
-        break;
-      }
-
-      case 'MANUAL_SHUFFLE_LIBRARY': {
-        const targetId = action.targetPlayerId ?? action.playerId;
-        shufflePlayerLibrary(next, targetId);
-        const target = next.players.find((p) => p.id === targetId);
-        const msg = `[Tabletop Assist] ${target?.name ?? targetId}'s library shuffled.`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
-        break;
-      }
-
-      case 'MANUAL_RESOLVE_TOP_STACK': {
-        if (next.stack.length === 0) return fail('The stack is empty.');
-        if (action.mode === 'resolve') {
-          const res = resolveTopOfStack(next);
-          events.push(...res.events);
-          appendLog(next, 'manual', '[Tabletop Assist] Resolved top of stack.', {
-            actorPlayerId: action.playerId,
-            isManualOverride: true,
-          });
-        } else {
-          const popped = next.stack.pop()!;
-          if (popped.kind === 'spell' && next.cards[popped.sourceInstanceId]) {
-            moveCardToZone(
-              next,
-              popped.sourceInstanceId,
-              action.mode === 'exile' ? 'exile' : 'graveyard',
-              { events }
-            );
-          }
-          const msg = `[Tabletop Assist] ${action.mode === 'exile' ? 'Exiled' : 'Countered'} ${popped.cardName} from the stack.`;
-          events.push(msg);
-          appendLog(next, 'manual', msg, {
-            actorPlayerId: action.playerId,
-            cardName: popped.cardName,
-            isManualOverride: true,
-          });
-        }
-        break;
-      }
-
-      case 'UNTAP_ALL': {
-        const targetId = action.targetPlayerId ?? action.playerId;
-        for (const id of next.zones.battlefield) {
-          const c = next.cards[id];
-          if (c && c.controllerId === targetId) {
-            c.tapped = false;
-            c.summoningSick = false;
-          }
-        }
-        const target = next.players.find((p) => p.id === targetId);
-        const msg = `[Tabletop Assist] Untapped all permanents controlled by ${target?.name ?? targetId}.`;
-        events.push(msg);
-        appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
-        break;
-      }
-
       case 'SANDBOX_SPAWN_CARD': {
         const target = next.players.find((p) => p.id === action.targetPlayerId);
         if (!target) return fail('Target player not found.');
@@ -2295,6 +2160,10 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         next.stack = [];
         next.pendingChoice = null;
         next.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
+        next.markers = undefined;
+        next.monarchPlayerId = undefined;
+        next.activePeeks = undefined;
+        next.extraTurnQueue = undefined;
         next.status = 'playing';
         next.winnerId = undefined;
         next.winnerIds = undefined;
@@ -2308,6 +2177,8 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           if (action.clearHands) next.zones.hands[p.id] = [];
           p.life = action.resetLife ?? next.settings.startingLife;
           p.poison = 0;
+          p.playerCounters = undefined;
+          p.emblems = undefined;
           p.commanderDamageTaken = {};
           p.eliminated = false;
           p.eliminatedReason = undefined;
@@ -2328,6 +2199,18 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
             inst.toughnessMod = 0;
             inst.tempPowerMod = 0;
             inst.tempToughnessMod = 0;
+            inst.grantedKeywords = [];
+            inst.tempGrantedKeywords = [];
+            inst.removedKeywords = undefined;
+            inst.basePowerOverride = undefined;
+            inst.baseToughnessOverride = undefined;
+            inst.phasedOut = undefined;
+            inst.faceDown = false;
+            inst.activeFaceIndex = undefined;
+            inst.revealedToAll = false;
+            inst.visibleToPlayerIds = undefined;
+            inst.cantUntapNextUntap = undefined;
+            inst.note = undefined;
             if (!next.zones.command[inst.ownerId]?.includes(rid)) {
               next.zones.command[inst.ownerId] = [...(next.zones.command[inst.ownerId] ?? []), rid];
             }
@@ -2342,9 +2225,11 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       }
     }
 
-    runStateBasedActions(next, events, (deadId, deadCtrl) =>
-      fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
-    );
+    if (!isFullManualMode(next)) {
+      runStateBasedActions(next, events, (deadId, deadCtrl) =>
+        fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+      );
+    }
     return { state: next, ok: true, events };
   }
 
@@ -2445,6 +2330,64 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
   // Playing phase actions
   const player = next.players.find((p) => p.id === action.playerId);
   if (!player || player.eliminated) return fail('Active player not found or eliminated.');
+
+  // Full-Manual Tabletop Mode bypasses mana/timing/land/sick/target/trigger/SBA restrictions cleanly!
+  if (isFullManualMode(next)) {
+    switch (action.type) {
+      case 'PLAY_LAND': {
+        recordUndoSnapshot(next, `${player.name} plays a land`);
+        next.actionSequence += 1;
+        const res = handleFullManualPlayLand(next, action, events);
+        return res.ok ? { state: next, ok: true, events } : fail(res.error ?? 'Failed to play land.');
+      }
+      case 'CAST_SPELL': {
+        recordUndoSnapshot(next, `${player.name} casts a spell`);
+        next.actionSequence += 1;
+        const res = handleFullManualCastSpell(next, action, events);
+        return res.ok ? { state: next, ok: true, events } : fail(res.error ?? 'Failed to cast spell.');
+      }
+      case 'ACTIVATE_ABILITY': {
+        recordUndoSnapshot(next, `${player.name} activates an ability`);
+        next.actionSequence += 1;
+        const res = handleFullManualActivateAbility(next, action, events);
+        return res.ok ? { state: next, ok: true, events } : fail(res.error ?? 'Failed to activate ability.');
+      }
+      case 'TAP_FOR_MANA': {
+        recordUndoSnapshot(next, `${player.name} taps for mana`);
+        next.actionSequence += 1;
+        const res = handleFullManualTapForMana(next, action, events);
+        return res.ok ? { state: next, ok: true, events } : fail(res.error ?? 'Failed to tap for mana.');
+      }
+      case 'DECLARE_ATTACKERS': {
+        recordUndoSnapshot(next, `${player.name} declares attackers`);
+        next.actionSequence += 1;
+        const res = handleFullManualDeclareAttackers(next, action, events);
+        return res.ok ? { state: next, ok: true, events } : fail(res.error ?? 'Invalid attacker declaration.');
+      }
+      case 'DECLARE_BLOCKERS': {
+        recordUndoSnapshot(next, `${player.name} declares blockers`);
+        next.actionSequence += 1;
+        const res = handleFullManualDeclareBlockers(next, action, events);
+        return res.ok ? { state: next, ok: true, events } : fail(res.error ?? 'Invalid blocker declaration.');
+      }
+      case 'PASS_PRIORITY': {
+        next.actionSequence += 1;
+        const { manualAssistNeeded } = processPassPriority(next, player.id, events);
+        return { state: next, ok: true, events, manualAssistNeeded };
+      }
+      case 'ADVANCE_STEP': {
+        next.actionSequence += 1;
+        if (next.stack.length === 0) {
+          advanceToNextStep(next, events);
+          return { state: next, ok: true, events };
+        }
+        const { manualAssistNeeded } = processPassPriority(next, player.id, events);
+        return { state: next, ok: true, events, manualAssistNeeded };
+      }
+      default:
+        return fail(`Unsupported action type: ${(action as { type: string }).type}`);
+    }
+  }
 
   const activePlayer = next.players[next.activePlayerIndex];
   const priorityPlayer = next.players[next.priorityPlayerIndex];

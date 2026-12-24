@@ -1,4 +1,4 @@
-import type { CardInstance, GameAction, GameSettings, GameState } from './game';
+import type { CardInstance, GameAction, GameSettings, GameState, PeekSession } from './game';
 
 /** Authenticated user profile stored in Firestore `users/{uid}` or Local Dev Mode. */
 export interface UserProfile {
@@ -68,5 +68,6 @@ export interface PlayerPrivateView {
   handCards: CardInstance[];
   handOrder: string[];
   revealedCards?: CardInstance[];
+  activePeeks?: PeekSession[];
   updatedAt: string;
 }

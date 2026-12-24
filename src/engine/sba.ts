@@ -35,6 +35,12 @@ export interface MoveCardOptions {
   skipCommanderReplacement?: boolean;
   /** True only for explicit Tabletop Assist overrides (allows overriding owner-zone rules if requested). */
   isManualOverride?: boolean;
+  /** Preserve counters across zone changes (e.g. Skullbriar, manual override). */
+  keepCounters?: boolean;
+  /** Set explicit DFC/MDFC active face index during move (e.g. playing MDFC back face). */
+  activeFaceIndex?: number;
+  /** Explicit private viewer list when entering a zone face-down. */
+  visibleToPlayerIds?: string[];
   events?: string[];
   onDied?: (instanceId: string, controllerId: string) => void;
   onEnteredBattlefield?: (instanceId: string) => void;
@@ -206,7 +212,7 @@ export function moveCardToZone(
     | undefined;
   let zoneRepAppliedSource: string | undefined;
 
-  if (!options.isManualOverride && fromZone !== toZone) {
+  if (!options.isManualOverride && state.settings.rulesMode !== 'full_manual' && fromZone !== toZone) {
     const zRep = applyZoneChangeReplacements(state, instanceId, fromZone, toZone);
     replacedZone = zRep.finalZone;
     if (zRep.libraryPosition === 'bottom') {
@@ -246,10 +252,23 @@ export function moveCardToZone(
 
     card.tapped = false;
     card.damageMarked = 0;
+    card.powerMod = 0;
+    card.toughnessMod = 0;
     card.tempPowerMod = 0;
     card.tempToughnessMod = 0;
+    card.grantedKeywords = [];
     card.tempGrantedKeywords = [];
-    card.counters = {};
+    card.removedKeywords = undefined;
+    card.basePowerOverride = undefined;
+    card.baseToughnessOverride = undefined;
+    card.phasedOut = undefined;
+    card.cantUntapNextUntap = undefined;
+    if (options.activeFaceIndex === undefined) {
+      card.activeFaceIndex = undefined;
+    }
+    if (!options.keepCounters) {
+      card.counters = {};
+    }
     card.summoningSick = false;
     card.attachedTo = undefined;
     // Clear CR 400.7 object-local tags when leaving battlefield (preserving player_experience!)
@@ -263,6 +282,7 @@ export function moveCardToZone(
     removeInternalTag(card, 'flashback_cast');
     removeInternalTag(card, 'unblockable_eot');
     removeInternalTag(card, 'just_detached_from');
+    removeInternalTag(card, 'switch_pt');
 
     // Detach any attachments pointing to this permanent (preserve LKI tag for "equipped/enchanted creature dies" triggers!)
     for (const bfId of state.zones.battlefield) {
@@ -345,6 +365,7 @@ export function moveCardToZone(
   if (
     card.isCommander &&
     !options.skipCommanderReplacement &&
+    state.settings.rulesMode !== 'full_manual' &&
     (replacedZone === 'graveyard' ||
       replacedZone === 'exile' ||
       (fromZone === 'battlefield' && replacedZone === 'library'))
@@ -360,12 +381,39 @@ export function moveCardToZone(
     });
   }
 
-  // CR 400.3: A card moving to library, hand, graveyard, or command ALWAYS goes to its OWNER's zone!
+  // CR 400.3: A card moving to library, hand, graveyard, or command ALWAYS goes to its OWNER's zone
+  // unless explicitly overridden by Tabletop Assist!
   const ownerZoneId =
     options.isManualOverride && options.toOwnerId ? options.toOwnerId : card.ownerId;
   card.zone = finalZone;
-  if (options.faceDown !== undefined) {
-    card.faceDown = options.faceDown;
+
+  if (options.activeFaceIndex !== undefined) {
+    card.activeFaceIndex = options.activeFaceIndex;
+  }
+
+  // TRAP 2.2: Cleanly manage faceDown / visibility flags on zone transitions so a face-down card
+  // leaving battlefield/exile NEVER stays stuck invisible in graveyard/hand/library!
+  if (fromZone !== finalZone) {
+    if (options.faceDown === true) {
+      card.faceDown = true;
+      card.revealedToAll = false;
+      card.visibleToPlayerIds = options.visibleToPlayerIds
+        ? Array.from(new Set(options.visibleToPlayerIds))
+        : undefined;
+    } else {
+      card.faceDown = false;
+      card.revealedToAll = false;
+      card.visibleToPlayerIds = undefined;
+    }
+  } else {
+    if (options.faceDown !== undefined) {
+      card.faceDown = options.faceDown;
+      if (!options.faceDown) {
+        card.visibleToPlayerIds = undefined;
+      } else if (options.visibleToPlayerIds) {
+        card.visibleToPlayerIds = Array.from(new Set(options.visibleToPlayerIds));
+      }
+    }
   }
 
   switch (finalZone) {
@@ -415,14 +463,30 @@ export function moveCardToZone(
           setInternalTag(card, 'entered_under_non_owner', '1');
         }
         // Initialize starting loyalty counters on Planeswalkers entering battlefield (CR 306.5b + CR 614 Doubling Season / Vorinclex ETB!)
-        if (isPlaneswalker(card.card) && card.card.loyalty) {
-          const parsedLoyalty = parseInt(card.card.loyalty, 10);
+        const activeFaceLoyalty =
+          card.activeFaceIndex !== undefined
+            ? card.card.cardFaces?.[card.activeFaceIndex]?.loyalty
+            : undefined;
+        const activeFaceType =
+          card.activeFaceIndex !== undefined
+            ? card.card.cardFaces?.[card.activeFaceIndex]?.typeLine
+            : undefined;
+        const isActivePw = activeFaceType
+          ? activeFaceType.toLowerCase().includes('planeswalker')
+          : isPlaneswalker(card.card);
+        const rawLoyalty = activeFaceLoyalty ?? card.card.loyalty;
+        if (!card.faceDown && isActivePw && rawLoyalty) {
+          const parsedLoyalty = parseInt(rawLoyalty, 10);
           if (!Number.isNaN(parsedLoyalty) && parsedLoyalty > 0 && !card.counters['loyalty']) {
-            const rep = applyCounterReplacements(state, instanceId, 'loyalty', parsedLoyalty, 'etb', {
-              actingPlayerId: card.controllerId,
-            });
-            if (rep.finalAmount > 0) {
-              card.counters['loyalty'] = rep.finalAmount;
+            if (options.isManualOverride || state.settings.rulesMode === 'full_manual') {
+              card.counters['loyalty'] = parsedLoyalty;
+            } else {
+              const rep = applyCounterReplacements(state, instanceId, 'loyalty', parsedLoyalty, 'etb', {
+                actingPlayerId: card.controllerId,
+              });
+              if (rep.finalAmount > 0) {
+                card.counters['loyalty'] = rep.finalAmount;
+              }
             }
           }
         }
@@ -430,7 +494,7 @@ export function moveCardToZone(
       break;
     }
     case 'graveyard': {
-      const gy = state.zones.graveyards[card.ownerId] ?? (state.zones.graveyards[card.ownerId] = []);
+      const gy = state.zones.graveyards[ownerZoneId] ?? (state.zones.graveyards[ownerZoneId] = []);
       gy.push(instanceId);
       card.controllerId = card.ownerId;
       break;
@@ -444,7 +508,7 @@ export function moveCardToZone(
       break;
     }
     case 'command': {
-      const cmd = state.zones.command[card.ownerId] ?? (state.zones.command[card.ownerId] = []);
+      const cmd = state.zones.command[ownerZoneId] ?? (state.zones.command[ownerZoneId] = []);
       cmd.push(instanceId);
       card.controllerId = card.ownerId;
       break;
@@ -724,6 +788,15 @@ export function runStateBasedActions(
       const inst = state.cards[id];
       if (!inst || isPhasedOut(inst)) continue;
       if (isAura(inst.card)) {
+        const isAttachedToAlivePlayer = Boolean(
+          inst.attachedTo &&
+            state.players.some((p) => p.id === inst.attachedTo && !p.eliminated) &&
+            (/enchant\s+(?:target\s+)?(?:player|opponent)/i.test(inst.card.oracleText ?? '') ||
+              inst.card.typeLine.toLowerCase().includes('curse'))
+        );
+        if (isAttachedToAlivePlayer) {
+          continue;
+        }
         const host = inst.attachedTo ? state.cards[inst.attachedTo] : undefined;
         if (!host || !isLegalAuraHost(inst, host)) {
           const auraNameLower = inst.card.name.trim().toLowerCase();

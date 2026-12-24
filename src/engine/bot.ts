@@ -256,6 +256,10 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
   // 2. London Mulligan decision
   if (state.status === 'mulligan') {
     if (bot.hasKeptHand) return null;
+    // In Full Manual mode, bots act as passive dummy seats: keep opening hand cleanly
+    if (state.settings.rulesMode === 'full_manual') {
+      return { type: 'KEEP_HAND', playerId: botPlayerId, bottomInstanceIds: [] };
+    }
     const handIds = state.zones.hands[botPlayerId] ?? [];
     const landIds = handIds.filter((id) => state.cards[id] && isLand(state.cards[id].card));
     const nonLandIds = handIds.filter((id) => !landIds.includes(id));
@@ -291,6 +295,11 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
   const priorityPlayer = state.players[state.priorityPlayerIndex];
   if (!priorityPlayer || priorityPlayer.id !== botPlayerId) {
     return null;
+  }
+
+  // In Full Manual mode, never auto-dump cards for free; bot passes priority cleanly
+  if (state.settings.rulesMode === 'full_manual') {
+    return { type: 'PASS_PRIORITY', playerId: botPlayerId };
   }
 
   const legal = getLegalActions(state, botPlayerId);

@@ -86,6 +86,18 @@ export {
   setMonarch,
 } from './mechanics';
 
+export {
+  isFullManualMode,
+  getFullManualLegalActions,
+  executeManualTabletopAction,
+  resolveFullManualStackItem,
+  pruneActivePeeksForCard,
+  closePeeksForZone,
+  hasLandFace,
+  isPureLandCard,
+  MANUAL_STEP_TO_PHASE,
+} from './manualActions';
+
 export { EXTRA_SCRIPTED_STAPLE_NAMES } from './staplesExtra';
 export { TOP500_STAPLE_NAMES } from './staplesTop500';
 export { TOP2000_STAPLE_NAMES } from './staplesTop2000';

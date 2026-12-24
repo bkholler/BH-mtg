@@ -2381,7 +2381,8 @@ export interface MonarchResult {
 
 /** Return the playerId who is currently the Monarch, or `null` if no player is the Monarch (CR 722.1). */
 export function getMonarch(state: GameState): string | null {
-  const id = (state as GameStateWithMonarch).monarchPlayerId ?? null;
+  const id =
+    state.markers?.monarchPlayerId ?? (state as GameStateWithMonarch).monarchPlayerId ?? null;
   if (!id) return null;
   const player = state.players.find((p) => p.id === id);
   if (!player || player.eliminated) return null;
@@ -2412,6 +2413,7 @@ export function setMonarch(
 
   const changed = previousMonarchId !== playerId;
   (state as GameStateWithMonarch).monarchPlayerId = playerId;
+  state.markers = { ...(state.markers ?? {}), monarchPlayerId: playerId };
 
   if (changed) {
     const msg = `${player.name} becomes the Monarch.`;
@@ -2525,5 +2527,8 @@ export function handleMonarchPlayerLeftGame(
   }
 
   (state as GameStateWithMonarch).monarchPlayerId = null;
+  if (state.markers) {
+    state.markers.monarchPlayerId = null;
+  }
   return null;
 }

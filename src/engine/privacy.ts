@@ -1,4 +1,4 @@
-import type { CardData, CardInstance, GameState, PlayerPrivateView } from '@/types';
+import type { CardData, CardInstance, GameState, PeekSession, PlayerPrivateView } from '@/types';
 
 const HIDDEN_CARD_DATA: CardData = {
   id: 'hidden',
@@ -71,6 +71,29 @@ export function redactGameStateForPublic(state: GameState): {
     delete p.deckCardNames;
   }
 
+  // Collect cards publicly visible via `revealedToAll` or an active public peek session
+  const publiclyRevealedIds = new Set<string>();
+  for (const [cid, inst] of Object.entries(state.cards)) {
+    if (inst.revealedToAll) {
+      publiclyRevealedIds.add(cid);
+    }
+  }
+  const allPeeks = state.activePeeks ?? [];
+  for (const pk of allPeeks) {
+    if (pk.revealToAll) {
+      for (const cid of pk.cardInstanceIds) {
+        publiclyRevealedIds.add(cid);
+      }
+    }
+  }
+
+  // Redact private activePeeks in publicState (clear cardInstanceIds unless revealToAll!)
+  if (publicState.activePeeks) {
+    publicState.activePeeks = publicState.activePeeks.map((pk) =>
+      pk.revealToAll ? pk : { ...pk, cardInstanceIds: [] }
+    );
+  }
+
   for (const player of state.players) {
     const pid = player.id;
     const realHandIds = state.zones.hands[pid] ?? [];
@@ -85,45 +108,80 @@ export function redactGameStateForPublic(state: GameState): {
       if (realCard) {
         handCards.push(deepClone(realCard));
       }
-      // Remove real hand card from publicState and substitute opaque redacted placeholder
-      delete publicState.cards[realId];
-      const placeholderId = `hidden_hand_${pid}_${i}`;
-      redactedHandIds.push(placeholderId);
-      publicState.cards[placeholderId] = makeRedactedInstance(placeholderId, pid, 'hand');
+      if (publiclyRevealedIds.has(realId) && realCard) {
+        // Publicly revealed hand card (e.g. Telepathy / MANUAL_REVEAL_CARDS to all) stays unredacted!
+        redactedHandIds.push(realId);
+        publicState.cards[realId] = deepClone(realCard);
+      } else {
+        // Remove real hand card from publicState and substitute opaque redacted placeholder
+        delete publicState.cards[realId];
+        const placeholderId = `hidden_hand_${pid}_${i}`;
+        redactedHandIds.push(placeholderId);
+        publicState.cards[placeholderId] = makeRedactedInstance(placeholderId, pid, 'hand');
+      }
     }
     publicState.zones.hands[pid] = redactedHandIds;
 
-    // Replace library cards with opaque index placeholders so order & identity cannot be inferred
+    // Replace unrevealed library cards with opaque index placeholders so order & identity cannot be inferred
     const redactedLibIds: string[] = [];
     for (let i = 0; i < realLibIds.length; i++) {
       const realId = realLibIds[i];
-      delete publicState.cards[realId];
-      const placeholderId = `hidden_lib_${pid}_${i}`;
-      redactedLibIds.push(placeholderId);
-      publicState.cards[placeholderId] = makeRedactedInstance(placeholderId, pid, 'library');
+      const realCard = state.cards[realId];
+      if (publiclyRevealedIds.has(realId) && realCard) {
+        // Publicly revealed library card (e.g. Courser of Kruphix / Future Sight / public peek) stays unredacted!
+        redactedLibIds.push(realId);
+        publicState.cards[realId] = deepClone(realCard);
+      } else {
+        delete publicState.cards[realId];
+        const placeholderId = `hidden_lib_${pid}_${i}`;
+        redactedLibIds.push(placeholderId);
+        publicState.cards[placeholderId] = makeRedactedInstance(placeholderId, pid, 'library');
+      }
     }
     publicState.zones.libraries[pid] = redactedLibIds;
 
-    // Collect revealed cards for private pending choices owned by this player (scry / tutor / discard)
+    // Collect privately revealed cards for `pid`:
+    // 1. Private pending choices (scry / tutor / discard)
+    // 2. Face-down permanents on the battlefield controlled by `pid` (CR 708.5: Morph/Disguise/Manifest/Cloak)
+    // 3. Cards explicitly visible to `pid` via `visibleToPlayerIds` (face-down exile like Evelyn/Gonti, private hand reveals)
+    // 4. Cards inside active peek sessions owned by `pid` (or public peeks)
     const revealedCards: CardInstance[] = [];
+    const handIdSet = new Set(handCards.map((hc) => hc.instanceId));
+    const revealedIdSet = new Set<string>();
+    const pushRevealed = (cid: string) => {
+      if (handIdSet.has(cid) || revealedIdSet.has(cid)) return;
+      const c = state.cards[cid];
+      if (!c) return;
+      revealedIdSet.add(cid);
+      revealedCards.push(deepClone(c));
+    };
+
     if (state.pendingChoice && state.pendingChoice.playerId === pid) {
       const candidateIds = state.pendingChoice.candidateInstanceIds ?? [];
       for (const cid of candidateIds) {
-        const c = state.cards[cid];
-        if (c && !handCards.some((hc) => hc.instanceId === cid)) {
-          revealedCards.push(deepClone(c));
-        }
+        pushRevealed(cid);
       }
       for (const opt of state.pendingChoice.options) {
         if (opt.instanceId) {
-          const c = state.cards[opt.instanceId];
-          if (
-            c &&
-            !handCards.some((hc) => hc.instanceId === opt.instanceId) &&
-            !revealedCards.some((rc) => rc.instanceId === opt.instanceId)
-          ) {
-            revealedCards.push(deepClone(c));
-          }
+          pushRevealed(opt.instanceId);
+        }
+      }
+    }
+
+    for (const [cid, c] of Object.entries(state.cards)) {
+      if (c.zone === 'battlefield' && c.faceDown && c.controllerId === pid) {
+        pushRevealed(cid);
+      } else if (c.visibleToPlayerIds && c.visibleToPlayerIds.includes(pid)) {
+        pushRevealed(cid);
+      }
+    }
+
+    const playerActivePeeks: PeekSession[] = [];
+    for (const pk of allPeeks) {
+      if (pk.viewerPlayerId === pid || pk.revealToAll) {
+        playerActivePeeks.push(deepClone(pk));
+        for (const cid of pk.cardInstanceIds) {
+          pushRevealed(cid);
         }
       }
     }
@@ -135,15 +193,17 @@ export function redactGameStateForPublic(state: GameState): {
       handCards,
       handOrder: [...realHandIds],
       revealedCards: revealedCards.length > 0 ? revealedCards : undefined,
+      activePeeks: playerActivePeeks.length > 0 ? playerActivePeeks : undefined,
       updatedAt: timestamp,
     };
   }
 
-  // Defensive sweep: redact any remaining hand, library, or faceDown card in publicState.cards
+  // Defensive sweep: redact any remaining unrevealed hand, library, or faceDown card in publicState.cards
   for (const [cid, inst] of Object.entries(publicState.cards)) {
     if (
       cid.startsWith('hidden_hand_') ||
-      cid.startsWith('hidden_lib_')
+      cid.startsWith('hidden_lib_') ||
+      publiclyRevealedIds.has(cid)
     ) {
       continue;
     }
@@ -207,11 +267,25 @@ export function mergePrivateView(
   }
   merged.zones.hands[pid] = [...view.handOrder];
 
-  // Restore privately revealed cards (e.g. during scry / tutor)
+  // Restore privately revealed cards (scry / tutor / controller's face-down permanents / face-down exile / active peeks)
   if (view.revealedCards) {
     for (const card of view.revealedCards) {
       merged.cards[card.instanceId] = deepClone(card);
     }
+  }
+
+  // Restore full activePeek cardInstanceIds for peek sessions visible to this player
+  if (view.activePeeks && view.activePeeks.length > 0) {
+    const mergedPeeks = merged.activePeeks ? [...merged.activePeeks] : [];
+    for (const pk of view.activePeeks) {
+      const idx = mergedPeeks.findIndex((existing) => existing.id === pk.id);
+      if (idx !== -1) {
+        mergedPeeks[idx] = deepClone(pk);
+      } else {
+        mergedPeeks.push(deepClone(pk));
+      }
+    }
+    merged.activePeeks = mergedPeeks;
   }
 
   // Restore private choice labels and real IDs if the pendingChoice belongs to this player

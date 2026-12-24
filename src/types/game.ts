@@ -31,6 +31,9 @@ export type Step =
   | 'end_step'
   | 'cleanup';
 
+export type RulesMode = 'auto' | 'full_manual';
+export type DayNightState = 'day' | 'night' | null;
+
 /** Runtime instance of a card (or token) inside an active game. */
 export interface CardInstance {
   instanceId: string;
@@ -46,6 +49,7 @@ export interface CardInstance {
   toughnessMod: number;
   tempPowerMod: number;
   tempToughnessMod: number;
+  /** Target permanent instanceId OR playerId (for Curses / player-enchanting Auras). */
   attachedTo?: string;
   isCommander: boolean;
   isToken: boolean;
@@ -53,11 +57,26 @@ export interface CardInstance {
   automationTier: AutomationTier;
   grantedKeywords: string[];
   tempGrantedKeywords?: string[];
+  /** Explicitly removed keywords (strips printed, DFC-face, static, and granted keywords). */
+  removedKeywords?: string[];
   faceDown?: boolean;
   activeFaceIndex?: number;
   enteredBattlefieldTurn?: number;
   cantUntapNextUntap?: boolean;
+  /** Engine-internal tag storage (`__phased_out:...`, `__goaded_by:...`). Do NOT store user labels here. */
   notes?: string;
+  /** User-facing freeform label/annotation (e.g. "Named: Faeries", "Goaded", "Ring-bearer"). */
+  note?: string;
+  /** Manual Layer 7b base power override (animates non-creatures when paired with baseToughnessOverride). */
+  basePowerOverride?: number;
+  /** Manual Layer 7b base toughness override. */
+  baseToughnessOverride?: number;
+  /** Synced with `__phased_out` internal tag for CR 702.26 phasing compatibility. */
+  phasedOut?: boolean;
+  /** Publicly visible to all players even while in hand, library, or face-down. */
+  revealedToAll?: boolean;
+  /** Privately visible to these specific playerIds (e.g. face-down exile, face-down battlefield, private reveal). */
+  visibleToPlayerIds?: string[];
 }
 
 export type TargetRef =
@@ -216,6 +235,8 @@ export interface StackItem {
   automationTier: AutomationTier;
   compiledEffects?: CompiledCardEffect[];
   requiresManualResolution?: boolean;
+  /** True for spell/ability copies (a permanent spell copy resolves into a Token on the battlefield per CR 707.10f). */
+  isCopy?: boolean;
   createdAtTurn: number;
 }
 
@@ -247,6 +268,13 @@ export type EliminationReason =
   | 'concede'
   | 'effect';
 
+export interface EmblemEntry {
+  id: string;
+  name: string;
+  text: string;
+  sourceCardName?: string;
+}
+
 export interface PlayerState {
   id: string;
   uid: string;
@@ -258,6 +286,10 @@ export interface PlayerState {
   deckName?: string;
   life: number;
   poison: number;
+  /** Additional player counters (energy, experience, rad, ticket, speed, storm, or custom counters). */
+  playerCounters?: Record<string, number>;
+  /** Emblems owned/controlled by this player in the Command Zone. */
+  emblems?: EmblemEntry[];
   /** Combat damage taken from each opposing commander, keyed by commander instanceId. */
   commanderDamageTaken: Record<string, number>;
   /** Additional generic mana tax owed when casting from command zone (0, 2, 4, ...), keyed by commander instanceId. */
@@ -286,6 +318,30 @@ export interface GameSettings {
   allowUndo: boolean;
   softLegalityWarnings: boolean;
   format: 'commander';
+  /** 'auto' enforces hybrid CR automation; 'full_manual' bypasses restrictions/triggers for pure tabletop play. */
+  rulesMode?: RulesMode;
+}
+
+export interface GameMarkers {
+  monarchPlayerId?: string | null;
+  initiativePlayerId?: string | null;
+  dayNight?: DayNightState;
+  ringLevelByPlayer?: Record<string, number>;
+  citysBlessingByPlayer?: Record<string, boolean>;
+  dungeonRoomByPlayer?: Record<string, string>;
+}
+
+export interface PeekSession {
+  id: string;
+  viewerPlayerId: string;
+  targetPlayerId: string;
+  zone: 'library' | 'hand' | 'exile';
+  /** Redacted to [] in publicState unless revealToAll is true. */
+  cardInstanceIds: string[];
+  count: number;
+  from?: 'top' | 'bottom';
+  revealToAll?: boolean;
+  createdAtSequence: number;
 }
 
 export type GameLogCategory =
@@ -403,6 +459,14 @@ export interface GameState {
   startedAt: string;
   completedAt?: string;
   undoHistory?: GameStateSnapshot[];
+  /** Synced with `markers.monarchPlayerId` for mechanics.ts compatibility. */
+  monarchPlayerId?: string | null;
+  /** Shared tabletop game markers (Monarch, Initiative, Day/Night, Ring level, City's Blessing, Dungeon room). */
+  markers?: GameMarkers;
+  /** Active non-blocking private or public peek sessions over library, hand, or exile. */
+  activePeeks?: PeekSession[];
+  /** FIFO queue of playerIds scheduled to take extra turns before normal turn order resumes. */
+  extraTurnQueue?: string[];
 }
 
 /** Full discriminated union of standard gameplay, Commander, undo, and Tabletop Assist actions. */
@@ -481,8 +545,8 @@ export type GameAction =
   | { type: 'CONCEDE'; playerId: string }
   | { type: 'SEND_CHAT'; playerId: string; message: string }
 
-  // Tabletop Assist Manual Fallback Actions
-  | { type: 'MANUAL_ADJUST_LIFE'; playerId: string; targetPlayerId: string; delta: number }
+  // Tabletop Assist & Full-Manual Tabletop Actions
+  | { type: 'MANUAL_ADJUST_LIFE'; playerId: string; targetPlayerId: string; delta?: number; setLife?: number }
   | { type: 'MANUAL_ADJUST_POISON'; playerId: string; targetPlayerId: string; delta: number }
   | {
       type: 'MANUAL_ADJUST_COMMANDER_DAMAGE';
@@ -502,6 +566,8 @@ export type GameAction =
       position?: 'top' | 'bottom' | number;
       faceDown?: boolean;
       tapped?: boolean;
+      activeFaceIndex?: number;
+      keepCounters?: boolean;
     }
   | { type: 'MANUAL_TOGGLE_TAP'; playerId: string; instanceId: string; tapped?: boolean }
   | {
@@ -509,15 +575,18 @@ export type GameAction =
       playerId: string;
       instanceId: string;
       counterType: string;
-      delta: number;
+      delta?: number;
+      setAmount?: number;
     }
   | {
       type: 'MANUAL_MODIFY_PT';
       playerId: string;
       instanceId: string;
-      powerDelta: number;
-      toughnessDelta: number;
+      powerDelta?: number;
+      toughnessDelta?: number;
       untilEndOfTurn?: boolean;
+      reset?: boolean;
+      switchPT?: boolean;
     }
   | {
       type: 'MANUAL_CREATE_TOKEN';
@@ -529,6 +598,8 @@ export type GameAction =
       colors: ManaColor[];
       typeLine?: string;
       keywords?: string[];
+      oracleText?: string;
+      counters?: Record<string, number>;
       count?: number;
       tapped?: boolean;
     }
@@ -536,7 +607,8 @@ export type GameAction =
   | {
       type: 'MANUAL_RESOLVE_TOP_STACK';
       playerId: string;
-      mode: 'resolve' | 'counter' | 'exile';
+      mode: 'resolve' | 'counter' | 'exile' | 'to_hand' | 'to_library_top' | 'to_library_bottom';
+      stackItemId?: string;
     }
   | {
       type: 'SET_CUSTOM_GROUP';
@@ -545,6 +617,214 @@ export type GameAction =
       customGroup: string | null;
     }
   | { type: 'UNTAP_ALL'; playerId: string; targetPlayerId?: string }
+
+  // Extended Full-Manual Tabletop Primitives (100% MTG Card Feature Coverage)
+  | { type: 'MANUAL_TOGGLE_DFC_FACE'; playerId: string; instanceId: string; faceIndex?: number }
+  | {
+      type: 'MANUAL_TOGGLE_FACE_DOWN';
+      playerId: string;
+      instanceId: string;
+      faceDown?: boolean;
+      visibleToPlayerIds?: string[];
+    }
+  | {
+      type: 'MANUAL_ATTACH_CARD';
+      playerId: string;
+      instanceId: string;
+      /** Target permanent instanceId OR playerId (for Curses), or null to detach. */
+      targetId: string | null;
+    }
+  | {
+      type: 'MANUAL_TOGGLE_PHASE_OUT';
+      playerId: string;
+      instanceId?: string;
+      /** Optional: phase out/in all battlefield permanents controlled by targetPlayerId (Teferi's Protection). */
+      targetPlayerId?: string;
+      phasedOut?: boolean;
+    }
+  | {
+      type: 'MANUAL_CLONE_PERMANENT';
+      playerId: string;
+      /** Battlefield/existing card to create token copy(ies) of. */
+      instanceId?: string;
+      /** Stack item to copy onto the stack (Ivy, Fork, Storm, Lithoform Engine). */
+      stackItemId?: string;
+      controllerId?: string;
+      count?: number;
+      tapped?: boolean;
+      basePowerOverride?: number;
+      baseToughnessOverride?: number;
+      makeNonLegendary?: boolean;
+    }
+  | {
+      type: 'MANUAL_MODIFY_KEYWORDS';
+      playerId: string;
+      instanceId: string;
+      mode: 'add' | 'remove' | 'clear_overrides';
+      keyword?: string;
+      untilEndOfTurn?: boolean;
+    }
+  | {
+      type: 'MANUAL_SET_BASE_PT';
+      playerId: string;
+      instanceId: string;
+      /** Pass null for both to clear override back to printed stats. */
+      power: number | null;
+      toughness: number | null;
+    }
+  | {
+      type: 'MANUAL_SET_DAMAGE';
+      playerId: string;
+      instanceId: string;
+      amount?: number;
+      delta?: number;
+    }
+  | {
+      type: 'MANUAL_SET_NOTE';
+      playerId: string;
+      instanceId: string;
+      note: string | null;
+    }
+  | {
+      type: 'MANUAL_ADJUST_MANA';
+      playerId: string;
+      targetPlayerId?: string;
+      color?: ManaColor;
+      delta?: number;
+      mana?: Partial<ManaPool>;
+      clear?: boolean;
+    }
+  | {
+      type: 'MANUAL_ADJUST_COMMANDER_TAX';
+      playerId: string;
+      targetPlayerId: string;
+      commanderInstanceId: string;
+      delta?: number;
+      setAmount?: number;
+    }
+  | {
+      type: 'MANUAL_ADJUST_PLAYER_COUNTER';
+      playerId: string;
+      targetPlayerId: string;
+      counterType: string;
+      delta?: number;
+      setAmount?: number;
+    }
+  | {
+      type: 'MANUAL_SET_GAME_MARKER';
+      playerId: string;
+      marker:
+        | 'monarch'
+        | 'initiative'
+        | 'day_night'
+        | 'ring_level'
+        | 'citys_blessing'
+        | 'dungeon_room'
+        | 'add_emblem'
+        | 'remove_emblem';
+      targetPlayerId?: string | null;
+      dayNight?: DayNightState;
+      ringLevel?: number;
+      citysBlessing?: boolean;
+      dungeonRoom?: string | null;
+      emblem?: { id?: string; name: string; text: string; sourceCardName?: string };
+      emblemId?: string;
+    }
+  | {
+      type: 'MANUAL_REVEAL_CARDS';
+      playerId: string;
+      instanceIds?: string[];
+      targetPlayerId?: string;
+      revealHand?: boolean;
+      revealTopLibrary?: number;
+      toPlayers?: 'all' | string[];
+      hide?: boolean;
+    }
+  | {
+      type: 'MANUAL_PEEK_LIBRARY';
+      playerId: string;
+      targetPlayerId: string;
+      zone?: 'library' | 'hand' | 'exile';
+      count: number | 'all';
+      from?: 'top' | 'bottom';
+      revealToAll?: boolean;
+    }
+  | {
+      type: 'MANUAL_CLOSE_PEEK';
+      playerId: string;
+      peekId?: string;
+      shuffleAfter?: boolean;
+    }
+  | {
+      type: 'MANUAL_ROLL_DIE';
+      playerId: string;
+      sides: number;
+      count?: number;
+      kind?: 'standard' | 'planar';
+      reason?: string;
+    }
+  | {
+      type: 'MANUAL_FLIP_COIN';
+      playerId: string;
+      count?: number;
+      called?: 'heads' | 'tails';
+      reason?: string;
+    }
+  | {
+      type: 'MANUAL_SET_STEP';
+      playerId: string;
+      step: Step;
+      activePlayerId?: string;
+      priorityPlayerId?: string;
+      clearManaPools?: boolean;
+    }
+  | {
+      type: 'MANUAL_PASS_TURN';
+      playerId: string;
+      nextActivePlayerId?: string;
+      extraTurn?: boolean;
+      queueExtraTurnOnly?: boolean;
+      keepMana?: boolean;
+      untapActiveBoard?: boolean;
+    }
+  | {
+      type: 'MANUAL_TOGGLE_CANT_UNTAP';
+      playerId: string;
+      instanceId: string;
+      cantUntap?: boolean;
+    }
+  | {
+      type: 'MANUAL_PUSH_STACK_ITEM';
+      playerId: string;
+      kind: 'activated_ability' | 'triggered_ability';
+      sourceInstanceId?: string;
+      cardName: string;
+      abilityText: string;
+      targets?: TargetRef[];
+    }
+  | {
+      type: 'MANUAL_EXILE_TOP';
+      playerId: string;
+      targetPlayerId?: string;
+      count: number;
+      faceDown?: boolean;
+      visibleToPlayerIds?: string[];
+    }
+  | {
+      type: 'MANUAL_RANDOM_FROM_HAND';
+      playerId: string;
+      targetPlayerId?: string;
+      mode: 'discard' | 'exile' | 'reveal';
+      count?: number;
+    }
+  | {
+      type: 'MANUAL_REORDER_LIBRARY_TOP';
+      playerId: string;
+      targetPlayerId?: string;
+      topOrderIds: string[];
+      bottomIds?: string[];
+      graveyardIds?: string[];
+    }
 
   // Interactive Rules Sandbox / Test Lab Actions (host / local sandbox only)
   | {

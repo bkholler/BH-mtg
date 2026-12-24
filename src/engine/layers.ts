@@ -1933,6 +1933,29 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
       });
     }
   }
+
+  // Manual Tabletop Base P/T Overrides apply as the latest Layer 7b setter so user overrides always take precedence
+  for (const [instanceId, target] of working) {
+    if (target.phasedOut) continue;
+    const bp = target.instance.basePowerOverride;
+    const bt = target.instance.baseToughnessOverride;
+    if (bp === undefined && bt === undefined) continue;
+    if (bp !== undefined) {
+      target.power = bp;
+      target.basePower = bp;
+    }
+    if (bt !== undefined) {
+      target.toughness = bt;
+      target.baseToughness = bt;
+    }
+    target.appliedEffects.push({
+      layer: '7b',
+      sourceInstanceId: instanceId,
+      sourceName: 'Manual Base P/T Override',
+      description: `Sets base power and toughness to ${target.basePower ?? '?'}/${target.baseToughness ?? '?'}.`,
+      timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, target.bfIndex) + 1 },
+    });
+  }
 }
 
 /**
@@ -2412,12 +2435,50 @@ export function evaluateContinuousEffects(
   const layer4Effects = collectLayer4Effects(state, working);
   resolveLayerEffectsWithDependencies(layer4Effects, working);
 
+  // Manual Base P/T Overrides animate non-creature battlefield permanents (Vehicles, Manlands, Artifacts) in Layer 4
+  for (const bfId of state.zones.battlefield) {
+    const w = working.get(bfId);
+    if (!w || w.phasedOut) continue;
+    if (
+      w.instance.basePowerOverride !== undefined &&
+      w.instance.baseToughnessOverride !== undefined &&
+      !w.cardTypes.includes('Creature')
+    ) {
+      w.cardTypes.push('Creature');
+      w.appliedEffects.push({
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: 'Manual Base P/T Override',
+        description: 'Animated as a Creature via manual base P/T override.',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
+      });
+    }
+  }
+
   // Layer 5: Color-changing effects
   applyLayer5Effects(state, working);
 
   // Layer 6: Ability-adding and ability-removing effects (CR 613.8 dependency + CR 613.7 timestamp)
   const layer6Effects = collectLayer6Effects(state, working);
   resolveLayerEffectsWithDependencies(layer6Effects, working);
+
+  // Manual keyword removals (`removedKeywords`) strip printed, granted, and static keywords cleanly
+  for (const [instanceId, w] of working) {
+    if (w.phasedOut || !w.instance.removedKeywords || w.instance.removedKeywords.length === 0) continue;
+    for (const rawKw of w.instance.removedKeywords) {
+      const kwLower = rawKw.trim().toLowerCase();
+      if (!kwLower) continue;
+      w.keywords.delete(kwLower);
+      w.cantHaveKeywords.add(kwLower);
+    }
+    w.appliedEffects.push({
+      layer: '6',
+      sourceInstanceId: instanceId,
+      sourceName: 'Manual Keyword Removal',
+      description: `Removed keyword(s): ${w.instance.removedKeywords.join(', ')}.`,
+      timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
+    });
+  }
 
   // Layer 7a: Characteristic-defining abilities (*/*)
   applyLayer7aCdas(state, working);
@@ -2441,9 +2502,20 @@ export function evaluateContinuousEffects(
     const isEnch = isWorkingEnchantment(w);
     const isPw = isWorkingPlaneswalker(w);
 
-    const finalPower = isCrea || w.powerSpec.fixedValue !== null || w.powerSpec.hasStar ? w.power : null;
+    const finalPower =
+      isCrea ||
+      w.powerSpec.fixedValue !== null ||
+      w.powerSpec.hasStar ||
+      w.instance.basePowerOverride !== undefined
+        ? w.power
+        : null;
     const finalToughness =
-      isCrea || w.toughnessSpec.fixedValue !== null || w.toughnessSpec.hasStar ? w.toughness : null;
+      isCrea ||
+      w.toughnessSpec.fixedValue !== null ||
+      w.toughnessSpec.hasStar ||
+      w.instance.baseToughnessOverride !== undefined
+        ? w.toughness
+        : null;
 
     results[instanceId] = {
       instanceId,
