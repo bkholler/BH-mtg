@@ -25,12 +25,15 @@ export {
 } from './cardUtils';
 
 export {
+  buildPendingDamageAssignment,
   canCreatureBlockAttacker,
+  computeDefaultDamageAssignment,
   getBlockIneligibilityReason,
   getAttackablePlaneswalkers,
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
   isActivePlaneswalker,
+  validateCombatDamageAssignment,
 } from './combat';
 
 export { parseManaCost, canPayManaCost } from './mana';
@@ -149,3 +152,27 @@ export {
   type ColorCurveOdds,
   type OpeningHandOdds,
 } from './sampleHand';
+
+export {
+  ALL_STEPS_ORDER,
+  PHASE_STOP_STEPS,
+  VALID_PHASE_STOP_KEYS,
+  createDefaultPriorityFlowState,
+  cancelYieldMode,
+  startYieldMode,
+  togglePhaseStop,
+  addYieldedTriggerName,
+  removeYieldedTriggerName,
+  arePriorityFlowStatesEqual,
+  getPhaseStopKeyForState,
+  hasActivePhaseStop,
+  isFutureStepInCurrentTurn,
+  evaluatePriorityAutoYield,
+  getAutoTapPreviewForCard,
+  type PhaseStopScope,
+  type PhaseStopStep,
+  type PhaseStopKey,
+  type YieldMode,
+  type PriorityFlowState,
+  type PriorityAutoYieldResult,
+} from './priorityFlow';

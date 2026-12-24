@@ -200,14 +200,14 @@ export function HandAndZonesDock({
               if (!inst) return null;
               const inCmd = cmdZoneIds.includes(cmdId);
               const tax = myPlayer?.commanderTax[cmdId] ?? 0;
-              const canCast = inCmd && castableSpellIds.has(cmdId);
+              const canCast = !isSpectator && inCmd && castableSpellIds.has(cmdId);
               return (
                 <button
                   key={cmdId}
                   type="button"
-                  draggable={inCmd}
+                  draggable={inCmd && !isSpectator}
                   onDragStart={(e) => {
-                    if (!inCmd) return;
+                    if (isSpectator || !inCmd) return;
                     const payload: CardDragPayload = {
                       source: 'command',
                       instanceId: cmdId,
@@ -229,8 +229,8 @@ export function HandAndZonesDock({
                       onInspectPin(cmdId);
                     }
                   }}
-                  onContextMenu={(e) => onCardContextMenu?.(e, inst)}
-                  {...cardLongPress.bind(inst)}
+                  onContextMenu={(e) => !isSpectator && onCardContextMenu?.(e, inst)}
+                  {...(isSpectator ? {} : cardLongPress.bind(inst))}
                   onMouseEnter={() => onInspectHover(cmdId)}
                   onMouseLeave={() => onInspectHover(null)}
                   className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer whitespace-nowrap"

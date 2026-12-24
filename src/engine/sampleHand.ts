@@ -7,6 +7,7 @@ const EXCLUDED_MAINBOARD_CATEGORIES = new Set([
   'maybeboard',
   'considering',
   'companion',
+  'outside the game',
 ]);
 
 const IDENTITY_RESTRICTED_SOURCE_NAMES = new Set([
@@ -45,7 +46,7 @@ const NAMED_DUAL_FETCH_COLORS: Record<string, ManaColor[]> = {
   'maestros theater': ['U', 'B', 'R'],
   'riveteers overlook': ['B', 'R', 'G'],
   'cabaretti courtyard': ['R', 'G', 'W'],
-  'perilous landscape': ['W', 'B', 'G'],
+  'perilous landscape': ['W', 'B', 'R'],
   'sheltering landscape': ['R', 'G', 'W'],
   'bountiful landscape': ['G', 'U', 'B'],
   'contaminated landscape': ['W', 'U', 'B'],

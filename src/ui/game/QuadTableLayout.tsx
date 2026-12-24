@@ -74,6 +74,7 @@ export interface QuadTableLayoutProps {
   canPassPriority: boolean;
   hasPriority: boolean;
   canTapForManaIds: Set<string>;
+  autoTapPreviewIds?: Set<string>;
   activatablePermanentIds: Set<string>;
   castableSpellIds: Set<string>;
   canAttackIds: Set<string>;
@@ -134,6 +135,7 @@ export function QuadTableLayout({
   canPassPriority: _canPassPriority,
   hasPriority,
   canTapForManaIds,
+  autoTapPreviewIds,
   activatablePermanentIds,
   castableSpellIds,
   canAttackIds,
@@ -519,6 +521,7 @@ export function QuadTableLayout({
           blockIneligibilityReason={blockReason}
           isTargetable={!isSpectator && isCardTargetable(inst)}
           isTargeted={isCardTargeted(inst.instanceId)}
+          isAutoTapPreview={isControlledSeat && Boolean(autoTapPreviewIds?.has(inst.instanceId))}
           draggableCard={isControlledSeat}
           onCardDragChange={isControlledSeat ? onCardDragChange : undefined}
           onDropOnCard={
@@ -596,6 +599,8 @@ export function QuadTableLayout({
                 key={`quad-land-${player.id}-${stack[0].card.name}`}
                 instances={stack}
                 canTapForManaIds={isControlledSeat ? canTapForManaIds : EMPTY_SET}
+                autoTapPreviewIds={isControlledSeat ? autoTapPreviewIds : undefined}
+                animationsEnabled={animationsEnabled}
                 myPlayerId={myPlayerId}
                 cardStyle={cardStyle}
                 size="xs"

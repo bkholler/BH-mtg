@@ -480,6 +480,7 @@ describe('sampleHand pure deterministic engine', () => {
         { cardName: 'Maybeboard Bolt', quantity: 2, categories: ['Maybeboard'], card: bolt },
         { cardName: 'Considering Card', quantity: 1, categories: ['Considering'], card: bolt },
         { cardName: 'Companion Card', quantity: 1, categories: ['Companion'], card: bolt },
+        { cardName: 'Wishboard Card', quantity: 1, categories: ['Outside the Game'], card: bolt },
       ],
       customCategories: ['Lands', 'Ramp', 'Enchantments', 'Removal'],
       colorIdentity: ['R', 'W'],
@@ -494,6 +495,24 @@ describe('sampleHand pure deterministic engine', () => {
     expect(expanded.some((c) => c.cardName.includes('Maybeboard'))).toBe(false);
     expect(expanded.some((c) => c.cardName.includes('Considering'))).toBe(false);
     expect(expanded.some((c) => c.cardName.includes('Companion'))).toBe(false);
+    expect(expanded.some((c) => c.cardName.includes('Wishboard'))).toBe(false);
+
+    // Perilous Landscape fetches Mardu colors (W/B/R, NOT G)
+    const perilousDeck: Deck = {
+      ...deck,
+      colorIdentity: ['W', 'B', 'R'],
+      cards: [
+        {
+          cardName: 'Perilous Landscape',
+          quantity: 1,
+          categories: ['Lands'],
+          card: makeCard({ name: 'Perilous Landscape', typeLine: 'Land', producedMana: ['C'] }),
+        },
+      ],
+    };
+    const perilousOdds = computeOpeningHandOdds(perilousDeck);
+    expect(perilousOdds.colorOdds.map((r) => r.color)).toEqual(['W', 'B', 'R']);
+    expect(perilousOdds.colorOdds.every((r) => r.sources === 1)).toBe(true);
 
     // Transform DFC is NOT an opening-hand land; MDFC with Land back face IS an opening-hand land
     const transformCard = expanded.find((c) => c.cardName === growingRitesTransform.name);

@@ -24,8 +24,6 @@ import {
   createSandboxGame,
   mergePrivateView,
   runBotLoop,
-  shouldAutoPassPriority,
-  shouldAutoSkipEmptyBeginningStep,
 } from '@/engine';
 import { ALL_PUZZLES, getDailyPuzzles, getPuzzleCardLookup } from '@/data';
 import { deckService, roomService, statsService } from '@/services';
@@ -44,7 +42,6 @@ import {
 import { SandboxView, type SandboxLaunchConfig } from '@/ui/sandbox/SandboxView';
 import { StatsView } from '@/ui/stats/StatsView';
 import { GameTableView } from '@/ui/game';
-import { useTableDisplayPrefs } from '@/ui/game/displayPrefs';
 
 const BOT_NAMES = ['Aurelia Bot', 'Aesi Bot', 'Meren Bot', 'Niv-Mizzet Bot', 'Pod Bot'];
 
@@ -101,6 +98,14 @@ function needsBotStep(state: GameState): boolean {
     const chooser = state.players.find((p) => p.id === state.pendingChoice?.playerId);
     return Boolean(chooser?.isBot && !chooser.eliminated);
   }
+  if (state.pendingTriggerOrder) {
+    const ctrl = state.players.find((p) => p.id === state.pendingTriggerOrder?.controllerId);
+    return Boolean(ctrl?.isBot && !ctrl.eliminated);
+  }
+  if (state.pendingDamageAssignment) {
+    const ctrl = state.players.find((p) => p.id === state.pendingDamageAssignment?.playerId);
+    return Boolean(ctrl?.isBot && !ctrl.eliminated);
+  }
   const priorityPlayer = state.players[state.priorityPlayerIndex];
   if (priorityPlayer?.isBot && !priorityPlayer.eliminated) {
     return true;
@@ -155,7 +160,6 @@ function AuthenticatedApp({
   const [spectatedSeatId, setSpectatedSeatId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [roomNotice, setRoomNotice] = useState<LobbyRoomNotice | null>(null);
-  const { prefs: tablePrefs } = useTableDisplayPrefs();
 
   const hostStateRef = useRef<GameState | null>(null);
   const activeRoomRef = useRef<GameRoom | null>(null);
@@ -165,7 +169,6 @@ function AuthenticatedApp({
   const recordedGameIdsRef = useRef<Set<string>>(new Set());
   const voluntaryLeaveRoomIdRef = useRef<string | null>(null);
   const loggedSeatPresenceRef = useRef<Map<string, boolean>>(new Map());
-  const lastAutoPassKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     hostStateRef.current = hostFullState;
@@ -534,7 +537,6 @@ function AuthenticatedApp({
 
       processedIntentIdsRef.current.clear();
       loggedSeatPresenceRef.current.clear();
-      lastAutoPassKeyRef.current = null;
       voluntaryLeaveRoomIdRef.current = null;
       setRoomNotice(null);
       const initialState = createGame({
@@ -573,7 +575,6 @@ function AuthenticatedApp({
 
       processedIntentIdsRef.current.clear();
       loggedSeatPresenceRef.current.clear();
-      lastAutoPassKeyRef.current = null;
       voluntaryLeaveRoomIdRef.current = null;
       setRoomNotice(null);
       const initialState = createGame({
@@ -689,7 +690,6 @@ function AuthenticatedApp({
 
       processedIntentIdsRef.current.clear();
       loggedSeatPresenceRef.current.clear();
-      lastAutoPassKeyRef.current = null;
       voluntaryLeaveRoomIdRef.current = null;
       setRoomNotice(null);
       const initialState = createGame({
@@ -783,7 +783,6 @@ function AuthenticatedApp({
     setSpectatedSeatId(null);
     setInTableView(false);
     processedIntentIdsRef.current.clear();
-    lastAutoPassKeyRef.current = null;
   }, [user.uid]);
 
   // Best-effort spectator cleanup on page unload / tab close
@@ -842,60 +841,7 @@ function AuthenticatedApp({
     return mergePrivateView(activeRoom.publicState, privateView);
   }, [activeRoom, isHost, isSpectator, hostFullState, privateView, spectatorViews]);
 
-  // Engine-driven smart phase flow (disabled for spectators and in Full Manual Tabletop mode):
-  // - When Auto-Pass (`autoPass`) is ON: skips empty steps & opponent priority via `shouldAutoPassPriority`,
-  //   always stopping on Main 1, Combat (with creatures or instants), Main 2, End Step triggers/instants,
-  //   floating mana, cycling, manual stack items, and blocking windows.
-  // - When Auto-Pass is OFF: optionally skips empty Upkeep & Draw ONLY when the Table Settings toggle
-  //   `autoSkipEmptyUpkeepDraw` is ON and `shouldAutoSkipEmptyBeginningStep` confirms zero responses/triggers.
-  const hasPuzzleSession = Boolean(puzzleSession);
-  const hasSandboxSession = Boolean(sandboxSession);
-
-  useEffect(() => {
-    if (hasPuzzleSession || hasSandboxSession) return;
-    if (!inTableView || !playableGameState || isSpectator) return;
-    if (playableGameState.settings.rulesMode === 'full_manual') return;
-    if (playableGameState.status !== 'playing' || playableGameState.pendingChoice) return;
-    if (!isHost && (!privateView || privateView.actionSequence < playableGameState.actionSequence)) {
-      return;
-    }
-
-    const myPlayer = playableGameState.players.find((p) => p.id === myPlayerId);
-    if (!myPlayer || myPlayer.isBot || myPlayer.eliminated || myPlayer.holdFullControl) return;
-
-    const shouldAdvance = myPlayer.autoPass
-      ? shouldAutoPassPriority(playableGameState, myPlayerId, {
-          skipEmptyUpkeepDraw: tablePrefs.autoSkipEmptyUpkeepDraw,
-        })
-      : tablePrefs.autoSkipEmptyUpkeepDraw &&
-        shouldAutoSkipEmptyBeginningStep(playableGameState, myPlayerId);
-
-    if (!shouldAdvance) return;
-
-    const passKey = `${playableGameState.gameId}:${playableGameState.actionSequence}:${playableGameState.step}:${playableGameState.priorityPlayerIndex}`;
-    if (lastAutoPassKeyRef.current === passKey) return;
-
-    const delayMs =
-      playableGameState.step === 'upkeep' || playableGameState.step === 'draw' ? 180 : 220;
-
-    const timer = window.setTimeout(() => {
-      lastAutoPassKeyRef.current = passKey;
-      handleDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
-    }, delayMs);
-    return () => window.clearTimeout(timer);
-  }, [
-    hasPuzzleSession,
-    hasSandboxSession,
-    inTableView,
-    playableGameState,
-    isHost,
-    isSpectator,
-    privateView,
-    myPlayerId,
-    tablePrefs.autoSkipEmptyUpkeepDraw,
-    handleDispatchAction,
-  ]);
-
+  // Unified auto-yield & baseline auto-pass (including pendingTriggerOrder / pendingDamageAssignment guards) lives inside GameTableView.tsx.
   // Auto-clear engine action error after 4 seconds
   useEffect(() => {
     if (!actionError) return;
@@ -1248,6 +1194,10 @@ function AuthenticatedApp({
         onSendTablePing={isSpectator ? undefined : handleSendTablePing}
         savedByUid={user.uid}
         savedByName={user.displayName}
+        isPrivateViewFresh={
+          isHost || Boolean(privateView && privateView.actionSequence >= playableGameState.actionSequence)
+        }
+        enableBaselineAutoPass={!isSpectator}
         actionFeedback={actionError}
         onDispatchAction={handleDispatchAction}
         onExitGame={handleExitGame}

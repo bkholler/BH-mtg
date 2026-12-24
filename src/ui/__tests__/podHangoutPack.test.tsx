@@ -1169,4 +1169,129 @@ describe('Pack C — Round 1 Review Regression Coverage (Security, Replay, Cosme
     expect(validBubble.className).toContain('top-1');
     expect(validBubble.className).not.toContain('-top-2.5');
   });
+
+  it('strictly disables Pack B modals, SET_PLAYER_PREFERENCES, Yield controls/hotkeys, Phase Rail skip/stops, Stack Resolve All/Always Yield, and compact commander drag when isSpectator is true', () => {
+    const { room, state } = buildPlayingFixture();
+    const onDispatchAction = vi.fn<(action: GameAction) => void>();
+
+    const spectatorStressState: GameState = {
+      ...state,
+      step: 'upkeep',
+      phase: 'beginning',
+      stack: [
+        {
+          id: 'stk-trig-1',
+          kind: 'triggered_ability',
+          sourceInstanceId: 'fd-1',
+          controllerId: 'p1',
+          cardName: 'Rhystic Study',
+          abilityText: 'Whenever an opponent casts a spell, you may draw a card.',
+          targets: [],
+          automationTier: 'scripted',
+          createdAtTurn: 1,
+        },
+      ],
+      pendingTriggerOrder: {
+        id: 'pto-1',
+        controllerId: 'p1',
+        items: [
+          {
+            id: 'tr-1',
+            kind: 'triggered_ability',
+            sourceInstanceId: 'fd-1',
+            controllerId: 'p1',
+            cardName: 'Trigger A',
+            abilityText: 'Draw a card.',
+            targets: [],
+            automationTier: 'scripted',
+            createdAtTurn: 1,
+          },
+          {
+            id: 'tr-2',
+            kind: 'triggered_ability',
+            sourceInstanceId: 'fd-1',
+            controllerId: 'p1',
+            cardName: 'Trigger B',
+            abilityText: 'Gain 1 life.',
+            targets: [],
+            automationTier: 'scripted',
+            createdAtTurn: 1,
+          },
+        ],
+      },
+      pendingDamageAssignment: {
+        id: 'pda-1',
+        playerId: 'p1',
+        isFirstStrikeStep: false,
+        attackers: [
+          {
+            attackerId: 'fd-1',
+            cardName: 'Big Trample Beast',
+            power: 5,
+            toughness: 5,
+            hasTrample: true,
+            hasDeathtouch: false,
+            hasFirstStrike: false,
+            hasDoubleStrike: false,
+            hasLifelink: false,
+            defendingPlayerId: 'p2',
+            defendingPlayerName: 'Alex',
+            blockers: [
+              { blockerId: 'b1', cardName: 'Bear A', power: 2, toughness: 2, damageMarked: 0, remainingToughness: 2, lethalNeeded: 2, keywords: [] },
+              { blockerId: 'b2', cardName: 'Bear B', power: 2, toughness: 2, damageMarked: 0, remainingToughness: 2, lethalNeeded: 2, keywords: [] },
+            ],
+            defaultAssignment: {
+              attackerId: 'fd-1',
+              blockerOrder: ['b1', 'b2'],
+              blockerDamage: { b1: 2, b2: 2 },
+              trampleOverflow: 1,
+            },
+          },
+        ],
+      },
+    };
+
+    render(
+      <GameTableView
+        room={room}
+        gameState={spectatorStressState}
+        myPlayerId="p1"
+        isHost={false}
+        isSpectator
+        enableBaselineAutoPass
+        onDispatchAction={onDispatchAction}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // Pack B modals must NOT render for spectators
+    expect(screen.queryByRole('dialog', { name: /Order Simultaneous Triggers/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /Assign Combat Damage/i })).not.toBeInTheDocument();
+
+    // Yield menu, Stack Resolve All, and Trigger Always Yield must be hidden for spectators
+    expect(screen.queryByTestId('yield-menu-trigger')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('stack-resolve-all-btn')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Always Yield/i })).not.toBeInTheDocument();
+
+    // Auto-mode Phase Rail pills must be non-interactive (disabled) for spectators
+    const main2Pill = document.querySelector('[data-phase-pill="main2"]') as HTMLButtonElement | null;
+    expect(main2Pill).not.toBeNull();
+    expect(main2Pill!.disabled).toBe(true);
+    fireEvent.contextMenu(main2Pill!);
+    expect(main2Pill).toHaveAttribute('data-phase-stop', 'false');
+
+    // F4, F6, Shift+Enter hotkeys must NOT activate yield mode or dispatch actions for spectators
+    fireEvent.keyDown(window, { key: 'F4' });
+    fireEvent.keyDown(window, { key: 'F6' });
+    fireEvent.keyDown(window, { key: 'Enter', shiftKey: true });
+    expect(screen.queryByTestId('active-yield-pill')).not.toBeInTheDocument();
+
+    // Settings toggles & Reset Defaults must NOT dispatch SET_PLAYER_PREFERENCES for spectators
+    fireEvent.click(screen.getByRole('button', { name: /Settings/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Manual Order/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Manual Split/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Reset Defaults/i }));
+
+    expect(onDispatchAction).not.toHaveBeenCalled();
+  });
 });

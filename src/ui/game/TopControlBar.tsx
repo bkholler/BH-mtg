@@ -1,9 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowRight,
   Bot,
+  Check,
+  ChevronDown,
   ChevronRight,
   Eye,
   EyeOff,
+  FastForward,
   Flag,
   Hammer,
   Hand,
@@ -14,23 +18,97 @@ import {
   MessageSquare,
   Moon,
   MoreVertical,
+  OctagonAlert,
+  RotateCw,
   ShieldAlert,
   SlidersHorizontal,
   Sun,
   Undo2,
   Wrench,
+  X,
+  Zap,
 } from 'lucide-react';
 import {
   getGoadConstraints,
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
+  isFutureStepInCurrentTurn,
+  type PhaseStopKey,
+  type PhaseStopScope,
+  type PhaseStopStep,
+  type PriorityFlowState,
+  type YieldMode,
 } from '@/engine';
-import type { GameAction, GameRoom, GameState, QuickTablePingId } from '@/types';
+import type { GameAction, GameRoom, GameState, QuickTablePingId, Step } from '@/types';
+import { useItemTouchLongPress } from './BattlefieldCard';
 import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
 import { COMBAT_SUBSTEP_SHORT, PHASE_RAIL, STEP_LABELS } from './helpers';
 import type { MobileSidebarTab } from './RightSidebar';
 import { QUICK_TABLE_PINGS } from './tablePings';
 import { TableSettingsPopover } from './TableSettingsPopover';
+import { TurnTrackerPill } from './TurnTrackerPill';
+
+const PHASE_RAIL_FLOW_META: Record<
+  string,
+  {
+    skipTargetStep?: Step;
+    stopStep?: PhaseStopStep;
+    stopCheckSteps?: PhaseStopStep[];
+  }
+> = {
+  untap: {},
+  upkeep: { skipTargetStep: 'upkeep', stopStep: 'upkeep', stopCheckSteps: ['upkeep'] },
+  draw: { skipTargetStep: 'draw', stopStep: 'draw', stopCheckSteps: ['draw'] },
+  main1: {
+    skipTargetStep: 'precombat_main',
+    stopStep: 'precombat_main',
+    stopCheckSteps: ['precombat_main'],
+  },
+  combat: {
+    skipTargetStep: 'beginning_of_combat',
+    stopStep: 'beginning_of_combat',
+    stopCheckSteps: ['beginning_of_combat', 'declare_attackers', 'declare_blockers', 'combat_damage'],
+  },
+  main2: {
+    skipTargetStep: 'postcombat_main',
+    stopStep: 'postcombat_main',
+    stopCheckSteps: ['postcombat_main'],
+  },
+  end: {
+    skipTargetStep: 'end_step',
+    stopStep: 'end_step',
+    stopCheckSteps: ['end_step'],
+  },
+};
+
+function formatYieldStatusLabel(flow: PriorityFlowState): string {
+  switch (flow.yieldMode) {
+    case 'until_phase': {
+      const target = flow.targetStep;
+      const label =
+        target === 'beginning_of_combat'
+          ? 'Combat'
+          : target === 'postcombat_main'
+            ? 'Main 2'
+            : target === 'end_step'
+              ? 'End'
+              : target
+                ? STEP_LABELS[target]
+                : 'Phase';
+      return `Skipping → ${label}`;
+    }
+    case 'until_response':
+      return 'Yield → Response';
+    case 'end_of_turn':
+      return 'Yield → End Turn';
+    case 'until_my_turn':
+      return 'Yielding → My Turn';
+    case 'resolve_stack':
+      return 'Resolving Stack';
+    default:
+      return '';
+  }
+}
 
 export interface TopControlBarProps {
   room: GameRoom;
@@ -51,6 +129,10 @@ export interface TopControlBarProps {
   onToggleManualToolbar?: () => void;
   guideOpen?: boolean;
   onOpenGuide?: () => void;
+  priorityFlow?: PriorityFlowState;
+  onStartYieldMode?: (mode: YieldMode, targetStep?: Step) => void;
+  onCancelYield?: () => void;
+  onTogglePhaseStop?: (key: PhaseStopKey) => void;
   onDispatchAction: (action: GameAction) => void;
   onExitGame: () => void;
   /** Live Spectator Mode & Privacy controls */
@@ -82,6 +164,10 @@ export function TopControlBar({
   onToggleManualToolbar,
   guideOpen = false,
   onOpenGuide,
+  priorityFlow,
+  onStartYieldMode,
+  onCancelYield,
+  onTogglePhaseStop,
   onDispatchAction,
   onExitGame,
   isSpectator = false,
@@ -95,6 +181,16 @@ export function TopControlBar({
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [pingPickerOpen, setPingPickerOpen] = useState(false);
   const pingPickerRef = useRef<HTMLDivElement | null>(null);
+  const [yieldMenuOpen, setYieldMenuOpen] = useState(false);
+  const yieldMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const phaseStopLongPress = useItemTouchLongPress<PhaseStopKey>(
+    !isSpectator && onTogglePhaseStop
+      ? (key) => {
+          onTogglePhaseStop(key);
+        }
+      : undefined,
+  );
 
   useEffect(() => {
     if (!pingPickerOpen) return;
@@ -118,12 +214,36 @@ export function TopControlBar({
     if (!mobileMoreOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setMobileMoreOpen(false);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [mobileMoreOpen]);
+
+  useEffect(() => {
+    if (!yieldMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (yieldMenuRef.current && !yieldMenuRef.current.contains(e.target as Node)) {
+        setYieldMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setYieldMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [yieldMenuOpen]);
 
   const activePlayer = gameState.players[gameState.activePlayerIndex];
   const priorityPlayer = gameState.players[gameState.priorityPlayerIndex];
@@ -213,7 +333,7 @@ export function TopControlBar({
       className="relative z-30 flex flex-wrap 2xl:flex-nowrap items-center justify-between gap-1.5 lg:gap-2 px-2 py-1 lg:px-3 lg:py-1.5 min-h-[44px] border-b shrink-0 mtg-chrome-bar"
     >
       {/* Left: Room Title, Turn #, Active Player & Priority */}
-      <div className="order-1 lg:order-1 flex items-center gap-1.5 lg:gap-2 min-w-0 shrink">
+      <div className="order-1 lg:order-1 flex flex-wrap sm:flex-nowrap items-center gap-1.5 lg:gap-2 min-w-0 shrink">
         <div className="flex items-center gap-1 sm:gap-1.5 min-w-0">
           <span
             className="hidden sm:inline text-xs font-semibold tracking-tight truncate max-w-[128px]"
@@ -332,6 +452,11 @@ export function TopControlBar({
             </span>
           </div>
         )}
+
+        {/* Live Turn-Tracker Pill (Storm, Creatures Died, Life +/-, Lands) */}
+        {isPlaying && (
+          <TurnTrackerPill gameState={gameState} myPlayerId={myPlayerId} />
+        )}
       </div>
 
       {/* Center (Row 2 on <lg): Horizontally Scrollable Single-Line Phase Rail + Compact Mobile Drawer Triggers */}
@@ -396,25 +521,132 @@ export function TopControlBar({
               isCurrent && item.id === 'combat'
                 ? COMBAT_SUBSTEP_SHORT[gameState.step] ?? STEP_LABELS[gameState.step]
                 : null;
+            const meta = PHASE_RAIL_FLOW_META[item.id] ?? {};
+            const currentScope: PhaseStopScope = isMyTurn ? 'my' : 'opp';
+            const stopKey: PhaseStopKey | null = meta.stopStep
+              ? (`${currentScope}:${meta.stopStep}` as PhaseStopKey)
+              : null;
+            const phaseStops = isSpectator
+              ? {}
+              : (priorityFlow?.phaseStops ?? prefs.defaultPhaseStops ?? {});
+            const hasStop = Boolean(
+              !isSpectator &&
+                meta.stopCheckSteps?.some((s) => Boolean(phaseStops[`${currentScope}:${s}` as PhaseStopKey])),
+            );
+            const isSkipTarget = Boolean(
+              !isSpectator &&
+                priorityFlow?.yieldMode === 'until_phase' &&
+                meta.skipTargetStep &&
+                priorityFlow.targetStep === meta.skipTargetStep,
+            );
+            const canSkipToThis = Boolean(
+              !isSpectator &&
+                isPlaying &&
+                isMyTurn &&
+                meta.skipTargetStep &&
+                isFutureStepInCurrentTurn(gameState.step, meta.skipTargetStep) &&
+                onStartYieldMode,
+            );
+            const canToggleStop = Boolean(!isSpectator && stopKey && onTogglePhaseStop);
+            const isInteractive = Boolean(canSkipToThis || canToggleStop);
+
+            const tooltipParts: string[] = [
+              isCurrent ? `Current step: ${STEP_LABELS[gameState.step]}` : item.label,
+            ];
+            if (canSkipToThis) {
+              tooltipParts.push(isSkipTarget ? 'Click to cancel Skip to Phase' : `Click to skip to ${item.label}`);
+            }
+            if (canToggleStop) {
+              tooltipParts.push(
+                hasStop
+                  ? `Phase Stop ON (${isMyTurn ? 'Your' : "Opponent's"} turn) — Right-click / Shift+Click to remove`
+                  : `Right-click / Shift+Click to set Phase Stop (${isMyTurn ? 'Your' : "Opponent's"} turn)`,
+              );
+            }
+
+            const pillAriaLabel = [
+              item.label,
+              isCurrent ? '(current)' : null,
+              isSkipTarget ? '— skip target' : null,
+              hasStop ? '— phase stop active' : null,
+            ]
+              .filter(Boolean)
+              .join(' ');
 
             return (
-              <div
+              <button
                 key={item.id}
-                className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 lg:px-1.5 lg:py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors"
+                type="button"
+                disabled={!isInteractive}
+                aria-current={isCurrent ? 'step' : undefined}
+                aria-label={pillAriaLabel}
+                data-phase-pill={item.id}
+                data-phase-stop={hasStop ? 'true' : 'false'}
+                data-skip-target={isSkipTarget ? 'true' : 'false'}
+                onClick={(e) => {
+                  if (isSpectator) return;
+                  if (phaseStopLongPress.consumeLongPressClick()) return;
+                  if (e.shiftKey && stopKey && onTogglePhaseStop) {
+                    e.preventDefault();
+                    onTogglePhaseStop(stopKey);
+                    return;
+                  }
+                  if (canSkipToThis && meta.skipTargetStep) {
+                    if (isSkipTarget) {
+                      onCancelYield?.();
+                    } else {
+                      onStartYieldMode?.('until_phase', meta.skipTargetStep);
+                    }
+                  }
+                }}
+                onContextMenu={(e) => {
+                  if (!canToggleStop || !stopKey || !onTogglePhaseStop) return;
+                  e.preventDefault();
+                  if (phaseStopLongPress.isWithinLongPressWindow()) return;
+                  onTogglePhaseStop(stopKey);
+                }}
+                {...(canToggleStop && stopKey ? phaseStopLongPress.bind(stopKey) : {})}
+                className={`inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 lg:px-1.5 lg:py-0.5 text-[10px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  isInteractive ? 'cursor-pointer hover:brightness-115' : 'cursor-default'
+                }`}
                 style={
                   isCurrent
                     ? {
                         backgroundColor: 'var(--accent-primary)',
                         color: '#ffffff',
+                        border: hasStop ? '1px solid var(--status-warning)' : '1px solid transparent',
                       }
-                    : {
-                        backgroundColor: 'var(--mtg-phase-chip-bg, rgba(28, 34, 45, 0.7))',
-                        color: 'var(--text-muted)',
-                        border: '1px solid var(--border-subtle)',
-                      }
+                    : isSkipTarget
+                      ? {
+                          backgroundColor: 'rgba(59, 130, 246, 0.24)',
+                          color: 'var(--accent-hover)',
+                          border: '1px solid var(--accent-hover)',
+                          boxShadow: '0 0 0 1px rgba(96, 165, 250, 0.45)',
+                        }
+                      : {
+                          backgroundColor: 'var(--mtg-phase-chip-bg, rgba(28, 34, 45, 0.7))',
+                          color: canSkipToThis ? 'var(--text-secondary)' : 'var(--text-muted)',
+                          border: hasStop
+                            ? '1px solid rgba(251, 191, 36, 0.55)'
+                            : '1px solid var(--border-subtle)',
+                        }
                 }
-                title={isCurrent ? `Current step: ${STEP_LABELS[gameState.step]}` : item.label}
+                title={tooltipParts.join(' · ')}
               >
+                {hasStop && (
+                  <span
+                    data-testid={`phase-stop-dot-${item.id}`}
+                    aria-hidden="true"
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{
+                      backgroundColor: 'var(--status-warning)',
+                      boxShadow: '0 0 6px rgba(251, 191, 36, 0.9)',
+                    }}
+                  />
+                )}
+                {isSkipTarget && (
+                  <ArrowRight className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                )}
                 <span>{item.shortLabel}</span>
                 {subStepLabel && (
                   <span
@@ -424,7 +656,7 @@ export function TopControlBar({
                     {subStepLabel}
                   </span>
                 )}
-              </div>
+              </button>
             );
           })
         )}
@@ -563,10 +795,10 @@ export function TopControlBar({
         )}
       </div>
 
-      {/* Right: Primary Pass Action, Pings, Settings, Assist, and Secondary Controls (inline via lg:contents on desktop; overflow popover on <lg) */}
-      <div className="order-2 lg:order-3 flex items-center gap-1 lg:gap-1.5 shrink-0">
+      {/* Right: Primary Pass Action, Yield, Pings, Settings, Assist, and Secondary Controls (inline via lg:contents on desktop; overflow popover on <lg) */}
+      <div className="order-2 lg:order-3 flex flex-wrap items-center justify-end gap-1 lg:gap-1.5 max-w-full min-w-0 shrink">
         {isPlaying && !isSpectator && (
-          <div data-tutorial-target="table-priority-controls" className="inline-flex items-center gap-1.5 lg:order-1">
+          <div data-tutorial-target="table-priority-controls" className="inline-flex flex-wrap items-center gap-1 sm:gap-1.5 max-w-full lg:order-1">
             <button
               type="button"
               disabled={!canPassPriority}
@@ -582,6 +814,283 @@ export function TopControlBar({
               <ChevronRight className="w-3.5 h-3.5 shrink-0" />
               {primaryPassLabel}
             </button>
+
+            {/* Active Yield Status & 1-Click Cancel Pill (Auto mode) */}
+            {!isFullManual && priorityFlow && priorityFlow.yieldMode !== 'none' && onCancelYield && (() => {
+              const yieldLabel = formatYieldStatusLabel(priorityFlow);
+              return (
+                <button
+                  type="button"
+                  data-testid="active-yield-pill"
+                  aria-label={`Cancel ${yieldLabel}`}
+                  onClick={onCancelYield}
+                  className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 min-h-[30px] lg:min-h-0 text-[10px] sm:text-[11px] font-semibold whitespace-nowrap cursor-pointer transition-colors hover:brightness-110 max-w-[136px] xl:max-w-[164px] 2xl:max-w-none"
+                  style={
+                    priorityFlow.yieldMode === 'until_phase'
+                      ? {
+                          backgroundColor: 'rgba(59, 130, 246, 0.2)',
+                          color: 'var(--accent-hover)',
+                          border: '1px solid rgba(96, 165, 250, 0.55)',
+                        }
+                      : {
+                          backgroundColor: 'rgba(251, 191, 36, 0.18)',
+                          color: 'var(--status-warning)',
+                          border: '1px solid rgba(251, 191, 36, 0.5)',
+                        }
+                  }
+                  title="Active priority yield — click or press Escape to cancel"
+                >
+                  <span className="truncate">{yieldLabel}</span>
+                  <X className="w-3 h-3 shrink-0" aria-hidden="true" />
+                </button>
+              );
+            })()}
+
+            {/* Yield Control Dropdown Menu (Auto mode) */}
+            {!isFullManual && onStartYieldMode && (
+              <div ref={yieldMenuRef} className="relative">
+                <button
+                  type="button"
+                  data-testid="yield-menu-trigger"
+                  aria-haspopup="menu"
+                  aria-expanded={yieldMenuOpen}
+                  aria-label="Yield priority options"
+                  onClick={() => setYieldMenuOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-1.5 sm:px-2 py-1 min-h-[30px] lg:min-h-0 text-[11px] font-semibold whitespace-nowrap cursor-pointer transition-colors hover:brightness-110"
+                  style={
+                    yieldMenuOpen || (priorityFlow && priorityFlow.yieldMode !== 'none')
+                      ? {
+                          backgroundColor: 'rgba(251, 191, 36, 0.18)',
+                          color: 'var(--status-warning)',
+                          border: '1px solid rgba(251, 191, 36, 0.5)',
+                        }
+                      : {
+                          backgroundColor: 'var(--bg-elevated)',
+                          color: 'var(--text-primary)',
+                          border: '1px solid var(--border-subtle)',
+                        }
+                  }
+                  title="Yield & Auto-Pass Presets (F4, Shift+Enter, F6)"
+                >
+                  <FastForward className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  <span>Yield</span>
+                  {prefs.autoYieldWhenTappedOut && (
+                    <span
+                      className="hidden sm:inline rounded px-1 py-0.2 font-mono text-[9px] font-bold"
+                      style={{
+                        backgroundColor: 'rgba(59, 130, 246, 0.22)',
+                        color: 'var(--accent-hover)',
+                      }}
+                      title="Smart Auto-Yield When Tapped Out (F8) is active"
+                    >
+                      F8
+                    </span>
+                  )}
+                  <ChevronDown className="w-3 h-3 shrink-0 opacity-80" aria-hidden="true" />
+                </button>
+
+                {yieldMenuOpen && (
+                  <>
+                    <div
+                      aria-hidden="true"
+                      onClick={() => setYieldMenuOpen(false)}
+                      className="fixed inset-0 z-40 bg-black/45 lg:hidden"
+                    />
+                    <div
+                      role="menu"
+                      aria-label="Priority Yield Options"
+                      className="fixed left-2 right-2 bottom-2 w-auto sm:left-auto sm:right-3 sm:bottom-3 sm:w-[264px] lg:absolute lg:left-0 lg:right-auto lg:bottom-auto lg:top-full lg:mt-1.5 lg:w-[252px] max-w-[calc(100vw-1rem)] max-h-[80dvh] lg:max-h-[calc(100dvh-4.5rem)] overflow-y-auto rounded-[var(--radius-lg)] lg:rounded-[var(--radius-md)] border p-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] lg:pb-1.5 shadow-2xl space-y-1 z-50 mtg-popover-panel"
+                      style={{
+                        backgroundColor: 'var(--mtg-popover-bg, var(--bg-surface))',
+                        borderColor: 'var(--border-strong)',
+                      }}
+                    >
+                      <div
+                        className="flex items-center justify-between px-2 py-1 border-b text-[10px] font-semibold uppercase tracking-wide"
+                        style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-muted)' }}
+                      >
+                        <span>Priority Yield</span>
+                        {prefs.autoYieldWhenTappedOut && (
+                          <span
+                            className="inline-flex items-center gap-0.5 rounded px-1 py-0.2 font-mono text-[9px]"
+                            style={{
+                              backgroundColor: 'rgba(59, 130, 246, 0.18)',
+                              color: 'var(--accent-hover)',
+                            }}
+                          >
+                            <Zap className="w-2.5 h-2.5" />
+                            F8 On
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onStartYieldMode('until_response');
+                          setYieldMenuOpen(false);
+                        }}
+                        className="w-full flex items-center justify-between gap-2 rounded px-2 py-2 sm:py-1.5 text-left text-xs font-medium cursor-pointer hover:bg-white/10 transition-colors"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+                          <span className="truncate">Pass Until Response</span>
+                        </span>
+                        <kbd
+                          className="rounded px-1.5 py-0.5 font-mono text-[9px] shrink-0"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            color: 'var(--text-muted)',
+                            border: '1px solid var(--border-subtle)',
+                          }}
+                        >
+                          F4
+                        </kbd>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onStartYieldMode('end_of_turn');
+                          setYieldMenuOpen(false);
+                        }}
+                        className="w-full flex items-center justify-between gap-2 rounded px-2 py-2 sm:py-1.5 text-left text-xs font-medium cursor-pointer hover:bg-white/10 transition-colors"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <FastForward className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-secondary)' }} />
+                          <span className="truncate">Pass Rest of Turn</span>
+                        </span>
+                        <kbd
+                          className="rounded px-1.5 py-0.5 font-mono text-[9px] shrink-0"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            color: 'var(--text-muted)',
+                            border: '1px solid var(--border-subtle)',
+                          }}
+                        >
+                          Shift+Enter
+                        </kbd>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onStartYieldMode('until_my_turn');
+                          setYieldMenuOpen(false);
+                        }}
+                        className="w-full flex items-center justify-between gap-2 rounded px-2 py-2 sm:py-1.5 text-left text-xs font-semibold cursor-pointer hover:brightness-115 transition-colors border"
+                        style={{
+                          backgroundColor: 'rgba(251, 191, 36, 0.12)',
+                          borderColor: 'rgba(251, 191, 36, 0.38)',
+                          color: 'var(--status-warning)',
+                        }}
+                      >
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <RotateCw className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">Yield Until My Turn</span>
+                        </span>
+                        <kbd
+                          className="rounded px-1.5 py-0.5 font-mono text-[9px] shrink-0"
+                          style={{
+                            backgroundColor: 'rgba(11, 13, 17, 0.65)',
+                            color: 'var(--status-warning)',
+                            border: '1px solid rgba(251, 191, 36, 0.4)',
+                          }}
+                        >
+                          F6
+                        </kbd>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={gameState.stack.length === 0}
+                        onClick={() => {
+                          onStartYieldMode('resolve_stack');
+                          setYieldMenuOpen(false);
+                        }}
+                        className="w-full flex items-center justify-between gap-2 rounded px-2 py-2 sm:py-1.5 text-left text-xs font-medium cursor-pointer hover:bg-white/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <Layers className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+                          <span className="truncate">Resolve All Stack</span>
+                        </span>
+                        {gameState.stack.length > 0 && (
+                          <span
+                            className="rounded-full px-1.5 py-0.2 font-mono text-[9px] font-bold shrink-0"
+                            style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                          >
+                            {gameState.stack.length}
+                          </span>
+                        )}
+                      </button>
+
+                      <div className="my-1 border-t" style={{ borderColor: 'var(--border-subtle)' }} />
+
+                      {onTogglePhaseStop && (() => {
+                        const oppEndStop = Boolean(
+                          (priorityFlow?.phaseStops ?? prefs.defaultPhaseStops)?.['opp:end_step'],
+                        );
+                        return (
+                          <button
+                            type="button"
+                            role="menuitemcheckbox"
+                            aria-checked={oppEndStop}
+                            onClick={() => {
+                              onTogglePhaseStop('opp:end_step');
+                              setYieldMenuOpen(false);
+                            }}
+                            className="w-full flex items-center justify-between gap-2 rounded px-2 py-2 sm:py-1.5 text-left text-xs font-medium cursor-pointer hover:bg-white/10 transition-colors"
+                            style={{ color: oppEndStop ? 'var(--status-warning)' : 'var(--text-secondary)' }}
+                          >
+                            <span className="inline-flex items-center gap-1.5 min-w-0">
+                              <OctagonAlert className="w-3.5 h-3.5 shrink-0" />
+                              <span className="truncate">Stop on Opp End Step</span>
+                            </span>
+                            {oppEndStop && <Check className="w-3.5 h-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })()}
+
+                      {onCancelYield && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={!priorityFlow || priorityFlow.yieldMode === 'none'}
+                          onClick={() => {
+                            onCancelYield();
+                            setYieldMenuOpen(false);
+                          }}
+                          className="w-full flex items-center justify-between gap-2 rounded px-2 py-2 sm:py-1.5 text-left text-xs font-medium cursor-pointer hover:bg-white/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                          style={{ color: 'var(--status-damage)' }}
+                        >
+                          <span className="inline-flex items-center gap-1.5 min-w-0">
+                            <X className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">Clear Active Yield</span>
+                          </span>
+                          <kbd
+                            className="rounded px-1.5 py-0.5 font-mono text-[9px] shrink-0"
+                            style={{
+                              backgroundColor: 'var(--bg-canvas)',
+                              color: 'var(--text-muted)',
+                              border: '1px solid var(--border-subtle)',
+                            }}
+                          >
+                            Esc
+                          </kbd>
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -700,6 +1209,9 @@ export function TopControlBar({
             onResetPrefs={onResetPrefs}
             allowSpectatorHandView={allowSpectatorHandView}
             onToggleSpectatorHandView={isSpectator ? undefined : onToggleSpectatorHandView}
+            gameState={gameState}
+            myPlayerId={myPlayerId}
+            onDispatchAction={isSpectator ? undefined : onDispatchAction}
             variant="topbar"
           />
         </div>
