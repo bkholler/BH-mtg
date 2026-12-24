@@ -12,6 +12,7 @@ import {
   Skull,
   Sparkles,
   Swords,
+  WifiOff,
 } from 'lucide-react';
 import {
   getBlockIneligibilityReason,
@@ -56,6 +57,7 @@ import type { PendingCastDraft } from './YourBattlefield';
 export interface QuadTableLayoutProps {
   gameState: GameState;
   myPlayerId: string;
+  disconnectedPlayerIds?: Set<string>;
   cardStyle: CardDisplayStyle;
   playmatTint: PlaymatTintMode;
   tableTheme?: TableTheme;
@@ -113,6 +115,7 @@ const EMPTY_SET = new Set<string>();
 export function QuadTableLayout({
   gameState,
   myPlayerId,
+  disconnectedPlayerIds,
   cardStyle,
   playmatTint,
   tableTheme = 'obsidian',
@@ -265,6 +268,7 @@ export function QuadTableLayout({
   const renderQuadrant = (player: PlayerState, isTopRow: boolean) => {
     const isMe = player.id === myPlayerId;
     const isActive = activePlayer?.id === player.id;
+    const isDisconnected = !isMe && Boolean(disconnectedPlayerIds?.has(player.id));
     const targetable = isPlayerTargetable(player.id);
     const targeted = isPlayerTargeted(player.id);
     const isAttackTarget = !isMe && isDeclareAttackers && !player.eliminated;
@@ -654,6 +658,21 @@ export function QuadTableLayout({
             {player.name} {isMe ? '(You)' : ''}
           </span>
           {player.isBot && <Bot className="w-3 h-3 shrink-0" style={{ color: 'var(--text-muted)' }} />}
+          {isDisconnected && (
+            <span
+              data-testid={`quad-disconnected-badge-${player.id}`}
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase shrink-0"
+              style={{
+                backgroundColor: 'rgba(251, 191, 36, 0.18)',
+                color: 'var(--status-warning)',
+                border: '1px solid rgba(251, 191, 36, 0.42)',
+              }}
+              title={`${player.name} left or disconnected from the room`}
+            >
+              <WifiOff className="w-2.5 h-2.5" />
+              {player.eliminated ? 'Left / Disconnected' : 'Left'}
+            </span>
+          )}
           {targetable && (
             <span
               className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] font-bold uppercase"
@@ -771,7 +790,7 @@ export function QuadTableLayout({
       <div
         key={player.id}
         className={`flex flex-col rounded-[var(--radius-md)] border overflow-hidden min-h-0 ${
-          player.eliminated ? 'opacity-55' : ''
+          player.eliminated ? 'opacity-55' : isDisconnected ? 'opacity-75' : ''
         } ${isAttackTarget || targetable ? 'cursor-pointer' : ''}`}
         style={{
           ...playmatStyle,
@@ -781,9 +800,11 @@ export function QuadTableLayout({
               ? 'var(--accent-hover)'
               : draftedOnSeatCount > 0 || isSelectedDefender
                 ? 'var(--status-damage)'
-                : isActive
-                  ? 'var(--mtg-active-seat-border, rgba(59, 130, 246, 0.55))'
-                  : 'var(--border-subtle)',
+                : isDisconnected
+                  ? 'rgba(251, 191, 36, 0.45)'
+                  : isActive
+                    ? 'var(--mtg-active-seat-border, rgba(59, 130, 246, 0.55))'
+                    : 'var(--border-subtle)',
         }}
         data-quad-seat={player.id}
         onClick={(e) => {
@@ -828,6 +849,22 @@ export function QuadTableLayout({
               <Skull className="w-3 h-3" /> Eliminated
             </span>
             <span>{formatEliminationReason(player.eliminatedReason)}</span>
+          </div>
+        )}
+        {!player.eliminated && isDisconnected && (
+          <div
+            data-testid={`quad-disconnected-banner-${player.id}`}
+            className="flex items-center justify-between px-2.5 py-0.5 text-[10px] font-bold uppercase"
+            style={{
+              backgroundColor: 'rgba(251, 191, 36, 0.18)',
+              color: 'var(--status-warning)',
+              borderBottom: '1px solid rgba(251, 191, 36, 0.3)',
+            }}
+          >
+            <span className="inline-flex items-center gap-1">
+              <WifiOff className="w-3 h-3" /> Left / Disconnected
+            </span>
+            <span>Offline</span>
           </div>
         )}
         {seatHeader}

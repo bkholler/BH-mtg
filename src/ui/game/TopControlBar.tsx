@@ -369,6 +369,7 @@ export function TopControlBar({
 
             <button
               type="button"
+              aria-pressed={Boolean(myPlayer?.autoPass)}
               onClick={() => onDispatchAction({ type: 'TOGGLE_AUTO_PASS', playerId: myPlayerId })}
               className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer"
               style={
@@ -384,13 +385,14 @@ export function TopControlBar({
                       border: '1px solid var(--border-subtle)',
                     }
               }
-              title="Auto-Pass: automatically pass priority when you have no responses"
+              title="Auto-Pass: skips empty steps and opponent priority when you have no responses, while always stopping on Main 1, Combat (with creatures or instants), Main 2, and triggers"
             >
               Auto
             </button>
 
             <button
               type="button"
+              aria-pressed={Boolean(myPlayer?.holdFullControl)}
               onClick={() => onDispatchAction({ type: 'TOGGLE_FULL_CONTROL', playerId: myPlayerId })}
               className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-medium whitespace-nowrap cursor-pointer"
               style={

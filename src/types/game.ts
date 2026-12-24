@@ -539,11 +539,18 @@ export type GameAction =
       customData?: Record<string, unknown>;
     }
 
-  // Undo & Concede & Chat
+  // Undo & Concede & Chat & Presence
   | { type: 'REQUEST_UNDO'; playerId: string; targetSequence?: number; reason?: string }
   | { type: 'RESPOND_UNDO'; playerId: string; choiceId: string; approved: boolean }
   | { type: 'CONCEDE'; playerId: string }
   | { type: 'SEND_CHAT'; playerId: string; message: string }
+  | {
+      type: 'SYSTEM_PLAYER_PRESENCE';
+      playerId: string;
+      targetPlayerId: string;
+      playerName?: string;
+      status: 'left' | 'rejoined';
+    }
 
   // Tabletop Assist & Full-Manual Tabletop Actions
   | { type: 'MANUAL_ADJUST_LIFE'; playerId: string; targetPlayerId: string; delta?: number; setLife?: number }

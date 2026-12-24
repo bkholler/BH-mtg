@@ -10,6 +10,7 @@ import {
   Skull,
   Sparkles,
   Swords,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { getBlockIneligibilityReason, getPlayerBoardPower } from '@/engine';
@@ -38,6 +39,7 @@ import { PlayerMarkersBar } from './PlayerMarkersBar';
 export interface OpponentsStripProps {
   gameState: GameState;
   myPlayerId: string;
+  disconnectedPlayerIds?: Set<string>;
   cardStyle: CardDisplayStyle;
   playmatTint: PlaymatTintMode;
   tableTheme?: TableTheme;
@@ -80,6 +82,7 @@ const HOVER_LEAVE_MS = 180;
 export function OpponentsStrip({
   gameState,
   myPlayerId,
+  disconnectedPlayerIds,
   cardStyle,
   playmatTint,
   tableTheme = 'obsidian',
@@ -236,6 +239,7 @@ export function OpponentsStrip({
     const isActive = activePlayer?.id === opp.id;
     const hasPrio = priorityPlayer?.id === opp.id;
     const isFocused = focusedOpponentId === opp.id;
+    const isDisconnected = Boolean(disconnectedPlayerIds?.has(opp.id));
     const targetable = isPlayerTargetable(opp.id);
     const targeted = isPlayerTargeted(opp.id);
     const isAttackTarget = isDeclareAttackersActive && !opp.eliminated;
@@ -479,13 +483,17 @@ export function OpponentsStrip({
           }
         }}
         className={`relative flex flex-col rounded-[var(--radius-md)] border overflow-hidden transition-all ${
-          opp.eliminated ? 'opacity-55' : ''
+          opp.eliminated ? 'opacity-55' : isDisconnected ? 'opacity-75' : ''
         } ${isAttackTarget || targetable ? 'cursor-pointer' : ''} ${
           isDragOverSeat ? 'ring-2 ring-amber-400' : isDraggingCastable ? 'ring-1 ring-white/10' : ''
         }`}
         style={{
           ...playmatStyle,
-          borderColor: isDragOverSeat ? 'var(--status-warning)' : borderColor,
+          borderColor: isDragOverSeat
+            ? 'var(--status-warning)'
+            : isDisconnected && !targeted && !targetable && !isSelectedDefender
+              ? 'rgba(251, 191, 36, 0.45)'
+              : borderColor,
           boxShadow,
         }}
         data-playmat-tint={playmatTint}
@@ -504,6 +512,23 @@ export function OpponentsStrip({
               Eliminated
             </span>
             <span>{formatEliminationReason(opp.eliminatedReason)}</span>
+          </div>
+        )}
+        {!opp.eliminated && isDisconnected && (
+          <div
+            data-testid={`seat-disconnected-banner-${opp.id}`}
+            className="flex items-center justify-between px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider"
+            style={{
+              backgroundColor: 'rgba(251, 191, 36, 0.16)',
+              color: 'var(--status-warning)',
+              borderBottom: '1px solid rgba(251, 191, 36, 0.3)',
+            }}
+          >
+            <span className="inline-flex items-center gap-1">
+              <WifiOff className="w-3 h-3" />
+              Left / Disconnected
+            </span>
+            <span>Offline</span>
           </div>
         )}
 
@@ -548,6 +573,21 @@ export function OpponentsStrip({
               >
                 <Bot className="w-2.5 h-2.5" />
                 <span className="hidden 2xl:inline">Bot</span>
+              </span>
+            )}
+            {isDisconnected && (
+              <span
+                data-testid={`seat-disconnected-badge-${opp.id}`}
+                className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase shrink-0"
+                style={{
+                  backgroundColor: 'rgba(251, 191, 36, 0.18)',
+                  color: 'var(--status-warning)',
+                  border: '1px solid rgba(251, 191, 36, 0.42)',
+                }}
+                title={`${opp.name} left or disconnected from the room`}
+              >
+                <WifiOff className="w-2.5 h-2.5" />
+                {opp.eliminated ? 'Left / Disconnected' : 'Left'}
               </span>
             )}
             {targetable && (
@@ -990,6 +1030,19 @@ export function OpponentsStrip({
             >
               <div className="flex items-center gap-2.5 flex-wrap text-xs">
                 <strong style={{ color: 'var(--text-primary)' }}>{opp.name} — Enlarged Board</strong>
+                {disconnectedPlayerIds?.has(opp.id) && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase"
+                    style={{
+                      backgroundColor: 'rgba(251, 191, 36, 0.18)',
+                      color: 'var(--status-warning)',
+                      border: '1px solid rgba(251, 191, 36, 0.4)',
+                    }}
+                  >
+                    <WifiOff className="w-3 h-3" />
+                    Left / Disconnected
+                  </span>
+                )}
                 <span className="font-mono font-bold inline-flex items-center gap-1" style={{ color: 'var(--text-primary)' }}>
                   <Heart className="w-3 h-3" style={{ color: 'var(--status-damage)' }} />
                   {opp.life}

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  FastForward,
   LayoutGrid,
   Monitor,
   Palette,
@@ -333,6 +334,47 @@ export function TableSettingsPopover({
                 Reduced / Off
               </button>
             </div>
+          </div>
+
+          {/* 6. Phase Flow: Auto-Skip Empty Upkeep & Draw */}
+          <div className="space-y-1">
+            <span
+              className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <FastForward className="w-3 h-3" />
+              Auto-Skip Empty Upkeep &amp; Draw
+            </span>
+            <div
+              role="group"
+              aria-label="Auto-Skip Empty Upkeep and Draw"
+              className="grid grid-cols-2 gap-1 rounded-[var(--radius-sm)] p-0.5"
+              style={segTrackStyle}
+            >
+              <button
+                type="button"
+                aria-pressed={prefs.autoSkipEmptyUpkeepDraw}
+                onClick={() => onUpdatePrefs({ autoSkipEmptyUpkeepDraw: true })}
+                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                style={segOptionStyle(prefs.autoSkipEmptyUpkeepDraw)}
+                title="Automatically advance past empty Upkeep & Draw steps when you have no responses or triggers"
+              >
+                Skip Empty
+              </button>
+              <button
+                type="button"
+                aria-pressed={!prefs.autoSkipEmptyUpkeepDraw}
+                onClick={() => onUpdatePrefs({ autoSkipEmptyUpkeepDraw: false })}
+                className="rounded px-2 py-1 text-[11px] font-medium cursor-pointer transition-colors"
+                style={segOptionStyle(!prefs.autoSkipEmptyUpkeepDraw)}
+                title="Always stop on Upkeep and Draw steps"
+              >
+                Stop Every Step
+              </button>
+            </div>
+            <p className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+              Never skips Main 1/2, Combat with creatures, End Step with instants/triggers, or stack responses.
+            </p>
           </div>
 
           {/* Footer: Reset Defaults */}

@@ -15,18 +15,20 @@ import {
   buildMatchRecordFromGame,
   createGame,
   createSandboxGame,
-  getLegalActions,
   mergePrivateView,
   runBotLoop,
+  shouldAutoPassPriority,
+  shouldAutoSkipEmptyBeginningStep,
 } from '@/engine';
 import { deckService, roomService, statsService } from '@/services';
 import { AuthGate } from '@/ui/auth/AuthGate';
 import { AppShell, type AppTab } from '@/ui/layout/AppShell';
 import { DeckbuilderView } from '@/ui/deckbuilder/DeckbuilderView';
-import { LobbyView } from '@/ui/lobby/LobbyView';
+import { LobbyView, type LobbyRoomNotice } from '@/ui/lobby/LobbyView';
 import { SandboxView, type SandboxLaunchConfig } from '@/ui/sandbox/SandboxView';
 import { StatsView } from '@/ui/stats/StatsView';
 import { GameTableView } from '@/ui/game';
+import { useTableDisplayPrefs } from '@/ui/game/displayPrefs';
 
 const BOT_NAMES = ['Aurelia Bot', 'Aesi Bot', 'Meren Bot', 'Niv-Mizzet Bot', 'Pod Bot'];
 
@@ -59,6 +61,12 @@ export function validateRoomActionIntent(
     return {
       ok: false,
       error: 'Unauthorized action sender: sandbox actions are only allowed for the room host',
+    };
+  }
+  if (intent.action.type === 'SYSTEM_PLAYER_PRESENCE' && intent.senderUid !== room.hostUid) {
+    return {
+      ok: false,
+      error: 'Unauthorized action sender: presence system log actions are host-only',
     };
   }
   return { ok: true };
@@ -113,11 +121,16 @@ function AuthenticatedApp({
   const [hostFullState, setHostFullState] = useState<GameState | null>(null);
   const [privateView, setPrivateView] = useState<PlayerPrivateView | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [roomNotice, setRoomNotice] = useState<LobbyRoomNotice | null>(null);
+  const { prefs: tablePrefs } = useTableDisplayPrefs();
 
   const hostStateRef = useRef<GameState | null>(null);
   const activeRoomRef = useRef<GameRoom | null>(null);
   const processedIntentIdsRef = useRef<Set<string>>(new Set());
   const recordedGameIdsRef = useRef<Set<string>>(new Set());
+  const voluntaryLeaveRoomIdRef = useRef<string | null>(null);
+  const loggedSeatPresenceRef = useRef<Map<string, boolean>>(new Map());
+  const lastAutoPassKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     hostStateRef.current = hostFullState;
@@ -190,7 +203,21 @@ function AuthenticatedApp({
       return;
     }
     const unsubscribe = roomService.subscribeRoom(activeRoomId, (room) => {
+      const prevRoom = activeRoomRef.current;
+
       if (!room) {
+        if (prevRoom && prevRoom.id === activeRoomId && voluntaryLeaveRoomIdRef.current !== prevRoom.id) {
+          setRoomNotice({
+            id: `room-closed-${prevRoom.id}-${Date.now()}`,
+            tone: 'warning',
+            message: `Host ${prevRoom.hostName} left and closed the room.`,
+          });
+          setActiveTab('lobby');
+        }
+        if (voluntaryLeaveRoomIdRef.current === activeRoomId) {
+          voluntaryLeaveRoomIdRef.current = null;
+        }
+        activeRoomRef.current = null;
         setActiveRoom(null);
         setActiveRoomId(null);
         setHostFullState(null);
@@ -198,17 +225,80 @@ function AuthenticatedApp({
         setInTableView(false);
         return;
       }
+
+      activeRoomRef.current = room;
       setActiveRoom(room);
       if (room.status === 'playing') {
         setInTableView(true);
       }
+
+      // Host-authoritative Game Log entry when a seated human player leaves or rejoins an active match.
+      // Runs AFTER updating activeRoomRef/activeRoom so synchronous re-entrant notifications from
+      // commitHostGameState (e.g. Local Dev sync) are never clobbered by the outer pre-log room snapshot!
+      if (
+        prevRoom &&
+        prevRoom.id === room.id &&
+        room.hostUid === user.uid &&
+        hostStateRef.current &&
+        hostStateRef.current.status !== 'finished'
+      ) {
+        let nextState: GameState = hostStateRef.current;
+        let logUpdated = false;
+        const hostPlayerId =
+          room.seats.find((s) => !s.isBot && s.uid === user.uid)?.playerId ?? user.uid;
+
+        for (const prevSeat of prevRoom.seats) {
+          if (prevSeat.isBot) continue;
+          if (prevSeat.uid === user.uid || prevSeat.playerId === hostPlayerId) continue;
+
+          const nextSeat = room.seats.find(
+            (s) => s.playerId === prevSeat.playerId || (prevSeat.uid && s.uid === prevSeat.uid)
+          );
+          const presenceKey = `${room.id}:${prevSeat.playerId}`;
+          const prevConnected = loggedSeatPresenceRef.current.get(presenceKey) ?? prevSeat.connected;
+          const nextConnected = Boolean(nextSeat?.connected);
+
+          if (prevConnected && !nextConnected) {
+            loggedSeatPresenceRef.current.set(presenceKey, false);
+            const res = applyAction(nextState, {
+              type: 'SYSTEM_PLAYER_PRESENCE',
+              playerId: hostPlayerId,
+              targetPlayerId: prevSeat.playerId,
+              playerName: prevSeat.displayName,
+              status: 'left',
+            });
+            if (res.ok) {
+              nextState = res.state;
+              logUpdated = true;
+            }
+          } else if (!prevConnected && nextConnected && nextSeat) {
+            loggedSeatPresenceRef.current.set(presenceKey, true);
+            const res = applyAction(nextState, {
+              type: 'SYSTEM_PLAYER_PRESENCE',
+              playerId: hostPlayerId,
+              targetPlayerId: nextSeat.playerId,
+              playerName: nextSeat.displayName,
+              status: 'rejoined',
+            });
+            if (res.ok) {
+              nextState = res.state;
+              logUpdated = true;
+            }
+          }
+        }
+
+        if (logUpdated) {
+          commitHostGameState(room, nextState);
+        }
+      }
     });
     return unsubscribe;
-  }, [activeRoomId]);
+  }, [activeRoomId, user.uid, commitHostGameState]);
 
-  // Non-host private view subscription
+  // Non-host private view subscription (keep subscription stable across publicState updates)
+  const hasActiveRoom = Boolean(activeRoom);
   useEffect(() => {
-    if (!activeRoomId || !activeRoom || isHost) {
+    if (!activeRoomId || !hasActiveRoom || isHost) {
       setPrivateView(null);
       return;
     }
@@ -216,7 +306,7 @@ function AuthenticatedApp({
       setPrivateView(view);
     });
     return unsubscribe;
-  }, [activeRoomId, activeRoom, isHost, myPlayerId]);
+  }, [activeRoomId, hasActiveRoom, isHost, myPlayerId]);
 
   // Host action-intent subscription (processes remote player intents deterministically)
   useEffect(() => {
@@ -349,6 +439,10 @@ function AuthenticatedApp({
       );
 
       processedIntentIdsRef.current.clear();
+      loggedSeatPresenceRef.current.clear();
+      lastAutoPassKeyRef.current = null;
+      voluntaryLeaveRoomIdRef.current = null;
+      setRoomNotice(null);
       const initialState = createGame({
         roomId: room.id,
         players: playersWithDecks,
@@ -356,10 +450,12 @@ function AuthenticatedApp({
       });
 
       await roomService.startRoomGame(room.id, initialState);
+      const startedRoom: GameRoom = { ...room, status: 'playing' };
       hostStateRef.current = initialState;
+      activeRoomRef.current = startedRoom;
       setHostFullState(initialState);
       setActiveRoomId(room.id);
-      setActiveRoom({ ...room, status: 'playing' });
+      setActiveRoom(startedRoom);
       setInTableView(true);
     },
     [resolveSeatDeck]
@@ -382,6 +478,10 @@ function AuthenticatedApp({
       }
 
       processedIntentIdsRef.current.clear();
+      loggedSeatPresenceRef.current.clear();
+      lastAutoPassKeyRef.current = null;
+      voluntaryLeaveRoomIdRef.current = null;
+      setRoomNotice(null);
       const initialState = createGame({
         roomId: room.id,
         players: [
@@ -397,10 +497,7 @@ function AuthenticatedApp({
       });
 
       await roomService.startRoomGame(room.id, initialState);
-      hostStateRef.current = initialState;
-      setHostFullState(initialState);
-      setActiveRoomId(room.id);
-      setActiveRoom({
+      const startedSoloRoom: GameRoom = {
         ...room,
         status: 'playing',
         seats: room.seats.map((s) => ({
@@ -410,7 +507,12 @@ function AuthenticatedApp({
           commanderNames: deck.commanders.map((c) => c.cardName),
           ready: true,
         })),
-      });
+      };
+      hostStateRef.current = initialState;
+      activeRoomRef.current = startedSoloRoom;
+      setHostFullState(initialState);
+      setActiveRoomId(room.id);
+      setActiveRoom(startedSoloRoom);
       setInTableView(true);
     },
     [user]
@@ -487,6 +589,10 @@ function AuthenticatedApp({
       ];
 
       processedIntentIdsRef.current.clear();
+      loggedSeatPresenceRef.current.clear();
+      lastAutoPassKeyRef.current = null;
+      voluntaryLeaveRoomIdRef.current = null;
+      setRoomNotice(null);
       const initialState = createGame({
         roomId: room.id,
         players: gamePlayers,
@@ -494,10 +600,12 @@ function AuthenticatedApp({
       });
 
       await roomService.startRoomGame(room.id, initialState);
+      const startedBotRoom: GameRoom = { ...refreshedRoom, status: 'playing' };
       hostStateRef.current = initialState;
+      activeRoomRef.current = startedBotRoom;
       setHostFullState(initialState);
       setActiveRoomId(room.id);
-      setActiveRoom({ ...refreshedRoom, status: 'playing' });
+      setActiveRoom(startedBotRoom);
       setInTableView(true);
     },
     [decks, user]
@@ -530,14 +638,17 @@ function AuthenticatedApp({
   const handleLeaveRoom = useCallback(async () => {
     const room = activeRoomRef.current;
     if (room) {
+      voluntaryLeaveRoomIdRef.current = room.id;
       await roomService.leaveOrCloseRoom(room.id, user.uid);
     }
+    activeRoomRef.current = null;
     setActiveRoomId(null);
     setActiveRoom(null);
     setHostFullState(null);
     setPrivateView(null);
     setInTableView(false);
     processedIntentIdsRef.current.clear();
+    lastAutoPassKeyRef.current = null;
   }, [user.uid]);
 
   const handleExitGame = useCallback(() => {
@@ -558,28 +669,52 @@ function AuthenticatedApp({
     return mergePrivateView(activeRoom.publicState, privateView);
   }, [activeRoom, isHost, hostFullState, privateView]);
 
-  // MTG Arena-style smart auto-advance through empty Upkeep & Draw straight to Main 1
-  // when Full Control is off, the stack is empty, and you have zero instant-speed responses.
-  // Never auto-advance in Full Manual Tabletop mode so players control every phase/step themselves.
+  // Engine-driven smart phase flow (disabled in Full Manual Tabletop mode so players control every phase/step):
+  // - When Auto-Pass (`autoPass`) is ON: skips empty steps & opponent priority via `shouldAutoPassPriority`,
+  //   always stopping on Main 1, Combat (with creatures or instants), Main 2, End Step triggers/instants,
+  //   floating mana, cycling, manual stack items, and blocking windows.
+  // - When Auto-Pass is OFF: optionally skips empty Upkeep & Draw ONLY when the Table Settings toggle
+  //   `autoSkipEmptyUpkeepDraw` is ON and `shouldAutoSkipEmptyBeginningStep` confirms zero responses/triggers.
   useEffect(() => {
     if (!inTableView || !playableGameState) return;
     if (playableGameState.settings.rulesMode === 'full_manual') return;
     if (playableGameState.status !== 'playing' || playableGameState.pendingChoice) return;
-    if (playableGameState.stack.length > 0) return;
-    if (playableGameState.step !== 'upkeep' && playableGameState.step !== 'draw') return;
+    if (!isHost && (!privateView || privateView.actionSequence < playableGameState.actionSequence)) {
+      return;
+    }
 
     const myPlayer = playableGameState.players.find((p) => p.id === myPlayerId);
     if (!myPlayer || myPlayer.isBot || myPlayer.eliminated || myPlayer.holdFullControl) return;
 
-    const legal = getLegalActions(playableGameState, myPlayerId);
-    if (!legal.hasPriority || !legal.canPassPriority) return;
-    if (legal.castableSpellIds.length > 0 || legal.activatablePermanentIds.length > 0) return;
+    const shouldAdvance = myPlayer.autoPass
+      ? shouldAutoPassPriority(playableGameState, myPlayerId, {
+          skipEmptyUpkeepDraw: tablePrefs.autoSkipEmptyUpkeepDraw,
+        })
+      : tablePrefs.autoSkipEmptyUpkeepDraw &&
+        shouldAutoSkipEmptyBeginningStep(playableGameState, myPlayerId);
+
+    if (!shouldAdvance) return;
+
+    const passKey = `${playableGameState.gameId}:${playableGameState.actionSequence}:${playableGameState.step}:${playableGameState.priorityPlayerIndex}`;
+    if (lastAutoPassKeyRef.current === passKey) return;
+
+    const delayMs =
+      playableGameState.step === 'upkeep' || playableGameState.step === 'draw' ? 180 : 220;
 
     const timer = window.setTimeout(() => {
+      lastAutoPassKeyRef.current = passKey;
       handleDispatchAction({ type: 'PASS_PRIORITY', playerId: myPlayerId });
-    }, 120);
+    }, delayMs);
     return () => window.clearTimeout(timer);
-  }, [inTableView, playableGameState, myPlayerId, handleDispatchAction]);
+  }, [
+    inTableView,
+    playableGameState,
+    isHost,
+    privateView,
+    myPlayerId,
+    tablePrefs.autoSkipEmptyUpkeepDraw,
+    handleDispatchAction,
+  ]);
 
   // Auto-clear engine action error after 4 seconds
   useEffect(() => {
@@ -798,7 +933,13 @@ function AuthenticatedApp({
           decks={decks}
           sharedDecks={sharedDecks}
           activeRoom={activeRoom}
+          roomNotice={roomNotice}
+          onDismissRoomNotice={() => setRoomNotice(null)}
           onRoomEntered={(room) => {
+            setRoomNotice(null);
+            voluntaryLeaveRoomIdRef.current = null;
+            loggedSeatPresenceRef.current.clear();
+            activeRoomRef.current = room;
             setActiveRoomId(room.id);
             setActiveRoom(room);
           }}

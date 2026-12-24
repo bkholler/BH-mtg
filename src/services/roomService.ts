@@ -359,7 +359,7 @@ export const roomService = {
 
     if (existingSeatIdx >= 0) {
       const updatedSeats = targetRoom.seats.map((s, idx) =>
-        idx === existingSeatIdx ? { ...s, connected: true } : s
+        idx === existingSeatIdx ? { ...s, connected: true, leftAt: undefined } : s
       );
       return updateRoomSeatsInternal(targetRoom, updatedSeats, now);
     }
@@ -740,9 +740,11 @@ export const roomService = {
     if (!room) return;
 
     const isHost = room.hostUid === userUid;
-    const otherHumans = room.seats.filter((s) => !s.isBot && s.uid !== userUid);
+    const otherConnectedHumans = room.seats.filter(
+      (s) => !s.isBot && s.uid !== userUid && s.connected
+    );
 
-    if (isHost && (room.status === 'lobby' || otherHumans.length === 0)) {
+    if (isHost && (room.status === 'lobby' || otherConnectedHumans.length === 0)) {
       if (isFirebaseConfigured()) {
         const db = getFirebaseDb();
         if (db) {
@@ -765,7 +767,7 @@ export const roomService = {
       await updateRoomSeatsInternal(room, nextSeats, now);
     } else {
       const nextSeats = room.seats.map((s) =>
-        s.uid === userUid || s.playerId === userUid ? { ...s, connected: false } : s
+        s.uid === userUid || s.playerId === userUid ? { ...s, connected: false, leftAt: now } : s
       );
       await updateRoomSeatsInternal(room, nextSeats, now);
     }

@@ -25,6 +25,8 @@ export interface RoomSeat {
   commanderImageUrl?: string;
   ready: boolean;
   connected: boolean;
+  /** ISO timestamp recorded when a seated human player leaves an active match. */
+  leftAt?: string;
 }
 
 export type RoomStatus = 'lobby' | 'playing' | 'finished';
