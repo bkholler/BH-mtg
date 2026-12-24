@@ -14,9 +14,11 @@ import {
   getEffectivePowerToughness,
   hasKeyword,
   isArtifact,
+  isAura,
   isBasicLand,
   isCreature,
   isEnchantment,
+  isEquipment,
   isInstant,
   isLand,
   isLegendary,
@@ -45,6 +47,7 @@ import {
   appendLog,
   canTargetPermanent,
   getInternalTagValue,
+  getOpponentCreaturesExiledThisTurn,
   moveCardToZone,
   recordTurnLifeChange,
   recordTurnSpellCast,
@@ -1268,6 +1271,9 @@ export function evaluateDynamicMetric(
     const tribe = m.slice('tribe_'.length);
     return bfCount((c) => c.controllerId === controllerId && hasSubtype(c.card, tribe));
   }
+  if (m === 'opp_creatures_exiled_this_turn') {
+    return getOpponentCreaturesExiledThisTurn(state, controllerId);
+  }
 
   // Hand / Graveyard counts
   if (m === 'own_hand' || m === 'cards_in_your_hand' || m === 'count_cards_in_your_hand' || m === 'card_in_your_hand') {
@@ -2436,6 +2442,8 @@ function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMet
   };
 }
 
+const dynamicStaticMetaByText = new Map<string, DynamicStaticSourceMeta>();
+
 function getDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMeta {
   const card = src.card;
   const faceIdx = src.activeFaceIndex;
@@ -2456,9 +2464,22 @@ function getDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMeta 
     };
     dynamicStaticMetaCache.set(card, cached);
   }
+  const getOrBuildByText = (): DynamicStaticSourceMeta => {
+    const faceKey =
+      faceIdx !== undefined && card.cardFaces?.[faceIdx]
+        ? `${card.cardFaces[faceIdx].name}\0${card.cardFaces[faceIdx].typeLine}\0${card.cardFaces[faceIdx].oracleText ?? ''}`
+        : `${card.name}\0${card.typeLine}\0${card.oracleText ?? ''}`;
+    let shared = dynamicStaticMetaByText.get(faceKey);
+    if (!shared) {
+      shared = buildDynamicStaticSourceMeta(src);
+      if (dynamicStaticMetaByText.size > 4096) dynamicStaticMetaByText.clear();
+      dynamicStaticMetaByText.set(faceKey, shared);
+    }
+    return shared;
+  };
   if (faceIdx === undefined) {
     if (!cached.defaultFace) {
-      cached.defaultFace = buildDynamicStaticSourceMeta(src);
+      cached.defaultFace = getOrBuildByText();
     }
     return cached.defaultFace;
   }
@@ -2469,10 +2490,64 @@ function getDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMeta 
   }
   let faceMeta = extra.get(faceIdx);
   if (!faceMeta) {
-    faceMeta = buildDynamicStaticSourceMeta(src);
+    faceMeta = getOrBuildByText();
     extra.set(faceIdx, faceMeta);
   }
   return faceMeta;
+}
+
+interface DynamicBfStaticSourceIndex {
+  bfLen: number;
+  firstId: string | undefined;
+  lastId: string | undefined;
+  cardsRef: Record<string, CardInstance>;
+  actionSeq: number;
+  logLen: number;
+  ptSources: CardInstance[];
+  kwSources: CardInstance[];
+}
+
+const dynamicBfSourceIndexCache = new WeakMap<string[], DynamicBfStaticSourceIndex>();
+
+function getDynamicBfStaticSourceIndex(state: GameState): DynamicBfStaticSourceIndex | null {
+  const bf = state.zones.battlefield;
+  if (bf.length < 16) return null;
+  const firstId = bf[0];
+  const lastId = bf[bf.length - 1];
+  const cached = dynamicBfSourceIndexCache.get(bf);
+  if (
+    cached &&
+    cached.bfLen === bf.length &&
+    cached.firstId === firstId &&
+    cached.lastId === lastId &&
+    cached.cardsRef === state.cards &&
+    cached.actionSeq === state.actionSequence &&
+    cached.logLen === state.log.length
+  ) {
+    return cached;
+  }
+  const ptSources: CardInstance[] = [];
+  const kwSources: CardInstance[] = [];
+  const cards = state.cards;
+  for (let i = 0; i < bf.length; i++) {
+    const src = cards[bf[i]];
+    if (!src) continue;
+    const meta = getDynamicStaticSourceMeta(src);
+    if (meta.ptRules.length > 0) ptSources.push(src);
+    if (meta.kwRules.length > 0) kwSources.push(src);
+  }
+  const next: DynamicBfStaticSourceIndex = {
+    bfLen: bf.length,
+    firstId,
+    lastId,
+    cardsRef: state.cards,
+    actionSeq: state.actionSequence,
+    logLen: state.log.length,
+    ptSources,
+    kwSources,
+  };
+  dynamicBfSourceIndexCache.set(bf, next);
+  return next;
 }
 
 /**
@@ -2562,11 +2637,14 @@ export function evaluateDynamicStaticPTBonus(
     }
   }
 
-  // 2. Battlefield sources (WeakMap pre-parsed static P/T rules — O(1) skip for ~95% of cards!)
+  // 2. Battlefield sources (pre-indexed O(1) skip for ~98% of permanents on large boards!)
   const bf = state.zones.battlefield;
   const cards = state.cards;
-  for (let bi = 0; bi < bf.length; bi++) {
-    const src = cards[bf[bi]];
+  const bfIndex = getDynamicBfStaticSourceIndex(state);
+  const ptSourceList = bfIndex ? bfIndex.ptSources : null;
+  const ptLoopLen = ptSourceList ? ptSourceList.length : bf.length;
+  for (let bi = 0; bi < ptLoopLen; bi++) {
+    const src = ptSourceList ? ptSourceList[bi] : cards[bf[bi]];
     if (!src || isPhasedOutFast(src) || src.faceDown) continue;
     const ptRules = getDynamicStaticSourceMeta(src).ptRules;
     if (ptRules.length === 0) continue;
@@ -2764,11 +2842,14 @@ export function evaluateDynamicStaticKeywords(state: GameState, instanceId: stri
   const targetFace = getEffectiveFaceData(target);
   const targetIsCreature = target.faceDown || targetFace.typeLine.toLowerCase().includes('creature');
 
-  // 2. Battlefield static sources (WeakMap pre-parsed static keyword rules — O(1) skip for ~95% of cards!)
+  // 2. Battlefield static sources (pre-indexed O(1) skip for ~98% of permanents on large boards!)
   const bf = state.zones.battlefield;
   const cards = state.cards;
-  for (let bi = 0; bi < bf.length; bi++) {
-    const src = cards[bf[bi]];
+  const bfIndex = getDynamicBfStaticSourceIndex(state);
+  const kwSourceList = bfIndex ? bfIndex.kwSources : null;
+  const kwLoopLen = kwSourceList ? kwSourceList.length : bf.length;
+  for (let bi = 0; bi < kwLoopLen; bi++) {
+    const src = kwSourceList ? kwSourceList[bi] : cards[bf[bi]];
     if (!src || isPhasedOutFast(src) || src.faceDown) continue;
     const kwRules = getDynamicStaticSourceMeta(src).kwRules;
     if (kwRules.length === 0) continue;
@@ -3939,6 +4020,8 @@ function executeTokenCopy(
   const haste = flags.includes('haste');
   const tapped = flags.includes('tapped');
   const exileEoc = flags.includes('exile_eoc');
+  const toOpponent = flags.includes('to_opponent');
+  const zombie33 = flags.includes('zombie_3_3');
   let count = 1;
   for (const fl of flags) {
     const cm = fl.match(/^count=(\d+|x|[a-z0-9_]+)$/i);
@@ -3946,9 +4029,54 @@ function executeTokenCopy(
     else if (/^\d+$/.test(fl)) count = Math.max(1, parseInt(fl, 10));
   }
 
+  let recipientId = controllerId;
+  if (toOpponent) {
+    const opp = state.players.find((p) => p.id !== controllerId && !p.eliminated);
+    if (!opp) return;
+    recipientId = opp.id;
+  }
+
   let source: CardInstance | null = null;
-  if (scope === 'self') {
+  if (scope === 'gy_non_aura_enchantment' || scope === 'gy_permanent') {
+    // Exiles a matching card from controller's graveyard and creates a token copy of THAT exiled card
+    // (e.g. Anikthea, Hand of Erebos; Sin, Spira's Punishment — never clones self on an empty graveyard!).
+    const gyIds = [...(state.zones.graveyards[controllerId] ?? [])];
+    const matchId = gyIds.find((id) => {
+      const c = state.cards[id];
+      if (!c) return false;
+      if (scope === 'gy_non_aura_enchantment') {
+        return isEnchantment(c.card) && !isAura(c.card);
+      }
+      return isPermanentCard(c.card);
+    });
+    if (!matchId) return;
+    const matchCard = state.cards[matchId];
+    if (!matchCard) return;
+    moveCardToZone(state, matchId, 'exile', { events });
+    source = matchCard;
+  } else if (scope === 'self') {
     source = state.cards[stackItem.sourceInstanceId] ?? null;
+  } else if (scope === 'opp_token') {
+    for (let i = state.zones.battlefield.length - 1; i >= 0; i--) {
+      const c = state.cards[state.zones.battlefield[i]];
+      if (c && !isPhasedOut(c) && c.isToken && c.controllerId !== controllerId) {
+        source = c;
+        break;
+      }
+    }
+  } else if (scope === 'other_own_artifact' || scope === 'other_own_equipment' || scope === 'other_own_legendary') {
+    for (let i = state.zones.battlefield.length - 1; i >= 0; i--) {
+      const c = state.cards[state.zones.battlefield[i]];
+      if (!c || isPhasedOut(c) || c.controllerId !== controllerId || c.instanceId === stackItem.sourceInstanceId) {
+        continue;
+      }
+      if (c.isToken) continue;
+      if (scope === 'other_own_artifact' && !isArtifact(c.card)) continue;
+      if (scope === 'other_own_equipment' && !isEquipment(c.card)) continue;
+      if (scope === 'other_own_legendary' && !isLegendary(c.card)) continue;
+      source = c;
+      break;
+    }
   } else if (scope === 'equipped_creature' || scope === 'enchanted_creature') {
     const equipInst = state.cards[stackItem.sourceInstanceId];
     if (equipInst?.attachedTo) {
@@ -3985,8 +4113,7 @@ function executeTokenCopy(
         source =
           ownCreas.find((c) => c.instanceId !== stackItem.sourceInstanceId && !c.isToken) ??
           ownCreas.find((c) => c.instanceId !== stackItem.sourceInstanceId) ??
-          ownCreas[0] ??
-          null;
+          (stackItem.kind === 'triggered_ability' ? null : ownCreas[0] ?? null);
       }
     }
   } else if (scope === 'opp_creature') {
@@ -4000,18 +4127,37 @@ function executeTokenCopy(
       scope,
       false
     );
+    // Safety guard: an untargeted triggered ability with a non-`self` scope (e.g. `target_creature`, `target_permanent`)
+    // MUST NOT fall back to cloning its own source permanent (prevents infinite ETB/Legend-rule self-clone loops!).
+    if (
+      source &&
+      stackItem.kind === 'triggered_ability' &&
+      stackItem.targets.length === 0 &&
+      source.instanceId === stackItem.sourceInstanceId
+    ) {
+      source = null;
+    }
   }
 
   if (!source) return;
   const face = getEffectiveFaceData(source);
-  const rawTypeLine = nonlegendary
+  let rawTypeLine = nonlegendary
     ? face.typeLine.replace(/\bLegendary\s+/gi, '')
     : face.typeLine;
+  if (zombie33) {
+    if (!/\bcreature\b/i.test(rawTypeLine)) {
+      rawTypeLine = rawTypeLine.includes('—')
+        ? rawTypeLine.replace('—', 'Creature —') + ' Zombie'
+        : `${rawTypeLine} Creature — Zombie`;
+    } else if (!/\bzombie\b/i.test(rawTypeLine)) {
+      rawTypeLine = rawTypeLine.includes('—') ? `${rawTypeLine} Zombie` : `${rawTypeLine} — Zombie`;
+    }
+  }
   const typeLine = rawTypeLine.toLowerCase().startsWith('token ') ? rawTypeLine : `Token ${rawTypeLine}`;
-  const isCrea = typeLine.toLowerCase().includes('creature');
+  const isCrea = zombie33 || typeLine.toLowerCase().includes('creature');
   const kws = Array.from(new Set([...source.card.keywords, ...(haste ? ['Haste'] : [])]));
 
-  const rep = applyTokenReplacements(state, controllerId, count, { isCreatureToken: isCrea });
+  const rep = applyTokenReplacements(state, recipientId, count, { isCreatureToken: isCrea });
   for (let i = 0; i < rep.finalCount; i++) {
     const id = nextDynId(state, 'tcopy', i);
     const copiedCard: CardData = {
@@ -4020,17 +4166,17 @@ function executeTokenCopy(
       name: face.name,
       typeLine,
       oracleText: face.oracleText,
-      colors: [...face.colors],
+      colors: zombie33 ? ['B'] : [...face.colors],
       keywords: kws,
-      power: isCrea ? String(parseStatNumber(face.power)) : undefined,
-      toughness: isCrea ? String(parseStatNumber(face.toughness)) : undefined,
+      power: isCrea ? (zombie33 ? '3' : String(parseStatNumber(face.power))) : undefined,
+      toughness: isCrea ? (zombie33 ? '3' : String(parseStatNumber(face.toughness))) : undefined,
       layout: 'token',
     };
     const tokInst: CardInstance = {
       instanceId: id,
       card: copiedCard,
-      ownerId: controllerId,
-      controllerId,
+      ownerId: recipientId,
+      controllerId: recipientId,
       zone: 'battlefield',
       tapped,
       summoningSick: isCrea && !haste,
@@ -4052,12 +4198,12 @@ function executeTokenCopy(
       setInternalTag(tokInst, 'exile_at_end_of_combat', String(state.turnNumber));
     }
     state.zones.battlefield.push(id);
-    cb.fireTrigger(state, 'etb', { sourceInstanceId: id, actorPlayerId: controllerId }, events);
+    cb.fireTrigger(state, 'etb', { sourceInstanceId: id, actorPlayerId: recipientId }, events);
   }
 
   const msg = `${stackItem.cardName} creates ${rep.finalCount} token copy/copies of ${face.name}${nonlegendary ? ' (nonlegendary)' : ''}.`;
   events.push(msg);
-  appendLog(state, 'zone', msg, { actorPlayerId: controllerId, cardName: face.name });
+  appendLog(state, 'zone', msg, { actorPlayerId: recipientId, cardName: face.name });
 }
 
 /** CR 707.10: Put copy/copies of a spell on the stack with synthetic sourceInstanceId (card-conserving!). */
@@ -5217,6 +5363,42 @@ function executeDynamicInternal(
           const ok = executeExtendedScriptedHandler(state, `scry_then_draw:${scryN}:${drawK}`, stackItem, events, cb);
           if (!ok) allHandled = false;
           si++; // consumed draw segment
+          continue;
+        }
+        // Prevent ZONE_DUPLICATE_CARD / ZONE_PROPERTY_MISMATCH when `v4:scry:<N>` or `v4:surveil:<N>` is followed by `v4:impulse:<K>:self`
+        // (e.g. Cait Sith, Fortune Teller: Scry 1, THEN exile top card of library — defer impulse until scry resolves!).
+        if (
+          (seg.startsWith('v4:scry:') || seg.startsWith('v4:surveil:')) &&
+          si + 1 < segments.length &&
+          segments[si + 1].startsWith('v4:impulse:') &&
+          (segments[si + 1].split(':')[3] ?? 'self') === 'self'
+        ) {
+          const scryCmd = seg.startsWith('v4:surveil:') ? 'surveil' : 'scry';
+          const scryN = Math.max(1, evaluateDynamicMetric(state, controllerId, seg.split(':')[2] ?? '1', stackItem));
+          const impK = Math.max(1, evaluateDynamicMetric(state, controllerId, segments[si + 1].split(':')[2] ?? '1', stackItem));
+          const lib = state.zones.libraries[controllerId] ?? [];
+          const topCards = lib.slice(0, Math.min(scryN, lib.length));
+          if (topCards.length > 0 && !state.pendingChoice) {
+            state.pendingChoice = {
+              id: `choice_${scryCmd}_impulse${impK}_${state.actionSequence}_${state.log.length}`,
+              kind: 'scry',
+              playerId: controllerId,
+              prompt: `${scryCmd === 'scry' ? 'Scry' : 'Surveil'} ${topCards.length} (then impulse-exile ${impK}): Choose cards to ${scryCmd === 'scry' ? 'put on bottom' : 'put into graveyard'}.`,
+              sourceInstanceId: stackItem.sourceInstanceId,
+              cardName: stackItem.cardName,
+              minSelections: 0,
+              maxSelections: topCards.length,
+              options: topCards.map((id) => ({
+                id,
+                label: state.cards[id]?.card.name ?? 'Card',
+                instanceId: id,
+              })),
+              candidateInstanceIds: topCards,
+            };
+          } else if (impK > 0) {
+            executeImpulse(state, controllerId, impK, 'self', stackItem, events);
+          }
+          si++; // consumed impulse segment
           continue;
         }
         const ok =

@@ -23,6 +23,7 @@ import {
   isBasicLand,
   isCreature,
   isEnchantment,
+  isEquipment,
   isInstant,
   isLand,
   isLegendary,
@@ -634,6 +635,51 @@ function checkColorFilter(card: CardData, filterLower: string): boolean {
  * Strictly honors `actorScope` (`'you' | 'self' | 'opponent' | 'any'`), `excludeSelf`, `nontokenOnly`,
  * and exact spell/permanent card types — returns `false` on any unrecognized kind so triggers NEVER leak!
  */
+function claimOncePerTurnTrigger(
+  state: GameState,
+  perm: CardInstance,
+  effId: string,
+  fullDescLower: string
+): boolean {
+  if (!/\b(?:only\s+once\s+each\s+turn|once\s+each\s+turn|once\s+per\s+turn)\b/.test(fullDescLower)) {
+    return true;
+  }
+  const key = `opt_${effId}`;
+  const expected = String(state.turnNumber);
+  if (getInternalTagValue(perm, key) === expected) return false;
+  setInternalTag(perm, key, expected);
+  return true;
+}
+
+function checkEtbStatQualifiers(
+  state: GameState,
+  entered: CardInstance,
+  hdrLower: string,
+  getLayerMap?: LazyLayerMapGetter
+): boolean {
+  const mvGte = hdrLower.match(/\b(?:mana\s+value|mv)\s+(\d+)\s*(?:\+|or\s+greater)\b/);
+  if (mvGte && entered.card.cmc < parseInt(mvGte[1], 10)) return false;
+  const mvLte = hdrLower.match(/\b(?:mana\s+value|mv)\s+(\d+)\s+or\s+less\b/);
+  if (mvLte && entered.card.cmc > parseInt(mvLte[1], 10)) return false;
+  const powGte = hdrLower.match(/\bpower\s+(\d+)\s*(?:\+|or\s+greater)\b/);
+  if (
+    powGte &&
+    (getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined)?.power ?? 0) <
+      parseInt(powGte[1], 10)
+  ) {
+    return false;
+  }
+  const powLte = hdrLower.match(/\bpower\s+(\d+)\s+or\s+less\b/);
+  if (
+    powLte &&
+    (getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined)?.power ?? 99) >
+      parseInt(powLte[1], 10)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function matchesTriggerByKind(
   state: GameState,
   perm: CardInstance,
@@ -659,6 +705,7 @@ function matchesTriggerByKind(
   const nontokenOnly = Boolean(hdr?.nontokenOnly);
   const filterStr = (hdr?.subjectFilter ?? '').toLowerCase();
   const rawHdrLower = (hdr?.rawHeader ?? effDescription).toLowerCase();
+  const effDescLower = effDescription.toLowerCase();
 
   switch (condition) {
     case 'etb': {
@@ -666,25 +713,35 @@ function matchesTriggerByKind(
       if (!entered) return false;
       const isSelf = context.sourceInstanceId === perm.instanceId;
       if (nontokenOnly && entered.isToken) return false;
+      // CR 111.1 / 601.2: Tokens are never cast — block "if it was cast" ETB triggers on token copies (e.g. Wedding Ring).
+      if (/\bif\s+(?:it|this\s+\w+)\s+was\s+cast\b/.test(effDescLower) && entered.isToken) return false;
 
       if (kind.startsWith('v4_tribe_etb_')) {
         const tribe = kind.slice('v4_tribe_etb_'.length);
         const allowsSelfViaOrAnother = /^when(?:ever)?\s+(?:~|this\s+\w+)\s+or\s+another\b/i.test(rawHdrLower);
-        if (isSelf && allowsSelfViaOrAnother) return true;
+        if (isSelf && allowsSelfViaOrAnother) return claimOncePerTurnTrigger(state, perm, effId, effDescLower);
         if (excludeSelf && isSelf) return false;
         if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
         if (scopeIsOpp && entered.controllerId === perm.controllerId) return false;
-        return cardHasSubtypeOrChangeling(state, entered, tribe, getLayerMap);
+        if (!cardHasSubtypeOrChangeling(state, entered, tribe, getLayerMap)) return false;
+        return claimOncePerTurnTrigger(state, perm, effId, effDescLower);
       }
 
       switch (kind) {
         case 'self_etb':
         case 'self_etb_or_attacks':
-          return isSelf;
+          return isSelf && claimOncePerTurnTrigger(state, perm, effId, effDescLower);
         case 'v4_commander_etb':
-          return entered.isCommander && entered.controllerId === perm.controllerId;
-        case 'v4_token_etb':
-          return entered.isToken && entered.controllerId === perm.controllerId;
+          return entered.isCommander && entered.controllerId === perm.controllerId && claimOncePerTurnTrigger(state, perm, effId, effDescLower);
+        case 'v4_token_etb': {
+          if (!entered.isToken) return false;
+          if (scopeIsOpp || /\bopponents?\b/.test(rawHdrLower)) {
+            if (entered.controllerId === perm.controllerId) return false;
+          } else if (scopeIsOwn || /\byou\s+control\b|\bunder\s+your\s+control\b/.test(rawHdrLower)) {
+            if (entered.controllerId !== perm.controllerId) return false;
+          }
+          return claimOncePerTurnTrigger(state, perm, effId, effDescLower);
+        }
         case 'v4_own_typed_etb': {
           if (scopeIsOpp) {
             if (entered.controllerId === perm.controllerId) return false;
@@ -777,13 +834,15 @@ function matchesTriggerByKind(
           if (excludeSelf && isSelf) return false;
           if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
           if (scopeIsOpp && entered.controllerId === perm.controllerId) return false;
-          return true;
+          if (!checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap)) return false;
+          return claimOncePerTurnTrigger(state, perm, effId, effDescLower);
         case 'enchantment_etb':
           if (!isEnchantment(entered.card)) return false;
           if (excludeSelf && isSelf) return false;
           if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
           if (scopeIsOpp && entered.controllerId === perm.controllerId) return false;
-          return true;
+          if (!checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap)) return false;
+          return claimOncePerTurnTrigger(state, perm, effId, effDescLower);
         default:
           return false;
       }
@@ -1682,43 +1741,80 @@ function matchesScriptedTrigger(
     case 'etb': {
       const entered = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!entered) return false;
-      if (/\bnontoken\b/.test(desc) && entered.isToken) return false;
-      if (/\bwhenever\s+another\b/.test(desc)) {
-        if (isSelf) return false;
-        if (/\bopponent\b/.test(desc)) return entered.controllerId !== perm.controllerId;
-        if (/\byou\s+control\b|\bunder\s+your\s+control\b/.test(desc)) {
-          if (entered.controllerId !== perm.controllerId) return false;
+      // Strip optional ability word ("Avalanche! — ...") and isolate trigger header clause before the first comma
+      // so words inside the effect text ("create a 2/2 red Rebel creature token") NEVER contaminate type filters!
+      const cleanDesc = desc.replace(/^[a-z0-9'\s!-]{2,32}\s+—\s+/i, '');
+      const commaIdx = cleanDesc.indexOf(',');
+      const headerDesc = commaIdx !== -1 ? cleanDesc.slice(0, commaIdx) : cleanDesc;
+
+      if (/\bif\s+(?:it|this\s+\w+)\s+was\s+cast\b/.test(cleanDesc) && entered.isToken) return false;
+      if (/\bnontoken\b/.test(headerDesc) && entered.isToken) return false;
+
+      const checkHeaderTypeAndStats = (): boolean => {
+        if (/\btokens?\b/.test(headerDesc) && !/\bnontoken\b/.test(headerDesc) && !entered.isToken) return false;
+        if (/\bequipment\b/.test(headerDesc) && !isEquipment(entered.card)) return false;
+        if (/\baura\b/.test(headerDesc) && !/\bnon-?aura\b/.test(headerDesc) && !isAura(entered.card)) return false;
+        if (/\bvehicle\b/.test(headerDesc) && !entered.card.typeLine.toLowerCase().includes('vehicle')) return false;
+        if (/\bplaneswalker\b/.test(headerDesc) && !isPlaneswalker(entered.card)) return false;
+        if (/\bland\b/.test(headerDesc) && !/\bnonland\b/.test(headerDesc) && !isLand(entered.card)) return false;
+        if (/\bnonland\b/.test(headerDesc) && isLand(entered.card)) return false;
+        if (/\blegendary\b/.test(headerDesc) && !/\bnonlegendary\b/.test(headerDesc) && !isLegendary(entered.card)) return false;
+        const mentionsArt = /\bartifact\b/.test(headerDesc);
+        const mentionsEnch = /\benchantment\b/.test(headerDesc);
+        const mentionsCrea = /\bcreature\b/.test(headerDesc);
+        if (mentionsArt && mentionsEnch && !mentionsCrea) {
+          if (!isArtifact(entered.card) && !isEnchantment(entered.card)) return false;
+        } else if (mentionsArt && mentionsCrea && /\bartifact\s+or\s+creature\b|\bcreature\s+or\s+artifact\b/.test(headerDesc)) {
+          if (!isArtifact(entered.card) && !isCreature(entered.card)) return false;
+        } else {
+          if (mentionsCrea && !isCreature(entered.card)) return false;
+          if (mentionsArt && !isArtifact(entered.card)) return false;
+          if (mentionsEnch && !isEnchantment(entered.card)) return false;
         }
-        if (/\bcreature\b/.test(desc) && !isCreature(entered.card)) return false;
-        if (/\bartifact\b/.test(desc) && !/\bcreature\b/.test(desc) && !isArtifact(entered.card)) return false;
-        if (/\benchantment\b/.test(desc) && !/\bcreature\b/.test(desc) && !isEnchantment(entered.card)) return false;
-        return true;
-      }
-      if (/\bwhenever\s+(?:a|an|one\s+or\s+more)\s+/.test(desc)) {
-        if (/\bopponent/.test(desc) && entered.controllerId === perm.controllerId) return false;
-        if (/\byou\s+control\b|\bunder\s+your\s+control\b/.test(desc) && entered.controllerId !== perm.controllerId) {
+        return checkEtbStatQualifiers(state, entered, headerDesc, getLayerMap);
+      };
+
+      if (/\bwhenever\s+another\b/.test(headerDesc)) {
+        if (isSelf) return false;
+        if (/\bopponent/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
+        if (/\byou\s+control\b|\bunder\s+your\s+control\b/.test(headerDesc) && entered.controllerId !== perm.controllerId) {
           return false;
         }
-        if (/\btoken\b/.test(desc) && !entered.isToken) return false;
-        if (/\bcreature\b/.test(desc) && !isCreature(entered.card)) return false;
-        if (/\bartifact\b/.test(desc) && !/\bcreature\b/.test(desc) && !isArtifact(entered.card)) return false;
-        if (/\benchantment\b/.test(desc) && !/\bcreature\b/.test(desc) && !isEnchantment(entered.card)) return false;
-        return true;
+        if (!checkHeaderTypeAndStats()) return false;
+        return claimOncePerTurnTrigger(state, perm, eff.id, cleanDesc);
       }
-      if (/\bentering\b/.test(desc) && !isSelf) {
-        if (/\bopponent/.test(desc) && entered.controllerId === perm.controllerId) return false;
-        if (!/\bopponent/.test(desc) && entered.controllerId !== perm.controllerId) return false;
-        if (/\bdragons?\b/.test(desc) && cardHasSubtypeOrChangeling(state, entered, 'dragon', getLayerMap)) return true;
-        if (/\bflying\b/.test(desc) && hasKeyword(getEffectiveKeywords(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined), 'flying')) {
-          return true;
+      if (/\bwhenever\s+(?:a|an|one\s+or\s+more)\s+/.test(headerDesc)) {
+        if (/\bopponent/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
+        if (/\byou\s+control\b|\bunder\s+your\s+control\b/.test(headerDesc) && entered.controllerId !== perm.controllerId) {
+          return false;
         }
-        if (/\bcreatures?\s+entering\b/.test(desc) && isCreature(entered.card)) return true;
-        if (/\bartifacts?\s+entering\b/.test(desc) && isArtifact(entered.card)) return true;
-        if (/\benchantments?\s+entering\b/.test(desc) && isEnchantment(entered.card)) return true;
-        if (/\bpermanents?\s+entering\b/.test(desc)) return true;
+        if (!checkHeaderTypeAndStats()) return false;
+        return claimOncePerTurnTrigger(state, perm, eff.id, cleanDesc);
+      }
+      if (/\bentering\b/.test(headerDesc) && !isSelf) {
+        if (/\bopponent/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
+        if (!/\bopponent/.test(headerDesc) && entered.controllerId !== perm.controllerId) return false;
+        if (/\bdragons?\b/.test(headerDesc) && cardHasSubtypeOrChangeling(state, entered, 'dragon', getLayerMap)) {
+          return claimOncePerTurnTrigger(state, perm, eff.id, cleanDesc);
+        }
+        if (/\bflying\b/.test(headerDesc) && hasKeyword(getEffectiveKeywords(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined), 'flying')) {
+          return claimOncePerTurnTrigger(state, perm, eff.id, cleanDesc);
+        }
+        if (/\bcreatures?\s+entering\b/.test(headerDesc) && isCreature(entered.card)) {
+          return claimOncePerTurnTrigger(state, perm, eff.id, cleanDesc);
+        }
+        if (/\bartifacts?\s+entering\b/.test(headerDesc) && isArtifact(entered.card)) {
+          return claimOncePerTurnTrigger(state, perm, eff.id, cleanDesc);
+        }
+        if (/\benchantments?\s+entering\b/.test(headerDesc) && isEnchantment(entered.card)) {
+          return claimOncePerTurnTrigger(state, perm, eff.id, cleanDesc);
+        }
+        if (/\bpermanents?\s+entering\b/.test(headerDesc)) {
+          return claimOncePerTurnTrigger(state, perm, eff.id, cleanDesc);
+        }
         return false;
       }
-      return isSelf;
+      return isSelf && claimOncePerTurnTrigger(state, perm, eff.id, cleanDesc);
     }
 
     case 'landfall': {

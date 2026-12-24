@@ -1072,6 +1072,53 @@ function collectLayer4Effects(
           }
         },
       });
+      continue;
+    }
+
+    // Song of the Dryads / Imprisoned in the Moon (Layer 4 + CR 305.7):
+    // Enchanted permanent becomes a colorless Land (Forest for Song of the Dryads) and loses all other card types & abilities.
+    if ((lowerName === 'song of the dryads' || lowerName === 'imprisoned in the moon') && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      const isSong = lowerName === 'song of the dryads';
+      effects.push({
+        id: `L4_${isSong ? 'song_dryads' : 'imprisoned_moon'}_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: isSong
+          ? 'Enchanted permanent is a colorless Forest land and loses all other card types and abilities.'
+          : 'Enchanted permanent is a colorless land with "{T}: Add {C}" and loses all other card types and abilities.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: true,
+        getAffectedIds: (wMap) => {
+          const host = wMap.get(hostId);
+          return host && !host.phasedOut ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(hostId);
+          if (!w || w.phasedOut) return;
+          w.cardTypes = ['Land'];
+          w.subtypes = isSong ? ['Forest'] : [];
+          w.colors = [];
+          w.abilitiesRemoved = true;
+          w.keywords.clear();
+          w.producedMana = isSong ? ['G'] : ['C'];
+          w.layerGrantedMana = isSong ? ['G'] : ['C'];
+          w.producedManaDirty = true;
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: isSong
+                ? 'Becomes a colorless Forest land (loses creature type and abilities).'
+                : 'Becomes a colorless land (loses creature type and abilities).',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
     }
   }
 
@@ -2878,6 +2925,19 @@ export function evaluateContinuousEffects(
       keywords.set(kwEntries[k][0], kwEntries[k][1]);
     }
 
+    const cardTypes = base.cardTypes.length === 0 ? [] : base.cardTypes.slice();
+    // CR 702.122: Crewed Vehicles & base-P/T-animated permanents are Creatures prior to Layer 4 overrides (e.g. Song of the Dryads).
+    if (
+      instance.zone === 'battlefield' &&
+      !cardTypes.includes('Creature') &&
+      ((instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined) ||
+        (instance.notes &&
+          (instance.notes.includes(`__crewed_until_eot:${state.turnNumber}`) ||
+            instance.notes.includes(`__crewed_turn:${state.turnNumber}`))))
+    ) {
+      cardTypes.push('Creature');
+    }
+
     working.set(instanceId, {
       instance,
       activeName: base.activeName,
@@ -2885,7 +2945,7 @@ export function evaluateContinuousEffects(
       activeManaCost: base.activeManaCost,
       isTokenPrefix: base.isTokenPrefix,
       supertypes: base.supertypes.length === 0 ? [] : base.supertypes.slice(),
-      cardTypes: base.cardTypes.length === 0 ? [] : base.cardTypes.slice(),
+      cardTypes,
       subtypes: base.subtypes.length === 0 ? [] : base.subtypes.slice(),
       canonicalTypeLine: base.canonicalTypeLine,
       colors: base.colors.length === 0 ? [] : base.colors.slice(),

@@ -2331,7 +2331,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Simulacrum Synthesizer',
     () => [
       trigEff('t2k_simulacrum_synth_etb', 'etb', [{ type: 'scry', amount: 2 }], 'When Simulacrum Synthesizer enters, scry 2.'),
-      trigEff('t2k_simulacrum_synth_art', 'etb', [sh('urzas_saga_construct')], 'Whenever another artifact you control with MV 3+ enters, create a Construct token scaling with artifacts.'),
+      trigEff('t2k_simulacrum_synth_art', 'etb', [sh('urzas_saga_construct')], 'Whenever another artifact you control with mana value 3 or greater enters, create a 0/0 colorless Construct artifact creature token.'),
     ],
   ],
   [
@@ -2450,7 +2450,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Wedding Ring',
     () => [
-      trigEff('t2k_wedding_ring_etb', 'etb', [sh('v4:token_copy:self')], 'When Wedding Ring enters, target opponent creates a token copy of it.'),
+      trigEff('t2k_wedding_ring_etb', 'etb', [sh('v4:token_copy:self:to_opponent')], "When Wedding Ring enters, if it was cast, target opponent creates a token that's a copy of it."),
       trigEff('t2k_wedding_ring_draw', 'draw_card', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent with Wedding Ring draws on their turn, draw a card.'),
     ],
   ],

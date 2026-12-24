@@ -2956,7 +2956,46 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
     events: [],
   });
 
+  const reconcileEliminatedActorPointers = (): void => {
+    if (next.status !== 'playing') return;
+
+    // Clear any pendingChoice belonging to an eliminated player (e.g. Vampiric Tutor life loss killing caster before tutor choice resolves)
+    if (next.pendingChoice) {
+      const choiceOwner = next.players.find((p) => p.id === next.pendingChoice!.playerId);
+      if (!choiceOwner || choiceOwner.eliminated) {
+        next.pendingChoice = null;
+      }
+    }
+
+    // If the active player was eliminated mid-turn (e.g. lethal painland/life-cost during CAST_SPELL / ACTIVATE_ABILITY / TAP_FOR_MANA),
+    // advance cleanly to the next living player's turn (bounded loop in case consecutive upkeep SBAs eliminate another player).
+    for (let guard = 0; guard < next.players.length + 1 && next.status === 'playing'; guard++) {
+      if (!next.players[next.activePlayerIndex]?.eliminated) break;
+      flushAllPendingTriggerOrders(next, events);
+      for (const existing of next.stack) {
+        preActionStackIds.add(existing.id);
+      }
+      next.pendingDamageAssignment = undefined;
+      next.activePlayerIndex = getNextAlivePlayerIndex(next, next.activePlayerIndex);
+      beginNewTurn(next, events);
+    }
+
+    // If a non-active priority holder was eliminated mid-action, advance priority to the next living player in APNAP order.
+    if (next.status === 'playing' && next.players[next.priorityPlayerIndex]?.eliminated) {
+      next.priorityPlayerIndex = getNextAlivePlayerIndex(next, next.priorityPlayerIndex);
+    }
+
+    // Re-check pendingChoice in case beginNewTurn's upkeep SBA eliminated someone
+    if (next.status === 'playing' && next.pendingChoice) {
+      const choiceOwner = next.players.find((p) => p.id === next.pendingChoice!.playerId);
+      if (!choiceOwner || choiceOwner.eliminated) {
+        next.pendingChoice = null;
+      }
+    }
+  };
+
   const finish = (manualAssistNeeded?: EngineStepResult['manualAssistNeeded']): EngineStepResult => {
+    reconcileEliminatedActorPointers();
     finalizePendingTriggerOrder(next, preActionStackIds, events);
     return {
       state: next,
@@ -3330,31 +3369,37 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
         const isSurveil = choice.id.startsWith('choice_surveil');
         const lib = next.zones.libraries[choice.playerId] ?? [];
+        // Guard against stale candidate IDs that left the library before RESOLVE_CHOICE ran:
+        // ONLY reorder cards that are STILL present in `lib` with `zone === 'library'` (prevents ZONE_DUPLICATE_CARD / ZONE_PROPERTY_MISMATCH!).
+        const liveInLib = new Set<string>();
         for (const id of candidates) {
           const idx = lib.indexOf(id);
-          if (idx !== -1) lib.splice(idx, 1);
           const c = next.cards[id];
-          if (c) {
+          if (idx !== -1 && c && c.zone === 'library') {
+            lib.splice(idx, 1);
+            liveInLib.add(id);
             c.revealedTo = undefined;
             c.revealedToAll = false;
             c.visibleToPlayerIds = undefined;
             removeInternalTag(c, 'static_top_reveal');
           }
         }
-        for (let i = topIds.length - 1; i >= 0; i--) {
-          lib.unshift(topIds[i]);
+        const liveTopIds = topIds.filter((id) => liveInLib.has(id));
+        const liveBottomIds = bottomIds.filter((id) => liveInLib.has(id));
+        for (let i = liveTopIds.length - 1; i >= 0; i--) {
+          lib.unshift(liveTopIds[i]);
         }
         if (isSurveil) {
           // CR 701.42: Surveil puts rejected cards into graveyard (NOT bottom of library!)
-          for (const id of bottomIds) {
+          for (const id of liveBottomIds) {
             moveCardToZone(next, id, 'graveyard', { events });
           }
-          events.push(`Surveil complete (${topIds.length} top, ${bottomIds.length} graveyard).`);
+          events.push(`Surveil complete (${liveTopIds.length} top, ${liveBottomIds.length} graveyard).`);
         } else {
-          for (const id of bottomIds) {
+          for (const id of liveBottomIds) {
             lib.push(id);
           }
-          events.push(`Scry complete (${topIds.length} top, ${bottomIds.length} bottom).`);
+          events.push(`Scry complete (${liveTopIds.length} top, ${liveBottomIds.length} bottom).`);
         }
         next.pendingChoice = null;
 
@@ -3364,6 +3409,31 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           const drawAmt = parseInt(drawMatch[1], 10);
           if (drawAmt > 0) {
             drawCardsForPlayer(next, choice.playerId, drawAmt, events);
+          }
+        }
+
+        // Execute deferred post-scry/post-surveil impulse exile (e.g. Cait Sith, Fortune Teller: Scry 1, THEN exile top card!)
+        const impulseMatch = choice.id.match(/_impulse(\d+)_/);
+        if (impulseMatch) {
+          const impAmt = parseInt(impulseMatch[1], 10);
+          if (impAmt > 0) {
+            let exiled = 0;
+            for (let i = 0; i < impAmt; i++) {
+              const topId = next.zones.libraries[choice.playerId]?.[0];
+              if (!topId) break;
+              const inst = next.cards[topId];
+              moveCardToZone(next, topId, 'exile', { events });
+              if (inst && inst.zone === 'exile') {
+                setInternalTag(inst, 'impulse_playable', `${choice.playerId}@${next.turnNumber + 1}`);
+              }
+              exiled++;
+            }
+            const msg = `${choice.cardName ?? 'Card'} impulse-exiles ${exiled} card(s) (playable until end of turn).`;
+            events.push(msg);
+            appendLog(next, 'zone', msg, {
+              actorPlayerId: choice.playerId,
+              cardName: choice.cardName,
+            });
           }
         }
         break;

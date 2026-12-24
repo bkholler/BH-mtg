@@ -388,6 +388,7 @@ function buildBotCombatContext(
     }
 
     if (!isActiveCreature(c, state.turnNumber)) continue;
+    if (chars && !chars.isCreature) continue;
 
     const pt = blockCtx ? blockCtx.getPT(id) : getEffectivePowerToughness(state, id, boardLayerMap);
     const kws = blockCtx ? blockCtx.getKeywords(id) : getEffectiveKeywords(state, id, boardLayerMap);

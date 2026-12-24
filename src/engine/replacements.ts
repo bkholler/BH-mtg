@@ -364,6 +364,7 @@ const ZONE_REPLACEMENT_BF_NAMES = new Set([
   'leyline of the void',
   'dauthi voidwalker',
   'kalitas, traitor of ghet',
+  'vren, the relentless',
   'wheel of sun and moon',
 ]);
 
@@ -850,6 +851,17 @@ export function applyZoneChangeReplacements(
               source: inst.card.name,
             },
           ],
+        });
+      }
+      continue;
+    }
+
+    // Vren, the Relentless: If a creature an OPPONENT CONTROLS would die, exile it instead (includes tokens!).
+    if (lowerName === 'vren, the relentless') {
+      if (isDying && cardIsCreature && card.controllerId !== inst.controllerId) {
+        candidates.push({
+          finalZone: 'exile',
+          appliedSource: inst.card.name,
         });
       }
       continue;

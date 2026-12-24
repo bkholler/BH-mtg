@@ -16,6 +16,7 @@ import {
   hasActiveLayerEffects,
   hasFlash,
   hasKeyword,
+  isActiveCreature,
   isCreature,
   isInstant,
   isLand,
@@ -23,7 +24,7 @@ import {
 } from './cardUtils';
 import { compileCard } from './compiler';
 import { drawCardsForPlayer, fireTriggers } from './effects';
-import { evaluateContinuousEffects } from './layers';
+import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import {
   computeAutoTapPlan,
   createEmptyManaPool,
@@ -426,6 +427,7 @@ export function createStormCopies(
       id: `${originalStackItem.id}_storm_${copyNum}`,
       kind: 'spell',
       sourceInstanceId: `${originalStackItem.id}_storm_copy_${copyNum}`,
+      isCopy: true,
       controllerId: originalStackItem.controllerId,
       cardName: originalStackItem.cardName,
       card: originalStackItem.card,
@@ -2367,7 +2369,11 @@ export function clearExpiredGoadsForPlayer(state: GameState, goaderPlayerId: str
  * - If ALL alive opponents have goaded it (e.g. 1v1 game), it MUST still attack an opponent
  *   (satisfying the "attacks if able" requirement).
  */
-export function getGoadConstraints(state: GameState, instanceId: string): GoadConstraints {
+export function getGoadConstraints(
+  state: GameState,
+  instanceId: string,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): GoadConstraints {
   const empty: GoadConstraints = {
     isGoaded: false,
     mustAttack: false,
@@ -2378,7 +2384,7 @@ export function getGoadConstraints(state: GameState, instanceId: string): GoadCo
   };
 
   const inst = state.cards[instanceId];
-  if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst) || !isCreature(inst.card)) {
+  if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) {
     return empty;
   }
 
@@ -2388,11 +2394,28 @@ export function getGoadConstraints(state: GameState, instanceId: string): GoadCo
     return empty;
   }
 
+  // CR 701.38b / 508.1d: A goaded permanent that transformed/flipped into a non-creature
+  // (e.g. Rune-Tail, Kitsune Ascendant -> Rune-Tail's Essence) or lost Creature type in Layer 4
+  // (e.g. Song of the Dryads / Imprisoned in the Moon) is NOT a creature and cannot be forced to attack.
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state, instanceId)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const layerChar = layerMap?.[instanceId];
+  const isCurrentlyCreature = layerChar
+    ? layerChar.isCreature && isActiveCreature(inst, state.turnNumber)
+    : isActiveCreature(inst, state.turnNumber);
+  if (!isCurrentlyCreature) {
+    return empty;
+  }
+
   const aliveOpponents = state.players
     .filter((p) => p.id !== inst.controllerId && !p.eliminated)
     .map((p) => p.id);
 
-  const kws = getEffectiveKeywords(state, instanceId);
+  const kws = getEffectiveKeywords(state, instanceId, layerMap);
   const ableToAttack =
     aliveOpponents.length > 0 &&
     !inst.tapped &&
@@ -2432,12 +2455,20 @@ export function validateGoadAttackDeclarations(
   }>
 ): { ok: boolean; error?: string } {
   const declByAttacker = new Map(declarations.map((d) => [d.attackerId, d]));
+  let layerMap: Record<string, ComputedCardCharacteristics> | null | undefined;
 
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || inst.controllerId !== attackingPlayerId) continue;
+    if (!inst.notes || !inst.notes.includes('__goaded_by:')) continue;
 
-    const goad = getGoadConstraints(state, id);
+    if (layerMap === undefined) {
+      layerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+    }
+
+    const goad = getGoadConstraints(state, id, layerMap);
     if (!goad.mustAttack) continue;
 
     const decl = declByAttacker.get(id);

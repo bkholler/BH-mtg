@@ -182,8 +182,8 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
   ) {
     return true;
   }
-  if (instance.activeFaceIndex !== undefined && instance.card.cardFaces?.[instance.activeFaceIndex]) {
-    return instance.card.cardFaces[instance.activeFaceIndex].typeLine.toLowerCase().includes('creature');
+  if (instance.activeFaceIndex !== undefined) {
+    return getActiveFaceTypeLine(instance).toLowerCase().includes('creature');
   }
   return isCreature(instance.card) || isCrewedVehicle(instance, turnNumber);
 }
@@ -322,6 +322,8 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   'dryad of the ilysian grove',
   'mycosynth lattice',
   'enchanted evening',
+  'song of the dryads',
+  'imprisoned in the moon',
   'humility',
   'dress down',
   'overwhelming splendor',
@@ -554,6 +556,88 @@ export function boardMayHaveAbilityRemoval(state: GameState): boolean {
   return false;
 }
 
+interface LayerMapAuxCache {
+  bfLen: number;
+  cardsRef: Record<string, CardInstance>;
+  filteredState?: GameState;
+  ncKwSources?: CardInstance[];
+}
+
+const layerMapAuxCache = new WeakMap<object, LayerMapAuxCache>();
+
+function getLayerMapAuxCache(
+  state: GameState,
+  precomputedLayerMap: Record<string, LayerCharacteristicsView>
+): LayerMapAuxCache {
+  let entry = layerMapAuxCache.get(precomputedLayerMap);
+  if (
+    !entry ||
+    entry.bfLen !== state.zones.battlefield.length ||
+    entry.cardsRef !== state.cards
+  ) {
+    entry = {
+      bfLen: state.zones.battlefield.length,
+      cardsRef: state.cards,
+    };
+    layerMapAuxCache.set(precomputedLayerMap, entry);
+  }
+  return entry;
+}
+
+interface BfStaticSourceIndex {
+  bfLen: number;
+  firstId: string | undefined;
+  lastId: string | undefined;
+  cardsRef: Record<string, CardInstance>;
+  actionSeq: number;
+  logLen: number;
+  anthemSources: CardInstance[];
+  ncKwSources: CardInstance[];
+}
+
+const bfStaticSourceIndexCache = new WeakMap<string[], BfStaticSourceIndex>();
+
+function getBfStaticSourceIndex(state: GameState): BfStaticSourceIndex | null {
+  const bf = state.zones.battlefield;
+  if (bf.length < 20) return null;
+  const firstId = bf[0];
+  const lastId = bf[bf.length - 1];
+  const cached = bfStaticSourceIndexCache.get(bf);
+  if (
+    cached &&
+    cached.bfLen === bf.length &&
+    cached.firstId === firstId &&
+    cached.lastId === lastId &&
+    cached.cardsRef === state.cards &&
+    cached.actionSeq === state.actionSequence &&
+    cached.logLen === state.log.length
+  ) {
+    return cached;
+  }
+  const anthemSources: CardInstance[] = [];
+  const ncKwSources: CardInstance[] = [];
+  const cards = state.cards;
+  for (let i = 0; i < bf.length; i++) {
+    const perm = cards[bf[i]];
+    if (!perm) continue;
+    const flags = getCardStaticFlags(perm.card);
+    if (flags.staticAnthems.length > 0) anthemSources.push(perm);
+    if (flags.nonCreatureKeywordRules.length > 0) ncKwSources.push(perm);
+  }
+  const next: BfStaticSourceIndex = {
+    bfLen: bf.length,
+    firstId,
+    lastId,
+    cardsRef: state.cards,
+    actionSeq: state.actionSequence,
+    logLen: state.log.length,
+    anthemSources,
+    ncKwSources,
+  };
+  bfStaticSourceIndexCache.set(bf, next);
+  return next;
+}
+
 /**
  * Build a shallow view of `state` where any battlefield permanent whose abilities were
  * removed in Layer 6 (e.g. Humility / Dress Down) has its ability text blanked so
@@ -564,6 +648,39 @@ function buildAbilitiesFilteredState(
   state: GameState,
   precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
 ): GameState {
+  // Fast O(1) memoized path when a batch `precomputedLayerMap` is already active
+  if (precomputedLayerMap) {
+    const aux = getLayerMapAuxCache(state, precomputedLayerMap);
+    if (aux.filteredState !== undefined) {
+      return aux.filteredState;
+    }
+    let mutated = false;
+    let nextCards: Record<string, CardInstance> | null = null;
+    const bf = state.zones.battlefield;
+    const cards = state.cards;
+    for (let i = 0; i < bf.length; i++) {
+      const bfId = bf[i];
+      const chars = precomputedLayerMap[bfId];
+      if (!chars?.abilitiesRemoved) continue;
+      const perm = cards[bfId];
+      if (!perm || (!perm.card.oracleText && perm.card.keywords.length === 0)) continue;
+      if (!nextCards) nextCards = { ...cards };
+      nextCards[bfId] = {
+        ...perm,
+        card: {
+          ...perm.card,
+          name: '__abilities_removed__',
+          oracleText: '',
+          keywords: [],
+        },
+      };
+      mutated = true;
+    }
+    const result = mutated && nextCards ? { ...state, cards: nextCards } : state;
+    aux.filteredState = result;
+    return result;
+  }
+
   if ((!layerBatchResolver && !layerCharacteristicsResolver) || !boardMayHaveAbilityRemoval(state)) {
     return state;
   }
@@ -706,9 +823,34 @@ function collectNonCreatureAndTribalStaticKeywords(
   let batchLayerMap: Record<string, LayerCharacteristicsView> | null =
     precomputedLayerMap !== undefined ? precomputedLayerMap : null;
 
-  for (const bfId of state.zones.battlefield) {
-    const src = state.cards[bfId];
+  // Use cached non-creature keyword source list (0-3 permanents instead of scanning 400+ permanents!)
+  let sourceList: CardInstance[] | null = null;
+  if (precomputedLayerMap) {
+    const aux = getLayerMapAuxCache(state, precomputedLayerMap);
+    if (!aux.ncKwSources) {
+      const list: CardInstance[] = [];
+      const bf = state.zones.battlefield;
+      const cards = state.cards;
+      for (let i = 0; i < bf.length; i++) {
+        const perm = cards[bf[i]];
+        if (perm && getNonCreatureKeywordRules(perm.card).length > 0) list.push(perm);
+      }
+      aux.ncKwSources = list;
+    }
+    sourceList = aux.ncKwSources;
+  } else {
+    const bfIdx = getBfStaticSourceIndex(state);
+    if (bfIdx) sourceList = bfIdx.ncKwSources;
+  }
+
+  if (sourceList && sourceList.length === 0) return results;
+
+  const bf = state.zones.battlefield;
+  const loopLen = sourceList ? sourceList.length : bf.length;
+  for (let i = 0; i < loopLen; i++) {
+    const src = sourceList ? sourceList[i] : state.cards[bf[i]];
     if (!src || src.faceDown) continue;
+    const bfId = src.instanceId;
     const rules = getNonCreatureKeywordRules(src.card);
     if (rules.length === 0) continue;
 
@@ -909,10 +1051,13 @@ export function getEffectivePowerToughness(
   let toughness = baseToughness + counterT + instance.toughnessMod + instance.tempToughnessMod;
 
   if (!isFullManual && instance.zone === 'battlefield') {
+    const bfIdx = getBfStaticSourceIndex(state);
+    const anthemList = bfIdx ? bfIdx.anthemSources : null;
     const bf = state.zones.battlefield;
     const cards = state.cards;
-    for (let i = 0; i < bf.length; i++) {
-      const other = cards[bf[i]];
+    const loopLen = anthemList ? anthemList.length : bf.length;
+    for (let i = 0; i < loopLen; i++) {
+      const other = anthemList ? anthemList[i] : cards[bf[i]];
       if (!other) continue;
       const anthems = getCardStaticFlags(other.card).staticAnthems;
       if (anthems.length === 0) continue;
@@ -1145,10 +1290,13 @@ export function getEffectiveKeywords(
   for (const kw of instance.tempGrantedKeywords ?? []) addKw(kw);
 
   if (!isFullManual && instance.zone === 'battlefield' && isCreature(instance.card)) {
+    const bfIdx = getBfStaticSourceIndex(state);
+    const anthemList = bfIdx ? bfIdx.anthemSources : null;
     const bf = state.zones.battlefield;
     const cards = state.cards;
-    for (let i = 0; i < bf.length; i++) {
-      const other = cards[bf[i]];
+    const loopLen = anthemList ? anthemList.length : bf.length;
+    for (let i = 0; i < loopLen; i++) {
+      const other = anthemList ? anthemList[i] : cards[bf[i]];
       if (!other) continue;
       const anthems = getCardStaticFlags(other.card).staticAnthems;
       if (anthems.length === 0) continue;

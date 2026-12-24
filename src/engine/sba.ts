@@ -231,6 +231,87 @@ export function recordTurnCreatureDied(state: GameState, controllerId: string): 
   }
 }
 
+function getStablePlayerTagAnchor(state: GameState, playerId: string): CardInstance | null {
+  const cmdIds = state.zones.command[playerId] ?? [];
+  for (const id of cmdIds) {
+    const c = state.cards[id];
+    if (c && !c.isToken) return c;
+  }
+  for (const id in state.cards) {
+    const c = state.cards[id];
+    if (c && !c.isToken && c.ownerId === playerId && c.isCommander) return c;
+  }
+  for (const id in state.cards) {
+    const c = state.cards[id];
+    if (c && !c.isToken && c.ownerId === playerId) return c;
+  }
+  return null;
+}
+
+/**
+ * Track creatures exiled from the battlefield this turn by controller (for Vren, the Relentless, etc.).
+ * Stored as a turn-scoped internal tag on the player's stable non-token anchor card (zero schema mutation).
+ */
+export function recordTurnCreatureExiledFromBattlefield(state: GameState, controllerId: string): void {
+  if (state.status !== 'playing') return;
+  const anchor = getStablePlayerTagAnchor(state, controllerId);
+  if (!anchor) return;
+  const raw = getInternalTagValue(anchor, 'turn_creatures_exiled');
+  let count = 0;
+  if (raw) {
+    const sepIdx = raw.indexOf('@');
+    if (sepIdx > 0) {
+      const turn = parseInt(raw.slice(0, sepIdx), 10);
+      const prev = parseInt(raw.slice(sepIdx + 1), 10);
+      if (turn === state.turnNumber && Number.isFinite(prev) && prev > 0) {
+        count = prev;
+      }
+    }
+  }
+  setInternalTag(anchor, 'turn_creatures_exiled', `${state.turnNumber}@${count + 1}`);
+}
+
+/** Return total creatures exiled from under opponents' control during the current turn. */
+export function getOpponentCreaturesExiledThisTurn(state: GameState, controllerId: string): number {
+  let total = 0;
+  for (const p of state.players) {
+    if (p.id === controllerId) continue;
+    const anchor = getStablePlayerTagAnchor(state, p.id);
+    if (!anchor) continue;
+    const raw = getInternalTagValue(anchor, 'turn_creatures_exiled');
+    if (!raw) continue;
+    const sepIdx = raw.indexOf('@');
+    if (sepIdx <= 0) continue;
+    const turn = parseInt(raw.slice(0, sepIdx), 10);
+    const cnt = parseInt(raw.slice(sepIdx + 1), 10);
+    if (turn === state.turnNumber && Number.isFinite(cnt) && cnt > 0) {
+      total += cnt;
+    }
+  }
+  return total;
+}
+
+/** Return true if a token `instanceId` is still referenced as the source of a live stack item, trigger order queue, or pending choice (LKI preservation per CR 608.2h). */
+function isTokenReferencedOnStackOrChoice(state: GameState, instanceId: string): boolean {
+  for (let i = 0; i < state.stack.length; i++) {
+    if (state.stack[i].sourceInstanceId === instanceId) return true;
+  }
+  if (state.pendingTriggerOrder) {
+    for (const item of state.pendingTriggerOrder.items) {
+      if (item.sourceInstanceId === instanceId) return true;
+    }
+    if (state.pendingTriggerOrder.remainingQueue) {
+      for (const item of state.pendingTriggerOrder.remainingQueue) {
+        if (item.sourceInstanceId === instanceId) return true;
+      }
+    }
+  }
+  if (state.pendingChoice && state.pendingChoice.sourceInstanceId === instanceId) {
+    return true;
+  }
+  return false;
+}
+
 /** Track positive life gain and negative life loss (damage, drain, life payments) separately for the current turn. */
 export function recordTurnLifeChange(state: GameState, playerId: string, delta: number): void {
   if (state.status !== 'playing' || !Number.isFinite(delta) || delta === 0) return;
@@ -594,8 +675,13 @@ export function moveCardToZone(
   if (state.status === 'playing' && wasActiveCreatureOnBf && replacedZone === 'graveyard') {
     recordTurnCreatureDied(state, previousControllerId);
   }
+  // Track creatures exiled from battlefield this turn (including replacement-exiled creatures like Vren, the Relentless)
+  if (state.status === 'playing' && wasActiveCreatureOnBf && replacedZone === 'exile') {
+    recordTurnCreatureExiledFromBattlefield(state, previousControllerId);
+  }
 
-  // CR 111.7 & 603.10a: Tokens leaving battlefield briefly enter destination (firing `dies` & `leaves_battlefield`) BEFORE ceasing to exist
+  // CR 111.7 & 603.10a: Tokens leaving battlefield briefly enter destination (firing `dies` & `leaves_battlefield`) BEFORE ceasing to exist.
+  // Keep LKI entry in `state.cards` while still referenced by a live stack ability / pending choice (pruned cleanly by SBA step 5 once resolved).
   if (card.isToken && replacedZone !== 'battlefield') {
     card.zone = replacedZone;
     if (fromZone === 'battlefield' && !options.isManualOverride) {
@@ -604,7 +690,9 @@ export function moveCardToZone(
     if (fromZone === 'battlefield' && replacedZone === 'graveyard' && options.onDied) {
       options.onDied(instanceId, previousControllerId);
     }
-    delete state.cards[instanceId];
+    if (!isTokenReferencedOnStackOrChoice(state, instanceId)) {
+      delete state.cards[instanceId];
+    }
     return;
   }
 
@@ -904,6 +992,12 @@ export function eliminatePlayer(
   }
   if (state.pendingDamageAssignment && state.pendingDamageAssignment.playerId === player.id) {
     state.pendingDamageAssignment = undefined;
+  }
+  if (state.pendingChoice && state.pendingChoice.playerId === player.id) {
+    state.pendingChoice = null;
+  }
+  if (state.passedPriorityPlayerIds.length > 0) {
+    state.passedPriorityPlayerIds = state.passedPriorityPlayerIds.filter((id) => id !== player.id);
   }
 
   // Remove any active combat attackers targeting the eliminated player (CR 800.4a)
@@ -1309,22 +1403,36 @@ export function runStateBasedActions(
       }
     }
 
-    // 5. CR 704.5d / CR 707.10f: Remove stray tokens outside battlefield, preserving ONLY
-    //    permanent-spell copy tokens that are STILL actively referenced by a live StackItem!
+    // 5. CR 704.5d / CR 707.10f / CR 608.2h: Remove stray tokens outside battlefield, preserving ONLY
+    //    tokens still actively referenced as `sourceInstanceId` by a live StackItem, pendingTriggerOrder, or pendingChoice (LKI)!
     let activeStackSourceIds: Set<string> | null = null;
+    const getActiveStackSourceIds = (): Set<string> => {
+      if (!activeStackSourceIds) {
+        activeStackSourceIds = new Set<string>();
+        for (let si = 0; si < state.stack.length; si++) {
+          const sid = state.stack[si].sourceInstanceId;
+          if (sid) activeStackSourceIds.add(sid);
+        }
+        if (state.pendingTriggerOrder) {
+          for (const item of state.pendingTriggerOrder.items) {
+            if (item.sourceInstanceId) activeStackSourceIds.add(item.sourceInstanceId);
+          }
+          if (state.pendingTriggerOrder.remainingQueue) {
+            for (const item of state.pendingTriggerOrder.remainingQueue) {
+              if (item.sourceInstanceId) activeStackSourceIds.add(item.sourceInstanceId);
+            }
+          }
+        }
+        if (state.pendingChoice?.sourceInstanceId) {
+          activeStackSourceIds.add(state.pendingChoice.sourceInstanceId);
+        }
+      }
+      return activeStackSourceIds;
+    };
     for (const id in state.cards) {
       const inst = state.cards[id];
       if (!inst.isToken || inst.zone === 'battlefield') continue;
-      if (inst.zone === 'stack') {
-        if (!activeStackSourceIds) {
-          activeStackSourceIds = new Set<string>();
-          for (let si = 0; si < state.stack.length; si++) {
-            const sid = state.stack[si].sourceInstanceId;
-            if (sid) activeStackSourceIds.add(sid);
-          }
-        }
-        if (activeStackSourceIds.has(id)) continue;
-      }
+      if (getActiveStackSourceIds().has(id)) continue;
       removeCardFromAllZones(state, id);
       delete state.cards[id];
       changed = true;

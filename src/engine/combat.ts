@@ -120,6 +120,7 @@ export function getEligibleAttackers(
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
     }
+    if (layerMap && layerMap[id] && !layerMap[id].isCreature) continue;
     const kws = getEffectiveKeywords(state, id, layerMap);
     if (hasKeyword(kws, 'defender')) continue;
     if (inst.summoningSick && !hasKeyword(kws, 'haste')) continue;
@@ -155,13 +156,20 @@ export function getEligibleBlockers(
   if (candidateBlockers.length === 0) return [];
 
   const ctx = precomputedCtx ?? createCombatBlockContext(state, precomputedLayerMap);
+  const filteredBlockers = ctx.layerMap
+    ? candidateBlockers.filter((bid) => {
+        const lc = ctx.layerMap![bid];
+        return !lc || lc.isCreature;
+      })
+    : candidateBlockers;
+  if (filteredBlockers.length === 0) return [];
 
   // Respect Menace (CR 702.110): a lone blocker cannot legally block a Menace attacker alone.
   // Compute legal (blocker, attacker) pairs ONCE instead of re-evaluating O(A * B) twice!
   const eligibleBlockerSet = new Set<string>();
   for (const atk of incomingAttackers) {
     const legalForAtk: string[] = [];
-    for (const bid of candidateBlockers) {
+    for (const bid of filteredBlockers) {
       if (getBlockIneligibilityReason(state, bid, atk.attackerId, ctx.layerMap, ctx) === null) {
         legalForAtk.push(bid);
       }
@@ -969,11 +977,12 @@ export function hasFirstStrikeDamageStep(
 function attackerDealsDamageInStep(
   state: GameState,
   attackerId: string,
-  isFirstStrikeStep: boolean
+  isFirstStrikeStep: boolean,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): boolean {
   const atkCard = state.cards[attackerId];
   if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) return false;
-  const atkKws = getEffectiveKeywords(state, attackerId);
+  const atkKws = getEffectiveKeywords(state, attackerId, precomputedLayerMap);
   const atkHasFS = hasKeyword(atkKws, 'first strike');
   const atkHasDS = hasKeyword(atkKws, 'double strike');
   const atkDealtFS = hasInternalTag(atkCard, 'dealt_first_strike_damage');
@@ -988,9 +997,10 @@ function attackerDealsDamageInStep(
 function computeBlockerLethalNeeded(
   state: GameState,
   blockerId: string,
-  attackerHasDeathtouch: boolean
+  attackerHasDeathtouch: boolean,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): number {
-  const blkPt = getEffectivePowerToughness(state, blockerId);
+  const blkPt = getEffectivePowerToughness(state, blockerId, precomputedLayerMap);
   if (!blkPt || blkPt.remainingToughness <= 0) return 0;
   return attackerHasDeathtouch ? 1 : blkPt.remainingToughness;
 }
@@ -1002,15 +1012,22 @@ function computeBlockerLethalNeeded(
 export function computeDefaultDamageAssignment(
   state: GameState,
   attackerId: string,
-  customBlockerOrder?: string[]
+  customBlockerOrder?: string[],
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): CombatDamageAssignment | null {
   const atk = state.combat.attackers.find((a) => a.attackerId === attackerId);
   if (!atk) return null;
   const atkCard = state.cards[attackerId];
   if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) return null;
 
-  const atkPt = getEffectivePowerToughness(state, attackerId);
-  const atkKws = getEffectiveKeywords(state, attackerId);
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const atkPt = getEffectivePowerToughness(state, attackerId, layerMap);
+  const atkKws = getEffectiveKeywords(state, attackerId, layerMap);
   const atkHasTrample = hasKeyword(atkKws, 'trample');
   const atkHasDeathtouch = hasKeyword(atkKws, 'deathtouch');
 
@@ -1046,7 +1063,7 @@ export function computeDefaultDamageAssignment(
       blockerDamage[bid] = 0;
       continue;
     }
-    const neededLethal = computeBlockerLethalNeeded(state, bid, atkHasDeathtouch);
+    const neededLethal = computeBlockerLethalNeeded(state, bid, atkHasDeathtouch, layerMap);
     const isLastBlocker = i === blockerOrder.length - 1;
     const assigned =
       isLastBlocker && !atkHasTrample
@@ -1087,14 +1104,17 @@ export function buildPendingDamageAssignment(
   }
 
   const pendingAttackers: PendingAttackerDamageInfo[] = [];
+  const damageLayerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
 
   for (const atk of state.combat.attackers) {
     const atkCard = state.cards[atk.attackerId];
     if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) continue;
     if (atkCard.controllerId !== activePlayer.id) continue;
-    if (!attackerDealsDamageInStep(state, atk.attackerId, isFirstStrikeStep)) continue;
+    if (!attackerDealsDamageInStep(state, atk.attackerId, isFirstStrikeStep, damageLayerMap)) continue;
 
-    const atkPt = getEffectivePowerToughness(state, atk.attackerId);
+    const atkPt = getEffectivePowerToughness(state, atk.attackerId, damageLayerMap);
     if (!atkPt || atkPt.power <= 0) continue;
 
     const activeBlockerIds = atk.blockerIds.filter((id) => {
@@ -1103,7 +1123,7 @@ export function buildPendingDamageAssignment(
     });
     if (activeBlockerIds.length < 2) continue;
 
-    const atkKws = getEffectiveKeywords(state, atk.attackerId);
+    const atkKws = getEffectiveKeywords(state, atk.attackerId, damageLayerMap);
     const hasTrample = hasKeyword(atkKws, 'trample');
     const hasDeathtouch = hasKeyword(atkKws, 'deathtouch');
     const hasFirstStrike = hasKeyword(atkKws, 'first strike');
@@ -1112,8 +1132,8 @@ export function buildPendingDamageAssignment(
 
     const blockers: CombatDamageBlockerInfo[] = activeBlockerIds.map((bid) => {
       const bCard = state.cards[bid];
-      const bPt = getEffectivePowerToughness(state, bid);
-      const bKws = getEffectiveKeywords(state, bid);
+      const bPt = getEffectivePowerToughness(state, bid, damageLayerMap);
+      const bKws = getEffectiveKeywords(state, bid, damageLayerMap);
       return {
         blockerId: bid,
         cardName: bCard?.card.name ?? bid,
@@ -1121,12 +1141,12 @@ export function buildPendingDamageAssignment(
         toughness: bPt?.toughness ?? 0,
         damageMarked: bCard?.damageMarked ?? 0,
         remainingToughness: bPt?.remainingToughness ?? 0,
-        lethalNeeded: computeBlockerLethalNeeded(state, bid, hasDeathtouch),
+        lethalNeeded: computeBlockerLethalNeeded(state, bid, hasDeathtouch, damageLayerMap),
         keywords: bKws,
       };
     });
 
-    const defaultAssignment = computeDefaultDamageAssignment(state, atk.attackerId);
+    const defaultAssignment = computeDefaultDamageAssignment(state, atk.attackerId, undefined, damageLayerMap);
     if (!defaultAssignment) continue;
 
     const defendingPlayer = state.players.find((p) => p.id === atk.defendingPlayerId);
