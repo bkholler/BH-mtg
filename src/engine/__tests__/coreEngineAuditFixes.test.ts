@@ -2076,11 +2076,20 @@ describe('8. Trigger Doublers (Isshin, Teysa, Veyran, Delney, Roaming Throne) & 
     state.cards[faerieId].summoningSick = false;
 
     state = advanceToStep(state, 'beginning_of_combat', 'p1');
-    // Helm of the Host spawned Equipped Copy token AND Unnatural Growth buffed creatures!
-    expect(state.zones.battlefield.some((id) => state.cards[id]?.card.name === 'Equipped Copy')).toBe(true);
+    // Helm of the Host spawned a real nonlegendary Haste token copy of Faerie Saboteur AND Unnatural Growth buffed creatures!
+    expect(
+      state.zones.battlefield.some(
+        (id) =>
+          id !== faerieId &&
+          state.cards[id]?.isToken &&
+          state.cards[id]?.card.name === 'Faerie Saboteur' &&
+          !state.cards[id]?.card.typeLine.toLowerCase().includes('legendary') &&
+          getEffectiveKeywords(state, id).some((k) => k.toLowerCase() === 'haste')
+      )
+    ).toBe(true);
     expect((getEffectivePowerToughness(state, faerieId)?.power ?? 0)).toBeGreaterThan(1);
 
-    // Faerie Saboteur equipped with Faerie Combat Sword hits Bob -> BOTH tribal & equipped combat damage triggers draw 2 cards!
+    // Faerie Saboteur equipped with Faerie Combat Sword hits Bob -> original Faerie Saboteur + Helm's copy of Faerie Saboteur + Faerie Combat Sword draw 3 cards!
     state = advanceToStep(state, 'declare_attackers', 'p1');
     const handBeforeHit = state.zones.hands.p1.length;
     state = mustApply(state, {
@@ -2089,7 +2098,7 @@ describe('8. Trigger Doublers (Isshin, Teysa, Veyran, Delney, Roaming Throne) & 
       attackers: [{ attackerId: faerieId, defendingPlayerId: 'p2' }],
     });
     state = advanceToStep(state, 'end_of_combat', 'p1');
-    expect(state.zones.hands.p1.length).toBe(handBeforeHit + 2);
+    expect(state.zones.hands.p1.length).toBe(handBeforeHit + 3);
 
     // 4b. counters_put (Fathom Mage Proxy): putting a +1/+1 counter via spell triggers draw!
     const counterSpell = makeCard({

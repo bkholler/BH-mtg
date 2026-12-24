@@ -66,6 +66,16 @@ function staticEff(
   return { id, timing: 'static', actions, description, tier: 'scripted' };
 }
 
+function manualStaticEff(id: string, description: string): CompiledCardEffect {
+  return {
+    id,
+    timing: 'static',
+    actions: [{ type: 'manual_fallback', oracleText: description }],
+    description,
+    tier: 'manual',
+  };
+}
+
 interface FetchlandSpec {
   canonicalName: string;
   idSlug: string;
@@ -169,11 +179,9 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
         [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }],
         '{T}: Add one mana of any color.'
       ),
-      trigEff(
+      manualStaticEff(
         'city_of_brass_tapped_damage',
-        undefined,
-        [{ type: 'lose_life', amount: 1, target: 'self' }],
-        'Whenever City of Brass becomes tapped, it deals 1 damage to you.'
+        'Whenever City of Brass becomes tapped (non-mana tap; tapping for mana deals 1 damage automatically via mana.ts), it deals 1 damage to you.'
       ),
     ],
   },
@@ -335,8 +343,8 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     canonicalName: 'Mana Vault',
     build: () => [
       manaEff('mana_vault_mana', [{ type: 'add_mana', colors: ['C'], amount: 3 }], '{T}: Add {C}{C}{C}.'),
-      staticEff('mana_vault_doesnt_untap', [sh('static_engine:doesnt_untap')], "Mana Vault doesn't untap during your untap step."),
-      trigEff('mana_vault_upkeep_untap', 'upkeep', [sh('generic_utility_resolve')], 'At the beginning of your upkeep, you may pay {4}. If you do, untap Mana Vault.'),
+      manualStaticEff('mana_vault_doesnt_untap', "Mana Vault doesn't untap during your untap step."),
+      trigEff('mana_vault_upkeep_untap', 'upkeep', [sh('optional_do:pay_{4}->v4:untap:self')], 'At the beginning of your upkeep, you may pay {4}. If you do, untap Mana Vault.'),
     ],
   },
   {
@@ -550,7 +558,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     canonicalName: "Mirari's Wake",
     build: () => [
       staticEff('miraris_wake_anthem', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 1, scope: 'own_creatures' }], 'Creatures you control get +1/+1.'),
-      staticEff('miraris_wake_mana_double', [sh('static_engine:land_mana_bonus')], 'Whenever you tap a land for mana, add one mana of any type that land produced.'),
+      manualStaticEff('miraris_wake_mana_double', 'Whenever you tap a land for mana, add one mana of any type that land produced.'),
     ],
   },
   {
@@ -559,10 +567,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
       trigEff(
         'smugglers_share_end_step',
         'end_step',
-        [
-          { type: 'draw', amount: 1, target: 'self' },
-          { type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' },
-        ],
+        [sh('commander_effect:smugglers_share')],
         'At the beginning of each end step, draw a card for each opponent who drew two or more cards this turn, then create a Treasure token for each opponent who had two or more lands enter under their control this turn.'
       ),
     ],
@@ -715,7 +720,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     build: () => [
       spellEff(
         'assassins_trophy_resolve',
-        [sh('destroy_bonus:permanent:basic_untapped')],
+        [sh('destroy_bonus:opp_permanent:basic_untapped')],
         'Destroy target permanent an opponent controls. Its controller may search their library for a basic land card, put it onto the battlefield, then shuffle.'
       ),
     ],
@@ -910,8 +915,8 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     build: () => [
       trigEff(
         'sylvan_library_draw_step',
-        'upkeep',
-        [sh('scry_then_draw:3:1')],
+        'draw_step',
+        [sh('sylvan_library_draw')],
         'At the beginning of your draw step, you may draw two additional cards. If you do, choose two cards in your hand drawn this turn. For each of those cards, pay 4 life or put the card on top of your library.'
       ),
     ],
@@ -948,10 +953,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     build: () => [
       spellEff(
         'sign_in_blood_resolve',
-        [
-          { type: 'draw', amount: 2, target: 'target_player' },
-          { type: 'lose_life', amount: 2, target: 'target_player' },
-        ],
+        [sh('sign_in_blood')],
         'Target player draws two cards and loses 2 life.'
       ),
     ],
@@ -978,7 +980,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     build: () => [
       spellEff(
         'fact_or_fiction_resolve',
-        [sh('look_top:5:2:any:graveyard')],
+        [sh('look_top:5:2:graveyard:any')],
         'Reveal the top five cards of your library. An opponent separates those cards into two piles. Put one pile into your hand and the other into your graveyard.'
       ),
     ],
@@ -1042,8 +1044,8 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     build: () => [
       trigEff(
         'guardian_project_trigger',
-        'cast_spell',
-        [{ type: 'draw', amount: 1, target: 'self' }],
+        'etb',
+        [sh('commander_effect:guardian_project_etb')],
         "Whenever a nontoken creature you control enters, if it doesn't have the same name as another creature you control or a creature card in your graveyard, draw a card."
       ),
     ],
@@ -1208,7 +1210,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   {
     canonicalName: 'Purphoros, God of the Forge',
     build: () => [
-      staticEff('purphoros_devotion_static', [sh('static_engine:devotion_god')], "As long as your devotion to red is less than five, Purphoros isn't a creature."),
+      manualStaticEff('purphoros_devotion_static', "As long as your devotion to red is less than five, Purphoros isn't a creature."),
       trigEff('purphoros_etb_burn_trigger', 'etb', [{ type: 'deal_damage', amount: 2, target: 'each_opponent' }], 'Whenever another creature you control enters, Purphoros deals 2 damage to each opponent.'),
       actEff('purphoros_pump_activated', { mana: '{2}{R}' }, [{ type: 'pump_until_eot', power: 1, toughness: 0, target: 'all_own_creatures' }], '{2}{R}: Creatures you control get +1/+0 until end of turn.'),
     ],
@@ -1307,13 +1309,13 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   {
     canonicalName: 'Ghostly Prison',
     build: () => [
-      staticEff('ghostly_prison_static', [sh('static_engine:attack_tax')], "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you."),
+      manualStaticEff('ghostly_prison_static', "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you."),
     ],
   },
   {
     canonicalName: 'Propaganda',
     build: () => [
-      staticEff('propaganda_static', [sh('static_engine:attack_tax')], "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you."),
+      manualStaticEff('propaganda_static', "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you."),
     ],
   },
 
@@ -1334,7 +1336,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   {
     canonicalName: 'Edgar Markov',
     build: () => [
-      staticEff('edgar_markov_eminence', [sh('static_engine:eminence_vampires')], 'Eminence — Whenever you cast another Vampire spell, if Edgar Markov is in the command zone or on the battlefield, create a 1/1 black Vampire creature token.'),
+      manualStaticEff('edgar_markov_eminence', 'Eminence — Whenever you cast another Vampire spell, if Edgar Markov is in the command zone or on the battlefield, create a 1/1 black Vampire creature token.'),
       trigEff('edgar_markov_attacks', 'attacks', [sh('commander_effect:edgar_counters')], 'Whenever Edgar Markov attacks, put a +1/+1 counter on each Vampire you control.'),
     ],
   },
@@ -1343,7 +1345,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     build: () => [
       trigEff('korvold_etb_sac', 'etb', [sh('commander_effect:korvold_sac')], 'When Korvold, Fae-Cursed King enters, sacrifice another permanent.'),
       trigEff('korvold_attacks_sac', 'attacks', [sh('commander_effect:korvold_sac')], 'Whenever Korvold, Fae-Cursed King attacks, sacrifice another permanent.'),
-      staticEff('korvold_sac_payoff', [sh('static_engine:korvold_sac_payoff')], 'Whenever you sacrifice a permanent, put a +1/+1 counter on Korvold and draw a card.'),
+      trigEff('korvold_sac_payoff', 'sacrifice', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }, { type: 'draw', amount: 1, target: 'self' }], 'Whenever you sacrifice a permanent, put a +1/+1 counter on Korvold and draw a card.'),
     ],
   },
   {
@@ -1362,7 +1364,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   {
     canonicalName: "Yuriko, the Tiger's Shadow",
     build: () => [
-      staticEff('yuriko_commander_ninjutsu', [sh('static_engine:commander_ninjutsu')], 'Commander ninjutsu {U}{B}.'),
+      manualStaticEff('yuriko_commander_ninjutsu', 'Commander ninjutsu {U}{B}.'),
       trigEff('yuriko_ninja_combat_damage', 'deals_combat_damage_to_player', [sh('commander_effect:yuriko_flip')], "Whenever a Ninja you control deals combat damage to a player, reveal the top card of your library and put that card into your hand. Each opponent loses life equal to that card's mana value."),
     ],
   },
@@ -1382,20 +1384,20 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   {
     canonicalName: 'Muldrotha, the Gravetide',
     build: () => [
-      staticEff('muldrotha_graveyard_cast', [sh('static_engine:muldrotha_gy')], 'During each of your turns, you may play a land and cast a permanent spell of each permanent type from your graveyard.'),
+      manualStaticEff('muldrotha_graveyard_cast', 'During each of your turns, you may play a land and cast a permanent spell of each permanent type from your graveyard.'),
     ],
   },
   {
     canonicalName: 'Kinnan, Bonder Prodigy',
     build: () => [
-      staticEff('kinnan_nonland_mana_trigger', [sh('static_engine:kinnan_mana')], 'Whenever you tap a nonland permanent for mana, add one mana of any type that permanent produced.'),
+      manualStaticEff('kinnan_nonland_mana_trigger', 'Whenever you tap a nonland permanent for mana, add one mana of any type that permanent produced.'),
       actEff('kinnan_flip_nonhuman', { mana: '{5}{G}{U}' }, [sh('commander_effect:kinnan_flip')], '{5}{G}{U}: Look at the top five cards of your library. You may put a non-Human creature card from among them onto the battlefield.'),
     ],
   },
   {
     canonicalName: 'Miirym, Sentinel Wyrm',
     build: () => [
-      staticEff('miirym_dragon_copy_trigger', [sh('static_engine:miirym_copy')], "Whenever another nontoken Dragon you control enters, create a token that's a copy of it, except the token isn't legendary."),
+      trigEff('miirym_dragon_copy_trigger', 'etb', [sh('v4:token_copy:target_creature:nonlegendary')], "Whenever another nontoken Dragon you control enters, create a token that's a copy of it, except the token isn't legendary."),
     ],
   },
   {
@@ -1416,22 +1418,22 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   {
     canonicalName: 'Nekusar, the Mindrazer',
     build: () => [
-      trigEff('nekusar_draw_step_extra', 'upkeep', [{ type: 'draw', amount: 1, target: 'each_player' }], "At the beginning of each player's draw step, that player draws an additional card."),
-      trigEff('nekusar_opponent_draw_damage', 'draw_card', [{ type: 'deal_damage', amount: 1, target: 'each_opponent' }], 'Whenever an opponent draws a card, Nekusar, the Mindrazer deals 1 damage to that player.'),
+      trigEff('nekusar_draw_step_extra', 'draw_step', [sh('v4:draw:active_player:1')], "At the beginning of each player's draw step, that player draws an additional card."),
+      trigEff('nekusar_opponent_draw_damage', 'draw_card', [sh('v4:damage:that_player:1')], 'Whenever an opponent draws a card, Nekusar, the Mindrazer deals 1 damage to that player.'),
     ],
   },
   {
     canonicalName: 'Wilhelt, the Rotcleaver',
     build: () => [
-      trigEff('wilhelt_zombie_dies', 'dies', [{ type: 'create_token', count: 1, name: 'Zombie', power: 2, toughness: 2, colors: ['B'], typeLine: 'Token Creature — Zombie' }], "Whenever another Zombie you control dies, if it didn't have decayed, create a 2/2 black Zombie creature token with decayed."),
-      trigEff('wilhelt_end_step_sac_draw', 'end_step', [sh('sac_creature_draw:1')], 'At the beginning of your end step, you may sacrifice a Zombie. If you do, draw a card.'),
+      trigEff('wilhelt_zombie_dies', 'dies', [{ type: 'create_token', count: 1, name: 'Zombie', power: 2, toughness: 2, colors: ['B'], typeLine: 'Token Creature — Zombie', keywords: ['Decayed'] }], "Whenever another Zombie you control dies, if it didn't have decayed, create a 2/2 black Zombie creature token with decayed."),
+      trigEff('wilhelt_end_step_sac_draw', 'end_step', [sh('sac_zombie_draw:1')], 'At the beginning of your end step, you may sacrifice a Zombie. If you do, draw a card.'),
     ],
   },
   {
     canonicalName: 'Prosper, Tome-Bound',
     build: () => [
       trigEff('prosper_mystic_arcanum', 'end_step', [sh('impulse_draw:1')], 'Mystic Arcanum — At the beginning of your end step, exile the top card of your library. Until the end of your next turn, you may play that card.'),
-      staticEff('prosper_pact_boon', [sh('static_engine:prosper_treasure')], 'Pact Boon — Whenever you play a card from exile, create a Treasure token.'),
+      manualStaticEff('prosper_pact_boon', 'Pact Boon — Whenever you play a card from exile, create a Treasure token.'),
     ],
   },
   {
@@ -1447,7 +1449,14 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
 ];
 
 function normalizeStapleKey(name: string): string {
-  return name.trim().replace(/[’‘]/g, "'").toLowerCase();
+  const s = name.trim().replace(/[’‘]/g, "'").toLowerCase();
+  if (s.includes(' // ')) {
+    const parts = s.split(' // ');
+    if (parts.length === 2 && parts[0].trim() === parts[1].trim()) {
+      return parts[0].trim();
+    }
+  }
+  return s;
 }
 
 const EXTRA_SCRIPTED_STAPLE_MAP: Readonly<Record<string, EffectFactory>> = Object.freeze(

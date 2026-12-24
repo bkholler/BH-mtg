@@ -41,6 +41,16 @@ const VALID_TRIGGERS = new Set([
   'landfall',
   'draw_card',
   'gain_life',
+  'beginning_of_combat',
+  'draw_step',
+  'sacrifice',
+  'discard',
+  'becomes_target',
+  'tap_for_mana',
+  'counters_put',
+  'lose_life',
+  'precombat_main',
+  'postcombat_main',
 ]);
 
 const VALID_ACTION_TYPES = new Set([
@@ -338,8 +348,8 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       const city = lookupByName('City of Brass');
       expect(city).toHaveLength(2);
       expect(city[0].timing).toBe('mana_ability');
-      expect(city[1].timing).toBe('triggered');
-      expect(city[1].actions[0]).toEqual({ type: 'lose_life', amount: 1, target: 'self' });
+      expect(city[1].timing).toBe('static');
+      expect(city[1].tier).toBe('manual');
 
       // Vault of the Archangel grants Deathtouch + Lifelink to own creatures until EOT
       const bear = makeCard({
@@ -970,7 +980,9 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       const offZoneEff = effects.find((e) => e.timing === 'static');
       expect(offZoneEff, `Expected static off-battlefield reference on "${name}"`).toBeDefined();
       expect(offZoneEff!.activationCost).toBeUndefined();
-      expect(offZoneEff!.tier).toBe('scripted');
+      // Commander Ninjutsu is honestly marked manual until zone-cast hand/command-zone activation is implemented;
+      // Channel & Cycling handlers remain scripted.
+      expect(offZoneEff!.tier).toBe(name === "Yuriko, the Tiger's Shadow" ? 'manual' : 'scripted');
     }
 
     // No activated ability in the entire registry may carry an unenforced discard cost
