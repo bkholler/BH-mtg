@@ -552,22 +552,33 @@ function selectExtendedActCostResources(
             if (reservedSac.has(inst.instanceId)) return false;
             if (c.other && inst.instanceId === perm.instanceId) return false;
             return cardMatchesExtFilter(state, inst, c.filter, true);
-          })
-          // Prefer sacrificing tokens first, then lowest-CMC / lowest-power non-commander non-source, then source, then commander DEAD LAST!
-          .sort((a, b) => {
-            const rank = (x: CardInstance) =>
-              x.isCommander ? 4 : x.instanceId === perm.instanceId ? 3 : x.isToken ? 0 : 1;
-            const rDiff = rank(a) - rank(b);
-            if (rDiff !== 0) return rDiff;
-            const cmcDiff = (a.card.cmc ?? 0) - (b.card.cmc ?? 0);
-            if (cmcDiff !== 0) return cmcDiff;
-            const pA = isActiveCreature(a, state.turnNumber) ? (getEffectivePowerToughness(state, a.instanceId)?.power ?? 0) : 0;
-            const pB = isActiveCreature(b, state.turnNumber) ? (getEffectivePowerToughness(state, b.instanceId)?.power ?? 0) : 0;
-            return pA - pB;
           });
         if (candidates.length < c.count) {
           return { ...empty, error: `Requires sacrificing ${c.count} ${c.filter.replace(/_/g, ' ')}(s).` };
         }
+        // Precompute power ONCE with hoisted layerMap so sorting 1,000+ sacrifice candidates stays O(N log N)!
+        const sacLayerMap = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+        const sacPowerById = new Map<string, number>();
+        for (const inst of candidates) {
+          sacPowerById.set(
+            inst.instanceId,
+            isActiveCreature(inst, state.turnNumber)
+              ? (getEffectivePowerToughness(state, inst.instanceId, sacLayerMap)?.power ?? 0)
+              : 0
+          );
+        }
+        // Prefer sacrificing tokens first, then lowest-CMC / lowest-power non-commander non-source, then source, then commander DEAD LAST!
+        candidates.sort((a, b) => {
+          const rank = (x: CardInstance) =>
+            x.isCommander ? 4 : x.instanceId === perm.instanceId ? 3 : x.isToken ? 0 : 1;
+          const rDiff = rank(a) - rank(b);
+          if (rDiff !== 0) return rDiff;
+          const cmcDiff = (a.card.cmc ?? 0) - (b.card.cmc ?? 0);
+          if (cmcDiff !== 0) return cmcDiff;
+          return (sacPowerById.get(a.instanceId) ?? 0) - (sacPowerById.get(b.instanceId) ?? 0);
+        });
         for (let i = 0; i < c.count; i++) {
           reservedSac.add(candidates[i].instanceId);
           empty.sacIds.push(candidates[i].instanceId);
@@ -899,7 +910,7 @@ function findStationSacrificeCandidates(
 }
 
 /** Extract an Overload alternate mana cost string if `card` has Overload (CR 702.96). */
-function getOverloadCostString(card: CardData): string | null {
+export function getOverloadCostString(card: CardData): string | null {
   const parsed = parseAlternateCosts(card.oracleText ?? '').overload?.cost;
   if (parsed) return parsed;
   const lowName = card.name.trim().toLowerCase();

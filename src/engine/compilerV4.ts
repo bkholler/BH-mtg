@@ -561,6 +561,16 @@ function normalizeV4Condition(raw: string): string | null {
   if (/\byou\s+have\s+(?:10|13|15|20|5)\s+or\s+less\s+life\b/.test(c)) return 'life_lte_20';
   if (/\byou\s+have\s+no\s+cards\s+in\s+hand\b/.test(c) || c === 'hellbent') return 'hand_empty';
   if (/\byou\s+have\s+seven\s+or\s+more\s+cards\s+in\s+hand\b/.test(c)) return 'hand_gte_7';
+  const creaTokGteMatch = c.match(/\byou\s+control\s+(two|three|four|five|six|seven|eight|nine|ten|\d+)\s+or\s+more\s+creature\s+tokens\b/);
+  if (creaTokGteMatch) {
+    const n = parseFixedAmount(creaTokGteMatch[1]) ?? 3;
+    return `creature_tokens_gte_${n}`;
+  }
+  const tokGteMatch = c.match(/\byou\s+control\s+(two|three|four|five|six|seven|eight|nine|ten|\d+)\s+or\s+more\s+tokens\b/);
+  if (tokGteMatch) {
+    const n = parseFixedAmount(tokGteMatch[1]) ?? 3;
+    return `tokens_gte_${n}`;
+  }
   if (/\byou\s+control\s+(?:three|four|five|\d+)\s+or\s+more\s+creatures\b/.test(c)) return 'creatures_gte_3';
   if (/\byou\s+control\s+(?:seven|eight|six|\d+)\s+or\s+more\s+lands\b/.test(c)) return 'lands_gte_7';
   if (/\byou\s+control\s+(?:four|five)\s+or\s+more\s+lands\b/.test(c)) return 'lands_gte_4';

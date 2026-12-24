@@ -760,6 +760,7 @@ function collectLayer4Effects(
             // CR 205.3d & 305.7: Replace land subtypes ONLY; preserve non-land subtypes (e.g. Elf Druid from Ashaya)
             w.subtypes = w.subtypes.filter((sub) => !ALL_LAND_SUBTYPES.has(sub));
             addUnique(w.subtypes, 'Mountain');
+            w.canonicalTypeLine = null;
             // CR 305.7: Setting a land's subtype to a basic land type removes rules text abilities
             w.abilitiesRemoved = true;
             w.keywords.clear();
@@ -802,6 +803,7 @@ function collectLayer4Effects(
             if (!w || w.phasedOut || !isWorkingLand(w) || isWorkingBasicLand(w)) continue;
             w.subtypes = w.subtypes.filter((sub) => !ALL_LAND_SUBTYPES.has(sub));
             addUnique(w.subtypes, 'Island');
+            w.canonicalTypeLine = null;
             w.abilitiesRemoved = true;
             w.keywords.clear();
             w.producedMana = ['U'];
@@ -831,7 +833,8 @@ function collectLayer4Effects(
         description: 'Each land is a Swamp in addition to its other land types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
-        canCauseDependency: true,
+        // Pure additive basic land subtype granter: never removes abilities, never changes cardTypes or basic status.
+        canCauseDependency: false,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -842,6 +845,7 @@ function collectLayer4Effects(
             const w = wMap.get(id);
             if (!w || w.phasedOut || !isWorkingLand(w)) continue;
             addUnique(w.subtypes, 'Swamp');
+            w.canonicalTypeLine = null;
             addUnique(w.producedMana, 'B');
             addUnique(w.layerGrantedMana, 'B');
             w.producedManaDirty = true;
@@ -870,7 +874,8 @@ function collectLayer4Effects(
         description: 'Each land is a Forest in addition to its other land types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
-        canCauseDependency: true,
+        // Pure additive basic land subtype granter: never removes abilities, never changes cardTypes or basic status.
+        canCauseDependency: false,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -881,6 +886,7 @@ function collectLayer4Effects(
             const w = wMap.get(id);
             if (!w || w.phasedOut || !isWorkingLand(w)) continue;
             addUnique(w.subtypes, 'Forest');
+            w.canonicalTypeLine = null;
             addUnique(w.producedMana, 'G');
             addUnique(w.layerGrantedMana, 'G');
             w.producedManaDirty = true;
@@ -909,7 +915,8 @@ function collectLayer4Effects(
         description: 'Lands you control are every basic land type in addition to their other types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
-        canCauseDependency: true,
+        // Pure additive basic land subtype granter: never removes abilities, never changes cardTypes or basic status.
+        canCauseDependency: false,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -936,6 +943,7 @@ function collectLayer4Effects(
               addUnique(w.producedMana, BASIC_SUBTYPE_TO_MANA[basicSub]);
               addUnique(w.layerGrantedMana, BASIC_SUBTYPE_TO_MANA[basicSub]);
             }
+            w.canonicalTypeLine = null;
             w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
@@ -988,6 +996,7 @@ function collectLayer4Effects(
             }
             addUnique(w.cardTypes, 'Land');
             addUnique(w.subtypes, 'Forest');
+            w.canonicalTypeLine = null;
             addUnique(w.producedMana, 'G');
             addUnique(w.layerGrantedMana, 'G');
             w.producedManaDirty = true;
@@ -1027,6 +1036,7 @@ function collectLayer4Effects(
             const w = wMap.get(id);
             if (!w || w.phasedOut) continue;
             addUnique(w.cardTypes, 'Artifact');
+            w.canonicalTypeLine = null;
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -1063,6 +1073,7 @@ function collectLayer4Effects(
             const w = wMap.get(id);
             if (!w || w.phasedOut) continue;
             addUnique(w.cardTypes, 'Enchantment');
+            w.canonicalTypeLine = null;
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -1103,6 +1114,7 @@ function collectLayer4Effects(
           if (!w || w.phasedOut) return;
           w.cardTypes = ['Land'];
           w.subtypes = isSong ? ['Forest'] : [];
+          w.canonicalTypeLine = null;
           w.colors = [];
           w.abilitiesRemoved = true;
           w.layer4StrippedCreature = true;
@@ -2947,6 +2959,7 @@ export function evaluateContinuousEffects(
     }
 
     const cardTypes = base.cardTypes.length === 0 ? [] : base.cardTypes.slice();
+    let canonicalTypeLine: string | null = base.canonicalTypeLine;
     // CR 702.122: Crewed Vehicles & base-P/T-animated permanents are Creatures prior to Layer 4 overrides (e.g. Song of the Dryads).
     if (
       instance.zone === 'battlefield' &&
@@ -2957,6 +2970,7 @@ export function evaluateContinuousEffects(
             instance.notes.includes(`__crewed_turn:${state.turnNumber}`))))
     ) {
       cardTypes.push('Creature');
+      canonicalTypeLine = null;
     }
 
     working.set(instanceId, {
@@ -2968,7 +2982,7 @@ export function evaluateContinuousEffects(
       supertypes: base.supertypes.length === 0 ? [] : base.supertypes.slice(),
       cardTypes,
       subtypes: base.subtypes.length === 0 ? [] : base.subtypes.slice(),
-      canonicalTypeLine: base.canonicalTypeLine,
+      canonicalTypeLine,
       colors: base.colors.length === 0 ? [] : base.colors.slice(),
       producedMana: base.producedMana.length === 0 ? [] : base.producedMana.slice(),
       layerGrantedMana: [],
@@ -3023,7 +3037,6 @@ export function evaluateContinuousEffects(
 
   // Layer 4: Type-changing effects (CR 613.8 dependency + CR 613.7 timestamp)
   const layer4Effects = collectLayer4Effects(state, working);
-  const hadLayer4Effects = layer4Effects.length > 0;
   resolveLayerEffectsWithDependencies(layer4Effects, working);
 
   // CR 702.122: Crewed Vehicles, Manual Base P/T Overrides, and per-instance granted subtypes (e.g. Excava Spirit reanimation) in Layer 4
@@ -3151,7 +3164,7 @@ export function evaluateContinuousEffects(
       instanceId,
       activeName: w.activeName,
       typeLine:
-        !hadLayer4Effects && w.canonicalTypeLine !== null
+        w.canonicalTypeLine !== null
           ? w.canonicalTypeLine
           : buildTypeLine(w.isTokenPrefix, w.supertypes, w.cardTypes, w.subtypes),
       supertypes: w.supertypes,

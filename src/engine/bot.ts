@@ -61,6 +61,7 @@ import {
   getLegalModalModeIndices,
   getLegalTargetsForCardSpell,
   getLegalTargetsForKind,
+  getOverloadCostString,
 } from './reducer';
 import { applyLifeChangeReplacements, getActiveCombatFogSource, isPhasedOut } from './replacements';
 import { canTargetPermanent, hasInternalTag } from './sba';
@@ -1042,30 +1043,166 @@ function chooseTargetForBotSpell(
     return hasSensibleMode ? [] : null;
   }
 
-  // Vandalblast: require at least 1 public opposing artifact (zero face-down peeking!)
-  if (card.card.name.trim().toLowerCase() === 'vandalblast') {
-    const oppArtifacts = state.zones.battlefield
-      .map((id) => state.cards[id])
-      .filter(
-        (c): c is CardInstance =>
-          Boolean(
-            c &&
-              !isPhasedOut(c) &&
-              c.controllerId !== botId &&
-              isPublicArtifact(c, boardLayerMap) &&
-              !hasKeyword(getEffectiveKeywords(state, c.instanceId, boardLayerMap), 'indestructible')
-          )
-      );
-    if (oppArtifacts.length === 0) return null;
-    if (oppArtifacts.length >= 2 && computeAutoTapPlan(state, botId, parseManaCost('{4}{R}'), 0, 0, boardLayerMap) !== null) {
-      return [];
-    }
-    const targetable = oppArtifacts.find((c) => canTargetPermanent(state, c.instanceId, botId, boardLayerMap));
-    return targetable ? [{ type: 'card', instanceId: targetable.instanceId }] : null;
-  }
-
   const compiled = compileCard(card.card);
   const reqKind = getRequiredTargetKindForCard(card.card, compiled.effects);
+
+  // Generic CR 702.96 Overload spell handling (Cyclonic Rift, Vandalblast, Mizzium Mortars, Mizzix's Mastery,
+  // Rise and Shine, and any other Overload spell whose reducer path treats `targets: []` as an Overload cast!):
+  // Cast Overloaded (`[]`) ONLY when Overload mana is payable AND beneficial (2+ targets); otherwise fall back
+  // to single-target mode with a verified legal target (or `null` if neither mode is payable/useful).
+  const overloadCostStr = getOverloadCostString(card.card);
+  if (overloadCostStr && !reqKind) {
+    const canPayOverload = (): boolean => {
+      const { cost: ovCost, additionalGeneric: ovAdd } = computeEffectiveSpellCost(
+        state,
+        bot,
+        card,
+        boardLayerMap,
+        { overload: true }
+      );
+      return computeAutoTapPlan(state, botId, ovCost, ovAdd, 0, boardLayerMap) !== null;
+    };
+
+    const nameLower = card.card.name.trim().toLowerCase();
+    const oracleLower = (card.card.oracleText ?? '').toLowerCase();
+
+    if (nameLower === 'vandalblast') {
+      const oppArtifacts = state.zones.battlefield
+        .map((id) => state.cards[id])
+        .filter(
+          (c): c is CardInstance =>
+            Boolean(
+              c &&
+                !isPhasedOut(c) &&
+                c.controllerId !== botId &&
+                isPublicArtifact(c, boardLayerMap) &&
+                !hasKeyword(getEffectiveKeywords(state, c.instanceId, boardLayerMap), 'indestructible')
+            )
+        );
+      if (oppArtifacts.length === 0) return null;
+      if (oppArtifacts.length >= 2 && canPayOverload()) {
+        return [];
+      }
+      const targetable = oppArtifacts.find((c) => canTargetPermanent(state, c.instanceId, botId, boardLayerMap));
+      return targetable ? [{ type: 'card', instanceId: targetable.instanceId }] : null;
+    }
+
+    if (nameLower === 'cyclonic rift') {
+      const oppNonlands = state.zones.battlefield
+        .map((id) => state.cards[id])
+        .filter(
+          (c): c is CardInstance =>
+            Boolean(c && !isPhasedOut(c) && c.controllerId !== botId && !isPublicLand(c, boardLayerMap))
+        );
+      if (oppNonlands.length === 0) return null;
+      if (oppNonlands.length >= 2 && canPayOverload()) {
+        return [];
+      }
+      const targetable = oppNonlands
+        .filter((c) => canTargetPermanent(state, c.instanceId, botId, boardLayerMap))
+        .sort((a, b) => {
+          const aScore =
+            (a.isCommander ? 30 : 0) +
+            (isPublicBattlefieldCreature(a, state.turnNumber, boardLayerMap)
+              ? scoreCreatureThreat(state, a.instanceId, boardLayerMap)
+              : getPublicCmc(a) * 2);
+          const bScore =
+            (b.isCommander ? 30 : 0) +
+            (isPublicBattlefieldCreature(b, state.turnNumber, boardLayerMap)
+              ? scoreCreatureThreat(state, b.instanceId, boardLayerMap)
+              : getPublicCmc(b) * 2);
+          return bScore - aScore;
+        });
+      return targetable.length > 0 ? [{ type: 'card', instanceId: targetable[0].instanceId }] : null;
+    }
+
+    if (nameLower === 'mizzium mortars') {
+      const oppCreatures = state.zones.battlefield
+        .map((id) => state.cards[id])
+        .filter(
+          (c): c is CardInstance =>
+            Boolean(
+              c &&
+                !isPhasedOut(c) &&
+                c.controllerId !== botId &&
+                isPublicBattlefieldCreature(c, state.turnNumber, boardLayerMap) &&
+                !hasKeyword(getEffectiveKeywords(state, c.instanceId, boardLayerMap), 'indestructible')
+            )
+        );
+      if (oppCreatures.length === 0) return null;
+      if (oppCreatures.length >= 2 && canPayOverload()) {
+        return [];
+      }
+      const targetable = oppCreatures
+        .filter((c) => canTargetPermanent(state, c.instanceId, botId, boardLayerMap))
+        .sort((a, b) => {
+          const aKill = (getEffectivePowerToughness(state, a.instanceId, boardLayerMap)?.remainingToughness ?? 99) <= 4 ? 1 : 0;
+          const bKill = (getEffectivePowerToughness(state, b.instanceId, boardLayerMap)?.remainingToughness ?? 99) <= 4 ? 1 : 0;
+          if (aKill !== bKill) return bKill - aKill;
+          return scoreCreatureThreat(state, b.instanceId, boardLayerMap) - scoreCreatureThreat(state, a.instanceId, boardLayerMap);
+        });
+      return targetable.length > 0 ? [{ type: 'card', instanceId: targetable[0].instanceId }] : null;
+    }
+
+    if (nameLower === "mizzix's mastery") {
+      const gyInstSorc = (state.zones.graveyards[botId] ?? [])
+        .map((id) => state.cards[id])
+        .filter((c): c is CardInstance => Boolean(c && (isInstant(c.card) || isSorcery(c.card))));
+      if (gyInstSorc.length === 0) return null;
+      if (gyInstSorc.length >= 2 && canPayOverload()) {
+        return [];
+      }
+      const best = [...gyInstSorc].sort((a, b) => (b.card.cmc ?? 0) - (a.card.cmc ?? 0))[0];
+      return best ? [{ type: 'card', instanceId: best.instanceId }] : null;
+    }
+
+    if (nameLower === 'rise and shine') {
+      const ownNoncreaArts = state.zones.battlefield
+        .map((id) => state.cards[id])
+        .filter(
+          (c): c is CardInstance =>
+            Boolean(
+              c &&
+                !isPhasedOut(c) &&
+                c.controllerId === botId &&
+                isPublicArtifact(c, boardLayerMap) &&
+                !isPublicBattlefieldCreature(c, state.turnNumber, boardLayerMap)
+            )
+        );
+      if (ownNoncreaArts.length === 0) return null;
+      if (ownNoncreaArts.length >= 2 && canPayOverload()) {
+        return [];
+      }
+      const targetable = ownNoncreaArts.find((c) => canTargetPermanent(state, c.instanceId, botId, boardLayerMap));
+      return targetable ? [{ type: 'card', instanceId: targetable.instanceId }] : null;
+    }
+
+    // Fallback for any other `!reqKind` Overload spell (e.g. March of Progress, Scale Up, Teleportal, Corporeal Projection):
+    // NEVER return `[]` unless Overload mana is genuinely payable!
+    const targetsOpp = /\byou\s+don't\s+control\b|\ban\s+opponent\s+controls\b/.test(oracleLower);
+    const targetsArtifactCreature = /\btarget\s+artifact\s+creature\b/.test(oracleLower);
+    const targetsCreature = /\btarget\s+(?:[^.,;]*\s+)?creature\b/.test(oracleLower);
+    const targetsArtifact = /\btarget\s+(?:[^.,;]*\s+)?artifact\b/.test(oracleLower);
+    const matchingPerms = state.zones.battlefield
+      .map((id) => state.cards[id])
+      .filter((c): c is CardInstance => {
+        if (!c || isPhasedOut(c)) return false;
+        if (targetsOpp ? c.controllerId === botId : c.controllerId !== botId) return false;
+        if (targetsArtifactCreature) {
+          return isPublicArtifact(c, boardLayerMap) && isPublicBattlefieldCreature(c, state.turnNumber, boardLayerMap);
+        }
+        if (targetsCreature) return isPublicBattlefieldCreature(c, state.turnNumber, boardLayerMap);
+        if (targetsArtifact) return isPublicArtifact(c, boardLayerMap);
+        return !isPublicLand(c, boardLayerMap);
+      });
+    if (matchingPerms.length === 0) return null;
+    if (matchingPerms.length >= 2 && canPayOverload()) {
+      return [];
+    }
+    const singleTarget = matchingPerms.find((c) => canTargetPermanent(state, c.instanceId, botId, boardLayerMap));
+    return singleTarget ? [{ type: 'card', instanceId: singleTarget.instanceId }] : null;
+  }
+
   if (!reqKind) return [];
 
   // Single source of truth: draw STRICTLY from `getLegalTargetsForCardSpell` (includes exact Aura host checks)
@@ -2519,7 +2656,7 @@ function tryCompetitiveOpponentTurnInteraction(
           if (cost.xCount > 0) continue;
           const compiledDef = compileCard(inst.card);
           const defReq = getRequiredTargetKindForCard(inst.card, compiledDef.effects);
-          if (!defReq) {
+          if (!defReq && !getOverloadCostString(inst.card)) {
             return {
               type: 'CAST_SPELL',
               playerId: bot.id,
@@ -2604,7 +2741,46 @@ function tryCompetitiveOpponentTurnInteraction(
 
       const compiled = compileCard(inst.card);
       const reqKind = getRequiredTargetKindForCard(inst.card, compiled.effects);
-      if (!reqKind) continue;
+      if (!reqKind) {
+        if (getOverloadCostString(inst.card)) {
+          const ovTargets = chooseTargetForBotSpell(state, bot.id, inst, 'competitive', boardLayerMap);
+          if (ovTargets !== null) {
+            if (ovTargets.length === 0) {
+              return {
+                type: 'CAST_SPELL',
+                playerId: bot.id,
+                instanceId: spellId,
+                xValue,
+              };
+            }
+            const tRef = ovTargets[0];
+            if (tRef?.type === 'card') {
+              const c = state.cards[tRef.instanceId];
+              if (c && c.controllerId !== bot.id) {
+                const isCreat = isPublicBattlefieldCreature(c, state.turnNumber, boardLayerMap);
+                const isHighValueNonCreature =
+                  !c.faceDown && !isCreat && (isDrawEngineCard(c.card) || isPlaneswalker(c.card));
+                const threat = isCreat ? scoreCreatureThreat(state, c.instanceId, boardLayerMap) : 0;
+                const worthRemoving =
+                  c.isCommander ||
+                  threat >= 10 ||
+                  (c.controllerId === archenemyId && threat >= 7) ||
+                  isHighValueNonCreature;
+                if (worthRemoving) {
+                  return {
+                    type: 'CAST_SPELL',
+                    playerId: bot.id,
+                    instanceId: spellId,
+                    targets: [tRef],
+                    xValue,
+                  };
+                }
+              }
+            }
+          }
+        }
+        continue;
+      }
       const legalTargets = getLegalTargetsForCardSpell(state, bot.id, inst, reqKind, boardLayerMap);
       const bestTarget = legalTargets
         .filter((r): r is { type: 'card'; instanceId: string } => r.type === 'card')
@@ -4246,13 +4422,16 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
               if (isInstant(inst.card)) {
                 const targetInst =
                   targets[0]?.type === 'card' ? state.cards[targets[0].instanceId] : undefined;
+                const isOverloadedWipe = targets.length === 0 && Boolean(getOverloadCostString(inst.card));
                 const urgentTarget =
+                  isOverloadedWipe ||
                   Boolean(targetInst?.isCommander) ||
                   oppMaxThreat >= 12 ||
                   (targetInst && scoreCreatureThreat(state, targetInst.instanceId, boardLayerMap) >= 10);
-                priority = urgentTarget ? 72 : -1;
+                priority = urgentTarget ? (isOverloadedWipe ? 94 : 72) : -1;
               } else {
-                priority = targets.length > 0 || oppCount > 0 ? 76 : -1;
+                priority =
+                  targets.length > 0 || oppCount > 0 || Boolean(getOverloadCostString(inst.card)) ? 76 : -1;
               }
             } else if (isAura(inst.card)) {
               priority = 62;
@@ -4272,7 +4451,8 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
               if (isWipe && oppCount <= ownCount) {
                 return { id, priority: -1, targets: null, xValue: undefined };
               }
-              priority = targets.length > 0 || oppCount > 0 ? 50 : -1;
+              priority =
+                targets.length > 0 || oppCount > 0 || Boolean(getOverloadCostString(inst.card)) ? 50 : -1;
             }
           }
 

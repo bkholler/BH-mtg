@@ -276,6 +276,13 @@ export function effectBelongsToActiveFace(
   if (!isDfc) return true;
 
   const activeIdx: 0 | 1 = (instance.activeFaceIndex ?? 0) === 1 ? 1 : 0;
+
+  // 0. Authoritative compiler-tagged face index (O(1))
+  const taggedFace = (eff as CompiledCardEffect & { faceIndex?: 0 | 1 }).faceIndex;
+  if (taggedFace === 0 || taggedFace === 1) {
+    return activeIdx === taggedFace;
+  }
+
   const desc = (eff.description ?? '').trim();
   const descLower = desc.toLowerCase();
 
@@ -367,12 +374,17 @@ export function effectBelongsToActiveFace(
     const f1ShortUnique = f1Short.length >= 4 && !f0Full.includes(f1Short);
     const f0ShortUnique = f0Short.length >= 4 && !f1Full.includes(f0Short);
 
+    // Strip "transform ... into <BackName>" / "transformed as <BackName>" target phrases so front-face transform
+    // triggers naming the destination back face (e.g. Nissa, Vastwood Seer -> Nissa, Sage Animist; Fable -> Reflection
+    // of Kiki-Jiki) are NEVER misattributed to Face 1!
+    const descForFaceOwner = descLower.replace(/\b(?:transform|convert)(?:s|ed|ing)?\b[^.;]*\b(?:into|as)\s+[^.;]+/g, '');
+
     const mentionsBack =
-      (f1FullUnique && descLower.includes(f1Full)) ||
-      (f1ShortUnique && new RegExp(`\\b${f1Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descLower));
+      (f1FullUnique && descForFaceOwner.includes(f1Full)) ||
+      (f1ShortUnique && new RegExp(`\\b${f1Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descForFaceOwner));
     const mentionsFront =
-      (f0FullUnique && descLower.includes(f0Full)) ||
-      (f0ShortUnique && new RegExp(`\\b${f0Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descLower));
+      (f0FullUnique && descForFaceOwner.includes(f0Full)) ||
+      (f0ShortUnique && new RegExp(`\\b${f0Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descForFaceOwner));
 
     if (mentionsBack && !mentionsFront) return activeIdx === 1;
     if (mentionsFront && !mentionsBack) return activeIdx === 0;
@@ -787,6 +799,83 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
     }
   }
   return false;
+}
+
+const PURE_LAND_SUBTYPE_LAYER_NAMES = new Set([
+  'urborg, tomb of yawgmoth',
+  'yavimaya, cradle of growth',
+  'dryad of the ilysian grove',
+]);
+
+/**
+ * Variant of `hasActiveLayerEffects` tailored for State-Based Actions (CR 704):
+ * Pure additive land-subtype granters (Urborg, Yavimaya, Dryad) only matter to SBAs if an Aura
+ * is on the battlefield (e.g. Enchant Forest / Enchant Swamp host legality); otherwise they never
+ * affect creature toughness, damage, indestructible, deathtouch, planeswalker loyalty, or abilities!
+ */
+export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
+  const bf = state.zones.battlefield;
+  const cards = state.cards;
+  let hasPureLandSubtypeSource = false;
+  let hasNonSbaAttachedAnthem = false;
+  let hasAnyAura = false;
+  for (let i = 0; i < bf.length; i++) {
+    const perm = cards[bf[i]];
+    if (!perm) continue;
+    if (isAura(perm.card)) hasAnyAura = true;
+    if (
+      perm.faceDown ||
+      perm.basePowerOverride !== undefined ||
+      perm.baseToughnessOverride !== undefined ||
+      (perm.removedKeywords && perm.removedKeywords.length > 0) ||
+      (perm.counters['__switch_pt'] ?? 0) > 0 ||
+      Boolean(
+        perm.notes &&
+          (perm.notes.includes('__switch_pt') ||
+            perm.notes.includes('__granted_subtypes:') ||
+            perm.notes.includes('abilities_removed') ||
+            perm.notes.includes('dress_down') ||
+            perm.notes.includes('elk'))
+      )
+    ) {
+      return true;
+    }
+    const flags = getCardStaticFlags(perm.card);
+    if (flags.isGlobalLayerName && PURE_LAND_SUBTYPE_LAYER_NAMES.has(perm.card.name.trim().toLowerCase())) {
+      hasPureLandSubtypeSource = true;
+      if (flags.hasUnattachedStaticAnthem || flags.hasStarStat) return true;
+      continue;
+    }
+    const hasAttachedAnthem = flags.hasAttachedStaticAnthem && Boolean(perm.attachedTo);
+    const hasSbaAttachedAnthem =
+      hasAttachedAnthem &&
+      flags.staticAnthems.some(
+        (a) =>
+          a.scope === 'equipped_or_enchanted' &&
+          (a.powerMod !== 0 ||
+            a.toughnessMod !== 0 ||
+            Boolean(
+              a.keywords?.some((k) => {
+                const kl = k.toLowerCase();
+                return kl === 'indestructible' || kl === 'deathtouch' || kl.startsWith('protection');
+              })
+            ))
+      );
+    if (hasAttachedAnthem && !hasSbaAttachedAnthem) {
+      hasNonSbaAttachedAnthem = true;
+    }
+    if (
+      flags.isGlobalLayerName ||
+      flags.hasLayerOraclePattern ||
+      flags.hasUnattachedStaticAnthem ||
+      flags.hasStarStat ||
+      hasSbaAttachedAnthem ||
+      (flags.isAttachmentPtSwitcher && Boolean(perm.attachedTo))
+    ) {
+      return true;
+    }
+  }
+  return (hasPureLandSubtypeSource || hasNonSbaAttachedAnthem) && hasAnyAura;
 }
 
 const ABILITY_REMOVAL_SOURCE_NAMES = new Set([
@@ -1682,7 +1771,9 @@ export function createFallbackCardData(entry: DeckCardEntry): CardData {
   };
 }
 
-/** Create a token CardInstance on the battlefield. */
+const tokenCardDataCache = new Map<string, CardData>();
+
+/** Create a token CardInstance on the battlefield (interns immutable token CardData templates for WeakMap cache reuse). */
 export function createTokenCardInstance(params: {
   instanceId: string;
   controllerId: string;
@@ -1697,28 +1788,36 @@ export function createTokenCardInstance(params: {
 }): CardInstance {
   const typeLine = params.typeLine ?? 'Token Creature';
   const isCreatureToken = typeLine.toLowerCase().includes('creature');
-  const card: CardData = {
-    id: `token-${params.instanceId}`,
-    oracleId: `token-${params.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-    name: params.name,
-    manaCost: '',
-    cmc: 0,
-    typeLine,
-    oracleText:
-      params.name.toLowerCase() === 'treasure'
+  const kwList = params.keywords ?? [];
+  const cacheKey = `${params.name}|${typeLine}|${isCreatureToken ? `${params.power}/${params.toughness}` : 'nc'}|${params.colors.join(',')}|${kwList.join(',')}`;
+  let card = tokenCardDataCache.get(cacheKey);
+  if (!card) {
+    const slug = params.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const isTreasure = params.name.toLowerCase() === 'treasure';
+    card = {
+      id: `token-${slug}`,
+      oracleId: `token-${slug}`,
+      name: params.name,
+      manaCost: '',
+      cmc: 0,
+      typeLine,
+      oracleText: isTreasure
         ? '{T}, Sacrifice this artifact: Add one mana of any color.'
-        : (params.keywords ?? []).join(', '),
-    colors: [...params.colors],
-    colorIdentity: [...params.colors],
-    keywords: [...(params.keywords ?? [])],
-    power: isCreatureToken ? String(params.power) : undefined,
-    toughness: isCreatureToken ? String(params.toughness) : undefined,
-    legalities: { commander: 'legal' },
-    set: 'tok',
-    collectorNumber: '0',
-    layout: 'token',
-    producedMana: params.name.toLowerCase() === 'treasure' ? ['W', 'U', 'B', 'R', 'G'] : undefined,
-  };
+        : kwList.join(', '),
+      colors: [...params.colors],
+      colorIdentity: [...params.colors],
+      keywords: [...kwList],
+      power: isCreatureToken ? String(params.power) : undefined,
+      toughness: isCreatureToken ? String(params.toughness) : undefined,
+      legalities: { commander: 'legal' },
+      set: 'tok',
+      collectorNumber: '0',
+      layout: 'token',
+      producedMana: isTreasure ? ['W', 'U', 'B', 'R', 'G'] : undefined,
+    };
+    if (tokenCardDataCache.size > 4096) tokenCardDataCache.clear();
+    tokenCardDataCache.set(cacheKey, card);
+  }
 
   return {
     instanceId: params.instanceId,
@@ -1738,7 +1837,6 @@ export function createTokenCardInstance(params: {
     isToken: true,
     automationTier: 'compiled',
     grantedKeywords: [],
-    tempGrantedKeywords: [],
     enteredBattlefieldTurn: params.turnNumber,
   };
 }

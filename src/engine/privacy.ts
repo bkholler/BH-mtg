@@ -1,5 +1,13 @@
 import type { CardData, CardInstance, GameState, PeekSession, PlayerPrivateView } from '@/types';
-import { effectBelongsToActiveFace, hasActiveLayerEffects } from './cardUtils';
+import {
+  boardMayHaveAbilityRemoval,
+  effectBelongsToActiveFace,
+  getActiveFaceName,
+  getActiveFaceOracleText,
+  hasActiveLayerEffects,
+  isActiveCreature,
+  isActiveLand,
+} from './cardUtils';
 import { compileCard } from './compiler';
 import { evaluateContinuousEffects } from './layers';
 import { isPhasedOut } from './replacements';
@@ -57,10 +65,41 @@ const OWN_TOP_LIB_LOOK_NAMES = new Set<string>([
   'augur of autumn',
   'elsha of the infinite',
   'radha, heart of keld',
-  'case of the locked hothouse',
   'galea, kindler of hope',
   'the reality chip',
 ]);
+
+/**
+ * Normalize an active-face Oracle line for static reveal detection:
+ * strips parenthetical reminder text and optional ability-word prefixes (e.g. "Radar Sense — ")
+ * while preserving condition/trigger prefixes ("Whenever ", "Solved — ", "As long as ", "{T}:")
+ * so non-static abilities NEVER falsely match as unconditional static reveals!
+ */
+function normalizeStaticAbilityLine(rawLine: string): string {
+  const noReminder = rawLine.replace(/\([^)]*\)/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!noReminder) return '';
+  // Do NOT strip "solved —" / "metalcraft —" / "delirium —" / "threshold —" conditional gates!
+  const awMatch = noReminder.match(/^([a-z0-9'\s-]{2,28})\s+—\s+(.+)$/);
+  if (awMatch) {
+    const prefix = awMatch[1].trim();
+    if (
+      prefix === 'solved' ||
+      prefix === 'to solve' ||
+      prefix === 'metalcraft' ||
+      prefix === 'delirium' ||
+      prefix === 'threshold' ||
+      prefix === 'ferocious' ||
+      prefix === 'formidable' ||
+      prefix === 'coven' ||
+      prefix === 'descend' ||
+      prefix === 'max speed'
+    ) {
+      return noReminder;
+    }
+    return awMatch[2].trim();
+  }
+  return noReminder;
+}
 
 function makeRedactedInstance(
   instanceId: string,
@@ -103,6 +142,59 @@ export interface StaticRevealExposure {
   privateLibraryByPlayer: Map<string, Set<string>>;
 }
 
+const cardMayRevealCache = new WeakMap<CardData, { name: string; oracleText: string | undefined; cardFaces: CardData['cardFaces']; mayReveal: boolean }>();
+
+function cardMayRevealStatically(card: CardData): boolean {
+  const cached = cardMayRevealCache.get(card);
+  if (
+    cached &&
+    cached.name === card.name &&
+    cached.oracleText === card.oracleText &&
+    cached.cardFaces === card.cardFaces
+  ) {
+    return cached.mayReveal;
+  }
+  let mayReveal = false;
+  const checkText = (name: string, oracle: string | undefined): boolean => {
+    const lowName = name.toLowerCase();
+    if (
+      OPPONENTS_REVEAL_HAND_NAMES.has(lowName) ||
+      ALL_PLAYERS_REVEAL_HAND_NAMES.has(lowName) ||
+      OWN_TOP_LIB_REVEALED_NAMES.has(lowName) ||
+      ALL_TOP_LIB_REVEALED_NAMES.has(lowName) ||
+      OWN_TOP_LIB_LOOK_NAMES.has(lowName) ||
+      lowName === 'case of the locked hothouse'
+    ) {
+      return true;
+    }
+    if (!oracle) return false;
+    const low = oracle.toLowerCase();
+    return (
+      low.includes('hands revealed') ||
+      low.includes('hand revealed') ||
+      low.includes('top card of') ||
+      low.includes('library')
+    );
+  };
+  if (checkText(card.name, card.oracleText)) {
+    mayReveal = true;
+  } else if (card.cardFaces && card.cardFaces.length > 0) {
+    for (const face of card.cardFaces) {
+      if (checkText(face.name ?? '', face.oracleText)) {
+        mayReveal = true;
+        break;
+      }
+    }
+  }
+  cardMayRevealCache.set(card, {
+    name: card.name,
+    oracleText: card.oracleText,
+    cardFaces: card.cardFaces,
+    mayReveal,
+  });
+  return mayReveal;
+}
+
 /**
  * Inspect active battlefield permanents (honoring phased-out, face-down, and Layer 6 ability removal)
  * to determine which hand/top-of-library cards are currently exposed by static abilities such as
@@ -114,7 +206,9 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
   const privateLibraryByPlayer = new Map<string, Set<string>>();
 
   let layerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
+  const mayRemoveAbilities = boardMayHaveAbilityRemoval(state);
   const hasAbilitiesRemoved = (permId: string): boolean => {
+    if (!mayRemoveAbilities) return false;
     if (layerMap === undefined) {
       layerMap = hasActiveLayerEffects(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
@@ -123,12 +217,25 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
     return Boolean(layerMap?.[permId]?.abilitiesRemoved);
   };
 
+  const addPrivateTopFor = (playerId: string) => {
+    const topId = state.zones.libraries[playerId]?.[0];
+    if (!topId) return;
+    let set = privateLibraryByPlayer.get(playerId);
+    if (!set) {
+      set = new Set<string>();
+      privateLibraryByPlayer.set(playerId, set);
+    }
+    set.add(topId);
+  };
+
   for (const bfId of state.zones.battlefield) {
     const perm = state.cards[bfId];
     if (!perm || perm.faceDown || isPhasedOut(perm)) continue;
+    if (!cardMayRevealStatically(perm.card)) continue;
 
-    const pName = perm.card.name.toLowerCase();
-    const oracle = (perm.card.oracleText ?? '').toLowerCase();
+    const pName = getActiveFaceName(perm).toLowerCase();
+    const activeOracleRaw = getActiveFaceOracleText(perm);
+    const oracle = activeOracleRaw.toLowerCase();
 
     const maybeRevealsHands =
       OPPONENTS_REVEAL_HAND_NAMES.has(pName) ||
@@ -139,17 +246,28 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
       OWN_TOP_LIB_REVEALED_NAMES.has(pName) ||
       ALL_TOP_LIB_REVEALED_NAMES.has(pName) ||
       OWN_TOP_LIB_LOOK_NAMES.has(pName) ||
+      pName === 'case of the locked hothouse' ||
       oracle.includes('top card of') ||
       oracle.includes('library');
 
     if (!maybeRevealsHands && !maybeRevealsTop) continue;
     if (hasAbilitiesRemoved(bfId)) continue;
 
+    // Split active-face Oracle into static ability lines so triggered ("Whenever Gwenom attacks, until end of turn,
+    // you may look at the top card..."), activated ("{T}: ..."), unattached equipment ("Equipped creature has ..."),
+    // and unsolved Case ("Solved — ...") lines NEVER leak hidden cards when inactive!
+    const staticLines = activeOracleRaw
+      .split(/\r?\n/)
+      .map(normalizeStaticAbilityLine)
+      .filter((line) => line.length > 0 && !line.startsWith('when ') && !line.startsWith('whenever ') && !line.startsWith('at the beginning of ') && !line.includes(':'));
+
     // 1. All players play with hands revealed (Revelation, Zur's Weirding)
     if (
       ALL_PLAYERS_REVEAL_HAND_NAMES.has(pName) ||
-      /(?:each\s+player|all\s+players|players)\s+plays?\s+with\s+(?:their|his\s+or\s+her)\s+hands?\s+revealed/.test(
-        oracle
+      staticLines.some((line) =>
+        /^(?:each\s+player|all\s+players|players)\s+plays?\s+with\s+(?:their|his\s+or\s+her)\s+hands?\s+revealed\.?$/.test(
+          line
+        )
       )
     ) {
       for (const p of state.players) {
@@ -160,7 +278,9 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
     } else if (
       // 2. Opponents play with hands revealed (Telepathy, Seer's Vision)
       OPPONENTS_REVEAL_HAND_NAMES.has(pName) ||
-      /opponents\s+play\s+with\s+their\s+hands?\s+revealed/.test(oracle)
+      staticLines.some((line) =>
+        /^(?:your\s+)?opponents\s+play\s+with\s+their\s+hands?\s+revealed\.?$/.test(line)
+      )
     ) {
       for (const p of state.players) {
         if (p.id === perm.controllerId) continue;
@@ -170,11 +290,13 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
       }
     }
 
-    // 3. All players play with the top card of their libraries revealed (Lantern of Insight)
+    // 3. All players play with the top card of their libraries revealed (Lantern of Insight, Field of Dreams)
     if (
       ALL_TOP_LIB_REVEALED_NAMES.has(pName) ||
-      /(?:each\s+player|players)\s+plays?\s+with\s+the\s+top\s+card\s+of\s+(?:their|each\s+player's|his\s+or\s+her)\s+librar(?:y|ies)\s+revealed/.test(
-        oracle
+      staticLines.some((line) =>
+        /^(?:each\s+player|players)\s+plays?\s+with\s+the\s+top\s+card\s+of\s+(?:their|each\s+player's|his\s+or\s+her)\s+librar(?:y|ies)\s+revealed\.?$/.test(
+          line
+        )
       )
     ) {
       for (const p of state.players) {
@@ -184,14 +306,50 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
     } else if (
       // 4. Controller plays with the top card of their library revealed (Courser of Kruphix, Future Sight, Oracle of Mul Daya)
       OWN_TOP_LIB_REVEALED_NAMES.has(pName) ||
-      /play\s+with\s+the\s+top\s+card\s+of\s+your\s+library\s+revealed/.test(oracle)
+      staticLines.some((line) =>
+        /^play\s+with\s+the\s+top\s+card\s+of\s+your\s+library\s+revealed\.?$/.test(line)
+      )
     ) {
       const topId = state.zones.libraries[perm.controllerId]?.[0];
       if (topId) publicTopLibraryCardIds.add(topId);
     } else if (
-      // 5. Controller may look at top card of their library any time (private to controller only!)
+      // 5a. Case of the Locked Hothouse: ONLY active once solved (controller controls 7+ lands)
+      pName === 'case of the locked hothouse'
+    ) {
+      let ownLands = 0;
+      for (const bid of state.zones.battlefield) {
+        const b = state.cards[bid];
+        if (b && !isPhasedOut(b) && b.controllerId === perm.controllerId && isActiveLand(b)) {
+          ownLands += 1;
+        }
+      }
+      if (ownLands >= 7 || (perm.counters['solved'] ?? 0) > 0) {
+        addPrivateTopFor(perm.controllerId);
+      }
+    } else if (
+      // 5b. Attached Equipment/Aura granting "Equipped/Enchanted creature has 'You may look at the top card...'" (Glowcap Lantern)
+      staticLines.some((line) =>
+        /^(?:equipped|enchanted)\s+creature\s+has\s+["“]you\s+may\s+look\s+at\s+the\s+top\s+card\s+of\s+your\s+library\s+any\s+time["”]/.test(
+          line
+        )
+      )
+    ) {
+      const host = perm.attachedTo ? state.cards[perm.attachedTo] : undefined;
+      if (
+        host &&
+        host.zone === 'battlefield' &&
+        !isPhasedOut(host) &&
+        isActiveCreature(host, state.turnNumber) &&
+        !hasAbilitiesRemoved(host.instanceId)
+      ) {
+        addPrivateTopFor(host.controllerId);
+      }
+    } else if (
+      // 5c. Controller may unconditionally look at top card of their library any time (private to controller only!)
       OWN_TOP_LIB_LOOK_NAMES.has(pName) ||
-      /you\s+may\s+look\s+at\s+the\s+top\s+card\s+of\s+your\s+library\s+any\s+time/.test(oracle) ||
+      staticLines.some((line) =>
+        /^you\s+may\s+look\s+at\s+the\s+top\s+card\s+of\s+your\s+library\s+any\s+time\.?$/.test(line)
+      ) ||
       (() => {
         const compiled = compileCard(perm.card);
         return compiled.effects.some(
@@ -206,15 +364,7 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
         );
       })()
     ) {
-      const topId = state.zones.libraries[perm.controllerId]?.[0];
-      if (topId) {
-        let set = privateLibraryByPlayer.get(perm.controllerId);
-        if (!set) {
-          set = new Set<string>();
-          privateLibraryByPlayer.set(perm.controllerId, set);
-        }
-        set.add(topId);
-      }
+      addPrivateTopFor(perm.controllerId);
     }
   }
 

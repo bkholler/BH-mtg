@@ -16,6 +16,7 @@ import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasActiveLayerEffects,
+  hasActiveSbaRelevantLayerEffects,
   hasKeyword,
   isActiveCreature,
   isActiveLand,
@@ -31,7 +32,7 @@ import {
   isPlaneswalker,
   parseStatNumber,
 } from './cardUtils';
-import { evaluateContinuousEffects } from './layers';
+import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import {
   applyCounterReplacements,
   applyTokenReplacements,
@@ -58,6 +59,10 @@ export interface MoveCardOptions {
   revealTo?: string[];
   /** Optional pre-captured CR 608.2h LKI snapshot (used for simultaneous SBA deaths so anthems/lords still apply). */
   precomputedLki?: CardLastKnownInfo;
+  /** Optional precomputed battlefield layer map to avoid O(N^2) re-evaluation during mass moves/elimination. */
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null;
+  /** Skip CR 608.2h LKI capture when leaving battlefield (e.g. CR 800.4a player elimination cleanup). */
+  skipLki?: boolean;
   events?: string[];
   onDied?: (instanceId: string, controllerId: string, previousActiveFaceIndex?: number) => void;
   onEnteredBattlefield?: (instanceId: string) => void;
@@ -113,14 +118,24 @@ const TAG_SEP = ' | ';
 
 export function getInternalTagValue(card: CardInstance, key: string): string | null {
   const notes = card.notes;
-  if (!notes) return null;
+  if (!notes || notes.indexOf(key) === -1) return null;
   const prefix = `__${key}:`;
-  if (!notes.includes(prefix)) return null;
-  for (const part of notes.split(TAG_SEP)) {
-    const trimmed = part.trim();
-    if (trimmed.startsWith(prefix)) {
-      return trimmed.slice(prefix.length);
+  let searchFrom = 0;
+  while (searchFrom < notes.length) {
+    const idx = notes.indexOf(prefix, searchFrom);
+    if (idx === -1) return null;
+    // Ensure match begins at start of string or right after separator/whitespace
+    const atBoundary =
+      idx === 0 ||
+      notes.slice(Math.max(0, idx - TAG_SEP.length), idx) === TAG_SEP ||
+      notes.charCodeAt(idx - 1) === 32 ||
+      notes.charCodeAt(idx - 1) === 124;
+    if (atBoundary) {
+      const start = idx + prefix.length;
+      const end = notes.indexOf(TAG_SEP, start);
+      return (end === -1 ? notes.slice(start) : notes.slice(start, end)).trim();
     }
+    searchFrom = idx + 1;
   }
   return null;
 }
@@ -257,8 +272,23 @@ export function recordTurnCreatureDied(state: GameState, controllerId: string): 
 }
 
 function getStablePlayerTagAnchor(state: GameState, playerId: string): CardInstance | null {
-  // Strictly zone-invariant & deterministic: NEVER consult `state.zones.command`
-  // (which drifts mid-turn when one Partner/Background commander is cast!).
+  // Strictly zone-invariant & deterministic: O(1) lookup via player.commanders (lexicographically
+  // smallest commander instanceId, identical to the full scan below without iterating 1,500+ tokens!).
+  const player = state.players.find((p) => p.id === playerId);
+  if (player && player.commanders.length > 0) {
+    let bestCmd: CardInstance | null = null;
+    let bestCmdId = '';
+    for (let i = 0; i < player.commanders.length; i++) {
+      const cid = player.commanders[i];
+      const c = state.cards[cid];
+      if (!c || c.isToken || c.ownerId !== playerId || !c.isCommander) continue;
+      if (!bestCmd || cid < bestCmdId) {
+        bestCmd = c;
+        bestCmdId = cid;
+      }
+    }
+    if (bestCmd) return bestCmd;
+  }
   let bestCmd: CardInstance | null = null;
   let bestCmdId = '';
   let bestFallback: CardInstance | null = null;
@@ -726,19 +756,18 @@ export function moveCardToZone(
   const previousControllerId = card.controllerId;
   const previousActiveFaceIndex = card.activeFaceIndex;
   // Snapshot Layer-4-aware creature status BEFORE clearing battlefield overrides / activeFaceIndex (CR 700.4)
+  let bfLayerMap: Record<string, ComputedCardCharacteristics> | null | undefined = options.precomputedLayerMap;
   let wasActiveCreatureOnBf = false;
   if (fromZone === 'battlefield' && !isPhasedOut(card)) {
-    if (state.settings.rulesMode !== 'full_manual' && hasActiveLayerEffects(state, instanceId)) {
-      const layerMap = evaluateContinuousEffects(state, {
+    if (bfLayerMap === undefined && state.settings.rulesMode !== 'full_manual' && hasActiveLayerEffects(state, instanceId)) {
+      bfLayerMap = evaluateContinuousEffects(state, {
         battlefieldOnly: true,
         includeInstanceIds: [instanceId],
       });
-      wasActiveCreatureOnBf = layerMap[instanceId]
-        ? layerMap[instanceId].isCreature
-        : isActiveCreature(card, state.turnNumber);
-    } else {
-      wasActiveCreatureOnBf = isActiveCreature(card, state.turnNumber);
     }
+    wasActiveCreatureOnBf = bfLayerMap?.[instanceId]
+      ? bfLayerMap[instanceId].isCreature
+      : isActiveCreature(card, state.turnNumber);
   }
 
   // CR 614.4 & 614.10a: Evaluate zone-change replacements BEFORE removing card from battlefield or
@@ -772,14 +801,14 @@ export function moveCardToZone(
   // CR 608.2h: Capture Last Known Information (LKI) BEFORE removing from battlefield so static anthems,
   // lords, and continuous Layer 4/7 effects on the battlefield STILL apply to the departing permanent!
   let lkiSnapshot: CardLastKnownInfo | null = null;
-  if (fromZone === 'battlefield' && replacedZone !== 'battlefield') {
+  if (fromZone === 'battlefield' && replacedZone !== 'battlefield' && !options.skipLki) {
     if (options.precomputedLki) {
       lkiSnapshot = options.precomputedLki;
     } else {
       const activeCrea = isActiveCreature(card, state.turnNumber);
       const activeLand = isActiveLand(card);
       const activeLeg = isActiveLegendary(card);
-      const lkiPt = activeCrea ? getEffectivePowerToughness(state, instanceId) : null;
+      const lkiPt = activeCrea ? getEffectivePowerToughness(state, instanceId, bfLayerMap) : null;
       const countersCopy: Record<string, number> = {};
       for (const [ck, cv] of Object.entries(card.counters)) {
         if (!ck.startsWith('__') && cv > 0) countersCopy[ck] = cv;
@@ -1334,30 +1363,101 @@ export function eliminatePlayer(
     }
   }
 
-  // CR 800.4a: Clean up battlefield permanents owned or controlled by eliminated player
-  const bfSnapshot = [...state.zones.battlefield];
-  for (const id of bfSnapshot) {
+  // CR 800.4a: Clean up battlefield permanents owned or controlled by eliminated player.
+  // Compute continuous layers ONCE and batch-remove eliminated player's tokens in O(N) so massive
+  // token boards (e.g. 1,000+ Scute Swarms) never degrade into O(N^2) layer/array sweeps!
+  const elimLayerMap =
+    state.settings.rulesMode !== 'full_manual' && hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
+
+  const removedOwnedTokenIds = new Set<string>();
+  const nonTokenToExileIds: string[] = [];
+  const stolenToReturnIds: string[] = [];
+
+  for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst) continue;
     if (inst.ownerId === player.id) {
-      moveCardToZone(state, id, 'exile', {
-        skipCommanderReplacement: false,
-        events,
-      });
+      if (inst.isToken) {
+        removedOwnedTokenIds.add(id);
+      } else {
+        nonTokenToExileIds.push(id);
+      }
     } else if (inst.controllerId === player.id) {
       if (hasInternalTag(inst, 'entered_under_non_owner')) {
-        // Permanents that entered directly under the eliminated player's control (e.g. Reanimate) are exiled!
-        moveCardToZone(state, id, 'exile', {
-          skipCommanderReplacement: false,
-          events,
-        });
+        nonTokenToExileIds.push(id);
       } else {
-        // Control-changing effects end -> returns to owner's control with summoning sickness & removed from combat!
-        inst.controllerId = inst.ownerId;
-        inst.summoningSick = isCreature(inst.card);
-        removePermanentFromCombat(state, id);
+        stolenToReturnIds.push(id);
       }
     }
+  }
+
+  // Fast O(N) batch cleanup for tokens owned by the eliminated player (CR 800.4a: leave game & cease to exist)
+  if (removedOwnedTokenIds.size > 0) {
+    state.zones.battlefield = state.zones.battlefield.filter((id) => !removedOwnedTokenIds.has(id));
+    if (state.combat.attackers.length > 0) {
+      state.combat.attackers = state.combat.attackers.filter((a) => !removedOwnedTokenIds.has(a.attackerId));
+    }
+    if (state.combat.blockers.length > 0) {
+      state.combat.blockers = state.combat.blockers.filter(
+        (b) => !removedOwnedTokenIds.has(b.blockerId) && !removedOwnedTokenIds.has(b.blockingAttackerId)
+      );
+    }
+    if (state.combat.attackers.length === 0) {
+      state.combat.active = false;
+    }
+    for (const bfId of state.zones.battlefield) {
+      const other = state.cards[bfId];
+      if (other && other.attachedTo && removedOwnedTokenIds.has(other.attachedTo)) {
+        other.attachedTo = undefined;
+      }
+    }
+    // Build stack/choice referenced-id set once so token pruning stays O(1) per token
+    const referencedIds = new Set<string>();
+    for (const item of state.stack) {
+      if (item.sourceInstanceId) referencedIds.add(item.sourceInstanceId);
+    }
+    if (state.pendingChoice?.sourceInstanceId) {
+      referencedIds.add(state.pendingChoice.sourceInstanceId);
+    }
+    for (const tokId of removedOwnedTokenIds) {
+      const tok = state.cards[tokId];
+      if (!tok) continue;
+      if (state.status === 'playing' && !isPhasedOut(tok)) {
+        const wasCrea = elimLayerMap?.[tokId]
+          ? elimLayerMap[tokId].isCreature
+          : isActiveCreature(tok, state.turnNumber);
+        if (wasCrea) {
+          recordTurnCreatureExiledFromBattlefield(state, tok.controllerId);
+        }
+      }
+      tok.zone = 'exile';
+      tok.tapped = false;
+      tok.attachedTo = undefined;
+      if (!referencedIds.has(tokId)) {
+        delete state.cards[tokId];
+      }
+    }
+  }
+
+  for (const id of nonTokenToExileIds) {
+    if (!state.cards[id]) continue;
+    moveCardToZone(state, id, 'exile', {
+      skipCommanderReplacement: false,
+      precomputedLayerMap: elimLayerMap,
+      skipLki: true,
+      events,
+    });
+  }
+
+  for (const id of stolenToReturnIds) {
+    const inst = state.cards[id];
+    if (!inst || inst.zone !== 'battlefield') continue;
+    // Control-changing effects end -> returns to owner's control with summoning sickness & removed from combat!
+    inst.controllerId = inst.ownerId;
+    inst.summoningSick = isCreature(inst.card);
+    removePermanentFromCombat(state, id);
   }
 }
 
@@ -1476,7 +1576,7 @@ export function runStateBasedActions(
     let sbaLayerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
     const getSbaLayerMap = () => {
       if (sbaLayerMap === undefined) {
-        sbaLayerMap = hasActiveLayerEffects(state)
+        sbaLayerMap = hasActiveSbaRelevantLayerEffects(state)
           ? evaluateContinuousEffects(state, { battlefieldOnly: true })
           : null;
       }
