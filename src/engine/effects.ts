@@ -63,6 +63,7 @@ import {
   appendLog,
   canTargetPermanent,
   getInternalTagValue,
+  getPlayerAnchorCard as getSbaPlayerAnchorCard,
   isLegalAuraHost,
   moveCardToZone,
   recordTurnLifeChange,
@@ -904,6 +905,9 @@ function matchesTriggerByKind(
     case 'landfall': {
       const entered = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!entered || !isLand(entered.card)) return false;
+      if ((excludeSelf || /\banother\s+land\b/.test(rawHdrLower)) && entered.instanceId === perm.instanceId) {
+        return false;
+      }
       if (kind === 'v4_opp_landfall') return entered.controllerId !== perm.controllerId;
       return kind === 'landfall' && entered.controllerId === perm.controllerId;
     }
@@ -1995,6 +1999,7 @@ function matchesScriptedTrigger(
     case 'landfall': {
       const entered = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!entered || !isLand(entered.card)) return false;
+      if (/\banother\s+land\b/.test(desc) && entered.instanceId === perm.instanceId) return false;
       if (/\bopponent/.test(desc)) return entered.controllerId !== perm.controllerId;
       return entered.controllerId === perm.controllerId;
     }
@@ -2834,6 +2839,22 @@ export function fireTriggers(
               .filter((a): a is Extract<CompiledEffectAction, { type: 'scripted_handler' }> => a.type === 'scripted_handler')
               .map((a) => a.scriptId.toLowerCase())
               .join(' ');
+            if (
+              condition === 'deals_combat_damage_to_player' &&
+              context.targetPlayerId &&
+              !inheritedTargets.some((t) => t.type === 'player') &&
+              (effScriptsLow.includes('tokens_opp') || /that\s+player\s+creates/.test(effDescLow))
+            ) {
+              inheritedTargets.push({ type: 'player', playerId: context.targetPlayerId });
+            } else if (
+              condition === 'etb' &&
+              context.sourceInstanceId &&
+              context.sourceInstanceId !== perm.instanceId &&
+              effScriptsLow.includes('v4:fight:entering') &&
+              !inheritedTargets.some((t) => t.type === 'card' && t.instanceId === context.sourceInstanceId)
+            ) {
+              inheritedTargets.unshift({ type: 'card', instanceId: context.sourceInstanceId });
+            }
             let triggerXValue =
               context.xValue ??
               (condition === 'deals_combat_damage_to_player' && context.damageAmount !== undefined
@@ -3059,6 +3080,40 @@ export function fireTriggers(
     }
   }
 
+  // Delayed turn-scoped ETB triggers (Thunder of Unity Chapters II/III: whenever a creature you control enters this turn, drain 1)
+  if (condition === 'etb' && context.sourceInstanceId) {
+    const entCard = state.cards[context.sourceInstanceId];
+    if (entCard && entCard.zone === 'battlefield' && isActiveCreature(entCard, state.turnNumber)) {
+      const anchor = getSbaPlayerAnchorCard(state, entCard.controllerId);
+      const tuCount = anchor
+        ? parseInt(getInternalTagValue(anchor, `thunder_unity_t${state.turnNumber}`) ?? '0', 10) || 0
+        : 0;
+      for (let tui = 0; tui < tuCount; tui++) {
+        if (state.stack.length > 40) break;
+        state.stack.push({
+          id: `stk_${state.actionSequence}_${state.stack.length + 1}_thunder_unity_${tui}`,
+          kind: 'triggered_ability',
+          sourceInstanceId: anchor?.instanceId ?? entCard.instanceId,
+          controllerId: entCard.controllerId,
+          cardName: 'Thunder of Unity',
+          abilityText: 'Each opponent loses 1 life and you gain 1 life.',
+          targets: [],
+          automationTier: 'compiled',
+          compiledEffects: [
+            {
+              id: 'thunder_unity_delayed_drain',
+              timing: 'triggered',
+              actions: [{ type: 'scripted_handler', scriptId: 'v4:life:ping_drain_each_opp:1' }],
+              description: 'Each opponent loses 1 life and you gain 1 life.',
+              tier: 'compiled',
+            },
+          ],
+          createdAtTurn: state.turnNumber,
+        });
+      }
+    }
+  }
+
   // Self-dies trigger for the permanent (including tokens!) that just died — strictly exclude non-self, faceDown, and Layer 6 abilitiesRemoved!
   if (condition === 'dies' && context.sourceInstanceId && !context.selfAbilitiesRemoved) {
     const deadCard = state.cards[context.sourceInstanceId];
@@ -3067,7 +3122,8 @@ export function fireTriggers(
       const controllerId = context.actorPlayerId ?? deadCard.ownerId;
       const lkiFace = deadCard.lastKnownInfo?.activeFaceIndex ?? (deadCard.activeFaceIndex ?? 0);
       const deadProbe: CardInstance = { ...deadCard, activeFaceIndex: lkiFace };
-      const deadIsCreature = isCreature(deadCard.card) || Boolean(deadCard.lastKnownInfo?.isCreature);
+      const deadIsCreature =
+        deadCard.lastKnownInfo !== undefined ? deadCard.lastKnownInfo.isCreature : isCreature(deadCard.card);
       for (const eff of compiled.effects) {
         if (eff.timing !== 'triggered') continue;
         if (!effectBelongsToActiveFace(deadProbe, eff, compiled.effects)) continue;
@@ -3077,6 +3133,17 @@ export function fireTriggers(
         const deadNameLower = deadCard.card.name.toLowerCase();
         const dLow = (eff.description ?? '').toLowerCase();
         const dHdr = extractTriggerHeaderPart(eff.description, deadCard.card.name).toLowerCase() || dLow;
+
+        // Enduring Glimmers / "if it was a creature" intervening-if check (CR 603.4)
+        if (
+          !deadIsCreature &&
+          (/if\s+it\s+was\s+a\s+creature/.test(dLow) ||
+            eff.actions.some(
+              (a) => a.type === 'scripted_handler' && a.scriptId === 'enduring_return_enchantment'
+            ))
+        ) {
+          continue;
+        }
 
         // Equipment/Aura "equipped/enchanted creature dies" MUST NEVER fire when the Equipment/Aura itself dies!
         if (
@@ -4628,8 +4695,27 @@ function executeAction(
           isCreature(c.card)
         );
         if (!target && !stackItem.targets.some((t) => t.type === 'card') && stackItem.kind === 'triggered_ability') {
+          const isNegativeCounter = act.counterType.startsWith('-');
           const self = state.cards[stackItem.sourceInstanceId];
-          if (
+          if (isNegativeCounter) {
+            // Negative counters (e.g. Skinrender -1/-1 counters): prefer opponent creature first, then other own, then self!
+            const bfCreas = state.zones.battlefield
+              .map((id) => state.cards[id])
+              .filter(
+                (c): c is CardInstance =>
+                  Boolean(
+                    c &&
+                      !isPhasedOut(c) &&
+                      isCreature(c.card) &&
+                      canTargetPermanent(state, c.instanceId, controllerId)
+                  )
+              );
+            target =
+              bfCreas.find((c) => c.controllerId !== controllerId) ??
+              bfCreas.find((c) => c.instanceId !== stackItem.sourceInstanceId) ??
+              bfCreas[0] ??
+              null;
+          } else if (
             self &&
             self.zone === 'battlefield' &&
             self.controllerId === controllerId &&
@@ -5149,9 +5235,17 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
         }
       }
 
+      const isGyReanimateAura =
+        isAura(cardInst.card) &&
+        (/enchant\s+creature\s+card\s+in\s+(?:a|any|your)\s+graveyard/i.test(oracleText) ||
+          cardInst.card.name.trim().toLowerCase() === 'animate dead' ||
+          cardInst.card.name.trim().toLowerCase() === 'dance of the dead' ||
+          cardInst.card.name.trim().toLowerCase() === 'necromancy');
+
       moveCardToZone(state, cardInst.instanceId, 'battlefield', {
         toOwnerId: item.controllerId,
         tapped: entersTapped,
+        xValue: item.xValue,
         events,
         onEnteredBattlefield: (enteredId) => {
           // CR 707.5: As-it-enters clone replacement for Glasspool Mimic / Mirror Image (non-destructive,
@@ -5244,7 +5338,12 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
           fireTriggers(
             state,
             'etb',
-            { sourceInstanceId: enteredId, actorPlayerId: item.controllerId, spellTargets: item.targets, xValue: item.xValue },
+            {
+              sourceInstanceId: enteredId,
+              actorPlayerId: item.controllerId,
+              spellTargets: isAura(cardInst.card) && !isGyReanimateAura ? undefined : item.targets,
+              xValue: item.xValue,
+            },
             events
           );
           if (isLand(cardInst.card)) {
@@ -5446,7 +5545,14 @@ export function getAuraRequiredTargetKind(card: CardData): RequiredTargetKind | 
   const enchantMatch = oracle.match(/^Enchant\s+([^\n.(]+)/im);
   if (enchantMatch) {
     const desc = enchantMatch[1].trim().toLowerCase();
-    if (/\b(?:player|opponent)\b/.test(desc)) return 'player';
+    if (
+      /\b(?:player|opponent)\b/.test(desc) &&
+      !/\b(?:creature|permanent|land|artifact|enchantment|planeswalker|battle|card|forest|island|plains|swamp|mountain)\b/.test(
+        desc
+      )
+    ) {
+      return 'player';
+    }
     if (/\bnonland\s+permanent\b/.test(desc)) return 'nonland_permanent';
     if (/\bcreature\b/.test(desc) && /\bland\b/.test(desc) && /\bplaneswalker\b/.test(desc)) {
       return 'creature_land_or_planeswalker';

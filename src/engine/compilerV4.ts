@@ -215,12 +215,16 @@ function parseFixedAmount(raw: string | undefined): number | null {
   return null;
 }
 
+const V4_COLOR_WORD_PATTERNS: ReadonlyArray<readonly [RegExp, ManaColor]> = Object.entries(COLOR_MAP)
+  .filter(([, code]) => code !== 'C')
+  .map(([word, code]) => [new RegExp(`\\b${word}\\b`, 'i'), code] as const);
+
 function parseColorsFromWords(text: string): ManaColor[] {
   const lower = text.toLowerCase();
   const colors: ManaColor[] = [];
-  for (const [word, code] of Object.entries(COLOR_MAP)) {
-    if (code === 'C') continue;
-    if (new RegExp(`\\b${word}\\b`, 'i').test(lower)) {
+  for (let i = 0; i < V4_COLOR_WORD_PATTERNS.length; i++) {
+    const [re, code] = V4_COLOR_WORD_PATTERNS[i];
+    if (re.test(lower)) {
       colors.push(code);
     }
   }
@@ -1480,6 +1484,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
 
   // 3. Modern Self-ETB / Transform / Leaves / Enters-or-attacks / Enters-untapped
   if (
+    (lower.includes('enter') || lower.includes('transform')) &&
     new RegExp(
       `^when(?:ever)?\\s+${selfPat}\\s+(?:enters(?:\\s+the\\s+battlefield)?(?:\\s+untapped|\\s+tapped)?|enters(?:\\s+the\\s+battlefield)?\\s+or\\s+(?:attacks|dies|leaves\\s+the\\s+battlefield|transforms\\s+into\\s+.+?|is\\s+put\\s+into\\s+a\\s+graveyard\\s+from\\s+the\\s+battlefield)|transforms\\s+into\\s+.+?)$`,
       'i'
@@ -1927,7 +1932,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
   }
 
   // 9. Modern Resource / Action / Event Triggers
-  if (new RegExp(`^whenever\\s+${selfPat}\\s+becomes\\s+(?:tapped|untapped)$`, 'i').test(working)) {
+  if (lower.includes('becomes ') && new RegExp(`^whenever\\s+${selfPat}\\s+becomes\\s+(?:tapped|untapped)$`, 'i').test(working)) {
     return { kind: /untapped/i.test(lower) ? 'v4_self_untapped' : 'v4_self_tapped', actorScope: 'self', conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^whenever\s+(?:(?:you|a\s+player)\s+taps?\s+(?:a|an|this)\s+(?:basic\s+|snow\s+)?(?:land|permanent|creature|artifact|swamp|island|plains|mountain|forest)|(?:enchanted|a|an|this)\s+(?:basic\s+|snow\s+)?(?:land|permanent|creature|artifact|plains|island|swamp|mountain|forest)\s+(?:you\s+control\s+)?is\s+tapped)\s+for\s+(?:mana|\{[WUBRGC]\})$/i.test(lower)) {
@@ -1983,7 +1988,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
   if (/^whenever\s+one\s+or\s+more\s+[+-]\d+\/[+-]\d+\s+counters\s+are\s+put\s+on\s+.+$/i.test(lower)) {
     return { kind: 'v4_counters_put', baseTrigger: 'counters_put', actorScope: 'any', conditionSlug, abilityWord, rawHeader: working };
   }
-  if (new RegExp(`^whenever\\s+(?:${selfPat}|a\\s+creature\\s+you\\s+control|a\\s+creature)\\s+becomes\\s+the\\s+target\\s+of\\s+a\\s+spell(?:\\s+or\\s+ability)?$`, 'i').test(working)) {
+  if (lower.includes('becomes the target') && new RegExp(`^whenever\\s+(?:${selfPat}|a\\s+creature\\s+you\\s+control|a\\s+creature)\\s+becomes\\s+the\\s+target\\s+of\\s+a\\s+spell(?:\\s+or\\s+ability)?$`, 'i').test(working)) {
     return { kind: 'v4_targeted', baseTrigger: 'becomes_target', actorScope: /you\s+control/i.test(lower) ? 'you' : /a\s+creature\s+becomes/i.test(lower) ? 'any' : 'self', conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^whenever\s+you\s+(?:exile\s+one\s+or\s+more\s+cards?|pay\s+\{e\}|get\s+one\s+or\s+more\s+\{e\})$/i.test(lower)) {
@@ -2801,11 +2806,13 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   }
 
   // Transform self / Exile & return transformed
+  const optSelfLower = optSelf.toLowerCase();
   if (
-    new RegExp(`^transform\\s+(?:${selfPat}|it)$`, 'i').test(optSelf) ||
-    new RegExp(`^exile\\s+(?:${selfPat}|it),\\s*then\\s+return\\s+(?:it|that\\s+card)\\s+to\\s+the\\s+battlefield(?:\\s+tapped)?(?:\\s+and)?\\s+transformed(?:\\s+under\\s+its\\s+owner's\\s+control)?$`, 'i').test(optSelf) ||
-    /^return\s+it\s+to\s+the\s+battlefield(?:\s+tapped)?(?:\s+and)?\s+transformed(?:\s+under\s+its\s+owner's\s+control)?$/i.test(optSelf) ||
-    /^exile\s+this\s+saga,\s*then\s+return\s+it\s+to\s+the\s+battlefield$/i.test(optSelf)
+    (optSelfLower.includes('transform') || optSelfLower.includes('this saga')) &&
+    (new RegExp(`^transform\\s+(?:${selfPat}|it)$`, 'i').test(optSelf) ||
+      new RegExp(`^exile\\s+(?:${selfPat}|it),\\s*then\\s+return\\s+(?:it|that\\s+card)\\s+to\\s+the\\s+battlefield(?:\\s+tapped)?(?:\\s+and)?\\s+transformed(?:\\s+under\\s+its\\s+owner's\\s+control)?$`, 'i').test(optSelf) ||
+      /^return\s+it\s+to\s+the\s+battlefield(?:\s+tapped)?(?:\s+and)?\s+transformed(?:\s+under\s+its\s+owner's\s+control)?$/i.test(optSelf) ||
+      /^exile\s+this\s+saga,\s*then\s+return\s+it\s+to\s+the\s+battlefield$/i.test(optSelf))
   ) {
     return [{ type: 'scripted_handler', scriptId: 'v4:transform_self' }];
   }
@@ -2830,7 +2837,9 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   }
 
   // Endure N / Earthbend N / Adapt N / Monstrosity N / Support N / Bolster N / Incubate N
-  const endureMatch = text.match(new RegExp(`^(?:${selfPat}|it)\\s+endures?\\s+(\\d+|x)(?:,\\s*where\\s+x\\s+is\\s+(.+))?$`, 'i'));
+  const endureMatch = optSelfLower.includes('endure')
+    ? text.match(new RegExp(`^(?:${selfPat}|it)\\s+endures?\\s+(\\d+|x)(?:,\\s*where\\s+x\\s+is\\s+(.+))?$`, 'i'))
+    : null;
   if (endureMatch) {
     const val = endureMatch[2] ? (normalizeV4Metric(endureMatch[2], card) ?? 'x') : endureMatch[1].toLowerCase();
     return [{ type: 'scripted_handler', scriptId: `v4:counters:self:+1/+1:${val}` }];
@@ -3101,7 +3110,8 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
     return [{ type: 'scripted_handler', scriptId: `v4:scry:put_top_${n}` }];
   }
   if (
-    new RegExp(`^shuffle\\s+(?:${selfPat}|it|your\\s+library|that\\s+card)\\s+into\\s+(?:its|your|their)\\s+owner(?:'s|s'?)\\s+library$`, 'i').test(optSelf) ||
+    (optSelfLower.includes('shuffle') &&
+      new RegExp(`^shuffle\\s+(?:${selfPat}|it|your\\s+library|that\\s+card)\\s+into\\s+(?:its|your|their)\\s+owner(?:'s|s'?)\\s+library$`, 'i').test(optSelf)) ||
     /^(?:that\s+player\s+shuffles|each\s+player\s+shuffles(?:\s+their\s+library)?|put\s+the\s+rest\s+on\s+the\s+bottom\s+of\s+your\s+library(?:\s+in\s+(?:a\s+random|any)\s+order)?|put\s+the\s+rest\s+into\s+your\s+graveyard|put\s+them\s+back\s+in\s+any\s+order)$/i.test(optSelf)
   ) {
     return [{ type: 'scripted_handler', scriptId: 'v4:noop:shuffle' }];
@@ -3301,9 +3311,11 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   // -------------------------------------------------------------------------
   // 8. Modern 2024+ Damage / Life / Draw / Edict / Target Player ("this enchantment deals...", "that player draws...", "Each opponent sacrifices a creature with greatest power")
   // -------------------------------------------------------------------------
-  const selfDmgV4 = text.match(
-    new RegExp(`^${selfPat}\\s+deals\\s+(\\d+|x)\\s+damage\\s+to\\s+(that\\s+player|its\\s+controller|defending\\s+player|each\\s+opponent|each\\s+player|any\\s+target|target\\s+creature|target\\s+opponent|target\\s+player|each\\s+creature\\s+your\\s+opponents\\s+control|each\\s+other\\s+creature|you)$`, 'i')
-  );
+  const selfDmgV4 = optSelfLower.includes('damage')
+    ? text.match(
+        new RegExp(`^${selfPat}\\s+deals\\s+(\\d+|x)\\s+damage\\s+to\\s+(that\\s+player|its\\s+controller|defending\\s+player|each\\s+opponent|each\\s+player|any\\s+target|target\\s+creature|target\\s+opponent|target\\s+player|each\\s+creature\\s+your\\s+opponents\\s+control|each\\s+other\\s+creature|you)$`, 'i')
+      )
+    : null;
   if (selfDmgV4) {
     const amt = selfDmgV4[1].toLowerCase();
     const rawTgt = selfDmgV4[2].toLowerCase();

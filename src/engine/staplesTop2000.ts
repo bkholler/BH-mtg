@@ -236,7 +236,7 @@ const ENDURING_GLIMMERS: ReadonlyArray<[string, TriggerCondition, CompiledEffect
   [
     'Enduring Tenacity',
     'gain_life',
-    [sh('v4:life:target_opponent:-1')],
+    [sh('dynamic:lose_life:target_opponent:that_many')],
     'Whenever you gain life, target opponent loses that much life.',
   ],
   [
@@ -2892,8 +2892,8 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Sheltered by Ghosts',
     () => [
-      trigEff('t2k_sheltered_ghosts_etb', 'etb', [sh('v4:exile:target_nonland')], 'When Sheltered by Ghosts enters, exile target opposing nonland permanent until it leaves.'),
-      staticEff('t2k_sheltered_ghosts_static', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 0, keywords: ['Lifelink', 'Ward'], scope: 'equipped_or_enchanted' }], 'Enchanted creature gets +1/+0, lifelink, and ward {2}.'),
+      trigEff('t2k_sheltered_ghosts_etb', 'etb', [sh('v4:exile_until_leaves:target_opp_nonland')], 'When Sheltered by Ghosts enters, exile target nonland permanent an opponent controls until this Aura leaves the battlefield.'),
+      staticEff('t2k_sheltered_ghosts_static', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 0, keywords: ['Lifelink', 'Ward'], scope: 'equipped_or_enchanted' }], 'Enchanted creature gets +1/+0 and has lifelink and ward {2}.'),
     ],
   ],
   [
@@ -3325,7 +3325,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     name,
     () => [
       trigEff(`t2k_${slug(name)}_trig`, trig, actions, desc),
-      trigEff(`t2k_${slug(name)}_dies`, 'dies', [sh('v4:reanimate:enchantment:any:untapped:battlefield')], `When ${name} dies as a creature, return it as an enchantment.`),
+      trigEff(`t2k_${slug(name)}_dies`, 'dies', [sh('enduring_return_enchantment')], `When ${name} dies, if it was a creature, return it to the battlefield under its owner's control. It's an enchantment. (It's not a creature.)`),
     ],
   ]),
 
@@ -4086,7 +4086,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Hydroid Krasis',
     () => [
       trigEff('t2k_hydroid_krasis_cast', 'cast_spell', [sh('v4:multi:v4:life:self:half_x_floor;;v4:draw:self:half_x_floor')], 'When you cast this spell, you gain half X life and draw half X cards. Round down each time.'),
-      trigEff('t2k_hydroid_krasis_etb', 'etb', [sh('v4:counters:self:+1/+1:x')], 'Hydroid Krasis enters with X +1/+1 counters on it.'),
+      staticEff('t2k_hydroid_krasis_etb', [sh('dynamic:enters_with_counters:+1/+1:x')], 'Flying, trample. Hydroid Krasis enters with X +1/+1 counters on it.'),
     ],
   ],
   [
@@ -4646,7 +4646,10 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Generous Plunderer',
     () => [
-      trigEff('t2k_generous_plunderer_upkeep', 'upkeep', [{ type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }], 'Menace. At upkeep, create a Treasure and target opponent creates a tapped Treasure.'),
+      trigEff('t2k_generous_plunderer_upkeep', 'upkeep', [
+        { type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' },
+        sh('v4:tokens_opp:Treasure:0/0:C:1:tapped'),
+      ], 'At the beginning of your upkeep, you may create a Treasure token. When you do, target opponent creates a tapped Treasure token.'),
       trigEff('t2k_generous_plunderer_atk', 'attacks', [sh('v4:damage:target_opponent:all_artifacts')], 'Whenever Generous Plunderer attacks, deal damage to defending player equal to artifacts they control.'),
     ],
   ],

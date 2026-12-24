@@ -357,6 +357,7 @@ const COUNTER_REPLACEMENT_NAMES = new Set([
   'primal vigor',
   'pir, imaginative rascal',
   'winding constrictor',
+  'solemnity',
 ]);
 
 const ZONE_REPLACEMENT_BF_NAMES = new Set([
@@ -572,8 +573,22 @@ export function applyCounterReplacements(
     targetComp?.isCreature ?? parseCardTypeLine(target.card).cardTypes.includes('Creature');
   const targetIsArtifact =
     targetComp?.isArtifact ?? parseCardTypeLine(target.card).cardTypes.includes('Artifact');
+  const targetIsEnchantment =
+    targetComp?.isEnchantment ?? parseCardTypeLine(target.card).cardTypes.includes('Enchantment');
+  const targetIsLand =
+    targetComp?.isLand ?? parseCardTypeLine(target.card).cardTypes.includes('Land');
 
   const activePerms = getActiveBattlefieldPermanents(state, computed);
+
+  // Solemnity: "Counters can't be put on artifacts, creatures, enchantments, or lands."
+  // (CR 101.2: "can't" overrides counter placement replacements! Note: Planeswalkers are unaffected.)
+  if (targetIsArtifact || targetIsCreature || targetIsEnchantment || targetIsLand) {
+    for (const { inst, lowerName } of activePerms) {
+      if (lowerName === 'solemnity') {
+        return { finalAmount: 0, appliedSources: [inst.card.name] };
+      }
+    }
+  }
 
   const additives: string[] = [];
   const doublers: string[] = [];

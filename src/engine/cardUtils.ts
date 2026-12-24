@@ -441,6 +441,9 @@ export function isCrewedVehicle(instance: CardInstance, turnNumber: number): boo
 /** Return true when `instance` is currently a creature on the battlefield (including crewed Vehicles, face-down creatures, base P/T animated permanents & transformed back faces). */
 export function isActiveCreature(instance: CardInstance, turnNumber: number): boolean {
   if (instance.zone === 'battlefield' && instance.faceDown) return true;
+  if (instance.zone === 'battlefield' && instance.notes && instance.notes.includes('__not_a_creature:1')) {
+    return false;
+  }
   if (
     instance.zone === 'battlefield' &&
     instance.basePowerOverride !== undefined &&
@@ -601,6 +604,8 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   "night of souls' betrayal",
   'chromatic lantern',
   'levitation',
+  'rimefeather owl',
+  'swampbenders',
 ]);
 
 const LAYER_ORACLE_PATTERN =
@@ -732,7 +737,12 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
         inst.card.toughness?.includes('*') ||
         (inst.counters['__switch_pt'] ?? 0) > 0 ||
         (inst.counters['__phased_out'] ?? 0) > 0 ||
-        (inst.notes && (inst.notes.includes('__switch_pt') || inst.notes.includes('phased_out')))
+        (inst.notes &&
+          (inst.notes.includes('__switch_pt') ||
+            inst.notes.includes('phased_out') ||
+            inst.notes.includes('__not_a_creature') ||
+            inst.notes.includes('__corrupted_shape') ||
+            inst.notes.includes('__whacker_p')))
       ) {
         return true;
       }
@@ -750,7 +760,13 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
       perm.baseToughnessOverride !== undefined ||
       (perm.removedKeywords && perm.removedKeywords.length > 0) ||
       (perm.counters['__switch_pt'] ?? 0) > 0 ||
-      Boolean(perm.notes && perm.notes.includes('__switch_pt'))
+      Boolean(
+        perm.notes &&
+          (perm.notes.includes('__switch_pt') ||
+            perm.notes.includes('__not_a_creature') ||
+            perm.notes.includes('__corrupted_shape') ||
+            perm.notes.includes('__whacker_p'))
+      )
     ) {
       return true;
     }

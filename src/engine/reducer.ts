@@ -213,12 +213,119 @@ function parseExtWordCount(token: string): number | null {
   return EXT_WORD_COUNT[clean] ?? null;
 }
 
+function parseScriptedDescriptionCosts(
+  eff: CompiledCardEffect | undefined,
+  description: string,
+  cardName?: string
+): ParsedExtActCost[] {
+  if (!description) return [];
+  if (eff?.activationCost?.sacrificeSelf) return [];
+  if (
+    eff?.actions.some(
+      (a) =>
+        a.type === 'scripted_handler' &&
+        (a.scriptId.startsWith('altar_sac_mana:') ||
+          a.scriptId.startsWith('sac_creature_') ||
+          a.scriptId.startsWith('v4:sac:') ||
+          a.scriptId === 'koma_sac_serpent')
+    )
+  ) {
+    return [];
+  }
+  const firstLine = description.split(/\r?\n/)[0] ?? '';
+  const colonIdx = firstLine.indexOf(':');
+  if (colonIdx <= 0) return [];
+  const rawCost = firstLine
+    .slice(0, colonIdx)
+    .replace(/^[A-Za-z0-9'\s-]{2,36}\s+[—–-]\s+/, '')
+    .trim();
+  if (!rawCost) return [];
+
+  const cardLow = (cardName ?? '').trim().toLowerCase();
+  const shortCardLow = cardLow.includes(',') ? cardLow.slice(0, cardLow.indexOf(',')).trim() : cardLow;
+  const parsed: ParsedExtActCost[] = [];
+  const parts = rawCost.split(',').map((p) => p.trim()).filter(Boolean);
+
+  for (const part of parts) {
+    // Sacrifice permanent cost ("Sacrifice another creature", "Sacrifice a Food", "Sacrifice two Saprolings", "Sacrifice another creature or artifact")
+    const sacMatch = part.match(/^sacrifice\s+(.+)$/i);
+    if (sacMatch) {
+      const rest = sacMatch[1].trim();
+      const restLow = rest.toLowerCase();
+      if (
+        restLow === '~' ||
+        restLow === 'it' ||
+        /^this\s+(?:creature|artifact|enchantment|land|permanent|planeswalker)\b/.test(restLow) ||
+        (cardLow && restLow === cardLow) ||
+        (shortCardLow && restLow === shortCardLow)
+      ) {
+        continue;
+      }
+      const m = rest.match(/^(another|a|an|one|two|three|four|five|six|\d+)\s+(.+)$/i);
+      if (m) {
+        const cntToken = m[1].toLowerCase();
+        const isAnother = cntToken === 'another';
+        const count = isAnother ? 1 : (parseExtWordCount(cntToken) ?? 1);
+        const objRaw = m[2].trim().toLowerCase();
+        const other = isAnother || /^other\s+/.test(objRaw);
+        const filter = objRaw
+          .replace(/^other\s+/, '')
+          .replace(/\s+you\s+control$/, '')
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_|_$/g, '');
+        if (filter && filter !== 'x') {
+          parsed.push({ kind: 'sac', other, filter, count });
+        }
+      }
+      continue;
+    }
+
+    // Remove counter cost ("Remove a counter from a creature you control", "Remove a +1/+1 counter from this creature")
+    const remMatch = part.match(
+      /^remove\s+(a|an|one|two|three|four|five|\d+)\s+(?:([+-]\d+\/[+-]\d+|[a-z]+)\s+)?counters?\s+from\s+(.+)$/i
+    );
+    if (remMatch) {
+      const cnt = parseExtWordCount(remMatch[1]) ?? 1;
+      const counterType = remMatch[2] ? remMatch[2].toLowerCase() : 'any';
+      const tgt = remMatch[3].trim().toLowerCase();
+      const fromSelf = Boolean(
+        tgt === '~' ||
+        tgt === 'it' ||
+        /^this\s+(?:creature|artifact|enchantment|land|permanent|planeswalker)\b/.test(tgt) ||
+        (cardLow && tgt === cardLow) ||
+        (shortCardLow && tgt === shortCardLow)
+      );
+      const targetFilter: 'creature' | 'permanent' =
+        tgt.includes('permanent') && !tgt.includes('creature') ? 'permanent' : 'creature';
+      parsed.push({
+        kind: 'remove_counter',
+        count: cnt,
+        counterType,
+        fromSelf,
+        targetFilter,
+        singlePermanent: !tgt.includes('among'),
+      });
+    }
+  }
+
+  return parsed;
+}
+
 /**
- * Parse all extended activation cost tags inside `ext_act:<tag1>[:<tag2>...]:<idx>`.
- * Returns `null` if ANY tag is unsupported (preserving fail-closed #63 guardrail!).
+ * Parse all extended activation cost tags inside `ext_act:<tag1>[:<tag2>...]:<idx>`,
+ * as well as sacrifice/remove-counter costs declared in scripted (`c1k_*`, `t2k_*`) or `ext_modal:` descriptions.
+ * Returns `null` if ANY `ext_act:` tag is unsupported (preserving fail-closed #63 guardrail!).
  */
-function parseExtendedActCostTags(effectId: string, description = ''): ParsedExtActCost[] | null {
-  if (!effectId.startsWith('ext_act:')) return [];
+function parseExtendedActCostTags(
+  effectId: string,
+  description = '',
+  eff?: CompiledCardEffect,
+  cardName?: string
+): ParsedExtActCost[] | null {
+  if (!effectId.startsWith('ext_act:')) {
+    if (effectId.startsWith('ext_loyalty:')) return [];
+    return parseScriptedDescriptionCosts(eff, description, cardName);
+  }
   const parts = effectId.split(':');
   if (parts.length < 3 || !parts[1]) return [];
   const rawTags = parts.slice(1, -1);
@@ -425,6 +532,9 @@ function cardMatchesExtFilter(
   checkBattlefieldActive: boolean
 ): boolean {
   let f = rawFilter.trim().toLowerCase().replace(/^an?_/, '').replace(/_cards?$/, '');
+  if (f.includes('_or_')) {
+    return f.split('_or_').some((part) => cardMatchesExtFilter(state, inst, part, checkBattlefieldActive));
+  }
   const card = inst.card;
   const tl = card.typeLine.toLowerCase();
   if (!f || f === 'card' || f === 'permanent' || f === 'permanents' || f === 'any') return true;
@@ -572,6 +682,24 @@ function selectExtendedActCostResources(
         break;
       }
       case 'remove_counter': {
+        const getAvailForCounter = (inst: CardInstance, ct: string): { type: string; avail: number } => {
+          if (ct !== 'any') {
+            const key = `${inst.instanceId}::${ct}`;
+            return { type: ct, avail: Math.max(0, (inst.counters[ct] ?? 0) - (counterDeductions.get(key) ?? 0)) };
+          }
+          let bestType = '+1/+1';
+          let bestAvail = 0;
+          for (const [k, v] of Object.entries(inst.counters)) {
+            if (k.startsWith('__') || k === 'loyalty_activated_turn' || v <= 0) continue;
+            const key = `${inst.instanceId}::${k}`;
+            const avail = Math.max(0, v - (counterDeductions.get(key) ?? 0));
+            if (avail > bestAvail) {
+              bestAvail = avail;
+              bestType = k;
+            }
+          }
+          return { type: bestType, avail: bestAvail };
+        };
         const pool = c.fromSelf
           ? [perm]
           : state.zones.battlefield
@@ -585,14 +713,8 @@ function selectExtendedActCostResources(
                 // Prefer non-commanders with counters, breaking ties by highest available counters
                 const rA = a.isCommander ? 1 : 0;
                 const rB = b.isCommander ? 1 : 0;
-                const availA = Math.max(
-                  0,
-                  (a.counters[c.counterType] ?? 0) - (counterDeductions.get(`${a.instanceId}::${c.counterType}`) ?? 0)
-                );
-                const availB = Math.max(
-                  0,
-                  (b.counters[c.counterType] ?? 0) - (counterDeductions.get(`${b.instanceId}::${c.counterType}`) ?? 0)
-                );
+                const availA = getAvailForCounter(a, c.counterType).avail;
+                const availB = getAvailForCounter(b, c.counterType).avail;
                 if (c.singlePermanent) {
                   const okA = availA >= c.count ? 0 : 1;
                   const okB = availB >= c.count ? 0 : 1;
@@ -602,28 +724,32 @@ function selectExtendedActCostResources(
                 return availB - availA;
               });
         if (c.singlePermanent) {
+          let chosenType = c.counterType;
           const singleHolder = pool.find((inst) => {
-            const key = `${inst.instanceId}::${c.counterType}`;
-            const avail = Math.max(0, (inst.counters[c.counterType] ?? 0) - (counterDeductions.get(key) ?? 0));
-            return avail >= c.count;
+            const info = getAvailForCounter(inst, c.counterType);
+            if (info.avail >= c.count) {
+              chosenType = info.type;
+              return true;
+            }
+            return false;
           });
           if (!singleHolder) {
             return { ...empty, error: `Requires removing ${c.count} ${c.counterType} counter(s).` };
           }
-          const key = `${singleHolder.instanceId}::${c.counterType}`;
+          const key = `${singleHolder.instanceId}::${chosenType}`;
           counterDeductions.set(key, (counterDeductions.get(key) ?? 0) + c.count);
-          empty.counterRemovals.push({ instanceId: singleHolder.instanceId, counterType: c.counterType, count: c.count });
+          empty.counterRemovals.push({ instanceId: singleHolder.instanceId, counterType: chosenType, count: c.count });
         } else {
           let remaining = c.count;
           for (const inst of pool) {
             if (remaining <= 0) break;
-            const key = `${inst.instanceId}::${c.counterType}`;
+            const info = getAvailForCounter(inst, c.counterType);
+            if (info.avail <= 0) continue;
+            const key = `${inst.instanceId}::${info.type}`;
             const already = counterDeductions.get(key) ?? 0;
-            const avail = Math.max(0, (inst.counters[c.counterType] ?? 0) - already);
-            if (avail <= 0) continue;
-            const take = Math.min(avail, remaining);
+            const take = Math.min(info.avail, remaining);
             counterDeductions.set(key, already + take);
-            empty.counterRemovals.push({ instanceId: inst.instanceId, counterType: c.counterType, count: take });
+            empty.counterRemovals.push({ instanceId: inst.instanceId, counterType: info.type, count: take });
             remaining -= take;
           }
           if (remaining > 0) {
@@ -758,6 +884,16 @@ export function checkActivationRestrictions(
     const onceKey = `act_once_${eff.id.replace(/[^a-z0-9_]/gi, '')}`;
     if (getInternalTagValue(perm, onceKey) === String(state.turnNumber)) {
       return `${perm.card.name}'s ability can only be activated once each turn.`;
+    }
+  }
+  const lifeMoreMatch = desc.match(
+    /activate\s+only\s+if\s+you\s+have\s+at\s+least\s+(\d+)\s+life\s+more\s+than\s+your\s+starting\s+life\s+total/
+  );
+  if (lifeMoreMatch) {
+    const reqLife = state.settings.startingLife + (parseInt(lifeMoreMatch[1], 10) || 0);
+    const ctrl = state.players.find((p) => p.id === perm.controllerId);
+    if (ctrl && ctrl.life < reqLife) {
+      return `${perm.card.name}'s ability can only be activated with at least ${reqLife} life.`;
     }
   }
   return null;
@@ -2452,7 +2588,7 @@ export function getLegalActions(
         }
         if (eff.timing !== 'activated') return false;
         // #63 rule: NEVER expose truly unsupported extended-cost abilities (`ext_act:<tag>:...`) as free battlefield activations!
-        const parsedExtCosts = parseExtendedActCostTags(eff.id, eff.description);
+        const parsedExtCosts = parseExtendedActCostTags(eff.id, eff.description, eff, c.card.name);
         if (parsedExtCosts === null) return false;
         if (eff.id.startsWith('ext_loyalty:')) {
           if (!isActivePlaneswalker(c)) return false;
@@ -5244,11 +5380,27 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       // Auto-tap required mana sources & deduct exact mana cost
       executeAutoTap(next, player, tapPlan.taps, events);
+      const manaBeforeTotal =
+        player.manaPool.W +
+        player.manaPool.U +
+        player.manaPool.B +
+        player.manaPool.R +
+        player.manaPool.G +
+        player.manaPool.C;
       const remainingPool = payManaCost(player.manaPool, costToPay, additionalGeneric, xValue);
       if (!remainingPool) {
         return fail('Mana payment failed unexpectedly.');
       }
+      const manaAfterTotal =
+        remainingPool.W +
+        remainingPool.U +
+        remainingPool.B +
+        remainingPool.R +
+        remainingPool.G +
+        remainingPool.C;
+      const totalManaSpent = Math.max(0, manaBeforeTotal - manaAfterTotal);
       player.manaPool = remainingPool;
+      setInternalTag(cardInst, 'cast_mana_spent', String(totalManaSpent));
 
       // Record Maralen once-per-turn free cast usage & clear exile play tags
       if (fromExile) {
@@ -5587,7 +5739,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       }
 
       // #63 rule: NEVER allow activating `ext_act:<tag>:...` abilities with truly unsupported extended costs for free!
-      const parsedExtCosts = parseExtendedActCostTags(chosen.id, chosen.description);
+      const parsedExtCosts = parseExtendedActCostTags(chosen.id, chosen.description, chosen, perm.card.name);
       if (parsedExtCosts === null) {
         return fail(
           `${perm.card.name}'s ability requires an additional cost — resolve via Tabletop Assist.`
@@ -5759,6 +5911,8 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       // Pay validated extended activation costs (sac, remove counters, tap untapped, exile GY, discard, energy, untap, bounce)
       let sacrificedPower: number | undefined;
+      let sacrificedToughness: number | undefined;
+      let sacrificedManaValue: number | undefined;
       if (extRes && extRes.ok) {
         if (extRes.untapSelf) perm.tapped = false;
         if (extRes.energyCost > 0) {
@@ -5794,9 +5948,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         for (const sid of extRes.sacIds) {
           const sacInst = next.cards[sid];
           if (!sacInst || sacInst.zone !== 'battlefield') continue;
+          sacrificedManaValue = (sacrificedManaValue ?? 0) + Math.max(0, sacInst.card.cmc ?? 0);
           if (isActiveCreature(sacInst, next.turnNumber)) {
-            const p = Math.max(0, getEffectivePowerToughness(next, sid)?.power ?? 0);
-            sacrificedPower = (sacrificedPower ?? 0) + p;
+            const pt = getEffectivePowerToughness(next, sid);
+            sacrificedPower = (sacrificedPower ?? 0) + Math.max(0, pt?.power ?? 0);
+            sacrificedToughness = (sacrificedToughness ?? 0) + Math.max(0, pt?.toughness ?? 0);
           }
           moveCardToZone(next, sid, 'graveyard', {
             events,
@@ -5805,10 +5961,28 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           });
           fireTriggers(next, 'sacrifice', { sourceInstanceId: sid, actorPlayerId: player.id }, events);
         }
+        if (next.cards[perm.instanceId]) {
+          if (sacrificedPower !== undefined) {
+            setInternalTag(next.cards[perm.instanceId], 'last_sac_power', String(sacrificedPower));
+          }
+          if (sacrificedToughness !== undefined) {
+            setInternalTag(next.cards[perm.instanceId], 'last_sac_toughness', String(sacrificedToughness));
+          }
+          if (sacrificedManaValue !== undefined) {
+            setInternalTag(next.cards[perm.instanceId], 'last_sac_mv', String(sacrificedManaValue));
+          }
+        }
       }
 
-      if (stackItem && sacrificedPower !== undefined) {
-        stackItem.xValue = sacrificedPower;
+      if (stackItem) {
+        const descLow = (chosen.description ?? '').toLowerCase();
+        if (sacrificedToughness !== undefined && descLow.includes('toughness') && !descLow.includes('power')) {
+          stackItem.xValue = sacrificedToughness;
+        } else if (sacrificedManaValue !== undefined && descLow.includes('mana value')) {
+          stackItem.xValue = sacrificedManaValue;
+        } else if (sacrificedPower !== undefined) {
+          stackItem.xValue = sacrificedPower;
+        }
       }
 
       // CR 605.3b: Pure extended-cost mana abilities (Kykar, Ramos, Meria) resolve IMMEDIATELY without using the stack!
