@@ -508,10 +508,13 @@ export function getManaSourceInfo(
   };
 
   // Helper: union CR 613 Layer 4/6 granted mana (Urborg -> B, Yavimaya -> G, Dryad -> WUBRG, Chromatic Lantern, Ashaya -> G)
+  // Uses `layerChars.layerGrantedMana` strictly so non-mana permanents whose Scryfall `producedMana` reflects
+  // created Treasure tokens (e.g. Smothering Tithe, Storm-Kiln Artist) never become tap-for-mana sources!
   const withLayerMana = (info: ManaSourceInfo | null): ManaSourceInfo | null => {
-    if (!layerChars || layerChars.producedMana.length === 0) return info;
+    const granted = layerChars?.layerGrantedMana;
+    if (!granted || granted.length === 0) return info;
     if (!info) {
-      const unique = Array.from(new Set(layerChars.producedMana));
+      const unique = Array.from(new Set(granted));
       return {
         instanceId: instance.instanceId,
         colors: unique,
@@ -521,7 +524,7 @@ export function getManaSourceInfo(
         priority: 15,
       };
     }
-    const extraColors = layerChars.producedMana.filter((c) => !info.colors.includes(c));
+    const extraColors = granted.filter((c) => !info.colors.includes(c));
     if (extraColors.length === 0) return info;
     const mergedColors = Array.from(new Set([...info.colors, ...extraColors]));
     const preserveBaseColors =

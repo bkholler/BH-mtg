@@ -341,7 +341,7 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
 ]);
 
 const LAYER_ORACLE_PATTERN =
-  /lose(?:s)? all abilities|base power and toughness|nonbasic lands are|all lands are|(?:^|\n)(?:other\s+)?creatures you control get/i;
+  /lose(?:s)? all abilities|base power and toughness|nonbasic lands are|all lands are|(?:^|\n)(?:other\s+)?creatures you control get|switch (?:enchanted|equipped) creature's power and toughness|(?:^|\n)(?:all creatures|creatures your opponents control)\s+get\s+[+-]\d+\/[+-]\d+(?!\s+until\s+end\s+of\s+turn)/i;
 
 interface StaticAnthemEntry {
   scope: 'own_creatures' | 'other_own_creatures' | 'equipped_or_enchanted';
@@ -354,6 +354,8 @@ interface CardStaticFlags {
   name: string;
   typeLine: string;
   oracleText: string | undefined;
+  power: string | undefined;
+  toughness: string | undefined;
   producedMana: readonly string[] | undefined;
   resolver: StaticEffectsResolver | null;
   isGlobalLayerName: boolean;
@@ -361,6 +363,8 @@ interface CardStaticFlags {
   isAbilityRemovalSource: boolean;
   hasUnattachedStaticAnthem: boolean;
   hasAttachedStaticAnthem: boolean;
+  hasStarStat: boolean;
+  isAttachmentPtSwitcher: boolean;
   staticAnthems: readonly StaticAnthemEntry[];
   nonCreatureKeywordRules: readonly NonCreatureKeywordRule[];
 }
@@ -375,6 +379,8 @@ function getCardStaticFlags(card: CardData): CardStaticFlags {
     hit.name === card.name &&
     hit.typeLine === card.typeLine &&
     hit.oracleText === card.oracleText &&
+    hit.power === card.power &&
+    hit.toughness === card.toughness &&
     hit.producedMana === card.producedMana &&
     hit.resolver === staticEffectsResolver
   ) {
@@ -389,6 +395,11 @@ function getCardStaticFlags(card: CardData): CardStaticFlags {
   const isAbilityRemovalSource =
     ABILITY_REMOVAL_SOURCE_NAMES.has(lowerName) ||
     (oLow.length > 0 && (oLow.includes('loses all abilities') || oLow.includes('lose all abilities')));
+  const hasStarStat = Boolean(card.power?.includes('*') || card.toughness?.includes('*'));
+  const isAttachmentPtSwitcher = Boolean(
+    oLow.includes('switch') &&
+      /switch (?:enchanted|equipped) creature's power and toughness/i.test(oracle)
+  );
 
   const effects = staticEffectsResolver ? staticEffectsResolver(card).effects : [];
   let anthems: StaticAnthemEntry[] | null = null;
@@ -420,6 +431,8 @@ function getCardStaticFlags(card: CardData): CardStaticFlags {
     name: card.name,
     typeLine: card.typeLine,
     oracleText: card.oracleText,
+    power: card.power,
+    toughness: card.toughness,
     producedMana: card.producedMana,
     resolver: staticEffectsResolver,
     isGlobalLayerName,
@@ -427,6 +440,8 @@ function getCardStaticFlags(card: CardData): CardStaticFlags {
     isAbilityRemovalSource,
     hasUnattachedStaticAnthem,
     hasAttachedStaticAnthem,
+    hasStarStat,
+    isAttachmentPtSwitcher,
     staticAnthems: anthems ?? EMPTY_STATIC_ANTHEMS,
     nonCreatureKeywordRules: ncRules,
   };
@@ -435,8 +450,9 @@ function getCardStaticFlags(card: CardData): CardStaticFlags {
 }
 
 /**
- * Fast O(B) check determining whether `state` has ANY active global CR 613 continuous effect
- * (or whether `instanceId` has CDA star/star stats, attachments, face-down, DFC face, or P/T switch).
+ * Fast O(B) check determining whether `state` has ANY active global or per-permanent CR 613 continuous effect
+ * (including CDA star/star stats, attachments, face-down permanents, DFC active faces, base P/T overrides,
+ * manual keyword removals, or P/T switches).
  * Preserves 100% exact Layer 1–7 semantics while avoiding O(B^3) work on ordinary boards!
  */
 export function hasActiveLayerEffects(state: GameState, instanceId?: string): boolean {
@@ -464,13 +480,26 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
   for (let i = 0; i < bf.length; i++) {
     const perm = cards[bf[i]];
     if (!perm) continue;
+    if (
+      perm.faceDown ||
+      perm.activeFaceIndex !== undefined ||
+      perm.basePowerOverride !== undefined ||
+      perm.baseToughnessOverride !== undefined ||
+      (perm.removedKeywords && perm.removedKeywords.length > 0) ||
+      (perm.counters['__switch_pt'] ?? 0) > 0 ||
+      Boolean(perm.notes && perm.notes.includes('__switch_pt'))
+    ) {
+      return true;
+    }
     if (instanceId && perm.attachedTo === instanceId) return true;
     const flags = getCardStaticFlags(perm.card);
     if (
       flags.isGlobalLayerName ||
       flags.hasLayerOraclePattern ||
       flags.hasUnattachedStaticAnthem ||
-      (flags.hasAttachedStaticAnthem && Boolean(perm.attachedTo))
+      flags.hasStarStat ||
+      (flags.hasAttachedStaticAnthem && Boolean(perm.attachedTo)) ||
+      (flags.isAttachmentPtSwitcher && Boolean(perm.attachedTo))
     ) {
       return true;
     }

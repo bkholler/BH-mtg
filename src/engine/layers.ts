@@ -48,6 +48,8 @@ export interface ComputedCardCharacteristics {
   abilitiesRemoved: boolean;
   colors: ManaColor[];
   producedMana: ManaColor[];
+  /** Subset of `producedMana` explicitly granted by CR 613 Layer 4/6 continuous effects (Urborg, Yavimaya, Dryad, Ashaya, Chromatic Lantern). */
+  layerGrantedMana?: ManaColor[];
   enteredTappedOverride: boolean;
   isCreature: boolean;
   isLand: boolean;
@@ -201,6 +203,7 @@ interface WorkingCardState {
   canonicalTypeLine: string | null;
   colors: ManaColor[];
   producedMana: ManaColor[];
+  layerGrantedMana: ManaColor[];
   producedManaDirty: boolean;
   keywords: Map<string, string>; // lowercase -> canonical display casing
   cantHaveKeywords: Set<string>; // lowercase
@@ -579,6 +582,7 @@ function cloneWorkingForDependencyProbe(
       subtypes: [...w.subtypes],
       colors: [...w.colors],
       producedMana: [...w.producedMana],
+      layerGrantedMana: [...w.layerGrantedMana],
       keywords: new Map(w.keywords),
       cantHaveKeywords: new Set(w.cantHaveKeywords),
       appliedEffects: [], // probe doesn't need log entries
@@ -726,7 +730,7 @@ function collectLayer4Effects(
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved) continue;
+    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
 
@@ -757,6 +761,7 @@ function collectLayer4Effects(
             w.abilitiesRemoved = true;
             w.keywords.clear();
             w.producedMana = ['R'];
+            w.layerGrantedMana = [];
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -797,6 +802,7 @@ function collectLayer4Effects(
             w.abilitiesRemoved = true;
             w.keywords.clear();
             w.producedMana = ['U'];
+            w.layerGrantedMana = [];
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -834,6 +840,7 @@ function collectLayer4Effects(
             if (!w || w.phasedOut || !isWorkingLand(w)) continue;
             addUnique(w.subtypes, 'Swamp');
             addUnique(w.producedMana, 'B');
+            addUnique(w.layerGrantedMana, 'B');
             w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
@@ -872,6 +879,7 @@ function collectLayer4Effects(
             if (!w || w.phasedOut || !isWorkingLand(w)) continue;
             addUnique(w.subtypes, 'Forest');
             addUnique(w.producedMana, 'G');
+            addUnique(w.layerGrantedMana, 'G');
             w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
@@ -923,6 +931,7 @@ function collectLayer4Effects(
             for (const basicSub of BASIC_LAND_SUBTYPES) {
               addUnique(w.subtypes, basicSub);
               addUnique(w.producedMana, BASIC_SUBTYPE_TO_MANA[basicSub]);
+              addUnique(w.layerGrantedMana, BASIC_SUBTYPE_TO_MANA[basicSub]);
             }
             w.producedManaDirty = true;
             if (recordLog) {
@@ -977,6 +986,7 @@ function collectLayer4Effects(
             addUnique(w.cardTypes, 'Land');
             addUnique(w.subtypes, 'Forest');
             addUnique(w.producedMana, 'G');
+            addUnique(w.layerGrantedMana, 'G');
             w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
@@ -1076,7 +1086,7 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved) continue;
+    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
     if (src.activeName.trim().toLowerCase() === 'mycosynth lattice') {
       colorChangers.push({ src, kind: 'mycosynth_lattice' });
     }
@@ -1134,6 +1144,13 @@ interface CachedLayerCardFaces {
 
 const EMPTY_L6_ANTHEMS: readonly Layer6CompiledAnthem[] = [];
 const EMPTY_L7C_ANTHEMS: readonly Layer7cCompiledAnthem[] = [];
+const EMPTY_LAYER_CARD_STATIC_META: LayerCardStaticMeta = {
+  l6Anthems: EMPTY_L6_ANTHEMS,
+  l7bBasePt: null,
+  l7cAnthems: EMPTY_L7C_ANTHEMS,
+  l7cOppDebuff: null,
+  isAttachmentPtSwitcher: false,
+};
 const layerCardStaticMetaCache = new WeakMap<CardData, CachedLayerCardFaces>();
 
 function buildLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
@@ -1172,7 +1189,7 @@ function buildLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
     }
     if (!foundCompiledPt && oracle && oracle.toLowerCase().includes(' get ')) {
       const oppMatch = oracle.match(
-        /(all creatures|creatures your opponents control)\s+get\s+([+-]\d+)\/([+-]\d+)/i
+        /(?:^|\n)(all creatures|creatures your opponents control)\s+get\s+([+-]\d+)\/([+-]\d+)(?!\s+until\s+end\s+of\s+turn)/i
       );
       if (oppMatch) {
         l7cOppDebuff = {
@@ -1214,6 +1231,10 @@ function buildLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
 }
 
 function getLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
+  // CR 708.2: Face-down battlefield permanents have NO abilities and must never read or poison the card WeakMap!
+  if (w.instance.zone === 'battlefield' && w.instance.faceDown) {
+    return EMPTY_LAYER_CARD_STATIC_META;
+  }
   const card = w.instance.card;
   const faceIdx = w.instance.activeFaceIndex;
   let cached = layerCardStaticMetaCache.get(card);
@@ -1263,7 +1284,7 @@ function collectLayer6Effects(
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved) continue;
+    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
 
@@ -1290,6 +1311,7 @@ function collectLayer6Effects(
             w.abilitiesRemoved = true;
             w.keywords.clear();
             w.producedMana = [];
+            w.layerGrantedMana = [];
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '6',
@@ -1336,6 +1358,7 @@ function collectLayer6Effects(
             w.abilitiesRemoved = true;
             w.keywords.clear();
             w.producedMana = [];
+            w.layerGrantedMana = [];
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '6',
@@ -1660,7 +1683,10 @@ function collectLayer6Effects(
             ) {
               continue;
             }
-            for (const c of WUBRG_ORDER) addUnique(w.producedMana, c);
+            for (const c of WUBRG_ORDER) {
+              addUnique(w.producedMana, c);
+              addUnique(w.layerGrantedMana, c);
+            }
             w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
@@ -2076,9 +2102,9 @@ function evaluateCdaStarValue(
 function applyLayer7aCdas(state: GameState, working: Map<string, WorkingCardState>): void {
   for (const [, w] of working) {
     if (!w.powerSpec.hasStar && !w.toughnessSpec.hasStar) continue;
-    // If on the battlefield and abilities were removed (e.g. Dress Down, Humility, Blood Moon + Ashaya),
+    // If on the battlefield and abilities were removed (e.g. Dress Down, Humility, Blood Moon + Ashaya) or face-down (CR 708.2),
     // the CDA no longer exists and CR 208.2a treats `*` as 0.
-    if (w.instance.zone === 'battlefield' && (w.abilitiesRemoved || w.phasedOut)) {
+    if (w.instance.zone === 'battlefield' && (w.abilitiesRemoved || w.phasedOut || w.instance.faceDown)) {
       continue;
     }
     const starVal = evaluateCdaStarValue(state, w, working);
@@ -2121,7 +2147,7 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut) continue;
+    if (!src || src.phasedOut || src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
 
@@ -2274,7 +2300,7 @@ function applyLayer7cModifiersAndCounters(
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved) continue;
+    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
 
@@ -2496,7 +2522,7 @@ function applyLayer7dSwitches(state: GameState, working: Map<string, WorkingCard
   let attachmentSwitches: Map<string, Array<{ id: string; name: string; ts: LayerTimestamp }>> | null = null;
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved) continue;
+    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
     if (src.instance.attachedTo && getLayerCardStaticMeta(src).isAttachmentPtSwitcher) {
       if (!attachmentSwitches) attachmentSwitches = new Map();
       const list = attachmentSwitches.get(src.instance.attachedTo) ?? [];
@@ -2826,6 +2852,7 @@ export function evaluateContinuousEffects(
         canonicalTypeLine: 'Creature',
         colors: [],
         producedMana: [],
+        layerGrantedMana: [],
         producedManaDirty: false,
         keywords: new Map(),
         cantHaveKeywords: new Set(),
@@ -2863,6 +2890,7 @@ export function evaluateContinuousEffects(
       canonicalTypeLine: base.canonicalTypeLine,
       colors: base.colors.length === 0 ? [] : base.colors.slice(),
       producedMana: base.producedMana.length === 0 ? [] : base.producedMana.slice(),
+      layerGrantedMana: [],
       producedManaDirty: false,
       keywords,
       cantHaveKeywords: new Set(),
@@ -3019,6 +3047,8 @@ export function evaluateContinuousEffects(
       abilitiesRemoved: w.abilitiesRemoved,
       colors: w.colors,
       producedMana: w.producedManaDirty ? sortManaColors(w.producedMana, true) : w.producedMana,
+      layerGrantedMana:
+        w.layerGrantedMana.length > 0 ? sortManaColors(w.layerGrantedMana, true) : undefined,
       enteredTappedOverride: computeEnteredTappedOverrideFast(w, staxCtx),
       isCreature: isCrea,
       isLand: isLnd,

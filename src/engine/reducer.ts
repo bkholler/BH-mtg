@@ -1464,10 +1464,13 @@ export function getLegalActions(
   const stackEmpty = state.stack.length === 0;
   const sorceryTiming = hasPriority && isActive && isMainPhase && stackEmpty;
 
+  // Defending players during `declare_blockers` do NOT hold priority yet, so evaluate CR 613 layers
+  // whenever either `hasPriority` OR `state.step === 'declare_blockers'` (ensuring `canBlockIds` honors
+  // Archetype of Imagination / Humility / Levitation / Skulk / face-down isolation!).
   const boardLayerMap =
     precomputedLayerMap !== undefined
       ? precomputedLayerMap
-      : hasPriority && hasActiveLayerEffects(state)
+      : (hasPriority || state.step === 'declare_blockers') && hasActiveLayerEffects(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
 
