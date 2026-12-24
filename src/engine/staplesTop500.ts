@@ -61,6 +61,16 @@ function staticEff(
   return { id, timing: 'static', actions, description, tier: 'scripted' };
 }
 
+function manualStaticEff(id: string, description: string): CompiledCardEffect {
+  return {
+    id,
+    timing: 'static',
+    actions: [{ type: 'manual_fallback', oracleText: description }],
+    description,
+    tier: 'manual',
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Data-Driven Land Cycles (Ravnica Bouncelands, Tainted Lands, Verge Lands)
 // ---------------------------------------------------------------------------
@@ -205,7 +215,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Mosswort Bridge',
     () => [
       manaEff('t5_mosswort_bridge_g', [{ type: 'add_mana', colors: ['G'], amount: 1 }], '{T}: Add {G}.'),
-      trigEff('t5_mosswort_bridge_etb', 'etb', [sh('look_top:4:1:any:bottom')], 'Hideaway 4.'),
+      trigEff('t5_mosswort_bridge_etb', 'etb', [sh('look_top:4:1:bottom:any')], 'Hideaway 4.'),
     ],
   ],
   [
@@ -442,27 +452,27 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     "Bolas's Citadel",
     () => [
-      staticEff('t5_bolas_citadel_top', [sh('static_engine:play_top_life')], 'You may play lands and cast spells from the top of your library by paying life.'),
-      actEff('t5_bolas_citadel_drain', { tap: true }, [{ type: 'lose_life', amount: 10, target: 'each_opponent' }], '{T}, Sacrifice ten nonland permanents: Each opponent loses 10 life.'),
+      manualStaticEff('t5_bolas_citadel_top', 'You may play lands and cast spells from the top of your library by paying life.'),
+      actEff('t5_bolas_citadel_drain', { tap: true }, [sh('commander_effect:bolas_citadel_drain')], '{T}, Sacrifice ten nonland permanents: Each opponent loses 10 life.'),
     ],
   ],
   [
     'The Ozolith',
     () => [
-      staticEff('t5_the_ozolith_static', [sh('static_engine:ozolith_counters')], 'Whenever a creature you control leaves the battlefield, put its counters on The Ozolith; move them at beginning of combat.'),
+      manualStaticEff('t5_the_ozolith_static', 'Whenever a creature you control leaves the battlefield, put its counters on The Ozolith; move them at beginning of combat.'),
     ],
   ],
   [
     'Cursed Mirror',
     () => [
       manaEff('t5_cursed_mirror_r', [{ type: 'add_mana', colors: ['R'], amount: 1 }], '{T}: Add {R}.'),
-      staticEff('t5_cursed_mirror_copy', [sh('static_engine:clone_eot')], 'As Cursed Mirror enters, you may have it become a copy of any creature until end of turn with haste.'),
+      manualStaticEff('t5_cursed_mirror_copy', 'As Cursed Mirror enters, you may have it become a copy of any creature until end of turn with haste.'),
     ],
   ],
   [
     'Mystic Forge',
     () => [
-      staticEff('t5_mystic_forge_top', [sh('static_engine:play_artifacts_top')], 'You may cast artifact and colorless spells from the top of your library.'),
+      manualStaticEff('t5_mystic_forge_top', 'You may cast artifact and colorless spells from the top of your library.'),
       actEff('t5_mystic_forge_exile', { tap: true, life: 1 }, [sh('commander_effect:necropotence_exile')], '{T}, Pay 1 life: Exile the top card of your library.'),
     ],
   ],
@@ -488,7 +498,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Unwinding Clock',
     () => [
-      staticEff('t5_unwinding_clock_static', [sh('static_engine:untap_each_turn')], 'Untap all artifacts you control during each other player\'s untap step.'),
+      manualStaticEff('t5_unwinding_clock_static', "Untap all artifacts you control during each other player's untap step."),
     ],
   ],
   [
@@ -529,7 +539,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Helm of the Host',
     () => [
-      trigEff('t5_helm_of_the_host_combat', 'attacks', [{ type: 'create_token', count: 1, name: 'Equipped Copy', power: 3, toughness: 3, colors: [], typeLine: 'Token Creature — Copy' }], 'At the beginning of combat, create a nonlegendary haste token copy of equipped creature.'),
+      trigEff('t5_helm_of_the_host_combat', 'beginning_of_combat', [sh('v4:token_copy:equipped_creature:nonlegendary:haste')], 'At the beginning of combat on your turn, create a token that\'s a copy of equipped creature, except the token isn\'t legendary. That token gains haste.'),
       actEff('t5_helm_of_the_host_equip', { mana: '{5}' }, [{ type: 'equip', cost: '{5}' }], 'Equip {5}'),
     ],
   ],
@@ -575,13 +585,13 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Wild Growth',
     () => [
-      staticEff('t5_wild_growth', [sh('static_engine:land_mana_bonus')], 'Enchant land. Whenever enchanted land is tapped for mana, its controller adds an additional {G}.'),
+      manualStaticEff('t5_wild_growth', 'Enchant land. Whenever enchanted land is tapped for mana, its controller adds an additional {G}.'),
     ],
   ],
   [
     'Utopia Sprawl',
     () => [
-      staticEff('t5_utopia_sprawl', [sh('static_engine:land_mana_bonus')], 'Enchant Forest. Whenever enchanted Forest is tapped for mana, its controller adds an additional mana of the chosen color.'),
+      manualStaticEff('t5_utopia_sprawl', 'Enchant Forest. Whenever enchanted Forest is tapped for mana, its controller adds an additional mana of the chosen color.'),
     ],
   ],
   [
@@ -600,7 +610,9 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Kindred Discovery',
     () => [
-      trigEff('t5_kindred_discovery_etb', 'etb', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever a creature you control of the chosen type enters or attacks, draw a card.'),
+      trigEff('t5_kindred_discovery_choose', 'etb', [sh('v4:choose_majority_tribe')], 'When Kindred Discovery enters, choose a creature type.'),
+      trigEff('t5_kindred_discovery_etb', 'etb', [sh('v4:draw_if_chosen_type')], 'Whenever a creature you control of the chosen type enters, draw a card.'),
+      trigEff('t5_kindred_discovery_atk', 'attacks', [sh('v4:draw_if_chosen_type')], 'Whenever a creature you control of the chosen type attacks, draw a card.'),
     ],
   ],
   [
@@ -618,20 +630,20 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Underworld Breach',
     () => [
-      staticEff('t5_underworld_breach', [sh('static_engine:underworld_breach')], 'Each nonland card in your graveyard has escape.'),
+      manualStaticEff('t5_underworld_breach', 'Each nonland card in your graveyard has escape.'),
     ],
   ],
   [
     'Unnatural Growth',
     () => [
-      trigEff('t5_unnatural_growth_combat', 'attacks', [sh('unnatural_growth_combat')], 'At the beginning of each combat, double the power and toughness of each creature you control until end of turn.'),
+      trigEff('t5_unnatural_growth_combat', 'beginning_of_combat', [sh('unnatural_growth_combat')], 'At the beginning of each combat, double the power and toughness of each creature you control until end of turn.'),
     ],
   ],
   [
     'Bident of Thassa',
     () => [
       trigEff('t5_bident_thassa_draw', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever a creature you control deals combat damage to a player, you may draw a card.'),
-      actEff('t5_bident_thassa_force', { mana: '{1}{U}', tap: true }, [sh('generic_utility_resolve')], '{1}{U}, {T}: Creatures your opponents control attack this turn if able.'),
+      actEff('t5_bident_thassa_force', { mana: '{1}{U}', tap: true }, [sh('commander_effect:bident_force_attack')], '{1}{U}, {T}: Creatures your opponents control attack this turn if able.'),
     ],
   ],
   [
@@ -644,7 +656,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Necropotence',
     () => [
-      staticEff('t5_necropotence_skip', [sh('static_engine:skip_draw_step')], 'Skip your draw step.'),
+      manualStaticEff('t5_necropotence_skip', 'Skip your draw step.'),
       actEff('t5_necropotence_exile', { life: 1 }, [sh('commander_effect:necropotence_exile')], 'Pay 1 life: Exile the top card of your library face down; put it into your hand at end step.'),
     ],
   ],
@@ -836,7 +848,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Deadly Dispute',
     () => [
-      spellEff('t5_deadly_dispute', [sh('sac_creature_draw:2'), { type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }], 'As an additional cost, sacrifice an artifact or creature. Draw two cards and create a Treasure token.'),
+      spellEff('t5_deadly_dispute', [sh('sac_artifact_or_creature_draw_treasure:2')], 'As an additional cost, sacrifice an artifact or creature. Draw two cards and create a Treasure token.'),
     ],
   ],
   [
@@ -845,11 +857,11 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Dig Through Time',
-    () => [spellEff('t5_dig_through_time', [sh('look_top:7:2:any:bottom')], 'Delve. Look at the top seven cards of your library, put two into your hand and the rest on the bottom.')],
+    () => [spellEff('t5_dig_through_time', [sh('look_top:7:2:bottom:any')], 'Delve. Look at the top seven cards of your library, put two into your hand and the rest on the bottom.')],
   ],
   [
     "Blue Sun's Zenith",
-    () => [spellEff('t5_blue_suns_zenith', [sh('scaling:blue_suns_zenith:x')], 'Target player draws X cards. Shuffle Blue Sun\'s Zenith into its owner\'s library.')],
+    () => [spellEff('t5_blue_suns_zenith', [sh('scaling:blue_sun_zenith:x')], "Target player draws X cards. Shuffle Blue Sun's Zenith into its owner's library.")],
   ],
   [
     'Prismari Command',
@@ -886,7 +898,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Mirkwood Bats',
-    () => [staticEff('t5_mirkwood_bats', [sh('static_engine:token_drain')], 'Flying. Whenever you create or sacrifice a token, each opponent loses 1 life.')],
+    () => [manualStaticEff('t5_mirkwood_bats', 'Flying. Whenever you create or sacrifice a token, each opponent loses 1 life.')],
   ],
   [
     'Gray Merchant of Asphodel',
@@ -906,22 +918,22 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Grand Abolisher',
-    () => [staticEff('t5_grand_abolisher', [sh('static_engine:grand_abolisher')], 'During your turn, your opponents can\'t cast spells or activate abilities of artifacts, creatures, or enchantments.')],
+    () => [manualStaticEff('t5_grand_abolisher', "During your turn, your opponents can't cast spells or activate abilities of artifacts, creatures, or enchantments.")],
   ],
   [
     'Academy Manufactor',
-    () => [staticEff('t5_academy_manufactor', [sh('static_engine:academy_manufactor')], 'If you would create a Clue, Food, or Treasure token, instead create one of each.')],
+    () => [manualStaticEff('t5_academy_manufactor', 'If you would create a Clue, Food, or Treasure token, instead create one of each.')],
   ],
   [
     'Orcish Bowmasters',
     () => [
-      trigEff('t5_orcish_bowmasters_etb', 'etb', [sh('orcish_bowmasters_trigger')], 'Flash. When Orcish Bowmasters enters, deal 1 damage and amass Orcs 1.'),
+      trigEff('t5_orcish_bowmasters_etb', 'etb', [sh('orcish_bowmasters_trigger')], 'When Orcish Bowmasters enters, deal 1 damage and amass Orcs 1.'),
       trigEff('t5_orcish_bowmasters_draw', 'draw_card', [sh('orcish_bowmasters_trigger')], 'Whenever an opponent draws an extra card, deal 1 damage and amass Orcs 1.'),
     ],
   ],
   [
     'Hullbreaker Horror',
-    () => [trigEff('t5_hullbreaker_horror', 'cast_spell', [sh('bounce_filtered:spell_or_nonland')], 'Flash. Uncounterable. Whenever you cast a spell, bounce target spell or nonland permanent.')],
+    () => [trigEff('t5_hullbreaker_horror', 'cast_spell', [sh('bounce_filtered:spell_or_nonland')], 'Whenever you cast a spell, bounce target spell or nonland permanent.')],
   ],
   [
     'Faerie Mastermind',
@@ -940,7 +952,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Seedborn Muse',
-    () => [staticEff('t5_seedborn_muse', [sh('static_engine:untap_each_turn')], 'Untap all permanents you control during each other player\'s untap step.')],
+    () => [manualStaticEff('t5_seedborn_muse', "Untap all permanents you control during each other player's untap step.")],
   ],
   [
     'Braids, Arisen Nightmare',
@@ -948,7 +960,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Phyrexian Metamorph',
-    () => [staticEff('t5_phyrexian_metamorph', [sh('static_engine:clone_etb')], 'You may have Phyrexian Metamorph enter as a copy of any artifact or creature on the battlefield.')],
+    () => [manualStaticEff('t5_phyrexian_metamorph', 'You may have Phyrexian Metamorph enter as a copy of any artifact or creature on the battlefield.')],
   ],
   [
     'Lotus Cobra',
@@ -957,7 +969,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Loran of the Third Path',
     () => [
-      trigEff('t5_loran_etb', 'etb', [sh('destroy_bonus:artifact_or_enchantment:none')], 'Vigilance. When Loran enters, destroy up to one target artifact or enchantment.'),
+      trigEff('t5_loran_etb', 'etb', [sh('destroy_bonus:artifact_or_enchantment:none')], 'When Loran enters, destroy up to one target artifact or enchantment.'),
       actEff('t5_loran_draw', { tap: true }, [sh('loran_draw')], '{T}: You and target opponent each draw a card.'),
     ],
   ],
@@ -967,15 +979,15 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Spark Double',
-    () => [staticEff('t5_spark_double', [sh('static_engine:clone_etb')], 'Enter as a nonlegendary copy of a creature or planeswalker you control with an extra +1/+1 or loyalty counter.')],
+    () => [manualStaticEff('t5_spark_double', 'Enter as a nonlegendary copy of a creature or planeswalker you control with an extra +1/+1 or loyalty counter.')],
   ],
   [
     'Goldspan Dragon',
-    () => [trigEff('t5_goldspan_dragon', 'attacks', [{ type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }], 'Flying, haste. Whenever Goldspan Dragon attacks, create a Treasure token. Treasures add two mana.')],
+    () => [trigEff('t5_goldspan_dragon', 'attacks', [{ type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }], 'Whenever Goldspan Dragon attacks, create a Treasure token. Treasures add two mana.')],
   ],
   [
     'Rampaging Baloths',
-    () => [trigEff('t5_rampaging_baloths', 'landfall', [{ type: 'create_token', count: 1, name: 'Beast', power: 4, toughness: 4, colors: ['G'], typeLine: 'Token Creature — Beast' }], 'Trample. Landfall — Create a 4/4 green Beast creature token.')],
+    () => [trigEff('t5_rampaging_baloths', 'landfall', [{ type: 'create_token', count: 1, name: 'Beast', power: 4, toughness: 4, colors: ['G'], typeLine: 'Token Creature — Beast' }], 'Landfall — Whenever a land you control enters, create a 4/4 green Beast creature token.')],
   ],
   [
     'Forgotten Ancient',
@@ -990,19 +1002,19 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Toski, Bearer of Secrets',
-    () => [trigEff('t5_toski_draw', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Uncounterable. Indestructible. Whenever a creature you control deals combat damage to a player, draw a card.')],
+    () => [trigEff('t5_toski_draw', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever a creature you control deals combat damage to a player, draw a card.')],
   ],
   [
     'Dauthi Voidwalker',
     () => [
-      staticEff('t5_dauthi_voidwalker_rep', [sh('static_engine:dauthi_exile')], 'Shadow. If a card would be put into an opponent\'s graveyard from anywhere, exile it with a void counter instead.'),
+      staticEff('t5_dauthi_voidwalker_rep', [sh('static_engine:dauthi_exile')], "Shadow. If a card would be put into an opponent's graveyard from anywhere, exile it with a void counter instead."),
       actEff('t5_dauthi_voidwalker_sac', { tap: true, sacrificeSelf: true }, [sh('generic_utility_resolve')], '{T}, Sacrifice: Play an exiled card with a void counter without paying its mana cost.'),
     ],
   ],
   [
     'Kutzil, Malamet Exemplar',
     () => [
-      staticEff('t5_kutzil_stax', [sh('static_engine:grand_abolisher')], 'Your opponents can\'t cast spells during your turn.'),
+      manualStaticEff('t5_kutzil_stax', "Your opponents can't cast spells during your turn."),
       trigEff('t5_kutzil_draw', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever modified creatures you control deal combat damage to a player, draw a card.'),
     ],
   ],
@@ -1024,8 +1036,8 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Kami of Whispered Hopes',
     () => [
-      staticEff('t5_kami_scales', [sh('static_engine:hardened_scales')], 'If +1/+1 counters would be put on a permanent you control, put that many plus one instead.'),
-      manaEff('t5_kami_mana', [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }], '{T}: Add X mana of any one color equal to Kami\'s power.'),
+      manualStaticEff('t5_kami_scales', 'If +1/+1 counters would be put on a permanent you control, put that many plus one instead.'),
+      manaEff('t5_kami_mana', [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }], "{T}: Add X mana of any one color equal to Kami's power."),
     ],
   ],
   [
@@ -1037,7 +1049,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Welcoming Vampire',
-    () => [trigEff('t5_welcoming_vampire', 'etb', [{ type: 'draw', amount: 1, target: 'self' }], 'Flying. Whenever a creature you control with power 2 or less enters, draw a card. This ability triggers only once each turn.')],
+    () => [trigEff('t5_welcoming_vampire', 'etb', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever a creature you control with power 2 or less enters, draw a card. This ability triggers only once each turn.')],
   ],
   [
     'Simian Spirit Guide',
@@ -1045,7 +1057,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Enduring Vitality',
-    () => [staticEff('t5_enduring_vitality', [sh('static_engine:creatures_tap_any_mana')], 'Vigilance. Creatures you control have "{T}: Add one mana of any color."')],
+    () => [manualStaticEff('t5_enduring_vitality', 'Vigilance. Creatures you control have "{T}: Add one mana of any color."')],
   ],
   [
     'Mondrak, Glory Dominus',
@@ -1056,7 +1068,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Sram, Senior Edificer',
-    () => [trigEff('t5_sram_draw', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever you cast an Aura, Equipment, or Vehicle spell, draw a card.')],
+    () => [trigEff('t5_sram_draw', 'cast_spell', [sh('v4:sram_draw')], 'Whenever you cast an Aura, Equipment, or Vehicle spell, draw a card.')],
   ],
   [
     'Ohran Frostfang',
@@ -1076,7 +1088,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Voice of Victory',
     () => [
-      staticEff('t5_voice_victory_stax', [sh('static_engine:grand_abolisher')], 'Your opponents can\'t cast spells during your turn.'),
+      manualStaticEff('t5_voice_victory_stax', "Your opponents can't cast spells during your turn."),
       trigEff('t5_voice_victory_mob', 'attacks', [{ type: 'create_token', count: 2, name: 'Warrior', power: 1, toughness: 1, colors: ['R'], typeLine: 'Token Creature — Warrior' }], 'Mobilize 2 — Create two 1/1 red Warrior tokens when attacking.'),
     ],
   ],
@@ -1086,7 +1098,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Hexing Squelcher',
-    () => [staticEff('t5_hexing_squelcher', [sh('static_engine:uncounterable_spells')], 'Spells you control can\'t be countered.')],
+    () => [manualStaticEff('t5_hexing_squelcher', "Spells you control can't be countered.")],
   ],
   [
     'Tatyova, Benthic Druid',
@@ -1107,22 +1119,22 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Crypt Ghast',
     () => [
       trigEff('t5_crypt_ghast_extort', 'cast_spell', [sh('extort')], 'Extort.'),
-      staticEff('t5_crypt_ghast_swamp', [sh('static_engine:swamp_mana_bonus')], 'Whenever you tap a Swamp for mana, add an additional {B}.'),
+      manualStaticEff('t5_crypt_ghast_swamp', 'Whenever you tap a Swamp for mana, add an additional {B}.'),
     ],
   ],
   [
     'Terror of the Peaks',
-    () => [trigEff('t5_terror_of_the_peaks', 'etb', [{ type: 'deal_damage', amount: 3, target: 'any' }], 'Flying. Whenever another creature you control enters, deal damage equal to its power to any target.')],
+    () => [trigEff('t5_terror_of_the_peaks', 'etb', [sh('v4:damage:target_any:target_power')], 'Whenever another creature you control enters, Terror of the Peaks deals damage equal to its power to any target.')],
   ],
 
   // ---- Unique Bundled Commander Deck Creatures & Commanders ----
   [
     'Knight of the White Orchid',
-    () => [trigEff('t5_knight_white_orchid', 'etb', [sh('conditional_ramp:plains:1:untapped:battlefield')], 'First strike. When Knight of the White Orchid enters, if an opponent controls more lands, fetch a Plains onto the battlefield.')],
+    () => [trigEff('t5_knight_white_orchid', 'etb', [sh('conditional_ramp:plains:1:untapped:battlefield')], 'When Knight of the White Orchid enters, if an opponent controls more lands, fetch a Plains onto the battlefield.')],
   ],
   [
     'Loyal Warhound',
-    () => [trigEff('t5_loyal_warhound', 'etb', [sh('conditional_ramp:plains:1:tapped:battlefield')], 'Vigilance. When Loyal Warhound enters, if an opponent controls more lands, fetch a basic Plains tapped.')],
+    () => [trigEff('t5_loyal_warhound', 'etb', [sh('conditional_ramp:plains:1:tapped:battlefield')], 'When Loyal Warhound enters, if an opponent controls more lands, fetch a basic Plains tapped.')],
   ],
   [
     'Serra Ascendant',
@@ -1130,7 +1142,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Gisela, Blade of Goldnight',
-    () => [staticEff('t5_gisela_damage', [sh('static_engine:gisela_damage')], 'Flying, first strike. Double damage dealt to opponents and halve damage dealt to you.')],
+    () => [manualStaticEff('t5_gisela_damage', 'Flying, first strike. Double damage dealt to opponents and halve damage dealt to you.')],
   ],
   [
     "Sephara, Sky's Blade",
@@ -1142,11 +1154,11 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Archangel of Tithes',
-    () => [staticEff('t5_archangel_tithes', [sh('static_engine:attack_tax')], 'Flying. Creatures cannot attack you unless their controller pays {1} per attacking creature.')],
+    () => [manualStaticEff('t5_archangel_tithes', 'Flying. Creatures cannot attack you unless their controller pays {1} per attacking creature.')],
   ],
   [
     'Angelic Skirmisher',
-    () => [trigEff('t5_angelic_skirmisher', 'attacks', [sh('commander_effect:angelic_skirmisher')], 'Flying. At the beginning of each combat, creatures you control gain first strike, vigilance, or lifelink until EOT.')],
+    () => [trigEff('t5_angelic_skirmisher', 'beginning_of_combat', [sh('commander_effect:angelic_skirmisher')], 'At the beginning of each combat, creatures you control gain first strike, vigilance, or lifelink until EOT.')],
   ],
   [
     'Iroas, God of Victory',
@@ -1166,19 +1178,19 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Hellkite Charger',
-    () => [trigEff('t5_hellkite_charger', 'attacks', [sh('extra_combat:true')], 'Flying, haste. Whenever Hellkite Charger attacks, pay {5}{R}{R} for an additional combat phase.')],
+    () => [trigEff('t5_hellkite_charger', 'attacks', [sh('optional_do:pay_{5}{R}{R}->extra_combat:true')], 'Whenever Hellkite Charger attacks, you may pay {5}{R}{R}. If you do, untap all attacking creatures and after this phase there is an additional combat phase.')],
   ],
   [
     'Akroma, Vision of Ixidor',
-    () => [trigEff('t5_akroma_combat', 'attacks', [sh('commander_effect:akroma_buff')], 'Partner. At beginning of combat, creatures you control get +1/+1 per keyword until EOT.')],
+    () => [trigEff('t5_akroma_combat', 'beginning_of_combat', [sh('commander_effect:akroma_buff')], 'At the beginning of each combat, creatures you control get +1/+1 per keyword until EOT.')],
   ],
   [
     'Odric, Lunarch Marshal',
-    () => [trigEff('t5_odric_combat', 'attacks', [sh('commander_effect:odric_share')], 'At beginning of combat, creatures you control share combat keywords until EOT.')],
+    () => [trigEff('t5_odric_combat', 'beginning_of_combat', [sh('commander_effect:odric_share')], 'At the beginning of each combat, creatures you control share combat keywords until EOT.')],
   ],
   [
     'Mangara, the Diplomat',
-    () => [trigEff('t5_mangara_draw', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Lifelink. Whenever an opponent attacks with 2+ creatures or casts their second spell, draw a card. This ability triggers only once each turn.')],
+    () => [trigEff('t5_mangara_draw', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent casts their second spell each turn, draw a card. This ability triggers only once each turn.')],
   ],
   [
     'Coiling Oracle',
@@ -1193,7 +1205,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Acidic Slime',
-    () => [trigEff('t5_acidic_slime', 'etb', [sh('destroy_bonus:art_ench_land:none')], 'Deathtouch. When Acidic Slime enters, destroy target artifact, enchantment, or land.')],
+    () => [trigEff('t5_acidic_slime', 'etb', [sh('destroy_bonus:art_ench_land:none')], 'When Acidic Slime enters, destroy target artifact, enchantment, or land.')],
   ],
   [
     'Scourge of Fleets',
@@ -1209,7 +1221,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Spore Frog',
-    () => [actEff('t5_spore_frog', { sacrificeSelf: true }, [sh('generic_utility_resolve')], 'Sacrifice Spore Frog: Prevent all combat damage that would be dealt this turn.')],
+    () => [actEff('t5_spore_frog', { sacrificeSelf: true }, [sh('v4:prevent_damage:combat')], 'Sacrifice Spore Frog: Prevent all combat damage that would be dealt this turn.')],
   ],
   [
     'Satyr Wayfinder',
@@ -1219,18 +1231,19 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Massacre Wurm',
     () => [
       trigEff('t5_massacre_wurm_etb', 'etb', [sh('scaling:massacre_wurm:etb')], 'When Massacre Wurm enters, creatures opponents control get -2/-2 until EOT.'),
-      trigEff('t5_massacre_wurm_dies', 'dies', [{ type: 'lose_life', amount: 2, target: 'each_opponent' }], 'Whenever a creature an opponent controls dies, that player loses 2 life.'),
+      trigEff('t5_massacre_wurm_dies', 'dies', [sh('v4:life:that_player:-2')], 'Whenever a creature an opponent controls dies, that player loses 2 life.'),
     ],
   ],
   [
     'Sheoldred, Whispering One',
     () => [
-      trigEff('t5_sheoldred_upkeep', 'upkeep', [sh('reanimate_filtered:creature:any:untapped:battlefield'), { type: 'sacrifice', cardType: 'creature', count: 1, target: 'each_opponent' }], 'Swampwalk. At beginning of upkeep, reanimate target creature; opponents sacrifice a creature.'),
+      trigEff('t5_sheoldred_upkeep', 'upkeep', [sh('reanimate_filtered:creature:any:untapped:battlefield')], 'At the beginning of your upkeep, return target creature card from your graveyard to the battlefield.'),
+      trigEff('t5_sheoldred_opp_upkeep', 'upkeep', [sh('v4:sac:active_player:creature:1')], "At the beginning of each opponent's upkeep, that player sacrifices a creature."),
     ],
   ],
   [
     'Avenger of the Fallen',
-    () => [trigEff('t5_avenger_fallen', 'attacks', [{ type: 'create_token', count: 1, name: 'Warrior', power: 1, toughness: 1, colors: ['B'], typeLine: 'Token Creature — Warrior' }], 'Deathtouch. Whenever Avenger of the Fallen attacks, create a 1/1 black Warrior token.')],
+    () => [trigEff('t5_avenger_fallen', 'attacks', [{ type: 'create_token', count: 1, name: 'Warrior', power: 1, toughness: 1, colors: ['B'], typeLine: 'Token Creature — Warrior' }], 'Whenever Avenger of the Fallen attacks, create a 1/1 black Warrior token.')],
   ],
   [
     'Vindictive Lich',
@@ -1263,12 +1276,19 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Snapcaster Mage',
-    () => [trigEff('t5_snapcaster_etb', 'etb', [sh('reanimate_filtered:instant_or_sorcery:any:untapped:hand')], 'Flash. When Snapcaster Mage enters, target instant or sorcery card in your graveyard gains flashback until end of turn.')],
+    () => [trigEff('t5_snapcaster_etb', 'etb', [sh('reanimate_filtered:instant_or_sorcery:any:untapped:hand')], 'When Snapcaster Mage enters, target instant or sorcery card in your graveyard gains flashback until end of turn.')],
   ],
 ];
 
 function normalizeKey(name: string): string {
-  return name.trim().replace(/[’‘]/g, "'").toLowerCase();
+  const s = name.trim().replace(/[’‘]/g, "'").toLowerCase();
+  if (s.includes(' // ')) {
+    const parts = s.split(' // ');
+    if (parts.length === 2 && parts[0].trim() === parts[1].trim()) {
+      return parts[0].trim();
+    }
+  }
+  return s;
 }
 
 const TOP500_MAP: Readonly<Record<string, EffectFactory>> = Object.freeze(

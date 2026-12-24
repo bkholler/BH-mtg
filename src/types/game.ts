@@ -85,7 +85,15 @@ export type TriggerCondition =
   | 'cast_spell'
   | 'landfall'
   | 'draw_card'
-  | 'gain_life';
+  | 'gain_life'
+  | 'beginning_of_combat'
+  | 'draw_step'
+  | 'sacrifice'
+  | 'discard'
+  | 'becomes_target'
+  | 'tap_for_mana'
+  | 'counters_put'
+  | 'lose_life';
 
 export type CompiledEffectAction =
   | { type: 'draw'; amount: number; target?: 'self' | 'each_player' | 'target_player' }

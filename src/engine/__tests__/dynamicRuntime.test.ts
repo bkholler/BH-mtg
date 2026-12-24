@@ -866,7 +866,7 @@ describe('Universal Dynamic Runtime Executor (dynamicRuntime.ts)', () => {
         'cascade',
         'storm',
         'v4:noop:look_hand',
-        'v4:static:ability:eminence_test',
+        'v4:static:ability:no_max_hand_size',
       ];
 
       for (const sid of scriptIds) {
@@ -887,10 +887,12 @@ describe('Universal Dynamic Runtime Executor (dynamicRuntime.ts)', () => {
       expect(runHandler(state, 'v4:static:').handled).toBe(false);
       expect(runHandler(state, 'v4:static:bogus_static_kind:foo').handled).toBe(false);
       expect(runHandler(state, 'v4:noop:').handled).toBe(false);
-      // All 6 valid v4:static kinds return true
-      for (const kind of ['tribal_pt', 'anthem_pt', 'anthem_kw', 'scale_pt', 'cost_reduce', 'ability']) {
+      // All 5 live v4:static evaluator kinds return true; v4:static:ability:* is strictly allowlisted (fail-closed!)
+      for (const kind of ['tribal_pt', 'anthem_pt', 'anthem_kw', 'scale_pt', 'cost_reduce']) {
         expect(runHandler(state, `v4:static:${kind}:test`).handled).toBe(true);
       }
+      expect(runHandler(state, 'v4:static:ability:no_max_hand_size').handled).toBe(true);
+      expect(runHandler(state, 'v4:static:ability:test').handled).toBe(false);
     });
 
     it('compiles real multi-keyword cards via compileCard and executes every emitted compilerPatterns scriptId cleanly', () => {

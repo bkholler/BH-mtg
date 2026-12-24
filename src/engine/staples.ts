@@ -282,7 +282,7 @@ const SCRIPTED_STAPLES: Record<string, () => CompiledCardEffect[]> = {
       timing: 'spell_resolution',
       actions: [{ type: 'scripted_handler', scriptId: 'generous_gift' }],
       description:
-        'Destroy target permanent. Its controller creates a 3/3 green Elephant creature token.',
+        'Destroy target permanent. Its controller creates a 3/3 white Elephant creature token.',
       tier: 'scripted',
     },
   ],
@@ -609,7 +609,13 @@ const SCRIPTED_STAPLES: Record<string, () => CompiledCardEffect[]> = {
  * Returns `CompiledCardEffect[]` if scripted, or `null` to fall through to the Oracle compiler.
  */
 export function getScriptedStapleEffects(card: CardData): CompiledCardEffect[] | null {
-  const lower = card.name.trim().toLowerCase();
+  let lower = card.name.trim().toLowerCase();
+  if (lower.includes(' // ')) {
+    const parts = lower.split(' // ');
+    if (parts.length === 2 && parts[0].trim() === parts[1].trim()) {
+      lower = parts[0].trim();
+    }
+  }
 
   if (SCRIPTED_STAPLES[lower]) {
     return SCRIPTED_STAPLES[lower]();

@@ -41,6 +41,14 @@ const VALID_TRIGGERS = new Set([
   'landfall',
   'draw_card',
   'gain_life',
+  'beginning_of_combat',
+  'draw_step',
+  'sacrifice',
+  'discard',
+  'becomes_target',
+  'tap_for_mana',
+  'counters_put',
+  'lose_life',
 ]);
 
 const VALID_ACTION_TYPES = new Set([
@@ -970,7 +978,9 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       const offZoneEff = effects.find((e) => e.timing === 'static');
       expect(offZoneEff, `Expected static off-battlefield reference on "${name}"`).toBeDefined();
       expect(offZoneEff!.activationCost).toBeUndefined();
-      expect(offZoneEff!.tier).toBe('scripted');
+      // Commander Ninjutsu is honestly marked manual until zone-cast hand/command-zone activation is implemented;
+      // Channel & Cycling handlers remain scripted.
+      expect(offZoneEff!.tier).toBe(name === "Yuriko, the Tiger's Shadow" ? 'manual' : 'scripted');
     }
 
     // No activated ability in the entire registry may carry an unenforced discard cost
