@@ -257,11 +257,19 @@ const PLAYMAT_RGB: Record<ManaColor, string> = {
   C: '156, 163, 175',
 };
 
+const NAMED_PLAYMAT_TINT_RGB: Record<Exclude<PlaymatTintMode, 'default'>, { rgb: string; secondaryRgb: string }> = {
+  slate: { rgb: '100, 116, 139', secondaryRgb: '71, 85, 105' },
+  forest: { rgb: '34, 150, 96', secondaryRgb: '16, 94, 62' },
+  velvet: { rgb: '147, 81, 196', secondaryRgb: '88, 38, 128' },
+  amber: { rgb: '217, 136, 52', secondaryRgb: '154, 78, 22' },
+  midnight: { rgb: '49, 102, 204', secondaryRgb: '24, 48, 114' },
+};
+
 /**
- * Computes a restrained Commander-tinted playmat surface style for either the
+ * Computes a restrained Commander or cosmetic playmat surface style for either the
  * Obsidian Matte tabletop or the warm Rustic Wood Table aesthetic.
- * - 'subtle': 7% ambient radial tint derived from the seat's Commander color identity.
- * - 'matte': 0% pure obsidian charcoal or pure unadorned walnut wood grain.
+ * - 'default': ambient radial tint derived from the seat's Commander color identity.
+ * - 'slate' | 'forest' | 'velvet' | 'amber' | 'midnight': bespoke table felt washes.
  */
 export function getCommanderPlaymatStyle(
   gameState: GameState,
@@ -275,13 +283,19 @@ export function getCommanderPlaymatStyle(
   const rusticSheen =
     'linear-gradient(180deg, rgba(242, 192, 122, 0.05) 0%, rgba(16, 8, 3, 0.14) 100%)';
 
-  if (tintMode === 'matte') {
-    return isRustic
-      ? {
-          backgroundColor: 'rgba(22, 13, 7, 0.24)',
-          backgroundImage: rusticSheen,
-        }
-      : { backgroundColor: baseBg };
+  const withRusticFinish = (layers: string[]): React.CSSProperties => ({
+    backgroundColor: baseBg,
+    backgroundImage: isRustic ? [...layers, rusticSheen].join(', ') : layers.join(', '),
+  });
+
+  if (tintMode !== 'default') {
+    const named = NAMED_PLAYMAT_TINT_RGB[tintMode] ?? NAMED_PLAYMAT_TINT_RGB.slate;
+    const primaryAlpha = tintMode === 'slate' ? (isRustic ? 0.06 : 0.05) : isRustic ? 0.13 : 0.12;
+    const secondaryAlpha = tintMode === 'slate' ? (isRustic ? 0.04 : 0.03) : isRustic ? 0.08 : 0.075;
+    return withRusticFinish([
+      `radial-gradient(ellipse at 32% 28%, rgba(${named.rgb}, ${primaryAlpha}) 0%, transparent 72%)`,
+      `radial-gradient(ellipse at 76% 74%, rgba(${named.secondaryRgb}, ${secondaryAlpha}) 0%, transparent 74%)`,
+    ]);
   }
 
   const player = gameState.players.find((p) => p.id === playerId);
@@ -299,10 +313,6 @@ export function getCommanderPlaymatStyle(
   }
 
   const colors = Array.from(identitySet);
-  const withRusticFinish = (layers: string[]): React.CSSProperties => ({
-    backgroundColor: baseBg,
-    backgroundImage: isRustic ? [...layers, rusticSheen].join(', ') : layers.join(', '),
-  });
 
   if (colors.length === 0) {
     return withRusticFinish([

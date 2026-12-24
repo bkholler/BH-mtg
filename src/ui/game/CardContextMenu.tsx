@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRightLeft,
+  ArrowUpRight,
   ChevronRight,
   Copy,
   Eye,
@@ -40,6 +41,7 @@ export interface CardContextMenuProps {
   myPlayerId: string;
   onClose: () => void;
   onOpenCardMods: (instanceId: string) => void;
+  onStartPointArrow?: (instance: CardInstance) => void;
   onDispatchAction: (action: GameAction) => void;
 }
 
@@ -55,6 +57,7 @@ export function CardContextMenu({
   myPlayerId,
   onClose,
   onOpenCardMods,
+  onStartPointArrow,
   onDispatchAction,
 }: CardContextMenuProps): React.JSX.Element | null {
   const instance = gameState.cards[menu.instanceId];
@@ -86,12 +89,13 @@ export function CardContextMenu({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        e.stopPropagation();
+        e.preventDefault();
+        e.stopImmediatePropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [onClose]);
 
   const battlefieldTargets = useMemo<CardInstance[]>(
@@ -213,6 +217,25 @@ export function CardContextMenu({
           </button>
         </div>
 
+        {/* Point Arrow (Cockatrice politics arrow — works in any zone, desktop & mobile!) */}
+        {onStartPointArrow && (
+          <div className="px-2 md:px-1.5 pb-1.5 mb-1 border-b" style={{ borderColor: 'var(--border-subtle)' }}>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onStartPointArrow(instance);
+                onClose();
+              }}
+              className={`${rowBtnClass} font-semibold`}
+              style={{ color: 'var(--accent-hover)' }}
+            >
+              <ArrowUpRight className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
+              Point Arrow...
+            </button>
+          </div>
+        )}
+
         {/* Section 1: Play / Move Quick Actions (Top of menu when NOT on battlefield!) */}
         {!isBattlefield && (
           <div className="px-2 md:px-1.5 pb-1.5 mb-1 border-b space-y-0.5" style={{ borderColor: 'var(--border-subtle)' }}>
@@ -255,26 +278,31 @@ export function CardContextMenu({
               <ArrowRightLeft className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
               Put on Stack
             </button>
-            {instance.zone === 'hand' && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() =>
-                  dispatchAndClose({
-                    type: 'MANUAL_REVEAL_CARDS',
-                    playerId: myPlayerId,
-                    instanceIds: [instance.instanceId],
-                    toPlayers: 'all',
-                    hide: Boolean(instance.revealedToAll),
-                  })
-                }
-                className={rowBtnClass}
-                style={{ color: 'var(--status-warning)' }}
-              >
-                <Eye className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
-                {instance.revealedToAll ? 'Hide Revealed Card' : 'Reveal Card to Table'}
-              </button>
-            )}
+            {instance.zone === 'hand' && (() => {
+              const isPubliclyRevealed = Boolean(
+                instance.revealedToAll || instance.revealedTo?.includes('all')
+              );
+              return (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    dispatchAndClose({
+                      type: 'MANUAL_REVEAL_CARDS',
+                      playerId: myPlayerId,
+                      instanceIds: [instance.instanceId],
+                      toPlayers: 'all',
+                      hide: isPubliclyRevealed,
+                    })
+                  }
+                  className={rowBtnClass}
+                  style={{ color: 'var(--status-warning)' }}
+                >
+                  <Eye className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
+                  {isPubliclyRevealed ? 'Hide Revealed Card' : 'Reveal Card to Table'}
+                </button>
+              );
+            })()}
           </div>
         )}
 

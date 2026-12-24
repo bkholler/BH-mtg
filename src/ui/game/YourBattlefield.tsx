@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Crosshair,
   Crown,
+  Eye,
   Flame,
   Folder,
   FolderPlus,
@@ -24,12 +25,13 @@ import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
   getGoadConstraints,
+  getKnownTopLibraryCardForViewer,
   getPlayerBoardPower,
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
 } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
-import type { CardInstance, GameAction, GameState, TargetRef } from '@/types';
+import type { CardInstance, GameAction, GameState, RoomTablePing, TargetRef } from '@/types';
 import {
   BattlefieldCard,
   createTouchContextEvent,
@@ -66,6 +68,9 @@ import {
   type SpellTargetPromptSpec,
 } from './helpers';
 import { PlayerMarkersBar } from './PlayerMarkersBar';
+import { SeatPingBubble } from './tablePings';
+
+const EMPTY_ID_SET = new Set<string>();
 
 export interface PendingCastDraft {
   instanceId: string;
@@ -88,6 +93,7 @@ export interface YourBattlefieldProps {
   animationsEnabled: boolean;
   pinnedCardId: string | null;
   canTapForManaIds: Set<string>;
+  autoTapPreviewIds?: Set<string>;
   activatablePermanentIds: Set<string>;
   castableSpellIds: Set<string>;
   canAttackIds: Set<string>;
@@ -132,6 +138,9 @@ export interface YourBattlefieldProps {
   onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onDispatchAction: (action: GameAction) => void;
+  /** Optional read-only spectator mode flag & active table ping speech bubble for this seat. */
+  isSpectator?: boolean;
+  activePing?: RoomTablePing | null;
 }
 
 export function YourBattlefield({
@@ -145,6 +154,7 @@ export function YourBattlefield({
   animationsEnabled,
   pinnedCardId,
   canTapForManaIds,
+  autoTapPreviewIds,
   activatablePermanentIds,
   castableSpellIds,
   canAttackIds,
@@ -184,6 +194,8 @@ export function YourBattlefield({
   onCardContextMenu,
   onLibraryContextMenu,
   onDispatchAction,
+  isSpectator = false,
+  activePing = null,
 }: YourBattlefieldProps): React.JSX.Element {
   const [stackBasicLands, setStackBasicLands] = useState(true);
   const [collapsedZones, setCollapsedZones] = useState<Record<string, boolean>>({});
@@ -221,12 +233,14 @@ export function YourBattlefield({
   const playmatStyle = getCommanderPlaymatStyle(gameState, myPlayerId, playmatTint, tableTheme);
 
   const isBeginningOfCombat =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'beginning_of_combat' &&
     isMyTurn &&
     livingOpponents.length > 0;
 
   const isDeclareAttackers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_attackers' &&
     gameState.combat.attackers.length === 0 &&
@@ -234,6 +248,7 @@ export function YourBattlefield({
     livingOpponents.length > 0;
 
   const hasDeclaredAttackersWaitingBlockers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_attackers' &&
     gameState.combat.attackers.length > 0 &&
@@ -248,6 +263,7 @@ export function YourBattlefield({
   );
 
   const isDeclareBlockers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_blockers' &&
     hasPriority &&
@@ -255,6 +271,7 @@ export function YourBattlefield({
     incomingAttackers.length > 0;
 
   const isWaitingOtherBlockers =
+    !isSpectator &&
     gameState.status === 'playing' &&
     gameState.step === 'declare_blockers' &&
     gameState.combat.attackers.length > 0 &&
@@ -400,6 +417,10 @@ export function YourBattlefield({
   }, [gameState.players, gameState.cards, myPlayer, myPlayerId]);
 
   const handleOwnPermanentClick = (instance: CardInstance) => {
+    if (isSpectator) {
+      onInspectPin(instance.instanceId);
+      return;
+    }
     if (isCardTargetable(instance)) {
       onTargetCard(instance);
       return;
@@ -431,6 +452,7 @@ export function YourBattlefield({
   };
 
   const handleDropOnCard = (payload: CardDragPayload, targetInst: CardInstance) => {
+    if (isSpectator) return;
     if (payload.source === 'hand' || payload.source === 'command') {
       onDropCardToCast?.(payload, { type: 'card', instanceId: targetInst.instanceId });
       return;
@@ -467,7 +489,10 @@ export function YourBattlefield({
   const makeTrayDropHandlers = (
     trayKey: string,
     target: { kind: 'zone'; zone: BoardZoneTarget } | { kind: 'custom'; groupName: string } | { kind: 'new_group' },
-  ) => ({
+  ) =>
+    isSpectator
+      ? {}
+      : {
     onDragOver: (e: React.DragEvent) => {
       const payload = activeDrag ?? getActiveCardDrag();
       if (!payload) return;
@@ -521,7 +546,7 @@ export function YourBattlefield({
         onCardDragChange?.(null);
       }
     },
-  });
+  };
 
   const renderCard = (inst: CardInstance, cardSize: 'sm' | 'md' = 'md') => {
     const draftTarget = draftAttackers[inst.instanceId];
@@ -562,14 +587,15 @@ export function YourBattlefield({
         gameState={gameState}
         instance={inst}
         myPlayerId={myPlayerId}
-        isOwnPermanent
+        isOwnPermanent={!isSpectator}
+        isSpectator={isSpectator}
         cardStyle={cardStyle}
         size={cardSize}
         vfxPulse={vfxCardPulses[inst.instanceId]}
         animationsEnabled={animationsEnabled}
         isSelected={pinnedCardId === inst.instanceId || selectedBlockerId === inst.instanceId}
-        canTapForMana={canTapForManaIds.has(inst.instanceId)}
-        canActivate={activatablePermanentIds.has(inst.instanceId)}
+        canTapForMana={!isSpectator && canTapForManaIds.has(inst.instanceId)}
+        canActivate={!isSpectator && activatablePermanentIds.has(inst.instanceId)}
         canAttack={isDeclareAttackers && canAttackIds.has(inst.instanceId)}
         isDraftAttacker={Boolean(draftTarget)}
         draftDefenderName={defenderName}
@@ -581,14 +607,15 @@ export function YourBattlefield({
         blockOrderIndex={blockOrderIndex}
         isTargetable={isCardTargetable(inst)}
         isTargeted={isCardTargeted(inst.instanceId)}
-        draggableCard
-        onCardDragChange={onCardDragChange}
-        onDropOnCard={handleDropOnCard}
+        isAutoTapPreview={!isSpectator && Boolean(autoTapPreviewIds?.has(inst.instanceId))}
+        draggableCard={!isSpectator}
+        onCardDragChange={isSpectator ? undefined : onCardDragChange}
+        onDropOnCard={isSpectator ? undefined : handleDropOnCard}
         onInspectHover={onInspectHover}
         onInspectPin={onInspectPin}
-        onPrimaryAction={handleOwnPermanentClick}
-        onOpenCardMods={onOpenCardMods}
-        onCardContextMenu={onCardContextMenu}
+        onPrimaryAction={isSpectator ? (c) => onInspectPin(c.instanceId) : handleOwnPermanentClick}
+        onOpenCardMods={isSpectator ? undefined : onOpenCardMods}
+        onCardContextMenu={isSpectator ? undefined : onCardContextMenu}
         onDispatchAction={onDispatchAction}
       />
     );
@@ -614,6 +641,7 @@ export function YourBattlefield({
   // Right-flank zone piles
   const cmdZoneIds = gameState.zones.command[myPlayerId] ?? [];
   const libraryCount = gameState.zones.libraries[myPlayerId]?.length ?? 0;
+  const knownOwnTopLib = getKnownTopLibraryCardForViewer(gameState, myPlayerId, myPlayerId);
   const graveyardIds = gameState.zones.graveyards[myPlayerId] ?? [];
   const topGraveyardCard =
     graveyardIds.length > 0 ? gameState.cards[graveyardIds[graveyardIds.length - 1]] : undefined;
@@ -670,19 +698,22 @@ export function YourBattlefield({
       {/* Your Seat HUD Bar */}
       {myPlayer && (
         <div
-          className="flex flex-wrap items-center justify-between gap-1.5 md:gap-2 px-2 py-1 md:px-3 md:py-1.5 border-b shrink-0"
+          data-player-id={myPlayerId}
+          data-arrow-player={myPlayerId}
+          className="relative flex flex-wrap items-center justify-between gap-1.5 md:gap-2 px-2 py-1 md:px-3 md:py-1.5 border-b shrink-0"
           style={{
             backgroundColor: 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.72))',
             borderColor: 'var(--border-subtle)',
           }}
         >
+          {activePing && <SeatPingBubble key={activePing.id} ping={activePing} align="left" />}
           <div className="flex items-center gap-1.5 sm:gap-2.5 md:gap-3 flex-wrap">
             <div className="flex items-center gap-1.5">
               <span className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
                 {myPlayer.name}
               </span>
               <span className="text-[10px] uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
-                (You)
+                {isSpectator ? '(Focused Seat)' : '(You)'}
               </span>
             </div>
 
@@ -741,6 +772,27 @@ export function YourBattlefield({
             <span className="text-[11px] font-mono" style={{ color: 'var(--text-muted)' }}>
               Land Drops: <strong style={{ color: 'var(--text-secondary)' }}>{myPlayer.landPlaysRemaining}</strong>
             </span>
+
+            {knownOwnTopLib && (
+              <button
+                type="button"
+                data-card-id={knownOwnTopLib.instanceId}
+                data-testid={`own-known-top-lib-${knownOwnTopLib.instanceId}`}
+                onClick={() => onInspectPin(knownOwnTopLib.instanceId)}
+                onMouseEnter={() => onInspectHover(knownOwnTopLib.instanceId)}
+                onMouseLeave={() => onInspectHover(null)}
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer hover:brightness-115 max-w-[180px]"
+                style={{
+                  backgroundColor: 'rgba(59, 130, 246, 0.16)',
+                  color: 'var(--accent-hover)',
+                  border: '1px solid rgba(59, 130, 246, 0.42)',
+                }}
+                title={`Revealed top card of your library: ${knownOwnTopLib.card.name}`}
+              >
+                <Eye className="w-3 h-3 shrink-0" aria-hidden="true" />
+                <span className="truncate">Top: {knownOwnTopLib.card.name}</span>
+              </button>
+            )}
 
             <PlayerMarkersBar gameState={gameState} player={myPlayer} />
 
@@ -1715,16 +1767,19 @@ export function YourBattlefield({
                       <StackedLandTile
                         key={stack[0].card.name}
                         instances={stack}
-                        canTapForManaIds={canTapForManaIds}
+                        canTapForManaIds={isSpectator ? EMPTY_ID_SET : canTapForManaIds}
+                        autoTapPreviewIds={isSpectator ? undefined : autoTapPreviewIds}
+                        animationsEnabled={animationsEnabled}
                         myPlayerId={myPlayerId}
                         cardStyle={cardStyle}
                         size="sm"
-                        isTargetable={stack.some((s) => isCardTargetable(s))}
-                        onCardDragChange={onCardDragChange}
+                        readOnly={isSpectator}
+                        isTargetable={!isSpectator && stack.some((s) => isCardTargetable(s))}
+                        onCardDragChange={isSpectator ? undefined : onCardDragChange}
                         onInspectHover={onInspectHover}
                         onInspectPin={onInspectPin}
                         onTargetInstance={onTargetCard}
-                        onCardContextMenu={onCardContextMenu}
+                        onCardContextMenu={isSpectator ? undefined : onCardContextMenu}
                         onDispatchAction={onDispatchAction}
                       />
                     ))}
@@ -1773,15 +1828,21 @@ export function YourBattlefield({
                     if (!inst) return null;
                     const inCmdZone = cmdZoneIds.includes(cmdId);
                     const tax = myPlayer?.commanderTax[cmdId] ?? 0;
-                    const canCast = inCmdZone && castableSpellIds.has(cmdId);
+                    const canCast = !isSpectator && inCmdZone && castableSpellIds.has(cmdId);
                     const fullImg = getCardFullImageUrl(inst.card);
                     const artCrop = getCardArtUrl(inst.card);
 
                     return (
                       <div
                         key={cmdId}
-                        draggable={inCmdZone}
+                        data-card-id={cmdId}
+                        draggable={!isSpectator && inCmdZone}
                         onDragStart={(e) => {
+                          if (isSpectator) return;
+                          if (e.shiftKey) {
+                            e.preventDefault();
+                            return;
+                          }
                           if (!inCmdZone) return;
                           const payload: CardDragPayload = {
                             source: 'command',
@@ -1797,7 +1858,11 @@ export function YourBattlefield({
                           onCardDragChange?.(null);
                         }}
                         className={`w-[88px] rounded-[6px] border overflow-hidden flex flex-col transition-all ${
-                          inCmdZone ? 'cursor-grab active:cursor-grabbing' : 'opacity-60'
+                          !isSpectator && inCmdZone
+                            ? 'cursor-grab active:cursor-grabbing'
+                            : inCmdZone
+                              ? ''
+                              : 'opacity-60'
                         }`}
                         style={{
                           backgroundColor: 'var(--mtg-card-bg, #141821)',
@@ -1909,7 +1974,7 @@ export function YourBattlefield({
               </div>
             </div>
 
-            {/* Physical Stacked Library Pile */}
+            {/* Physical Stacked Library Pile (styled with active CSS Card Sleeve) */}
             <button
               type="button"
               onClick={() => {
@@ -1918,20 +1983,16 @@ export function YourBattlefield({
               }}
               onContextMenu={(e) => onLibraryContextMenu?.(e, myPlayerId)}
               {...libLongPress.handlers}
-              className="w-[96px] lg:w-full rounded-[7px] border px-2 py-1.5 flex items-center justify-between gap-1.5 mtg-library-pile cursor-pointer transition-transform hover:-translate-y-0.5"
-              style={{
-                background: 'var(--mtg-library-bg, linear-gradient(145deg, #1b2230 0%, #10141c 100%))',
-                borderColor: 'var(--border-subtle)',
-              }}
+              className="w-[96px] lg:w-full rounded-[7px] border px-2 py-1.5 flex items-center justify-between gap-1.5 mtg-library-pile mtg-card-back cursor-pointer transition-transform hover:-translate-y-0.5"
               title="Inspect or search Library (Tabletop Assist)"
             >
               <div className="flex items-center gap-1.5">
                 <BookOpen className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
-                <span className="text-[10px] uppercase tracking-wider font-medium" style={{ color: 'var(--text-secondary)' }}>
+                <span className="text-[10px] uppercase tracking-wider font-medium" style={{ color: 'var(--text-primary)' }}>
                   Library
                 </span>
               </div>
-              <span className="font-mono text-sm font-bold leading-none" style={{ color: 'var(--text-primary)' }}>
+              <span className="font-mono text-sm font-bold leading-none px-1 rounded" style={{ backgroundColor: 'rgba(11, 13, 17, 0.65)', color: 'var(--text-primary)' }}>
                 {libraryCount}
               </span>
             </button>

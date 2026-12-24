@@ -65,6 +65,7 @@ import {
   getInternalTagValue,
   isLegalAuraHost,
   moveCardToZone,
+  recordTurnLifeChange,
   registerZoneTriggerHooks,
   removeInternalTag,
   removePermanentFromCombat,
@@ -3144,6 +3145,7 @@ function rampBasicLandForPlayer(
     moveCardToZone(state, foundId, toZone, {
       toOwnerId: playerId,
       tapped,
+      revealTo: toZone === 'hand' ? ['all'] : undefined,
       events,
       onEnteredBattlefield: (enteredId) => {
         fireTriggers(state, 'etb', { sourceInstanceId: enteredId }, events);
@@ -3201,6 +3203,7 @@ function executeScriptedHandler(
         const lifeRep = applyLifeChangeReplacements(state, targetController.id, gain);
         if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
           targetController.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, targetController.id, lifeRep.finalDelta);
           incrementPlayerTurnCounter(state, targetController.id, 'life_gained_t', lifeRep.finalDelta);
           const msg = `Swords to Plowshares exiles ${target.card.name}; ${targetController.name} gains ${lifeRep.finalDelta} life.`;
           events.push(msg);
@@ -3342,10 +3345,15 @@ function executeScriptedHandler(
         (c) => !isLand(c.card) && c.controllerId !== controllerId
       );
       if (explicitTarget) {
+        const wasFaceDown = Boolean(explicitTarget.faceDown);
         moveCardToZone(state, explicitTarget.instanceId, 'hand', { events });
-        const msg = `Cyclonic Rift returns ${explicitTarget.card.name} to its owner's hand.`;
+        const targetLabel = wasFaceDown ? 'a face-down permanent' : explicitTarget.card.name;
+        const msg = `Cyclonic Rift returns ${targetLabel} to its owner's hand.`;
         events.push(msg);
-        appendLog(state, 'zone', msg, { actorPlayerId: controllerId, cardName: explicitTarget.card.name });
+        appendLog(state, 'zone', msg, {
+          actorPlayerId: controllerId,
+          cardName: wasFaceDown ? undefined : explicitTarget.card.name,
+        });
       } else {
         const toBounce = state.zones.battlefield.filter((id) => {
           const c = state.cards[id];
@@ -3533,6 +3541,7 @@ function executeScriptedHandler(
             const lifeRep = applyLifeChangeReplacements(state, opp.id, -dmgRep.finalAmount);
             if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
               opp.life += lifeRep.finalDelta;
+              recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
               if (lifeRep.finalDelta < 0) {
                 fireTriggers(
                   state,
@@ -3901,6 +3910,7 @@ function executeAction(
         const rep = applyLifeChangeReplacements(state, p.id, act.amount);
         if (!rep.blocked && rep.finalDelta > 0) {
           p.life += rep.finalDelta;
+          recordTurnLifeChange(state, p.id, rep.finalDelta);
           incrementPlayerTurnCounter(state, p.id, 'life_gained_t', rep.finalDelta);
           events.push(`${p.name} gains ${rep.finalDelta} life (now ${p.life}).`);
           fireTriggers(state, 'gain_life', { actorPlayerId: p.id, xValue: rep.finalDelta }, events);
@@ -3923,6 +3933,7 @@ function executeAction(
           const rep = applyLifeChangeReplacements(state, opp.id, -act.amount);
           if (!rep.blocked && rep.finalDelta !== 0) {
             opp.life += rep.finalDelta;
+            recordTurnLifeChange(state, opp.id, rep.finalDelta);
             events.push(`${opp.name} loses ${Math.abs(rep.finalDelta)} life (now ${opp.life}).`);
             if (rep.finalDelta < 0) {
               fireTriggers(
@@ -3968,6 +3979,7 @@ function executeAction(
         const rep = applyLifeChangeReplacements(state, p.id, -act.amount);
         if (!rep.blocked && rep.finalDelta !== 0) {
           p.life += rep.finalDelta;
+          recordTurnLifeChange(state, p.id, rep.finalDelta);
           events.push(`${p.name} loses ${Math.abs(rep.finalDelta)} life (now ${p.life}).`);
           if (rep.finalDelta < 0) {
             fireTriggers(
@@ -4017,6 +4029,7 @@ function executeAction(
         const lifeRep = applyLifeChangeReplacements(state, p.id, -rep.finalAmount);
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
           p.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, p.id, lifeRep.finalDelta);
           if (lifeRep.finalDelta < 0) {
             fireTriggers(
               state,
@@ -4123,6 +4136,7 @@ function executeAction(
         const lifeRep = applyLifeChangeReplacements(state, controller.id, totalDealt);
         if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
           controller.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, controller.id, lifeRep.finalDelta);
           incrementPlayerTurnCounter(state, controller.id, 'life_gained_t', lifeRep.finalDelta);
           events.push(`${controller.name} gains ${lifeRep.finalDelta} life from Lifelink.`);
           fireTriggers(state, 'gain_life', { actorPlayerId: controller.id, xValue: lifeRep.finalDelta }, events);
@@ -4282,8 +4296,10 @@ function executeAction(
         };
         const target = getTargetPermanentFromRefs(state, stackItem.targets, controllerId, pred);
         if (target) {
+          const wasFaceDown = Boolean(target.faceDown);
           moveCardToZone(state, target.instanceId, 'hand', { events });
-          events.push(`${target.card.name} returned to owner's hand.`);
+          const targetLabel = wasFaceDown ? 'A face-down permanent' : target.card.name;
+          events.push(`${targetLabel} returned to owner's hand.`);
         }
       }
       return undefined;
@@ -4376,6 +4392,12 @@ function executeAction(
         };
       });
 
+      const sourceCard = state.cards[stackItem.sourceInstanceId]?.card ?? stackItem.card;
+      const oracleSaysReveal = Boolean(
+        sourceCard?.oracleText && /\breveal\b/i.test(sourceCard.oracleText)
+      );
+      const revealTutoredCard = Boolean(act.reveal || oracleSaysReveal || act.filter !== 'any');
+
       state.pendingChoice = {
         id: `choice_tutor_${state.actionSequence}_${state.log.length}`,
         kind: 'tutor',
@@ -4387,6 +4409,7 @@ function executeAction(
         maxSelections: 1,
         options,
         candidateInstanceIds: matches.slice(0, 60),
+        revealTutoredCard,
       };
       return undefined;
     }

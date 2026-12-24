@@ -3,6 +3,8 @@ import type {
   GameLogCategory,
   GameState,
   PlayerState,
+  StackItem,
+  TurnStats,
   ZoneType,
 } from '@/types';
 import {
@@ -49,6 +51,8 @@ export interface MoveCardOptions {
   activeFaceIndex?: number;
   /** Explicit private viewer list when entering a zone face-down. */
   visibleToPlayerIds?: string[];
+  /** Explicit known-card viewers when entering `hand` or `library` (e.g. `['all']` on revealed tutors). */
+  revealTo?: string[];
   events?: string[];
   onDied?: (instanceId: string, controllerId: string) => void;
   onEnteredBattlefield?: (instanceId: string) => void;
@@ -127,6 +131,146 @@ export function removeInternalTag(card: CardInstance, key: string): void {
     .map((p) => p.trim())
     .filter((p) => p.length > 0 && !p.startsWith(prefix));
   card.notes = kept.length > 0 ? kept.join(TAG_SEP) : undefined;
+}
+
+/** Create a fresh zeroed `TurnStats` snapshot. */
+export function createEmptyTurnStats(): TurnStats {
+  return {
+    spellsCastThisTurn: 0,
+    creaturesDiedThisTurn: 0,
+    creaturesDiedByPlayer: {},
+    lifeGainedByPlayer: {},
+    lifeLostByPlayer: {},
+    landsPlayedByPlayer: {},
+  };
+}
+
+/** Lazily initialize `state.turnStats` on states created without it (backwards-compatible with saved snapshots). */
+export function ensureTurnStats(state: GameState): TurnStats {
+  if (!state.turnStats) {
+    state.turnStats = {
+      spellsCastThisTurn: state.players.reduce((sum, p) => sum + Math.max(0, p.cardsCastThisTurn ?? 0), 0),
+      creaturesDiedThisTurn: 0,
+      creaturesDiedByPlayer: {},
+      lifeGainedByPlayer: {},
+      lifeLostByPlayer: {},
+      landsPlayedByPlayer: {},
+    };
+  }
+  return state.turnStats;
+}
+
+/** Reset all per-turn counters cleanly at the start of every turn. */
+export function resetTurnStats(state: GameState): void {
+  state.turnStats = createEmptyTurnStats();
+  for (const p of state.players) {
+    p.cardsCastThisTurn = 0;
+    p.spellsCastThisTurn = 0;
+    p.creaturesDiedThisTurn = 0;
+    p.lifeGainedThisTurn = 0;
+    p.lifeLostThisTurn = 0;
+    p.landsPlayedThisTurn = 0;
+  }
+}
+
+/** Increment Storm count (total spells cast this turn across all players) and per-player spell counters cleanly. */
+export function recordTurnSpellCast(state: GameState, playerId: string): void {
+  // Always ensure turnStats BEFORE mutating `cardsCastThisTurn` so legacy snapshots never double-count!
+  const stats = ensureTurnStats(state);
+  stats.spellsCastThisTurn += 1;
+  const player = state.players.find((p) => p.id === playerId);
+  if (player) {
+    player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+    player.spellsCastThisTurn = player.cardsCastThisTurn;
+  }
+}
+
+/**
+ * Flush a queue of simultaneous triggered abilities onto `state.stack` in APNAP order.
+ * Pauses with `state.pendingTriggerOrder` whenever a living, non-bot player who opted into
+ * `manualTriggerOrdering === true` controls 2+ consecutive triggers in the queue.
+ */
+export function flushTriggerQueueAPNAP(
+  state: GameState,
+  queue: StackItem[],
+  events: string[]
+): void {
+  if (queue.length === 0) return;
+
+  let cursor = 0;
+  while (cursor < queue.length) {
+    const controllerId = queue[cursor].controllerId;
+    let end = cursor + 1;
+    while (end < queue.length && queue[end].controllerId === controllerId) {
+      end += 1;
+    }
+
+    const batch = queue.slice(cursor, end);
+    const remaining = queue.slice(end);
+    const ctrl = state.players.find((p) => p.id === controllerId);
+
+    if (!ctrl || ctrl.eliminated) {
+      cursor = end;
+      continue;
+    }
+
+    if (batch.length >= 2 && ctrl.manualTriggerOrdering && !ctrl.isBot) {
+      state.pendingTriggerOrder = {
+        id: `trig_order_${state.actionSequence}_${state.stack.length}_${controllerId}`,
+        controllerId: ctrl.id,
+        items: batch,
+        remainingQueue: remaining.length > 0 ? remaining : undefined,
+      };
+      const msg = `${ctrl.name} has ${batch.length} simultaneous triggers to order on the stack.`;
+      events.push(msg);
+      return;
+    }
+
+    for (const item of batch) {
+      state.stack.push(item);
+    }
+    cursor = end;
+  }
+}
+
+/** Increment per-turn creatures-died counters (total + controller breakdown) per CR 700.4. */
+export function recordTurnCreatureDied(state: GameState, controllerId: string): void {
+  const stats = ensureTurnStats(state);
+  stats.creaturesDiedThisTurn += 1;
+  stats.creaturesDiedByPlayer[controllerId] = (stats.creaturesDiedByPlayer[controllerId] ?? 0) + 1;
+  const player = state.players.find((p) => p.id === controllerId);
+  if (player) {
+    player.creaturesDiedThisTurn = (player.creaturesDiedThisTurn ?? 0) + 1;
+  }
+}
+
+/** Track positive life gain and negative life loss (damage, drain, life payments) separately for the current turn. */
+export function recordTurnLifeChange(state: GameState, playerId: string, delta: number): void {
+  if (state.status !== 'playing' || !Number.isFinite(delta) || delta === 0) return;
+  const stats = ensureTurnStats(state);
+  const player = state.players.find((p) => p.id === playerId);
+  if (delta > 0) {
+    stats.lifeGainedByPlayer[playerId] = (stats.lifeGainedByPlayer[playerId] ?? 0) + delta;
+    if (player) {
+      player.lifeGainedThisTurn = (player.lifeGainedThisTurn ?? 0) + delta;
+    }
+  } else {
+    const lost = Math.abs(delta);
+    stats.lifeLostByPlayer[playerId] = (stats.lifeLostByPlayer[playerId] ?? 0) + lost;
+    if (player) {
+      player.lifeLostThisTurn = (player.lifeLostThisTurn ?? 0) + lost;
+    }
+  }
+}
+
+/** Increment per-turn lands-played counter for `playerId`. */
+export function recordTurnLandPlayed(state: GameState, playerId: string): void {
+  const stats = ensureTurnStats(state);
+  stats.landsPlayedByPlayer[playerId] = (stats.landsPlayedByPlayer[playerId] ?? 0) + 1;
+  const player = state.players.find((p) => p.id === playerId);
+  if (player) {
+    player.landsPlayedThisTurn = (player.landsPlayedThisTurn ?? 0) + 1;
+  }
 }
 
 /** Remove a permanent from active combat declarations (CR 506.4). */
@@ -291,6 +435,11 @@ export function moveCardToZone(
 
   const fromZone = card.zone;
   const previousControllerId = card.controllerId;
+  // Snapshot creature status BEFORE clearing battlefield overrides / activeFaceIndex (CR 700.4)
+  const wasActiveCreatureOnBf =
+    fromZone === 'battlefield' &&
+    !isPhasedOut(card) &&
+    isActiveCreature(card, state.turnNumber);
 
   // CR 614.4 & 614.10a: Evaluate zone-change replacements BEFORE removing card from battlefield or
   // stripping battlefield state (so Rest in Peace exiles itself on destruction, Humility suppresses
@@ -489,6 +638,11 @@ export function moveCardToZone(
     }
   }
 
+  // CR 700.4: Track creature death (battlefield -> graveyard, including tokens & commanders before CR 903.9a replacement)
+  if (state.status === 'playing' && wasActiveCreatureOnBf && replacedZone === 'graveyard') {
+    recordTurnCreatureDied(state, previousControllerId);
+  }
+
   // CR 111.7 & 603.10a: Tokens leaving battlefield briefly enter destination (firing `dies` & `leaves_battlefield`) BEFORE ceasing to exist
   if (card.isToken && replacedZone !== 'battlefield') {
     card.zone = replacedZone;
@@ -539,9 +693,13 @@ export function moveCardToZone(
     card.activeFaceIndex = options.activeFaceIndex;
   }
 
-  // TRAP 2.2: Cleanly manage faceDown / visibility flags on zone transitions so a face-down card
-  // leaving battlefield/exile NEVER stays stuck invisible in graveyard/hand/library!
+  // TRAP 2.2: Cleanly manage faceDown / visibility / revealedTo flags on zone transitions so a face-down card
+  // leaving battlefield/exile NEVER stays stuck invisible AND stale `revealedTo` NEVER leaks across zones!
+  const wasFaceDown = Boolean(card.faceDown);
   if (fromZone !== finalZone) {
+    removeInternalTag(card, 'static_top_reveal');
+    card.revealedTo = undefined;
+
     if (options.faceDown === true) {
       card.faceDown = true;
       card.revealedToAll = false;
@@ -553,6 +711,25 @@ export function moveCardToZone(
       card.revealedToAll = false;
       card.visibleToPlayerIds = undefined;
     }
+
+    // Known-card memory (MTG Arena):
+    // 1. Explicit revealTo (e.g. tutor effects with "reveal") applies when entering hand/library.
+    // 2. Any face-up card returned/bounced from a public zone (battlefield, stack, graveyard, exile, command)
+    //    into a player's hand is automatically known to the entire table (`revealedTo: ['all']`).
+    if (options.revealTo && options.revealTo.length > 0 && (finalZone === 'hand' || finalZone === 'library')) {
+      card.revealedTo = Array.from(new Set(options.revealTo));
+    } else if (
+      finalZone === 'hand' &&
+      !wasFaceDown &&
+      options.faceDown !== true &&
+      (fromZone === 'battlefield' ||
+        fromZone === 'stack' ||
+        fromZone === 'graveyard' ||
+        fromZone === 'exile' ||
+        fromZone === 'command')
+    ) {
+      card.revealedTo = ['all'];
+    }
   } else {
     if (options.faceDown !== undefined) {
       card.faceDown = options.faceDown;
@@ -561,6 +738,14 @@ export function moveCardToZone(
       } else if (options.visibleToPlayerIds) {
         card.visibleToPlayerIds = Array.from(new Set(options.visibleToPlayerIds));
       }
+    }
+    if (options.revealTo && options.revealTo.length > 0 && (finalZone === 'hand' || finalZone === 'library')) {
+      card.revealedTo = Array.from(new Set(options.revealTo));
+    } else if (fromZone === 'library' && finalZone === 'library') {
+      card.revealedTo = undefined;
+      card.revealedToAll = false;
+      card.visibleToPlayerIds = undefined;
+      removeInternalTag(card, 'static_top_reveal');
     }
   }
 
@@ -681,10 +866,31 @@ export function moveCardToZone(
   }
 }
 
-/** Deterministically shuffle `playerId`'s library using `state.rngSeed`. */
+/** Deterministically shuffle `playerId`'s library using `state.rngSeed` and clear all library known-card reveals and library peeks. */
 export function shufflePlayerLibrary(state: GameState, playerId: string): void {
+  // CRITICAL PRIVACY INVARIANT: Any library shuffle closes active library peeks over that player's library
+  // so automated shuffles (tutors, fetchlands, mulligans) never re-expose shuffled card positions!
+  if (state.activePeeks && state.activePeeks.length > 0) {
+    const keptPeeks = state.activePeeks.filter(
+      (pk) => !(pk.targetPlayerId === playerId && pk.zone === 'library')
+    );
+    state.activePeeks = keptPeeks.length > 0 ? keptPeeks : undefined;
+  }
+
   const lib = state.zones.libraries[playerId];
-  if (!lib || lib.length <= 1) return;
+  if (!lib || lib.length === 0) return;
+
+  // CRITICAL PRIVACY INVARIANT: Shuffling a library ALWAYS clears known/revealed memory for every card in it!
+  for (const cid of lib) {
+    const c = state.cards[cid];
+    if (!c) continue;
+    c.revealedTo = undefined;
+    c.revealedToAll = false;
+    c.visibleToPlayerIds = undefined;
+    removeInternalTag(c, 'static_top_reveal');
+  }
+
+  if (lib.length <= 1) return;
   const { value, nextSeed } = shuffleArray(lib, state.rngSeed);
   state.zones.libraries[playerId] = value;
   state.rngSeed = nextSeed;
@@ -732,6 +938,29 @@ export function eliminatePlayer(
     }
   }
   state.stack = keptStack;
+
+  // Clean up pending trigger ordering / combat damage assignment owned by the eliminated player (CR 800.4a)
+  if (state.pendingTriggerOrder) {
+    const filterLiving = (items: StackItem[]) =>
+      items.filter((item) => {
+        if (item.controllerId === player.id) return false;
+        const owner = state.players.find((pl) => pl.id === item.controllerId);
+        return Boolean(owner && !owner.eliminated);
+      });
+    if (state.pendingTriggerOrder.controllerId === player.id) {
+      const rem = filterLiving(state.pendingTriggerOrder.remainingQueue ?? []);
+      state.pendingTriggerOrder = undefined;
+      if (rem.length > 0) {
+        flushTriggerQueueAPNAP(state, rem, events);
+      }
+    } else if (state.pendingTriggerOrder.remainingQueue) {
+      const rem = filterLiving(state.pendingTriggerOrder.remainingQueue);
+      state.pendingTriggerOrder.remainingQueue = rem.length > 0 ? rem : undefined;
+    }
+  }
+  if (state.pendingDamageAssignment && state.pendingDamageAssignment.playerId === player.id) {
+    state.pendingDamageAssignment = undefined;
+  }
 
   // Remove any active combat attackers targeting the eliminated player (CR 800.4a)
   const removedAtkIds = new Set(

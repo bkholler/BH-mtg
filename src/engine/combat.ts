@@ -1,4 +1,14 @@
-import type { CardInstance, CombatAttacker, CombatBlocker, GameState, ManaColor } from '@/types';
+import type {
+  CardInstance,
+  CombatAttacker,
+  CombatBlocker,
+  CombatDamageAssignment,
+  CombatDamageBlockerInfo,
+  GameState,
+  ManaColor,
+  PendingAttackerDamageInfo,
+  PendingDamageAssignment,
+} from '@/types';
 import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
@@ -22,7 +32,13 @@ import {
   applyLifeChangeReplacements,
   isPhasedOut,
 } from './replacements';
-import { appendLog, hasInternalTag, runStateBasedActions, setInternalTag } from './sba';
+import {
+  appendLog,
+  hasInternalTag,
+  recordTurnLifeChange,
+  runStateBasedActions,
+  setInternalTag,
+} from './sba';
 
 /** Check whether a battlefield permanent is currently an active Planeswalker (respecting DFC active faces). */
 export function isActivePlaneswalker(inst: CardInstance): boolean {
@@ -944,6 +960,361 @@ export function hasFirstStrikeDamageStep(
   return false;
 }
 
+/** Compute whether an attacker deals combat damage in the given step (CR 510.4). */
+function attackerDealsDamageInStep(
+  state: GameState,
+  attackerId: string,
+  isFirstStrikeStep: boolean
+): boolean {
+  const atkCard = state.cards[attackerId];
+  if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) return false;
+  const atkKws = getEffectiveKeywords(state, attackerId);
+  const atkHasFS = hasKeyword(atkKws, 'first strike');
+  const atkHasDS = hasKeyword(atkKws, 'double strike');
+  const atkDealtFS = hasInternalTag(atkCard, 'dealt_first_strike_damage');
+  return isFirstStrikeStep
+    ? atkHasFS || atkHasDS
+    : state.combat.damageAssigned
+      ? !atkDealtFS || atkHasDS
+      : !atkHasFS || atkHasDS;
+}
+
+/** Compute minimum lethal damage needed for `blockerId` given attacker's Deathtouch & pre-existing marked damage (CR 510.1c / 702.2c). */
+function computeBlockerLethalNeeded(
+  state: GameState,
+  blockerId: string,
+  attackerHasDeathtouch: boolean
+): number {
+  const blkPt = getEffectivePowerToughness(state, blockerId);
+  if (!blkPt || blkPt.remainingToughness <= 0) return 0;
+  return attackerHasDeathtouch ? 1 : blkPt.remainingToughness;
+}
+
+/**
+ * Pure engine helper computing a legal MTG CR 510.1c / 702.2 / 702.19 default combat damage
+ * assignment for `attackerId` (optionally using a custom `blockerOrder` permutation).
+ */
+export function computeDefaultDamageAssignment(
+  state: GameState,
+  attackerId: string,
+  customBlockerOrder?: string[]
+): CombatDamageAssignment | null {
+  const atk = state.combat.attackers.find((a) => a.attackerId === attackerId);
+  if (!atk) return null;
+  const atkCard = state.cards[attackerId];
+  if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) return null;
+
+  const atkPt = getEffectivePowerToughness(state, attackerId);
+  const atkKws = getEffectiveKeywords(state, attackerId);
+  const atkHasTrample = hasKeyword(atkKws, 'trample');
+  const atkHasDeathtouch = hasKeyword(atkKws, 'deathtouch');
+
+  const activeBlockerIds = atk.blockerIds.filter((id) => {
+    const b = state.cards[id];
+    return Boolean(b && b.zone === 'battlefield' && !isPhasedOut(b));
+  });
+
+  // Use customBlockerOrder only if it is an exact permutation of activeBlockerIds
+  let blockerOrder = [...activeBlockerIds];
+  if (customBlockerOrder && customBlockerOrder.length === activeBlockerIds.length) {
+    const activeSet = new Set(activeBlockerIds);
+    const seen = new Set<string>();
+    const validCustom = customBlockerOrder.every((id) => {
+      if (!activeSet.has(id) || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    if (validCustom) {
+      blockerOrder = [...customBlockerOrder];
+    }
+  }
+
+  let remainingPower = Math.max(0, atkPt?.power ?? 0);
+  const blockerDamage: Record<string, number> = {};
+  for (const bid of blockerOrder) {
+    blockerDamage[bid] = 0;
+  }
+
+  for (let i = 0; i < blockerOrder.length; i++) {
+    const bid = blockerOrder[i];
+    if (remainingPower <= 0) {
+      blockerDamage[bid] = 0;
+      continue;
+    }
+    const neededLethal = computeBlockerLethalNeeded(state, bid, atkHasDeathtouch);
+    const isLastBlocker = i === blockerOrder.length - 1;
+    const assigned =
+      isLastBlocker && !atkHasTrample
+        ? remainingPower
+        : Math.min(remainingPower, neededLethal);
+    blockerDamage[bid] = assigned;
+    remainingPower -= assigned;
+  }
+
+  const trampleOverflow = atkHasTrample ? remainingPower : 0;
+  return {
+    attackerId,
+    blockerOrder,
+    blockerDamage,
+    ...(atkHasTrample ? { trampleOverflow } : {}),
+  };
+}
+
+/**
+ * Inspect active combat attackers when entering `first_strike_damage` or `combat_damage`.
+ * Returns a `PendingDamageAssignment` ONLY if the active attacking player has opted in via
+ * `manualCombatDamageAssignment === true` (human, non-eliminated) AND at least one attacker
+ * dealing combat damage in this step is blocked by 2+ active creatures.
+ */
+export function buildPendingDamageAssignment(
+  state: GameState,
+  isFirstStrikeStep: boolean
+): PendingDamageAssignment | null {
+  if (!state.combat.active || state.combat.attackers.length === 0) return null;
+  const activePlayer = state.players[state.activePlayerIndex];
+  if (
+    !activePlayer ||
+    activePlayer.eliminated ||
+    activePlayer.isBot ||
+    !activePlayer.manualCombatDamageAssignment
+  ) {
+    return null;
+  }
+
+  const pendingAttackers: PendingAttackerDamageInfo[] = [];
+
+  for (const atk of state.combat.attackers) {
+    const atkCard = state.cards[atk.attackerId];
+    if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) continue;
+    if (atkCard.controllerId !== activePlayer.id) continue;
+    if (!attackerDealsDamageInStep(state, atk.attackerId, isFirstStrikeStep)) continue;
+
+    const atkPt = getEffectivePowerToughness(state, atk.attackerId);
+    if (!atkPt || atkPt.power <= 0) continue;
+
+    const activeBlockerIds = atk.blockerIds.filter((id) => {
+      const b = state.cards[id];
+      return Boolean(b && b.zone === 'battlefield' && !isPhasedOut(b));
+    });
+    if (activeBlockerIds.length < 2) continue;
+
+    const atkKws = getEffectiveKeywords(state, atk.attackerId);
+    const hasTrample = hasKeyword(atkKws, 'trample');
+    const hasDeathtouch = hasKeyword(atkKws, 'deathtouch');
+    const hasFirstStrike = hasKeyword(atkKws, 'first strike');
+    const hasDoubleStrike = hasKeyword(atkKws, 'double strike');
+    const hasLifelink = hasKeyword(atkKws, 'lifelink');
+
+    const blockers: CombatDamageBlockerInfo[] = activeBlockerIds.map((bid) => {
+      const bCard = state.cards[bid];
+      const bPt = getEffectivePowerToughness(state, bid);
+      const bKws = getEffectiveKeywords(state, bid);
+      return {
+        blockerId: bid,
+        cardName: bCard?.card.name ?? bid,
+        power: bPt?.power ?? 0,
+        toughness: bPt?.toughness ?? 0,
+        damageMarked: bCard?.damageMarked ?? 0,
+        remainingToughness: bPt?.remainingToughness ?? 0,
+        lethalNeeded: computeBlockerLethalNeeded(state, bid, hasDeathtouch),
+        keywords: bKws,
+      };
+    });
+
+    const defaultAssignment = computeDefaultDamageAssignment(state, atk.attackerId);
+    if (!defaultAssignment) continue;
+
+    const defendingPlayer = state.players.find((p) => p.id === atk.defendingPlayerId);
+    const defendingPw =
+      atk.defendingPlaneswalkerId &&
+      state.cards[atk.defendingPlaneswalkerId]?.zone === 'battlefield' &&
+      !isPhasedOut(state.cards[atk.defendingPlaneswalkerId])
+        ? state.cards[atk.defendingPlaneswalkerId]
+        : undefined;
+
+    pendingAttackers.push({
+      attackerId: atk.attackerId,
+      cardName: atkCard.card.name,
+      power: atkPt.power,
+      toughness: atkPt.toughness,
+      hasTrample,
+      hasDeathtouch,
+      hasFirstStrike,
+      hasDoubleStrike,
+      hasLifelink,
+      defendingPlayerId: atk.defendingPlayerId,
+      defendingPlayerName: defendingPlayer?.name ?? atk.defendingPlayerId,
+      defendingPlaneswalkerId: defendingPw?.instanceId,
+      defendingPlaneswalkerName: defendingPw?.card.name,
+      blockers,
+      defaultAssignment,
+    });
+  }
+
+  if (pendingAttackers.length === 0) return null;
+
+  return {
+    id: `dmg_assign_${state.actionSequence}_${state.turnNumber}_${isFirstStrikeStep ? 'fs' : 'reg'}`,
+    playerId: activePlayer.id,
+    isFirstStrikeStep,
+    attackers: pendingAttackers,
+  };
+}
+
+/**
+ * Strictly validate an `ASSIGN_COMBAT_DAMAGE` payload against MTG CR 510.1c / 702.2 / 702.19:
+ * - Covers every multi-blocked attacker in `pending.attackers` with no duplicates or extras
+ * - Each `blockerOrder` is an exact permutation of that attacker's active blockers
+ * - Total damage assigned (blockers + trampleOverflow) equals attacker's combat power
+ * - Every blocker earlier in `blockerOrder` receives at least `lethalNeeded` damage before
+ *   any damage is assigned to subsequent blockers or trample overflow
+ * - `trampleOverflow > 0` is only legal if the attacker has Trample
+ */
+export function validateCombatDamageAssignment(
+  _state: GameState,
+  pending: PendingDamageAssignment,
+  assignments: CombatDamageAssignment[]
+): { ok: boolean; error?: string; perAttackerErrors: Record<string, string> } {
+  const perAttackerErrors: Record<string, string> = {};
+  if (!Array.isArray(assignments)) {
+    return { ok: false, error: 'Combat damage assignments must be an array.', perAttackerErrors };
+  }
+
+  const expectedByAttacker = new Map<string, PendingAttackerDamageInfo>();
+  for (const atkInfo of pending.attackers) {
+    expectedByAttacker.set(atkInfo.attackerId, atkInfo);
+  }
+
+  const seenAttackers = new Set<string>();
+  for (const asgn of assignments) {
+    if (!asgn || typeof asgn.attackerId !== 'string') {
+      return { ok: false, error: 'Malformed combat damage assignment entry.', perAttackerErrors };
+    }
+    if (seenAttackers.has(asgn.attackerId)) {
+      return {
+        ok: false,
+        error: `Duplicate combat damage assignment for attacker ${asgn.attackerId}.`,
+        perAttackerErrors,
+      };
+    }
+    const atkInfo = expectedByAttacker.get(asgn.attackerId);
+    if (!atkInfo) {
+      return {
+        ok: false,
+        error: `Unexpected attacker in combat damage assignment: ${asgn.attackerId}.`,
+        perAttackerErrors,
+      };
+    }
+    seenAttackers.add(asgn.attackerId);
+
+    const blockerMap = new Map<string, CombatDamageBlockerInfo>();
+    for (const b of atkInfo.blockers) {
+      blockerMap.set(b.blockerId, b);
+    }
+
+    if (!Array.isArray(asgn.blockerOrder) || asgn.blockerOrder.length !== atkInfo.blockers.length) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} must order all ${atkInfo.blockers.length} blockers.`;
+      continue;
+    }
+
+    const seenBlockers = new Set<string>();
+    let orderValid = true;
+    for (const bid of asgn.blockerOrder) {
+      if (!blockerMap.has(bid) || seenBlockers.has(bid)) {
+        orderValid = false;
+        break;
+      }
+      seenBlockers.add(bid);
+    }
+    if (!orderValid) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} has an invalid or duplicate blocker order.`;
+      continue;
+    }
+
+    if (
+      !asgn.blockerDamage ||
+      typeof asgn.blockerDamage !== 'object' ||
+      Array.isArray(asgn.blockerDamage)
+    ) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} must provide a valid blockerDamage map.`;
+      continue;
+    }
+
+    const damageRecord = asgn.blockerDamage;
+    let damageValuesValid = true;
+    for (const [k, v] of Object.entries(damageRecord)) {
+      if (!blockerMap.has(k)) {
+        damageValuesValid = false;
+        break;
+      }
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+        damageValuesValid = false;
+        break;
+      }
+    }
+    if (!damageValuesValid) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} has invalid blocker damage amounts (must be non-negative integers).`;
+      continue;
+    }
+
+    const overflow = asgn.trampleOverflow ?? 0;
+    if (typeof overflow !== 'number' || !Number.isInteger(overflow) || overflow < 0) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} has an invalid trample overflow amount.`;
+      continue;
+    }
+    if (overflow > 0 && !atkInfo.hasTrample) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} does not have Trample and cannot assign overflow damage.`;
+      continue;
+    }
+
+    const expectedPower = Math.max(0, atkInfo.power);
+    let totalAssigned = overflow;
+    for (const bid of asgn.blockerOrder) {
+      totalAssigned += damageRecord[bid] ?? 0;
+    }
+    if (totalAssigned !== expectedPower) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} must assign exactly ${expectedPower} combat damage (currently ${totalAssigned}).`;
+      continue;
+    }
+
+    // CR 510.1c / 702.2 / 702.19: Each blocker in order must receive at least lethal damage
+    // before any damage can be assigned to a subsequent blocker or trample overflow.
+    for (let i = 0; i < asgn.blockerOrder.length; i++) {
+      const bid = asgn.blockerOrder[i];
+      const bInfo = blockerMap.get(bid)!;
+      const dmg = damageRecord[bid] ?? 0;
+      let laterDamage = overflow;
+      for (let j = i + 1; j < asgn.blockerOrder.length; j++) {
+        laterDamage += damageRecord[asgn.blockerOrder[j]] ?? 0;
+      }
+      if (laterDamage > 0 && dmg < bInfo.lethalNeeded) {
+        perAttackerErrors[atkInfo.attackerId] =
+          `${atkInfo.cardName} must assign at least ${bInfo.lethalNeeded} lethal damage to ${bInfo.cardName} before assigning damage to later blockers${atkInfo.hasTrample ? ' or trample overflow' : ''}.`;
+        break;
+      }
+    }
+  }
+
+  for (const atkInfo of pending.attackers) {
+    if (!seenAttackers.has(atkInfo.attackerId)) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `Missing combat damage assignment for ${atkInfo.cardName}.`;
+    }
+  }
+
+  const firstError = Object.values(perAttackerErrors)[0];
+  return firstError
+    ? { ok: false, error: firstError, perAttackerErrors }
+    : { ok: true, perAttackerErrors };
+}
+
 /**
  * Resolve either the First Strike combat damage step (`isFirstStrikeStep = true`)
  * or the regular combat damage step (`isFirstStrikeStep = false`).
@@ -955,7 +1326,8 @@ export function hasFirstStrikeDamageStep(
 export function resolveCombatDamage(
   state: GameState,
   isFirstStrikeStep: boolean,
-  events: string[]
+  events: string[],
+  customAssignments?: Map<string, CombatDamageAssignment>
 ): void {
   if (!state.combat.active || state.combat.attackers.length === 0) return;
 
@@ -984,6 +1356,8 @@ export function resolveCombatDamage(
     sourceId: string
   ): number => {
     if (amount <= 0) return 0;
+    const tgt = state.cards[id];
+    if (!tgt || tgt.zone !== 'battlefield' || isPhasedOut(tgt)) return 0;
     const rep = applyDamageReplacements(state, sourceId, { kind: 'creature', id }, amount, true);
     if (rep.prevented || rep.finalAmount <= 0) return 0;
     const prev = damageToCreatures.get(id) ?? { amount: 0, deathtouch: false, sourceId };
@@ -1091,34 +1465,52 @@ export function resolveCombatDamage(
           totalDealtByAtk += dealToDefender(remainingPower);
         }
       } else {
-        for (let i = 0; i < activeBlockerIds.length && remainingPower > 0; i++) {
-          const blkId = activeBlockerIds[i];
-          const blkCard = state.cards[blkId];
-          const blkPt = getEffectivePowerToughness(state, blkId, combatLayerMap);
-          if (!blkPt || !blkCard) continue;
-
-          const neededLethal =
-            blkPt.remainingToughness <= 0
-              ? 0
-              : atkHasDeathtouch
-              ? 1
-              : blkPt.remainingToughness;
-          const isLastBlocker = i === activeBlockerIds.length - 1;
-
-          const assigned =
-            isLastBlocker && !atkHasTrample
-              ? remainingPower
-              : Math.min(remainingPower, neededLethal);
-
-          if (assigned > 0) {
-            const actualDealt = addCreatureDamage(blkId, assigned, atkHasDeathtouch, atk.attackerId);
-            remainingPower -= assigned;
-            totalDealtByAtk += actualDealt;
+        const customAsgn = customAssignments?.get(atk.attackerId);
+        if (customAsgn) {
+          atk.blockerIds = [...customAsgn.blockerOrder];
+          for (const blkId of customAsgn.blockerOrder) {
+            const assigned = Math.max(0, Math.trunc(customAsgn.blockerDamage[blkId] ?? 0));
+            if (assigned > 0) {
+              const actualDealt = addCreatureDamage(blkId, assigned, atkHasDeathtouch, atk.attackerId);
+              remainingPower -= assigned;
+              totalDealtByAtk += actualDealt;
+            }
           }
-        }
+          const overflow = Math.max(0, Math.trunc(customAsgn.trampleOverflow ?? 0));
+          if (overflow > 0 && atkHasTrample) {
+            totalDealtByAtk += dealToDefender(overflow);
+            remainingPower -= overflow;
+          }
+        } else {
+          for (let i = 0; i < activeBlockerIds.length && remainingPower > 0; i++) {
+            const blkId = activeBlockerIds[i];
+            const blkCard = state.cards[blkId];
+            const blkPt = getEffectivePowerToughness(state, blkId, combatLayerMap);
+            if (!blkPt || !blkCard) continue;
 
-        if (remainingPower > 0 && atkHasTrample) {
-          totalDealtByAtk += dealToDefender(remainingPower);
+            const neededLethal =
+              blkPt.remainingToughness <= 0
+                ? 0
+                : atkHasDeathtouch
+                ? 1
+                : blkPt.remainingToughness;
+            const isLastBlocker = i === activeBlockerIds.length - 1;
+
+            const assigned =
+              isLastBlocker && !atkHasTrample
+                ? remainingPower
+                : Math.min(remainingPower, neededLethal);
+
+            if (assigned > 0) {
+              const actualDealt = addCreatureDamage(blkId, assigned, atkHasDeathtouch, atk.attackerId);
+              remainingPower -= assigned;
+              totalDealtByAtk += actualDealt;
+            }
+          }
+
+          if (remainingPower > 0 && atkHasTrample) {
+            totalDealtByAtk += dealToDefender(remainingPower);
+          }
         }
       }
 
@@ -1184,6 +1576,7 @@ export function resolveCombatDamage(
     const lifeRep = applyLifeChangeReplacements(state, player.id, -pd.amount);
     if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
       player.life += lifeRep.finalDelta;
+      recordTurnLifeChange(state, player.id, lifeRep.finalDelta);
     }
 
     if (pd.isCommander) {
@@ -1216,6 +1609,7 @@ export function resolveCombatDamage(
     const lifeRep = applyLifeChangeReplacements(state, controllerId, gain);
     if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
       player.life += lifeRep.finalDelta;
+      recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
       actuallyGainedLifePlayers.push({ controllerId, amount: lifeRep.finalDelta });
       const msg = `${player.name} gains ${lifeRep.finalDelta} life from Lifelink (life: ${player.life}).`;
       events.push(msg);

@@ -3,6 +3,7 @@ import {
   Bot,
   Crosshair,
   Crown,
+  Eye,
   Heart,
   Maximize2,
   Pin,
@@ -13,9 +14,14 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import { getBlockIneligibilityReason, getPlayerBoardPower } from '@/engine';
+import {
+  getBlockIneligibilityReason,
+  getKnownHandCardsForViewer,
+  getKnownTopLibraryCardForViewer,
+  getPlayerBoardPower,
+} from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
-import type { BotDifficulty, CardInstance, GameAction, GameState, PlayerState, TargetRef } from '@/types';
+import type { BotDifficulty, CardInstance, GameAction, GameState, PlayerState, RoomTablePing, TargetRef } from '@/types';
 import {
   BattlefieldCard,
   createTouchContextEvent,
@@ -40,6 +46,7 @@ import {
   type DraftAttackTarget,
 } from './helpers';
 import { PlayerMarkersBar } from './PlayerMarkersBar';
+import { SeatPingBubble } from './tablePings';
 
 export interface OpponentsStripProps {
   gameState: GameState;
@@ -78,6 +85,8 @@ export interface OpponentsStripProps {
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
+  isSpectator?: boolean;
+  activePingsByPlayer?: Record<string, RoomTablePing>;
 }
 
 const EMPTY_SET = new Set<string>();
@@ -148,6 +157,8 @@ export function OpponentsStrip({
   onLibraryContextMenu,
   onOpenZoneViewer,
   onDispatchAction,
+  isSpectator = false,
+  activePingsByPlayer,
 }: OpponentsStripProps): React.JSX.Element {
   const [hoveredOpponentId, setHoveredOpponentId] = useState<string | null>(null);
   const [dragOverOppId, setDragOverOppId] = useState<string | null>(null);
@@ -337,6 +348,8 @@ export function OpponentsStrip({
     }
 
     const handCount = gameState.zones.hands[opp.id]?.length ?? 0;
+    const knownHandCards = getKnownHandCardsForViewer(gameState, opp.id, myPlayerId);
+    const knownTopLibCard = getKnownTopLibraryCardForViewer(gameState, opp.id, myPlayerId);
     const libCount = gameState.zones.libraries[opp.id]?.length ?? 0;
     const gyCount = gameState.zones.graveyards[opp.id]?.length ?? 0;
     const exileCount = gameState.zones.exile.filter(
@@ -466,6 +479,7 @@ export function OpponentsStrip({
           instance={perm}
           myPlayerId={myPlayerId}
           isOwnPermanent={false}
+          isSpectator={isSpectator}
           cardStyle={cardStyle}
           size="xs"
           vfxPulse={vfxCardPulses[perm.instanceId]}
@@ -495,6 +509,7 @@ export function OpponentsStrip({
     };
 
     const isDragOverSeat = dragOverOppId === opp.id;
+    const seatPing = activePingsByPlayer?.[opp.id] ?? null;
 
     return (
       <div
@@ -550,7 +565,11 @@ export function OpponentsStrip({
             onInspectFullBoard(opp.id);
           }
         }}
-        className={`relative flex flex-col min-w-[172px] max-w-[220px] shrink-0 md:min-w-0 md:max-w-none md:shrink rounded-[var(--radius-md)] border overflow-hidden transition-all ${
+        className="relative min-w-[172px] max-w-[220px] shrink-0 md:min-w-0 md:max-w-none md:shrink"
+      >
+        {seatPing && <SeatPingBubble key={seatPing.id} ping={seatPing} align="center" />}
+      <div
+        className={`relative h-full flex flex-col rounded-[var(--radius-md)] border overflow-hidden transition-all ${
           opp.eliminated ? 'opacity-55' : isDisconnected ? 'opacity-75' : ''
         } ${isAttackTarget || targetable ? 'cursor-pointer' : 'cursor-pointer md:cursor-default'} ${
           isDragOverSeat ? 'ring-2 ring-amber-400' : isDraggingCastable ? 'ring-1 ring-white/10' : ''
@@ -602,6 +621,8 @@ export function OpponentsStrip({
 
         {/* Seat Header */}
         <div
+          data-player-id={opp.id}
+          data-arrow-player={opp.id}
           className="flex items-center justify-between gap-1.5 px-2 py-1.5 border-b cursor-pointer"
           style={{
             borderColor: 'var(--border-subtle)',
@@ -796,7 +817,19 @@ export function OpponentsStrip({
               B {permanents.length}
             </span>
             <span className="md:hidden opacity-40">·</span>
-            <span>H {handCount}</span>
+            <span className="inline-flex items-center gap-1" title={`${handCount} cards in ${opp.name}'s hand`}>
+              {handCount > 0 && (
+                <span className="inline-flex items-center -space-x-1" aria-hidden="true">
+                  {Array.from({ length: Math.min(4, handCount) }).map((_, i) => (
+                    <span
+                      key={i}
+                      className="inline-block w-2 h-3 rounded-[2px] border mtg-card-back"
+                    />
+                  ))}
+                </span>
+              )}
+              <span>H {handCount}</span>
+            </span>
             <span className="opacity-40">·</span>
             <button
               type="button"
@@ -918,6 +951,76 @@ export function OpponentsStrip({
           </div>
         </div>
 
+        {/* Known Opponent Hand Cards & Revealed Top of Library (MTG Arena Memory) */}
+        {(knownHandCards.length > 0 || knownTopLibCard) && (
+          <div
+            data-testid={`opponent-known-cards-${opp.id}`}
+            className="px-2 py-1 border-b flex items-center gap-1 flex-wrap text-[9px]"
+            style={{
+              backgroundColor: 'rgba(251, 191, 36, 0.06)',
+              borderColor: 'rgba(251, 191, 36, 0.18)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span
+              className="inline-flex items-center gap-0.5 font-semibold uppercase tracking-wide shrink-0"
+              style={{ color: 'var(--status-warning)' }}
+              title="Known / revealed cards"
+            >
+              <Eye className="w-2.5 h-2.5" aria-hidden="true" />
+              Known
+            </span>
+            {knownHandCards.map((card) => (
+              <button
+                key={card.instanceId}
+                type="button"
+                data-card-id={card.instanceId}
+                data-testid={`opponent-known-hand-card-${card.instanceId}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onInspectPin(card.instanceId);
+                }}
+                onMouseEnter={() => onInspectHover(card.instanceId)}
+                onMouseLeave={() => onInspectHover(null)}
+                onContextMenu={(e) => onCardContextMenu?.(e, card)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 max-w-[128px] truncate font-medium cursor-pointer hover:brightness-115"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid rgba(251, 191, 36, 0.35)',
+                }}
+                title={`${card.card.name} (Known in ${opp.name}'s hand)`}
+              >
+                <span className="truncate">{card.card.name}</span>
+              </button>
+            ))}
+            {knownTopLibCard && (
+              <button
+                type="button"
+                data-card-id={knownTopLibCard.instanceId}
+                data-testid={`opponent-known-top-lib-${knownTopLibCard.instanceId}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onInspectPin(knownTopLibCard.instanceId);
+                }}
+                onMouseEnter={() => onInspectHover(knownTopLibCard.instanceId)}
+                onMouseLeave={() => onInspectHover(null)}
+                onContextMenu={(e) => onCardContextMenu?.(e, knownTopLibCard)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 max-w-[132px] truncate font-medium cursor-pointer hover:brightness-115"
+                style={{
+                  backgroundColor: 'rgba(59, 130, 246, 0.14)',
+                  color: 'var(--accent-hover)',
+                  border: '1px solid rgba(59, 130, 246, 0.38)',
+                }}
+                title={`Top of ${opp.name}'s library: ${knownTopLibCard.card.name}`}
+              >
+                <span className="opacity-75 shrink-0">Top:</span>
+                <span className="truncate">{knownTopLibCard.card.name}</span>
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Compact Top-Ridge Opponent Playmat Preview (hidden on <md phones & short landscape phones; tap card to open Full Board Modal) */}
         <div className="mtg-opp-mini-preview hidden md:block p-1.5 space-y-1 max-h-[116px] overflow-y-auto">
           {permanents.length === 0 ? (
@@ -971,6 +1074,7 @@ export function OpponentsStrip({
           )}
         </div>
       </div>
+      </div>
     );
   };
 
@@ -1000,6 +1104,8 @@ export function OpponentsStrip({
         const gyCount = gameState.zones.graveyards[opp.id]?.length ?? 0;
         const exileCount = gameState.zones.exile.filter((id) => gameState.cards[id]?.ownerId === opp.id).length;
         const cmdZoneIds = gameState.zones.command[opp.id] ?? [];
+        const focusKnownHand = getKnownHandCardsForViewer(gameState, opp.id, myPlayerId);
+        const focusKnownTopLib = getKnownTopLibraryCardForViewer(gameState, opp.id, myPlayerId);
         const focusPlaymatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint, tableTheme);
 
         const renderFocusedCard = (perm: CardInstance) => {
@@ -1047,6 +1153,7 @@ export function OpponentsStrip({
               instance={perm}
               myPlayerId={myPlayerId}
               isOwnPermanent={false}
+              isSpectator={isSpectator}
               cardStyle={cardStyle}
               size="sm"
               vfxPulse={vfxCardPulses[perm.instanceId]}
@@ -1244,6 +1351,62 @@ export function OpponentsStrip({
 
             {/* Full Enlarged Board Content: All Lands, Artifacts, Enchantments, Command Zone, Creatures */}
             <div className="p-3 max-h-[340px] overflow-y-auto space-y-2.5">
+              {/* Known Hand & Revealed Top of Library */}
+              {(focusKnownHand.length > 0 || focusKnownTopLib) && (
+                <div
+                  className="rounded-[var(--radius-sm)] border px-2.5 py-1.5 flex items-center gap-1.5 flex-wrap"
+                  style={{
+                    backgroundColor: 'rgba(251, 191, 36, 0.08)',
+                    borderColor: 'rgba(251, 191, 36, 0.28)',
+                  }}
+                >
+                  <span
+                    className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide shrink-0"
+                    style={{ color: 'var(--status-warning)' }}
+                  >
+                    <Eye className="w-3 h-3" aria-hidden="true" />
+                    Known Hand ({focusKnownHand.length})
+                  </span>
+                  {focusKnownHand.map((card) => (
+                    <button
+                      key={`focus-known-${card.instanceId}`}
+                      type="button"
+                      data-card-id={card.instanceId}
+                      onClick={() => onInspectPin(card.instanceId)}
+                      onMouseEnter={() => onInspectHover(card.instanceId)}
+                      onMouseLeave={() => onInspectHover(null)}
+                      onContextMenu={(e) => onCardContextMenu?.(e, card)}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer hover:brightness-115"
+                      style={{
+                        backgroundColor: 'var(--bg-elevated)',
+                        color: 'var(--text-primary)',
+                        border: '1px solid rgba(251, 191, 36, 0.4)',
+                      }}
+                    >
+                      {card.card.name}
+                    </button>
+                  ))}
+                  {focusKnownTopLib && (
+                    <button
+                      type="button"
+                      data-card-id={focusKnownTopLib.instanceId}
+                      onClick={() => onInspectPin(focusKnownTopLib.instanceId)}
+                      onMouseEnter={() => onInspectHover(focusKnownTopLib.instanceId)}
+                      onMouseLeave={() => onInspectHover(null)}
+                      onContextMenu={(e) => onCardContextMenu?.(e, focusKnownTopLib)}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer hover:brightness-115"
+                      style={{
+                        backgroundColor: 'rgba(59, 130, 246, 0.16)',
+                        color: 'var(--accent-hover)',
+                        border: '1px solid rgba(59, 130, 246, 0.4)',
+                      }}
+                    >
+                      Top of Library: {focusKnownTopLib.card.name}
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* Top Row: All Lands (every tapped/untapped land visible!) + Command Zone */}
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="flex-1 min-w-[200px] space-y-1">

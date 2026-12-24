@@ -5,15 +5,24 @@ import {
   ChevronRight,
   Clock,
   Crown,
+  Download,
+  Film,
   Flame,
   Layers,
   RefreshCw,
   Swords,
+  Trash2,
   Trophy,
   Users,
 } from 'lucide-react';
-import type { PodStatsSummary } from '@/types';
-import { statsService } from '@/services';
+import type { MatchReplay, PodStatsSummary, UserProfile } from '@/types';
+import {
+  buildReplayFilename,
+  exportReplayAsMarkdown,
+  replayService,
+  statsService,
+} from '@/services';
+import { ReplayViewerModal } from '@/ui/replay/ReplayViewerModal';
 import { ColorIdentityPips, formatDuration, sanitizeImageUrl } from '@/ui/shared/ManaPips';
 
 function formatPercent(rate: number): string {
@@ -44,8 +53,16 @@ function formatEliminationReason(reason?: string): string {
   return labels[reason] ?? reason;
 }
 
-export function StatsView() {
+export interface StatsViewProps {
+  user?: UserProfile;
+  mode?: 'firebase' | 'local-dev';
+}
+
+export function StatsView({ user, mode = 'local-dev' }: StatsViewProps = {}) {
   const [stats, setStats] = useState<PodStatsSummary | null>(null);
+  const [replays, setReplays] = useState<MatchReplay[]>([]);
+  const [activeReplay, setActiveReplay] = useState<MatchReplay | null>(null);
+  const [replayActionError, setReplayActionError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [cardTab, setCardTab] = useState<'included' | 'cast'>('included');
@@ -54,14 +71,48 @@ export function StatsView() {
   const loadStats = async () => {
     setLoading(true);
     setError(null);
+    setReplayActionError(null);
     try {
-      const data = await statsService.getPodStats();
+      const [data, savedReplays] = await Promise.all([
+        statsService.getPodStats(),
+        replayService.listReplays().catch(() => [] as MatchReplay[]),
+      ]);
       setStats(data);
+      setReplays(savedReplays);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load pod statistics.');
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleDeleteReplay = async (replayId: string) => {
+    setReplayActionError(null);
+    try {
+      await replayService.deleteReplay(replayId);
+      setReplays((prev) => prev.filter((r) => r.id !== replayId));
+      if (activeReplay?.id === replayId) {
+        setActiveReplay(null);
+      }
+    } catch (err) {
+      setReplayActionError(
+        err instanceof Error ? err.message : 'Could not delete replay. Only the creator can delete it.'
+      );
+    }
+  };
+
+  const handleQuickExportMarkdown = (replay: MatchReplay) => {
+    if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+    const content = exportReplayAsMarkdown(replay);
+    const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = buildReplayFilename(replay, 'md');
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   useEffect(() => {
@@ -724,6 +775,144 @@ export function StatsView() {
           </div>
         )}
       </section>
+
+      {/* Saved Match Replays & Exportable Game Logs */}
+      <section
+        aria-label="Saved Match Replays"
+        className="border overflow-hidden"
+        style={{
+          backgroundColor: 'var(--bg-surface)',
+          borderColor: 'var(--border-subtle)',
+          borderRadius: 'var(--radius-lg)',
+        }}
+      >
+        <div
+          className="px-3.5 sm:px-4 py-3 border-b flex flex-wrap items-center justify-between gap-2"
+          style={{ borderColor: 'var(--border-subtle)' }}
+        >
+          <div className="flex items-center gap-2">
+            <Film className="w-4 h-4" style={{ color: 'var(--accent-hover)' }} />
+            <h2 className="text-sm font-semibold">Saved Match Replays ({replays.length})</h2>
+          </div>
+          <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+            Scrub turn-by-turn progression or export play-by-play transcripts (.md / .txt)
+          </span>
+        </div>
+
+        {replayActionError && (
+          <div
+            role="alert"
+            className="mx-3.5 sm:mx-4 mt-3 px-3 py-2 border text-xs"
+            style={{
+              backgroundColor: 'rgba(248, 113, 113, 0.08)',
+              borderColor: 'var(--status-damage)',
+              color: 'var(--status-damage)',
+              borderRadius: 'var(--radius-sm)',
+            }}
+          >
+            {replayActionError}
+          </div>
+        )}
+
+        {replays.length === 0 ? (
+          <p className="p-6 text-xs text-center" style={{ color: 'var(--text-muted)' }}>
+            No saved replays yet. Click &ldquo;Save Replay&rdquo; on the post-game victory screen to archive a match.
+          </p>
+        ) : (
+          <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+            {replays.map((replay) => {
+              const canDelete =
+                mode === 'local-dev' || !user || replay.savedByUid === user.uid;
+              return (
+              <div
+                key={replay.id}
+                className="px-3.5 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+                style={{ borderColor: 'var(--border-subtle)' }}
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-semibold truncate">{replay.title}</span>
+                    {replay.winnerName && (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold border"
+                        style={{
+                          backgroundColor: 'rgba(34, 197, 94, 0.12)',
+                          borderColor: 'var(--status-success)',
+                          color: 'var(--status-success)',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      >
+                        <Trophy className="w-3 h-3" />
+                        {replay.winnerName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                    {formatShortDate(replay.createdAt)} &middot; {replay.players.length} Players
+                    &middot; {replay.totalTurns} Turns &middot; {replay.logEntries.length} Log Entries
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setActiveReplay(replay)}
+                    className="px-3 py-1.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer hover:brightness-110"
+                    style={{
+                      backgroundColor: 'var(--accent-primary)',
+                      color: '#ffffff',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    <Film className="w-3.5 h-3.5" />
+                    Watch Replay
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuickExportMarkdown(replay)}
+                    className="px-2.5 py-1.5 text-xs font-medium border inline-flex items-center gap-1 cursor-pointer hover:brightness-110"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                    title="Export Markdown transcript"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    .md
+                  </button>
+                  {canDelete && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteReplay(replay.id)}
+                      aria-label={`Delete replay ${replay.title}`}
+                      className="p-1.5 border cursor-pointer hover:brightness-110"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-subtle)',
+                        color: 'var(--status-damage)',
+                        borderRadius: 'var(--radius-sm)',
+                      }}
+                      title="Delete saved replay"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {activeReplay && (
+        <ReplayViewerModal
+          replay={activeReplay}
+          onClose={() => setActiveReplay(null)}
+        />
+      )}
     </div>
   );
 }

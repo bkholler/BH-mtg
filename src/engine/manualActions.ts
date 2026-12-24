@@ -32,8 +32,12 @@ import {
   getInternalTagValue,
   hasInternalTag,
   moveCardToZone,
+  recordTurnLandPlayed,
+  recordTurnLifeChange,
+  recordTurnSpellCast,
   removeInternalTag,
   removePermanentFromCombat,
+  resetTurnStats,
   setInternalTag,
   shufflePlayerLibrary,
 } from './sba';
@@ -464,6 +468,7 @@ export function handleFullManualPlayLand(
     events,
   });
   pruneActivePeeksForCard(next, land.instanceId);
+  recordTurnLandPlayed(next, player.id);
 
   const msg = `${player.name} plays ${land.card.name}.`;
   events.push(msg);
@@ -523,7 +528,7 @@ export function handleFullManualCastSpell(
   // Track casts for pod stats & storm count
   player.cardsCastThisGame[cardInst.card.name] =
     (player.cardsCastThisGame[cardInst.card.name] ?? 0) + 1;
-  player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+  recordTurnSpellCast(next, player.id);
   next.passedPriorityPlayerIds = [];
 
   const zoneSuffix =
@@ -969,13 +974,16 @@ export function executeManualTabletopAction(
       if (!target) return { ok: false, error: 'Target player not found.' };
       if (action.setLife !== undefined) {
         if (!Number.isFinite(action.setLife)) return { ok: false, error: 'Invalid life value.' };
+        const prevLife = target.life;
         target.life = Math.trunc(action.setLife);
+        recordTurnLifeChange(next, target.id, target.life - prevLife);
         const msg = `[Tabletop Assist] ${target.name}'s life set to ${target.life}.`;
         events.push(msg);
         appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
       } else {
         const delta = safeInt(action.delta, 0);
         target.life += delta;
+        recordTurnLifeChange(next, target.id, delta);
         const msg = `[Tabletop Assist] ${target.name}'s life adjusted by ${delta >= 0 ? '+' : ''}${delta} (now ${target.life}).`;
         events.push(msg);
         appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
@@ -1408,6 +1416,7 @@ export function executeManualTabletopAction(
 
       if (nextFaceDown) {
         card.revealedToAll = false;
+        card.revealedTo = undefined;
         card.visibleToPlayerIds = action.visibleToPlayerIds
           ? Array.from(new Set(action.visibleToPlayerIds))
           : [card.controllerId || action.playerId];
@@ -2126,6 +2135,7 @@ export function executeManualTabletopAction(
       if (action.hide) {
         for (const c of cards) {
           c.revealedToAll = false;
+          c.revealedTo = undefined;
           c.visibleToPlayerIds = c.faceDown ? [c.controllerId || c.ownerId] : undefined;
         }
         const msg = `[Tabletop Assist] ${actorName} hid ${cards.length} revealed card(s).`;
@@ -2138,6 +2148,7 @@ export function executeManualTabletopAction(
       if (toPlayers === 'all') {
         for (const c of cards) {
           c.revealedToAll = true;
+          c.revealedTo = ['all'];
         }
         const names = cards.map((c) => c.card.name).join(', ');
         const msg = `[Tabletop Assist] ${actorName} revealed ${cards.length} card(s) to the table: ${names}.`;
@@ -2154,6 +2165,7 @@ export function executeManualTabletopAction(
           c.visibleToPlayerIds = Array.from(
             new Set([...(c.visibleToPlayerIds ?? []), ...validViewers])
           );
+          c.revealedTo = Array.from(new Set([...(c.revealedTo ?? []), ...validViewers]));
         }
         const viewerNames = validViewers
           .map((pid) => next.players.find((p) => p.id === pid)?.name ?? pid)
@@ -2330,6 +2342,7 @@ export function executeManualTabletopAction(
       for (const p of next.players) {
         p.hasKeptHand = true;
       }
+      const prevActiveIdx = next.activePlayerIndex;
       if (action.activePlayerId) {
         const idx = next.players.findIndex((p) => p.id === action.activePlayerId);
         if (idx === -1) return { ok: false, error: 'Active player not found.' };
@@ -2338,6 +2351,15 @@ export function executeManualTabletopAction(
       next.step = action.step;
       next.phase = MANUAL_STEP_TO_PHASE[action.step];
       next.passedPriorityPlayerIds = [];
+
+      if (
+        next.pendingDamageAssignment &&
+        ((action.step !== 'first_strike_damage' && action.step !== 'combat_damage') ||
+          next.activePlayerIndex !== prevActiveIdx ||
+          (action.step === 'first_strike_damage') !== next.pendingDamageAssignment.isFirstStrikeStep)
+      ) {
+        next.pendingDamageAssignment = undefined;
+      }
 
       if (action.priorityPlayerId) {
         const pIdx = next.players.findIndex((p) => p.id === action.priorityPlayerId);
@@ -2411,6 +2433,8 @@ export function executeManualTabletopAction(
         }
       }
       next.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
+      next.pendingDamageAssignment = undefined;
+      next.pendingTriggerOrder = undefined;
 
       let nextIdx = next.activePlayerIndex;
       if (action.extraTurn) {
@@ -2484,9 +2508,7 @@ export function executeManualTabletopAction(
         }
         active.landPlaysRemaining = active.landPlaysPerTurn ?? 1;
       }
-      for (const p of next.players) {
-        p.cardsCastThisTurn = 0;
-      }
+      resetTurnStats(next);
 
       const msg = `--- Turn ${next.turnNumber}: ${active?.name ?? 'Active player'}'s turn${
         action.extraTurn ? ' (Extra Turn)' : ''
@@ -2629,6 +2651,7 @@ export function executeManualTabletopAction(
           pruneActivePeeksForCard(next, id);
         } else if (action.mode === 'reveal') {
           card.revealedToAll = true;
+          card.revealedTo = ['all'];
         }
       }
 
@@ -2666,8 +2689,18 @@ export function executeManualTabletopAction(
         }
       }
 
-      // Remove all referenced IDs from the library
+      // Remove all referenced IDs from the library and clear stale library reveal memory
+      // (`syncStaticRevealState` at end of `applyAction` still re-exposes the new index-0 card if Courser/Future Sight/Lantern is active)
       next.zones.libraries[targetId] = lib.filter((id) => !uniqueIds.has(id));
+      for (const id of allIds) {
+        const c = next.cards[id];
+        if (c) {
+          c.revealedTo = undefined;
+          c.revealedToAll = false;
+          c.visibleToPlayerIds = undefined;
+          removeInternalTag(c, 'static_top_reveal');
+        }
+      }
 
       // Place topIds in exact order at index 0..topIds.length-1
       for (let i = topIds.length - 1; i >= 0; i--) {
