@@ -2144,7 +2144,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Amulet of Vigor',
-    () => [trigEff('t2k_amulet_of_vigor_etb', 'etb', [sh('v4:untap:target_permanent')], 'Whenever a permanent you control enters tapped, untap it.')],
+    () => [trigEff('t2k_amulet_of_vigor_etb', 'etb', [sh('v4:untap_context_permanent')], 'Whenever a permanent you control enters tapped, untap it.')],
   ],
   [
     'Coveted Jewel',
@@ -4801,6 +4801,20 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Ramunap Excavator',
     () => [manualStaticEff('t2k_ramunap_excavator', 'You may play lands from your graveyard.')],
+  ],
+  [
+    'Blasting Station',
+    () => [
+      actEff('t2k_blasting_station_act', { tap: true }, [{ type: 'deal_damage', amount: 1, target: 'any' }], '{T}, Sacrifice a creature: Blasting Station deals 1 damage to any target.'),
+      trigEff('t2k_blasting_station_etb', 'etb', [sh('v4:untap:self')], 'Whenever a creature enters, you may untap Blasting Station.'),
+    ],
+  ],
+  [
+    'Grinding Station',
+    () => [
+      actEff('t2k_grinding_station_act', { tap: true }, [{ type: 'mill', amount: 3, target: 'target_player' }], '{T}, Sacrifice an artifact: Target player mills three cards.'),
+      trigEff('t2k_grinding_station_etb', 'etb', [sh('v4:untap:self')], 'Whenever an artifact enters, you may untap Grinding Station.'),
+    ],
   ],
 ];
 

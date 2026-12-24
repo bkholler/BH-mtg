@@ -2945,7 +2945,7 @@ export function evaluateContinuousEffects(
   const hadLayer4Effects = layer4Effects.length > 0;
   resolveLayerEffectsWithDependencies(layer4Effects, working);
 
-  // Manual Base P/T Overrides animate non-creature battlefield permanents (Vehicles, Manlands, Artifacts) in Layer 4
+  // Manual Base P/T Overrides & per-instance granted subtypes (e.g. Excava Spirit reanimation) in Layer 4
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
     if (!w || w.phasedOut) continue;
@@ -2963,6 +2963,28 @@ export function evaluateContinuousEffects(
         description: 'Animated as a Creature via manual base P/T override.',
         timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
       });
+    }
+    const notes = w.instance.notes;
+    if (notes && notes.includes('__granted_subtypes:')) {
+      for (const part of notes.split(' | ')) {
+        const trimmed = part.trim();
+        if (!trimmed.startsWith('__granted_subtypes:')) continue;
+        const rawSubs = trimmed.slice('__granted_subtypes:'.length).split(',');
+        for (const rawSub of rawSubs) {
+          const sub = rawSub.trim();
+          if (sub && !w.subtypes.some((s) => s.toLowerCase() === sub.toLowerCase())) {
+            w.subtypes.push(sub);
+            w.canonicalTypeLine = null;
+            w.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: w.activeName,
+              description: `Gains ${sub} subtype in addition to its other types.`,
+              timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
+            });
+          }
+        }
+      }
     }
   }
 

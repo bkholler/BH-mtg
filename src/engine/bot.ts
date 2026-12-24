@@ -60,7 +60,7 @@ import {
   getLegalTargetsForCardSpell,
   getLegalTargetsForKind,
 } from './reducer';
-import { applyLifeChangeReplacements, isPhasedOut } from './replacements';
+import { applyLifeChangeReplacements, getActiveCombatFogSource, isPhasedOut } from './replacements';
 import { canTargetPermanent, hasInternalTag } from './sba';
 
 function getDifficulty(bot: PlayerState): BotDifficulty {
@@ -89,6 +89,16 @@ function isPublicLand(
 /** Public-information-safe CMC check (face-down battlefield permanents have CMC 0 per CR 708.2). */
 function getPublicCmc(c: CardInstance): number {
   return c.faceDown ? 0 : (c.card.cmc ?? 0);
+}
+
+/** Public-information-safe artifact check (face-down battlefield permanents are generic 2/2 creatures, NEVER face-up artifacts). */
+function isPublicArtifact(
+  c: CardInstance,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  if (c.faceDown) return false;
+  if (boardLayerMap?.[c.instanceId]) return boardLayerMap[c.instanceId].isArtifact;
+  return isArtifact(c.card);
 }
 
 /** Public-information-safe creature check on battlefield (face-down permanents are always 2/2 creatures). */
@@ -398,7 +408,8 @@ function buildBotCombatContext(
     const abilitiesRemoved = Boolean(chars?.abilitiesRemoved);
     const activeOracleLower = !blockCtx && !abilitiesRemoved ? getActiveOracleLower(c) : '';
 
-    let cantBlockBySelf = !blockCtx && Boolean(c.notes && hasInternalTag(c, 'cant_block_eot'));
+    let cantBlockBySelf =
+      !blockCtx && Boolean(c.notes && (hasInternalTag(c, 'cant_block_eot') || hasInternalTag(c, 'cant_block')));
     let unblockableBySelf = !blockCtx && Boolean(c.notes && hasInternalTag(c, 'unblockable_eot'));
     let powerLteCap: number | null = null;
     let powerGteCap: number | null = null;
@@ -760,6 +771,7 @@ function isCounterspell(card: CardInstance): boolean {
   const reqKind = getRequiredTargetKindForCard(card.card, compiled.effects);
   return (
     reqKind === 'spell' ||
+    reqKind === 'spell_or_ability' ||
     reqKind === 'noncreature_spell' ||
     reqKind === 'instant_spell' ||
     reqKind === 'sorcery_spell' ||
@@ -1015,7 +1027,7 @@ function chooseTargetForBotSpell(
     return hasSensibleMode ? [] : null;
   }
 
-  // Vandalblast: require at least 1 opposing artifact (Overload if 2+ opposing artifacts and >= 5 untapped mana sources, else single target!)
+  // Vandalblast: require at least 1 public opposing artifact (zero face-down peeking!)
   if (card.card.name.trim().toLowerCase() === 'vandalblast') {
     const oppArtifacts = state.zones.battlefield
       .map((id) => state.cards[id])
@@ -1025,7 +1037,7 @@ function chooseTargetForBotSpell(
             c &&
               !isPhasedOut(c) &&
               c.controllerId !== botId &&
-              isArtifact(c.card) &&
+              isPublicArtifact(c, boardLayerMap) &&
               !hasKeyword(getEffectiveKeywords(state, c.instanceId, boardLayerMap), 'indestructible')
           )
       );
@@ -1047,6 +1059,7 @@ function chooseTargetForBotSpell(
 
   if (
     reqKind === 'spell' ||
+    reqKind === 'spell_or_ability' ||
     reqKind === 'noncreature_spell' ||
     reqKind === 'instant_spell' ||
     reqKind === 'sorcery_spell'
@@ -2427,16 +2440,42 @@ function tryCompetitiveOpponentTurnInteraction(
       .sort((a, b) => b.score - a.score);
 
     if (candidateAttackers.length > 0) {
-      // 2a. Combat-defensive instants (Fog, Aetherize, Deflecting Palm) when facing significant incoming damage
-      if (incomingOnMePlayer.length > 0 && (lethalOnMe || totalIncomingDmg >= 5 || incomingOnMePlayer.length >= 2)) {
+      // 2a. Combat-defensive instants (Fog, Aetherize, Deflecting Palm, Settle the Wreckage) when facing significant incoming damage
+      // Skip if combat damage is already prevented by an active Fog effect!
+      if (
+        !getActiveCombatFogSource(state) &&
+        incomingOnMePlayer.length > 0 &&
+        (lethalOnMe || totalIncomingDmg >= 5 || incomingOnMePlayer.length >= 2)
+      ) {
+        const attackingPlayerId = state.players[state.activePlayerIndex]?.id;
         for (const spellId of sortedInstants) {
           const inst = state.cards[spellId];
           if (!inst || !isCombatDefensiveInstant(inst.card)) continue;
-          return {
-            type: 'CAST_SPELL',
-            playerId: bot.id,
-            instanceId: spellId,
-          };
+          const { cost } = computeEffectiveSpellCost(state, bot, inst, boardLayerMap);
+          if (cost.xCount > 0) continue;
+          const compiledDef = compileCard(inst.card);
+          const defReq = getRequiredTargetKindForCard(inst.card, compiledDef.effects);
+          if (!defReq) {
+            return {
+              type: 'CAST_SPELL',
+              playerId: bot.id,
+              instanceId: spellId,
+            };
+          }
+          if (defReq === 'player' && attackingPlayerId) {
+            const legalDefTargets = getLegalTargetsForCardSpell(state, bot.id, inst, defReq, boardLayerMap);
+            const atkTarget = legalDefTargets.find(
+              (ref) => ref.type === 'player' && ref.playerId === attackingPlayerId
+            );
+            if (atkTarget) {
+              return {
+                type: 'CAST_SPELL',
+                playerId: bot.id,
+                instanceId: spellId,
+                targets: [atkTarget],
+              };
+            }
+          }
         }
       }
 
@@ -3822,14 +3861,36 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
 
     const boardLayerMap = getBoardLayerMap();
     const legal = getLegal();
-    const hasInstantOrSorceryOnStack = state.stack.some(
-      (s) => s.kind === 'spell' && s.card && (isInstant(s.card) || isSorcery(s.card))
-    );
+    const hasBeneficialDualcasterSpell = state.stack.some((s) => {
+      if (s.kind !== 'spell' || !s.card || (!isInstant(s.card) && !isSorcery(s.card))) return false;
+      const txt = `${s.card.oracleText ?? ''} ${s.abilityText ?? ''}`.toLowerCase();
+      const targetsBot = s.targets.some((t) => t.type === 'player' && t.playerId === botPlayerId);
+      const targetsBotPerm = s.targets.some(
+        (t) => t.type === 'card' && state.cards[t.instanceId]?.controllerId === botPlayerId
+      );
+      const targetsBotSpell = s.targets.some(
+        (t) => t.type === 'stack' && state.stack.find((si) => si.id === t.stackItemId)?.controllerId === botPlayerId
+      );
+      const isCounter = /\bcounter\s+target\b/.test(txt);
+      if (isCounter) {
+        return s.controllerId !== botPlayerId && targetsBotSpell;
+      }
+      const isHostile =
+        /\b(?:destroy|exile|deals?\s+\d+\s+damage|loses?\s+\d+\s+life|-\d+\/-\d+|sacrifices?)\b/.test(txt) &&
+        !/\bdraw\b/.test(txt);
+      if (s.controllerId === botPlayerId) {
+        return !(isHostile && (targetsBot || targetsBotPerm));
+      }
+      if (isHostile) return false;
+      return /\b(?:draw|search\s+your\s+library|create\s+.*token|gain\s+\d+\s+life|put\s+.*land.*onto\s+the\s+battlefield|extra\s+turn)\b/.test(
+        txt
+      );
+    });
     for (const spellId of legal.castableSpellIds) {
       const card = state.cards[spellId];
       if (!card) continue;
       if (card.card.name.trim().toLowerCase() === 'dualcaster mage') {
-        if (hasInstantOrSorceryOnStack) {
+        if (hasBeneficialDualcasterSpell) {
           return {
             type: 'CAST_SPELL',
             playerId: botPlayerId,

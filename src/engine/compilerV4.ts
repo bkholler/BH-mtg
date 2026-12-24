@@ -29,6 +29,94 @@ export interface V4TriggerSpec {
   rawHeader: string;
 }
 
+/**
+ * Losslessly serialize a structured `CompiledEffectAction` for string combinators (`optional_do:`, `if_kicked:`, `modal:`)
+ * so target scopes, amounts, card types, and flags are NEVER silently stripped down to bare `a.type`.
+ * Preserves bare `'draw'` ONLY for the exact default 1-card self draw for full backwards compatibility.
+ */
+export function serializeActionForCombinator(a: CompiledEffectAction): string {
+  switch (a.type) {
+    case 'scripted_handler':
+      return a.scriptId;
+    case 'draw':
+      if (a.amount === 1 && (!a.target || a.target === 'self')) return 'draw';
+      return `v4:draw:${a.target ?? 'self'}:${a.amount}`;
+    case 'gain_life':
+      return `v4:life:${a.target ?? 'self'}:+${a.amount}`;
+    case 'lose_life':
+      return `v4:life:${a.target}:-${a.amount}`;
+    case 'deal_damage': {
+      const dmgScope =
+        a.target === 'any'
+          ? 'target_any'
+          : a.target === 'creature'
+            ? 'target_creature'
+            : a.target === 'player'
+              ? 'target_player'
+              : a.target;
+      return `v4:damage:${dmgScope}:${a.amount}`;
+    }
+    case 'destroy':
+      return `v4:destroy:${a.target}`;
+    case 'exile':
+      return `v4:exile:${a.target}`;
+    case 'bounce':
+      return `v4:bounce:${a.target === 'all_nonland_permanents_opponents' ? 'opp_nonland' : a.target}`;
+    case 'counter_spell':
+      return `v4:counter:${a.target === 'target_noncreature_spell' ? 'noncreature_spell' : 'spell'}`;
+    case 'ramp_basic_land':
+      return `v4:tutor:basic_land:${a.toZone}:${a.tapped ? 'tapped' : 'untapped'}:${a.count}`;
+    case 'search_library':
+      return `v4:tutor:${a.filter}:${a.toZone === 'top_of_library' ? 'top' : a.toZone}:${a.tapped ? 'tapped' : 'untapped'}:1`;
+    case 'create_token': {
+      const nameSlug = a.name.trim().replace(/\s+/g, '_') || 'Token';
+      const colors = a.colors.length > 0 ? a.colors.join('') : 'C';
+      const kwPart =
+        a.keywords && a.keywords.length > 0
+          ? `:${a.keywords.map((k) => k.trim().replace(/\s+/g, '_')).join('+')}`
+          : '';
+      const tapPart = a.tapped ? ':tapped' : '';
+      return `v4:tokens:${nameSlug}:${a.power}/${a.toughness}:${colors}:${a.count}${kwPart}${tapPart}`;
+    }
+    case 'add_counters': {
+      const scope = a.target === 'all_own_creatures' ? 'own_creatures' : a.target;
+      return `v4:counters:${scope}:${a.counterType.replace(/\s+/g, '_')}:${a.amount}`;
+    }
+    case 'pump_until_eot': {
+      const scope = a.target === 'all_own_creatures' ? 'own_creatures' : a.target;
+      const kws =
+        a.keywords && a.keywords.length > 0
+          ? a.keywords.map((k) => k.trim().replace(/\s+/g, '_')).join('+')
+          : 'none';
+      const p = a.power >= 0 ? `+${a.power}` : String(a.power);
+      const t = a.toughness >= 0 ? `+${a.toughness}` : String(a.toughness);
+      return `v4:grant_eot:${scope}:${kws}:${p}/${t}`;
+    }
+    case 'scry':
+      return `v4:scry:${a.amount}`;
+    case 'surveil':
+      return `v4:surveil:${a.amount}`;
+    case 'mill':
+      return `v4:mill:${a.target}:${a.amount}`;
+    case 'discard':
+      return `v4:discard:${a.target}:${a.amount}`;
+    case 'reanimate': {
+      const filter = a.target === 'own_graveyard_creature' ? 'own_creature' : 'any_creature';
+      return `v4:reanimate:${filter}:any:${a.tapped ? 'tapped' : 'untapped'}:battlefield`;
+    }
+    case 'tap_or_untap':
+      return `v4:${a.mode}:${a.target}`;
+    case 'sacrifice':
+      return `v4:sac:${a.target}:${a.cardType}:${a.count}`;
+    case 'add_mana': {
+      const c = a.anyColor ? 'any' : (a.colors[0] ?? 'C');
+      return `v4:mana_add:${c}:${a.amount}`;
+    }
+    default:
+      return a.type;
+  }
+}
+
 // ============================================================================
 // Shared Normalization, Word-Number, Metric, Condition & Guardrail Helpers
 // ============================================================================
@@ -2705,7 +2793,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
       return [
         {
           type: 'scripted_handler',
-          scriptId: `optional_do:${slugify(pairedOpt[1])}->${inner.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+')}`,
+          scriptId: `optional_do:${slugify(pairedOpt[1])}->${inner.map(serializeActionForCombinator).join('+')}`,
         },
       ];
     }
@@ -3940,7 +4028,7 @@ export function parseV4FullLine(
               actions: [
                 {
                   type: 'scripted_handler',
-                  scriptId: `optional_do:${slugify(reflexiveMatch[2])}->${innerActs.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+')}`,
+                  scriptId: `optional_do:${slugify(reflexiveMatch[2])}->${innerActs.map(serializeActionForCombinator).join('+')}`,
                 },
               ],
               description: cleaned,

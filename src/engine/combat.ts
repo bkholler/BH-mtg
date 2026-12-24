@@ -531,6 +531,9 @@ export function getBlockIneligibilityReason(
   if (blocker.notes && hasInternalTag(blocker, 'cant_block_eot')) {
     return 'Cannot block this turn';
   }
+  if (blocker.notes && hasInternalTag(blocker, 'cant_block')) {
+    return 'Cannot block';
+  }
   const blkEvasion = !blkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(blocker) : null;
   if (blkEvasion?.cannotBlockByOracle) {
     return 'Cannot block';
@@ -1361,6 +1364,7 @@ export function resolveCombatDamage(
     targetPlayerId: string;
     controllerId: string;
     sourceName: string;
+    sourceInstanceId?: string | null;
   }> = [];
   const lifeGainedByPlayer = new Map<string, number>();
 
@@ -1628,23 +1632,50 @@ export function resolveCombatDamage(
   }
 
   // Apply Deflecting Palm reflected damage (noncombat damage from Deflecting Palm to the prevented source's controller)
-  for (const refl of reflectedDamages) {
-    const targetP = state.players.find((p) => p.id === refl.targetPlayerId && !p.eliminated);
-    if (!targetP || refl.amount <= 0) continue;
-    const lifeRep = applyLifeChangeReplacements(state, targetP.id, -refl.amount);
-    if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
-      targetP.life += lifeRep.finalDelta;
-      recordTurnLifeChange(state, targetP.id, lifeRep.finalDelta);
-      if (lifeRep.finalDelta < 0) {
-        lifeLostByPlayer.set(
-          targetP.id,
-          (lifeLostByPlayer.get(targetP.id) ?? 0) + Math.abs(lifeRep.finalDelta)
-        );
+  // Route through CR 614/615 `applyDamageReplacements(..., false)` with loop guard so Protection/Furnaces/etc. apply!
+  for (const initialRefl of reflectedDamages) {
+    let curRefl: typeof initialRefl | undefined = initialRefl;
+    for (let depth = 0; curRefl && depth < 4; depth++) {
+      const targetP = state.players.find((p) => p.id === curRefl!.targetPlayerId && !p.eliminated);
+      if (!targetP || curRefl.amount <= 0) break;
+      const dmgRep = applyDamageReplacements(
+        state,
+        curRefl.sourceInstanceId ?? null,
+        { kind: 'player', id: targetP.id },
+        curRefl.amount,
+        false,
+        depth >= 3
+      );
+      if (dmgRep.reflectedDamage) {
+        const nextRefl = dmgRep.reflectedDamage;
+        const msg = `${nextRefl.sourceName} prevents ${nextRefl.amount} damage from ${curRefl.sourceName} and reflects it.`;
+        events.push(msg);
+        appendLog(state, 'damage', msg, { actorPlayerId: nextRefl.controllerId, cardName: nextRefl.sourceName });
+        curRefl = nextRefl;
+        continue;
       }
+      if (!dmgRep.prevented && dmgRep.finalAmount > 0) {
+        const lifeRep = applyLifeChangeReplacements(state, targetP.id, -dmgRep.finalAmount);
+        if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+          targetP.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, targetP.id, lifeRep.finalDelta);
+          if (lifeRep.finalDelta < 0) {
+            lifeLostByPlayer.set(
+              targetP.id,
+              (lifeLostByPlayer.get(targetP.id) ?? 0) + Math.abs(lifeRep.finalDelta)
+            );
+          }
+        }
+        const msg = `${curRefl.sourceName} prevents ${curRefl.amount} damage and deals ${dmgRep.finalAmount} damage to ${targetP.name} (life: ${targetP.life}).`;
+        events.push(msg);
+        appendLog(state, 'damage', msg, { actorPlayerId: curRefl.controllerId, cardName: curRefl.sourceName });
+      } else {
+        const msg = `${curRefl.sourceName}'s reflected damage (${curRefl.amount}) to ${targetP.name} was prevented.`;
+        events.push(msg);
+        appendLog(state, 'damage', msg, { actorPlayerId: curRefl.controllerId, cardName: curRefl.sourceName });
+      }
+      break;
     }
-    const msg = `${refl.sourceName} prevents ${refl.amount} damage and deals ${refl.amount} damage to ${targetP.name} (life: ${targetP.life}).`;
-    events.push(msg);
-    appendLog(state, 'damage', msg, { actorPlayerId: refl.controllerId, cardName: refl.sourceName });
   }
 
   const actuallyGainedLifePlayers: Array<{ playerId: string; amount: number }> = [];

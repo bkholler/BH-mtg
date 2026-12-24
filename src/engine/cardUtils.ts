@@ -469,7 +469,10 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
         inst.card.toughness?.includes('*') ||
         (inst.counters['__switch_pt'] ?? 0) > 0 ||
         (inst.counters['__phased_out'] ?? 0) > 0 ||
-        (inst.notes && (inst.notes.includes('__switch_pt') || inst.notes.includes('phased_out')))
+        (inst.notes &&
+          (inst.notes.includes('__switch_pt') ||
+            inst.notes.includes('phased_out') ||
+            inst.notes.includes('__granted_subtypes:')))
       ) {
         return true;
       }
@@ -487,7 +490,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
       perm.baseToughnessOverride !== undefined ||
       (perm.removedKeywords && perm.removedKeywords.length > 0) ||
       (perm.counters['__switch_pt'] ?? 0) > 0 ||
-      Boolean(perm.notes && perm.notes.includes('__switch_pt'))
+      Boolean(perm.notes && (perm.notes.includes('__switch_pt') || perm.notes.includes('__granted_subtypes:')))
     ) {
       return true;
     }

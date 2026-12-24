@@ -38,7 +38,9 @@ import {
   appendLog,
   canTargetPermanent,
   getInternalTagValue,
+  getSpellCopiesCreatedThisTurn,
   moveCardToZone,
+  recordSpellCopyCreatedThisTurn,
   recordTokensCreatedThisTurn,
   recordTurnLifeChange,
   removePermanentFromCombat,
@@ -57,24 +59,37 @@ export interface ExtendedRuntimeCallbacks {
 }
 
 /**
- * Safely emit any `TriggerCondition` (including `'sacrifice'` and `'discard'`) while keeping
- * `ExtendedRuntimeCallbacks['fireTrigger']` structurally compatible with `effects.ts`.
+ * Safely emit any `TriggerCondition` (including `'sacrifice'`, `'discard'`, `'lose_life'`, `'tap_for_mana'`)
+ * while keeping `ExtendedRuntimeCallbacks['fireTrigger']` structurally compatible with `effects.ts`.
  */
 function emitTrigger(
   cb: ExtendedRuntimeCallbacks,
   state: GameState,
   condition: TriggerCondition,
-  context: { sourceInstanceId?: string; actorPlayerId?: string },
+  context: { sourceInstanceId?: string; actorPlayerId?: string; xValue?: number; producedColor?: ManaColor },
   events: string[]
 ): void {
   (
     cb.fireTrigger as (
       st: GameState,
       cond: TriggerCondition,
-      ctx: { sourceInstanceId?: string; actorPlayerId?: string },
+      ctx: { sourceInstanceId?: string; actorPlayerId?: string; xValue?: number; producedColor?: ManaColor },
       evs: string[]
     ) => void
   )(state, condition, context, events);
+}
+
+/** Emit gross `lose_life` whenever `finalDelta < 0` so life loss triggers (e.g. Mindcrank) fire accurately even alongside life gain. */
+function emitLoseLifeIfNegative(
+  cb: ExtendedRuntimeCallbacks,
+  state: GameState,
+  playerId: string,
+  finalDelta: number,
+  events: string[]
+): void {
+  if (finalDelta < 0) {
+    emitTrigger(cb, state, 'lose_life', { actorPlayerId: playerId, xValue: Math.abs(finalDelta) }, events);
+  }
 }
 
 const WUBRG: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G'];
@@ -662,6 +677,7 @@ export function getRequiredTargetForExtendedScriptId(
   | 'permanent'
   | 'nonland_permanent'
   | 'spell'
+  | 'spell_or_ability'
   | 'noncreature_spell'
   | 'graveyard_card'
   | 'own_graveyard_creature'
@@ -720,7 +736,10 @@ export function getRequiredTargetForExtendedScriptId(
   if (scriptId === 'bounce_untap_lands') {
     return 'creature';
   }
-  if (scriptId === 'deflecting_swat' || scriptId === 'copy_target_spell') {
+  if (scriptId === 'deflecting_swat') {
+    return 'spell_or_ability';
+  }
+  if (scriptId === 'copy_target_spell') {
     return 'spell';
   }
   return null;
@@ -1281,6 +1300,7 @@ export function executeExtendedScriptedHandler(
       if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
         controller.life += lifeRep.finalDelta;
         recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+        emitLoseLifeIfNegative(cb, state, controllerId, lifeRep.finalDelta, events);
       }
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
@@ -1307,6 +1327,7 @@ export function executeExtendedScriptedHandler(
         if (!rep.blocked && rep.finalDelta !== 0) {
           opp.life += rep.finalDelta;
           recordTurnLifeChange(state, opp.id, rep.finalDelta);
+          emitLoseLifeIfNegative(cb, state, opp.id, rep.finalDelta, events);
           totalDrained += Math.abs(rep.finalDelta);
         }
       }
@@ -1351,6 +1372,7 @@ export function executeExtendedScriptedHandler(
           tgt &&
           tgt.zone === 'battlefield' &&
           !isPhasedOut(tgt) &&
+          !tgt.faceDown &&
           tgt.controllerId !== controllerId &&
           isArtifact(tgt.card) &&
           canTargetPermanent(state, tgt.instanceId, controllerId)
@@ -1378,7 +1400,7 @@ export function executeExtendedScriptedHandler(
         let destroyed = 0;
         for (const id of [...state.zones.battlefield]) {
           const c = state.cards[id];
-          if (!c || isPhasedOut(c) || c.controllerId === controllerId || !isArtifact(c.card)) continue;
+          if (!c || isPhasedOut(c) || c.faceDown || c.controllerId === controllerId || !isArtifact(c.card)) continue;
           if (!hasKeyword(getEffectiveKeywords(state, id), 'indestructible')) {
             moveCardToZone(state, id, 'graveyard', {
               events,
@@ -1485,6 +1507,7 @@ export function executeExtendedScriptedHandler(
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
           controller.life += lifeRep.finalDelta;
           recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+          emitLoseLifeIfNegative(cb, state, controllerId, lifeRep.finalDelta, events);
         }
       } else if (scriptId === 'animate_dead_etb' && target) {
         const src = state.cards[stackItem.sourceInstanceId];
@@ -1559,6 +1582,7 @@ export function executeExtendedScriptedHandler(
         if (!lifeRep.blocked) {
           controller.life += lifeRep.finalDelta;
           recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+          emitLoseLifeIfNegative(cb, state, controllerId, lifeRep.finalDelta, events);
         }
       }
     } else if (kind === 'temple_false_god') {
@@ -1696,9 +1720,16 @@ export function executeExtendedScriptedHandler(
     const stackRef = stackItem.targets.find((t) => t.type === 'stack');
     let targetSpell: StackItem | undefined;
     if (stackRef && stackRef.type === 'stack') {
-      targetSpell = state.stack.find((s) => s.id === stackRef.stackItemId && s.kind === 'spell');
-    }
-    if (!targetSpell) {
+      const explicitItem = state.stack.find((s) => s.id === stackRef.stackItemId);
+      if (
+        explicitItem &&
+        explicitItem.kind === 'spell' &&
+        (!explicitItem.card || isInstant(explicitItem.card) || isSorcery(explicitItem.card))
+      ) {
+        targetSpell = explicitItem;
+      }
+      // Explicit stack target left stack or became illegal -> fizzle cleanly, NEVER retarget an unrelated spell!
+    } else {
       for (let i = state.stack.length - 1; i >= 0; i--) {
         const s = state.stack[i];
         if (s.kind === 'spell' && s.id !== stackItem.id && (!s.card || isInstant(s.card) || isSorcery(s.card))) {
@@ -1708,6 +1739,69 @@ export function executeExtendedScriptedHandler(
       }
     }
     if (targetSpell && state.stack.length <= 40) {
+      // Deterministic loop breaker: cap repeated spell copies per turn (prevents Dualcaster Mage + Twinflame / Ghostly Flicker infinite loops!)
+      const MAX_SPELL_COPIES_PER_TURN = 10;
+      if (getSpellCopiesCreatedThisTurn(state, controllerId) >= MAX_SPELL_COPIES_PER_TURN) {
+        const capMsg = `${stackItem.cardName} reaches the per-turn spell-copy safety cap (${MAX_SPELL_COPIES_PER_TURN}) and stops copying ${targetSpell.cardName}.`;
+        events.push(capMsg);
+        appendLog(state, 'ability', capMsg, { actorPlayerId: controllerId, cardName: targetSpell.cardName });
+        return true;
+      }
+      recordSpellCopyCreatedThisTurn(state, controllerId, 1);
+
+      // When copying an opponent's spell ("You may choose new targets for the copy"), rewrite targets cleanly!
+      let copiedTargets: TargetRef[] = targetSpell.targets.map((t) => ({ ...t }));
+      if (targetSpell.controllerId !== controllerId && copiedTargets.length > 0) {
+        const spellText = `${targetSpell.card?.oracleText ?? ''} ${targetSpell.abilityText ?? ''}`.toLowerCase();
+        const isBen =
+          /\b(?:draw|gain\s+\d+\s+life|gets?\s+\+|gains?\s+(?:hexproof|indestructible|flying|trample|double\s+strike|lifelink|haste)|put\s+.*\+1\/\+1\s+counter|create\s+a\s+token\s+that's\s+a\s+copy)\b/.test(
+            spellText
+          ) && !/\b(?:destroy|exile|damage|lose\s+\d+\s+life|-\d+\/-\d+|counter\s+target)\b/.test(spellText);
+        copiedTargets = copiedTargets.map((orig) => {
+          if (orig.type === 'stack') {
+            const tgtS = state.stack.find((s) => s.id === orig.stackItemId);
+            if (tgtS && tgtS.controllerId === controllerId) {
+              return { type: 'stack', stackItemId: targetSpell!.id };
+            }
+            return orig;
+          }
+          if (orig.type === 'player') {
+            if (!isBen && orig.playerId === controllerId) {
+              const altOpp =
+                state.players.find((p) => p.id === targetSpell!.controllerId && p.id !== controllerId && !p.eliminated) ??
+                state.players.find((p) => p.id !== controllerId && !p.eliminated);
+              return altOpp ? { type: 'player', playerId: altOpp.id } : orig;
+            }
+            if (isBen && orig.playerId !== controllerId) {
+              return { type: 'player', playerId: controllerId };
+            }
+            return orig;
+          }
+          if (orig.type === 'card') {
+            const origC = state.cards[orig.instanceId];
+            if (!origC || origC.zone !== 'battlefield') return orig;
+            const wantOwn = isBen && origC.controllerId !== controllerId;
+            const wantOpp = !isBen && origC.controllerId === controllerId;
+            if (!wantOwn && !wantOpp) return orig;
+            const alt = state.zones.battlefield
+              .map((id) => state.cards[id])
+              .find((c) => {
+                if (!c || c.instanceId === origC.instanceId || isPhasedOut(c)) return false;
+                if (!canTargetPermanent(state, c.instanceId, controllerId)) return false;
+                if (wantOwn && c.controllerId !== controllerId) return false;
+                if (wantOpp && c.controllerId === controllerId) return false;
+                if (isCreature(origC.card) && !isCreature(c.card)) return false;
+                if (isArtifact(origC.card) && !isCreature(origC.card) && !isArtifact(c.card)) return false;
+                if (isEnchantment(origC.card) && !isCreature(origC.card) && !isEnchantment(c.card)) return false;
+                if (isLand(origC.card) && !isLand(c.card)) return false;
+                return true;
+              });
+            return alt ? { type: 'card', instanceId: alt.instanceId } : orig;
+          }
+          return orig;
+        });
+      }
+
       const copyItem: StackItem = {
         id: `${targetSpell.id}_copy_${state.actionSequence}_${state.stack.length + 1}`,
         kind: 'spell',
@@ -1717,7 +1811,7 @@ export function executeExtendedScriptedHandler(
         cardName: targetSpell.cardName,
         card: targetSpell.card,
         abilityText: `Copy of ${targetSpell.cardName}`,
-        targets: targetSpell.targets.map((t) => ({ ...t })),
+        targets: copiedTargets,
         chosenModes: targetSpell.chosenModes ? [...targetSpell.chosenModes] : undefined,
         xValue: targetSpell.xValue,
         automationTier: targetSpell.automationTier,
@@ -1744,8 +1838,7 @@ export function executeExtendedScriptedHandler(
     let targetItem: StackItem | undefined;
     if (stackRef && stackRef.type === 'stack') {
       targetItem = state.stack.find((s) => s.id === stackRef.stackItemId);
-    }
-    if (!targetItem) {
+    } else {
       for (let i = state.stack.length - 1; i >= 0; i--) {
         const s = state.stack[i];
         if (s.id !== stackItem.id && s.targets.length > 0) {
@@ -1761,22 +1854,86 @@ export function executeExtendedScriptedHandler(
           textLower
         ) && !/\b(?:destroy|exile|damage|lose\s+\d+\s+life|-\d+\/-\d+|counter\s+target)\b/.test(textLower);
 
+      // Parse targetItem's real target constraints relative to `targetItem.controllerId`!
+      const reqOppControl =
+        /\btarget\s+[^.,;]*\b(?:you\s+don't\s+control|an\s+opponent\s+controls)\b/.test(textLower);
+      const reqSelfControl =
+        !reqOppControl && /\btarget\s+[^.,;]*\byou\s+control\b/.test(textLower);
+      const reqTargetOpponentOnly =
+        /\btarget\s+opponent\b/.test(textLower) &&
+        !/\b(?:target\s+player|any\s+target)\b/.test(textLower);
+      const stackTargetNoncreature = /\btarget\s+noncreature\s+spell\b/.test(textLower);
+      const stackTargetCreatureOnly = /\btarget\s+creature\s+spell\b/.test(textLower);
+      const stackTargetSorceryOnly = /\btarget\s+sorcery\s+spell\b/.test(textLower);
+      const stackTargetInstantOnly = /\btarget\s+instant\s+spell\b/.test(textLower);
+      const stackAllowsAbility = /\btarget\s+(?:spell\s+or\s+ability|activated\s+or\s+triggered\s+ability|ability)\b/.test(
+        textLower
+      );
+
+      const isLegalStackCandidate = (s: StackItem): boolean => {
+        if (s.id === targetItem!.id) return false;
+        if (!stackAllowsAbility && s.kind !== 'spell') return false;
+        if (stackTargetNoncreature && s.card && isCreature(s.card)) return false;
+        if (stackTargetCreatureOnly && (!s.card || !isCreature(s.card))) return false;
+        if (stackTargetSorceryOnly && (!s.card || !isSorcery(s.card))) return false;
+        if (stackTargetInstantOnly && (!s.card || !isInstant(s.card))) return false;
+        return true;
+      };
+
+      const isLegalPermanentCandidate = (cand: CardInstance, origCard: CardInstance): boolean => {
+        if (cand.zone !== 'battlefield' || isPhasedOut(cand)) return false;
+        if (!canTargetPermanent(state, cand.instanceId, targetItem!.controllerId)) return false;
+        if (reqOppControl && cand.controllerId === targetItem!.controllerId) return false;
+        if (reqSelfControl && cand.controllerId !== targetItem!.controllerId) return false;
+
+        // Check targetItem's stated permanent type constraints (NEVER fall back to `!isLand && !isLand`!)
+        const targetClauseMatch = textLower.match(/\b(?:any\s+target|target\s+([^.,;]+))/);
+        const clause = targetClauseMatch ? targetClauseMatch[0] : '';
+        if (clause.includes('any target')) {
+          return isCreature(cand.card) || isPlaneswalker(cand.card);
+        }
+        const wantsNonland = /\bnonland\b/.test(clause);
+        if (wantsNonland && isLand(cand.card)) return false;
+        const typePreds: boolean[] = [];
+        if (/\bcreature\b/.test(clause) && !/\bnoncreature\b/.test(clause)) typePreds.push(isCreature(cand.card));
+        if (/\bartifact\b/.test(clause) && !/\bnonartifact\b/.test(clause)) typePreds.push(isArtifact(cand.card));
+        if (/\benchantment\b/.test(clause) && !/\bnonenchantment\b/.test(clause)) typePreds.push(isEnchantment(cand.card));
+        if (/\bplaneswalker\b/.test(clause)) typePreds.push(isPlaneswalker(cand.card));
+        if (/\bland\b/.test(clause) && !wantsNonland) typePreds.push(isLand(cand.card));
+        if (typePreds.length > 0) {
+          return typePreds.some(Boolean);
+        }
+        if (/\bpermanent\b/.test(clause)) {
+          return !wantsNonland || !isLand(cand.card);
+        }
+        // Strict same-type match when no explicit clause parsed
+        if (isCreature(origCard.card)) return isCreature(cand.card);
+        if (isArtifact(origCard.card)) return isArtifact(cand.card);
+        if (isEnchantment(origCard.card)) return isEnchantment(cand.card);
+        if (isPlaneswalker(origCard.card)) return isPlaneswalker(cand.card);
+        if (isLand(origCard.card)) return isLand(cand.card);
+        return false;
+      };
+
       const newTargets: TargetRef[] = [];
       let changedCount = 0;
       const redirectedLabels: string[] = [];
 
       for (const orig of targetItem.targets) {
         if (orig.type === 'stack') {
-          // Classic Deflecting Swat play: redirect opponent's counterspell targeting your spell onto Deflecting Swat itself (causing it to fizzle!)
+          // Classic Deflecting Swat play: redirect opponent's counterspell targeting your spell onto Deflecting Swat itself ONLY if Deflecting Swat is a legal target!
           const targetedSpell = state.stack.find((s) => s.id === orig.stackItemId);
-          if (targetedSpell && targetedSpell.controllerId === controllerId) {
+          if (targetedSpell && targetedSpell.controllerId === controllerId && isLegalStackCandidate(stackItem)) {
             newTargets.push({ type: 'stack', stackItemId: stackItem.id });
             changedCount++;
             redirectedLabels.push(stackItem.cardName);
             continue;
           }
           const altSpell = state.stack.find(
-            (s) => s.id !== targetItem!.id && s.id !== orig.stackItemId && s.controllerId !== controllerId
+            (s) =>
+              s.id !== orig.stackItemId &&
+              s.controllerId !== controllerId &&
+              isLegalStackCandidate(s)
           );
           if (altSpell) {
             newTargets.push({ type: 'stack', stackItemId: altSpell.id });
@@ -1786,24 +1943,28 @@ export function executeExtendedScriptedHandler(
           }
           newTargets.push({ ...orig });
         } else if (orig.type === 'player') {
+          const isLegalPlayer = (pid: string) =>
+            !reqTargetOpponentOnly || pid !== targetItem!.controllerId;
           if (!isBeneficial && orig.playerId === controllerId) {
             const altOpp =
-              state.players.find((p) => p.id === targetItem!.controllerId && p.id !== controllerId && !p.eliminated) ??
-              state.players.find((p) => p.id !== controllerId && !p.eliminated);
+              state.players.find(
+                (p) => p.id === targetItem!.controllerId && p.id !== controllerId && !p.eliminated && isLegalPlayer(p.id)
+              ) ??
+              state.players.find((p) => p.id !== controllerId && !p.eliminated && isLegalPlayer(p.id));
             if (altOpp) {
               newTargets.push({ type: 'player', playerId: altOpp.id });
               changedCount++;
               redirectedLabels.push(altOpp.name);
               continue;
             }
-          } else if (isBeneficial && orig.playerId !== controllerId) {
+          } else if (isBeneficial && orig.playerId !== controllerId && isLegalPlayer(controllerId)) {
             newTargets.push({ type: 'player', playerId: controllerId });
             changedCount++;
             redirectedLabels.push(controller.name);
             continue;
           } else {
             const otherOpp = state.players.find(
-              (p) => p.id !== controllerId && p.id !== orig.playerId && !p.eliminated
+              (p) => p.id !== controllerId && p.id !== orig.playerId && !p.eliminated && isLegalPlayer(p.id)
             );
             if (otherOpp) {
               newTargets.push({ type: 'player', playerId: otherOpp.id });
@@ -1816,22 +1977,13 @@ export function executeExtendedScriptedHandler(
         } else if (orig.type === 'card') {
           const origCard = state.cards[orig.instanceId];
           if (origCard && origCard.zone === 'battlefield') {
-            const matchesSameType = (cand: CardInstance): boolean => {
-              if (isCreature(origCard.card) && isCreature(cand.card)) return true;
-              if (isArtifact(origCard.card) && isArtifact(cand.card)) return true;
-              if (isEnchantment(origCard.card) && isEnchantment(cand.card)) return true;
-              if (isPlaneswalker(origCard.card) && isPlaneswalker(cand.card)) return true;
-              if (isLand(origCard.card) && isLand(cand.card)) return true;
-              return !isLand(origCard.card) && !isLand(cand.card);
-            };
             const wantOwn = isBeneficial && origCard.controllerId !== controllerId;
             const wantOpp = !isBeneficial && origCard.controllerId === controllerId;
             const alt = state.zones.battlefield
               .map((id) => state.cards[id])
               .find((c) => {
-                if (!c || c.instanceId === origCard.instanceId || isPhasedOut(c)) return false;
-                if (!canTargetPermanent(state, c.instanceId, targetItem!.controllerId)) return false;
-                if (!matchesSameType(c)) return false;
+                if (!c || c.instanceId === origCard.instanceId) return false;
+                if (!isLegalPermanentCandidate(c, origCard)) return false;
                 if (wantOwn) return c.controllerId === controllerId;
                 if (wantOpp) return c.controllerId !== controllerId;
                 return c.controllerId !== controllerId;
@@ -1869,16 +2021,31 @@ export function executeExtendedScriptedHandler(
       chosenSourceId = explicitCard.instanceId;
       chosenName = state.cards[explicitCard.instanceId].card.name;
     } else if (state.combat.active && state.combat.attackers.length > 0) {
-      // Pick the highest-power unblocked/incoming attacker attacking controllerId
-      let bestPow = -1;
+      // Prioritize unblocked / trampling attackers by expected player damage over chump-blocked attackers!
+      let bestExpected = -1;
+      let bestTotalPow = -1;
       for (const atk of state.combat.attackers) {
         if (atk.defendingPlayerId !== controllerId || atk.defendingPlaneswalkerId) continue;
         const c = state.cards[atk.attackerId];
         if (!c || c.zone !== 'battlefield' || isPhasedOut(c)) continue;
         const pt = getEffectivePowerToughness(state, c.instanceId);
-        const pow = Math.max(0, pt?.power ?? 0) * (hasKeyword(getEffectiveKeywords(state, c.instanceId), 'double strike') ? 2 : 1);
-        if (pow > bestPow) {
-          bestPow = pow;
+        const kws = getEffectiveKeywords(state, c.instanceId);
+        const totalPow = Math.max(0, pt?.power ?? 0) * (hasKeyword(kws, 'double strike') ? 2 : 1);
+        let expectedDmg = totalPow;
+        if (atk.blocked) {
+          if (hasKeyword(kws, 'trample')) {
+            const blockerTough = atk.blockerIds.reduce((sum, bid) => {
+              const bPt = getEffectivePowerToughness(state, bid);
+              return sum + Math.max(0, bPt?.remainingToughness ?? 0);
+            }, 0);
+            expectedDmg = Math.max(0, totalPow - blockerTough);
+          } else {
+            expectedDmg = 0;
+          }
+        }
+        if (expectedDmg > bestExpected || (expectedDmg === bestExpected && totalPow > bestTotalPow)) {
+          bestExpected = expectedDmg;
+          bestTotalPow = totalPow;
           chosenSourceId = c.instanceId;
           chosenName = c.card.name;
         }
@@ -2283,6 +2450,7 @@ export function executeExtendedScriptedHandler(
       if (!rep.blocked && rep.finalDelta !== 0) {
         controller.life += rep.finalDelta;
         recordTurnLifeChange(state, controllerId, rep.finalDelta);
+        emitLoseLifeIfNegative(cb, state, controllerId, rep.finalDelta, events);
         const msg = `${controller.name} loses ${Math.abs(rep.finalDelta)} life to The One Ring (${burdens} burden counter(s); life: ${controller.life}).`;
         events.push(msg);
         appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
@@ -2303,6 +2471,7 @@ export function executeExtendedScriptedHandler(
     if (!rep.blocked) {
       controller.life += rep.finalDelta;
       recordTurnLifeChange(state, controllerId, rep.finalDelta);
+      emitLoseLifeIfNegative(cb, state, controllerId, rep.finalDelta, events);
     }
     return true;
   }
@@ -2330,6 +2499,7 @@ export function executeExtendedScriptedHandler(
         if (!lifeRep.blocked) {
           opp.life += lifeRep.finalDelta;
           recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
+          emitLoseLifeIfNegative(cb, state, opp.id, lifeRep.finalDelta, events);
         }
       }
     }
@@ -2470,6 +2640,7 @@ export function executeExtendedScriptedHandler(
     if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
       targetPlayer.life += lifeRep.finalDelta;
       recordTurnLifeChange(state, targetPlayer.id, lifeRep.finalDelta);
+      emitLoseLifeIfNegative(cb, state, targetPlayer.id, lifeRep.finalDelta, events);
     }
     events.push(`${targetPlayer.name} draws 2 cards and loses 2 life (Sign in Blood).`);
     return true;
@@ -2502,6 +2673,7 @@ export function executeExtendedScriptedHandler(
       if (!rep.blocked) {
         controller.life += rep.finalDelta;
         recordTurnLifeChange(state, controllerId, rep.finalDelta);
+        emitLoseLifeIfNegative(cb, state, controllerId, rep.finalDelta, events);
       }
     }
     cb.drawCards(state, controllerId, 1, events);
@@ -2775,6 +2947,7 @@ export function executeExtendedScriptedHandler(
               if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
                 opp.life += lifeRep.finalDelta;
                 recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
+                emitLoseLifeIfNegative(cb, state, opp.id, lifeRep.finalDelta, events);
               }
               totalDealt += dmgRep.finalAmount;
             }
@@ -2991,6 +3164,7 @@ export function executeExtendedScriptedHandler(
         if (!rep.blocked) {
           opp.life += rep.finalDelta;
           recordTurnLifeChange(state, opp.id, rep.finalDelta);
+          emitLoseLifeIfNegative(cb, state, opp.id, rep.finalDelta, events);
         }
       }
     }
@@ -3032,6 +3206,7 @@ export function executeExtendedScriptedHandler(
           if (!rep.blocked) {
             opp.life += rep.finalDelta;
             recordTurnLifeChange(state, opp.id, rep.finalDelta);
+            emitLoseLifeIfNegative(cb, state, opp.id, rep.finalDelta, events);
           }
         }
       }
@@ -3069,6 +3244,7 @@ export function executeExtendedScriptedHandler(
           if (!rep.blocked) {
             opp.life += rep.finalDelta;
             recordTurnLifeChange(state, opp.id, rep.finalDelta);
+            emitLoseLifeIfNegative(cb, state, opp.id, rep.finalDelta, events);
           }
         }
       }
@@ -3084,6 +3260,7 @@ export function executeExtendedScriptedHandler(
             if (!rep.blocked) {
               opp.life += rep.finalDelta;
               recordTurnLifeChange(state, opp.id, rep.finalDelta);
+              emitLoseLifeIfNegative(cb, state, opp.id, rep.finalDelta, events);
             }
           }
         }

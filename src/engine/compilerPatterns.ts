@@ -13,6 +13,7 @@ import {
   parseV4KeywordLine,
   parseV4StaticLine,
   parseV4TriggerHeader,
+  serializeActionForCombinator,
 } from './compilerV4';
 
 // ============================================================================
@@ -1316,7 +1317,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
       return [
         {
           type: 'scripted_handler',
-          scriptId: `if_kicked:${inner.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+')}`,
+          scriptId: `if_kicked:${inner.map(serializeActionForCombinator).join('+')}`,
         },
       ];
     }
@@ -1339,7 +1340,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
         return [
           {
             type: 'scripted_handler',
-            scriptId: `optional_do:${costSlug}->${effActions.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+')}`,
+            scriptId: `optional_do:${costSlug}->${effActions.map(serializeActionForCombinator).join('+')}`,
           },
         ];
       }
@@ -4086,13 +4087,26 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
     .map((l) => l.trim())
     .filter(Boolean);
 
+  const hasDfcSep = lines.includes('//');
+  let currentFaceIndex: 0 | 1 | undefined = hasDfcSep ? 0 : undefined;
+  const tagNewEffectsFace = (prevLen: number) => {
+    if (currentFaceIndex === undefined) return;
+    for (let ei = prevLen; ei < effects.length; ei++) {
+      (effects[ei] as CompiledCardEffect & { faceIndex?: 0 | 1 }).faceIndex = currentFaceIndex;
+    }
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const effectsLenBeforeLine = effects.length;
 
     // 0. MDFC / Split card face separator (`//`) — recognized delimiter, not an unrecognized clause!
     if (line === '//') {
+      currentFaceIndex = 1;
       continue;
     }
+
+    try {
 
     // 0b. Saga chapter ability ("I — ...", "II — ...", "III — ...", "I, II — ...")
     const sagaMatch = line.match(/^((?:I|II|III|IV)(?:,\s*(?:I|II|III|IV))*)\s*—\s*(.+)$/);
@@ -4547,6 +4561,9 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
     // 10. Any remaining permanent line (replacement effect, prohibition, exotic static rule)
     totalSentences++;
     unrecognizedClauses.push(line);
+    } finally {
+      tagNewEffectsFace(effectsLenBeforeLine);
+    }
   }
 
   return { effects, recognizedSentences, totalSentences, unrecognizedClauses };

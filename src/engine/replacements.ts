@@ -54,6 +54,7 @@ export interface DamageReplacementResult {
     targetPlayerId: string;
     controllerId: string;
     sourceName: string;
+    sourceInstanceId?: string | null;
   };
 }
 
@@ -285,7 +286,7 @@ function consumeDeflectingPalmShield(
       const payload = tok.slice('__deflecting_palm:'.length);
       const [tStr, protPlayerId, chosenSrcId] = payload.split('@');
       if (tStr !== turnStr || protPlayerId !== targetPlayerId) continue;
-      if (chosenSrcId && chosenSrcId !== 'any' && sourceInstanceId && chosenSrcId !== sourceInstanceId) {
+      if (chosenSrcId && chosenSrcId !== 'any' && chosenSrcId !== sourceInstanceId) {
         continue;
       }
       matchedIdx = i;
@@ -309,6 +310,7 @@ function consumeDeflectingPalmShield(
           targetPlayerId: reflectTargetId,
           controllerId: targetPlayerId,
           sourceName: inst.card.name || 'Deflecting Palm',
+          sourceInstanceId: inst.instanceId,
         },
       };
     }
@@ -832,6 +834,16 @@ export function applyZoneChangeReplacements(
   const cardLowerName = card.card.name.trim().toLowerCase();
   const isSelfShuffler =
     TRUE_SHUFFLE_REPLACEMENT_CARDS.has(cardLowerName) || ELDRAZI_GRAVEYARD_SHUFFLERS.has(cardLowerName);
+
+  // CR 122.1h: Finality counter — if a permanent with a finality counter on it would be put into a graveyard
+  // from the battlefield, exile it instead (rule of the counter itself, so Humility does NOT remove it!).
+  if (fromZone === 'battlefield' && (card.counters['finality'] ?? 0) > 0 && !isSelfShuffler) {
+    return {
+      finalZone: 'exile',
+      appliedSource: 'Finality counter',
+    };
+  }
+
   if (!isSelfShuffler && !battlefieldHasAnyNamed(state, ZONE_REPLACEMENT_BF_NAMES)) {
     return { finalZone: toZone };
   }
@@ -989,7 +1001,8 @@ export function applyDamageReplacements(
   sourceInstanceId: string | null,
   target: { kind: 'player' | 'creature'; id: string },
   amount: number,
-  isCombat: boolean
+  isCombat: boolean,
+  skipDeflectingPalm = false
 ): DamageReplacementResult {
   if (amount <= 0) {
     return { finalAmount: 0, prevented: false, appliedSources: [] };
@@ -1020,8 +1033,10 @@ export function applyDamageReplacements(
             appliedSources: [prot.source ?? 'Protection from everything'],
           };
         }
-        const palmRes = consumeDeflectingPalmShield(state, sourceInstanceId, target.id, amount);
-        if (palmRes) return palmRes;
+        if (!skipDeflectingPalm) {
+          const palmRes = consumeDeflectingPalmShield(state, sourceInstanceId, target.id, amount);
+          if (palmRes) return palmRes;
+        }
       }
       if (isCombat) {
         const fogSource = getActiveCombatFogSource(state);
@@ -1055,8 +1070,10 @@ export function applyDamageReplacements(
           appliedSources: [prot.source ?? 'Protection from everything'],
         };
       }
-      const palmRes = consumeDeflectingPalmShield(state, sourceInstanceId, target.id, amount);
-      if (palmRes) return palmRes;
+      if (!skipDeflectingPalm) {
+        const palmRes = consumeDeflectingPalmShield(state, sourceInstanceId, target.id, amount);
+        if (palmRes) return palmRes;
+      }
     }
 
     if (isCombat) {

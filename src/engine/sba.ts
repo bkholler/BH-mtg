@@ -49,7 +49,7 @@ export interface MoveCardOptions {
   /** Explicit known-card viewers when entering `hand` or `library` (e.g. `['all']` on revealed tutors). */
   revealTo?: string[];
   events?: string[];
-  onDied?: (instanceId: string, controllerId: string) => void;
+  onDied?: (instanceId: string, controllerId: string, previousActiveFaceIndex?: number) => void;
   onEnteredBattlefield?: (instanceId: string) => void;
 }
 
@@ -65,12 +65,18 @@ export interface ZoneTriggerHooks {
     state: GameState,
     instanceId: string,
     previousControllerId: string,
-    events: string[]
+    events: string[],
+    previousActiveFaceIndex?: number
   ) => void;
   onSimultaneousBatchDied?: (
     state: GameState,
-    diedBatch: Array<{ instanceId: string; controllerId: string; abilitiesRemoved?: boolean }>,
-    preDeathObservers: Array<{ instanceId: string; controllerId: string }>,
+    diedBatch: Array<{
+      instanceId: string;
+      controllerId: string;
+      abilitiesRemoved?: boolean;
+      previousActiveFaceIndex?: number;
+    }>,
+    preDeathObservers: Array<{ instanceId: string; controllerId: string; activeFaceIndex?: number }>,
     events: string[]
   ) => void;
 }
@@ -244,7 +250,7 @@ export function recordTurnLifeChange(state: GameState, playerId: string, delta: 
     }
     const anchor = getTurnCounterAnchor(state, playerId);
     if (anchor) {
-      setInternalTag(anchor, 'last_life_gained', String(delta));
+      setInternalTag(anchor, `last_life_gained_t${state.turnNumber}`, String(delta));
     }
   } else {
     const lost = Math.abs(delta);
@@ -340,11 +346,20 @@ export function getCardsDrawnThisTurn(state: GameState, playerId: string): numbe
   return readAnchoredTurnMetric(state, playerId, 'draws_t');
 }
 
-/** Read the exact amount of life gained in `playerId`'s most recent life-gain event (for Well of Lost Dreams). */
+/** Read the exact amount of life gained in `playerId`'s most recent life-gain event this turn (for Well of Lost Dreams). */
 export function getLastLifeGained(state: GameState, playerId: string): number {
   const anchor = getTurnCounterAnchor(state, playerId);
   if (!anchor) return 0;
-  return Math.max(0, parseInt(getInternalTagValue(anchor, 'last_life_gained') ?? '0', 10) || 0);
+  return Math.max(0, parseInt(getInternalTagValue(anchor, `last_life_gained_t${state.turnNumber}`) ?? '0', 10) || 0);
+}
+
+/** Track repeated spell copies created by `playerId` this turn (deterministic loop guard for Dualcaster Mage + Twinflame / Ghostly Flicker). */
+export function recordSpellCopyCreatedThisTurn(state: GameState, playerId: string, count = 1): void {
+  incrementAnchoredTurnMetric(state, playerId, 'spell_copies_t', count);
+}
+
+export function getSpellCopiesCreatedThisTurn(state: GameState, playerId: string): number {
+  return readAnchoredTurnMetric(state, playerId, 'spell_copies_t');
 }
 
 /** Remove a permanent from active combat declarations (CR 506.4). */
@@ -509,6 +524,7 @@ export function moveCardToZone(
 
   const fromZone = card.zone;
   const previousControllerId = card.controllerId;
+  const previousActiveFaceIndex = card.activeFaceIndex;
   // Snapshot creature status BEFORE clearing battlefield overrides / activeFaceIndex (CR 700.4)
   const wasActiveCreatureOnBf =
     fromZone === 'battlefield' &&
@@ -603,6 +619,8 @@ export function moveCardToZone(
     removeInternalTag(card, 'sakashima_copy_tgh');
     removeInternalTag(card, 'sakashima_copy_kws');
     removeInternalTag(card, 'sakashima_copy_name');
+    removeInternalTag(card, 'granted_subtypes');
+    removeInternalTag(card, 'cant_block');
 
     // Detach any attachments pointing to this permanent (preserve LKI tag for "equipped/enchanted creature dies" triggers!)
     for (const bfId of state.zones.battlefield) {
@@ -692,16 +710,39 @@ export function moveCardToZone(
   if (card.isToken && replacedZone !== 'battlefield') {
     card.zone = replacedZone;
     if (fromZone === 'battlefield' && !options.isManualOverride) {
-      zoneTriggerHooks?.onLeftBattlefield?.(state, instanceId, previousControllerId, options.events ?? []);
+      zoneTriggerHooks?.onLeftBattlefield?.(
+        state,
+        instanceId,
+        previousControllerId,
+        options.events ?? [],
+        previousActiveFaceIndex
+      );
     }
     if (fromZone === 'battlefield' && replacedZone === 'graveyard' && options.onDied) {
-      options.onDied(instanceId, previousControllerId);
+      options.onDied(instanceId, previousControllerId, previousActiveFaceIndex);
     }
     delete state.cards[instanceId];
     return;
   }
 
   const diedFromBattlefield = fromZone === 'battlefield' && replacedZone === 'graveyard';
+
+  // CR 400.3: A card moving to library, hand, graveyard, or command ALWAYS goes to its OWNER's zone
+  // unless explicitly overridden by Tabletop Assist!
+  const ownerZoneId =
+    options.isManualOverride && options.toOwnerId ? options.toOwnerId : card.ownerId;
+
+  // CR 700.11: Descend — whenever a permanent card (non-token) is put into your graveyard from anywhere
+  // (Counted BEFORE CR 903.9a commander command-zone redirect, because a dying commander enters graveyard first!)
+  if (
+    state.status === 'playing' &&
+    !card.isToken &&
+    fromZone !== 'graveyard' &&
+    replacedZone === 'graveyard' &&
+    isPermanentCard(card.card)
+  ) {
+    recordDescendedThisTurn(state, ownerZoneId, 1);
+  }
 
   // Commander zone replacement (CR 903.9a graveyard/exile & CR 903.9b library when not overridden)
   let finalZone = replacedZone;
@@ -724,10 +765,6 @@ export function moveCardToZone(
     });
   }
 
-  // CR 400.3: A card moving to library, hand, graveyard, or command ALWAYS goes to its OWNER's zone
-  // unless explicitly overridden by Tabletop Assist!
-  const ownerZoneId =
-    options.isManualOverride && options.toOwnerId ? options.toOwnerId : card.ownerId;
   card.zone = finalZone;
 
   if (options.activeFaceIndex !== undefined) {
@@ -871,10 +908,6 @@ export function moveCardToZone(
       const gy = state.zones.graveyards[ownerZoneId] ?? (state.zones.graveyards[ownerZoneId] = []);
       gy.push(instanceId);
       card.controllerId = card.ownerId;
-      // CR 700.11: Descend — whenever a permanent card (non-token) is put into your graveyard from anywhere
-      if (state.status === 'playing' && !card.isToken && fromZone !== 'graveyard' && isPermanentCard(card.card)) {
-        recordDescendedThisTurn(state, ownerZoneId, 1);
-      }
       break;
     }
     case 'exile': {
@@ -897,10 +930,16 @@ export function moveCardToZone(
   }
 
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield' && !options.isManualOverride) {
-    zoneTriggerHooks?.onLeftBattlefield?.(state, instanceId, previousControllerId, options.events ?? []);
+    zoneTriggerHooks?.onLeftBattlefield?.(
+      state,
+      instanceId,
+      previousControllerId,
+      options.events ?? [],
+      previousActiveFaceIndex
+    );
   }
   if (diedFromBattlefield && options.onDied) {
-    options.onDied(instanceId, previousControllerId);
+    options.onDied(instanceId, previousControllerId, previousActiveFaceIndex);
   }
   if (finalZone === 'battlefield' && fromZone !== 'battlefield' && options.onEnteredBattlefield) {
     options.onEnteredBattlefield(instanceId);
@@ -1089,7 +1128,7 @@ export function checkWinCondition(state: GameState, events: string[]): boolean {
 export function runStateBasedActions(
   state: GameState,
   events: string[],
-  onCreatureDied?: (instanceId: string, controllerId: string) => void
+  onCreatureDied?: (instanceId: string, controllerId: string, previousActiveFaceIndex?: number) => void
 ): void {
   if (state.status === 'finished') return;
 
@@ -1235,16 +1274,23 @@ export function runStateBasedActions(
         moveCardToZone(state, d.id, 'graveyard', {
           events,
           onDied: onCreatureDied
-            ? (deadId, deadCtrl) => {
-                if (deadBlocked && zoneTriggerHooks?.onSimultaneousBatchDied) {
+            ? (deadId, deadCtrl, prevFace) => {
+                if ((deadBlocked || prevFace !== undefined) && zoneTriggerHooks?.onSimultaneousBatchDied) {
                   zoneTriggerHooks.onSimultaneousBatchDied(
                     state,
-                    [{ instanceId: deadId, controllerId: deadCtrl, abilitiesRemoved: true }],
+                    [
+                      {
+                        instanceId: deadId,
+                        controllerId: deadCtrl,
+                        abilitiesRemoved: deadBlocked || undefined,
+                        previousActiveFaceIndex: prevFace,
+                      },
+                    ],
                     [],
                     events
                   );
                 } else {
-                  onCreatureDied(deadId, deadCtrl);
+                  onCreatureDied(deadId, deadCtrl, prevFace);
                 }
               }
             : undefined,
@@ -1263,8 +1309,17 @@ export function runStateBasedActions(
                   !layerMap?.[c.instanceId]?.abilitiesRemoved
               )
           )
-          .map((c) => ({ instanceId: c.instanceId, controllerId: c.controllerId }));
-        const actuallyDied: Array<{ instanceId: string; controllerId: string; abilitiesRemoved?: boolean }> = [];
+          .map((c) => ({
+            instanceId: c.instanceId,
+            controllerId: c.controllerId,
+            activeFaceIndex: c.activeFaceIndex,
+          }));
+        const actuallyDied: Array<{
+          instanceId: string;
+          controllerId: string;
+          abilitiesRemoved?: boolean;
+          previousActiveFaceIndex?: number;
+        }> = [];
         for (const d of sbaDyingIds) {
           events.push(d.msg);
           appendLog(state, 'zone', d.msg, { cardName: d.cardName, instanceId: d.id });
@@ -1273,23 +1328,35 @@ export function runStateBasedActions(
           const abilitiesRemoved = Boolean(dyingInst?.faceDown || layerMap?.[d.id]?.abilitiesRemoved);
           moveCardToZone(state, d.id, 'graveyard', {
             events,
-            onDied: (deadId, deadCtrl) => {
+            onDied: (deadId, deadCtrl, prevFace) => {
               if (isTok) {
                 // Tokens cease to exist right after moveCardToZone returns; fire immediately for token
                 if (onCreatureDied) {
                   if (zoneTriggerHooks?.onSimultaneousBatchDied) {
                     zoneTriggerHooks.onSimultaneousBatchDied(
                       state,
-                      [{ instanceId: deadId, controllerId: deadCtrl, abilitiesRemoved }],
+                      [
+                        {
+                          instanceId: deadId,
+                          controllerId: deadCtrl,
+                          abilitiesRemoved,
+                          previousActiveFaceIndex: prevFace,
+                        },
+                      ],
                       preDeathObservers,
                       events
                     );
                   } else {
-                    onCreatureDied(deadId, deadCtrl);
+                    onCreatureDied(deadId, deadCtrl, prevFace);
                   }
                 }
               } else {
-                actuallyDied.push({ instanceId: deadId, controllerId: deadCtrl, abilitiesRemoved });
+                actuallyDied.push({
+                  instanceId: deadId,
+                  controllerId: deadCtrl,
+                  abilitiesRemoved,
+                  previousActiveFaceIndex: prevFace,
+                });
               }
             },
           });
@@ -1299,7 +1366,7 @@ export function runStateBasedActions(
             zoneTriggerHooks.onSimultaneousBatchDied(state, actuallyDied, preDeathObservers, events);
           } else {
             for (const d of actuallyDied) {
-              onCreatureDied(d.instanceId, d.controllerId);
+              onCreatureDied(d.instanceId, d.controllerId, d.previousActiveFaceIndex);
             }
           }
         }

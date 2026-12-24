@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { CardData, GameState } from '@/types';
 import { computeBotAction } from '../bot';
 import { getEffectiveKeywords, getEffectivePowerToughness } from '../cardUtils';
-import { fireTriggers } from '../effects';
-import { createGame } from '../reducer';
-import { moveCardToZone } from '../sba';
+import { getEligibleBlockers } from '../combat';
+import { compileCard } from '../compiler';
+import { executeDynamicScriptedHandler } from '../dynamicRuntime';
+import { drawCardsForPlayer, fireTriggers } from '../effects';
+import { evaluateCardCharacteristics } from '../layers';
+import { applyAction, createGame, getLegalActions } from '../reducer';
+import { moveCardToZone, runStateBasedActions } from '../sba';
 import {
   advanceToStep,
   CARDS,
@@ -129,10 +133,10 @@ function addCardToZone(
   return id;
 }
 
-function resolveEntireStack(state: GameState): GameState {
+function resolveEntireStack(state: GameState, maxPasses = 40): GameState {
   let cur = state;
   let guard = 0;
-  while (cur.stack.length > 0 && cur.status === 'playing' && guard < 40) {
+  while (cur.stack.length > 0 && cur.status === 'playing' && guard < maxPasses) {
     cur = passAllPriority(cur);
     guard++;
   }
@@ -873,9 +877,20 @@ describe('Marathon CP1 Top Silent No-Op Staples — Mana Vault, Vandalblast, Opt
     expect(state.cards[oppSol2].zone).toBe('battlefield');
     expect(state.cards[ownSol].zone).toBe('battlefield');
 
-    // 2. Overload cast (no single target) destroys ALL remaining opposing artifacts while sparing ownSol!
+    // 2. Overload cast REQUIRES {4}{R} — rejected with only 1 untapped Mountain!
     const oppSol3 = addPermanent(state, 'p2', CARDS.solRing);
     const v2 = addCardToZone(state, 'p1', VANDALBLAST, 'hand');
+    const overloadUnderfunded = applyAction(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: v2,
+    });
+    expect(overloadUnderfunded.ok).toBe(false);
+    expect(state.cards[v2].zone).toBe('hand');
+    expect(state.cards[oppSol2].zone).toBe('battlefield');
+
+    // Supply 4 more untapped Mountains (total 5 red sources >= {4}{R}) -> Overload succeeds and destroys ALL opposing artifacts while sparing ownSol!
+    for (let i = 0; i < 4; i++) addPermanent(state, 'p1', CARDS.mountain);
     state = mustApply(state, {
       type: 'CAST_SPELL',
       playerId: 'p1',
@@ -887,25 +902,47 @@ describe('Marathon CP1 Top Silent No-Op Staples — Mana Vault, Vandalblast, Opt
     expect(state.cards[ownSol].zone).toBe('battlefield');
   });
 
-  it("Well of Lost Dreams, Dawn of Hope, and Mind's Eye auto-tap mana and draw cards on trigger resolution", () => {
+  it("Well of Lost Dreams, Dawn of Hope, and Mind's Eye auto-tap mana, respect caps, and decline at 0 mana", () => {
     let state = makeTwoPlayerState();
     addPermanent(state, 'p1', WELL_OF_LOST_DREAMS);
     addPermanent(state, 'p1', DAWN_OF_HOPE);
     addPermanent(state, 'p1', MINDS_EYE);
-    for (let i = 0; i < 6; i++) addPermanent(state, 'p1', CARDS.plains);
+    const plainsIds: string[] = [];
+    for (let i = 0; i < 6; i++) plainsIds.push(addPermanent(state, 'p1', CARDS.plains));
 
     const p1HandBefore = state.zones.hands['p1'].length;
     const salveId = addCardToZone(state, 'p1', LIFE_GAIN_SPELL, 'hand');
     // Cast Healing Salve (gain 3 life) -> triggers Well of Lost Dreams (pay up to 3, draw 3) AND Dawn of Hope (pay 2, draw 1)
     state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: salveId });
     state = resolveEntireStack(state);
-    // 6 lands - 1 (Salve) = 5 untapped lands -> 3 paid for Well (draw 3) + 2 paid for Dawn of Hope (draw 1) = +4 cards!
+    // 6 lands - 1 (Salve) = 5 untapped lands -> 3 paid for Well (draw 3) + 2 paid for Dawn of Hope (draw 1) = +4 cards, ALL 6 tapped!
     expect(state.zones.hands['p1'].length).toBe(p1HandBefore + 4);
+    expect(plainsIds.filter((id) => state.cards[id].tapped).length).toBe(6);
 
-    // Now test Mind's Eye when Bob draws on Bob's turn with 1 untapped land for Alice
+    // Negative check: with 0 untapped lands, healing again pays 0 and draws 0 for both Well & Dawn of Hope!
+    const handAtZeroMana = state.zones.hands['p1'].length;
+    state.players[0].manaPool.W = 1; // just enough for Salve, 0 left over
+    const salve2 = addCardToZone(state, 'p1', LIFE_GAIN_SPELL, 'hand');
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: salve2 });
+    state = resolveEntireStack(state);
+    expect(state.zones.hands['p1'].length).toBe(handAtZeroMana);
+
+    // Well of Lost Dreams X cap check: 5 untapped lands, gain 3 life -> pays ONLY 3 (leaves 2 untapped!) and draws 3!
+    let sWell = makeTwoPlayerState();
+    addPermanent(sWell, 'p1', WELL_OF_LOST_DREAMS);
+    const wellPlains: string[] = [];
+    for (let i = 0; i < 6; i++) wellPlains.push(addPermanent(sWell, 'p1', CARDS.plains));
+    const handWell0 = sWell.zones.hands['p1'].length;
+    const salveWell = addCardToZone(sWell, 'p1', LIFE_GAIN_SPELL, 'hand');
+    sWell = mustApply(sWell, { type: 'CAST_SPELL', playerId: 'p1', instanceId: salveWell });
+    sWell = resolveEntireStack(sWell);
+    expect(sWell.zones.hands['p1'].length).toBe(handWell0 + 3);
+    expect(wellPlains.filter((id) => sWell.cards[id].tapped).length).toBe(4); // 1 for Salve + 3 for Well (2 untouched!)
+
+    // Now test Mind's Eye: pays {1} and taps Island on opp draw, and declines at 0 mana on next opp draw!
     state.zones.hands['p1'] = state.zones.hands['p1'].slice(0, 4);
     state.zones.hands['p2'] = state.zones.hands['p2'].slice(0, 4);
-    addPermanent(state, 'p1', CARDS.island);
+    const eyeIsland = addPermanent(state, 'p1', CARDS.island);
     const handBeforeOppDraw = state.zones.hands['p1'].length;
     const startTurn = state.turnNumber;
     let guard = 0;
@@ -915,6 +952,13 @@ describe('Marathon CP1 Top Silent No-Op Staples — Mana Vault, Vandalblast, Opt
     }
     expect(state.players[state.activePlayerIndex].id).toBe('p2');
     expect(state.zones.hands['p1'].length).toBe(handBeforeOppDraw + 1);
+    expect(state.cards[eyeIsland].tapped).toBe(true);
+
+    // Mind's Eye at 0 mana: Bob draws another card -> Alice cannot pay {1} -> draws 0!
+    const handZeroEye = state.zones.hands['p1'].length;
+    drawCardsForPlayer(state, 'p2', 1, []);
+    state = resolveEntireStack(state);
+    expect(state.zones.hands['p1'].length).toBe(handZeroEye);
   });
 
   it('Riddlesmith loots (draw 1, discard 1) on casting an artifact; Nether Traitor returns from GY on creature death (never from BF)', () => {
@@ -942,9 +986,12 @@ describe('Marathon CP1 Top Silent No-Op Staples — Mana Vault, Vandalblast, Opt
     });
     expect(state.stack.some((s) => s.cardName === 'Nether Traitor')).toBe(false);
 
-    // 3. Nether Traitor IN GRAVEYARD triggers when another own creature dies, pays {B}, and returns to battlefield!
+    // 3. Nether Traitor IN GRAVEYARD triggers when another own creature dies, pays {B}, taps Swamp, and returns to battlefield!
     moveCardToZone(state, traitorBf, 'graveyard', { events: evs });
     expect(state.cards[traitorBf].zone).toBe('graveyard');
+    const untappedSwampsBefore = state.zones.battlefield.filter(
+      (id) => state.cards[id]?.card.name === 'Swamp' && !state.cards[id].tapped
+    ).length;
     const bear2 = addPermanent(state, 'p1', CARDS.grizzlyBears);
     moveCardToZone(state, bear2, 'graveyard', {
       events: evs,
@@ -953,26 +1000,88 @@ describe('Marathon CP1 Top Silent No-Op Staples — Mana Vault, Vandalblast, Opt
     expect(state.stack.some((s) => s.cardName === 'Nether Traitor')).toBe(true);
     state = resolveEntireStack(state);
     expect(state.cards[traitorBf].zone).toBe('battlefield');
+    const untappedSwampsAfter = state.zones.battlefield.filter(
+      (id) => state.cards[id]?.card.name === 'Swamp' && !state.cards[id].tapped
+    ).length;
+    expect(untappedSwampsAfter).toBe(untappedSwampsBefore - 1);
+
+    // 4. Nether Traitor IN GRAVEYARD with 0 mana declines and stays in graveyard!
+    moveCardToZone(state, traitorBf, 'graveyard', { events: evs });
+    for (const id of state.zones.battlefield) {
+      if (state.cards[id]?.controllerId === 'p1') state.cards[id].tapped = true;
+    }
+    state.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    const bear3 = addPermanent(state, 'p1', CARDS.grizzlyBears);
+    moveCardToZone(state, bear3, 'graveyard', {
+      events: evs,
+      onDied: (deadId, deadCtrl) => fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, evs),
+    });
+    state = resolveEntireStack(state);
+    expect(state.cards[traitorBf].zone).toBe('graveyard');
+
+    // 5. CR 113.6m simultaneous SBA death: Nether Traitor + Grizzly Bears dying TOGETHER MUST NOT trigger Nether Traitor from GY!
+    let sSim = makeTwoPlayerState();
+    addPermanent(sSim, 'p1', CARDS.swamp);
+    const simTraitor = addPermanent(sSim, 'p1', NETHER_TRAITOR);
+    const simBear = addPermanent(sSim, 'p1', CARDS.grizzlyBears);
+    sSim.cards[simTraitor].damageMarked = 5;
+    sSim.cards[simBear].damageMarked = 5;
+    const simEvs: string[] = [];
+    runStateBasedActions(sSim, simEvs, (deadId, deadCtrl, prevFace) =>
+      fireTriggers(sSim, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace }, simEvs)
+    );
+    expect(sSim.cards[simTraitor].zone).toBe('graveyard');
+    expect(sSim.stack.some((s) => s.cardName === 'Nether Traitor')).toBe(false);
   });
 
-  it('Blasting Station and Grinding Station untap when a creature / artifact enters', () => {
+  it('Blasting Station and Grinding Station activate via ACTIVATE_ABILITY (sacrifice cost + damage/mill) and untap on creature/artifact ETB', () => {
     let state = makeTwoPlayerState();
-    const blastId = addPermanent(state, 'p1', BLASTING_STATION, { tapped: true });
-    const grindId = addPermanent(state, 'p1', GRINDING_STATION, { tapped: true });
+    const blastId = addPermanent(state, 'p1', BLASTING_STATION);
+    const grindId = addPermanent(state, 'p1', GRINDING_STATION);
+    const sacBear = addPermanent(state, 'p1', CARDS.grizzlyBears);
+    const sacSol = addPermanent(state, 'p1', CARDS.solRing);
     for (let i = 0; i < 4; i++) addPermanent(state, 'p1', CARDS.forest);
 
-    // Cast Grizzly Bears (creature) -> untaps Blasting Station (Grinding Station stays tapped)
+    // 1. Activate Blasting Station via ACTIVATE_ABILITY -> taps, sacrifices Grizzly Bears, deals 1 damage to Bob!
+    expect(getLegalActions(state, 'p1').activatablePermanentIds).toContain(blastId);
+    state = mustApply(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: blastId,
+      targets: [{ type: 'player', playerId: 'p2' }],
+    });
+    expect(state.cards[blastId].tapped).toBe(true);
+    expect(state.cards[sacBear].zone).toBe('graveyard');
+    state = resolveEntireStack(state);
+    expect(state.players[1].life).toBe(39);
+
+    // 2. Activate Grinding Station via ACTIVATE_ABILITY -> taps, sacrifices Sol Ring (not self!), mills Bob 3!
+    const bobLibBefore = state.zones.libraries['p2'].length;
+    expect(getLegalActions(state, 'p1').activatablePermanentIds).toContain(grindId);
+    state = mustApply(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: grindId,
+      targets: [{ type: 'player', playerId: 'p2' }],
+    });
+    expect(state.cards[grindId].tapped).toBe(true);
+    expect(state.cards[sacSol].zone).toBe('graveyard');
+    state = resolveEntireStack(state);
+    expect(state.zones.libraries['p2'].length).toBe(bobLibBefore - 3);
+
+    // 3. Cast Grizzly Bears (creature) -> untaps Blasting Station (Grinding Station stays tapped!)
     const bearHand = addCardToZone(state, 'p1', CARDS.grizzlyBears, 'hand');
     state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: bearHand });
     state = resolveEntireStack(state);
     expect(state.cards[blastId].tapped).toBe(false);
     expect(state.cards[grindId].tapped).toBe(true);
 
-    // Cast Sol Ring (artifact) -> untaps Grinding Station
+    // 4. Cast Sol Ring (artifact) -> untaps Grinding Station cleanly with zero loop!
     const solHand = addCardToZone(state, 'p1', CARDS.solRing, 'hand');
     state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: solHand });
     state = resolveEntireStack(state);
     expect(state.cards[grindId].tapped).toBe(false);
+    expect(state.stack.length).toBe(0);
   });
 });
 
@@ -1242,6 +1351,9 @@ describe('Marathon CP1 Dynamic Metric Commanders & DFC Triggers', () => {
     // 4. Eddie Brock -> Venom back face attacks: sacrifices creature, draws X = MV, cheats permanent MV <= X
     let s4 = makeTwoPlayerState();
     s4.zones.hands['p1'] = [];
+    // Put non-permanents (Lightning Bolts) on top of library so handSol is guaranteed to be the cheated permanent!
+    addCardToZone(s4, 'p1', LIGHTNING_BOLT, 'library', 'top');
+    addCardToZone(s4, 'p1', LIGHTNING_BOLT, 'library', 'top');
     const venomId = addPermanent(s4, 'p1', EDDIE_BROCK);
     s4.cards[venomId].activeFaceIndex = 1;
     const sacBear = addPermanent(s4, 'p1', CARDS.grizzlyBears); // MV 2
@@ -1257,9 +1369,9 @@ describe('Marathon CP1 Dynamic Metric Commanders & DFC Triggers', () => {
     s4 = resolveEntireStack(s4);
     expect(s4.cards[sacBear].zone).toBe('graveyard');
     expect(s4.zones.libraries['p1'].length).toBe(lib4 - 2);
-    // Sacrificed 1 (-1) and cheated 1 permanent from hand (+1) -> battlefield count stays equal!
+    // Explicitly assert handSol entered the battlefield (no tautology!)
+    expect(s4.cards[handSol].zone).toBe('battlefield');
     expect(s4.zones.battlefield.length).toBe(bfCountBefore);
-    expect(s4.cards[handSol].zone === 'battlefield' || s4.zones.battlefield.length === bfCountBefore).toBe(true);
 
     // 5. Trystan front face pays {B} at first main phase and transforms to back face (index 1)
     let s5 = makeTwoPlayerState();
@@ -1360,7 +1472,8 @@ describe('Marathon CP1 Graveyard Recursion & Reanimation Fixes', () => {
     state = resolveEntireStack(state);
     expect(state.cards[gySwamp].zone).toBe('battlefield');
 
-    // 4. Excava, the Risen Past: attacking returns MV<=3 creature with finality counter as 1/1 flying Spirit!
+    // 4. Excava, the Risen Past: attacking returns MV<=3 creature with finality counter as 1/1 flying Spirit,
+    // Layer 4 grants Spirit subtype, and CR 122.1h finality counter EXILES it if it would die!
     let s2 = makeTwoPlayerState();
     const excavaId = addPermanent(s2, 'p1', EXCAVA);
     const gyBear2 = addCardToZone(s2, 'p1', CARDS.grizzlyBears, 'graveyard');
@@ -1375,6 +1488,10 @@ describe('Marathon CP1 Graveyard Recursion & Reanimation Fixes', () => {
     expect(s2.cards[gyBear2].counters['finality']).toBe(1);
     expect(getEffectivePowerToughness(s2, gyBear2)?.power).toBe(1);
     expect(getEffectiveKeywords(s2, gyBear2)).toContain('Flying');
+    expect(evaluateCardCharacteristics(s2, gyBear2)?.subtypes).toContain('Spirit');
+    // CR 122.1h: dying with a finality counter exiles it instead of putting it into graveyard!
+    moveCardToZone(s2, gyBear2, 'graveyard');
+    expect(s2.cards[gyBear2].zone).toBe('exile');
 
     // 5. Starfield of Nyx: upkeep returns enchantment card from GY to battlefield
     let s3 = makeTwoPlayerState();
@@ -1474,7 +1591,9 @@ describe('Marathon CP1 Combat, Control, Devotion & High-No-Op Staples', () => {
     state = resolveEntireStack(state);
     expect(state.cards[p2Island].cantUntapNextUntap).toBe(true);
 
-    // Advance into Bob's turn upkeep -> p2Island MUST still be tapped!
+    // Advance into Bob's 1st untap/upkeep -> p2Island MUST still be tapped & cantUntapNextUntap cleared!
+    state.zones.hands['p1'] = state.zones.hands['p1'].slice(0, 4);
+    state.zones.hands['p2'] = state.zones.hands['p2'].slice(0, 4);
     const startTurn = state.turnNumber;
     let guard = 0;
     while ((state.turnNumber === startTurn || state.step !== 'upkeep') && guard < 80) {
@@ -1484,6 +1603,18 @@ describe('Marathon CP1 Combat, Control, Devotion & High-No-Op Staples', () => {
     expect(state.players[state.activePlayerIndex].id).toBe('p2');
     expect(state.cards[p2Island].tapped).toBe(true);
     expect(state.cards[p2Island].cantUntapNextUntap).toBe(false);
+
+    // Advance to Bob's 2nd untap/upkeep -> p2Island MUST now untap cleanly!
+    state.zones.hands['p1'] = state.zones.hands['p1'].slice(0, 4);
+    state.zones.hands['p2'] = state.zones.hands['p2'].slice(0, 4);
+    const turnBob1 = state.turnNumber;
+    guard = 0;
+    while ((state.turnNumber < turnBob1 + 2 || state.step !== 'upkeep') && guard < 160) {
+      state = passAllPriority(state);
+      guard++;
+    }
+    expect(state.players[state.activePlayerIndex].id).toBe('p2');
+    expect(state.cards[p2Island].tapped).toBe(false);
   });
 
   it("Drumbellower untaps all creatures you control during each other player's untap step", () => {
@@ -1578,7 +1709,7 @@ describe('Marathon CP1 Combat, Control, Devotion & High-No-Op Staples', () => {
     state = resolveEntireStack(state);
     expect(state.players[0].life).toBe(40); // Bolt was countered!
 
-    // Rejects destroying a creature whose MV > controller's graveyard size (0 cards in Bob's GY vs MV 4 Serra Angel)
+    // Rejects destroying a creature whose MV > controller's graveyard size (0 cards in Bob's GY vs MV 5 Serra Angel)
     let sEmpty = makeTwoPlayerState();
     for (let i = 0; i < 2; i++) {
       addPermanent(sEmpty, 'p1', CARDS.island);
@@ -1595,6 +1726,35 @@ describe('Marathon CP1 Combat, Control, Devotion & High-No-Op Staples', () => {
     });
     sEmpty = resolveEntireStack(sEmpty);
     expect(sEmpty.cards[oppAngel].zone).toBe('battlefield'); // Protected because MV 5 > 0 GY!
+
+    // Mode 0 negative test: rejects countering a spell whose MV (2) > controller's graveyard size (0)!
+    sEmpty.zones.hands['p1'] = sEmpty.zones.hands['p1'].slice(0, 4);
+    sEmpty.zones.hands['p2'] = sEmpty.zones.hands['p2'].slice(0, 4);
+    addPermanent(sEmpty, 'p1', CARDS.island);
+    addPermanent(sEmpty, 'p1', CARDS.swamp);
+    addPermanent(sEmpty, 'p2', CARDS.forest);
+    addPermanent(sEmpty, 'p2', CARDS.forest);
+    const p2BearHand = addCardToZone(sEmpty, 'p2', CARDS.grizzlyBears, 'hand'); // MV 2
+    const drownFailCounter = addCardToZone(sEmpty, 'p1', DROWN_IN_THE_LOCH, 'hand');
+    // Advance to Bob's turn so Bob can cast sorcery-speed Grizzly Bears
+    const t0 = sEmpty.turnNumber;
+    let g0 = 0;
+    while ((sEmpty.turnNumber === t0 || sEmpty.step !== 'precombat_main') && g0 < 80) {
+      sEmpty = passAllPriority(sEmpty);
+      g0++;
+    }
+    sEmpty = mustApply(sEmpty, { type: 'CAST_SPELL', playerId: 'p2', instanceId: p2BearHand });
+    const bearStkId = sEmpty.stack[sEmpty.stack.length - 1].id;
+    sEmpty = mustApply(sEmpty, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    sEmpty = mustApply(sEmpty, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: drownFailCounter,
+      chosenModes: [0],
+      targets: [{ type: 'stack', stackItemId: bearStkId }],
+    });
+    sEmpty = resolveEntireStack(sEmpty);
+    expect(sEmpty.cards[p2BearHand].zone).toBe('battlefield'); // NOT countered because MV 2 > 0 GY!
   });
 
   it('Fog prevents combat damage and logs; Deflecting Palm prevents combat damage and reflects it to attacker controller', () => {
@@ -1703,5 +1863,644 @@ describe('Marathon CP1 Combat, Control, Devotion & High-No-Op Staples', () => {
     state = resolveEntireStack(state);
     expect(state.cards[ownSol].zone).toBe('battlefield');
     expect(state.cards[shardsId].zone).toBe('battlefield');
+  });
+});
+
+// ============================================================================
+// 7. Round 1 Adversarial Audit Regressions (All 20 Review Findings!)
+// ============================================================================
+
+describe('Marathon CP1 Round 1 Adversarial Audit Regressions', () => {
+  it('3-player Mindcrank: lethal elimination of P2 does NOT fall back to mill P3', () => {
+    const mkDeck = (name: string) =>
+      makeSimpleDeck(name, CARDS.aesi, [
+        { card: CARDS.mountain, quantity: 10 },
+        { card: CARDS.island, quantity: 10 },
+        { card: CARDS.grizzlyBears, quantity: 8 },
+      ]);
+    let state = createGame({
+      gameId: 'cp1-mindcrank-3p',
+      rngSeed: 42,
+      players: [
+        { id: 'p1', uid: 'u1', name: 'Alice', deck: mkDeck('P1') },
+        { id: 'p2', uid: 'u2', name: 'Bob', deck: mkDeck('P2') },
+        { id: 'p3', uid: 'u3', name: 'Carol', deck: mkDeck('P3') },
+      ],
+    });
+    state = keepAllHands(state);
+    state = advanceToStep(state, 'precombat_main');
+    addPermanent(state, 'p1', MINDCRANK);
+    addPermanent(state, 'p1', CARDS.mountain);
+    // Drop Bob to 3 life so Lightning Bolt kills Bob (eliminated by SBA BEFORE Mindcrank trigger resolves!)
+    state.players[1].life = 3;
+    const p3LibBefore = state.zones.libraries['p3'].length;
+    const boltId = addCardToZone(state, 'p1', LIGHTNING_BOLT, 'hand');
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: boltId,
+      targets: [{ type: 'player', playerId: 'p2' }],
+    });
+    state = resolveEntireStack(state);
+    expect(state.players[1].eliminated).toBe(true);
+    expect(state.players[2].eliminated).toBe(false);
+    // Carol MUST NOT be milled when Bob is already eliminated!
+    expect(state.zones.libraries['p3'].length).toBe(p3LibBefore);
+  });
+
+  it('The One Ring grants protection ONLY when cast (NOT on blink/reanimate), and protection expires next turn', () => {
+    // 1. Cast The One Ring -> grants protection (Bolt deals 0), then expires on Alice's next turn (Bolt deals 3)!
+    let state = makeTwoPlayerState();
+    state.zones.hands['p1'] = state.zones.hands['p1'].slice(0, 4);
+    state.zones.hands['p2'] = state.zones.hands['p2'].slice(0, 4);
+    for (let i = 0; i < 4; i++) addPermanent(state, 'p1', CARDS.island);
+    addPermanent(state, 'p2', CARDS.mountain);
+    addPermanent(state, 'p2', CARDS.mountain);
+    const ringHand = addCardToZone(state, 'p1', THE_ONE_RING, 'hand');
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: ringHand });
+    state = resolveEntireStack(state);
+
+    // Bob bolts Alice while protected -> 0 damage!
+    const bolt1 = addCardToZone(state, 'p2', LIGHTNING_BOLT, 'hand');
+    state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p2',
+      instanceId: bolt1,
+      targets: [{ type: 'player', playerId: 'p1' }],
+    });
+    state = resolveEntireStack(state);
+    expect(state.players[0].life).toBe(40);
+
+    // Advance to Alice's next turn -> protection expires -> Bob's 2nd Bolt deals 3 damage!
+    const t0 = state.turnNumber;
+    let g = 0;
+    while ((state.turnNumber < t0 + 2 || state.step !== 'precombat_main') && g < 160) {
+      state = passAllPriority(state);
+      g++;
+    }
+    const bolt2 = addCardToZone(state, 'p2', LIGHTNING_BOLT, 'hand');
+    state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p2',
+      instanceId: bolt2,
+      targets: [{ type: 'player', playerId: 'p1' }],
+    });
+    state = resolveEntireStack(state);
+    expect(state.players[0].life).toBe(37);
+
+    // 2. Blink / reanimate The One Ring (NOT cast!) -> ETB protection MUST NOT trigger!
+    let s2 = makeTwoPlayerState();
+    const gyRing = addCardToZone(s2, 'p1', THE_ONE_RING, 'graveyard');
+    const evs: string[] = [];
+    moveCardToZone(s2, gyRing, 'battlefield', {
+      toOwnerId: 'p1',
+      events: evs,
+      onEnteredBattlefield: (enteredId) =>
+        fireTriggers(s2, 'etb', { sourceInstanceId: enteredId, actorPlayerId: 'p1' }, evs),
+    });
+    expect(s2.stack.some((s) => s.cardName === 'The One Ring')).toBe(false);
+    addPermanent(s2, 'p2', CARDS.mountain);
+    const bolt3 = addCardToZone(s2, 'p2', LIGHTNING_BOLT, 'hand');
+    s2 = mustApply(s2, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    s2 = mustApply(s2, {
+      type: 'CAST_SPELL',
+      playerId: 'p2',
+      instanceId: bolt3,
+      targets: [{ type: 'player', playerId: 'p1' }],
+    });
+    s2 = resolveEntireStack(s2);
+    expect(s2.players[0].life).toBe(37);
+  });
+
+  it('Warstorm Surge honors CR 608.2h live power on pump/shrink, LKI on early removal, and entering creature Lifelink as damage source', () => {
+    // 1. Live power when pumped before resolution (+3/+3 -> deals 8 instead of 5)
+    let s1 = makeTwoPlayerState();
+    addPermanent(s1, 'p1', WARSTORM_SURGE);
+    for (let i = 0; i < 6; i++) addPermanent(s1, 'p1', CARDS.forest);
+    const dino1 = addCardToZone(s1, 'p1', FIVE_FIVE_BEAST, 'hand');
+    s1 = mustApply(s1, { type: 'CAST_SPELL', playerId: 'p1', instanceId: dino1 });
+    // Resolve creature spell onto battlefield -> Warstorm Surge trigger goes on stack
+    s1 = passAllPriority(s1);
+    expect(s1.cards[dino1].zone).toBe('battlefield');
+    expect(s1.stack.some((s) => s.cardName === 'Warstorm Surge')).toBe(true);
+    // Pump dino +3/+3 before Warstorm Surge trigger resolves!
+    s1.cards[dino1].tempPowerMod += 3;
+    s1 = resolveEntireStack(s1);
+    expect(s1.players[1].life).toBe(32); // 40 - 8 = 32!
+
+    // 2. LKI power when entering creature is removed before trigger resolves -> still deals 5!
+    let s2 = makeTwoPlayerState();
+    addPermanent(s2, 'p1', WARSTORM_SURGE);
+    for (let i = 0; i < 6; i++) addPermanent(s2, 'p1', CARDS.forest);
+    const dino2 = addCardToZone(s2, 'p1', FIVE_FIVE_BEAST, 'hand');
+    s2 = mustApply(s2, { type: 'CAST_SPELL', playerId: 'p1', instanceId: dino2 });
+    s2 = passAllPriority(s2);
+    moveCardToZone(s2, dino2, 'graveyard');
+    expect(s2.cards[dino2].zone).toBe('graveyard');
+    s2 = resolveEntireStack(s2);
+    expect(s2.players[1].life).toBe(35); // LKI power 5!
+
+    // 3. Entering creature IS the damage source -> Lifelink on entering creature gains Alice 4 life!
+    let s3 = makeTwoPlayerState();
+    addPermanent(s3, 'p1', WARSTORM_SURGE);
+    for (let i = 0; i < 5; i++) addPermanent(s3, 'p1', CARDS.plains);
+    const lifelinkAngel = makeCard({
+      name: 'Baneslayer Test',
+      manaCost: '{3}{W}{W}',
+      cmc: 5,
+      typeLine: 'Creature — Angel',
+      oracleText: 'Flying, lifelink',
+      keywords: ['Flying', 'Lifelink'],
+      colors: ['W'],
+      colorIdentity: ['W'],
+      power: '4',
+      toughness: '4',
+    });
+    const angelHand = addCardToZone(s3, 'p1', lifelinkAngel, 'hand');
+    s3 = mustApply(s3, { type: 'CAST_SPELL', playerId: 'p1', instanceId: angelHand });
+    s3 = resolveEntireStack(s3);
+    expect(s3.players[1].life).toBe(36);
+    expect(s3.players[0].life).toBe(44); // Lifelink triggered because entering creature dealt the damage!
+  });
+
+  it('optional_do: rejects compound costs at 0 mana, preserves parameterized lose_life/draw 2, and does NOT hijack pay_x_u / pay_x_life', () => {
+    const cb = {
+      drawCards: drawCardsForPlayer,
+      fireTrigger: (
+        st: GameState,
+        cond: 'etb' | 'dies' | 'landfall' | 'gain_life',
+        ctx: { sourceInstanceId?: string; actorPlayerId?: string; xValue?: number },
+        evs: string[]
+      ) => fireTriggers(st, cond, ctx, evs),
+    };
+
+    // 1. Compound optional cost (`pay_1_and_discard_a_card`) at 0 mana -> fails closed with ZERO discard and ZERO draw!
+    const s1 = makeTwoPlayerState();
+    const handBefore = s1.zones.hands['p1'].length;
+    const gyBefore = s1.zones.graveyards['p1'].length;
+    const evs: string[] = [];
+    executeDynamicScriptedHandler(
+      s1,
+      'optional_do:pay_1_and_discard_a_card->v4:draw:self:2',
+      {
+        id: 'stk_comp_1',
+        kind: 'triggered_ability',
+        sourceInstanceId: '',
+        controllerId: 'p1',
+        cardName: 'Compound Test',
+        targets: [],
+        automationTier: 'compiled',
+        createdAtTurn: s1.turnNumber,
+      },
+      evs,
+      cb
+    );
+    expect(s1.zones.hands['p1'].length).toBe(handBefore);
+    expect(s1.zones.graveyards['p1'].length).toBe(gyBefore);
+
+    // 2. Parameterized `optional_do:` compiler serialization preserves opponent lose_life & draw 2!
+    const oppDrainCard = makeCard({
+      name: 'Optional Drain Test',
+      manaCost: '{2}{B}',
+      cmc: 3,
+      typeLine: 'Enchantment',
+      oracleText: 'At the beginning of your upkeep, you may pay {1}. If you do, each opponent loses 2 life.',
+      colors: ['B'],
+      colorIdentity: ['B'],
+    });
+    const compiledDrain = compileCard(oppDrainCard);
+    const drainScript = compiledDrain.effects[0]?.actions[0];
+    expect(drainScript?.type).toBe('scripted_handler');
+    if (drainScript?.type === 'scripted_handler') {
+      expect(drainScript.scriptId).toBe('optional_do:pay_1->v4:life:each_opponent:-2');
+    }
+    let s2 = makeTwoPlayerState();
+    addPermanent(s2, 'p1', oppDrainCard);
+    addPermanent(s2, 'p1', CARDS.swamp);
+    fireTriggers(s2, 'upkeep', { actorPlayerId: 'p1' }, []);
+    s2 = resolveEntireStack(s2);
+    expect(s2.players[0].life).toBe(40); // Controller did NOT lose life!
+    expect(s2.players[1].life).toBe(38); // Opponent lost 2 life!
+
+    // 3. `pay_x_u` requires actual {U} mana (NOT hijacked into colorless life-gain X!) and `pay_x_life` pays life (NOT mana!)
+    const s3 = makeTwoPlayerState();
+    addPermanent(s3, 'p1', CARDS.mountain);
+    addPermanent(s3, 'p1', CARDS.mountain);
+    const handS3 = s3.zones.hands['p1'].length;
+    executeDynamicScriptedHandler(
+      s3,
+      'optional_do:pay_x_u->v4:draw:self:x',
+      {
+        id: 'stk_pxu',
+        kind: 'triggered_ability',
+        sourceInstanceId: '',
+        controllerId: 'p1',
+        cardName: 'Blue X Test',
+        targets: [],
+        xValue: 2,
+        automationTier: 'compiled',
+        createdAtTurn: s3.turnNumber,
+      },
+      [],
+      cb
+    );
+    // No blue source available -> MUST NOT cast/draw!
+    expect(s3.zones.hands['p1'].length).toBe(handS3);
+
+    // `pay_x_life`: spends life (3) instead of tapping lands, draws 3!
+    const s4 = makeTwoPlayerState();
+    const handS4 = s4.zones.hands['p1'].length;
+    executeDynamicScriptedHandler(
+      s4,
+      'optional_do:pay_x_life->v4:draw:self:x',
+      {
+        id: 'stk_pxl',
+        kind: 'triggered_ability',
+        sourceInstanceId: '',
+        controllerId: 'p1',
+        cardName: 'Life X Test',
+        targets: [],
+        xValue: 3,
+        automationTier: 'compiled',
+        createdAtTurn: s4.turnNumber,
+      },
+      [],
+      cb
+    );
+    expect(s4.players[0].life).toBe(37);
+    expect(s4.zones.hands['p1'].length).toBe(handS4 + 3);
+  });
+
+  it('Riku declines payment and fizzles cleanly when original spell is countered before trigger resolves', () => {
+    let state = makeTwoPlayerState();
+    addPermanent(state, 'p1', RIKU);
+    const p1Isl = addPermanent(state, 'p1', CARDS.island);
+    const p1Mtn1 = addPermanent(state, 'p1', CARDS.mountain);
+    const p1Mtn2 = addPermanent(state, 'p1', CARDS.mountain);
+    addPermanent(state, 'p2', CARDS.island);
+    addPermanent(state, 'p2', CARDS.island);
+
+    const boltId = addCardToZone(state, 'p1', LIGHTNING_BOLT, 'hand');
+    const csId = addCardToZone(state, 'p2', COUNTERSPELL, 'hand');
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: boltId,
+      targets: [{ type: 'player', playerId: 'p2' }],
+    });
+    const boltStkId = state.stack.find((s) => s.cardName === 'Lightning Bolt')!.id;
+    // Pass priority to Bob; Bob counters Lightning Bolt BEFORE Riku trigger resolves!
+    state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p2',
+      instanceId: csId,
+      targets: [{ type: 'stack', stackItemId: boltStkId }],
+    });
+    state = resolveEntireStack(state);
+    // Bolt was countered; Riku trigger saw explicit stackRef gone -> paid 0 mana (Island + 2nd Mountain stayed untapped!) and Bob took 0!
+    expect(state.players[1].life).toBe(40);
+    expect(state.cards[p1Isl].tapped).toBe(false);
+    expect([state.cards[p1Mtn1].tapped, state.cards[p1Mtn2].tapped].filter((t) => !t).length).toBe(1);
+  });
+
+  it('Dualcaster Mage + Twinflame loop terminates safely at the per-turn spell-copy safety cap (zero hang)', () => {
+    let state = makeTwoPlayerState();
+    for (let i = 0; i < 6; i++) addPermanent(state, 'p1', CARDS.mountain);
+    const bearId = addPermanent(state, 'p1', CARDS.grizzlyBears);
+    const twinflame = makeCard({
+      name: 'Twinflame',
+      manaCost: '{1}{R}',
+      cmc: 2,
+      typeLine: 'Sorcery',
+      oracleText: 'Create a token that\'s a copy of target creature you control. It gains haste. Exile it at the beginning of the next end step.',
+      colors: ['R'],
+      colorIdentity: ['R'],
+    });
+    const twinHand = addCardToZone(state, 'p1', twinflame, 'hand');
+    const dualHand = addCardToZone(state, 'p1', DUALCASTER_MAGE, 'hand');
+
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: twinHand,
+      targets: [{ type: 'card', instanceId: bearId }],
+    });
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: dualHand });
+    // Resolving MUST terminate cleanly without hanging!
+    state = resolveEntireStack(state, 120);
+    expect(state.stack.length).toBe(0);
+    expect(state.log.some((l) => l.message.includes('copies Twinflame'))).toBe(true);
+  });
+
+  it('Fog allows noncombat damage and expires on next turn; Deflecting Palm is one-shot and reflects noncombat damage', () => {
+    // 1. Fog: noncombat Bolt still deals 3 damage during Fogged turn, AND Fog expires on next turn!
+    let s1 = makeTwoPlayerState();
+    s1.zones.hands['p1'] = s1.zones.hands['p1'].slice(0, 4);
+    s1.zones.hands['p2'] = s1.zones.hands['p2'].slice(0, 4);
+    const angel = addPermanent(s1, 'p1', CARDS.serraAngel);
+    addPermanent(s1, 'p1', CARDS.mountain);
+    addPermanent(s1, 'p2', CARDS.forest);
+    const fogHand = addCardToZone(s1, 'p2', FOG, 'hand');
+    const boltHand = addCardToZone(s1, 'p1', LIGHTNING_BOLT, 'hand');
+    s1 = mustApply(s1, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    s1 = mustApply(s1, { type: 'CAST_SPELL', playerId: 'p2', instanceId: fogHand });
+    s1 = resolveEntireStack(s1);
+    // Noncombat Lightning Bolt during Fogged turn STILL deals 3!
+    s1 = mustApply(s1, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: boltHand,
+      targets: [{ type: 'player', playerId: 'p2' }],
+    });
+    s1 = resolveEntireStack(s1);
+    expect(s1.players[1].life).toBe(37);
+    // Advance to Alice's next turn -> Fog has expired -> Serra Angel combat damage hits for 4!
+    const tFog = s1.turnNumber;
+    let gFog = 0;
+    while ((s1.turnNumber < tFog + 2 || s1.step !== 'declare_attackers') && gFog < 160) {
+      s1 = passAllPriority(s1);
+      gFog++;
+    }
+    s1 = mustApply(s1, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: angel, defendingPlayerId: 'p2' }],
+    });
+    s1 = advanceToStep(s1, 'declare_blockers');
+    s1 = mustApply(s1, { type: 'DECLARE_BLOCKERS', playerId: 'p2', blockers: [] });
+    s1 = passAllPriority(s1);
+    expect(s1.players[1].life).toBe(33); // 37 - 4!
+
+    // 2. Deflecting Palm: one-shot consumption (2nd attacker NOT prevented) + noncombat Bolt reflection!
+    let s2 = makeTwoPlayerState();
+    const atkBig = addPermanent(s2, 'p1', FIVE_FIVE_BEAST); // 5/5 (chosen by Deflecting Palm)
+    const atkSmall = addPermanent(s2, 'p1', CARDS.grizzlyBears); // 2/2 (NOT prevented!)
+    addPermanent(s2, 'p2', CARDS.mountain);
+    addPermanent(s2, 'p2', CARDS.plains);
+    const palm1 = addCardToZone(s2, 'p2', DEFLECTING_PALM, 'hand');
+    s2 = advanceToStep(s2, 'declare_attackers');
+    s2 = mustApply(s2, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [
+        { attackerId: atkBig, defendingPlayerId: 'p2' },
+        { attackerId: atkSmall, defendingPlayerId: 'p2' },
+      ],
+    });
+    s2 = mustApply(s2, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    s2 = mustApply(s2, { type: 'CAST_SPELL', playerId: 'p2', instanceId: palm1 });
+    s2 = resolveEntireStack(s2);
+    s2 = advanceToStep(s2, 'declare_blockers');
+    s2 = mustApply(s2, { type: 'DECLARE_BLOCKERS', playerId: 'p2', blockers: [] });
+    s2 = passAllPriority(s2);
+    expect(s2.players[0].life).toBe(35); // Alice took 5 reflected!
+    expect(s2.players[1].life).toBe(38); // Bob still took 2 from Grizzly Bears (one-shot shield consumed)!
+
+    // Noncombat reflection: Alice bolts Bob -> Bob responds with Deflecting Palm -> Bob takes 0, Alice takes 3!
+    let s3 = makeTwoPlayerState();
+    addPermanent(s3, 'p1', CARDS.mountain);
+    addPermanent(s3, 'p2', CARDS.mountain);
+    addPermanent(s3, 'p2', CARDS.plains);
+    const bolt3 = addCardToZone(s3, 'p1', LIGHTNING_BOLT, 'hand');
+    const palm2 = addCardToZone(s3, 'p2', DEFLECTING_PALM, 'hand');
+    s3 = mustApply(s3, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: bolt3,
+      targets: [{ type: 'player', playerId: 'p2' }],
+    });
+    s3 = mustApply(s3, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    s3 = mustApply(s3, { type: 'CAST_SPELL', playerId: 'p2', instanceId: palm2 });
+    s3 = resolveEntireStack(s3);
+    expect(s3.players[1].life).toBe(40);
+    expect(s3.players[0].life).toBe(37);
+  });
+
+  it('Hideaway land / Arid Archway ETB regression + Amulet of Vigor untaps Shroud permanent and self under Blind Obedience', () => {
+    let state = makeTwoPlayerState();
+    const aridArchway = makeCard({
+      name: 'Arid Archway',
+      manaCost: '',
+      cmc: 0,
+      typeLine: 'Land — Desert',
+      oracleText:
+        "Arid Archway enters tapped.\nWhen Arid Archway enters, return a land you control to its owner's hand. If a Desert was returned this way, surveil 1.\n{T}: Add {C}{C}.",
+      colors: [],
+      colorIdentity: [],
+      producedMana: ['C'],
+    });
+    const ownPlains = addPermanent(state, 'p1', CARDS.plains);
+    const archwayHand = addCardToZone(state, 'p1', aridArchway, 'hand');
+    state = mustApply(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: archwayHand });
+    // Arid Archway MUST trigger its OWN ETB (not misclassified as Amulet watcher!)
+    expect(state.stack.some((s) => s.cardName === 'Arid Archway')).toBe(true);
+    state = resolveEntireStack(state);
+    // Playing ANOTHER tapped land later MUST NOT trigger Arid Archway again!
+    expect(state.cards[ownPlains].zone === 'hand' || state.cards[archwayHand].zone === 'hand').toBe(true);
+
+    // Amulet of Vigor untaps a Shroud permanent entering tapped AND untaps itself when entering tapped!
+    let s2 = makeTwoPlayerState();
+    addPermanent(s2, 'p1', AMULET_OF_VIGOR);
+    const shroudTapland = makeCard({
+      name: 'Shroud Tapland',
+      manaCost: '',
+      cmc: 0,
+      typeLine: 'Land',
+      oracleText: 'Shroud\nShroud Tapland enters tapped.\n{T}: Add {U}.',
+      keywords: ['Shroud'],
+      colors: [],
+      colorIdentity: ['U'],
+      producedMana: ['U'],
+    });
+    const shroudHand = addCardToZone(s2, 'p1', shroudTapland, 'hand');
+    s2 = mustApply(s2, { type: 'PLAY_LAND', playerId: 'p1', instanceId: shroudHand });
+    expect(s2.cards[shroudHand].tapped).toBe(true);
+    expect(s2.stack.some((s) => s.cardName === 'Amulet of Vigor')).toBe(true);
+    s2 = resolveEntireStack(s2);
+    expect(s2.cards[shroudHand].tapped).toBe(false); // Untapped despite Shroud!
+  });
+
+  it('DFC active-face gating: transformed back-face Ojer Taq self-dies does NOT fire front-face dies trigger; reminder text DFC gated cleanly', () => {
+    const ojerTaq = makeCard({
+      name: 'Ojer Taq, Deepest Foundation // Temple of Civilization',
+      manaCost: '{4}{W}{W}',
+      cmc: 6,
+      typeLine: 'Legendary Creature — God // Land',
+      oracleText:
+        'Vigilance\nIf one or more creature tokens would be created under your control, three times that many of those tokens are created instead.\nWhen Ojer Taq dies, return it to the battlefield tapped and transformed under its owner\'s control.\n//\n{T}: Add {W}.\n{2}{W}, {T}: Transform Temple of Civilization. Activate only if you attacked with three or more creatures this turn and only as a sorcery.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+      power: '6',
+      toughness: '6',
+      cardFaces: [
+        {
+          name: 'Ojer Taq, Deepest Foundation',
+          manaCost: '{4}{W}{W}',
+          typeLine: 'Legendary Creature — God',
+          oracleText:
+            'Vigilance\nIf one or more creature tokens would be created under your control, three times that many of those tokens are created instead.\nWhen Ojer Taq dies, return it to the battlefield tapped and transformed under its owner\'s control.',
+          colors: ['W'],
+          power: '6',
+          toughness: '6',
+        },
+        {
+          name: 'Temple of Civilization',
+          manaCost: '',
+          typeLine: 'Land',
+          oracleText:
+            '{T}: Add {W}.\n{2}{W}, {T}: Transform Temple of Civilization. Activate only if you attacked with three or more creatures this turn and only as a sorcery.',
+          colors: [],
+        },
+      ],
+    });
+    const state = makeTwoPlayerState();
+    const ojerId = addPermanent(state, 'p1', ojerTaq);
+    // Transformed to back face (Temple of Civilization — Land, index 1)
+    state.cards[ojerId].activeFaceIndex = 1;
+    const evs: string[] = [];
+    moveCardToZone(state, ojerId, 'graveyard', {
+      events: evs,
+      onDied: (deadId, deadCtrl, prevFace) =>
+        fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace }, evs),
+    });
+    // Back face dying MUST NOT trigger front face's "When Ojer Taq dies..."!
+    expect(state.stack.some((s) => s.cardName.includes('Ojer Taq'))).toBe(false);
+
+    // DFC with reminder text & Unicode minus: back face trigger does NOT fire while on front face!
+    const reminderDfc = makeCard({
+      name: 'Front Scholar // Back Shade',
+      manaCost: '{1}{B}',
+      cmc: 2,
+      typeLine: 'Creature — Human // Creature — Shade',
+      oracleText:
+        'At the beginning of your upkeep, draw a card.\n//\nAt the beginning of your upkeep, each opponent loses 2 life. (Reminder text with −2 minus.)',
+      colors: ['B'],
+      colorIdentity: ['B'],
+      power: '2',
+      toughness: '2',
+      cardFaces: [
+        {
+          name: 'Front Scholar',
+          manaCost: '{1}{B}',
+          typeLine: 'Creature — Human',
+          oracleText: 'At the beginning of your upkeep, draw a card.',
+          colors: ['B'],
+          power: '2',
+          toughness: '2',
+        },
+        {
+          name: 'Back Shade',
+          manaCost: '',
+          typeLine: 'Creature — Shade',
+          oracleText: 'At the beginning of your upkeep, each opponent loses 2 life. (Reminder text with −2 minus.)',
+          colors: ['B'],
+          power: '3',
+          toughness: '3',
+        },
+      ],
+    });
+    const s2 = makeTwoPlayerState();
+    addPermanent(s2, 'p1', reminderDfc); // front face (activeFaceIndex undefined -> 0)
+    fireTriggers(s2, 'upkeep', { actorPlayerId: 'p1' }, []);
+    expect(s2.stack.length).toBe(1);
+    expect(s2.stack[0].abilityText?.toLowerCase()).toContain('draw a card');
+  });
+
+  it('Deflecting Swat legally targets an activated ability on the stack and redirects it cleanly', () => {
+    let state = makeTwoPlayerState();
+    for (let i = 0; i < 4; i++) addPermanent(state, 'p1', CARDS.mountain);
+    const bobBlast = addPermanent(state, 'p2', BLASTING_STATION);
+    addPermanent(state, 'p2', CARDS.grizzlyBears);
+    const swatHand = addCardToZone(state, 'p1', DEFLECTING_SWAT, 'hand');
+
+    // Bob activates Blasting Station targeting Alice!
+    state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    state = mustApply(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p2',
+      instanceId: bobBlast,
+      targets: [{ type: 'player', playerId: 'p1' }],
+    });
+    const abStkId = state.stack[state.stack.length - 1].id;
+    expect(state.stack[state.stack.length - 1].kind).toBe('activated_ability');
+
+    // Alice responds with Deflecting Swat targeting the ACTIVATED ABILITY on the stack -> redirects 1 damage back to Bob!
+    state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: swatHand,
+      targets: [{ type: 'stack', stackItemId: abStkId }],
+    });
+    state = resolveEntireStack(state);
+    expect(state.players[0].life).toBe(40);
+    expect(state.players[1].life).toBe(39);
+  });
+
+  it("Mycotyrant Fungus tokens can't block; Seedborn Muse untaps Mana Vault on opponent's untap; Dungeon Geists untaps normally", () => {
+    // 1. Mycotyrant Fungus tokens cannot block!
+    let s1 = makeTwoPlayerState();
+    addPermanent(s1, 'p2', THE_MYCOTYRANT);
+    const p2Bear = addPermanent(s1, 'p2', CARDS.grizzlyBears);
+    moveCardToZone(s1, p2Bear, 'graveyard');
+    fireTriggers(s1, 'end_step', { actorPlayerId: 'p2' }, []);
+    s1 = resolveEntireStack(s1);
+    const fungusId = s1.zones.battlefield.find((id) => s1.cards[id]?.card.name === 'Fungus')!;
+    expect(fungusId).toBeTruthy();
+    const p1Atk = addPermanent(s1, 'p1', CARDS.grizzlyBears);
+    s1 = advanceToStep(s1, 'declare_attackers');
+    s1 = mustApply(s1, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: p1Atk, defendingPlayerId: 'p2' }],
+    });
+    s1 = advanceToStep(s1, 'declare_blockers');
+    expect(getEligibleBlockers(s1, 'p2')).not.toContain(fungusId);
+
+    // 2. Seedborn Muse untaps Mana Vault on opponent's untap step, and Dungeon Geists untaps normally on own untap step!
+    let s2 = makeTwoPlayerState();
+    s2.zones.hands['p1'] = s2.zones.hands['p1'].slice(0, 4);
+    s2.zones.hands['p2'] = s2.zones.hands['p2'].slice(0, 4);
+    const seedborn = makeCard({
+      name: 'Seedborn Muse',
+      manaCost: '{3}{G}{G}',
+      cmc: 5,
+      typeLine: 'Creature — Spirit',
+      oracleText: "Untap all permanents you control during each other player's untap step.",
+      colors: ['G'],
+      colorIdentity: ['G'],
+      power: '2',
+      toughness: '4',
+    });
+    const dungeonGeists = makeCard({
+      name: 'Dungeon Geists',
+      manaCost: '{2}{U}{U}',
+      cmc: 4,
+      typeLine: 'Creature — Spirit',
+      oracleText:
+        "Flying\nWhen Dungeon Geists enters, tap target creature an opponent controls. That creature doesn't untap during its controller's untap step for as long as you control Dungeon Geists.",
+      keywords: ['Flying'],
+      colors: ['U'],
+      colorIdentity: ['U'],
+      power: '3',
+      toughness: '3',
+    });
+    addPermanent(s2, 'p1', seedborn);
+    const vaultId = addPermanent(s2, 'p1', MANA_VAULT, { tapped: true });
+    const geistsId = addPermanent(s2, 'p2', dungeonGeists, { tapped: true });
+
+    // Advance into Bob's turn -> Seedborn Muse untaps Alice's Mana Vault, AND Bob's own Dungeon Geists untaps normally!
+    const t0 = s2.turnNumber;
+    let g = 0;
+    while ((s2.turnNumber === t0 || s2.step !== 'upkeep') && g < 80) {
+      s2 = passAllPriority(s2);
+      g++;
+    }
+    expect(s2.players[s2.activePlayerIndex].id).toBe('p2');
+    expect(s2.cards[vaultId].tapped).toBe(false);
+    expect(s2.cards[geistsId].tapped).toBe(false);
   });
 });

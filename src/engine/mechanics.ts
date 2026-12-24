@@ -37,6 +37,7 @@ import {
   getInternalTagValue,
   hasInternalTag,
   moveCardToZone,
+  recordTokensCreatedThisTurn,
   recordTurnLifeChange,
   recordTurnSpellCast,
   removeInternalTag,
@@ -1672,6 +1673,7 @@ export function resolvePopulate(
 
   state.cards[newId] = tokenCopy;
   state.zones.battlefield.push(newId);
+  recordTokensCreatedThisTurn(state, playerId, 1);
 
   const msg = `${player.name} populates ${sourceToken.card.name}, creating a token copy.`;
   outEvents.push(msg);
@@ -2035,6 +2037,7 @@ export function createStandardArtifactToken(
 
   state.cards[id] = inst;
   state.zones.battlefield.push(id);
+  recordTokensCreatedThisTurn(state, controllerId, 1);
 
   const player = state.players.find((p) => p.id === controllerId);
   const msg = `${player?.name ?? controllerId} creates a ${def.name} token.`;
