@@ -22,18 +22,7 @@ const BASIC_LAND_NAMES = new Set([
   'snow-covered forest',
 ]);
 
-export function isLand(card: CardData): boolean {
-  return card.typeLine.toLowerCase().includes('land');
-}
-
-export function isBasicLand(card: CardData): boolean {
-  return (
-    card.typeLine.toLowerCase().includes('basic') ||
-    BASIC_LAND_NAMES.has(card.name.trim().toLowerCase())
-  );
-}
-
-function getFrontFaceTypeLine(card: CardData): string {
+export function getFrontFaceTypeLine(card: CardData): string {
   if (card.cardFaces && card.cardFaces.length > 0 && card.cardFaces[0]?.typeLine) {
     return card.cardFaces[0].typeLine;
   }
@@ -42,6 +31,49 @@ function getFrontFaceTypeLine(card: CardData): string {
     return card.typeLine.slice(0, slashIdx).trim();
   }
   return card.typeLine;
+}
+
+export function getActiveFaceTypeLine(instance: CardInstance): string {
+  if (
+    instance.activeFaceIndex !== undefined &&
+    instance.card.cardFaces?.[instance.activeFaceIndex]?.typeLine
+  ) {
+    return instance.card.cardFaces[instance.activeFaceIndex].typeLine;
+  }
+  if (instance.activeFaceIndex === 1) {
+    const slashIdx = instance.card.typeLine.indexOf('//');
+    if (slashIdx > 0) {
+      return instance.card.typeLine.slice(slashIdx + 2).trim();
+    }
+  }
+  return getFrontFaceTypeLine(instance.card);
+}
+
+/** True when a multi-faced card (e.g. MDFC Spell // Land like Fell the Profane // Fell Mire) has a Land back face. */
+export function hasLandBackFace(card: CardData): boolean {
+  if (card.cardFaces && card.cardFaces.length > 1) {
+    return card.cardFaces.slice(1).some((f) => f.typeLine.toLowerCase().includes('land'));
+  }
+  const slashIdx = card.typeLine.indexOf('//');
+  if (slashIdx > 0) {
+    return card.typeLine.slice(slashIdx + 2).toLowerCase().includes('land');
+  }
+  return false;
+}
+
+export function isLand(card: CardData): boolean {
+  return getFrontFaceTypeLine(card).toLowerCase().includes('land');
+}
+
+export function isActiveLand(instance: CardInstance): boolean {
+  return getActiveFaceTypeLine(instance).toLowerCase().includes('land');
+}
+
+export function isBasicLand(card: CardData): boolean {
+  return (
+    getFrontFaceTypeLine(card).toLowerCase().includes('basic') ||
+    BASIC_LAND_NAMES.has(card.name.trim().toLowerCase())
+  );
 }
 
 export function isCreature(card: CardData): boolean {
@@ -73,11 +105,11 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
 }
 
 export function isInstant(card: CardData): boolean {
-  return card.typeLine.toLowerCase().includes('instant');
+  return getFrontFaceTypeLine(card).toLowerCase().includes('instant');
 }
 
 export function isSorcery(card: CardData): boolean {
-  return card.typeLine.toLowerCase().includes('sorcery');
+  return getFrontFaceTypeLine(card).toLowerCase().includes('sorcery');
 }
 
 export function isArtifact(card: CardData): boolean {
@@ -258,6 +290,144 @@ function getStaticEffectsForCard(card: CardData): CompiledCardEffect[] {
   return staticEffectsResolver(card).effects;
 }
 
+/**
+ * Build a shallow view of `state` where any battlefield permanent whose abilities were
+ * removed in Layer 6 (e.g. Humility / Dress Down) has its ability text blanked so
+ * `dynamicStaticPTResolver` / `dynamicStaticKeywordsResolver` never apply buffs from
+ * ability-less creatures (like Kaheera under Humility) while preserving types/subtypes.
+ */
+function buildAbilitiesFilteredState(state: GameState): GameState {
+  if (!layerCharacteristicsResolver) return state;
+  let mutated = false;
+  let nextCards: Record<string, CardInstance> | null = null;
+  for (const bfId of state.zones.battlefield) {
+    const bf = state.cards[bfId];
+    if (!bf) continue;
+    const chars = layerCharacteristicsResolver(state, bfId);
+    if (chars?.abilitiesRemoved) {
+      if (!nextCards) nextCards = { ...state.cards };
+      nextCards[bfId] = {
+        ...bf,
+        card: {
+          ...bf.card,
+          name: '__abilities_removed__',
+          oracleText: '',
+          keywords: [],
+        },
+      };
+      mutated = true;
+    }
+  }
+  return mutated && nextCards ? { ...state, cards: nextCards } : state;
+}
+
+function formatStaticKeywordName(raw: string): string {
+  const cleaned = raw.replace(/_/g, ' ').trim();
+  if (!cleaned) return '';
+  return cleaned
+    .split(/\s+/)
+    .map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1).toLowerCase() : ''))
+    .join(' ');
+}
+
+function cardMatchesSubtypeOrChangelingBasic(inst: CardInstance, tribe: string): boolean {
+  const t = tribe.trim().toLowerCase().replace(/_/g, ' ');
+  if (!t) return false;
+  const tl = getActiveFaceTypeLine(inst).toLowerCase();
+  const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`\\b${escaped}\\b`, 'i').test(tl)) return true;
+  if (
+    hasKeyword(inst.card.keywords, 'changeling') ||
+    hasKeyword(inst.grantedKeywords, 'changeling') ||
+    /\bchangeling\b/i.test(inst.card.oracleText ?? '')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function collectNonCreatureAndTribalStaticKeywords(
+  state: GameState,
+  instance: CardInstance,
+  skipAbilityRemovedSources: boolean
+): string[] {
+  if (instance.zone !== 'battlefield') return [];
+  const results: string[] = [];
+  const targetIsArtifact = isArtifact(instance.card);
+  const targetIsEnchantment = isEnchantment(instance.card);
+  const targetIsLand = isActiveLand(instance);
+  const targetIsCreature = isActiveCreature(instance, state.turnNumber);
+
+  for (const bfId of state.zones.battlefield) {
+    const src = state.cards[bfId];
+    if (!src || src.faceDown) continue;
+    if (
+      (src.notes && src.notes.includes('__phased_out:')) ||
+      (src.counters['__phased_out'] ?? 0) > 0 ||
+      (src.counters['phased_out'] ?? 0) > 0
+    ) {
+      continue;
+    }
+    if (skipAbilityRemovedSources && layerCharacteristicsResolver) {
+      if (layerCharacteristicsResolver(state, bfId)?.abilitiesRemoved) continue;
+    }
+    const sameCtrl = src.controllerId === instance.controllerId;
+    const isOther = src.instanceId !== instance.instanceId;
+    const srcNameLower = src.card.name.trim().toLowerCase();
+
+    // Known noncreature-affecting permanents (Avacyn, Darksteel Forge)
+    if (srcNameLower === 'avacyn, angel of hope' && sameCtrl && isOther) {
+      results.push('Indestructible');
+    } else if (srcNameLower === 'darksteel forge' && sameCtrl && targetIsArtifact) {
+      results.push('Indestructible');
+    }
+
+    const effects = getStaticEffectsForCard(src.card);
+    for (const eff of effects) {
+      if (eff.timing !== 'static') continue;
+      for (const act of eff.actions) {
+        if (act.type !== 'scripted_handler') continue;
+        const sid = act.scriptId;
+        if (sid.startsWith('v4:static:anthem_kw:')) {
+          const [, , , scope = '', kwStr = ''] = sid.split(':');
+          let applies = false;
+          if (scope === 'own_artifacts') applies = sameCtrl && targetIsArtifact;
+          else if (scope === 'other_own_artifacts') applies = sameCtrl && isOther && targetIsArtifact;
+          else if (scope === 'own_permanents') applies = sameCtrl;
+          else if (scope === 'other_own_permanents') applies = sameCtrl && isOther;
+          else if (scope === 'own_lands') applies = sameCtrl && targetIsLand;
+          else if (scope === 'other_own_lands') applies = sameCtrl && isOther && targetIsLand;
+          else if (scope === 'own_enchantments') applies = sameCtrl && targetIsEnchantment;
+          else if (scope === 'other_own_enchantments') applies = sameCtrl && isOther && targetIsEnchantment;
+          if (applies) {
+            for (const kw of kwStr.split('+')) {
+              const fmt = formatStaticKeywordName(kw);
+              if (fmt) results.push(fmt);
+            }
+          }
+        } else if (!targetIsCreature && (sid.startsWith('v4:static:tribal_pt:') || sid.startsWith('static_tribal_anthem:'))) {
+          // Allow tribal keyword grants (e.g. Scion of Oona granting Shroud to Kindred/Changeling non-creature Faeries!)
+          const parts = sid.split(':');
+          const isV4 = sid.startsWith('v4:static:tribal_pt:');
+          const tribe = isV4 ? (parts[3] ?? '') : (parts[1] ?? '');
+          const scope = isV4 ? (parts[4] ?? 'own') : (parts[2] ?? 'own');
+          const kwStr = isV4 ? (parts[6] ?? '') : (parts[4] ?? '');
+          if (kwStr && !/\bcreatures\b/i.test(eff.description)) {
+            const scopeMatch = scope === 'other_own' ? sameCtrl && isOther : sameCtrl;
+            if (scopeMatch && cardMatchesSubtypeOrChangelingBasic(instance, tribe)) {
+              for (const kw of kwStr.split('+')) {
+                const fmt = formatStaticKeywordName(kw);
+                if (fmt) results.push(fmt);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return results;
+}
+
 export interface EffectivePT {
   power: number;
   toughness: number;
@@ -295,9 +465,13 @@ export function getEffectivePowerToughness(
       } else if (computed.power !== null && computed.toughness !== null) {
         const basePower = computed.basePower ?? parseStatNumber(instance.card.power);
         const baseToughness = computed.baseToughness ?? parseStatNumber(instance.card.toughness);
+        const filteredState =
+          dynamicStaticPTResolver && instance.zone === 'battlefield'
+            ? buildAbilitiesFilteredState(state)
+            : state;
         const dynBonus =
           dynamicStaticPTResolver && instance.zone === 'battlefield'
-            ? dynamicStaticPTResolver(state, instanceId, {
+            ? dynamicStaticPTResolver(filteredState, instanceId, {
                 skipLayerHandledCdas: true,
                 skipLayerHandledGlobalDebuffs: true,
               })
@@ -479,11 +653,18 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
           }
         }
         if (dynamicStaticKeywordsResolver) {
-          for (const kw of dynamicStaticKeywordsResolver(state, instanceId)) {
+          const filteredState = buildAbilitiesFilteredState(state);
+          for (const kw of dynamicStaticKeywordsResolver(filteredState, instanceId)) {
             const trimmed = kw.trim();
             if (trimmed && !merged.has(trimmed.toLowerCase())) {
               merged.set(trimmed.toLowerCase(), trimmed);
             }
+          }
+        }
+        for (const kw of collectNonCreatureAndTribalStaticKeywords(state, instance, true)) {
+          const trimmed = kw.trim();
+          if (trimmed && !merged.has(trimmed.toLowerCase())) {
+            merged.set(trimmed.toLowerCase(), trimmed);
           }
         }
       }
@@ -532,6 +713,12 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
 
   if (dynamicStaticKeywordsResolver && instance.zone === 'battlefield') {
     for (const kw of dynamicStaticKeywordsResolver(state, instanceId)) {
+      addKw(kw);
+    }
+  }
+
+  if (instance.zone === 'battlefield') {
+    for (const kw of collectNonCreatureAndTribalStaticKeywords(state, instance, false)) {
       addKw(kw);
     }
   }

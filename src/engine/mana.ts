@@ -1,5 +1,5 @@
 import type { CardInstance, GameState, ManaColor, ManaCost, ManaPool } from '@/types';
-import { getEffectiveKeywords, hasActiveLayerEffects, hasKeyword } from './cardUtils';
+import { getActiveFaceTypeLine, getEffectiveKeywords, hasActiveLayerEffects, hasKeyword, isActiveLand } from './cardUtils';
 import { evaluateCardCharacteristics } from './layers';
 import { isPhasedOut } from './replacements';
 
@@ -280,6 +280,8 @@ export interface ManaSourceInfo {
   anyColor: boolean;
   requiresGenericInput: number;
   producesMultiBundle?: ManaColor[];
+  /** Printed/native colors that produce `amount` / `painDamage` when extra colors are granted by Layer 4/6 (e.g. Chromatic Lantern on Ancient Tomb). */
+  baseColors?: ManaColor[];
   /** Optional life loss / damage dealt to controller when tapping (e.g. Talismans, Painlands, City of Brass, Ancient Tomb). */
   painDamage?: number;
   /** If set, painDamage applies only when tapping for one of these colors (e.g. colored modes of Talismans / Painlands). */
@@ -315,10 +317,16 @@ export function getManaSourceInfo(
         priority: 15,
       };
     }
-    const mergedColors = Array.from(new Set([...info.colors, ...layerChars.producedMana]));
+    const extraColors = layerChars.producedMana.filter((c) => !info.colors.includes(c));
+    if (extraColors.length === 0) return info;
+    const mergedColors = Array.from(new Set([...info.colors, ...extraColors]));
+    const preserveBaseColors =
+      info.baseColors ??
+      (info.amount > 1 || info.producesMultiBundle || info.painDamage ? [...info.colors] : undefined);
     return {
       ...info,
       colors: mergedColors,
+      baseColors: preserveBaseColors,
       anyColor: info.anyColor || mergedColors.filter((c) => c !== 'C').length >= 5,
     };
   };
@@ -355,7 +363,93 @@ export function getManaSourceInfo(
   }
 
   const baseInfo = getPrintedManaSourceInfo(state, instance, playerId, layerChars);
-  return withLayerMana(baseInfo);
+  const afterLayer = withLayerMana(baseInfo);
+
+  // Chromatic Lantern grants lands "{T}: Add one mana of any color" WITHOUT overriding native multi-mana (Ancient Tomb / Gaea's Cradle / Cabal Coffers)!
+  const isLandCard = layerChars ? layerChars.isLand : isActiveLand(instance);
+  if (isLandCard) {
+    const hasChromaticLantern = state.zones.battlefield.some((id) => {
+      const c = state.cards[id];
+      return (
+        c &&
+        !isPhasedOut(c) &&
+        c.controllerId === playerId &&
+        c.card.name.toLowerCase() === 'chromatic lantern'
+      );
+    });
+    if (hasChromaticLantern) {
+      if (!afterLayer) {
+        return {
+          instanceId: instance.instanceId,
+          colors: ['W', 'U', 'B', 'R', 'G'],
+          amount: 1,
+          anyColor: true,
+          requiresGenericInput: 0,
+          priority: 25,
+        };
+      }
+      const mergedColors = Array.from(new Set([...afterLayer.colors, ...WUBRG_COLORS]));
+      const preserveBase =
+        afterLayer.baseColors ??
+        (afterLayer.amount > 1 || afterLayer.producesMultiBundle || afterLayer.painDamage
+          ? [...afterLayer.colors]
+          : undefined);
+      return {
+        ...afterLayer,
+        colors: mergedColors,
+        baseColors: preserveBase,
+        anyColor: true,
+      };
+    }
+  }
+
+  // Creature mana-granting permanents (Springleaf Parade for creature tokens; Cryptolith Rite / Enduring Vitality / Elven Chorus for all creatures)
+  if (isCreatureCard) {
+    let grantsAnyColorToCreature = false;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      const cn = c.card.name.toLowerCase();
+      if (cn === 'cryptolith rite' || cn === 'enduring vitality' || cn === 'elven chorus') {
+        grantsAnyColorToCreature = true;
+        break;
+      }
+      if (cn === 'springleaf parade' && instance.isToken) {
+        grantsAnyColorToCreature = true;
+        break;
+      }
+    }
+    if (grantsAnyColorToCreature) {
+      if (!afterLayer) {
+        return {
+          instanceId: instance.instanceId,
+          colors: ['W', 'U', 'B', 'R', 'G'],
+          amount: 1,
+          anyColor: true,
+          requiresGenericInput: 0,
+          priority: 36,
+        };
+      }
+      const mergedColors = Array.from(new Set([...afterLayer.colors, ...WUBRG_COLORS]));
+      const preserveBase =
+        afterLayer.baseColors ??
+        (afterLayer.amount > 1 || afterLayer.producesMultiBundle ? [...afterLayer.colors] : undefined);
+      return {
+        ...afterLayer,
+        colors: mergedColors,
+        baseColors: preserveBase,
+        anyColor: true,
+      };
+    }
+  }
+
+  return afterLayer;
+}
+
+function lineCostHasSacrifice(line: string): boolean {
+  const colonIdx = line.indexOf(':');
+  if (colonIdx === -1) return false;
+  return line.slice(0, colonIdx).toLowerCase().includes('sacrifice');
 }
 
 function getPrintedManaSourceInfo(
@@ -364,33 +458,14 @@ function getPrintedManaSourceInfo(
   playerId: string,
   layerChars: ReturnType<typeof evaluateCardCharacteristics> | null
 ): ManaSourceInfo | null {
-  const typeLine = (layerChars?.typeLine ?? instance.card.typeLine).toLowerCase();
+  const typeLine = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
   const nameLower = instance.card.name.toLowerCase();
-  const oracle = instance.card.oracleText ?? '';
-  const oracleLower = oracle.toLowerCase();
-  const isLandCard = layerChars ? layerChars.isLand : typeLine.includes('land');
-
-  // Check if player controls an active non-phased Chromatic Lantern (lands gain "{T}: Add one mana of any color")
-  const hasChromaticLantern = state.zones.battlefield.some((id) => {
-    const c = state.cards[id];
-    return (
-      c &&
-      !isPhasedOut(c) &&
-      c.controllerId === playerId &&
-      c.card.name.toLowerCase() === 'chromatic lantern'
-    );
-  });
-
-  if (isLandCard && hasChromaticLantern) {
-    return {
-      instanceId: instance.instanceId,
-      colors: ['W', 'U', 'B', 'R', 'G'],
-      amount: 1,
-      anyColor: true,
-      requiresGenericInput: 0,
-      priority: 25,
-    };
-  }
+  const activeFaceOracle =
+    instance.activeFaceIndex !== undefined
+      ? instance.card.cardFaces?.[instance.activeFaceIndex]?.oracleText
+      : undefined;
+  const oracle = activeFaceOracle ?? instance.card.oracleText ?? '';
+  const isLandCard = layerChars ? layerChars.isLand : isActiveLand(instance);
 
   // Known staples with exact mana output
   if (nameLower === 'sol ring') {
@@ -722,28 +797,48 @@ function getPrintedManaSourceInfo(
     };
   }
 
-  // Oracle text parsing across ALL lines (fixes Talismans & Painlands with both "{T}: Add {C}" and "{T}: Add {X} or {Y}. Deals 1 damage.")
-  if (/\{T\}[^.\n]*:\s*Add\s+one mana of any color/i.test(oracle) && !oracleLower.includes('sacrifice')) {
-    const dealsPain = /deals?\s+1\s+damage\s+to\s+you|pay\s+1\s+life/i.test(oracle);
+  // Split oracle text by line so sacrifice clauses on a SEPARATE ability (e.g. Commander's Sphere, Hedron Archive,
+  // Dreamstone Hedron, Mind Stone) NEVER disqualify the permanent's non-sacrifice "{T}: Add ..." mana ability!
+  const oracleLines = oracle.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const nonSacTapManaLines = oracleLines.filter(
+    (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && !lineCostHasSacrifice(line)
+  );
+  const sacOnlyTapManaLines = oracleLines.filter(
+    (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && lineCostHasSacrifice(line)
+  );
+
+  // Per-line "{T}: Add one mana of any color [in your commander's color identity]" (fixes Commander's Sphere!)
+  const anyColorLine = nonSacTapManaLines.find((line) =>
+    /\{T\}[^:]*:\s*Add\s+one mana of any color/i.test(line)
+  );
+  if (anyColorLine) {
+    const isIdentityOnly = /commander's\s+color\s+identity/i.test(anyColorLine);
+    const identity = isIdentityOnly ? getPlayerCommanderColorIdentity(state, playerId) : [];
+    const colors: ManaColor[] = identity.length > 0 ? identity : ['W', 'U', 'B', 'R', 'G'];
+    const dealsPain = /deals?\s+1\s+damage\s+to\s+you|pay\s+1\s+life/i.test(anyColorLine);
     return {
       instanceId: instance.instanceId,
-      colors: ['W', 'U', 'B', 'R', 'G'],
+      colors,
       amount: 1,
-      anyColor: true,
+      anyColor: colors.length >= 5,
       requiresGenericInput: 0,
       painDamage: dealsPain ? 1 : undefined,
       priority: isLandCard ? (dealsPain ? 39 : 22) : 36,
     };
   }
 
-  // Multi-mana single-tap line like "{T}: Add {C}{C}" or "{T}: Add {G}{G}"
-  const multiSameMatch = oracle.match(/\{T\}:\s*Add\s+(\{[WUBRGC]\}(?:\{[WUBRGC]\})+)/i);
-  if (multiSameMatch && !oracleLower.includes('sacrifice')) {
+  // Per-line multi-mana single-tap like "{T}: Add {C}{C}" or "{T}: Add {G}{G}" (fixes Hedron Archive, Dreamstone Hedron!)
+  for (const line of nonSacTapManaLines) {
+    const multiSameMatch = line.match(/\{T\}[^:]*:\s*Add\s+(\{[WUBRGC]\}(?:\{[WUBRGC]\})+)/i);
+    if (!multiSameMatch) continue;
+    // Skip lines that require an extra mana cost before {T} (handled by Signets / Filter lands)
+    const costPart = line.slice(0, line.indexOf(':'));
+    if (/\{\d+\}|\{[WUBRGC]\}/i.test(costPart)) continue;
     const syms = Array.from(multiSameMatch[1].matchAll(/\{([WUBRGC])\}/gi)).map(
       (m) => m[1].toUpperCase() as ManaColor
     );
     const unique = Array.from(new Set(syms));
-    const painMatch = oracle.match(/deals?\s+(\d+)\s+damage\s+to\s+you/i);
+    const painMatch = line.match(/deals?\s+(\d+)\s+damage\s+to\s+you/i);
     const painDamage = painMatch ? parseInt(painMatch[1], 10) : undefined;
     if (unique.length === 1) {
       return {
@@ -768,19 +863,14 @@ function getPrintedManaSourceInfo(
     };
   }
 
-  // Global scan over ALL "{T} ...: Add ..." lines (catches Talismans & Painlands completely!)
-  const tapManaLines = oracle.split(/\r?\n/).filter((line) => {
-    const l = line.toLowerCase();
-    return /\{t\}[^:]*:\s*add\s+/i.test(line) && !l.includes('sacrifice');
-  });
-
-  if (tapManaLines.length > 0) {
+  // Global scan over ALL non-sacrifice "{T} ...: Add ..." lines (catches Talismans, Painlands & 3-color Oxford-comma dorks like Urborg Elf!)
+  if (nonSacTapManaLines.length > 0) {
     const allColors = new Set<ManaColor>();
     const painColors = new Set<ManaColor>();
     let painDamage: number | undefined;
 
-    for (const line of tapManaLines) {
-      const m = line.match(/\{T\}[^:]*:\s*Add\s+((?:\{[WUBRGC]\}(?:,\s*|\s+or\s+|,\s*or\s+)?)+)/i);
+    for (const line of nonSacTapManaLines) {
+      const m = line.match(/\{T\}[^:]*:\s*Add\s+((?:\{[WUBRGC]\}(?:,\s*or\s+|\s+or\s+|,\s*)?)+)/i);
       if (!m) continue;
       const syms = Array.from(m[1].matchAll(/\{([WUBRGC])\}/gi)).map(
         (x) => x[1].toUpperCase() as ManaColor
@@ -847,7 +937,7 @@ function getPrintedManaSourceInfo(
   if (
     instance.card.producedMana &&
     instance.card.producedMana.length > 0 &&
-    !oracleLower.includes('sacrifice')
+    sacOnlyTapManaLines.length === 0
   ) {
     const unique = Array.from(new Set(instance.card.producedMana));
     return {
@@ -898,8 +988,15 @@ export interface AutoTapPlan {
 
 function getPainForTap(info: ManaSourceInfo, chosenColor: ManaColor): number {
   if (!info.painDamage) return 0;
+  // Granted Chromatic Lantern / Urborg / Yavimaya colors don't trigger printed pain ability (e.g. Ancient Tomb tapped for {U})
+  if (info.baseColors && !info.baseColors.includes(chosenColor)) return 0;
   if (!info.painColors) return info.painDamage;
   return info.painColors.includes(chosenColor) ? info.painDamage : 0;
+}
+
+function getAmountForTap(info: ManaSourceInfo, chosenColor: ManaColor): number {
+  if (info.baseColors && !info.baseColors.includes(chosenColor)) return 1;
+  return info.amount;
 }
 
 export function computeAutoTapPlan(
@@ -948,7 +1045,8 @@ export function computeAutoTapPlan(
 
   const tapSourceForColor = (chosen: ManaSourceInfo, color: ManaColor) => {
     used.add(chosen.instanceId);
-    if (chosen.producesMultiBundle) {
+    const usesGrantedMode = Boolean(chosen.baseColors && !chosen.baseColors.includes(color));
+    if (chosen.producesMultiBundle && !usesGrantedMode) {
       for (const c of chosen.producesMultiBundle) {
         workingPool[c] += 1;
       }
@@ -960,11 +1058,12 @@ export function computeAutoTapPlan(
         painDamage: getPainForTap(chosen, color),
       });
     } else {
-      workingPool[color] += chosen.amount;
+      const amt = getAmountForTap(chosen, color);
+      workingPool[color] += amt;
       taps.push({
         instanceId: chosen.instanceId,
         color,
-        amount: chosen.amount,
+        amount: amt,
         painDamage: getPainForTap(chosen, color),
       });
     }
@@ -1037,28 +1136,87 @@ export function computeAutoTapPlan(
     }
   }
 
-  // Step 2: Check signets (requiresGenericInput === 1) if we still need colored pips or mana
+  // Step 2: Check signets & generic-input multi-mana engines (e.g. Ravnica Signets, Cabal Coffers)
   if (!canPayManaCost(workingPool, cost, additionalGeneric, xValue)) {
-    const hasSurplusMana = (pool: ManaPool): boolean =>
-      pool.C > cost.C || WUBRG_COLORS.some((c) => pool[c] > cost[c]);
+    const getSurplusCount = (pool: ManaPool): number => {
+      let surplus = Math.max(0, pool.C - cost.C);
+      for (const c of WUBRG_COLORS) {
+        surplus += Math.max(0, pool[c] - cost[c]);
+      }
+      return surplus;
+    };
 
-    for (const s of sources) {
-      if (used.has(s.instanceId) || s.requiresGenericInput === 0) continue;
-      if (!s.producesMultiBundle) continue;
+    const tryActivateInputSource = (s: ManaSourceInfo): boolean => {
+      const isBundle = Boolean(s.producesMultiBundle);
+      const isNetPositiveSingle = !isBundle && s.amount > s.requiresGenericInput && s.colors.length > 0;
+      if (!isBundle && !isNetPositiveSingle) return false;
 
-      // If current pool lacks surplus (non-needed) mana to fuel the Signet, tap an unused 0-input source first
-      while (!hasSurplusMana(workingPool)) {
+      // Ensure we have enough fuel mana (either already surplus in pool, or from unused 0-input sources)
+      const unusedFuelCapacity = sources
+        .filter((cand) => !used.has(cand.instanceId) && cand.requiresGenericInput === 0)
+        .reduce((sum, cand) => sum + Math.max(1, cand.amount), 0);
+      const currentPoolSurplus = getSurplusCount(workingPool);
+      if (currentPoolSurplus + unusedFuelCapacity < s.requiresGenericInput && getTotalMana(workingPool) + unusedFuelCapacity < s.requiresGenericInput) {
+        return false;
+      }
+
+      // Tap unused 0-input fuel sources until we have enough surplus (or total) mana to fuel `s`
+      while (getSurplusCount(workingPool) < s.requiresGenericInput) {
         const fuel = sources.find(
           (cand) => !used.has(cand.instanceId) && cand.requiresGenericInput === 0
         );
         if (!fuel) break;
-        const painlessFuelColor = fuel.colors.find((c) => getPainForTap(fuel, c) === 0);
-        tapSourceForColor(fuel, painlessFuelColor ?? fuel.colors[0] ?? 'C');
+        const preferredFuelColor =
+          fuel.baseColors?.[0] ?? fuel.colors.find((c) => getPainForTap(fuel, c) === 0) ?? fuel.colors[0] ?? 'C';
+        tapSourceForColor(fuel, preferredFuelColor);
       }
 
+      if (getTotalMana(workingPool) < s.requiresGenericInput) return false;
+      const spentColors = spendGenericFromPool(workingPool, cost, s.requiresGenericInput);
+      if (!spentColors) return false;
+
+      used.add(s.instanceId);
+      if (s.producesMultiBundle) {
+        for (const c of s.producesMultiBundle) {
+          workingPool[c] += 1;
+        }
+        taps.push({
+          instanceId: s.instanceId,
+          color: s.producesMultiBundle[0],
+          amount: s.producesMultiBundle.length,
+          bundle: s.producesMultiBundle,
+          consumedColors: spentColors,
+        });
+      } else {
+        const outColor = s.baseColors?.[0] ?? s.colors[0] ?? 'C';
+        workingPool[outColor] += s.amount;
+        taps.push({
+          instanceId: s.instanceId,
+          color: outColor,
+          amount: s.amount,
+          consumedColors: spentColors,
+        });
+      }
+      return true;
+    };
+
+    for (const s of sources) {
+      if (used.has(s.instanceId) || s.requiresGenericInput === 0) continue;
+      if (tryActivateInputSource(s)) {
+        if (canPayManaCost(workingPool, cost, additionalGeneric, xValue)) break;
+      }
+    }
+  }
+
+  // Step 3: Fill remaining generic (or twobrid-as-2-generic) mana needs, preferring high-output / painless colors
+  for (const s of sources) {
+    if (canPayManaCost(workingPool, cost, additionalGeneric, xValue)) break;
+    if (used.has(s.instanceId)) continue;
+    if (s.requiresGenericInput > 0) {
       if (getTotalMana(workingPool) >= s.requiresGenericInput) {
-        const spentColors = spendGenericFromPool(workingPool, cost, s.requiresGenericInput);
-        if (spentColors) {
+        if (s.producesMultiBundle) {
+          const spentColors = spendGenericFromPool(workingPool, cost, s.requiresGenericInput);
+          if (!spentColors) continue;
           used.add(s.instanceId);
           for (const c of s.producesMultiBundle) {
             workingPool[c] += 1;
@@ -1070,38 +1228,28 @@ export function computeAutoTapPlan(
             bundle: s.producesMultiBundle,
             consumedColors: spentColors,
           });
-          if (canPayManaCost(workingPool, cost, additionalGeneric, xValue)) break;
+        } else if (s.amount > s.requiresGenericInput && s.colors.length > 0) {
+          const spentColors = spendGenericFromPool(workingPool, cost, s.requiresGenericInput);
+          if (!spentColors) continue;
+          const outColor = s.baseColors?.[0] ?? s.colors[0] ?? 'C';
+          used.add(s.instanceId);
+          workingPool[outColor] += s.amount;
+          taps.push({
+            instanceId: s.instanceId,
+            color: outColor,
+            amount: s.amount,
+            consumedColors: spentColors,
+          });
         }
-      }
-    }
-  }
-
-  // Step 3: Fill remaining generic (or twobrid-as-2-generic) mana needs, preferring painless colors
-  for (const s of sources) {
-    if (canPayManaCost(workingPool, cost, additionalGeneric, xValue)) break;
-    if (used.has(s.instanceId)) continue;
-    if (s.requiresGenericInput > 0) {
-      if (getTotalMana(workingPool) >= s.requiresGenericInput && s.producesMultiBundle) {
-        const spentColors = spendGenericFromPool(workingPool, cost, s.requiresGenericInput);
-        if (!spentColors) continue;
-        used.add(s.instanceId);
-        for (const c of s.producesMultiBundle) {
-          workingPool[c] += 1;
-        }
-        taps.push({
-          instanceId: s.instanceId,
-          color: s.producesMultiBundle[0],
-          amount: s.producesMultiBundle.length,
-          bundle: s.producesMultiBundle,
-          consumedColors: spentColors,
-        });
       }
       continue;
     }
 
-    // Prefer painless color on Talismans/Painlands when paying generic!
-    const painlessColor = s.colors.find((c) => getPainForTap(s, c) === 0);
-    const chosenColor = painlessColor ?? s.colors[0] ?? 'C';
+    // Prefer native multi-mana color when amount > 1 (e.g. Ancient Tomb {C}{C}), else painless color on Talismans/Painlands!
+    const chosenColor =
+      s.amount > 1 && s.baseColors && s.baseColors.length > 0
+        ? s.baseColors[0]
+        : s.colors.find((c) => getPainForTap(s, c) === 0) ?? s.colors[0] ?? 'C';
     tapSourceForColor(s, chosenColor);
   }
 

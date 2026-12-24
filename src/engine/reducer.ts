@@ -22,15 +22,18 @@ import type {
 import {
   createFallbackCardData,
   createTokenCardInstance,
+  getActiveFaceTypeLine,
   getEffectiveKeywords,
   hasActiveLayerEffects,
   hasFlash,
   hasKeyword,
+  hasLandBackFace,
   isArtifact,
   isCreature,
   isEnchantment,
   isInstant,
   isLand,
+  isLegendary,
   isPlaneswalker,
   isSorcery,
   registerDynamicStaticResolvers,
@@ -308,11 +311,326 @@ function emptyAllManaPools(state: GameState): void {
   }
 }
 
+function countOwnElvesAndFaeries(state: GameState, playerId: string): number {
+  let count = 0;
+  for (const id of state.zones.battlefield) {
+    const inst = state.cards[id];
+    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId) continue;
+    const tl = getActiveFaceTypeLine(inst);
+    const hasTribe = /\belf\b/i.test(tl) || /\bfaerie\b/i.test(tl);
+    const isChangeling =
+      hasKeyword(getEffectiveKeywords(state, id), 'changeling') ||
+      hasKeyword(inst.card.keywords ?? [], 'changeling') ||
+      /\bchangeling\b/i.test(inst.card.oracleText ?? '');
+    if (hasTribe || isChangeling) count += 1;
+  }
+  return count;
+}
+
+interface ExilePlayPermission {
+  allowed: boolean;
+  freeCast: boolean;
+  anyMana: boolean;
+  maralenId?: string;
+}
+
+function getExilePlayPermission(
+  state: GameState,
+  player: PlayerState,
+  cardInst: CardInstance
+): ExilePlayPermission {
+  if (cardInst.zone !== 'exile') {
+    return { allowed: false, freeCast: false, anyMana: false };
+  }
+
+  // 1. Maralen once-per-turn free cast from exile (accepts BOTH `maralen_exiled` and `maralen_free_cast` tags per #152)
+  const maralenTag =
+    getInternalTagValue(cardInst, 'maralen_exiled') ??
+    getInternalTagValue(cardInst, 'maralen_free_cast');
+  if (maralenTag) {
+    const [ctrlId, maralenId] = maralenTag.split('@');
+    if (ctrlId === player.id && maralenId) {
+      const maralenPerm = state.cards[maralenId];
+      const activePlayer = state.players[state.activePlayerIndex];
+      if (
+        maralenPerm &&
+        maralenPerm.zone === 'battlefield' &&
+        maralenPerm.controllerId === player.id &&
+        !isPhasedOut(maralenPerm) &&
+        activePlayer?.id === player.id &&
+        getInternalTagValue(maralenPerm, 'maralen_free_cast_used') !== String(state.turnNumber) &&
+        cardInst.card.cmc <= countOwnElvesAndFaeries(state, player.id)
+      ) {
+        return { allowed: true, freeCast: true, anyMana: true, maralenId };
+      }
+    }
+  }
+
+  // 2. Generic free-cast exile tag (`free_cast_exile`: `${playerId}@${expiresTurn|forever}`)
+  const freeExile = getInternalTagValue(cardInst, 'free_cast_exile');
+  if (freeExile) {
+    const [ctrlId, exp] = freeExile.split('@');
+    if (ctrlId === player.id && (!exp || exp === 'forever' || state.turnNumber <= Number(exp))) {
+      return { allowed: true, freeCast: true, anyMana: true };
+    }
+  }
+
+  const anyManaTag = getInternalTagValue(cardInst, 'any_mana_exile');
+  const anyMana = anyManaTag === player.id || anyManaTag === '1';
+
+  // 3. Impulse draw tag (`impulse_playable`: `${playerId}@${expiresTurn|forever}`)
+  const impulseTag = getInternalTagValue(cardInst, 'impulse_playable');
+  if (impulseTag) {
+    const [ctrlId, exp] = impulseTag.split('@');
+    if (ctrlId === player.id && (!exp || exp === 'forever' || state.turnNumber <= Number(exp))) {
+      return { allowed: true, freeCast: false, anyMana };
+    }
+  }
+
+  // 4. Legacy split impulse tags (`impulse_playable_by` + `impulse_expires_turn`)
+  const impulseBy = getInternalTagValue(cardInst, 'impulse_playable_by');
+  if (impulseBy === player.id) {
+    const exp = getInternalTagValue(cardInst, 'impulse_expires_turn');
+    if (!exp || exp === 'forever' || state.turnNumber <= Number(exp)) {
+      return { allowed: true, freeCast: false, anyMana };
+    }
+  }
+
+  return { allowed: false, freeCast: false, anyMana: false };
+}
+
+function clearExilePlayTags(cardInst: CardInstance): void {
+  removeInternalTag(cardInst, 'impulse_playable');
+  removeInternalTag(cardInst, 'impulse_playable_by');
+  removeInternalTag(cardInst, 'impulse_expires_turn');
+  removeInternalTag(cardInst, 'maralen_exiled');
+  removeInternalTag(cardInst, 'maralen_free_cast');
+  removeInternalTag(cardInst, 'free_cast_exile');
+  removeInternalTag(cardInst, 'any_mana_exile');
+}
+
+function getTopOfLibraryPlayPermission(
+  state: GameState,
+  player: PlayerState,
+  cardInst: CardInstance,
+  mode: 'land' | 'spell'
+): boolean {
+  const lib = state.zones.libraries[player.id] ?? [];
+  if (lib.length === 0 || lib[0] !== cardInst.instanceId) return false;
+
+  const boardHasLayers = hasActiveLayerEffects(state);
+  for (const id of state.zones.battlefield) {
+    const perm = state.cards[id];
+    if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== player.id) continue;
+    if (boardHasLayers && evaluateCardCharacteristics(state, id)?.abilitiesRemoved) continue;
+
+    const pName = perm.card.name.toLowerCase();
+    const oracle = (perm.card.oracleText ?? '').toLowerCase();
+    const compiled = compileCard(perm.card);
+    const staticScripts = compiled.effects
+      .filter((e) => e.timing === 'static')
+      .flatMap((e) => e.actions)
+      .filter((a): a is { type: 'scripted_handler'; scriptId: string } => a.type === 'scripted_handler')
+      .map((a) => a.scriptId);
+
+    const hasGenericTopPlay =
+      pName === 'future sight' ||
+      pName === 'magus of the future' ||
+      pName === "bolas's citadel" ||
+      pName === 'experimental frenzy' ||
+      (pName === 'the reality chip' && Boolean(perm.attachedTo)) ||
+      staticScripts.includes('v4:static:ability:play_from_top') ||
+      /play\s+lands\s+and\s+cast\s+spells\s+from\s+the\s+top\s+of\s+your\s+library/.test(oracle);
+
+    if (mode === 'land') {
+      if (
+        hasGenericTopPlay ||
+        pName === 'oracle of mul daya' ||
+        pName === 'courser of kruphix' ||
+        pName === 'augur of autumn' ||
+        pName === 'radha, heart of keld' ||
+        pName === 'case of the locked hothouse' ||
+        staticScripts.includes('static_engine:play_lands_top') ||
+        /play\s+lands\s+from\s+the\s+top\s+of\s+your\s+library/.test(oracle)
+      ) {
+        return true;
+      }
+    } else {
+      if (
+        hasGenericTopPlay ||
+        /you\s+may\s+cast\s+spells\s+from\s+the\s+top\s+of\s+your\s+library/.test(oracle)
+      ) {
+        return true;
+      }
+      if (
+        pName === 'realmwalker' ||
+        staticScripts.includes('v4:static:ability:play_tribe_from_top')
+      ) {
+        if (isCreature(cardInst.card)) {
+          const chosenType = getInternalTagValue(perm, 'chosen_type');
+          if (!chosenType) return true;
+          const tl = getActiveFaceTypeLine(cardInst);
+          const escaped = chosenType.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const isChangeling =
+            hasKeyword(cardInst.card.keywords ?? [], 'changeling') ||
+            /\bchangeling\b/i.test(cardInst.card.oracleText ?? '');
+          if (isChangeling || new RegExp(`\\b${escaped}\\b`, 'i').test(tl)) return true;
+        }
+      }
+      if (
+        (pName === 'vizier of the menagerie' ||
+          pName === 'augur of autumn' ||
+          pName === "garruk's horde" ||
+          pName === 'case of the locked hothouse' ||
+          /cast\s+creature\s+spells\s+from\s+the\s+top\s+of\s+your\s+library/.test(oracle)) &&
+        isCreature(cardInst.card)
+      ) {
+        return true;
+      }
+      if (
+        (pName === 'elsha of the infinite' ||
+          /cast\s+noncreature\s+spells\s+from\s+the\s+top\s+of\s+your\s+library/.test(oracle)) &&
+        !isCreature(cardInst.card)
+      ) {
+        return true;
+      }
+      if (
+        (pName === 'mystic forge' ||
+          /cast\s+artifact\s+spells?\s+and\s+colorless\s+spells?\s+from\s+the\s+top\s+of\s+your\s+library/.test(oracle)) &&
+        (isArtifact(cardInst.card) || cardInst.card.colors.length === 0)
+      ) {
+        return true;
+      }
+      if (
+        (pName === 'melek, izzet paragon' ||
+          /cast\s+instant\s+and\s+sorcery\s+spells\s+from\s+the\s+top\s+of\s+your\s+library/.test(oracle)) &&
+        (isInstant(cardInst.card) || isSorcery(cardInst.card))
+      ) {
+        return true;
+      }
+      if (
+        pName === 'galea, kindler of hope' &&
+        (cardInst.card.typeLine.toLowerCase().includes('aura') ||
+          cardInst.card.typeLine.toLowerCase().includes('equipment'))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function canPlayLandFromGraveyard(state: GameState, playerId: string): boolean {
+  const boardHasLayers = hasActiveLayerEffects(state);
+  for (const id of state.zones.battlefield) {
+    const perm = state.cards[id];
+    if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== playerId) continue;
+    if (boardHasLayers && evaluateCardCharacteristics(state, id)?.abilitiesRemoved) continue;
+    const pName = perm.card.name.toLowerCase();
+    if (
+      pName === 'crucible of worlds' ||
+      pName === 'ramunap excavator' ||
+      pName === 'ancient greenwarden' ||
+      pName === 'conduit of worlds' ||
+      /play\s+lands\s+from\s+your\s+graveyard/i.test(perm.card.oracleText ?? '')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function playerHasGlobalFlash(
+  state: GameState,
+  playerId: string,
+  cardInst: CardInstance
+): boolean {
+  const boardHasLayers = hasActiveLayerEffects(state);
+  const isFromTop = (state.zones.libraries[playerId]?.[0] ?? null) === cardInst.instanceId;
+
+  for (const id of state.zones.battlefield) {
+    const perm = state.cards[id];
+    if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
+    if (boardHasLayers && evaluateCardCharacteristics(state, id)?.abilitiesRemoved) continue;
+
+    const pName = perm.card.name.toLowerCase();
+    if (pName === 'tidal barracuda') return true;
+    if (perm.controllerId !== playerId) continue;
+
+    const oracle = (perm.card.oracleText ?? '').toLowerCase();
+    const compiled = compileCard(perm.card);
+    const staticScripts = compiled.effects
+      .filter((e) => e.timing === 'static')
+      .flatMap((e) => e.actions)
+      .filter((a): a is { type: 'scripted_handler'; scriptId: string } => a.type === 'scripted_handler')
+      .map((a) => a.scriptId);
+
+    if (
+      pName === 'high fae trickster' ||
+      pName === 'leyline of anticipation' ||
+      pName === 'vedalken orrery' ||
+      staticScripts.includes('v4:static:ability:spells_flash') ||
+      staticScripts.includes('v4:static:ability:grant_flash') ||
+      staticScripts.includes('static_engine:grant_flash') ||
+      /you\s+may\s+cast\s+spells\s+as\s+though\s+they\s+had\s+flash/.test(oracle)
+    ) {
+      return true;
+    }
+    if (
+      (pName === 'teferi, mage of zhalfir' ||
+        /you\s+may\s+cast\s+creature\s+spells\s+as\s+though\s+they\s+had\s+flash/.test(oracle)) &&
+      isCreature(cardInst.card)
+    ) {
+      return true;
+    }
+    if (
+      (pName === "yeva, nature's herald" ||
+        /you\s+may\s+cast\s+green\s+creature\s+spells\s+as\s+though\s+they\s+had\s+flash/.test(oracle)) &&
+      isCreature(cardInst.card) &&
+      cardInst.card.colors.includes('G')
+    ) {
+      return true;
+    }
+    if (
+      (pName === 'shimmer myr' || pName === "liberator, urza's battlethopter") &&
+      (isArtifact(cardInst.card) || (pName === "liberator, urza's battlethopter" && cardInst.card.colors.length === 0))
+    ) {
+      return true;
+    }
+    if (
+      pName === 'gandalf the white' &&
+      (isLegendary(cardInst.card) || isArtifact(cardInst.card))
+    ) {
+      return true;
+    }
+    if (
+      pName === "raff capashen, ship's mage" &&
+      (isArtifact(cardInst.card) ||
+        isLegendary(cardInst.card) ||
+        cardInst.card.typeLine.toLowerCase().includes('saga'))
+    ) {
+      return true;
+    }
+    if (pName === 'valley floodcaller' && !isCreature(cardInst.card)) {
+      return true;
+    }
+    if (pName === 'elsha of the infinite' && isFromTop && !isCreature(cardInst.card)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function computeEffectiveSpellCost(
   state: GameState,
   player: PlayerState,
   cardInst: CardInstance
 ): { cost: ReturnType<typeof parseManaCost>; additionalGeneric: number } {
+  const exilePerm = getExilePlayPermission(state, player, cardInst);
+  if (exilePerm.allowed && exilePerm.freeCast) {
+    return { cost: parseManaCost(''), additionalGeneric: 0 };
+  }
+
   const tax =
     cardInst.zone === 'command' && cardInst.isCommander
       ? (player.commanderTax[cardInst.instanceId] ?? 0)
@@ -326,10 +644,17 @@ function computeEffectiveSpellCost(
   const reduction =
     getExtendedSpellCostReduction(state, player, cardInst) +
     evaluateDynamicCostReduction(state, player, cardInst, { skipExtendedHandled: true });
+  let remainingTax = tax;
   if (reduction > 0) {
-    baseCost.generic = Math.max(0, baseCost.generic - reduction);
+    // CR 601.2f: Cost reductions apply to total cost = base generic + additional costs (including Commander tax!)
+    const usedOnBase = Math.min(baseCost.generic, reduction);
+    baseCost.generic -= usedOnBase;
+    const leftover = reduction - usedOnBase;
+    if (leftover > 0 && remainingTax > 0) {
+      remainingTax = Math.max(0, remainingTax - leftover);
+    }
   }
-  return { cost: baseCost, additionalGeneric: tax };
+  return { cost: baseCost, additionalGeneric: remainingTax };
 }
 
 function getLegalTargetsForKind(
@@ -711,13 +1036,42 @@ export function getLegalActions(
   const stackEmpty = state.stack.length === 0;
   const sorceryTiming = hasPriority && isActive && isMainPhase && stackEmpty;
 
-  // 1. Playable lands
+  // 1. Playable lands (hand, MDFC back-face lands, playable exile, top of library, graveyard with Crucible)
   const playableLandIds: string[] = [];
   if (sorceryTiming && player.landPlaysRemaining > 0) {
     for (const id of state.zones.hands[playerId] ?? []) {
       const c = state.cards[id];
-      if (c && isLand(c.card)) {
+      if (c && (isLand(c.card) || hasLandBackFace(c.card))) {
         playableLandIds.push(id);
+      }
+    }
+    for (const id of state.zones.exile) {
+      const c = state.cards[id];
+      if (
+        c &&
+        (isLand(c.card) || hasLandBackFace(c.card)) &&
+        getExilePlayPermission(state, player, c).allowed
+      ) {
+        playableLandIds.push(id);
+      }
+    }
+    const topLibId = state.zones.libraries[playerId]?.[0];
+    if (topLibId) {
+      const topCard = state.cards[topLibId];
+      if (
+        topCard &&
+        (isLand(topCard.card) || hasLandBackFace(topCard.card)) &&
+        getTopOfLibraryPlayPermission(state, player, topCard, 'land')
+      ) {
+        playableLandIds.push(topLibId);
+      }
+    }
+    if (canPlayLandFromGraveyard(state, playerId)) {
+      for (const id of state.zones.graveyards[playerId] ?? []) {
+        const c = state.cards[id];
+        if (c && (isLand(c.card) || hasLandBackFace(c.card))) {
+          playableLandIds.push(id);
+        }
       }
     }
   }
@@ -733,17 +1087,34 @@ export function getLegalActions(
     }
   }
 
-  // 3. Castable spells (from hand + command zone)
+  // 3. Castable spells (from hand, command zone, playable exile, and top of library)
   const castableSpellIds: string[] = [];
   if (hasPriority) {
-    const candidateIds = [
+    const candidateIds: string[] = [
       ...(state.zones.hands[playerId] ?? []),
       ...(state.zones.command[playerId] ?? []),
     ];
+    for (const id of state.zones.exile) {
+      const c = state.cards[id];
+      if (c && getExilePlayPermission(state, player, c).allowed) {
+        candidateIds.push(id);
+      }
+    }
+    const topLibId = state.zones.libraries[playerId]?.[0];
+    if (topLibId) {
+      const topCard = state.cards[topLibId];
+      if (topCard && getTopOfLibraryPlayPermission(state, player, topCard, 'spell')) {
+        candidateIds.push(topLibId);
+      }
+    }
+
     for (const id of candidateIds) {
       const c = state.cards[id];
       if (!c || isLand(c.card)) continue;
-      const instantSpeed = isInstant(c.card) || hasFlash(c.card, getEffectiveKeywords(state, id));
+      const instantSpeed =
+        isInstant(c.card) ||
+        hasFlash(c.card, getEffectiveKeywords(state, id)) ||
+        playerHasGlobalFlash(state, playerId, c);
       if (!instantSpeed && !sorceryTiming) continue;
 
       const compiled = compileCard(c.card);
@@ -753,7 +1124,18 @@ export function getLegalActions(
       }
 
       const { cost, additionalGeneric } = computeEffectiveSpellCost(state, player, c);
-      if (computeAutoTapPlan(state, playerId, cost, additionalGeneric, 0) !== null) {
+      const exilePerm = getExilePlayPermission(state, player, c);
+      const canPay =
+        computeAutoTapPlan(state, playerId, cost, additionalGeneric, 0) !== null ||
+        (exilePerm.anyMana &&
+          computeAutoTapPlan(
+            state,
+            playerId,
+            { ...parseManaCost(''), generic: cost.cmc },
+            additionalGeneric,
+            0
+          ) !== null);
+      if (canPay) {
         castableSpellIds.push(id);
       }
     }
@@ -896,6 +1278,16 @@ function beginNewTurn(state: GameState, events: string[]): void {
 
   // CR 502.1: Phasing in happens at the very beginning of active player's untap step BEFORE untapping!
   phaseInPlayerBoard(state, active.id, events);
+  // Expire "until your next turn" player protections (Teferi's Protection & The One Ring)
+  for (const inst of Object.values(state.cards)) {
+    if (inst.ownerId === active.id || inst.controllerId === active.id) {
+      removeInternalTag(inst, '__teferis_protection');
+      removeInternalTag(inst, 'teferis_protection');
+    }
+    if (getInternalTagValue(inst, 'protection_from_everything_until_next_turn') === active.id) {
+      removeInternalTag(inst, 'protection_from_everything_until_next_turn');
+    }
+  }
   // CR 701.38b: Goad effects created by `active` expire as `active`'s next turn begins
   clearExpiredGoadsForPlayer(state, active.id);
 
@@ -1028,6 +1420,9 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       if (active && !active.eliminated && !skipFirstTurnDraw) {
         drawCardsForPlayer(state, active.id, 1, events);
       }
+      if (active && !active.eliminated) {
+        fireTriggers(state, 'draw_step', { actorPlayerId: active.id }, events);
+      }
       runStateBasedActions(state, events, (deadId, deadCtrl) =>
         fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
       );
@@ -1105,6 +1500,7 @@ function advanceToNextStep(state: GameState, events: string[]): void {
             events.push(`${saga.card.name} is sacrificed after its final chapter.`);
           }
         }
+        fireTriggers(state, 'precombat_main', { actorPlayerId: active.id }, events);
       }
       break;
     }
@@ -1112,6 +1508,9 @@ function advanceToNextStep(state: GameState, events: string[]): void {
     case 'precombat_main': {
       setStep(state, 'beginning_of_combat');
       state.priorityPlayerIndex = state.activePlayerIndex;
+      if (active && !active.eliminated) {
+        fireTriggers(state, 'beginning_of_combat', { actorPlayerId: active.id }, events);
+      }
       break;
     }
 
@@ -1192,6 +1591,9 @@ function advanceToNextStep(state: GameState, events: string[]): void {
           actorPlayerId: active?.id,
           cardName: extraCombatSource.card.name,
         });
+        if (active && !active.eliminated) {
+          fireTriggers(state, 'beginning_of_combat', { actorPlayerId: active.id }, events);
+        }
       } else if (dynamicExtraCombatCard) {
         const rem =
           (parseInt(getInternalTagValue(dynamicExtraCombatCard, 'player_extra_combats') ?? '0', 10) || 0) - 1;
@@ -1208,9 +1610,15 @@ function advanceToNextStep(state: GameState, events: string[]): void {
           actorPlayerId: active?.id,
           cardName: dynamicExtraCombatCard.card.name,
         });
+        if (active && !active.eliminated) {
+          fireTriggers(state, 'beginning_of_combat', { actorPlayerId: active.id }, events);
+        }
       } else {
         setStep(state, 'postcombat_main');
         state.priorityPlayerIndex = state.activePlayerIndex;
+        if (active && !active.eliminated) {
+          fireTriggers(state, 'postcombat_main', { actorPlayerId: active.id }, events);
+        }
       }
       break;
     }
@@ -1389,10 +1797,24 @@ function executeAutoTap(
         const lifeRep = applyLifeChangeReplacements(state, player.id, -dmgRep.finalAmount);
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
           player.life += lifeRep.finalDelta;
+          if (lifeRep.finalDelta < 0) {
+            fireTriggers(
+              state,
+              'lose_life',
+              { actorPlayerId: player.id, xValue: Math.abs(lifeRep.finalDelta) },
+              events
+            );
+          }
         }
         events.push(`${src.card.name} deals ${dmgRep.finalAmount} damage to ${player.name}.`);
       }
     }
+    fireTriggers(
+      state,
+      'tap_for_mana',
+      { sourceInstanceId: src.instanceId, actorPlayerId: player.id },
+      events
+    );
   }
   if (taps.length > 0) {
     events.push(`${player.name} taps ${taps.length} mana source(s).`);
@@ -1586,6 +2008,16 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
             if (opt?.target) targets.push(opt.target);
           }
           stackItem.targets = targets;
+          for (const ref of targets) {
+            if (ref.type === 'card' && next.cards[ref.instanceId]?.zone === 'battlefield') {
+              fireTriggers(
+                next,
+                'becomes_target',
+                { sourceInstanceId: ref.instanceId, actorPlayerId: choice.playerId },
+                events
+              );
+            }
+          }
         }
         next.pendingChoice = null;
         events.push(`Targets chosen for ${choice.cardName ?? 'spell'}.`);
@@ -1656,8 +2088,41 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
               position: 'top',
               events,
             });
+          } else if (toBattlefield) {
+            const foundCard = next.cards[chosenId];
+            let entersTapped = /\btapped\b/i.test(choice.prompt);
+            if (foundCard) {
+              foundCard.controllerId = choice.playerId;
+              const tappedEval = evaluateEnteredTapped(next, chosenId);
+              if (tappedEval.entersTapped && !tappedEval.hasAmuletOfVigor) {
+                entersTapped = true;
+              }
+            }
+            moveCardToZone(next, chosenId, 'battlefield', {
+              toOwnerId: choice.playerId,
+              tapped: entersTapped,
+              events,
+              onEnteredBattlefield: (enteredId) => {
+                fireTriggers(
+                  next,
+                  'etb',
+                  { sourceInstanceId: enteredId, actorPlayerId: choice.playerId },
+                  events
+                );
+                const enteredCard = next.cards[enteredId];
+                if (enteredCard && isLand(enteredCard.card)) {
+                  fireTriggers(
+                    next,
+                    'landfall',
+                    { sourceInstanceId: enteredId, actorPlayerId: choice.playerId },
+                    events
+                  );
+                }
+              },
+            });
+            shufflePlayerLibrary(next, choice.playerId);
           } else {
-            moveCardToZone(next, chosenId, toBattlefield ? 'battlefield' : 'hand', {
+            moveCardToZone(next, chosenId, 'hand', {
               toOwnerId: choice.playerId,
               events,
             });
@@ -1684,6 +2149,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         }
         for (const id of selected) {
           moveCardToZone(next, id, 'graveyard', { events });
+          fireTriggers(next, 'discard', { sourceInstanceId: id, actorPlayerId: choice.playerId }, events);
         }
         next.pendingChoice = null;
         events.push(`Discarded ${selected.length} card(s).`);
@@ -2463,12 +2929,23 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       if (player.landPlaysRemaining <= 0) {
         return fail('You have no land plays remaining this turn.');
       }
-      const hand = next.zones.hands[player.id] ?? [];
-      if (!hand.includes(action.instanceId)) {
-        return fail('Land card is not in your hand.');
-      }
       const land = next.cards[action.instanceId];
-      if (!land || !isLand(land.card)) {
+      if (!land) {
+        return fail('Land card not found.');
+      }
+      const fromHand = (next.zones.hands[player.id] ?? []).includes(action.instanceId);
+      const fromExile =
+        land.zone === 'exile' && getExilePlayPermission(next, player, land).allowed;
+      const fromTop = getTopOfLibraryPlayPermission(next, player, land, 'land');
+      const fromGy =
+        (next.zones.graveyards[player.id] ?? []).includes(action.instanceId) &&
+        canPlayLandFromGraveyard(next, player.id);
+
+      if (!fromHand && !fromExile && !fromTop && !fromGy) {
+        return fail('Land card is not in a playable zone.');
+      }
+      const playingBackFace = !isLand(land.card) && hasLandBackFace(land.card);
+      if (!isLand(land.card) && !playingBackFace) {
         return fail('Selected card is not a land.');
       }
 
@@ -2476,6 +2953,13 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       next.actionSequence += 1;
       player.landPlaysRemaining -= 1;
       next.passedPriorityPlayerIds = [];
+
+      if (fromExile) {
+        clearExilePlayTags(land);
+      }
+      if (playingBackFace) {
+        land.activeFaceIndex = 1;
+      }
 
       land.controllerId = player.id;
       const tappedEval = evaluateEnteredTapped(next, land.instanceId);
@@ -2508,8 +2992,8 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
               }
             }
           }
-          fireTriggers(next, 'etb', { sourceInstanceId: enteredId }, events);
-          fireTriggers(next, 'landfall', { sourceInstanceId: enteredId }, events);
+          fireTriggers(next, 'etb', { sourceInstanceId: enteredId, actorPlayerId: player.id }, events);
+          fireTriggers(next, 'landfall', { sourceInstanceId: enteredId, actorPlayerId: player.id }, events);
         },
       });
 
@@ -2570,10 +3054,15 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         if (action.color && (info.anyColor || info.colors.includes(action.color))) {
           chosenColor = action.color;
         }
-        player.manaPool[chosenColor] += info.amount;
+        // When tapping for a color granted solely by Chromatic Lantern / Urborg / Yavimaya (outside native baseColors),
+        // produce 1 painless mana instead of native multi-mana/pain (e.g. Ancient Tomb tapped for {U} adds 1 {U}, 0 pain)!
+        const usingGrantedColor = Boolean(info.baseColors && !info.baseColors.includes(chosenColor));
+        const producedAmount = usingGrantedColor ? 1 : info.amount;
+        player.manaPool[chosenColor] += producedAmount;
 
         // Apply pain damage (Talismans, Painlands, City of Brass, Mana Confluence, Ancient Tomb) via CR 614/615 replacements
         const dealsPain =
+          !usingGrantedColor &&
           info.painDamage &&
           info.painDamage > 0 &&
           (!info.painColors || info.painColors.includes(chosenColor));
@@ -2589,12 +3078,20 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
             const lifeRep = applyLifeChangeReplacements(next, player.id, -dmgRep.finalAmount);
             if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
               player.life += lifeRep.finalDelta;
+              if (lifeRep.finalDelta < 0) {
+                fireTriggers(
+                  next,
+                  'lose_life',
+                  { actorPlayerId: player.id, xValue: Math.abs(lifeRep.finalDelta) },
+                  events
+                );
+              }
             }
             events.push(`${perm.card.name} deals ${dmgRep.finalAmount} damage to ${player.name}.`);
           }
         }
 
-        const msg = `${player.name} taps ${perm.card.name} for ${info.amount} {${chosenColor}}.`;
+        const msg = `${player.name} taps ${perm.card.name} for ${producedAmount} {${chosenColor}}.`;
         events.push(msg);
         appendLog(next, 'ability', msg, {
           actorPlayerId: player.id,
@@ -2602,6 +3099,13 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           instanceId: perm.instanceId,
         });
       }
+
+      fireTriggers(
+        next,
+        'tap_for_mana',
+        { sourceInstanceId: perm.instanceId, actorPlayerId: player.id },
+        events
+      );
 
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
@@ -2615,14 +3119,21 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       if (!cardInst) return fail('Card not found.');
       if (isLand(cardInst.card)) return fail('Lands are played with PLAY_LAND, not CAST_SPELL.');
 
+      const originalZone: ZoneType = cardInst.zone;
       const fromHand = (next.zones.hands[player.id] ?? []).includes(cardInst.instanceId);
       const fromCommand = (next.zones.command[player.id] ?? []).includes(cardInst.instanceId);
-      if (!fromHand && !fromCommand) {
-        return fail('Card must be in your hand or Command Zone to cast.');
+      const exilePerm = getExilePlayPermission(next, player, cardInst);
+      const fromExile = exilePerm.allowed;
+      const fromTop = getTopOfLibraryPlayPermission(next, player, cardInst, 'spell');
+
+      if (!fromHand && !fromCommand && !fromExile && !fromTop) {
+        return fail('Card must be in your hand, Command Zone, or a playable exile/library slot to cast.');
       }
 
       const instantSpeed =
-        isInstant(cardInst.card) || hasFlash(cardInst.card, getEffectiveKeywords(next, cardInst.instanceId));
+        isInstant(cardInst.card) ||
+        hasFlash(cardInst.card, getEffectiveKeywords(next, cardInst.instanceId)) ||
+        playerHasGlobalFlash(next, player.id, cardInst);
       if (!instantSpeed && (!isActive || !isMainPhase || next.stack.length > 0)) {
         return fail('Sorcery-speed spells can only be cast during your main phase with an empty stack.');
       }
@@ -2673,8 +3184,13 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       }
 
       const xValue = Math.max(0, action.xValue ?? 0);
-      const { cost, additionalGeneric } = computeEffectiveSpellCost(next, player, cardInst);
-      const tapPlan = computeAutoTapPlan(next, player.id, cost, additionalGeneric, xValue);
+      const { cost: rawCost, additionalGeneric } = computeEffectiveSpellCost(next, player, cardInst);
+      let costToPay = rawCost;
+      let tapPlan = computeAutoTapPlan(next, player.id, costToPay, additionalGeneric, xValue);
+      if (!tapPlan && exilePerm.anyMana) {
+        costToPay = { ...parseManaCost(''), generic: rawCost.cmc, xCount: rawCost.xCount, cmc: rawCost.cmc };
+        tapPlan = computeAutoTapPlan(next, player.id, costToPay, additionalGeneric, xValue);
+      }
       if (!tapPlan) {
         return fail(
           `Not enough mana to cast ${cardInst.card.name}${additionalGeneric > 0 ? ` (includes +${additionalGeneric} commander tax)` : ''}.`
@@ -2686,11 +3202,24 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
       // Auto-tap required mana sources & deduct exact mana cost
       executeAutoTap(next, player, tapPlan.taps, events);
-      const remainingPool = payManaCost(player.manaPool, cost, additionalGeneric, xValue);
+      const remainingPool = payManaCost(player.manaPool, costToPay, additionalGeneric, xValue);
       if (!remainingPool) {
         return fail('Mana payment failed unexpectedly.');
       }
       player.manaPool = remainingPool;
+
+      // Record Maralen once-per-turn free cast usage & clear exile play tags
+      if (fromExile) {
+        if (exilePerm.maralenId && next.cards[exilePerm.maralenId]) {
+          setInternalTag(next.cards[exilePerm.maralenId], 'maralen_free_cast_used', String(next.turnNumber));
+        }
+        clearExilePlayTags(cardInst);
+      }
+
+      // Casting an MDFC as a spell uses its front face
+      if (cardInst.activeFaceIndex === 1) {
+        cardInst.activeFaceIndex = 0;
+      }
 
       // Increment Commander tax (+2 generic per prior Command Zone cast)
       if (fromCommand && cardInst.isCommander) {
@@ -2714,7 +3243,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         targets,
         chosenModes: action.chosenModes,
         xValue:
-          cost.xCount > 0 || (action.xValue !== undefined && action.xValue > 0)
+          rawCost.xCount > 0 || (action.xValue !== undefined && action.xValue > 0)
             ? xValue
             : undefined,
         automationTier: compiled.tier,
@@ -2732,7 +3261,14 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       // Reset passed priority so everyone gets a chance to respond
       next.passedPriorityPlayerIds = [];
 
-      const msg = `${player.name} casts ${cardInst.card.name}${fromCommand ? ' from the Command Zone' : ''}.`;
+      const zoneSuffix = fromCommand
+        ? ' from the Command Zone'
+        : fromExile
+        ? ' from exile'
+        : fromTop
+        ? ' from top of library'
+        : '';
+      const msg = `${player.name} casts ${cardInst.card.name}${zoneSuffix}.`;
       events.push(msg);
       appendLog(next, 'cast', msg, {
         actorPlayerId: player.id,
@@ -2779,6 +3315,18 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         });
       }
 
+      // Fire `becomes_target` triggers for any explicit battlefield permanent targets
+      for (const ref of targets) {
+        if (ref.type === 'card' && next.cards[ref.instanceId]?.zone === 'battlefield') {
+          fireTriggers(
+            next,
+            'becomes_target',
+            { sourceInstanceId: ref.instanceId, actorPlayerId: player.id },
+            events
+          );
+        }
+      }
+
       // Trigger Storm (CR 702.40) and Cascade (CR 702.85) cast triggers!
       if (hasStorm(cardInst.card)) {
         createStormCopies(next, stackItem, events);
@@ -2787,11 +3335,49 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         resolveCascade(next, player.id, cardInst.card.cmc, { acceptCast: true, events });
       }
 
-      // Fire `cast_spell` triggers (e.g. Rhystic Study, Niv-Mizzet, Parun)
+      // CR 603.2: Fire stack self-cast triggers ("When you cast this spell...", e.g. Cityscape Leveler, Ulamog, Hydroid Krasis)
+      for (const selfEff of compiled.effects) {
+        if (selfEff.timing !== 'triggered' || selfEff.trigger !== 'cast_spell') continue;
+        const isSelfCast =
+          selfEff.id.includes('cast_self') ||
+          /^when(?:ever)?\s+you\s+cast\s+this\s+spell\b/i.test(selfEff.description ?? '');
+        if (!isSelfCast) continue;
+        if (/\b(?:cascade|storm)\b/i.test(selfEff.description ?? '')) continue;
+        if (next.stack.length > 40) break;
+        next.stack.push({
+          id: `stk_${next.actionSequence}_${next.stack.length + 1}_${cardInst.instanceId}_cast`,
+          kind: 'triggered_ability',
+          sourceInstanceId: cardInst.instanceId,
+          controllerId: player.id,
+          cardName: cardInst.card.name,
+          card: cardInst.card,
+          abilityText: selfEff.description,
+          targets: targets.map((t) => ({ ...t })),
+          xValue: stackItem.xValue,
+          automationTier: selfEff.tier,
+          compiledEffects: [selfEff],
+          createdAtTurn: next.turnNumber,
+        });
+        const castTrigMsg = `${cardInst.card.name}'s cast trigger goes on the stack.`;
+        events.push(castTrigMsg);
+        appendLog(next, 'ability', castTrigMsg, {
+          actorPlayerId: player.id,
+          cardName: cardInst.card.name,
+          instanceId: cardInst.instanceId,
+        });
+      }
+
+      // Fire `cast_spell` triggers (e.g. Rhystic Study, Niv-Mizzet, Parun, Prosper, Ivy)
       fireTriggers(
         next,
         'cast_spell',
-        { actorPlayerId: player.id, spellCard: cardInst },
+        {
+          actorPlayerId: player.id,
+          spellCard: cardInst,
+          spellTargets: targets,
+          castFromZone: originalZone,
+          xValue: stackItem.xValue,
+        },
         events
       );
 
@@ -2815,6 +3401,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         const cycRes = activateCycling(next, player.id, perm.instanceId);
         if (!cycRes.ok) return fail(cycRes.error ?? 'Failed to cycle card.');
         events.push(...cycRes.events);
+        fireTriggers(next, 'discard', { sourceInstanceId: perm.instanceId, actorPlayerId: player.id }, events);
         runStateBasedActions(next, events, (deadId, deadCtrl) =>
           fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
         );
@@ -2851,6 +3438,8 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           const pwRes = activateLoyaltyAbility(next, player.id, perm.instanceId, loyaltyIdx, undefined, {
             targets: action.targets,
             events,
+            onDied: (deadId, deadCtrl) =>
+              fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
           });
           if (!pwRes.ok) return fail(pwRes.error ?? 'Cannot activate loyalty ability.');
           events.push(...pwRes.events);
@@ -2968,13 +3557,24 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         const lifeRep = applyLifeChangeReplacements(next, player.id, -cost.life);
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
           player.life += lifeRep.finalDelta;
+          if (lifeRep.finalDelta < 0) {
+            fireTriggers(
+              next,
+              'lose_life',
+              { actorPlayerId: player.id, xValue: Math.abs(lifeRep.finalDelta) },
+              events
+            );
+          }
         }
       }
       if (cost?.discard && cost.discard > 0) {
         const hand = next.zones.hands[player.id] ?? [];
         for (let di = 0; di < cost.discard; di++) {
           const discId = hand[hand.length - 1];
-          if (discId) moveCardToZone(next, discId, 'graveyard', { events });
+          if (discId) {
+            moveCardToZone(next, discId, 'graveyard', { events });
+            fireTriggers(next, 'discard', { sourceInstanceId: discId, actorPlayerId: player.id }, events);
+          }
         }
       }
       if (cost?.sacrificeSelf) {
@@ -2983,6 +3583,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           onDied: (deadId, deadCtrl) =>
             fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
         });
+        fireTriggers(next, 'sacrifice', { sourceInstanceId: perm.instanceId, actorPlayerId: player.id }, events);
       }
 
       const stackItem: StackItem = {
@@ -3000,6 +3601,17 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       };
       next.stack.push(stackItem);
       next.passedPriorityPlayerIds = [];
+
+      for (const ref of actTargets) {
+        if (ref.type === 'card' && next.cards[ref.instanceId]?.zone === 'battlefield') {
+          fireTriggers(
+            next,
+            'becomes_target',
+            { sourceInstanceId: ref.instanceId, actorPlayerId: player.id },
+            events
+          );
+        }
+      }
 
       if (isEquip && actTargets.length === 0) {
         const legalEquipTargets = getLegalTargetsForKind(next, player.id, 'own_creature');
@@ -3039,7 +3651,29 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     case 'DECLARE_ATTACKERS': {
       recordUndoSnapshot(next, `${player.name} declares attackers`);
       next.actionSequence += 1;
+      // Temporarily tag declared batch counts so attack triggers (Exalted, Aurelia, Mangara) read exact count
+      // even if combat.ts populates state.combat after fireTriggers, then clear immediately after.
+      const defCounts = new Map<string, number>();
+      for (const a of action.attackers) {
+        defCounts.set(a.defendingPlayerId, (defCounts.get(a.defendingPlayerId) ?? 0) + 1);
+      }
+      for (const a of action.attackers) {
+        const c = next.cards[a.attackerId];
+        if (!c) continue;
+        setInternalTag(c, 'declared_attackers_batch', String(action.attackers.length));
+        for (const [defId, cnt] of defCounts) {
+          setInternalTag(c, `declared_atk_def_${defId}`, String(cnt));
+        }
+      }
       const res = executeDeclareAttackers(next, player.id, action.attackers, events);
+      for (const a of action.attackers) {
+        const c = next.cards[a.attackerId];
+        if (!c) continue;
+        removeInternalTag(c, 'declared_attackers_batch');
+        for (const defId of defCounts.keys()) {
+          removeInternalTag(c, `declared_atk_def_${defId}`);
+        }
+      }
       if (!res.ok) return fail(res.error ?? 'Invalid attacker declaration.');
       next.passedPriorityPlayerIds = [];
       next.priorityPlayerIndex = next.activePlayerIndex;

@@ -150,12 +150,58 @@ export function hasTeferisProtection(state: GameState, playerId: string): boolea
     ) {
       return true;
     }
-    if (hasTruthyNoteFlag(inst.notes, ['__teferis_protection', '__teferis_protection_active'])) {
+    if (
+      hasTruthyNoteFlag(inst.notes, [
+        '__teferis_protection',
+        '__teferis_protection_active',
+        '____teferis_protection',
+        'teferis_protection',
+      ])
+    ) {
       return true;
     }
   }
 
   return false;
+}
+
+/**
+ * Check whether `playerId` currently has Protection from Everything (CR 702.16e) —
+ * from either Teferi's Protection or The One Ring ("until your next turn, you have protection from everything").
+ * Note: Protection from everything prevents ALL damage (CR 702.16e) and targeting,
+ * while ONLY Teferi's Protection additionally prevents life loss/gain (life total can't change).
+ */
+export function hasProtectionFromEverything(
+  state: GameState,
+  playerId: string
+): { active: boolean; source: string | null } {
+  if (hasTeferisProtection(state, playerId)) {
+    return { active: true, source: "Teferi's Protection" };
+  }
+
+  const targetLower = playerId.toLowerCase();
+  for (const inst of Object.values(state.cards)) {
+    if (!inst.notes) continue;
+    const tokens = inst.notes
+      .split(/[|;,\s]+/)
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean);
+    for (const token of tokens) {
+      for (const prefix of [
+        '__protection_from_everything_until_next_turn:',
+        'protection_from_everything_until_next_turn:',
+      ]) {
+        if (token.startsWith(prefix)) {
+          const val = token.slice(prefix.length);
+          if (val === targetLower || (val === '1' && inst.controllerId.toLowerCase() === targetLower)) {
+            return { active: true, source: inst.card.name };
+          }
+        }
+      }
+    }
+  }
+
+  return { active: false, source: null };
 }
 
 /**
@@ -752,12 +798,15 @@ export function applyDamageReplacements(
 
   // 1. Prevention effects (CR 615) — skipped only if damage can't be prevented
   if (!unpreventable) {
-    if (target.kind === 'player' && hasTeferisProtection(state, target.id)) {
-      return {
-        finalAmount: 0,
-        prevented: true,
-        appliedSources: ["Teferi's Protection"],
-      };
+    if (target.kind === 'player') {
+      const prot = hasProtectionFromEverything(state, target.id);
+      if (prot.active) {
+        return {
+          finalAmount: 0,
+          prevented: true,
+          appliedSources: [prot.source ?? 'Protection from everything'],
+        };
+      }
     }
 
     if (isCombat) {

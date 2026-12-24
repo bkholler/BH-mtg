@@ -7,6 +7,7 @@ import type {
 } from '@/types';
 import { isPlaneswalker } from './cardUtils';
 import { compileCard } from './compiler';
+import { applyCounterReplacements } from './replacements';
 import {
   appendLog,
   getInternalTagValue,
@@ -381,7 +382,11 @@ export function activateLoyaltyAbility(
   instanceId: string,
   abilityIndex: number,
   xValue?: number,
-  options?: { targets?: TargetRef[]; events?: string[] }
+  options?: {
+    targets?: TargetRef[];
+    events?: string[];
+    onDied?: (instanceId: string, controllerId: string) => void;
+  }
 ): LoyaltyActivationResult {
   const events: string[] = options?.events ?? [];
   const validation = validateLoyaltyActivation(state, playerId, instanceId, abilityIndex, xValue);
@@ -394,8 +399,15 @@ export function activateLoyaltyAbility(
   const loyaltyDelta = validation.loyaltyDelta;
   const currentLoyalty = getCurrentLoyalty(inst);
 
-  // Pay loyalty cost directly — NEVER modified by Doubling Season (CR 606.4 / 122.6).
-  const newLoyalty = currentLoyalty + loyaltyDelta;
+  // CR 606.4 / 122.6: Paying +N loyalty is a cost (Doubling Season ignores 'cost',
+  // while Vorinclex, Monstrous Raider replaces ALL counters placed by a player including costs!).
+  const effectiveDelta =
+    loyaltyDelta > 0
+      ? applyCounterReplacements(state, instanceId, 'loyalty', loyaltyDelta, 'cost', {
+          actingPlayerId: playerId,
+        }).finalAmount
+      : loyaltyDelta;
+  const newLoyalty = currentLoyalty + effectiveDelta;
   if (newLoyalty > 0) {
     inst.counters['loyalty'] = newLoyalty;
   } else {
@@ -454,7 +466,7 @@ export function activateLoyaltyAbility(
 
   // CR 704.3 & 704.5i: If paying a -N/-X cost brought loyalty to 0, SBA immediately moves
   // the Planeswalker to its owner's graveyard while the ability remains on the stack (CR 113.7a).
-  checkPlaneswalkerSBA(state, events);
+  checkPlaneswalkerSBA(state, events, options?.onDied);
 
   return {
     ok: true,
@@ -470,7 +482,11 @@ export function activateLoyaltyAbility(
  * (or Command Zone if it is a Commander). Indestructible does NOT prevent this SBA.
  * Returns the list of Planeswalker instanceIds removed from the battlefield.
  */
-export function checkPlaneswalkerSBA(state: GameState, events?: string[]): string[] {
+export function checkPlaneswalkerSBA(
+  state: GameState,
+  events?: string[],
+  onDied?: (instanceId: string, controllerId: string) => void
+): string[] {
   const removedIds: string[] = [];
   const bfSnapshot = [...state.zones.battlefield];
 
@@ -488,7 +504,7 @@ export function checkPlaneswalkerSBA(state: GameState, events?: string[]): strin
         cardName: inst.card.name,
         instanceId: id,
       });
-      moveCardToZone(state, id, 'graveyard', { events });
+      moveCardToZone(state, id, 'graveyard', { events, onDied });
       removedIds.push(id);
     }
   }
@@ -504,7 +520,8 @@ export function damagePlaneswalker(
   state: GameState,
   instanceId: string,
   amount: number,
-  events?: string[]
+  events?: string[],
+  onDied?: (instanceId: string, controllerId: string) => void
 ): DamagePlaneswalkerResult {
   const outEvents = events ?? [];
   const inst = state.cards[instanceId];
@@ -549,7 +566,7 @@ export function damagePlaneswalker(
     instanceId,
   });
 
-  const sbaRemoved = checkPlaneswalkerSBA(state, outEvents);
+  const sbaRemoved = checkPlaneswalkerSBA(state, outEvents, onDied);
 
   return {
     damaged: true,
