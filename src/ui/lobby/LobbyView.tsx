@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   Bot,
   Check,
   CheckCircle2,
@@ -14,17 +15,26 @@ import {
   Trash2,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import type { Deck, GameRoom, GameSettings, UserProfile } from '@/types';
 import { DEFAULT_GAME_SETTINGS } from '@/engine';
 import { roomService } from '@/services';
 import { ColorIdentityPips } from '@/ui/shared/ManaPips';
 
+export interface LobbyRoomNotice {
+  id: string;
+  tone: 'warning' | 'info';
+  message: string;
+}
+
 export interface LobbyViewProps {
   user: UserProfile;
   decks: Deck[];
   sharedDecks?: Deck[];
   activeRoom: GameRoom | null;
+  roomNotice?: LobbyRoomNotice | null;
+  onDismissRoomNotice?: () => void;
   onRoomEntered: (room: GameRoom) => void;
   onLeaveRoom: () => Promise<void>;
   onStartRoomGame: (room: GameRoom) => Promise<void>;
@@ -37,6 +47,8 @@ export function LobbyView({
   decks,
   sharedDecks = [],
   activeRoom,
+  roomNotice,
+  onDismissRoomNotice,
   onRoomEntered,
   onLeaveRoom,
   onStartRoomGame,
@@ -66,6 +78,47 @@ export function LobbyView({
   const [botDeckId, setBotDeckId] = useState<string>(
     allAvailableDecks[1]?.id ?? allAvailableDecks[0]?.id ?? ''
   );
+  const [waitingRoomNotices, setWaitingRoomNotices] = useState<LobbyRoomNotice[]>([]);
+  const prevLobbyRoomRef = useRef<{ roomId: string; seats: GameRoom['seats'] } | null>(null);
+  const waitingNoticeCounterRef = useRef(0);
+
+  useEffect(() => {
+    if (!activeRoom || activeRoom.status !== 'lobby') {
+      prevLobbyRoomRef.current = null;
+      setWaitingRoomNotices([]);
+      return;
+    }
+
+    const prev = prevLobbyRoomRef.current;
+    if (!prev || prev.roomId !== activeRoom.id) {
+      prevLobbyRoomRef.current = { roomId: activeRoom.id, seats: activeRoom.seats };
+      setWaitingRoomNotices([]);
+      return;
+    }
+
+    const incoming: LobbyRoomNotice[] = [];
+    for (const prevSeat of prev.seats) {
+      if (prevSeat.isBot) continue;
+      if (prevSeat.uid === user.uid || prevSeat.playerId === user.uid) continue;
+
+      const nextSeat = activeRoom.seats.find(
+        (s) => s.playerId === prevSeat.playerId || (prevSeat.uid && s.uid === prevSeat.uid)
+      );
+      if (!nextSeat || (prevSeat.connected && !nextSeat.connected)) {
+        waitingNoticeCounterRef.current += 1;
+        incoming.push({
+          id: `lobby-left-${activeRoom.id}-${prevSeat.playerId}-${waitingNoticeCounterRef.current}`,
+          tone: 'warning',
+          message: `${prevSeat.displayName} left the waiting room.`,
+        });
+      }
+    }
+
+    prevLobbyRoomRef.current = { roomId: activeRoom.id, seats: activeRoom.seats };
+    if (incoming.length > 0) {
+      setWaitingRoomNotices((curr) => [...curr, ...incoming].slice(-3));
+    }
+  }, [activeRoom, user.uid]);
 
   useEffect(() => {
     if (!quickDeckId && allAvailableDecks.length > 0) {
@@ -265,6 +318,70 @@ export function LobbyView({
 
     return (
       <div className="max-w-5xl mx-auto space-y-5">
+        {roomNotice && (
+          <div
+            data-testid="room-closure-notice"
+            role="alert"
+            className="p-3 border text-xs flex items-center justify-between gap-3"
+            style={{
+              backgroundColor: 'rgba(251, 191, 36, 0.14)',
+              borderColor: 'var(--status-warning)',
+              color: 'var(--status-warning)',
+              borderRadius: 'var(--radius-md)',
+            }}
+          >
+            <span className="inline-flex items-center gap-2 font-semibold">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              {roomNotice.message}
+            </span>
+            {onDismissRoomNotice && (
+              <button
+                type="button"
+                onClick={onDismissRoomNotice}
+                aria-label="Dismiss room notice"
+                className="p-0.5 rounded hover:bg-white/10 cursor-pointer shrink-0"
+                style={{ color: 'inherit' }}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {waitingRoomNotices.length > 0 && (
+          <div data-testid="waiting-room-leave-notices" className="space-y-2" aria-live="polite">
+            {waitingRoomNotices.map((notice) => (
+              <div
+                key={notice.id}
+                role="status"
+                className="p-3 border text-xs flex items-center justify-between gap-3"
+                style={{
+                  backgroundColor: 'rgba(251, 191, 36, 0.12)',
+                  borderColor: 'rgba(251, 191, 36, 0.5)',
+                  color: 'var(--status-warning)',
+                  borderRadius: 'var(--radius-md)',
+                }}
+              >
+                <span className="inline-flex items-center gap-2 font-semibold">
+                  <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  {notice.message}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setWaitingRoomNotices((curr) => curr.filter((n) => n.id !== notice.id))
+                  }
+                  aria-label="Dismiss player left notice"
+                  className="p-0.5 rounded hover:bg-white/10 cursor-pointer shrink-0"
+                  style={{ color: 'inherit' }}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         {lobbyError && (
           <div
             role="alert"
@@ -645,6 +762,36 @@ export function LobbyView({
   // MAIN LOBBY HOME
   return (
     <div className="space-y-6">
+      {roomNotice && (
+        <div
+          data-testid="room-closure-notice"
+          role="alert"
+          className="p-3.5 border text-xs flex items-center justify-between gap-3"
+          style={{
+            backgroundColor: 'rgba(251, 191, 36, 0.14)',
+            borderColor: 'var(--status-warning)',
+            color: 'var(--status-warning)',
+            borderRadius: 'var(--radius-md)',
+          }}
+        >
+          <span className="inline-flex items-center gap-2 font-semibold">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            {roomNotice.message}
+          </span>
+          {onDismissRoomNotice && (
+            <button
+              type="button"
+              onClick={onDismissRoomNotice}
+              aria-label="Dismiss room notice"
+              className="p-0.5 rounded hover:bg-white/10 cursor-pointer shrink-0"
+              style={{ color: 'inherit' }}
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
       {lobbyError && (
         <div
           role="alert"

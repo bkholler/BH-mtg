@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlaskConical, RotateCcw, Trophy, Users, Zap } from 'lucide-react';
+import { Flag, FlaskConical, LogOut, RotateCcw, Trophy, UserCheck, Users, WifiOff, X, Zap } from 'lucide-react';
 import { getLegalActions } from '@/engine';
 import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
 import type {
@@ -7,6 +7,7 @@ import type {
   GameAction,
   GameRoom,
   GameState,
+  RoomSeat,
   StackItem,
   TargetRef,
 } from '@/types';
@@ -32,6 +33,14 @@ import { TopControlBar } from './TopControlBar';
 import { VictoryOverlay } from './VictoryOverlay';
 import { YourBattlefield, type PendingCastDraft } from './YourBattlefield';
 import { ZoneViewerModal } from './ZoneViewerModal';
+
+interface TablePresenceNotice {
+  id: string;
+  tone: 'warning' | 'danger' | 'info';
+  kind: 'left' | 'host_left' | 'conceded' | 'rejoined';
+  message: string;
+  detail?: string;
+}
 
 export interface GameTableViewProps {
   room: GameRoom;
@@ -112,6 +121,119 @@ export function GameTableView({
   const [pendingCast, setPendingCast] = useState<PendingCastDraft | null>(null);
   const [clickNotice, setClickNotice] = useState<string | null>(null);
   const [activeDrag, setActiveDrag] = useState<CardDragPayload | null>(null);
+
+  // Prominent dismissible notifications when a player quits/leaves, host disconnects, rejoins, or concedes
+  const [presenceNotices, setPresenceNotices] = useState<TablePresenceNotice[]>([]);
+  const prevRoomSeatsRef = useRef<{ roomId: string; seats: RoomSeat[] } | null>(null);
+  const prevPlayersRef = useRef<{
+    gameId: string;
+    players: Array<{ id: string; name: string; eliminated: boolean; eliminatedReason?: string }>;
+  } | null>(null);
+  const noticeCounterRef = useRef(0);
+
+  const disconnectedPlayerIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const seat of room.seats) {
+      if (!seat.isBot && seat.connected === false) {
+        ids.add(seat.playerId);
+      }
+    }
+    return ids;
+  }, [room.seats]);
+
+  useEffect(() => {
+    const prev = prevRoomSeatsRef.current;
+    if (!prev || prev.roomId !== room.id) {
+      prevRoomSeatsRef.current = { roomId: room.id, seats: room.seats };
+      setPresenceNotices([]);
+      return;
+    }
+
+    const incoming: TablePresenceNotice[] = [];
+    for (const prevSeat of prev.seats) {
+      if (prevSeat.isBot) continue;
+      if (prevSeat.playerId === myPlayerId) continue;
+
+      const nextSeat = room.seats.find(
+        (s) => s.playerId === prevSeat.playerId || (prevSeat.uid && s.uid === prevSeat.uid),
+      );
+      if (prevSeat.connected && (!nextSeat || !nextSeat.connected)) {
+        const isRoomHost =
+          Boolean(prevSeat.uid && prevSeat.uid === room.hostUid) ||
+          prevSeat.playerId === room.hostUid;
+        noticeCounterRef.current += 1;
+        incoming.push(
+          isRoomHost
+            ? {
+                id: `presence-${room.id}-${prevSeat.playerId}-${noticeCounterRef.current}`,
+                tone: 'danger',
+                kind: 'host_left',
+                message: `Host ${prevSeat.displayName} left the game.`,
+                detail: 'Rules sync is paused until the host reconnects.',
+              }
+            : {
+                id: `presence-${room.id}-${prevSeat.playerId}-${noticeCounterRef.current}`,
+                tone: 'warning',
+                kind: 'left',
+                message: `${prevSeat.displayName} left the game.`,
+              },
+        );
+      } else if (!prevSeat.connected && nextSeat && nextSeat.connected) {
+        noticeCounterRef.current += 1;
+        incoming.push({
+          id: `presence-${room.id}-${nextSeat.playerId}-${noticeCounterRef.current}`,
+          tone: 'info',
+          kind: 'rejoined',
+          message: `${nextSeat.displayName} rejoined the game.`,
+        });
+      }
+    }
+
+    prevRoomSeatsRef.current = { roomId: room.id, seats: room.seats };
+    if (incoming.length > 0) {
+      setPresenceNotices((curr) => [...curr, ...incoming].slice(-3));
+    }
+  }, [room.id, room.hostUid, room.seats, myPlayerId]);
+
+  useEffect(() => {
+    const prev = prevPlayersRef.current;
+    const snapshot = gameState.players.map((p) => ({
+      id: p.id,
+      name: p.name,
+      eliminated: p.eliminated,
+      eliminatedReason: p.eliminatedReason,
+    }));
+
+    if (!prev || prev.gameId !== gameState.gameId) {
+      prevPlayersRef.current = { gameId: gameState.gameId, players: snapshot };
+      return;
+    }
+
+    const incoming: TablePresenceNotice[] = [];
+    for (const nextPlayer of snapshot) {
+      if (nextPlayer.id === myPlayerId) continue;
+      const prevPlayer = prev.players.find((p) => p.id === nextPlayer.id);
+      if (
+        prevPlayer &&
+        !prevPlayer.eliminated &&
+        nextPlayer.eliminated &&
+        nextPlayer.eliminatedReason === 'concede'
+      ) {
+        noticeCounterRef.current += 1;
+        incoming.push({
+          id: `concede-${gameState.gameId}-${nextPlayer.id}-${noticeCounterRef.current}`,
+          tone: 'warning',
+          kind: 'conceded',
+          message: `${nextPlayer.name} conceded the game.`,
+        });
+      }
+    }
+
+    prevPlayersRef.current = { gameId: gameState.gameId, players: snapshot };
+    if (incoming.length > 0) {
+      setPresenceNotices((curr) => [...curr, ...incoming].slice(-3));
+    }
+  }, [gameState.gameId, gameState.players, myPlayerId]);
 
   useEffect(() => {
     if (!clickNotice) return;
@@ -632,6 +754,7 @@ export function GameTableView({
       data-table-layout={prefs.layout}
       data-card-style-pref={prefs.cardStyle}
       data-playmat-tint-pref={prefs.playmatTint}
+      data-auto-skip-upkeep-draw={prefs.autoSkipEmptyUpkeepDraw ? 'on' : 'off'}
     >
       {/* 1. Top Phase, Turn, Priority & Display Control Bar */}
       <TopControlBar
@@ -649,6 +772,79 @@ export function GameTableView({
         onDispatchAction={onDispatchAction}
         onExitGame={onExitGame}
       />
+
+      {/* 1.25 Prominent Dismissible Player Quit / Disconnect / Concede Notifications */}
+      {presenceNotices.length > 0 && (
+        <div
+          data-testid="player-presence-notices"
+          aria-live="polite"
+          className="flex flex-col gap-1 px-3 py-1.5 border-b shrink-0 z-30"
+          style={{
+            backgroundColor: 'var(--bg-surface)',
+            borderColor: 'var(--border-subtle)',
+          }}
+        >
+          {presenceNotices.map((notice) => {
+            const isDanger = notice.tone === 'danger';
+            const isInfo = notice.tone === 'info';
+            return (
+              <div
+                key={notice.id}
+                role={isDanger ? 'alert' : 'status'}
+                className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border px-3 py-1.5 text-xs"
+                style={
+                  isDanger
+                    ? {
+                        backgroundColor: 'rgba(248, 113, 113, 0.14)',
+                        borderColor: 'rgba(248, 113, 113, 0.45)',
+                        color: 'var(--status-damage)',
+                      }
+                    : isInfo
+                      ? {
+                          backgroundColor: 'rgba(52, 211, 153, 0.12)',
+                          borderColor: 'rgba(52, 211, 153, 0.4)',
+                          color: 'var(--status-buff)',
+                        }
+                      : {
+                          backgroundColor: 'rgba(251, 191, 36, 0.14)',
+                          borderColor: 'rgba(251, 191, 36, 0.45)',
+                          color: 'var(--status-warning)',
+                        }
+                }
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {notice.kind === 'host_left' ? (
+                    <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                  ) : notice.kind === 'conceded' ? (
+                    <Flag className="w-3.5 h-3.5 shrink-0" />
+                  ) : notice.kind === 'rejoined' ? (
+                    <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <LogOut className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="font-semibold truncate">{notice.message}</span>
+                  {notice.detail && (
+                    <span className="text-[11px] opacity-85 truncate hidden sm:inline">
+                      {notice.detail}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPresenceNotices((curr) => curr.filter((n) => n.id !== notice.id))
+                  }
+                  aria-label="Dismiss notification"
+                  className="p-0.5 rounded hover:bg-white/10 cursor-pointer shrink-0"
+                  style={{ color: 'inherit' }}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* 1.5 Sandbox Seat Switcher & Quick Controls Strip (Test Lab mode only) */}
       {sandboxMode && (
@@ -852,6 +1048,7 @@ export function GameTableView({
             <OpponentsStrip
               gameState={gameState}
               myPlayerId={myPlayerId}
+              disconnectedPlayerIds={disconnectedPlayerIds}
               cardStyle={prefs.cardStyle}
               playmatTint={prefs.playmatTint}
               tableTheme={prefs.tableTheme}
@@ -890,6 +1087,7 @@ export function GameTableView({
                 <QuadTableLayout
                   gameState={gameState}
                   myPlayerId={myPlayerId}
+                  disconnectedPlayerIds={disconnectedPlayerIds}
                   cardStyle={prefs.cardStyle}
                   playmatTint={prefs.playmatTint}
                   tableTheme={prefs.tableTheme}

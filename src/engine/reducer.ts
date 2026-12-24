@@ -26,6 +26,7 @@ import {
   hasActiveLayerEffects,
   hasFlash,
   hasKeyword,
+  isActiveCreature,
   isArtifact,
   isCreature,
   isEnchantment,
@@ -67,6 +68,7 @@ import {
   clearExpiredGoadsForPlayer,
   createStormCopies,
   exileIfFlashback,
+  getMonarch,
   getSelectedModeClauses,
   handleMonarchEndStepDraw,
   handleMonarchPlayerLeftGame,
@@ -1276,9 +1278,212 @@ function advanceToNextStep(state: GameState, events: string[]): void {
   }
 }
 
+function hasFloatingMana(player: PlayerState): boolean {
+  return (
+    player.manaPool.W > 0 ||
+    player.manaPool.U > 0 ||
+    player.manaPool.B > 0 ||
+    player.manaPool.R > 0 ||
+    player.manaPool.G > 0 ||
+    player.manaPool.C > 0
+  );
+}
+
+function hasCyclableCardInHand(state: GameState, playerId: string): boolean {
+  const handIds = state.zones.hands[playerId] ?? [];
+  return handIds.some((id) => canActivateCycling(state, playerId, id));
+}
+
+function hasOwnActiveCreature(state: GameState, playerId: string): boolean {
+  return state.zones.battlefield.some((id) => {
+    const inst = state.cards[id];
+    return Boolean(
+      inst &&
+        inst.controllerId === playerId &&
+        !isPhasedOut(inst) &&
+        isActiveCreature(inst, state.turnNumber)
+    );
+  });
+}
+
+function getEffectiveOracleTextForTriggerCheck(inst: CardInstance): string {
+  if (
+    inst.activeFaceIndex !== undefined &&
+    inst.card.cardFaces?.[inst.activeFaceIndex]?.oracleText !== undefined
+  ) {
+    return inst.card.cardFaces[inst.activeFaceIndex].oracleText ?? '';
+  }
+  return inst.card.oracleText ?? '';
+}
+
+function hasStepTriggerForPlayer(
+  state: GameState,
+  playerId: string,
+  step: Step,
+  isActive: boolean
+): boolean {
+  if (step === 'end_step' && isActive && getMonarch(state) === playerId) {
+    return true;
+  }
+
+  let pattern: RegExp | null = null;
+  if (step === 'upkeep') {
+    pattern = isActive
+      ? /at the beginning of (?:your|each(?: player's)?) upkeep/i
+      : /at the beginning of (?:each(?: (?:other )?player's| opponent's)?|an opponent's) upkeep/i;
+  } else if (step === 'draw') {
+    pattern = isActive
+      ? /at the beginning of (?:your|each(?: player's)?) draw step/i
+      : /at the beginning of (?:each(?: (?:other )?player's| opponent's)?|an opponent's) draw step/i;
+  } else if (step === 'beginning_of_combat') {
+    pattern = isActive
+      ? /at the beginning of combat(?:\s+on\s+(?:your|each(?:\s+player's)?)\s+turn|,)/i
+      : /at the beginning of combat on (?:each(?: (?:other )?player's| opponent's)?|an opponent's) turn/i;
+  } else if (step === 'end_step') {
+    pattern = isActive
+      ? /at the beginning of (?:your|each|the(?: next)?) end step/i
+      : /at the beginning of (?:each(?: (?:other )?player's| opponent's)?|an opponent's) end step/i;
+  }
+
+  if (!pattern) return false;
+
+  const boardHasLayers = hasActiveLayerEffects(state);
+  for (const id of state.zones.battlefield) {
+    const inst = state.cards[id];
+    if (!inst || inst.controllerId !== playerId || isPhasedOut(inst)) continue;
+    if (boardHasLayers && evaluateCardCharacteristics(state, id)?.abilitiesRemoved) continue;
+    const text = getEffectiveOracleTextForTriggerCheck(inst);
+    if (text && pattern.test(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasImmediatePriorityResponse(
+  state: GameState,
+  player: PlayerState,
+  legal: ReturnType<typeof getLegalActions>
+): boolean {
+  return (
+    legal.castableSpellIds.length > 0 ||
+    legal.activatablePermanentIds.length > 0 ||
+    hasFloatingMana(player) ||
+    hasCyclableCardInHand(state, player.id)
+  );
+}
+
+/**
+ * Determine whether an empty Upkeep or Draw step can be safely auto-skipped for `playerId`
+ * (when the user has the "Auto-Skip Empty Upkeep & Draw" table preference enabled).
+ * Never skips Main, Combat, End Step, stack items, triggers, floating mana, or legal responses.
+ */
+export function shouldAutoSkipEmptyBeginningStep(state: GameState, playerId: string): boolean {
+  if (state.status !== 'playing' || state.pendingChoice !== null) return false;
+  if (state.step !== 'upkeep' && state.step !== 'draw') return false;
+  if (state.stack.length > 0) return false;
+
+  const player = state.players.find((p) => p.id === playerId);
+  if (!player || player.isBot || player.eliminated || player.holdFullControl) return false;
+
+  const priorityPlayer = state.players[state.priorityPlayerIndex];
+  if (priorityPlayer?.id !== playerId) return false;
+
+  const activePlayer = state.players[state.activePlayerIndex];
+  const isActive = activePlayer?.id === playerId;
+  const legal = getLegalActions(state, playerId);
+  if (!legal.hasPriority || !legal.canPassPriority) return false;
+  if (hasImmediatePriorityResponse(state, player, legal)) return false;
+  if (hasStepTriggerForPlayer(state, playerId, state.step, isActive)) return false;
+
+  return true;
+}
+
+/**
+ * Determine whether `playerId` (with `autoPass === true` and `holdFullControl === false`)
+ * should automatically pass priority in the current step.
+ *
+ * Guarantees Auto mode ALWAYS stops on meaningful phases:
+ * - Active player's Main 1 (`precombat_main`) and Main 2 (`postcombat_main`)
+ * - Active player's Combat (`declare_attackers`) when controlling creatures or eligible attackers
+ * - Active player's `end_step` when holding playable instants/abilities, cycling, floating mana, or end-step triggers
+ * - Defending player's `declare_blockers` when eligible blockers haven't been declared
+ * - Any step with playable instants, activatable abilities, cycling, floating mana, matching triggers, or manual stack items
+ */
+export function shouldAutoPassPriority(
+  state: GameState,
+  playerId: string,
+  options?: { skipEmptyUpkeepDraw?: boolean }
+): boolean {
+  if (state.status !== 'playing' || state.pendingChoice !== null) return false;
+
+  const player = state.players.find((p) => p.id === playerId);
+  if (!player || player.eliminated || !player.autoPass || player.holdFullControl) return false;
+
+  const priorityPlayer = state.players[state.priorityPlayerIndex];
+  if (priorityPlayer?.id !== playerId) return false;
+
+  const activePlayer = state.players[state.activePlayerIndex];
+  const isActive = activePlayer?.id === playerId;
+  const legal = getLegalActions(state, playerId);
+  if (!legal.hasPriority || !legal.canPassPriority) return false;
+
+  // Global hard stops: never blow past playable spells, abilities, cycling, floating mana,
+  // manual stack items, own triggers on stack, or step-matching triggers on the battlefield.
+  if (hasImmediatePriorityResponse(state, player, legal)) return false;
+  if (state.stack.some((item) => item.requiresManualResolution || item.automationTier === 'manual')) {
+    return false;
+  }
+  if (state.stack.some((item) => item.kind === 'triggered_ability' && item.controllerId === playerId)) {
+    return false;
+  }
+  if (hasStepTriggerForPlayer(state, playerId, state.step, isActive)) return false;
+
+  if (isActive) {
+    // Always stop on Main 1 and Main 2 on your own turn
+    if (state.step === 'precombat_main' || state.step === 'postcombat_main') {
+      return false;
+    }
+
+    // Never auto-pass on your own turn while anything is on the stack
+    if (state.stack.length > 0) {
+      return false;
+    }
+
+    // Respect optional "Auto-Skip Empty Upkeep & Draw" preference when explicitly disabled
+    if (
+      (state.step === 'upkeep' || state.step === 'draw') &&
+      options?.skipEmptyUpkeepDraw === false
+    ) {
+      return false;
+    }
+
+    // Stop on Declare Attackers whenever active player controls creatures or eligible attackers
+    if (state.step === 'declare_attackers' && state.combat.attackers.length === 0) {
+      if (legal.canAttackIds.length > 0 || hasOwnActiveCreature(state, playerId)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  // Opponent's turn: never auto-pass defending player during declare_blockers with undeclared eligible blockers
+  if (
+    state.step === 'declare_blockers' &&
+    state.combat.attackers.some((a) => a.defendingPlayerId === playerId) &&
+    getEligibleBlockers(state, playerId).length > 0 &&
+    !hasDefenderDeclaredBlockers(state, playerId)
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 /**
  * Pass priority for `playerId`, automatically skipping any subsequent players with
- * `autoPass === true` and `holdFullControl === false` who have no instant-speed responses.
+ * `autoPass === true` and `holdFullControl === false` when `shouldAutoPassPriority` allows it.
  */
 function processPassPriority(
   state: GameState,
@@ -1326,25 +1531,11 @@ function processPassPriority(
     if (!nextPlayer || nextPlayer.eliminated) continue;
     if (state.passedPriorityPlayerIds.includes(nextPlayer.id)) continue;
 
-    // Check auto-pass optimization
-    if (nextPlayer.autoPass && !nextPlayer.holdFullControl) {
-      // Never auto-pass defending player during declare_blockers if they have eligible blockers
-      if (
-        state.step === 'declare_blockers' &&
-        getEligibleBlockers(state, nextPlayer.id).length > 0 &&
-        !hasDefenderDeclaredBlockers(state, nextPlayer.id)
-      ) {
-        break;
-      }
-
-      // Check if nextPlayer has any legal instant-speed cast or non-mana activation
-      const legal = getLegalActions(state, nextPlayer.id);
-      const hasResponse =
-        legal.castableSpellIds.length > 0 || legal.activatablePermanentIds.length > 0;
-      if (!hasResponse) {
-        state.passedPriorityPlayerIds.push(nextPlayer.id);
-        continue;
-      }
+    // Check unified auto-pass rules (stops on Main 1/2, Combat with creatures/attackers/blockers,
+    // End Step triggers/instants, floating mana, cycling, and manual stack items).
+    if (shouldAutoPassPriority(state, nextPlayer.id)) {
+      state.passedPriorityPlayerIds.push(nextPlayer.id);
+      continue;
     }
 
     break;
@@ -1422,6 +1613,22 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     next.actionSequence += 1;
     const msg = `${sender?.name ?? action.playerId}: ${cleaned}`;
     appendLog(next, 'chat', msg, { actorPlayerId: action.playerId });
+    return { state: next, ok: true, events: [msg] };
+  }
+
+  if (action.type === 'SYSTEM_PLAYER_PRESENCE') {
+    const target = next.players.find((p) => p.id === action.targetPlayerId);
+    const displayName = (action.playerName ?? target?.name ?? action.targetPlayerId)
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim()
+      .slice(0, 60);
+    if (!displayName) return fail('Player name cannot be empty.');
+    next.actionSequence += 1;
+    const msg =
+      action.status === 'left'
+        ? `${displayName} left the game.`
+        : `${displayName} rejoined the game.`;
+    appendLog(next, 'system', msg, { actorPlayerId: action.targetPlayerId });
     return { state: next, ok: true, events: [msg] };
   }
 

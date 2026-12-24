@@ -10,6 +10,8 @@ export {
   createSandboxGame,
   applyAction,
   getLegalActions,
+  shouldAutoPassPriority,
+  shouldAutoSkipEmptyBeginningStep,
   buildMatchRecordFromGame,
   type CreateSandboxGameOptions,
   type CreateSandboxPlayerInput,

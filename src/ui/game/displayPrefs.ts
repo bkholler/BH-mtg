@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { localStore } from '@/services/localStore';
 
 export type CardDisplayStyle = 'full' | 'arena';
 export type TableLayoutMode = 'focus' | 'quad';
@@ -16,6 +17,8 @@ export interface TableDisplayPrefs {
   playmatTint: PlaymatTintMode;
   tableTheme: TableTheme;
   animations: boolean;
+  /** Skip empty Upkeep & Draw steps automatically when stack is empty and you have no responses/triggers. */
+  autoSkipEmptyUpkeepDraw: boolean;
 }
 
 export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
@@ -25,6 +28,7 @@ export const DEFAULT_DISPLAY_PREFS: TableDisplayPrefs = {
   playmatTint: 'subtle',
   tableTheme: 'obsidian',
   animations: true,
+  autoSkipEmptyUpkeepDraw: true,
 };
 
 /** Derives which of the 3 named HUD presets is currently active (or null for flat 2D focus). */
@@ -51,10 +55,7 @@ const PREFS_SYNC_EVENT = 'bh-mtg:display-prefs-changed';
 
 function readStoredPrefs(): TableDisplayPrefs {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) {
-      return DEFAULT_DISPLAY_PREFS;
-    }
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = localStore.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_DISPLAY_PREFS;
     const parsed = JSON.parse(raw) as Partial<TableDisplayPrefs>;
     return {
@@ -64,6 +65,10 @@ function readStoredPrefs(): TableDisplayPrefs {
       playmatTint: parsed.playmatTint === 'matte' ? 'matte' : 'subtle',
       tableTheme: parsed.tableTheme === 'rustic' ? 'rustic' : 'obsidian',
       animations: typeof parsed.animations === 'boolean' ? parsed.animations : true,
+      autoSkipEmptyUpkeepDraw:
+        typeof parsed.autoSkipEmptyUpkeepDraw === 'boolean'
+          ? parsed.autoSkipEmptyUpkeepDraw
+          : true,
     };
   } catch {
     return DEFAULT_DISPLAY_PREFS;
@@ -72,9 +77,7 @@ function readStoredPrefs(): TableDisplayPrefs {
 
 function writeStoredPrefs(prefs: TableDisplayPrefs): void {
   try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
-    }
+    localStore.setItem(STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // Ignore storage quota or private browsing errors gracefully
   }
@@ -88,6 +91,8 @@ export function useTableDisplayPrefs(): {
   resetPrefs: () => void;
 } {
   const [prefs, setPrefs] = useState<TableDisplayPrefs>(() => readStoredPrefs());
+  const prefsRef = useRef<TableDisplayPrefs>(prefs);
+  prefsRef.current = prefs;
 
   useEffect(() => {
     writeStoredPrefs(prefs);
@@ -98,6 +103,7 @@ export function useTableDisplayPrefs(): {
     const handleSync = (e: Event) => {
       const detail = (e as CustomEvent<TableDisplayPrefs>).detail;
       if (detail) {
+        prefsRef.current = detail;
         setPrefs(detail);
       }
     };
@@ -113,24 +119,23 @@ export function useTableDisplayPrefs(): {
   };
 
   const updatePrefs = useCallback((patch: Partial<TableDisplayPrefs>) => {
-    setPrefs((prev) => {
-      const next = { ...prev, ...patch };
-      broadcast(next);
-      return next;
-    });
+    const next = { ...prefsRef.current, ...patch };
+    prefsRef.current = next;
+    setPrefs(next);
+    broadcast(next);
   }, []);
 
   const applyPreset = useCallback((preset: TableViewPreset) => {
-    setPrefs((prev) => {
-      const next = { ...prev, ...getPresetPatch(preset) };
-      broadcast(next);
-      return next;
-    });
+    const next = { ...prefsRef.current, ...getPresetPatch(preset) };
+    prefsRef.current = next;
+    setPrefs(next);
+    broadcast(next);
   }, []);
 
   const resetPrefs = useCallback(() => {
-    broadcast(DEFAULT_DISPLAY_PREFS);
+    prefsRef.current = DEFAULT_DISPLAY_PREFS;
     setPrefs(DEFAULT_DISPLAY_PREFS);
+    broadcast(DEFAULT_DISPLAY_PREFS);
   }, []);
 
   return { prefs, updatePrefs, applyPreset, resetPrefs };
