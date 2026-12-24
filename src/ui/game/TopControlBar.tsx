@@ -3,6 +3,7 @@ import {
   Bot,
   ChevronRight,
   Flag,
+  HelpCircle,
   LogOut,
   ShieldAlert,
   SlidersHorizontal,
@@ -26,6 +27,8 @@ export interface TopControlBarProps {
   onApplyPreset: (preset: TableViewPreset) => void;
   onResetPrefs?: () => void;
   onToggleAssist: () => void;
+  guideOpen?: boolean;
+  onOpenGuide?: () => void;
   onDispatchAction: (action: GameAction) => void;
   onExitGame: () => void;
 }
@@ -42,6 +45,8 @@ export function TopControlBar({
   onApplyPreset,
   onResetPrefs,
   onToggleAssist,
+  guideOpen = false,
+  onOpenGuide,
   onDispatchAction,
   onExitGame,
 }: TopControlBarProps): React.JSX.Element {
@@ -219,10 +224,10 @@ export function TopControlBar({
         })}
       </nav>
 
-      {/* Right: Primary Pass Action, Auto-Pass, Full Control, Settings, Undo, Assist, Concede, Leave */}
+      {/* Right: Primary Pass Action, Auto-Pass, Full Control, Settings, Undo, Assist, Guide, Concede, Leave */}
       <div className="flex items-center gap-1.5 shrink-0">
         {isPlaying && (
-          <>
+          <div data-tutorial-target="table-priority-controls" className="inline-flex items-center gap-1.5">
             <button
               type="button"
               disabled={!canPassPriority}
@@ -283,7 +288,7 @@ export function TopControlBar({
               <SlidersHorizontal className="w-3 h-3" />
               <span className="hidden 2xl:inline">Hold</span>
             </button>
-          </>
+          </div>
         )}
 
         {/* Consolidated Visual & Tabletop Settings Popover */}
@@ -354,6 +359,34 @@ export function TopControlBar({
             </span>
           )}
         </button>
+
+        {/* Interactive Guide Toggle */}
+        {onOpenGuide && (
+          <button
+            type="button"
+            data-tutorial-target="table-guide-btn"
+            onClick={onOpenGuide}
+            aria-label="Open Table Guide"
+            title="Interactive Table Controls Guide"
+            className="inline-flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1 text-[11px] font-medium cursor-pointer"
+            style={
+              guideOpen
+                ? {
+                    backgroundColor: 'var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.16))',
+                    color: 'var(--accent-hover)',
+                    border: '1px solid var(--mtg-accent-border, rgba(59, 130, 246, 0.5))',
+                  }
+                : {
+                    backgroundColor: 'var(--bg-elevated)',
+                    color: 'var(--text-secondary)',
+                    border: '1px solid var(--border-subtle)',
+                  }
+            }
+          >
+            <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden lg:inline">Guide</span>
+          </button>
+        )}
 
         {/* Concede */}
         {isPlaying && myPlayer && !myPlayer.eliminated && (
