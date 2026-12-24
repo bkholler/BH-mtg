@@ -472,9 +472,15 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
   return isCreature(instance.card);
 }
 
-/** Return true when `instance`'s currently active face is an Aura (handles DFCs like Mirrorhall Mimic // Ghastly Mimicry). */
+/** Return true when `instance`'s currently active face (or active Clone copy type) is an Aura (handles DFCs & Clones). */
 export function isActiveAura(instance: CardInstance): boolean {
   if (instance.zone === 'battlefield' && instance.faceDown) return false;
+  if (instance.zone === 'battlefield' && (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 && instance.notes) {
+    const m = instance.notes.match(/__sakashima_copy_type:([^|]+)/);
+    if (m) {
+      return m[1].toLowerCase().includes('aura');
+    }
+  }
   if (instance.activeFaceIndex !== undefined) {
     return getActiveFaceTypeLine(instance).toLowerCase().includes('aura');
   }

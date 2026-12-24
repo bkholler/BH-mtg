@@ -3086,3 +3086,453 @@ describe('Round 2 Adversarial Regressions — Part C (Items 19–22: Layers, Rep
     expect(getManaSourceInfo(evNext, evNext.cards[sqTok], 'p1')).toBeNull();
   });
 });
+
+// ============================================================================
+// Round 3 Delta Regressions — Reviewers 1 & 2 Final 10 Items
+// ============================================================================
+
+const CLEVER_IMPERSONATOR = makeCard({
+  name: 'Clever Impersonator',
+  manaCost: '{2}{U}{U}',
+  cmc: 4,
+  typeLine: 'Creature — Shapeshifter',
+  oracleText: 'You may have Clever Impersonator enter as a copy of any nonland permanent on the battlefield.',
+  power: '0',
+  toughness: '0',
+  colors: ['U'],
+  colorIdentity: ['U'],
+});
+
+const CHAIN_REACTION = makeCard({
+  name: 'Chain Reaction',
+  manaCost: '{2}{R}{R}',
+  cmc: 4,
+  typeLine: 'Sorcery',
+  oracleText: 'Chain Reaction deals X damage to each creature, where X is the number of creatures on the battlefield.',
+  colors: ['R'],
+  colorIdentity: ['R'],
+});
+
+const SOL_RING_CARD = makeCard({
+  name: 'Sol Ring',
+  manaCost: '{1}',
+  cmc: 1,
+  typeLine: 'Artifact',
+  oracleText: '{T}: Add {C}{C}.',
+  colors: [],
+  colorIdentity: [],
+});
+
+describe('Round 3 Delta Regressions — Reviewers 1 & 2 Final 10 Items', () => {
+  it('[Items 1, 2 & 3] Beorn same-turn Lignify timestamp override; Kogla Layer-4 & face-down Human check; runtimeHandlers noncombat Stuffy Doll / Apex Altisaur / Vigor counters_put hooks', () => {
+    // Item 1: Beorn turns creature into Bear at beginning of combat (Turn 3), then Lignify cast LATER on Turn 3 MUST override Beorn!
+    const state = setupGame(
+      RADAGAST,
+      [BEORN_THE_FIERCE, BIG_BEAST, LIGNIFY, KOGLA, HUMAN_A, KENRITHS_TRANSFORMATION],
+      [LIGNIFY]
+    );
+    let next = advanceToStep(state, 'precombat_main', 3);
+    const beornId = putOnBF(next, 'p1', 'Beorn the Fierce');
+    const beastId = putOnBF(next, 'p1', 'Rumbling Baloth');
+    next = advanceToStep(next, 'beginning_of_combat', 3);
+    next = resolveAllStack(next);
+    // Right after Beorn resolves: Rumbling Baloth is a Bear and gets +2/+2 (4+2=6)
+    expect(evaluateContinuousEffects(next)[beastId].subtypes).toContain('Bear');
+    expect(getEffectivePowerToughness(next, beastId)!.power).toBe(6);
+
+    // Advance to postcombat_main on the SAME Turn 3 and cast Lignify onto Rumbling Baloth!
+    next = advanceToStep(next, 'postcombat_main', 3);
+    const f1 = findCardId(next, 'p1', 'Forest', next.zones.battlefield);
+    moveCardToZone(next, f1, 'battlefield', { toOwnerId: 'p1' });
+    const f2 = findCardId(next, 'p1', 'Forest', next.zones.battlefield);
+    moveCardToZone(next, f2, 'battlefield', { toOwnerId: 'p1' });
+    next.cards[f1].tapped = false;
+    next.cards[f2].tapped = false;
+    const ligHand = putInHand(next, 'p1', 'Lignify');
+    next = mustApply(next, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: ligHand,
+      targets: [{ type: 'card', instanceId: beastId }],
+    });
+    next = resolveAllStack(next);
+    const postChars = evaluateContinuousEffects(next)[beastId];
+    // Lignify entered & attached AFTER Beorn on the SAME turn -> strictly Treefolk 0/4 (NO Bear, NO +2/+2!)
+    expect(postChars.subtypes).toEqual(['Treefolk']);
+    expect(postChars.subtypes).not.toContain('Bear');
+    expect(getEffectivePowerToughness(next, beastId)).toMatchObject({ power: 0, toughness: 4 });
+    expect(beornId).toBeTruthy();
+
+    // Item 2: Kogla {1}{G} rejects face-down Human AND Kenrith-transformed Human in BOTH getLegalActions and ACTIVATE_ABILITY!
+    const kogState = setupGame(RADAGAST, [KOGLA, HUMAN_A, KENRITHS_TRANSFORMATION]);
+    const kogId = putOnBF(kogState, 'p1', 'Kogla, the Titan Ape');
+    const humId = putOnBF(kogState, 'p1', 'Saffi Eriksdotter');
+    const kf1 = findCardId(kogState, 'p1', 'Forest', kogState.zones.battlefield);
+    moveCardToZone(kogState, kf1, 'battlefield', { toOwnerId: 'p1' });
+    const kf2 = findCardId(kogState, 'p1', 'Forest', kogState.zones.battlefield);
+    moveCardToZone(kogState, kf2, 'battlefield', { toOwnerId: 'p1' });
+    kogState.cards[kf1].tapped = false;
+    kogState.cards[kf2].tapped = false;
+    const kogActId = compileCard(KOGLA).effects.find((e) => e.timing === 'activated')!.id;
+
+    // Face-down Human -> rejected!
+    kogState.cards[humId].faceDown = true;
+    expect(getLegalActions(kogState, 'p1').activatablePermanentIds).not.toContain(kogId);
+    expect(
+      applyAction(kogState, {
+        type: 'ACTIVATE_ABILITY',
+        playerId: 'p1',
+        instanceId: kogId,
+        effectId: kogActId,
+        targets: [{ type: 'card', instanceId: humId }],
+      }).ok
+    ).toBe(false);
+
+    // Face-up Human enchanted with Kenrith's Transformation (now Elk, NOT Human!) -> rejected!
+    kogState.cards[humId].faceDown = false;
+    const ktId = putOnBF(kogState, 'p1', "Kenrith's Transformation");
+    kogState.cards[ktId].attachedTo = humId;
+    expect(getLegalActions(kogState, 'p1').activatablePermanentIds).not.toContain(kogId);
+    expect(
+      applyAction(kogState, {
+        type: 'ACTIVATE_ABILITY',
+        playerId: 'p1',
+        instanceId: kogId,
+        effectId: kogActId,
+        targets: [{ type: 'card', instanceId: humId }],
+      }).ok
+    ).toBe(false);
+
+    // Item 3: Chain Reaction (runtimeHandlers.ts applyExtCreatureDamage) triggers Stuffy Doll, Apex Altisaur, AND Vigor -> Scurry Oak counters_put!
+    const crState = setupGame(
+      RADAGAST,
+      [CHAIN_REACTION, STUFFY_DOLL, APEX_ALTISAUR, VIGOR, SCURRY_OAK],
+      [BIG_BEAST]
+    );
+    const dollId = putOnBF(crState, 'p1', 'Stuffy Doll');
+    setInternalTag(crState.cards[dollId], 'chosen_player', 'p2');
+    const apexId = putOnBF(crState, 'p1', 'Apex Altisaur');
+    putOnBF(crState, 'p2', 'Rumbling Baloth');
+    const crHand = putInHand(crState, 'p1', 'Chain Reaction');
+    crState.players[0].manaPool.R += 4;
+    const p2Life0 = crState.players[1].life;
+    let crNext = mustApply(crState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: crHand });
+    // Resolve Chain Reaction (3 creatures -> 3 damage each):
+    crNext = mustApply(crNext, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    crNext = mustApply(crNext, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    // Stuffy Doll dealt 3 damage to p2 AND Apex Altisaur put Enrage fight trigger on stack!
+    expect(crNext.players[1].life).toBe(p2Life0 - 3);
+    expect(crNext.stack.some((s) => s.sourceInstanceId === apexId)).toBe(true);
+
+    // Now test Vigor + Scurry Oak under Chain Reaction (Vigor converts damage to +1/+1 counters -> Scurry Oak creates Squirrel!)
+    const vigState = setupGame(RADAGAST, [CHAIN_REACTION, VIGOR, SCURRY_OAK]);
+    putOnBF(vigState, 'p1', 'Vigor');
+    const oakId = putOnBF(vigState, 'p1', 'Scurry Oak');
+    const crHand2 = putInHand(vigState, 'p1', 'Chain Reaction');
+    vigState.players[0].manaPool.R += 4;
+    let vigNext = mustApply(vigState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: crHand2 });
+    vigNext = resolveAllStack(vigNext);
+    expect(vigNext.cards[oakId].counters['+1/+1']).toBe(2); // 2 creatures -> 2 damage prevented into 2 +1/+1 counters!
+    const sqCreated = vigNext.zones.battlefield.filter(
+      (id) => vigNext.cards[id].controllerId === 'p1' && vigNext.cards[id].card.name === 'Squirrel'
+    );
+    expect(sqCreated.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('[Items 4 & 7] Clever Impersonator PW loyalty + Aura skip; Spark Double clone-of-PW-clone prints base+1; Layer-4 Clone host filter', () => {
+    // Item 4a: Clever Impersonator copying Jace Beleren (loyalty 3) enters with 3 loyalty & survives SBA (and skips Auras!)
+    const ciState = setupGame(VOLO_GUIDE, [CLEVER_IMPERSONATOR, JACE_PW, LIGNIFY, BIG_BEAST]);
+    const jaceId = putOnBF(ciState, 'p1', 'Jace Beleren');
+    ciState.cards[jaceId].counters['loyalty'] = 6; // Raised above printed 3 — clone MUST still enter with printed 3!
+    const beastHost = putOnBF(ciState, 'p1', 'Rumbling Baloth');
+    const ligAura = putOnBF(ciState, 'p1', 'Lignify');
+    ciState.cards[ligAura].attachedTo = beastHost;
+    // Remove creature so ONLY Jace + Lignify exist -> Clever Impersonator MUST pick Jace (not Lignify Aura) and survive with 3 loyalty!
+    moveCardToZone(ciState, beastHost, 'exile');
+    // (Wait: keep Lignify attached to a dummy or put Lignify alone on a land? Even with Jace present, Jace cmc 3 > Lignify cmc 2; test Aura-only exclusion too!)
+    const ciHand = putInHand(ciState, 'p1', 'Clever Impersonator');
+    ciState.players[0].manaPool.U += 4;
+    let ciNext = mustApply(ciState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: ciHand });
+    ciNext = resolveAllStack(ciNext);
+    expect(ciNext.cards[ciHand].zone).toBe('battlefield');
+    expect(ciNext.cards[ciHand].counters['loyalty']).toBe(3);
+
+    // Item 4b: Spark Double #2 copying Spark Double #1 of Jace Beleren (printed 3, current 6) gets 3 + 1 = 4 loyalty (NOT 7!)
+    const sdState = setupGame(VOLO_GUIDE, [SPARK_DOUBLE, SPARK_DOUBLE, JACE_PW]);
+    const origJace = putOnBF(sdState, 'p1', 'Jace Beleren');
+    sdState.cards[origJace].counters['loyalty'] = 3;
+    const sd1 = putInHand(sdState, 'p1', 'Spark Double');
+    const sd2 = putInHand(sdState, 'p1', 'Spark Double', [sd1]);
+    sdState.players[0].manaPool.U += 8;
+    let sdNext = mustApply(sdState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: sd1 });
+    sdNext = resolveAllStack(sdNext);
+    expect(sdNext.cards[sd1].counters['loyalty']).toBe(4); // 3 + 1
+    // Remove original Jace and pump SD #1's loyalty to 6 -> cast SD #2 copying SD #1 -> MUST enter with 3 + 1 = 4!
+    moveCardToZone(sdNext, origJace, 'graveyard');
+    sdNext.cards[sd1].counters['loyalty'] = 6;
+    sdNext = mustApply(sdNext, { type: 'CAST_SPELL', playerId: 'p1', instanceId: sd2 });
+    sdNext = resolveAllStack(sdNext);
+    expect(sdNext.cards[sd2].zone).toBe('battlefield');
+    expect(sdNext.cards[sd2].counters['loyalty']).toBe(4);
+
+    // Item 4c: Clever Impersonator does NOT copy an Aura when only an Aura is on BF, AND isActiveAura detects Aura clones
+    const auraState = setupGame(VOLO_GUIDE, [CLEVER_IMPERSONATOR, UTOPIA_SPRAWL]);
+    const forestHost = putOnBF(auraState, 'p1', 'Forest');
+    const sprawlId = putOnBF(auraState, 'p1', 'Utopia Sprawl');
+    auraState.cards[sprawlId].attachedTo = forestHost;
+    const ciAuraHand = putInHand(auraState, 'p1', 'Clever Impersonator');
+    auraState.players[0].manaPool.U += 4;
+    let auraNext = mustApply(auraState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: ciAuraHand });
+    auraNext = resolveAllStack(auraNext);
+    // Excluded Utopia Sprawl (Aura) & Forest (Land) -> no legal host -> dies as 0/0 instead of sitting illegally as an unattached Aura!
+    expect(auraNext.cards[ciAuraHand].zone).toBe('graveyard');
+    // Synthetic Aura clone check on isActiveAura:
+    const dummyClone = auraNext.cards[sprawlId];
+    dummyClone.counters['__sakashima_clone_active'] = 1;
+    setInternalTag(dummyClone, 'sakashima_copy_type', 'Enchantment — Aura');
+    expect(isActiveAura(dummyClone)).toBe(true);
+
+    // Item 7: Layer-4 Clone host filter: CANNOT copy Song-of-the-Dryads Forest or Enchantment-only Enduring Vitality; CAN copy animated Lair of the Hydra!
+    const l4State = setupGame(VOLO_GUIDE, [
+      MIRROR_IMAGE,
+      ENDURING_VITALITY,
+      BIG_BEAST,
+      SONG_OF_THE_DRYADS,
+      LAIR_OF_THE_HYDRA,
+    ]);
+    const evOnly = putOnBF(l4State, 'p1', 'Enduring Vitality');
+    setInternalTag(l4State.cards[evOnly], 'enduring_enchantment_only', '1');
+    const beastForest = putOnBF(l4State, 'p1', 'Rumbling Baloth');
+    const sotd = putOnBF(l4State, 'p1', 'Song of the Dryads');
+    l4State.cards[sotd].attachedTo = beastForest;
+    // Mirror Image copies own creature ONLY — neither enchantment-only EV nor Forest-ified Baloth is a creature!
+    const mi1 = putInHand(l4State, 'p1', 'Mirror Image');
+    l4State.players[0].manaPool.U += 3;
+    let l4Next = mustApply(l4State, { type: 'CAST_SPELL', playerId: 'p1', instanceId: mi1 });
+    l4Next = resolveAllStack(l4Next);
+    expect(l4Next.cards[mi1].zone).toBe('graveyard');
+
+    // Now animate Lair of the Hydra (becomes 3/3 Hydra creature) -> Mirror Image CAN legally copy it (enters as Lair of the Hydra land, survives SBA!)
+    const lairId = putOnBF(l4Next, 'p1', 'Lair of the Hydra');
+    setInternalTag(l4Next.cards[lairId], 'animated_land_eot', `${l4Next.turnNumber}:3/3:G:Hydra`);
+    const mi2 = putInHand(l4Next, 'p1', 'Mirror Image');
+    l4Next.players[0].manaPool.U += 3;
+    l4Next = mustApply(l4Next, { type: 'CAST_SPELL', playerId: 'p1', instanceId: mi2 });
+    l4Next = resolveAllStack(l4Next);
+    expect(l4Next.cards[mi2].zone).toBe('battlefield');
+    expect(getInternalTagValue(l4Next.cards[mi2], 'sakashima_copy_name')).toBe('Lair of the Hydra');
+  });
+
+  it('[Items 5 & 6] Tendershoot Dryad gives +0/+0 without Citys Blessing and strictly +2/+2 with it; Three Tree City falls back to free {T}: Add {C}', () => {
+    // Item 5: Tendershoot Dryad
+    const tdState = setupGame(CHATTERFANG, [TENDERSHOOT_DRYAD]);
+    putOnBF(tdState, 'p1', 'Tendershoot Dryad');
+    let tdNext = mustApply(tdState, {
+      type: 'MANUAL_CREATE_TOKEN',
+      playerId: 'p1',
+      name: 'Saproling',
+      typeLine: 'Token Creature — Saproling',
+      power: 1,
+      toughness: 1,
+      colors: ['G'],
+      count: 1,
+    });
+    const sapId = tdNext.zones.battlefield.find((id) => tdNext.cards[id].card.name === 'Saproling')!;
+    // Only 2 permanents (<10, no City's Blessing) -> MUST be 1/1 (+0/+0)!
+    expect(getEffectivePowerToughness(tdNext, sapId)).toMatchObject({ power: 1, toughness: 1 });
+    // Add 8 distinct Forests (total 10 permanents -> City's Blessing!) -> MUST be 3/3 (+2/+2, NOT +4/+4!)
+    for (let i = 0; i < 8; i++) {
+      const fid = findCardId(tdNext, 'p1', 'Forest', tdNext.zones.battlefield);
+      moveCardToZone(tdNext, fid, 'battlefield', { toOwnerId: 'p1' });
+    }
+    expect(getEffectivePowerToughness(tdNext, sapId)).toMatchObject({ power: 3, toughness: 3 });
+
+    // Item 6a: Three Tree City with 4 Squirrels alone auto-taps its free {T}: Add {C} mode to cast {1} Sol Ring!
+    const ttcState = setupGame(CHATTERFANG, [THREE_TREE_CITY, SOL_RING_CARD, VERDANT_COMMAND]);
+    const ttcId = putOnBF(ttcState, 'p1', 'Three Tree City');
+    setInternalTag(ttcState.cards[ttcId], 'chosen_type', 'Squirrel');
+    let ttcNext = mustApply(ttcState, {
+      type: 'MANUAL_CREATE_TOKEN',
+      playerId: 'p1',
+      name: 'Squirrel',
+      typeLine: 'Token Creature — Squirrel',
+      power: 1,
+      toughness: 1,
+      colors: ['G'],
+      count: 4,
+    });
+    const srId = putInHand(ttcNext, 'p1', 'Sol Ring');
+    expect(getLegalActions(ttcNext, 'p1').castableSpellIds).toContain(srId);
+    ttcNext = mustApply(ttcNext, { type: 'CAST_SPELL', playerId: 'p1', instanceId: srId });
+    ttcNext = resolveAllStack(ttcNext);
+    expect(ttcNext.cards[srId].zone).toBe('battlefield');
+    expect(ttcNext.cards[ttcId].tapped).toBe(true);
+
+    // Item 6b: Untap Three Tree City + add 1 Forest (only 1 fuel, cannot pay {2}) -> casts {1}{G} Verdant Command cleanly!
+    ttcNext.cards[ttcId].tapped = false;
+    moveCardToZone(ttcNext, srId, 'exile');
+    const f1 = putOnBF(ttcNext, 'p1', 'Forest');
+    ttcNext.cards[f1].tapped = false;
+    const vcId = putInHand(ttcNext, 'p1', 'Verdant Command');
+    expect(getLegalActions(ttcNext, 'p1').castableSpellIds).toContain(vcId);
+    ttcNext = mustApply(ttcNext, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: vcId,
+      chosenModes: [0, 3],
+    });
+    expect(ttcNext.stack.some((s) => s.sourceInstanceId === vcId)).toBe(true);
+  });
+
+  it('[Items 8, 9 & 10] Verdant Command multi-mode targets & stack guard; Chatterfang / Odd Acorn Layer 1/4 Squirrels; Itlimoc & Rhonas Layer-4 creature checks', () => {
+    // Item 8: Verdant Command modes [0, 2] with [player, oppGyCard] SUCCEEDS; modes [0, 3] with stack target REJECTED!
+    const vcState = setupGame(CHATTERFANG, [VERDANT_COMMAND, VERDANT_COMMAND], [JACE_PW, BIG_BEAST]);
+    const f1 = findCardId(vcState, 'p1', 'Forest', vcState.zones.battlefield);
+    moveCardToZone(vcState, f1, 'battlefield', { toOwnerId: 'p1' });
+    const f2 = findCardId(vcState, 'p1', 'Forest', vcState.zones.battlefield);
+    moveCardToZone(vcState, f2, 'battlefield', { toOwnerId: 'p1' });
+    vcState.cards[f1].tapped = false;
+    vcState.cards[f2].tapped = false;
+    const oppGyCard = findCardId(vcState, 'p2', 'Rumbling Baloth');
+    moveCardToZone(vcState, oppGyCard, 'graveyard', { toOwnerId: 'p2' });
+    const vc1 = putInHand(vcState, 'p1', 'Verdant Command');
+    let vcNext = mustApply(vcState, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: vc1,
+      chosenModes: [0, 2],
+      targets: [
+        { type: 'player', playerId: 'p1' },
+        { type: 'card', instanceId: oppGyCard },
+      ],
+    });
+    vcNext = resolveAllStack(vcNext);
+    expect(vcNext.cards[oppGyCard].zone).toBe('exile');
+    expect(
+      vcNext.zones.battlefield.filter((id) => vcNext.cards[id].controllerId === 'p1' && vcNext.cards[id].card.name === 'Squirrel')
+        .length
+    ).toBeGreaterThanOrEqual(2);
+
+    // Reject stack target when mode 1 (loyalty counter) was NOT chosen (`chosenModes: [0, 3]`):
+    const oppJace = putOnBF(vcNext, 'p2', 'Jace Beleren');
+    vcNext.cards[oppJace].counters['loyalty'] = 3;
+    vcNext = advanceToStep(vcNext, 'precombat_main', 2);
+    vcNext.cards[f1].tapped = false;
+    vcNext.cards[f2].tapped = false;
+    const jaceEff = compileCard(JACE_PW).effects.find((e) => e.timing === 'activated')!;
+    vcNext = mustApply(vcNext, { type: 'ACTIVATE_ABILITY', playerId: 'p2', instanceId: oppJace, effectId: jaceEff.id });
+    const jaceStackId = vcNext.stack[0].id;
+    vcNext = mustApply(vcNext, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    const vc2 = putInHand(vcNext, 'p1', 'Verdant Command');
+    expect(
+      applyAction(vcNext, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: vc2,
+        chosenModes: [0, 3],
+        targets: [{ type: 'stack', stackItemId: jaceStackId }],
+      }).ok
+    ).toBe(false);
+
+    // Item 9: Chatterfang & Odd Acorn Gang Layer 1/4 Squirrel checks
+    const sqState = setupGame(
+      CHATTERFANG,
+      [ODD_ACORN_GANG, SQUIRREL_MOB, PHYREXIAN_METAMORPH, KENRITHS_TRANSFORMATION],
+      [BIG_BEAST]
+    );
+    const cfId = putOnBF(sqState, 'p1', 'Chatterfang, Squirrel General');
+    const oagId = putOnBF(sqState, 'p1', 'The Odd Acorn Gang');
+    const mobId = putOnBF(sqState, 'p1', 'Squirrel Mob');
+    const oppBeast = putOnBF(sqState, 'p2', 'Rumbling Baloth');
+    const sw1 = putOnBF(sqState, 'p1', 'Swamp');
+    sqState.cards[sw1].tapped = false;
+    // Transform BOTH Chatterfang, Odd Acorn Gang, and Squirrel Mob into Elks? No, keep Chatterfang + OAG tapped/sick and transform Squirrel Mob into Elk:
+    sqState.cards[cfId].tapped = true;
+    sqState.cards[oagId].tapped = true;
+    sqState.cards[mobId].summoningSick = false;
+    const ktMob = putOnBF(sqState, 'p1', "Kenrith's Transformation");
+    sqState.cards[ktMob].attachedTo = mobId;
+    const cfActId = compileCard(CHATTERFANG).effects.find((e) => e.timing === 'activated')!.id;
+    const oagActId = compileCard(ODD_ACORN_GANG).effects.find((e) => e.timing === 'activated')!.id;
+    // Only 2 Squirrels remain (Chatterfang + OAG; Mob is an Elk!) -> Chatterfang X=3 rejected, Odd Acorn Gang (only Mob untapped, now Elk!) rejected!
+    expect(
+      applyAction(sqState, {
+        type: 'ACTIVATE_ABILITY',
+        playerId: 'p1',
+        instanceId: cfId,
+        effectId: cfActId,
+        xValue: 3,
+        targets: [{ type: 'card', instanceId: oppBeast }],
+      }).ok
+    ).toBe(false);
+    expect(
+      applyAction(sqState, {
+        type: 'ACTIVATE_ABILITY',
+        playerId: 'p1',
+        instanceId: oagId,
+        effectId: oagActId,
+        targets: [{ type: 'card', instanceId: cfId }],
+      }).ok
+    ).toBe(false);
+
+    // Now have Phyrexian Metamorph enter as a copy of Chatterfang (untapped, non-sick Squirrel!) -> BOTH Chatterfang X=3 and Odd Acorn Gang SUCCEED!
+    const metaId = putOnBF(sqState, 'p1', 'Phyrexian Metamorph');
+    sqState.cards[metaId].counters['__sakashima_clone_active'] = 1;
+    setInternalTag(sqState.cards[metaId], 'sakashima_copy_type', 'Artifact Creature — Squirrel Warrior');
+    setInternalTag(sqState.cards[metaId], 'sakashima_copy_name', 'Squirrel Clone');
+    setInternalTag(sqState.cards[metaId], 'sakashima_copy_pow', '3');
+    setInternalTag(sqState.cards[metaId], 'sakashima_copy_tgh', '3');
+    sqState.cards[metaId].summoningSick = false;
+    expect(getLegalActions(sqState, 'p1').activatablePermanentIds).toContain(oagId);
+    const oagRes = applyAction(sqState, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: oagId,
+      effectId: oagActId,
+      targets: [{ type: 'card', instanceId: cfId }],
+    });
+    expect(oagRes.ok).toBe(true);
+    const cfX3Res = applyAction(sqState, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: cfId,
+      effectId: cfActId,
+      xValue: 3,
+      targets: [{ type: 'card', instanceId: oppBeast }],
+    });
+    expect(cfX3Res.ok).toBe(true);
+
+    // Item 10: Itlimoc, Cradle of the Sun & God-Eternal Rhonas Layer-4 creature checks
+    const itState = setupGame(VOLO_GUIDE, [
+      GROWING_RITES,
+      GOD_ETERNAL_RHONAS,
+      ENDURING_VITALITY,
+      BIG_BEAST,
+      SONG_OF_THE_DRYADS,
+      LAIR_OF_THE_HYDRA,
+      SMALL_ELF,
+    ]);
+    const itId = putOnBF(itState, 'p1', 'Growing Rites of Itlimoc // Itlimoc, Cradle of the Sun');
+    itState.cards[itId].activeFaceIndex = 1;
+    const evEnch = putOnBF(itState, 'p1', 'Enduring Vitality');
+    setInternalTag(itState.cards[evEnch], 'enduring_enchantment_only', '1');
+    const balothLand = putOnBF(itState, 'p1', 'Rumbling Baloth');
+    const sotdIt = putOnBF(itState, 'p1', 'Song of the Dryads');
+    itState.cards[sotdIt].attachedTo = balothLand;
+    const lairIt = putOnBF(itState, 'p1', 'Lair of the Hydra');
+    setInternalTag(itState.cards[lairIt], 'animated_land_eot', `${itState.turnNumber}:4/4:G:Hydra`);
+    const realElf = putOnBF(itState, 'p1', 'Woodland Mystic');
+    // Only realElf + animated Lair of the Hydra are creatures (= 2, NOT counting enchantment-only EV or Forest-ified Baloth!)
+    expect(getManaSourceInfo(itState, itState.cards[itId], 'p1')?.amount).toBe(2);
+
+    // Cast God-Eternal Rhonas -> doubles animated Lair of the Hydra (4 -> 8) & Woodland Mystic (1 -> 2), NEVER buffs Forest-ified Baloth or EV!
+    const rhonasHand = putInHand(itState, 'p1', 'God-Eternal Rhonas');
+    itState.players[0].manaPool.G += 5;
+    let itNext = mustApply(itState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: rhonasHand });
+    itNext = resolveAllStack(itNext);
+    expect(getEffectivePowerToughness(itNext, lairIt)!.power).toBe(8);
+    expect(getEffectivePowerToughness(itNext, realElf)!.power).toBe(2);
+    expect(itNext.cards[balothLand].tempPowerMod).toBe(0);
+    expect(itNext.cards[evEnch].tempPowerMod).toBe(0);
+  });
+});

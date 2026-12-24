@@ -55,7 +55,100 @@ import {
   shufflePlayerLibrary,
 } from './sba';
 
-/** Apply damage replacement outcome (Vigor counters, Ancient Adamantoise redirect, deathtouch) for creature damage. */
+/** Emit `counters_put` trigger safely from extended handlers (e.g. Vigor preventing damage into +1/+1 counters). */
+function emitExtCountersPut(
+  cb: ExtendedRuntimeCallbacks,
+  state: GameState,
+  targetInstanceId: string,
+  actorPlayerId: string,
+  counterType: string,
+  counterAmount: number,
+  events: string[]
+): void {
+  if (counterAmount <= 0) return;
+  (
+    cb.fireTrigger as (
+      st: GameState,
+      cond: TriggerCondition,
+      ctx: {
+        sourceInstanceId?: string;
+        actorPlayerId?: string;
+        counterType?: string;
+        counterAmount?: number;
+        xValue?: number;
+      },
+      evs: string[]
+    ) => void
+  )(
+    state,
+    'counters_put',
+    {
+      sourceInstanceId: targetInstanceId,
+      actorPlayerId,
+      counterType,
+      counterAmount,
+      xValue: counterAmount,
+    },
+    events
+  );
+}
+
+/** Fire Stuffy Doll / Apex Altisaur noncombat creature damage hooks (Layer 6 & face-down safe). */
+function handleExtNoncombatCreatureDamageHooks(
+  state: GameState,
+  damagedInst: CardInstance,
+  amount: number,
+  events?: string[],
+  cb?: ExtendedRuntimeCallbacks
+): void {
+  if (amount <= 0 || damagedInst.zone !== 'battlefield' || damagedInst.faceDown) return;
+  const low = damagedInst.card.name.trim().toLowerCase();
+  if (low !== 'stuffy doll' && low !== 'apex altisaur') return;
+  if (hasActiveLayerEffects(state, damagedInst.instanceId)) {
+    const lm = evaluateContinuousEffects(state, { battlefieldOnly: true });
+    if (lm[damagedInst.instanceId]?.abilitiesRemoved) return;
+  }
+  if (low === 'stuffy doll') {
+    const chosenPid =
+      getInternalTagValue(damagedInst, 'chosen_player') ??
+      state.players.find((p) => p.id !== damagedInst.controllerId && !p.eliminated)?.id;
+    const chosenPlayer = chosenPid ? state.players.find((p) => p.id === chosenPid && !p.eliminated) : null;
+    if (chosenPlayer) {
+      applyExtPlayerDamage(state, damagedInst.instanceId, chosenPlayer, amount, false, events, cb);
+      events?.push(`Stuffy Doll deals ${amount} damage to ${chosenPlayer.name}.`);
+    }
+  } else if (low === 'apex altisaur') {
+    const enrageKey = `enrage_t${state.turnNumber}`;
+    const used = parseInt(getInternalTagValue(damagedInst, enrageKey) ?? '0', 10) || 0;
+    if (used < 3 && state.stack.length <= 40) {
+      setInternalTag(damagedInst, enrageKey, String(used + 1));
+      state.stack.push({
+        id: `stk_enrage_${state.actionSequence}_${state.stack.length + 1}_${damagedInst.instanceId}`,
+        kind: 'triggered_ability',
+        sourceInstanceId: damagedInst.instanceId,
+        controllerId: damagedInst.controllerId,
+        cardName: damagedInst.card.name,
+        card: damagedInst.card,
+        abilityText:
+          "Enrage — Whenever Apex Altisaur is dealt damage, it fights up to one target creature you don't control.",
+        targets: [],
+        automationTier: 'scripted',
+        compiledEffects: [
+          {
+            id: 'enrage_apex_fight',
+            timing: 'triggered',
+            actions: [{ type: 'scripted_handler', scriptId: 'v4:fight' }],
+            description: 'Enrage — Apex Altisaur fights up to one target opposing creature.',
+            tier: 'scripted',
+          },
+        ],
+        createdAtTurn: state.turnNumber,
+      });
+    }
+  }
+}
+
+/** Apply damage replacement outcome (Vigor counters, Ancient Adamantoise redirect, deathtouch, Stuffy/Apex hooks) for creature damage. */
 function applyExtCreatureDamage(
   state: GameState,
   sourceId: string | null,
@@ -72,6 +165,7 @@ function applyExtCreatureDamage(
       const cRep = applyCounterReplacements(state, vt.instanceId, '+1/+1', rep.vigorCounterCount, 'effect');
       if (cRep.finalAmount > 0) {
         vt.counters['+1/+1'] = (vt.counters['+1/+1'] ?? 0) + cRep.finalAmount;
+        emitExtCountersPut(cb, state, vt.instanceId, vt.controllerId, '+1/+1', cRep.finalAmount, events);
       }
     }
     return 0;
@@ -85,12 +179,11 @@ function applyExtCreatureDamage(
   if (hasDeathtouch) {
     setInternalTag(actual, 'deathtouch_damaged', '1');
   }
-  void events;
-  void cb;
+  handleExtNoncombatCreatureDamageHooks(state, actual, rep.finalAmount, events, cb);
   return rep.finalAmount;
 }
 
-/** Apply damage replacement outcome (Vigor counters, Ancient Adamantoise redirect, life loss) for player damage. */
+/** Apply damage replacement outcome (Vigor counters, Ancient Adamantoise redirect, life loss, Stuffy/Apex hooks) for player damage. */
 function applyExtPlayerDamage(
   state: GameState,
   sourceId: string | null,
@@ -119,6 +212,9 @@ function applyExtPlayerDamage(
       const cRep = applyCounterReplacements(state, vt.instanceId, '+1/+1', rep.vigorCounterCount, 'effect');
       if (cRep.finalAmount > 0) {
         vt.counters['+1/+1'] = (vt.counters['+1/+1'] ?? 0) + cRep.finalAmount;
+        if (cb && events) {
+          emitExtCountersPut(cb, state, vt.instanceId, vt.controllerId, '+1/+1', cRep.finalAmount, events);
+        }
       }
     }
     return 0;
@@ -130,6 +226,7 @@ function applyExtPlayerDamage(
     if (hasDeathtouch) {
       setInternalTag(redir, 'deathtouch_damaged', '1');
     }
+    handleExtNoncombatCreatureDamageHooks(state, redir, rep.finalAmount, events, cb);
     return rep.finalAmount;
   }
   const lifeRep = applyLifeChangeReplacements(state, targetPlayer.id, -rep.finalAmount);

@@ -503,6 +503,7 @@ export const IMPLEMENTED_V4_STATIC_ABILITIES: ReadonlySet<string> = new Set<stri
   'benders_waterskin_untap',
   'purple_worm_morbid_cost',
   'brazen_borrower_blocks_fliers',
+  'tendershoot_dryad_lord',
   'doesnt_untap',
   'untap_own_creatures_each_untap',
 ]);
@@ -1012,7 +1013,7 @@ function isInstanceEffectiveCreature(state: GameState, inst: CardInstance): bool
  * Beorn the Fierce (`__added_subtype_bear:<turn>:<seq>` timestamped vs Lignify/Kenrith!), active Clones
  * (`__sakashima_copy_type`), active DFC faces, Changeling (unless abilities stripped), Maskwood Nexus, and Ragost.
  */
-function hasInstanceSubtype(state: GameState, inst: CardInstance, rawSubtype: string): boolean {
+export function hasInstanceSubtype(state: GameState, inst: CardInstance, rawSubtype: string): boolean {
   const target = normalizeTribe(rawSubtype);
   if (!target) return false;
 
@@ -1034,7 +1035,7 @@ function hasInstanceSubtype(state: GameState, inst: CardInstance, rawSubtype: st
     });
   }
 
-  // Parse Beorn bear-grant timestamp if present
+  // Parse Beorn bear-grant timestamp if present (same `seq + 0.5` scale as layers.ts)
   let beornTurn = -1;
   let beornOrder = -1;
   if (inst.notes && inst.notes.includes('__added_subtype_bear:')) {
@@ -1042,8 +1043,12 @@ function hasInstanceSubtype(state: GameState, inst: CardInstance, rawSubtype: st
     if (bm) {
       const parts = bm[1].split(':');
       if (parts.length >= 2) {
-        beornTurn = parseInt(parts[0], 10);
-        beornOrder = parseInt(parts[1], 10);
+        const bTurn = parseInt(parts[0], 10);
+        const bSeq = parseInt(parts[1], 10);
+        if (!Number.isNaN(bTurn) && !Number.isNaN(bSeq)) {
+          beornTurn = bTurn;
+          beornOrder = bSeq + 0.5;
+        }
       } else {
         beornTurn = state.turnNumber;
         beornOrder = Number.MAX_SAFE_INTEGER;
@@ -1054,7 +1059,7 @@ function hasInstanceSubtype(state: GameState, inst: CardInstance, rawSubtype: st
   // Inspect attached type-overriding Auras (Lignify, Kenrith's Transformation, Song of the Dryads)
   let latestOverrideKind: 'lignify' | 'kenrith' | 'song' | null = null;
   let latestOverrideTurn = -1;
-  let latestOverrideIdx = -1;
+  let latestOverrideOrder = -1;
   const bf = state.zones.battlefield;
   for (let i = 0; i < bf.length; i++) {
     const aura = state.cards[bf[i]];
@@ -1069,11 +1074,21 @@ function hasInstanceSubtype(state: GameState, inst: CardInstance, rawSubtype: st
             ? 'song'
             : null;
     if (!kind) continue;
-    const aTurn = aura.enteredBattlefieldTurn ?? 0;
-    if (aTurn > latestOverrideTurn || (aTurn === latestOverrideTurn && i > latestOverrideIdx)) {
+    const attTurnRaw = getInternalTagValue(aura, 'attached_turn');
+    const attSeqRaw = getInternalTagValue(aura, 'attached_seq');
+    const etbSeqRaw = getInternalTagValue(aura, 'etb_seq');
+    const parsedAttTurn = attTurnRaw !== null ? parseInt(attTurnRaw, 10) : NaN;
+    const aTurn = !Number.isNaN(parsedAttTurn) ? parsedAttTurn : (aura.enteredBattlefieldTurn ?? 0);
+    const aOrder =
+      attSeqRaw !== null && !Number.isNaN(parseInt(attSeqRaw, 10))
+        ? parseInt(attSeqRaw, 10)
+        : etbSeqRaw !== null && !Number.isNaN(parseInt(etbSeqRaw, 10))
+          ? parseInt(etbSeqRaw, 10)
+          : i;
+    if (aTurn > latestOverrideTurn || (aTurn === latestOverrideTurn && aOrder > latestOverrideOrder)) {
       latestOverrideKind = kind;
       latestOverrideTurn = aTurn;
-      latestOverrideIdx = i;
+      latestOverrideOrder = aOrder;
     }
   }
 
@@ -1083,11 +1098,11 @@ function hasInstanceSubtype(state: GameState, inst: CardInstance, rawSubtype: st
   if (latestOverrideKind === 'lignify' || latestOverrideKind === 'kenrith') {
     const overrideSub = latestOverrideKind === 'lignify' ? 'treefolk' : 'elk';
     if (target === overrideSub) return true;
-    // Beorn's Bear grant still applies if it resolved AFTER Lignify/Kenrith's Transformation (CR 613.7)!
+    // Beorn's Bear grant still applies ONLY if it resolved AFTER Lignify/Kenrith's Transformation (CR 613.7b/d)!
     if (
       target === 'bear' &&
       beornTurn >= 0 &&
-      (beornTurn > latestOverrideTurn || (beornTurn === latestOverrideTurn && beornOrder >= latestOverrideIdx))
+      (beornTurn > latestOverrideTurn || (beornTurn === latestOverrideTurn && beornOrder > latestOverrideOrder))
     ) {
       return true;
     }
@@ -8636,7 +8651,7 @@ function executeDynamicInternal(
         // THEN if creatures you control have total power >= 10, draw a card!
         for (const id of state.zones.battlefield) {
           const c = state.cards[id];
-          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isCreature(c.card)) continue;
+          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isInstanceEffectiveCreature(state, c)) continue;
           if (c.instanceId === stackItem.sourceInstanceId) continue;
           if (c.isToken || hasSubtype(c.card, 'rabbit', state, controllerId)) {
             applyCountersToPermanent(state, c, '+1/+1', 1, controllerId);
@@ -10487,7 +10502,7 @@ function executeDynamicInternal(
         for (const id of state.zones.battlefield) {
           if (id === stackItem.sourceInstanceId) continue;
           const c = state.cards[id];
-          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isCreature(c.card)) continue;
+          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isInstanceEffectiveCreature(state, c)) continue;
           const pt = getEffectivePowerToughness(state, id);
           const curPow = pt?.power ?? 0;
           if (curPow > 0) c.tempPowerMod += curPow;
@@ -10948,7 +10963,7 @@ function executeDynamicInternal(
         for (const id of state.zones.battlefield) {
           if (id === stackItem.sourceInstanceId) continue;
           const c = state.cards[id];
-          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isCreature(c.card)) continue;
+          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isInstanceEffectiveCreature(state, c)) continue;
           if (
             hasSubtype(c.card, 'squirrel', state, controllerId) ||
             hasSubtype(c.card, 'bat', state, controllerId) ||
@@ -11106,7 +11121,7 @@ function executeDynamicInternal(
         let count = 0;
         for (const id of state.zones.battlefield) {
           const c = state.cards[id];
-          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isCreature(c.card)) continue;
+          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isInstanceEffectiveCreature(state, c)) continue;
           const pt = getEffectivePowerToughness(state, id);
           if ((pt?.power ?? 0) >= 4) {
             c.tempPowerMod += 1;

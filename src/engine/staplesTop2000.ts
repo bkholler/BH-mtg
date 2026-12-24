@@ -3875,7 +3875,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Tendershoot Dryad',
     () => [
       trigEff('t2k_tendershoot_dryad_upkeep', 'upkeep', [{ type: 'create_token', count: 1, name: 'Saproling', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Saproling' }], 'Ascend. At each upkeep, create a 1/1 green Saproling token.'),
-      staticEff('t2k_tendershoot_dryad_lord', [sh('v4:static:tribal_pt:saproling:own:+2/+2')], "Saprolings you control get +2/+2 with city's blessing."),
+      staticEff('t2k_tendershoot_dryad_lord', [sh('v4:static:ability:tendershoot_dryad_lord')], "Saprolings you control get +2/+2 with city's blessing."),
     ],
   ],
   [

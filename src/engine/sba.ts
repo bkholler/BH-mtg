@@ -1518,6 +1518,9 @@ export function moveCardToZone(
     removeInternalTag(card, 'sakashima_copy_type');
     removeInternalTag(card, 'sakashima_copy_legendary');
     removeInternalTag(card, 'nonlegendary_clone');
+    removeInternalTag(card, 'etb_seq');
+    removeInternalTag(card, 'attached_turn');
+    removeInternalTag(card, 'attached_seq');
     removeInternalTag(card, 'kodama_placed');
     // Preserve whether Enduring Vitality died while already an enchantment-only (ONLY when going to graveyard!)
     if (
@@ -1863,6 +1866,7 @@ export function moveCardToZone(
         card.summoningSick = isCreature(card.card);
         card.damageMarked = 0;
         card.enteredBattlefieldTurn = state.turnNumber;
+        setInternalTag(card, 'etb_seq', String(state.actionSequence));
         if (card.controllerId !== card.ownerId) {
           // Track direct entry under non-owner's control (e.g. reanimating opponent's creature -> CR 800.4a exile on leave)
           setInternalTag(card, 'entered_under_non_owner', '1');

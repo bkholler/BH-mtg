@@ -345,6 +345,8 @@ export interface ManaSourceInfo {
   highTideBonusBlue?: number;
   /** Extra mana added on top of the tapped mana by attached land Auras (e.g. Wild Growth / Utopia Sprawl). */
   bonusMana?: ManaColor[];
+  /** True when an extra-input land (e.g. Three Tree City) also has a free `{T}: Add {C}` fallback mode when its input fuel cannot be paid. */
+  fallbackColorlessTap?: boolean;
   priority: number; // Lower = tap first (basic lands before multi-lands before rocks before pain sources)
 }
 
@@ -1265,6 +1267,7 @@ function getPrintedManaSourceInfo(
         amount: count,
         anyColor: true,
         requiresGenericInput: 2,
+        fallbackColorlessTap: true,
         priority: 44,
       };
     }
@@ -1280,10 +1283,18 @@ function getPrintedManaSourceInfo(
 
   if (nameLower.startsWith('growing rites of itlimoc')) {
     if (instance.activeFaceIndex !== 1) return null;
+    const itlimocLayerMap =
+      precomputedLayerMap !== undefined
+        ? precomputedLayerMap
+        : hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
     let creatureCount = 0;
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (c && !isPhasedOut(c) && c.controllerId === playerId && c.card.typeLine.toLowerCase().includes('creature')) {
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      const isCrea = itlimocLayerMap?.[id] ? itlimocLayerMap[id].isCreature : isActiveCreature(c, state.turnNumber);
+      if (isCrea) {
         creatureCount++;
       }
     }
@@ -2272,6 +2283,26 @@ export function computeAutoTapPlan(
         ? s.baseColors[0]
         : s.colors.find((c) => getPainForTap(s, c) === 0) ?? s.colors[0] ?? 'C';
     tapSourceForColor(s, chosenColor);
+  }
+
+  // Step 3b: Fallback free `{T}: Add {C}` mode for dual-mode lands (e.g. Three Tree City when `{2}` fuel wasn't payable)
+  if (!canPayManaCost(workingPool, cost, additionalGeneric, xValue)) {
+    for (const s of sources) {
+      if (canPayManaCost(workingPool, cost, additionalGeneric, xValue)) break;
+      if (used.has(s.instanceId) || !s.fallbackColorlessTap) continue;
+      used.add(s.instanceId);
+      workingPool.C += 1;
+      const bonusMana = s.bonusMana && s.bonusMana.length > 0 ? [...s.bonusMana] : undefined;
+      if (bonusMana) {
+        for (const bc of bonusMana) workingPool[bc] += 1;
+      }
+      taps.push({
+        instanceId: s.instanceId,
+        color: 'C',
+        amount: 1,
+        bonusMana,
+      });
+    }
   }
 
   if (!canPayManaCost(workingPool, cost, additionalGeneric, xValue)) {

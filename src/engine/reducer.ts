@@ -71,6 +71,7 @@ import {
   getPlayerEmblems,
   getPlayerEnergy,
   hasCastMatchingSpellThisTurn,
+  hasInstanceSubtype,
   matchesSpellCostFilter,
   setPlayerEnergy,
 } from './dynamicRuntime';
@@ -2199,7 +2200,8 @@ function isValidExplicitTarget(
   ref: TargetRef,
   reqKind: RequiredTargetKind | null,
   sourceCardInst?: CardInstance,
-  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
+  effectiveEffects?: CompiledCardEffect[]
 ): boolean {
   if (ref.type === 'player') {
     if (reqKind && reqKind !== 'any' && reqKind !== 'player') return false;
@@ -2209,6 +2211,23 @@ function isValidExplicitTarget(
     const sItem = state.stack.find((s) => s.id === ref.stackItemId);
     if (!sItem) return false;
     if (sItem.kind === 'activated_ability' || sItem.kind === 'triggered_ability') {
+      if (effectiveEffects) {
+        const effTargetsLoyalty = effectiveEffects.some((e) =>
+          e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:counter:loyalty_ability')
+        );
+        if (effTargetsLoyalty) {
+          const sCard = sItem.card ?? state.cards[sItem.sourceInstanceId]?.card;
+          return sItem.kind === 'activated_ability' && Boolean(sCard && isPlaneswalker(sCard));
+        }
+        if (reqKind === 'spell_or_ability') return true;
+        return effectiveEffects.some((e) =>
+          e.actions.some(
+            (a) =>
+              a.type === 'scripted_handler' &&
+              (a.scriptId === 'v4:counter:ability' || a.scriptId.startsWith('counter_ability:'))
+          )
+        );
+      }
       const srcOracle = (sourceCardInst?.card.oracleText ?? '').toLowerCase();
       const targetsLoyalty = /\bloyalty\s+ability\b/.test(srcOracle);
       if (targetsLoyalty) {
@@ -2814,17 +2833,12 @@ export function getLegalActions(
           const curLvl = parseInt(getInternalTagValue(c, 'class_level') ?? '1', 10) || 1;
           if (curLvl !== targetLvl - 1) return false;
         }
-        // Kogla, the Titan Ape: {1}{G} bounce requires controlling a targetable Human
+        // Kogla, the Titan Ape: {1}{G} bounce requires controlling a targetable Human (Layer 1/4 & face-down aware)
         if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:kogla_bounce_human')) {
           const hasOwnHuman = state.zones.battlefield.some((bid) => {
             const b = state.cards[bid];
-            if (!b || isPhasedOut(b) || b.controllerId !== playerId || bid === id) return false;
-            const bChars = boardLayerMap?.[bid];
-            const isHuman = bChars
-              ? bChars.subtypes.some((s) => s.toLowerCase() === 'human') || hasKeyword(bChars.keywords, 'changeling')
-              : getActiveFaceTypeLine(b).toLowerCase().includes('human') ||
-                hasKeyword(b.card.keywords ?? [], 'changeling');
-            return isHuman && canTargetPermanent(state, bid, playerId, boardLayerMap);
+            if (!b || isPhasedOut(b) || b.faceDown || b.controllerId !== playerId || bid === id) return false;
+            return hasInstanceSubtype(state, b, 'human') && canTargetPermanent(state, bid, playerId, boardLayerMap);
           });
           if (!hasOwnHuman) return false;
         }
@@ -2847,7 +2861,7 @@ export function getLegalActions(
           const attachedLand = c.attachedTo ? state.cards[c.attachedTo] : undefined;
           if (!attachedLand || attachedLand.zone !== 'battlefield' || attachedLand.tapped) return false;
         }
-        // The Odd Acorn Gang: sorcery-speed & requires an untapped Squirrel
+        // The Odd Acorn Gang: sorcery-speed & requires an untapped Squirrel (Layer 1/4 & face-down aware)
         if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:odd_acorn_gang_pump')) {
           if (!sorceryTiming) return false;
           const hasUntappedSq = state.zones.battlefield.some((bid) => {
@@ -2855,9 +2869,10 @@ export function getLegalActions(
             return Boolean(
               b &&
                 !isPhasedOut(b) &&
+                !b.faceDown &&
                 b.controllerId === playerId &&
                 !b.tapped &&
-                b.card.typeLine.toLowerCase().includes('squirrel') &&
+                hasInstanceSubtype(state, b, 'squirrel') &&
                 (!b.summoningSick || hasKeyword(getEffectiveKeywords(state, bid, boardLayerMap), 'haste'))
             );
           });
@@ -5861,6 +5876,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       const modalSpec = parseModalChoices(cardInst.card.oracleText ?? '', cardInst.card.typeLine);
       let effectiveEffects = compiled.effects;
       let legalModalModeIndices: number[] | undefined;
+      const chosenModalSpecs: Array<{
+        clause: string;
+        effects: CompiledCardEffect[];
+        reqKind: RequiredTargetKind | null;
+      }> = [];
       if (modalSpec) {
         if (action.chosenModes && action.chosenModes.length > 0) {
           if (
@@ -5885,6 +5905,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
               if (reqSingle && getLegalTargetsForKind(next, player.id, reqSingle).length === 0) {
                 return fail(`Selected mode for ${cardInst.card.name} has no legal targets.`);
               }
+              chosenModalSpecs.push({ clause, effects: singleEffs, reqKind: reqSingle });
             }
             effectiveEffects = compileModalModeClauses(cardInst.card, modeClauses);
           }
@@ -5911,11 +5932,62 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       const targets: TargetRef[] = action.targets ? [...action.targets] : [];
 
       if (targets.length > 0) {
-        for (const ref of targets) {
-          if (!isValidExplicitTarget(next, player.id, ref, reqTarget, cardInst)) {
-            return fail(
-              `Invalid target for ${cardInst.card.name} (wrong type, wrong zone, or protected by Hexproof/Shroud).`
-            );
+        if (chosenModalSpecs.length > 0) {
+          for (const ref of targets) {
+            const matchesAnyMode = chosenModalSpecs.some((ms) => {
+              if (ref.type === 'stack') {
+                const modeTargetsStack =
+                  ms.reqKind === 'spell' ||
+                  ms.reqKind === 'spell_or_ability' ||
+                  ms.reqKind === 'noncreature_spell' ||
+                  ms.reqKind === 'sorcery_spell' ||
+                  ms.reqKind === 'instant_spell' ||
+                  ms.effects.some((e) =>
+                    e.actions.some(
+                      (a) =>
+                        a.type === 'scripted_handler' &&
+                        (a.scriptId === 'v4:counter:loyalty_ability' ||
+                          a.scriptId === 'v4:counter:ability' ||
+                          a.scriptId.startsWith('counter_ability:'))
+                    )
+                  );
+                if (!modeTargetsStack) return false;
+                return isValidExplicitTarget(next, player.id, ref, ms.reqKind, cardInst, undefined, ms.effects);
+              }
+              if (ref.type === 'player') {
+                const modeTargetsPlayer =
+                  ms.reqKind === 'player' ||
+                  ms.reqKind === 'any' ||
+                  (ms.reqKind === null && /\btarget\s+(?:player|opponent)\b/i.test(ms.clause));
+                if (!modeTargetsPlayer) return false;
+                return isValidExplicitTarget(next, player.id, ref, ms.reqKind, cardInst, undefined, ms.effects);
+              }
+              // ref.type === 'card'
+              const modeTargetsCard =
+                (ms.reqKind !== null &&
+                  ms.reqKind !== 'player' &&
+                  ms.reqKind !== 'spell' &&
+                  ms.reqKind !== 'spell_or_ability' &&
+                  ms.reqKind !== 'noncreature_spell' &&
+                  ms.reqKind !== 'sorcery_spell' &&
+                  ms.reqKind !== 'instant_spell') ||
+                (ms.reqKind === null && /\btarget\b/i.test(ms.clause) && !/\btarget\s+(?:player|opponent|spell|loyalty|activated|triggered)\b/i.test(ms.clause));
+              if (!modeTargetsCard) return false;
+              return isValidExplicitTarget(next, player.id, ref, ms.reqKind, cardInst, undefined, ms.effects);
+            });
+            if (!matchesAnyMode) {
+              return fail(
+                `Invalid target for ${cardInst.card.name} (wrong type, wrong zone, or protected by Hexproof/Shroud).`
+              );
+            }
+          }
+        } else {
+          for (const ref of targets) {
+            if (!isValidExplicitTarget(next, player.id, ref, reqTarget, cardInst, undefined, effectiveEffects)) {
+              return fail(
+                `Invalid target for ${cardInst.card.name} (wrong type, wrong zone, or protected by Hexproof/Shroud).`
+              );
+            }
           }
         }
       } else if (reqTarget) {
@@ -6404,19 +6476,17 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
-      // Kogla, the Titan Ape: {1}{G} bounce requires controlling a legal Human target
+      // Kogla, the Titan Ape: {1}{G} bounce requires controlling a legal Human target (Layer 1/4 & face-down aware)
       const isKoglaBounce = chosen.actions.some(
         (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:kogla_bounce_human'
       );
       if (isKoglaBounce) {
         const isLegalOwnHuman = (cid: string): boolean => {
           const b = next.cards[cid];
-          if (!b || b.zone !== 'battlefield' || isPhasedOut(b) || b.controllerId !== player.id) return false;
-          const isHuman =
-            getActiveFaceTypeLine(b).toLowerCase().includes('human') ||
-            hasKeyword(b.card.keywords ?? [], 'changeling') ||
-            /\bchangeling\b/i.test(b.card.oracleText ?? '');
-          return isHuman && canTargetPermanent(next, cid, player.id);
+          if (!b || b.zone !== 'battlefield' || isPhasedOut(b) || b.faceDown || b.controllerId !== player.id) {
+            return false;
+          }
+          return hasInstanceSubtype(next, b, 'human') && canTargetPermanent(next, cid, player.id);
         };
         if (actTargets.length > 0) {
           const ref = actTargets[0];
@@ -6462,7 +6532,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         return fail(`${perm.card.name}: X must be 1 or greater.`);
       }
 
-      // Chatterfang: validate explicit X <= number of Squirrels controlled (while allowing X=0!)
+      // Chatterfang: validate explicit X <= number of Squirrels controlled (Layer 1/4 aware, allowing X=0!)
       const isChatterfangAct = chosen.actions.some(
         (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:chatterfang_pump'
       );
@@ -6472,9 +6542,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           return Boolean(
             b &&
               !isPhasedOut(b) &&
+              !b.faceDown &&
               b.controllerId === player.id &&
-              (getActiveFaceTypeLine(b).toLowerCase().includes('squirrel') ||
-                hasKeyword(b.card.keywords ?? [], 'changeling'))
+              hasInstanceSubtype(next, b, 'squirrel')
           );
         }).length;
         if (action.xValue > sqCount) {
@@ -6494,10 +6564,10 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           return Boolean(
             b &&
               !isPhasedOut(b) &&
+              !b.faceDown &&
               b.controllerId === player.id &&
               !b.tapped &&
-              (getActiveFaceTypeLine(b).toLowerCase().includes('squirrel') ||
-                hasKeyword(b.card.keywords ?? [], 'changeling')) &&
+              hasInstanceSubtype(next, b, 'squirrel') &&
               (!b.summoningSick || hasKeyword(getEffectiveKeywords(next, bid), 'haste'))
           );
         });

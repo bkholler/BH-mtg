@@ -19,6 +19,7 @@ import {
   getEffectivePowerToughness,
   hasActiveLayerEffects,
   hasKeyword,
+  isActiveAura,
   isActiveCreature,
   isActiveLand,
   isActivePlaneswalker,
@@ -6036,6 +6037,8 @@ function executeAction(
       );
       if (targetCreature) {
         equipment.attachedTo = targetCreature.instanceId;
+        setInternalTag(equipment, 'attached_turn', String(state.turnNumber));
+        setInternalTag(equipment, 'attached_seq', String(state.actionSequence));
         events.push(`${equipment.card.name} attaches to ${targetCreature.card.name}.`);
       }
       return undefined;
@@ -6220,6 +6223,8 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
           return { events };
         }
         cardInst.attachedTo = playerRef.playerId;
+        setInternalTag(cardInst, 'attached_turn', String(state.turnNumber));
+        setInternalTag(cardInst, 'attached_seq', String(state.actionSequence));
       } else if (isAura(cardInst.card) && !isGraveyardReanimationAura) {
         // Set controller BEFORE host check so "Enchant creature you control" checks against caster!
         cardInst.controllerId = item.controllerId;
@@ -6243,8 +6248,10 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
           );
           return { events };
         }
-        // CR 303.4f: Attach Aura BEFORE entering battlefield / firing ETB triggers!
+        // CR 303.4f & 613.7d: Attach Aura BEFORE entering battlefield / firing ETB triggers and stamp attachment timestamp!
         cardInst.attachedTo = auraTarget.instanceId;
+        setInternalTag(cardInst, 'attached_turn', String(state.turnNumber));
+        setInternalTag(cardInst, 'attached_seq', String(state.actionSequence));
       } else if (isGraveyardReanimationAura && item.targets.length > 0) {
         // CR 608.2b: If an explicit graveyard creature target left the graveyard before resolution, fizzle cleanly
         const hasLegalGyTarget = item.targets.some((ref) => {
@@ -6336,6 +6343,9 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
             cardInst.activeFaceIndex !== 1 &&
             (isOwnOnlyClone || isAnyCreatureClone || isArtifactOrCreatureClone || isNonlandClone)
           ) {
+            const cloneLayerMap = hasActiveLayerEffects(state)
+              ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+              : null;
             let bestHost: CardInstance | null = null;
             let bestScore = -1;
             for (const bid of state.zones.battlefield) {
@@ -6343,17 +6353,23 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
               const cand = state.cards[bid];
               if (!cand || isPhasedOut(cand)) continue;
               if (isOwnOnlyClone && cand.controllerId !== item.controllerId) continue;
+              const chars = cloneLayerMap?.[bid];
+              const candIsLand = chars ? chars.isLand : isLand(cand.card);
+              const candIsCrea = chars ? chars.isCreature : isActiveCreature(cand, state.turnNumber);
+              const candIsArt = chars ? chars.isArtifact : isArtifact(cand.card);
+              const candIsPw = chars ? chars.isPlaneswalker : isActivePlaneswalker(cand);
+              const candIsAura = isActiveAura(cand);
               const matchesType = isNonlandClone
-                ? !isLand(cand.card)
+                ? !candIsLand && !candIsAura
                 : isArtifactOrCreatureClone
-                  ? isCreature(cand.card) || isArtifact(cand.card) || Boolean(cand.faceDown)
+                  ? candIsCrea || candIsArt || Boolean(cand.faceDown)
                   : enteredNameLow === 'spark double'
-                    ? isCreature(cand.card) || isPlaneswalker(cand.card) || Boolean(cand.faceDown)
-                    : isCreature(cand.card) || Boolean(cand.faceDown);
+                    ? candIsCrea || candIsPw || Boolean(cand.faceDown)
+                    : candIsCrea || Boolean(cand.faceDown);
               if (!matchesType) continue;
-              const pt = getEffectivePowerToughness(state, bid);
+              const pt = candIsCrea || cand.faceDown ? getEffectivePowerToughness(state, bid, cloneLayerMap) : null;
               const score =
-                isCreature(cand.card) || cand.faceDown
+                candIsCrea || cand.faceDown
                   ? (pt?.power ?? 0) * 2 + (pt?.toughness ?? 0) + (cand.card.cmc ?? 0)
                   : (cand.card.cmc ?? 0) * 2 + 1;
               if (score > bestScore) {
@@ -6461,14 +6477,34 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
                 const rootTemplateId =
                   (hostIsClone ? getInternalTagValue(bestHost, 'sakashima_copy_source_id') : null) ?? bestHost.instanceId;
                 setInternalTag(cardInst, 'sakashima_copy_source_id', rootTemplateId);
-                if (isSparkDouble) {
-                  if (copiedIsCreature) {
-                    const cRep = applyCounterReplacements(state, enteredId, '+1/+1', 1, 'etb');
-                    cardInst.counters['+1/+1'] = (cardInst.counters['+1/+1'] ?? 0) + cRep.finalAmount;
-                  } else if (copiedIsPlaneswalker) {
-                    const startLoy = parseInt(bestHost.card.loyalty ?? '3', 10) || 3;
-                    const cRep = applyCounterReplacements(state, enteredId, 'loyalty', startLoy + 1, 'etb');
+                const templateInst = state.cards[rootTemplateId];
+                const templateCard = templateInst?.card ?? bestHost.card;
+                // CR 306.5b / 707.2: ANY clone copying a Planeswalker enters with the copied template's printed starting loyalty
+                // (+1 additional loyalty counter ONLY if the clone is Spark Double; NEVER reading current/accumulated counters!)
+                if (copiedIsPlaneswalker) {
+                  const templateFace =
+                    templateInst?.activeFaceIndex !== undefined && templateCard.cardFaces?.[templateInst.activeFaceIndex]
+                      ? templateCard.cardFaces[templateInst.activeFaceIndex]
+                      : templateCard;
+                  const startLoy = parseInt(templateFace.loyalty ?? templateCard.loyalty ?? '3', 10) || 3;
+                  const cRep = applyCounterReplacements(
+                    state,
+                    enteredId,
+                    'loyalty',
+                    startLoy + (isSparkDouble ? 1 : 0),
+                    'etb',
+                    { actingPlayerId: item.controllerId }
+                  );
+                  if (cRep.finalAmount > 0) {
                     cardInst.counters['loyalty'] = (cardInst.counters['loyalty'] ?? 0) + cRep.finalAmount;
+                  }
+                }
+                if (isSparkDouble && copiedIsCreature) {
+                  const cRep = applyCounterReplacements(state, enteredId, '+1/+1', 1, 'etb', {
+                    actingPlayerId: item.controllerId,
+                  });
+                  if (cRep.finalAmount > 0) {
+                    cardInst.counters['+1/+1'] = (cardInst.counters['+1/+1'] ?? 0) + cRep.finalAmount;
                   }
                 }
                 events.push(
@@ -6476,7 +6512,6 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
                 );
 
                 // CR 707.2: Clone entering as a copy of a permanent with self-ETB triggers fires those copied ETB triggers!
-                const templateCard = state.cards[rootTemplateId]?.card ?? bestHost.card;
                 const hostCompiled = compileCard(templateCard);
                 for (const heff of hostCompiled.effects) {
                   if (heff.timing !== 'triggered' || heff.trigger !== 'etb') continue;

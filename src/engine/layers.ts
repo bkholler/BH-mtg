@@ -501,13 +501,20 @@ function getPermanentTimestamp(instance: CardInstance, bfIndex: number): LayerTi
     if (noteAttachedTurn !== undefined) {
       return {
         turn: noteAttachedTurn,
-        order: getNumericNoteTag(instance.notes, '__attached_seq') ?? bfIndex,
+        order: getNumericNoteTag(instance.notes, '__attached_seq') ?? getNumericNoteTag(instance.notes, '__etb_seq') ?? bfIndex,
       };
     }
     if (instance.counters?.['__attached_turn'] !== undefined) {
       return {
         turn: instance.counters['__attached_turn'],
         order: instance.counters['__attached_seq'] ?? bfIndex,
+      };
+    }
+    const etbSeq = getNumericNoteTag(instance.notes, '__etb_seq');
+    if (etbSeq !== undefined) {
+      return {
+        turn: instance.enteredBattlefieldTurn ?? 0,
+        order: etbSeq,
       };
     }
   }
@@ -1393,11 +1400,13 @@ function collectLayer4Effects(
         const bTurn = parseInt(tsParts[0], 10);
         const bOrder = parseInt(tsParts[1], 10);
         if (!Number.isNaN(bTurn) && !Number.isNaN(bOrder)) {
-          bearTs = { turn: bTurn, order: bOrder };
+          // +0.5 places Beorn's resolution strictly AFTER Auras attached at <= bOrder,
+          // and strictly BEFORE Auras cast/attached at any later actionSequence (> bOrder) on the same turn (CR 613.7b/d)!
+          bearTs = { turn: bTurn, order: bOrder + 0.5 };
         }
       } else {
         // Fallback for legacy `__added_subtype_bear:1` tag: timestamp AFTER current battlefield permanents
-        bearTs = { turn: state.turnNumber, order: state.zones.battlefield.length + w.bfIndex + 1 };
+        bearTs = { turn: state.turnNumber, order: Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 1 };
       }
       effects.push({
         id: `L4_beorn_bear_${bfId}`,
