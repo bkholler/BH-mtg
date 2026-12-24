@@ -1112,16 +1112,31 @@ function parseSingleV4KeywordItem(
     };
   }
 
-  // 11. Affinity for <anything> / Offering / Undaunted / Imprint / Champion / Soulshift / Banding
-  const affinityMatch = cleaned.match(/^affinity\s+for\s+[a-z\s'-]+$/i);
+  // 11. Affinity for <anything> — ALWAYS self-only cost reduction (`self`), NEVER global (`any`)!
+  const affinityMatch = cleaned.match(/^affinity\s+for\s+([a-z\s'-]+)$/i);
   if (affinityMatch) {
+    const affTarget = affinityMatch[1].trim().toLowerCase();
+    const affMetric =
+      affTarget === 'artifacts'
+        ? 'own_artifacts'
+        : affTarget === 'enchantments'
+        ? 'own_enchantments'
+        : affTarget === 'auras'
+        ? 'own_auras'
+        : affTarget === 'equipment'
+        ? 'own_equipment'
+        : affTarget === 'creatures'
+        ? 'own_creatures'
+        : affTarget === 'historic' || affTarget === 'historic permanents'
+        ? 'own_historic'
+        : `tribe_${singularizeTribe(affTarget)}`;
     return {
       recognized: true,
       effects: [
         {
           id: `v4_kw:${slugify(cleaned)}`,
           timing: 'static',
-          actions: [{ type: 'scripted_handler', scriptId: 'v4:static:cost_reduce:any:own_artifacts' }],
+          actions: [{ type: 'scripted_handler', scriptId: `v4:static:cost_reduce:self:${affMetric}` }],
           description: cleaned,
           tier: 'compiled',
         },
@@ -1240,6 +1255,86 @@ export function parseV4KeywordLine(
  * `parseTriggerHeader`), so `compilerCoverage.test.ts` lines 2305-2313 (`parseTriggerHeader` unit assertions)
  * remain 100% green!
  */
+const V4_NON_TRIBE_ADJECTIVES = new Set([
+  'white',
+  'blue',
+  'black',
+  'red',
+  'green',
+  'colorless',
+  'multicolored',
+  'artifact',
+  'enchantment',
+  'creature',
+  'creatures',
+  'permanent',
+  'permanents',
+  'land',
+  'lands',
+  'planeswalker',
+  'planeswalkers',
+  'instant',
+  'sorcery',
+  'legendary',
+  'historic',
+  'modified',
+  'nontoken',
+  'token',
+  'tokens',
+  'other',
+  'another',
+  'nonland',
+  'nonbasic',
+  'flying',
+  'tapped',
+  'untapped',
+  'commander',
+  'attacking',
+  'blocking',
+  'goaded',
+  'equipped',
+  'enchanted',
+  'unblocked',
+  'noncreature',
+  'nonartifact',
+  'nonenchantment',
+  'nonhuman',
+  'your',
+  'an',
+  'a',
+  'one',
+  'more',
+  'each',
+  'any',
+  'all',
+]);
+
+/**
+ * Strictly validate and extract capitalized MTG creature/kindred tribes from a phrase such as
+ * `"Elf or Faerie"`, `"Dragon"`, or `"Goblin, Orc, or Elf"`.
+ * Rejects lowercase adjectives/colors (`"white"`, `"black"`, `"modified"`, `"flying"`) so
+ * case-insensitive outer regexes can NEVER misclassify colors or qualifiers as tribes!
+ */
+function extractValidCapitalizedTribes(rawSegment: string): string[] | null {
+  const cleaned = rawSegment.trim();
+  if (!cleaned) return null;
+  const parts = cleaned
+    .split(/,\s*or\s+|\s+or\s+|,\s*/i)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+  const tribes: string[] = [];
+  for (const part of parts) {
+    if (!/^[A-Z][a-z]+$/.test(part)) return null;
+    if (V4_NON_TRIBE_ADJECTIVES.has(part.toLowerCase())) return null;
+    const singular = singularizeTribe(part);
+    if (!tribes.includes(singular)) {
+      tribes.push(singular);
+    }
+  }
+  return tribes.length > 0 ? tribes : null;
+}
+
 export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4TriggerSpec | null {
   let working = stripReminderText(rawHeader).trim();
   if (!working) return null;
@@ -1294,13 +1389,13 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     return { kind: 'v4_your_postcombat_main', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^at\s+the\s+beginning\s+of\s+your\s+draw\s+step$/i.test(lower)) {
-    return { kind: 'v4_your_draw_step', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
+    return { kind: 'v4_your_draw_step', baseTrigger: 'draw_step', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^at\s+the\s+beginning\s+of\s+each\s+player's\s+draw\s+step$/i.test(lower)) {
-    return { kind: 'v4_each_draw_step', actorScope: 'any', conditionSlug, abilityWord, rawHeader: working };
+    return { kind: 'v4_each_draw_step', baseTrigger: 'draw_step', actorScope: 'any', conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^at\s+the\s+beginning\s+of\s+each\s+opponent's\s+draw\s+step$/i.test(lower)) {
-    return { kind: 'v4_opp_draw_step', actorScope: 'opponent', conditionSlug, abilityWord, rawHeader: working };
+    return { kind: 'v4_opp_draw_step', baseTrigger: 'draw_step', actorScope: 'opponent', conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^at\s+the\s+beginning\s+of\s+(?:your(?:\s+next)?|each|each\s+opponent's|the(?:\s+next)?)\s+(upkeep|end\s+step|combat|main\s+phase)$/i.test(lower)) {
     const isOpp = /opponent/i.test(lower);
@@ -1308,6 +1403,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     const isUpkeep = /upkeep/i.test(lower);
     const isEnd = /end\s+step/i.test(lower);
     const isMain = /main\s+phase/i.test(lower);
+    const isCombat = /\bcombat\b/i.test(lower);
     return {
       kind: isUpkeep
         ? isOpp ? 'each_opponent_upkeep' : isEach ? 'each_upkeep' : 'your_upkeep'
@@ -1315,8 +1411,10 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
         ? isOpp ? 'each_opponent_end_step' : isEach ? 'each_end_step' : 'your_end_step'
         : isMain
         ? 'v4_your_first_main'
+        : isEach
+        ? 'each_combat'
         : 'beginning_of_combat_your_turn',
-      baseTrigger: isUpkeep ? 'upkeep' : isEnd ? 'end_step' : undefined,
+      baseTrigger: isUpkeep ? 'upkeep' : isEnd ? 'end_step' : isCombat ? 'beginning_of_combat' : undefined,
       actorScope: isOpp ? 'opponent' : isEach ? 'any' : 'you',
       conditionSlug,
       abilityWord,
@@ -1327,7 +1425,14 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     return { kind: 'v4_class_level_up', actorScope: 'self', conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^at\s+the\s+beginning\s+of\s+(?:that\s+combat|combat\s+on\s+each\s+opponent's\s+turn|your\s+postcombat\s+main\s+phase)$/i.test(lower)) {
-    return { kind: 'v4_phase_step', actorScope: /opponent/i.test(lower) ? 'opponent' : 'you', conditionSlug, abilityWord, rawHeader: working };
+    return {
+      kind: 'v4_phase_step',
+      baseTrigger: /\bcombat\b/i.test(lower) ? 'beginning_of_combat' : undefined,
+      actorScope: /opponent/i.test(lower) ? 'opponent' : 'you',
+      conditionSlug,
+      abilityWord,
+      rawHeader: working,
+    };
   }
 
   // 3. Modern Self-ETB / Transform / Leaves / Enters-or-attacks / Enters-untapped
@@ -1379,7 +1484,8 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
       return {
         kind: 'v4_own_typed_etb',
         baseTrigger: 'etb',
-        actorScope: 'you',
+        actorScope: /you\s+control|under\s+your\s+control/i.test(lower) ? 'you' : 'any',
+        subjectFilter: slugify(lower),
         excludeSelf: /\banother\b|\bother\b/i.test(lower),
         nontokenOnly: /\bnontoken\b/i.test(lower),
         conditionSlug,
@@ -1418,26 +1524,49 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
         rawHeader: working,
       };
     }
-    // Tribal ETB: "Whenever ~ or another Dragon you control enters", "Whenever a Goblin you control enters", "Whenever another nontoken Elf you control enters"
-    const tribeEtb = working.match(
+    // Color-filtered ETB: "Whenever Ayara or another black creature enters under your control", "Whenever another white creature you control enters"
+    const colorEtb = working.match(
       new RegExp(
-        `^when(?:ever)?\\s+(?:${selfPat}\\s+or\\s+another|another|a|an|one\\s+or\\s+more)\\s+(?:nontoken\\s+)?([A-Z][a-z]+(?:\\s+or\\s+[A-Z][a-z]+)?)\\s+(?:creatures?\\s+)?(?:you\\s+control\\s+enters?|enters?(?:\\s+the\\s+battlefield)?(?:\\s+under\\s+your\\s+control)?)$`,
+        `^when(?:ever)?\\s+(?:${selfPat}\\s+or\\s+another|another|a|an|one\\s+or\\s+more)\\s+(?:nontoken\\s+)?(white|blue|black|red|green|colorless|multicolored)\\s+creatures?\\s+(?:you\\s+control\\s+enters?|enters?(?:\\s+the\\s+battlefield)?(?:\\s+under\\s+your\\s+control)?)$`,
         'i'
       )
     );
-    if (tribeEtb) {
-      const tribe = singularizeTribe(tribeEtb[1].split(/\s+/)[0]);
+    if (colorEtb) {
       return {
-        kind: `v4_tribe_etb_${tribe}`,
+        kind: 'v4_own_typed_etb',
         baseTrigger: 'etb',
         actorScope: /you\s+control|under\s+your\s+control/i.test(lower) ? 'you' : 'any',
-        subjectFilter: tribe,
+        subjectFilter: `${colorEtb[1].toLowerCase()}_creature`,
         excludeSelf: /^whenever\s+another\b/i.test(lower),
         nontokenOnly: /\bnontoken\b/i.test(lower),
         conditionSlug,
         abilityWord,
         rawHeader: working,
       };
+    }
+    // Tribal ETB (supports multi-tribe "Elf or Faerie", strictly case-sensitive capitalized tribes!):
+    const tribeEtb = working.match(
+      new RegExp(
+        `^when(?:ever)?\\s+(?:${selfPat}\\s+or\\s+another|another|a|an|one\\s+or\\s+more)\\s+(?:nontoken\\s+)?([A-Za-z]+(?:(?:,\\s*or\\s+|\\s+or\\s+|,\\s*)[A-Za-z]+)*)\\s+(?:creatures?\\s+)?(?:you\\s+control\\s+enters?|enters?(?:\\s+the\\s+battlefield)?(?:\\s+under\\s+your\\s+control)?)$`,
+        'i'
+      )
+    );
+    if (tribeEtb) {
+      const tribes = extractValidCapitalizedTribes(tribeEtb[1]);
+      if (tribes) {
+        const tribeKey = tribes.join('|');
+        return {
+          kind: `v4_tribe_etb_${tribeKey}`,
+          baseTrigger: 'etb',
+          actorScope: /you\s+control|under\s+your\s+control/i.test(lower) ? 'you' : 'any',
+          subjectFilter: tribeKey,
+          excludeSelf: /^whenever\s+another\b/i.test(lower),
+          nontokenOnly: /\bnontoken\b/i.test(lower),
+          conditionSlug,
+          abilityWord,
+          rawHeader: working,
+        };
+      }
     }
   }
 
@@ -1465,12 +1594,13 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     ) {
       return { kind: 'self_attacks', baseTrigger: 'attacks', actorScope: 'self', conditionSlug, abilityWord, rawHeader: working };
     }
-    if (/^whenever\s+(?:a|another|one\s+or\s+more)\s+(?:nontoken\s+)?(?:legendary\s+|modified\s+|goaded\s+|token\s+|artifact\s+|enchantment\s+)?creatures?(?:\s+you\s+control)?(?:\s+with\s+[^,]+)?\s+attacks?(?:\s+alone|\s+a\s+player|\s+an\s+opponent|\s+you)?$/i.test(lower)) {
-      const isOpp = /\battacks?\s+you\b/i.test(lower);
+    if (/^whenever\s+(?:a|another|one\s+or\s+more)\s+(?:nontoken\s+)?(?:legendary\s+|modified\s+|goaded\s+|token\s+|artifact\s+|enchantment\s+)?creatures?(?:\s+(?:you\s+control|an\s+opponent\s+controls|your\s+opponents\s+control))?(?:\s+with\s+[^,]+)?\s+attacks?(?:\s+alone|\s+a\s+player|\s+an\s+opponent|\s+you(?:\s+or\s+a\s+planeswalker\s+you\s+control)?)?$/i.test(lower)) {
+      const isOpp = /\battacks?\s+you\b|\ban\s+opponent\s+controls\b|\byour\s+opponents\s+control\b/i.test(lower);
       return {
         kind: isOpp ? 'v4_opp_attacks' : 'own_creatures_attack',
         baseTrigger: 'attacks',
         actorScope: isOpp ? 'opponent' : /you\s+control/i.test(lower) ? 'you' : 'any',
+        excludeSelf: /\banother\b/i.test(lower),
         conditionSlug,
         abilityWord,
         rawHeader: working,
@@ -1482,38 +1612,88 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     if (/^whenever\s+your\s+commander\s+attacks$/i.test(lower)) {
       return { kind: 'own_creatures_attack', baseTrigger: 'attacks', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
     }
-    // Tribal attack trigger: "Whenever a Dragon you control attacks", "Whenever one or more Goblins you control attack"
+    // Tribal attack trigger: "Whenever a Dragon you control attacks", "Whenever one or more Goblins you control attack", "Whenever an Elf or Faerie you control attacks"
     const tribeAtk = working.match(
       new RegExp(
-        `^whenever\\s+(?:${selfPat}\\s+or\\s+another|another|a|an|one\\s+or\\s+more)\\s+(?:nontoken\\s+)?([A-Z][a-z]+)\\s+(?:creatures?\\s+)?you\\s+control\\s+attacks?(?:\\s+a\\s+player|\\s+an\\s+opponent)?$`,
+        `^whenever\\s+(?:${selfPat}\\s+or\\s+another|another|a|an|one\\s+or\\s+more)\\s+(?:nontoken\\s+)?([A-Za-z]+(?:(?:,\\s*or\\s+|\\s+or\\s+|,\\s*)[A-Za-z]+)*)\\s+(?:creatures?\\s+)?you\\s+control\\s+attacks?(?:\\s+a\\s+player|\\s+an\\s+opponent)?$`,
         'i'
       )
     );
     if (tribeAtk) {
-      const tribe = singularizeTribe(tribeAtk[1]);
-      return {
-        kind: `v4_tribe_attacks_${tribe}`,
-        baseTrigger: 'attacks',
-        actorScope: 'you',
-        subjectFilter: tribe,
-        conditionSlug,
-        abilityWord,
-        rawHeader: working,
-      };
+      const tribes = extractValidCapitalizedTribes(tribeAtk[1]);
+      if (tribes) {
+        const tribeKey = tribes.join('|');
+        return {
+          kind: `v4_tribe_attacks_${tribeKey}`,
+          baseTrigger: 'attacks',
+          actorScope: 'you',
+          subjectFilter: tribeKey,
+          excludeSelf: /^whenever\s+another\b/i.test(lower),
+          conditionSlug,
+          abilityWord,
+          rawHeader: working,
+        };
+      }
     }
-    // Blocked / blocks triggers
+    // Blocked / blocks triggers — NOT an 'attacks' trigger (honest baseTrigger: undefined until block-trigger event exists!)
     if (/^whenever\s+.+?\s+(?:becomes?\s+blocked|blocks)(?:\s+or\s+becomes\s+blocked)?$/i.test(lower)) {
-      return { kind: 'v4_combat_block', baseTrigger: 'attacks', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
+      return { kind: 'v4_combat_block', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
     }
   }
 
   // 6. Combat damage & Damage triggers
   if (/\bdeals?\s+(?:combat\s+|noncombat\s+)?damage\b|\bis\s+dealt\s+damage\b/i.test(lower)) {
-    if (/^whenever\s+(?:a|an|one\s+or\s+more)\s+([a-z\s-]+?)\s+deals?\s+combat\s+damage\s+to\s+(?:a\s+player|an\s+opponent|one\s+of\s+your\s+opponents|a\s+player\s+or\s+planeswalker)$/i.test(lower)) {
+    const groupCombatMatch = working.match(
+      /^whenever\s+(?:a|an|another|one\s+or\s+more)\s+(.+?)\s+deals?\s+combat\s+damage\s+to\s+(?:a\s+player|an\s+opponent|one\s+of\s+your\s+opponents|a\s+player\s+or\s+planeswalker)$/i
+    );
+    if (groupCombatMatch) {
+      const subjRaw = groupCombatMatch[1].trim();
+      const hasYouControl = /\byou\s+control$/i.test(subjRaw);
+      const subjNoCtrl = subjRaw
+        .replace(/\s+you\s+control$/i, '')
+        .replace(/^(?:nontoken|other|modified|unblocked)\s+/i, '')
+        .replace(/\s+creatures?$/i, '')
+        .trim();
+      const tribes = extractValidCapitalizedTribes(subjNoCtrl);
+      if (tribes) {
+        const tribeKey = tribes.join('|');
+        return {
+          kind: `v4_tribe_combat_damage_${tribeKey}`,
+          baseTrigger: 'deals_combat_damage_to_player',
+          actorScope: hasYouControl ? 'you' : 'any',
+          subjectFilter: tribeKey,
+          excludeSelf: /^whenever\s+another\b/i.test(lower),
+          conditionSlug,
+          abilityWord,
+          rawHeader: working,
+        };
+      }
       return {
         kind: 'own_creatures_combat_damage_player',
         baseTrigger: 'deals_combat_damage_to_player',
-        actorScope: /you\s+control|your\s+opponents/i.test(lower) ? 'you' : 'any',
+        actorScope: hasYouControl ? 'you' : 'any',
+        subjectFilter: slugify(subjRaw),
+        excludeSelf: /^whenever\s+another\b/i.test(lower),
+        conditionSlug,
+        abilityWord,
+        rawHeader: working,
+      };
+    }
+    if (/^whenever\s+equipped\s+creature\s+deals\s+(?:combat\s+)?damage\s+to\s+(?:a\s+player|an\s+opponent|a\s+player\s+or\s+planeswalker|a\s+creature)$/i.test(lower)) {
+      return {
+        kind: 'equipped_creature_combat_damage',
+        baseTrigger: 'deals_combat_damage_to_player',
+        actorScope: 'you',
+        conditionSlug,
+        abilityWord,
+        rawHeader: working,
+      };
+    }
+    if (/^whenever\s+enchanted\s+creature\s+deals\s+(?:combat\s+)?damage\s+to\s+(?:a\s+player|an\s+opponent|a\s+player\s+or\s+planeswalker|a\s+creature)$/i.test(lower)) {
+      return {
+        kind: 'enchanted_creature_combat_damage',
+        baseTrigger: 'deals_combat_damage_to_player',
+        actorScope: 'you',
         conditionSlug,
         abilityWord,
         rawHeader: working,
@@ -1521,7 +1701,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     }
     if (
       new RegExp(
-        `^whenever\\s+(?:${selfPat}|enchanted\\s+creature|equipped\\s+creature)\\s+deals\\s+(?:combat\\s+)?damage\\s+to\\s+(?:a\\s+player|an\\s+opponent|a\\s+player\\s+or\\s+planeswalker|a\\s+creature)$`,
+        `^whenever\\s+${selfPat}\\s+deals\\s+(?:combat\\s+)?damage\\s+to\\s+(?:a\\s+player|an\\s+opponent|a\\s+player\\s+or\\s+planeswalker|a\\s+creature)$`,
         'i'
       ).test(working)
     ) {
@@ -1587,26 +1767,29 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
         rawHeader: working,
       };
     }
-    // Tribal dies trigger
+    // Tribal dies trigger (multi-tribe + strictly capitalized!)
     const tribeDies = working.match(
       new RegExp(
-        `^when(?:ever)?\\s+(?:${selfPat}\\s+or\\s+another|another|a|an|one\\s+or\\s+more)\\s+(?:nontoken\\s+)?([A-Z][a-z]+)\\s+(?:creatures?\\s+)?(?:you\\s+control\\s+)?dies?$`,
+        `^when(?:ever)?\\s+(?:${selfPat}\\s+or\\s+another|another|a|an|one\\s+or\\s+more)\\s+(?:nontoken\\s+)?([A-Za-z]+(?:(?:,\\s*or\\s+|\\s+or\\s+|,\\s*)[A-Za-z]+)*)\\s+(?:creatures?\\s+)?(?:you\\s+control\\s+)?dies?$`,
         'i'
       )
     );
     if (tribeDies) {
-      const tribe = singularizeTribe(tribeDies[1]);
-      return {
-        kind: `v4_tribe_dies_${tribe}`,
-        baseTrigger: 'dies',
-        actorScope: /you\s+control/i.test(lower) ? 'you' : 'any',
-        subjectFilter: tribe,
-        excludeSelf: /^whenever\s+another\b/i.test(lower),
-        nontokenOnly: /\bnontoken\b/i.test(lower),
-        conditionSlug,
-        abilityWord,
-        rawHeader: working,
-      };
+      const tribes = extractValidCapitalizedTribes(tribeDies[1]);
+      if (tribes) {
+        const tribeKey = tribes.join('|');
+        return {
+          kind: `v4_tribe_dies_${tribeKey}`,
+          baseTrigger: 'dies',
+          actorScope: /you\s+control/i.test(lower) ? 'you' : 'any',
+          subjectFilter: tribeKey,
+          excludeSelf: /^whenever\s+another\b/i.test(lower),
+          nontokenOnly: /\bnontoken\b/i.test(lower),
+          conditionSlug,
+          abilityWord,
+          rawHeader: working,
+        };
+      }
     }
     if (/^whenever\s+(?:a|another)\s+(?:creature|permanent|token)(?:\s+you\s+control)?\s+leaves\s+the\s+battlefield$/i.test(lower)) {
       return {
@@ -1704,8 +1887,11 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
   if (new RegExp(`^whenever\\s+${selfPat}\\s+becomes\\s+(?:tapped|untapped)$`, 'i').test(working)) {
     return { kind: /untapped/i.test(lower) ? 'v4_self_untapped' : 'v4_self_tapped', actorScope: 'self', conditionSlug, abilityWord, rawHeader: working };
   }
-  if (/^whenever\s+(?:(?:you|a\s+player)\s+taps?\s+(?:a|an|this)\s+(?:land|permanent|creature|artifact|swamp|island|plains|mountain|forest)|enchanted\s+(?:land|plains|island|swamp|mountain|forest)\s+is\s+tapped)\s+for\s+(?:mana|\{[WUBRGC]\})$/i.test(lower)) {
-    return { kind: 'v4_tap_for_mana', actorScope: /a\s+player/i.test(lower) ? 'any' : 'you', conditionSlug, abilityWord, rawHeader: working };
+  if (/^whenever\s+(?:(?:you|a\s+player)\s+taps?\s+(?:a|an|this)\s+(?:basic\s+|snow\s+)?(?:land|permanent|creature|artifact|swamp|island|plains|mountain|forest)|(?:enchanted|a|an|this)\s+(?:basic\s+|snow\s+)?(?:land|permanent|creature|artifact|plains|island|swamp|mountain|forest)\s+(?:you\s+control\s+)?is\s+tapped)\s+for\s+(?:mana|\{[WUBRGC]\})$/i.test(lower)) {
+    const scope = /\b(?:enchanted|a\s+player|a\s+(?:basic\s+|snow\s+)?(?:land|plains|island|swamp|mountain|forest)\s+is\s+tapped)\b/i.test(lower) && !/\byou\s+control\b/i.test(lower)
+      ? 'any'
+      : 'you';
+    return { kind: 'v4_tap_for_mana', baseTrigger: 'tap_for_mana', actorScope: scope, conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^whenever\s+you\s+commit\s+a\s+crime$/i.test(lower)) {
     return { kind: 'v4_commit_crime', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
@@ -1738,13 +1924,24 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
       : /^whenever\s+a\s+player/i.test(lower)
       ? 'any'
       : 'you';
-    return { kind: `v4_event_${slugify(lower.replace(/^whenever\s+/, ''))}`, actorScope, conditionSlug, abilityWord, rawHeader: working };
+    const baseTrigger: TriggerCondition | undefined = /\bloses?\s+life\b/i.test(lower)
+      ? 'lose_life'
+      : /\bdiscards?\b/i.test(lower)
+      ? 'discard'
+      : /\bsacrifices?\b/i.test(lower)
+      ? 'sacrifice'
+      : /\bputs?\s+one\s+or\s+more\s+[+-]\d+\/[+-]\d+\s+counters\b/i.test(lower)
+      ? 'counters_put'
+      : /\bcreates?\b.*\btokens?\b/i.test(lower)
+      ? 'etb'
+      : undefined;
+    return { kind: `v4_event_${slugify(lower.replace(/^whenever\s+/, ''))}`, baseTrigger, actorScope, conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^whenever\s+one\s+or\s+more\s+[+-]\d+\/[+-]\d+\s+counters\s+are\s+put\s+on\s+.+$/i.test(lower)) {
-    return { kind: 'v4_counters_put', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
+    return { kind: 'v4_counters_put', baseTrigger: 'counters_put', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
   }
-  if (new RegExp(`^whenever\\s+(?:${selfPat}|a\\s+creature\\s+you\\s+control)\\s+becomes\\s+the\\s+target\\s+of\\s+a\\s+spell(?:\\s+or\\s+ability)?$`, 'i').test(working)) {
-    return { kind: 'v4_targeted', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
+  if (new RegExp(`^whenever\\s+(?:${selfPat}|a\\s+creature\\s+you\\s+control|a\\s+creature)\\s+becomes\\s+the\\s+target\\s+of\\s+a\\s+spell(?:\\s+or\\s+ability)?$`, 'i').test(working)) {
+    return { kind: 'v4_targeted', baseTrigger: 'becomes_target', actorScope: /you\s+control/i.test(lower) ? 'you' : /a\s+creature\s+becomes/i.test(lower) ? 'any' : 'self', conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^whenever\s+you\s+(?:exile\s+one\s+or\s+more\s+cards?|pay\s+\{e\}|get\s+one\s+or\s+more\s+\{e\})$/i.test(lower)) {
     return { kind: 'v4_resource_event', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
@@ -2113,7 +2310,7 @@ export function parseV4StaticLine(
       actions: [
         {
           type: 'scripted_handler',
-          scriptId: metric ? `v4:static:cost_reduce:any:${metric}` : 'v4:static:ability:self_cost_reduction',
+          scriptId: metric ? `v4:static:cost_reduce:self:${metric}` : 'v4:static:ability:self_cost_reduction',
         },
       ],
       description: cleaned,
@@ -2268,6 +2465,22 @@ export function parseV4StaticLine(
         ? 'own_commanders'
         : subj === 'all creatures'
         ? 'all_creatures'
+        : subj === 'other artifacts you control'
+        ? 'other_own_artifacts'
+        : subj === 'artifacts you control'
+        ? 'own_artifacts'
+        : subj === 'other permanents you control'
+        ? 'other_own_permanents'
+        : subj === 'permanents you control'
+        ? 'own_permanents'
+        : subj === 'other lands you control'
+        ? 'other_own_lands'
+        : subj === 'lands you control'
+        ? 'own_lands'
+        : subj === 'other enchantments you control'
+        ? 'other_own_enchantments'
+        : subj === 'enchantments you control'
+        ? 'own_enchantments'
         : subj.startsWith('other')
         ? 'other_own_creatures'
         : 'own_creatures';
@@ -2563,7 +2776,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
     return [
       {
         type: 'scripted_handler',
-        scriptId: `v4:multi:v4:tokens:Incubator:0/0:C:1;;v4:counters:self:+1/+1:${incubateMatch[1].toLowerCase()}`,
+        scriptId: `v4:tokens:Incubator:0/0:C:1:counters=+1/+1:${incubateMatch[1].toLowerCase()}`,
       },
     ];
   }
@@ -2701,7 +2914,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   // "Double the number of +1/+1 counters on ..."
   if (/^double\s+the\s+number\s+of\s+(?:\+1\/\+1\s+)?counters\s+on\s+(?:target\s+creature|each\s+creature\s+you\s+control|it|.+)$/i.test(optSelf)) {
     const scope = /each\s+creature/i.test(optSelf) ? 'own_creatures' : 'target_creature';
-    return [{ type: 'scripted_handler', scriptId: `v4:counters:${scope}:+1/+1:self_counters` }];
+    return [{ type: 'scripted_handler', scriptId: `v4:counters:${scope}:+1/+1:double` }];
   }
 
   // "Move a/N/+1/+1 counter(s) from ... onto/to ..."
@@ -2807,9 +3020,17 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   if (/^choose\s+a\s+creature\s+type$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:noop:choose_type' }];
   }
+  // "Put N card(s) from your hand on top of your library [in any order]" (Riverwise Augur, Brainstorm-like)
+  const putHandTopMatch = optSelf.match(
+    /^put\s+(a|an|\w+|\d+)\s+cards?\s+from\s+your\s+hand\s+on\s+top\s+of\s+your\s+library(?:\s+in\s+any\s+order)?$/i
+  );
+  if (putHandTopMatch) {
+    const n = parseFixedAmount(putHandTopMatch[1]) ?? 1;
+    return [{ type: 'scripted_handler', scriptId: `v4:scry:put_top_${n}` }];
+  }
   if (
     new RegExp(`^shuffle\\s+(?:${selfPat}|it|your\\s+library|that\\s+card)\\s+into\\s+(?:its|your|their)\\s+owner(?:'s|s'?)\\s+library$`, 'i').test(optSelf) ||
-    /^(?:that\s+player\s+shuffles|each\s+player\s+shuffles(?:\s+their\s+library)?|put\s+the\s+rest\s+on\s+the\s+bottom\s+of\s+your\s+library(?:\s+in\s+(?:a\s+random|any)\s+order)?|put\s+the\s+rest\s+into\s+your\s+graveyard|put\s+them\s+back\s+in\s+any\s+order|put\s+(?:a|an|\w+|\d+)\s+cards?\s+from\s+your\s+hand\s+on\s+top\s+of\s+your\s+library\s+in\s+any\s+order)$/i.test(optSelf)
+    /^(?:that\s+player\s+shuffles|each\s+player\s+shuffles(?:\s+their\s+library)?|put\s+the\s+rest\s+on\s+the\s+bottom\s+of\s+your\s+library(?:\s+in\s+(?:a\s+random|any)\s+order)?|put\s+the\s+rest\s+into\s+your\s+graveyard|put\s+them\s+back\s+in\s+any\s+order)$/i.test(optSelf)
   ) {
     return [{ type: 'scripted_handler', scriptId: 'v4:noop:shuffle' }];
   }
@@ -2829,12 +3050,24 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   // -------------------------------------------------------------------------
   // 4. Mana Clauses (Chosen Color, Combination of Colors, Any Type a Land Could Produce, Scaled X Mana, Filter Mana)
   // -------------------------------------------------------------------------
-  if (/^add\s+(?:one\s+mana\s+of\s+(?:the\s+chosen\s+color|any\s+(?:color|type)\s+(?:that\s+a\s+land\s+(?:you\s+control|an\s+opponent\s+controls)\s+could\s+produce|that\s+land\s+produced|that\s+that\s+land\s+produced))|an\s+additional\s+one\s+mana\s+of\s+any\s+type\s+that\s+land\s+produced)$/i.test(text)) {
+  if (/^(?:(?:you|that\s+player|its\s+controller)\s+)?adds?\s+(?:one\s+mana\s+of\s+(?:the\s+chosen\s+color|any\s+(?:color|type)\s+(?:that\s+a\s+land\s+(?:you\s+control|an\s+opponent\s+controls)\s+could\s+produce|that\s+land\s+produced|that\s+that\s+land\s+produced))|an\s+additional\s+(?:one\s+)?mana\s+of\s+any\s+type\s+that\s+land\s+produced)$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:mana_add:any:1' }];
   }
-  const addAdditionalColor = text.match(/^add\s+an\s+additional\s+\{([WUBRGC])\}$/i);
-  if (addAdditionalColor) {
-    return [{ type: 'scripted_handler', scriptId: `v4:mana_add:${addAdditionalColor[1].toUpperCase()}:1` }];
+  const addAdditionalMana = text.match(
+    /^(?:(?:you|that\s+player|its\s+controller)\s+)?adds?\s+an\s+additional\s+((?:\{[WUBRGC]\})+)$/i
+  );
+  if (addAdditionalMana) {
+    const syms = Array.from(addAdditionalMana[1].matchAll(/\{([WUBRGC])\}/gi)).map((m) =>
+      m[1].toUpperCase()
+    );
+    if (syms.length > 0) {
+      const counts = new Map<string, number>();
+      for (const c of syms) counts.set(c, (counts.get(c) ?? 0) + 1);
+      return Array.from(counts.entries()).map(([c, amt]) => ({
+        type: 'scripted_handler' as const,
+        scriptId: `v4:mana_add:${c}:${amt}`,
+      }));
+    }
   }
   if (/^add\s+an\s+amount\s+of\s+mana\s+of\s+that\s+color\s+equal\s+to\s+your\s+devotion\s+to\s+that\s+color$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:mana_scaled:any:devotion_G' }];

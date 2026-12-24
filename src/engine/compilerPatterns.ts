@@ -2045,10 +2045,11 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
 
     if (dynAmount || trailingScale || isDynamicPT || parseFixedAmount(rawCount) === null) {
       const countPart = dynAmount?.formula ?? slugify(rawCount);
+      const kwSuffix = kwList.length > 0 ? `:${kwList.map(slugify).join('+')}` : '';
       return [
         {
           type: 'scripted_handler',
-          scriptId: `dynamic:create_token:${subject}:${countPart}:${rawPower}/${rawToughness}_${colors.join('') || 'C'}_${slugify(subtypeName)}${isTapped ? ':tapped' : ''}`,
+          scriptId: `dynamic:create_token:${subject}:${countPart}:${rawPower}/${rawToughness}_${colors.join('') || 'C'}_${slugify(subtypeName)}${kwSuffix}${isTapped ? ':tapped' : ''}`,
         },
       ];
     }
@@ -2341,7 +2342,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     if (subtypeLandMatch) {
       const subtypes = slugify(subtypeLandMatch[1]);
       const dest = toExile ? 'exile' : toGy ? 'graveyard' : toBattlefield ? 'battlefield' : toTop ? 'top_of_library' : 'hand';
-      const countPrefix = upTo ? `up_to_${count ?? 'x'}:` : count !== 1 ? `${count ?? 'x'}:` : '';
+      const countPrefix = upTo ? `up_to_${count ?? 'x'}:` : `${count ?? 'x'}:`;
       return [
         {
           type: 'scripted_handler',
@@ -2714,10 +2715,10 @@ export function parseTriggerHeader(rawHeader: string, card: CardData): ParsedTri
 
   // 2. Beginning of combat triggers
   if (/^at\s+the\s+beginning\s+of\s+combat\s+on\s+your\s+turn$/i.test(lower)) {
-    return { kind: 'beginning_of_combat_your_turn', actorScope: 'you', abilityWord, rawHeader: working };
+    return { kind: 'beginning_of_combat_your_turn', baseTrigger: 'beginning_of_combat', actorScope: 'you', abilityWord, rawHeader: working };
   }
   if (/^at\s+the\s+beginning\s+of\s+each\s+combat$/i.test(lower)) {
-    return { kind: 'each_combat', actorScope: 'any', abilityWord, rawHeader: working };
+    return { kind: 'each_combat', baseTrigger: 'beginning_of_combat', actorScope: 'any', abilityWord, rawHeader: working };
   }
 
   // 3. End step triggers
@@ -3004,7 +3005,14 @@ export function parseTriggerHeader(rawHeader: string, card: CardData): ParsedTri
     return { kind: 'self_attacks', baseTrigger: 'attacks', actorScope: 'self', abilityWord, rawHeader: working };
   }
   if (/^whenever\s+(?:one\s+or\s+more\s+creatures|a\s+creature|another\s+creature)\s+you\s+control\s+attacks?$/i.test(lower)) {
-    return { kind: 'own_creatures_attack', baseTrigger: 'attacks', actorScope: 'you', abilityWord, rawHeader: working };
+    return {
+      kind: 'own_creatures_attack',
+      baseTrigger: 'attacks',
+      actorScope: 'you',
+      excludeSelf: /\banother\b/i.test(lower),
+      abilityWord,
+      rawHeader: working,
+    };
   }
 
   // 10. Spell-cast triggers (STRICTLY anchored to $ + exact actor x spell-type classification!)
@@ -3079,10 +3087,10 @@ export function parseTriggerHeader(rawHeader: string, card: CardData): ParsedTri
         : obj === 'land'
         ? 'you_sacrifice_land'
         : 'you_sacrifice_permanent';
-    return { kind, actorScope: 'you', subjectFilter: obj, abilityWord, rawHeader: working };
+    return { kind, baseTrigger: 'sacrifice', actorScope: 'you', subjectFilter: obj, abilityWord, rawHeader: working };
   }
   if (/^whenever\s+a\s+player\s+sacrifices\s+(?:a|an)\s+(?:permanent|creature)$/i.test(lower)) {
-    return { kind: 'any_sacrifices_permanent', actorScope: 'any', abilityWord, rawHeader: working };
+    return { kind: 'any_sacrifices_permanent', baseTrigger: 'sacrifice', actorScope: 'any', abilityWord, rawHeader: working };
   }
 
   // 12. Draw card triggers (strictly anchored to $ — rejects "except the first one...", etc.)
@@ -3111,13 +3119,13 @@ export function parseTriggerHeader(rawHeader: string, card: CardData): ParsedTri
     return { kind: 'you_gain_life', baseTrigger: 'gain_life', actorScope: 'you', abilityWord, rawHeader: working };
   }
   if (/^whenever\s+an\s+opponent\s+loses\s+life$/i.test(lower)) {
-    return { kind: 'opponent_loses_life', actorScope: 'opponent', abilityWord, rawHeader: working };
+    return { kind: 'opponent_loses_life', baseTrigger: 'lose_life', actorScope: 'opponent', abilityWord, rawHeader: working };
   }
   if (/^whenever\s+you\s+discard\s+a\s+card$/i.test(lower)) {
-    return { kind: 'you_discard_card', actorScope: 'you', abilityWord, rawHeader: working };
+    return { kind: 'you_discard_card', baseTrigger: 'discard', actorScope: 'you', abilityWord, rawHeader: working };
   }
   if (/^whenever\s+an\s+opponent\s+discards\s+a\s+card$/i.test(lower)) {
-    return { kind: 'opponent_discards_card', actorScope: 'opponent', abilityWord, rawHeader: working };
+    return { kind: 'opponent_discards_card', baseTrigger: 'discard', actorScope: 'opponent', abilityWord, rawHeader: working };
   }
   if (new RegExp(`^whenever\\s+you\\s+cycle\\s+(?:a\\s+card|this\\s+card|${selfPattern})$`, 'i').test(working)) {
     return { kind: 'you_cycle', actorScope: 'you', abilityWord, rawHeader: working };
@@ -4289,6 +4297,28 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
         continue;
       }
 
+      // Honest Coverage Rule: Any compiled trigger whose lifecycle event is genuinely unimplemented
+      // (no baseTrigger and not one of the emitted phase triggers) MUST NOT classify as 'compiled'!
+      const isImplementedTrigger = Boolean(
+        headerSpec.baseTrigger ||
+          headerSpec.kind === 'v4_your_first_main' ||
+          headerSpec.kind === 'v4_your_postcombat_main'
+      );
+      if (!isImplementedTrigger) {
+        unrecognizedClauses.push(line);
+        if (actions.length > 0) {
+          effects.push({
+            id: `ext_trig:${headerSpec.kind}:${++effectIdxRef.n}`,
+            timing: 'triggered',
+            trigger: headerSpec.baseTrigger,
+            actions,
+            description: line,
+            tier: 'partial',
+          });
+        }
+        continue;
+      }
+
       recognizedSentences += matchedBodyClauses;
       unrecognizedClauses.push(...localUnrecognized);
       if (actions.length > 0) {
@@ -4509,10 +4539,18 @@ export function classifyCardCoverage(
   }
 
   const hasManualFallback = effects.some((e) => e.actions.some((a) => a.type === 'manual_fallback'));
+  const hasUnimplementedTrigger = effects.some(
+    (e) =>
+      e.timing === 'triggered' &&
+      !e.trigger &&
+      !e.id.startsWith('saga_ch_') &&
+      !e.id.includes('v4_your_first_main') &&
+      !e.id.includes('v4_your_postcombat_main')
+  );
   const hasRealEffects = effects.some((e) => e.actions.some((a) => a.type !== 'manual_fallback'));
 
   let tier: AutomationTier;
-  if (analysis.unrecognizedClauses.length === 0 && !hasManualFallback) {
+  if (analysis.unrecognizedClauses.length === 0 && !hasManualFallback && !hasUnimplementedTrigger) {
     tier = 'compiled';
   } else if (analysis.recognizedSentences > 0) {
     tier = 'partial';

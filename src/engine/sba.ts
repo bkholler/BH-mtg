@@ -9,6 +9,7 @@ import {
   createTokenCardInstance,
   getEffectiveKeywords,
   getEffectivePowerToughness,
+  hasActiveLayerEffects,
   hasKeyword,
   isActiveCreature,
   isArtifact,
@@ -19,6 +20,7 @@ import {
   isLegendary,
   isPlaneswalker,
 } from './cardUtils';
+import { evaluateContinuousEffects } from './layers';
 import {
   applyCounterReplacements,
   applyTokenReplacements,
@@ -44,6 +46,34 @@ export interface MoveCardOptions {
   events?: string[];
   onDied?: (instanceId: string, controllerId: string) => void;
   onEnteredBattlefield?: (instanceId: string) => void;
+}
+
+/** Hooks registered by `effects.ts` to avoid ESM cycle between `sba.ts` <-> `effects.ts`. */
+export interface ZoneTriggerHooks {
+  onTokenCreated?: (
+    state: GameState,
+    tokenInstanceId: string,
+    controllerId: string,
+    events: string[]
+  ) => void;
+  onLeftBattlefield?: (
+    state: GameState,
+    instanceId: string,
+    previousControllerId: string,
+    events: string[]
+  ) => void;
+  onSimultaneousBatchDied?: (
+    state: GameState,
+    diedBatch: Array<{ instanceId: string; controllerId: string; abilitiesRemoved?: boolean }>,
+    preDeathObservers: Array<{ instanceId: string; controllerId: string }>,
+    events: string[]
+  ) => void;
+}
+
+let zoneTriggerHooks: ZoneTriggerHooks | null = null;
+
+export function registerZoneTriggerHooks(hooks: ZoneTriggerHooks): void {
+  zoneTriggerHooks = hooks;
 }
 
 /**
@@ -307,7 +337,8 @@ export function moveCardToZone(
     });
   }
 
-  // Spawn replacement extra tokens (e.g. Kalitas Zombies) routed through CR 614 token replacements!
+  // Spawn replacement extra tokens (e.g. Kalitas Zombies) routed through CR 614 token replacements & firing ETB triggers!
+  const createdReplacementTokens: Array<{ id: string; controllerId: string }> = [];
   if (pendingExtraTokens && pendingExtraTokens.length > 0) {
     for (const spec of pendingExtraTokens) {
       const isCreatureTok = spec.typeLine.toLowerCase().includes('creature');
@@ -327,6 +358,7 @@ export function moveCardToZone(
           turnNumber: state.turnNumber,
         });
         state.zones.battlefield.push(tokId);
+        createdReplacementTokens.push({ id: tokId, controllerId: spec.controllerId });
       }
       if (tokRep.extraTokens && tokRep.extraTokens.length > 0) {
         for (const extra of tokRep.extraTokens) {
@@ -343,15 +375,25 @@ export function moveCardToZone(
               turnNumber: state.turnNumber,
             });
             state.zones.battlefield.push(extraId);
+            createdReplacementTokens.push({ id: extraId, controllerId: extra.controllerId });
           }
         }
       }
     }
+    if (zoneTriggerHooks?.onTokenCreated) {
+      const outEvents = options.events ?? [];
+      for (const tok of createdReplacementTokens) {
+        zoneTriggerHooks.onTokenCreated(state, tok.id, tok.controllerId, outEvents);
+      }
+    }
   }
 
-  // CR 111.7 & 603.10a: Tokens leaving battlefield briefly enter destination (firing `dies` triggers) BEFORE ceasing to exist
+  // CR 111.7 & 603.10a: Tokens leaving battlefield briefly enter destination (firing `dies` & `leaves_battlefield`) BEFORE ceasing to exist
   if (card.isToken && replacedZone !== 'battlefield') {
     card.zone = replacedZone;
+    if (fromZone === 'battlefield' && !options.isManualOverride) {
+      zoneTriggerHooks?.onLeftBattlefield?.(state, instanceId, previousControllerId, options.events ?? []);
+    }
     if (fromZone === 'battlefield' && replacedZone === 'graveyard' && options.onDied) {
       options.onDied(instanceId, previousControllerId);
     }
@@ -519,6 +561,9 @@ export function moveCardToZone(
     }
   }
 
+  if (fromZone === 'battlefield' && replacedZone !== 'battlefield' && !options.isManualOverride) {
+    zoneTriggerHooks?.onLeftBattlefield?.(state, instanceId, previousControllerId, options.events ?? []);
+  }
   if (diedFromBattlefield && options.onDied) {
     options.onDied(instanceId, previousControllerId);
   }
@@ -705,7 +750,10 @@ export function runStateBasedActions(
     }
 
     // 2. Creature lethal damage, <= 0 toughness, Planeswalker 0 loyalty, counter annihilation
+    // Snapshot battlefield BEFORE simultaneous SBA deaths so Blood Artist / Zulaport see all dying creatures (CR 603.10a)!
     const bfSnapshot = [...state.zones.battlefield];
+    const sbaDyingIds: Array<{ id: string; msg: string; cardName: string; prevCtrl: string }> = [];
+
     for (const id of bfSnapshot) {
       const inst = state.cards[id];
       if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) continue;
@@ -724,11 +772,12 @@ export function runStateBasedActions(
 
       // CR 704.5i: Planeswalker with 0 loyalty goes to owner's graveyard
       if (isPlaneswalker(inst.card) && (inst.counters['loyalty'] ?? 0) <= 0) {
-        const msg = `${inst.card.name} is put into its owner's graveyard (0 loyalty).`;
-        events.push(msg);
-        appendLog(state, 'zone', msg, { cardName: inst.card.name, instanceId: id });
-        moveCardToZone(state, id, 'graveyard', { events });
-        changed = true;
+        sbaDyingIds.push({
+          id,
+          msg: `${inst.card.name} is put into its owner's graveyard (0 loyalty).`,
+          cardName: inst.card.name,
+          prevCtrl: inst.controllerId,
+        });
         continue;
       }
 
@@ -744,11 +793,12 @@ export function runStateBasedActions(
 
       // CR 704.5f: 0 or less toughness ALWAYS puts creature into graveyard (ignores Indestructible!)
       if (pt.toughness <= 0) {
-        const msg = `${inst.card.name} dies (0 toughness).`;
-        events.push(msg);
-        appendLog(state, 'zone', msg, { cardName: inst.card.name, instanceId: id });
-        moveCardToZone(state, id, 'graveyard', { events, onDied: onCreatureDied });
-        changed = true;
+        sbaDyingIds.push({
+          id,
+          msg: `${inst.card.name} dies (0 toughness).`,
+          cardName: inst.card.name,
+          prevCtrl: inst.controllerId,
+        });
         continue;
       }
 
@@ -761,11 +811,95 @@ export function runStateBasedActions(
         removeInternalTag(inst, 'deathtouch_damaged');
       }
       if (hasLethalDamage && !isIndestructible) {
-        const msg = `${inst.card.name} dies from lethal damage.`;
-        events.push(msg);
-        appendLog(state, 'zone', msg, { cardName: inst.card.name, instanceId: id });
-        moveCardToZone(state, id, 'graveyard', { events, onDied: onCreatureDied });
-        changed = true;
+        sbaDyingIds.push({
+          id,
+          msg: `${inst.card.name} dies from lethal damage.`,
+          cardName: inst.card.name,
+          prevCtrl: inst.controllerId,
+        });
+      }
+    }
+
+    if (sbaDyingIds.length > 0) {
+      changed = true;
+      const layerMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+      if (sbaDyingIds.length === 1) {
+        const d = sbaDyingIds[0];
+        const deadInst = state.cards[d.id];
+        const deadBlocked = Boolean(deadInst?.faceDown || layerMap?.[d.id]?.abilitiesRemoved);
+        events.push(d.msg);
+        appendLog(state, 'zone', d.msg, { cardName: d.cardName, instanceId: d.id });
+        moveCardToZone(state, d.id, 'graveyard', {
+          events,
+          onDied: onCreatureDied
+            ? (deadId, deadCtrl) => {
+                if (deadBlocked && zoneTriggerHooks?.onSimultaneousBatchDied) {
+                  zoneTriggerHooks.onSimultaneousBatchDied(
+                    state,
+                    [{ instanceId: deadId, controllerId: deadCtrl, abilitiesRemoved: true }],
+                    [],
+                    events
+                  );
+                } else {
+                  onCreatureDied(deadId, deadCtrl);
+                }
+              }
+            : undefined,
+        });
+      } else {
+        // Compute pre-death observers ONCE filtering out phased-out, face-down, and Layer 6 abilitiesRemoved permanents!
+        const preDeathObservers = bfSnapshot
+          .map((id) => state.cards[id])
+          .filter(
+            (c): c is CardInstance =>
+              Boolean(
+                c &&
+                  c.zone === 'battlefield' &&
+                  !isPhasedOut(c) &&
+                  !c.faceDown &&
+                  !layerMap?.[c.instanceId]?.abilitiesRemoved
+              )
+          )
+          .map((c) => ({ instanceId: c.instanceId, controllerId: c.controllerId }));
+        const actuallyDied: Array<{ instanceId: string; controllerId: string; abilitiesRemoved?: boolean }> = [];
+        for (const d of sbaDyingIds) {
+          events.push(d.msg);
+          appendLog(state, 'zone', d.msg, { cardName: d.cardName, instanceId: d.id });
+          const dyingInst = state.cards[d.id];
+          const isTok = Boolean(dyingInst?.isToken);
+          const abilitiesRemoved = Boolean(dyingInst?.faceDown || layerMap?.[d.id]?.abilitiesRemoved);
+          moveCardToZone(state, d.id, 'graveyard', {
+            events,
+            onDied: (deadId, deadCtrl) => {
+              if (isTok) {
+                // Tokens cease to exist right after moveCardToZone returns; fire immediately for token
+                if (onCreatureDied) {
+                  if (zoneTriggerHooks?.onSimultaneousBatchDied) {
+                    zoneTriggerHooks.onSimultaneousBatchDied(
+                      state,
+                      [{ instanceId: deadId, controllerId: deadCtrl, abilitiesRemoved }],
+                      preDeathObservers,
+                      events
+                    );
+                  } else {
+                    onCreatureDied(deadId, deadCtrl);
+                  }
+                }
+              } else {
+                actuallyDied.push({ instanceId: deadId, controllerId: deadCtrl, abilitiesRemoved });
+              }
+            },
+          });
+        }
+        if (actuallyDied.length > 0 && onCreatureDied) {
+          if (zoneTriggerHooks?.onSimultaneousBatchDied) {
+            zoneTriggerHooks.onSimultaneousBatchDied(state, actuallyDied, preDeathObservers, events);
+          } else {
+            for (const d of actuallyDied) {
+              onCreatureDied(d.instanceId, d.controllerId);
+            }
+          }
+        }
       }
     }
 
@@ -828,8 +962,9 @@ export function runStateBasedActions(
           if (hasPendingEtbOnStack) {
             continue;
           }
-          inst.attachedTo = undefined;
-          moveCardToZone(state, id, 'graveyard', { events });
+          // Preserve inst.attachedTo into moveCardToZone so Control Magic returns host control,
+          // and pass onDied so Auras like Rancor fire their dies trigger (CR 704.5m)!
+          moveCardToZone(state, id, 'graveyard', { events, onDied: onCreatureDied });
           changed = true;
         }
       } else if (inst.attachedTo) {
