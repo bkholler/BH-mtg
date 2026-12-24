@@ -343,8 +343,9 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     canonicalName: 'Mana Vault',
     build: () => [
       manaEff('mana_vault_mana', [{ type: 'add_mana', colors: ['C'], amount: 3 }], '{T}: Add {C}{C}{C}.'),
-      manualStaticEff('mana_vault_doesnt_untap', "Mana Vault doesn't untap during your untap step."),
-      trigEff('mana_vault_upkeep_untap', 'upkeep', [sh('optional_do:pay_{4}->v4:untap:self')], 'At the beginning of your upkeep, you may pay {4}. If you do, untap Mana Vault.'),
+      staticEff('mana_vault_doesnt_untap', [sh('v4:static:ability:doesnt_untap')], "Mana Vault doesn't untap during your untap step."),
+      trigEff('mana_vault_upkeep_untap', 'upkeep', [sh('v4:mana_vault_upkeep_untap')], 'At the beginning of your upkeep, you may pay {4}. If you do, untap Mana Vault.'),
+      trigEff('mana_vault_draw_step_dmg', 'draw_step', [sh('v4:mana_vault_draw_damage')], 'At the beginning of your draw step, if Mana Vault is tapped, it deals 1 damage to you.'),
     ],
   },
   {

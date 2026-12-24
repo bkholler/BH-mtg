@@ -117,20 +117,298 @@ export function getFrontFaceTypeLine(card: CardData): string {
   return getCardTypeFlags(card).frontFaceTypeLine;
 }
 
+export function getActiveFaceIndex(instance: CardInstance): number {
+  return instance.activeFaceIndex ?? 0;
+}
+
 export function getActiveFaceTypeLine(instance: CardInstance): string {
+  const faceIdx = instance.activeFaceIndex ?? 0;
   if (
-    instance.activeFaceIndex !== undefined &&
-    instance.card.cardFaces?.[instance.activeFaceIndex]?.typeLine
+    instance.card.cardFaces &&
+    instance.card.cardFaces.length > 0 &&
+    instance.card.cardFaces[faceIdx]?.typeLine
   ) {
-    return instance.card.cardFaces[instance.activeFaceIndex].typeLine;
+    return instance.card.cardFaces[faceIdx].typeLine;
   }
-  if (instance.activeFaceIndex === 1) {
+  if (faceIdx === 1) {
     const slashIdx = instance.card.typeLine.indexOf('//');
     if (slashIdx > 0) {
       return instance.card.typeLine.slice(slashIdx + 2).trim();
     }
   }
   return getFrontFaceTypeLine(instance.card);
+}
+
+/** Return the active face's name for DFC/MDFC permanents (or full name for single-faced cards). */
+export function getActiveFaceName(instance: CardInstance): string {
+  const card = instance.card;
+  if (card.layout === 'split') return card.name;
+  const faceIdx = instance.activeFaceIndex ?? 0;
+  if (card.cardFaces && card.cardFaces.length > 0 && card.cardFaces[faceIdx]?.name) {
+    return card.cardFaces[faceIdx].name;
+  }
+  const slashIdx = card.name.indexOf(' // ');
+  if (slashIdx > 0) {
+    return faceIdx === 1 ? card.name.slice(slashIdx + 4).trim() : card.name.slice(0, slashIdx).trim();
+  }
+  return card.name;
+}
+
+/** Return the active face's Oracle text for DFC/MDFC permanents (never leaking the inactive face!). */
+export function getActiveFaceOracleText(instance: CardInstance): string {
+  const card = instance.card;
+  if (card.layout === 'split') return card.oracleText ?? '';
+  const faceIdx = instance.activeFaceIndex ?? 0;
+  if (card.cardFaces && card.cardFaces.length > 0) {
+    const face = card.cardFaces[faceIdx] ?? card.cardFaces[0];
+    if (face?.oracleText !== undefined) {
+      return face.oracleText;
+    }
+  }
+  const raw = card.oracleText ?? '';
+  if ((card.name.includes(' // ') || card.typeLine.includes(' // ')) && /\r?\n\/\/\r?\n|\s+\/\/\s+/.test(raw)) {
+    const parts = raw.split(/\r?\n\/\/\r?\n|\s+\/\/\s+/);
+    if (parts[faceIdx] !== undefined) {
+      return parts[faceIdx].trim();
+    }
+  }
+  return raw;
+}
+
+/** Return the active face's starting loyalty string (undefined when the active face is not a Planeswalker). */
+export function getActiveFaceLoyalty(instance: CardInstance): string | undefined {
+  const card = instance.card;
+  const faceIdx = instance.activeFaceIndex ?? 0;
+  if (card.cardFaces && card.cardFaces.length > 0) {
+    const face = card.cardFaces[faceIdx];
+    if (face) {
+      if (face.loyalty !== undefined) return face.loyalty;
+      if (!face.typeLine.toLowerCase().includes('planeswalker')) return undefined;
+    }
+  }
+  if (!getActiveFaceTypeLine(instance).toLowerCase().includes('planeswalker')) {
+    return undefined;
+  }
+  return card.loyalty;
+}
+
+/** True when `instance` is currently a Planeswalker on its active face (respecting clones, DFC `activeFaceIndex` & face-down). */
+export function isActivePlaneswalker(instance: CardInstance): boolean {
+  if (instance.faceDown) return false;
+  if (
+    instance.zone === 'battlefield' &&
+    (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 &&
+    instance.notes?.includes('__clone_card_types:')
+  ) {
+    for (const part of instance.notes.split(' | ')) {
+      const t = part.trim();
+      if (t.startsWith('__clone_card_types:')) {
+        return t.slice('__clone_card_types:'.length).toLowerCase().includes('planeswalker');
+      }
+    }
+  }
+  return getActiveFaceTypeLine(instance).toLowerCase().includes('planeswalker');
+}
+
+/** True when `instance` is currently an Artifact on its active face. */
+export function isActiveArtifact(instance: CardInstance): boolean {
+  if (instance.faceDown) return false;
+  return getActiveFaceTypeLine(instance).toLowerCase().includes('artifact');
+}
+
+/** True when `instance` is currently an Enchantment on its active face. */
+export function isActiveEnchantment(instance: CardInstance): boolean {
+  if (instance.faceDown) return false;
+  return getActiveFaceTypeLine(instance).toLowerCase().includes('enchantment');
+}
+
+/** True when `instance` is currently Legendary on its active face. */
+export function isActiveLegendary(instance: CardInstance): boolean {
+  if (instance.faceDown) return false;
+  return getActiveFaceTypeLine(instance).toLowerCase().includes('legendary');
+}
+
+function getCardFaceNamePair(card: CardData): [string, string] | null {
+  if (card.cardFaces && card.cardFaces.length >= 2) {
+    return [card.cardFaces[0].name ?? '', card.cardFaces[1].name ?? ''];
+  }
+  const slashIdx = card.name.indexOf(' // ');
+  if (slashIdx > 0) {
+    return [card.name.slice(0, slashIdx).trim(), card.name.slice(slashIdx + 4).trim()];
+  }
+  return null;
+}
+
+function getCardFaceOraclePair(card: CardData): [string, string] | null {
+  if (card.cardFaces && card.cardFaces.length >= 2) {
+    const o0 = card.cardFaces[0].oracleText ?? '';
+    const o1 = card.cardFaces[1].oracleText ?? '';
+    if (o0 || o1) return [o0, o1];
+  }
+  const raw = card.oracleText ?? '';
+  if ((card.name.includes(' // ') || card.typeLine.includes(' // ')) && /\r?\n\/\/\r?\n|\s+\/\/\s+/.test(raw)) {
+    const parts = raw.split(/\r?\n\/\/\r?\n|\s+\/\/\s+/);
+    if (parts.length >= 2) return [parts[0].trim(), parts[1].trim()];
+  }
+  return null;
+}
+
+function getCardFaceTypePair(card: CardData): [string, string] | null {
+  if (card.cardFaces && card.cardFaces.length >= 2) {
+    return [card.cardFaces[0].typeLine ?? '', card.cardFaces[1].typeLine ?? ''];
+  }
+  const slashIdx = card.typeLine.indexOf('//');
+  if (slashIdx > 0) {
+    return [card.typeLine.slice(0, slashIdx).trim(), card.typeLine.slice(slashIdx + 2).trim()];
+  }
+  return null;
+}
+
+function effectHasTransformSelf(eff: CompiledCardEffect): boolean {
+  return eff.actions.some(
+    (a) => a.type === 'scripted_handler' && a.scriptId.includes('transform_self')
+  );
+}
+
+/**
+ * Determine whether `eff` belongs to the currently active face of a DFC/MDFC permanent (`activeFaceIndex`: 0 or 1).
+ * Single-faced, split, and adventure cards return `true` in O(1) with zero allocation.
+ */
+export function effectBelongsToActiveFace(
+  instance: CardInstance,
+  eff: CompiledCardEffect,
+  allEffects?: readonly CompiledCardEffect[]
+): boolean {
+  const card = instance.card;
+  if (card.layout === 'split' || card.layout === 'adventure') return true;
+  const isDfc =
+    card.name.includes(' // ') ||
+    card.typeLine.includes(' // ') ||
+    (card.cardFaces !== undefined && card.cardFaces.length >= 2);
+  if (!isDfc) return true;
+
+  const activeIdx: 0 | 1 = (instance.activeFaceIndex ?? 0) === 1 ? 1 : 0;
+  const desc = (eff.description ?? '').trim();
+  const descLower = desc.toLowerCase();
+
+  // 1. Explicit face markers in hand-scripted descriptions (e.g. "+2 (Back):", "Back face Planeswalker:")
+  if (/\(back\)|\bback\s+face\b/.test(descLower)) {
+    return activeIdx === 1;
+  }
+  if (/\(front\)|\bfront\s+face\b/.test(descLower)) {
+    return activeIdx === 0;
+  }
+
+  // 2. Planeswalker loyalty abilities belong strictly to the Planeswalker face
+  const typePair = getCardFaceTypePair(card);
+  const isLoyaltyDesc =
+    eff.id.startsWith('ext_loyalty:') || /^[+−–-](?:\d+|x)\s*:|^0\s*:/i.test(desc);
+  if (isLoyaltyDesc && typePair) {
+    const f0Pw = typePair[0].toLowerCase().includes('planeswalker');
+    const f1Pw = typePair[1].toLowerCase().includes('planeswalker');
+    if (f1Pw && !f0Pw) return activeIdx === 1;
+    if (f0Pw && !f1Pw) return activeIdx === 0;
+  }
+
+  // 3. Per-face Oracle text matching (exact for Oracle-compiled & dual-face cardFaces entries)
+  const oraclePair = getCardFaceOraclePair(card);
+  if (oraclePair) {
+    const norm = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
+    const o0 = norm(oraclePair[0]);
+    const o1 = norm(oraclePair[1]);
+    const dNorm = norm(desc);
+    if (dNorm.length >= 8) {
+      // 3a. Check line-anchored ability match FIRST so a front-face static line ("Instant and sorcery spells you cast cost {1} less to cast.")
+      // NEVER falsely matches an embedded back-face loyalty clause ("+1: Until your next turn, instant and sorcery spells you cast cost {1} less to cast.")!
+      const lines0 = oraclePair[0].split(/\r?\n/).map(norm).filter(Boolean);
+      const lines1 = oraclePair[1].split(/\r?\n/).map(norm).filter(Boolean);
+      const line0 = lines0.some((l) => l === dNorm || l.startsWith(dNorm));
+      const line1 = lines1.some((l) => l === dNorm || l.startsWith(dNorm));
+      if (line0 && !line1) return activeIdx === 0;
+      if (line1 && !line0) return activeIdx === 1;
+
+      // 3b. Check exact full-string match next to avoid 48-char prefix collisions between faces (e.g. Sygg / Ashling / Brigid)!
+      const exact0 = o0.includes(dNorm);
+      const exact1 = o1.includes(dNorm);
+      if (exact0 && !exact1) return activeIdx === 0;
+      if (exact1 && !exact0) return activeIdx === 1;
+      if (exact0 && exact1) {
+        if (allEffects) {
+          const sameDescIndices = allEffects
+            .map((e, idx) => (norm(e.description ?? '') === dNorm && e.timing === eff.timing ? idx : -1))
+            .filter((idx) => idx !== -1);
+          // If only 1 compiled effect carries this shared text (printed on both faces), keep it active on BOTH faces!
+          if (sameDescIndices.length <= 1) return true;
+          const myIdx = allEffects.findIndex((e) => e.id === eff.id);
+          // Identical ability compiled twice (e.g. Tovolar draw trigger): 1st -> face 0, 2nd -> face 1
+          if (myIdx !== -1 && myIdx !== sameDescIndices[0]) {
+            return activeIdx === 1;
+          }
+          return activeIdx === 0;
+        }
+        return true;
+      }
+      // 3c. Fall back to 48-char prefix probe ONLY when neither face matched the full description string
+      const probe = dNorm.length > 48 ? dNorm.slice(0, 48) : dNorm;
+      const in0 = o0.includes(probe);
+      const in1 = o1.includes(probe);
+      if (in0 && !in1) return activeIdx === 0;
+      if (in1 && !in0) return activeIdx === 1;
+    }
+    // Check unique mana cost signature (e.g. "{X}{R}{G}:", "{3}{B}:", "{4}{U}{B}{R}:")
+    const costMatch = desc.match(/^(\{[^}]+\}(?:\{[^}]+\})*(?:,\s*\{T\})?)\s*:/i);
+    if (costMatch) {
+      const costLower = costMatch[1].toLowerCase();
+      const cIn0 = o0.includes(costLower);
+      const cIn1 = o1.includes(costLower);
+      if (cIn0 && !cIn1) return activeIdx === 0;
+      if (cIn1 && !cIn0) return activeIdx === 1;
+    }
+  }
+
+  // 4. Unique face-name mention in description (e.g. "The Prismatic Bridge — ...", "Tergrid's Lantern — ...", "Venom", "Eddie Brock")
+  const namePair = getCardFaceNamePair(card);
+  if (namePair) {
+    const f0Full = namePair[0].toLowerCase();
+    const f1Full = namePair[1].toLowerCase();
+    const f0Short = f0Full.split(',')[0].trim();
+    const f1Short = f1Full.split(',')[0].trim();
+
+    const f1FullUnique = f1Full.length >= 3 && !f0Full.includes(f1Full);
+    const f0FullUnique = f0Full.length >= 3 && !f1Full.includes(f0Full);
+    const f1ShortUnique = f1Short.length >= 4 && !f0Full.includes(f1Short);
+    const f0ShortUnique = f0Short.length >= 4 && !f1Full.includes(f0Short);
+
+    const mentionsBack =
+      (f1FullUnique && descLower.includes(f1Full)) ||
+      (f1ShortUnique && new RegExp(`\\b${f1Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descLower));
+    const mentionsFront =
+      (f0FullUnique && descLower.includes(f0Full)) ||
+      (f0ShortUnique && new RegExp(`\\b${f0Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descLower));
+
+    if (mentionsBack && !mentionsFront) return activeIdx === 1;
+    if (mentionsFront && !mentionsBack) return activeIdx === 0;
+  }
+
+  // 5. Transform-pivot partitioning for hand-scripted DFCs (`commandersTop1000.ts` / `commandersTop2000.ts`)
+  if (allEffects && allEffects.length > 1) {
+    const tIdx = allEffects.findIndex((e) => effectHasTransformSelf(e));
+    if (tIdx !== -1) {
+      const myIdx = allEffects.findIndex((e) => e.id === eff.id);
+      if (myIdx !== -1) {
+        return myIdx <= tIdx ? activeIdx === 0 : activeIdx === 1;
+      }
+    }
+  }
+
+  // 6. MDFC Spell // Land fallback: mana_ability belongs to the Land face when only back face is a Land
+  if (eff.timing === 'mana_ability' && typePair) {
+    const f0Land = typePair[0].toLowerCase().includes('land');
+    const f1Land = typePair[1].toLowerCase().includes('land');
+    if (f1Land && !f0Land) return activeIdx === 1;
+  }
+
+  return activeIdx === 0;
 }
 
 /** True when a multi-faced card (e.g. MDFC Spell // Land like Fell the Profane // Fell Mire) has a Land back face. */
@@ -172,9 +450,33 @@ export function isCrewedVehicle(instance: CardInstance, turnNumber: number): boo
   return false;
 }
 
-/** Return true when `instance` is currently a creature on the battlefield (including crewed Vehicles, face-down creatures, base P/T animated permanents & transformed back faces). */
+/** Return true when `instance` is currently a creature on the battlefield (including clones, crewed Vehicles, face-down creatures, base P/T animated permanents & transformed back faces). */
 export function isActiveCreature(instance: CardInstance, turnNumber: number): boolean {
   if (instance.zone === 'battlefield' && instance.faceDown) return true;
+  if (
+    instance.zone === 'battlefield' &&
+    instance.notes &&
+    (instance.notes.includes('__not_a_creature:1') ||
+      instance.notes.includes('__enduring_noncreature_enchantment:1'))
+  ) {
+    return false;
+  }
+  if (
+    instance.zone === 'battlefield' &&
+    (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 &&
+    instance.notes?.includes('__clone_card_types:')
+  ) {
+    for (const part of instance.notes.split(' | ')) {
+      const t = part.trim();
+      if (t.startsWith('__clone_card_types:')) {
+        const hasCrea = t.slice('__clone_card_types:'.length).toLowerCase().includes('creature');
+        return (
+          hasCrea ||
+          (instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined)
+        );
+      }
+    }
+  }
   if (
     instance.zone === 'battlefield' &&
     instance.basePowerOverride !== undefined &&
@@ -182,8 +484,11 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
   ) {
     return true;
   }
-  if (instance.activeFaceIndex !== undefined && instance.card.cardFaces?.[instance.activeFaceIndex]) {
-    return instance.card.cardFaces[instance.activeFaceIndex].typeLine.toLowerCase().includes('creature');
+  if (instance.activeFaceIndex !== undefined) {
+    return (
+      getActiveFaceTypeLine(instance).toLowerCase().includes('creature') ||
+      isCrewedVehicle(instance, turnNumber)
+    );
   }
   return isCreature(instance.card) || isCrewedVehicle(instance, turnNumber);
 }
@@ -279,10 +584,18 @@ type LayerBatchResolver = (
 type DynamicStaticPTResolver = (
   state: GameState,
   instanceId: string,
-  options?: { skipLayerHandledCdas?: boolean; skipLayerHandledGlobalDebuffs?: boolean }
+  options?: {
+    skipLayerHandledCdas?: boolean;
+    skipLayerHandledGlobalDebuffs?: boolean;
+    batchCacheKey?: object | null;
+  }
 ) => { power: number; toughness: number };
 
-type DynamicStaticKeywordsResolver = (state: GameState, instanceId: string) => string[];
+type DynamicStaticKeywordsResolver = (
+  state: GameState,
+  instanceId: string,
+  batchCacheKey?: object | null
+) => string[];
 
 let staticEffectsResolver: StaticEffectsResolver | null = null;
 let layerCharacteristicsResolver: LayerCharacteristicsResolver | null = null;
@@ -322,6 +635,8 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   'dryad of the ilysian grove',
   'mycosynth lattice',
   'enchanted evening',
+  'song of the dryads',
+  'imprisoned in the moon',
   'humility',
   'dress down',
   'overwhelming splendor',
@@ -351,6 +666,8 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   'abomination of llanowar',
   'malignus',
   'ragost, deft gastronaut',
+  'rimefeather owl',
+  'swampbenders',
 ]);
 
 const LAYER_ORACLE_PATTERN =
@@ -481,8 +798,22 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
         inst.card.power?.includes('*') ||
         inst.card.toughness?.includes('*') ||
         (inst.counters['__switch_pt'] ?? 0) > 0 ||
+        (inst.counters['__sakashima_clone_active'] ?? 0) > 0 ||
         (inst.counters['__phased_out'] ?? 0) > 0 ||
-        (inst.notes && (inst.notes.includes('__switch_pt') || inst.notes.includes('phased_out')))
+        (inst.notes &&
+          (inst.notes.includes('__switch_pt') ||
+            inst.notes.includes('phased_out') ||
+            inst.notes.includes('__not_a_creature') ||
+            inst.notes.includes('polymorphists_jest_turn:') ||
+            inst.notes.includes('liquimetal_artifact_turn:') ||
+            inst.notes.includes('color_override_eot:') ||
+            inst.notes.includes('clone_card_types:') ||
+            inst.notes.includes('clone_is_') ||
+            inst.notes.includes('enduring_noncreature_enchantment') ||
+            inst.notes.includes('grave_betrayal_zombie') ||
+            inst.notes.includes('__corrupted_shape') ||
+            inst.notes.includes('__whacker_p') ||
+            inst.notes.includes('__granted_subtypes:')))
       ) {
         return true;
       }
@@ -500,16 +831,22 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
       perm.baseToughnessOverride !== undefined ||
       (perm.removedKeywords && perm.removedKeywords.length > 0) ||
       (perm.counters['__switch_pt'] ?? 0) > 0 ||
+      (perm.counters['__sakashima_clone_active'] ?? 0) > 0 ||
       Boolean(
         perm.notes &&
           (perm.notes.includes('__switch_pt') ||
             perm.notes.includes('polymorphists_jest_turn:') ||
             perm.notes.includes('liquimetal_artifact_turn:') ||
             perm.notes.includes('color_override_eot:') ||
+            perm.notes.includes('clone_card_types:') ||
             perm.notes.includes('clone_is_') ||
             perm.notes.includes('enduring_noncreature_enchantment') ||
             perm.notes.includes('grave_betrayal_zombie') ||
-            perm.notes.includes('storm_of_souls_spirit'))
+            perm.notes.includes('storm_of_souls_spirit') ||
+            perm.notes.includes('__not_a_creature') ||
+            perm.notes.includes('__corrupted_shape') ||
+            perm.notes.includes('__whacker_p') ||
+            perm.notes.includes('__granted_subtypes:'))
       )
     ) {
       return true;
@@ -569,6 +906,7 @@ export function boardMayHaveAbilityRemoval(state: GameState): boolean {
       perm.notes &&
       (perm.notes.includes('abilities_removed') ||
         perm.notes.includes('dress_down') ||
+        perm.notes.includes('polymorphists_jest_turn:') ||
         perm.notes.includes('elk'))
     ) {
       return true;
@@ -578,16 +916,102 @@ export function boardMayHaveAbilityRemoval(state: GameState): boolean {
   return false;
 }
 
+interface LayerMapAuxCache {
+  bfLen: number;
+  cardsRef: Record<string, CardInstance>;
+  filteredCards?: Record<string, CardInstance> | null;
+  anthemSources?: CardInstance[];
+  ncKwSources?: CardInstance[];
+}
+
+const layerMapAuxCache = new WeakMap<object, LayerMapAuxCache>();
+
+function getLayerMapAuxCache(
+  state: GameState,
+  batchKey: object
+): LayerMapAuxCache {
+  let entry = layerMapAuxCache.get(batchKey);
+  if (
+    !entry ||
+    entry.bfLen !== state.zones.battlefield.length ||
+    entry.cardsRef !== state.cards
+  ) {
+    entry = {
+      bfLen: state.zones.battlefield.length,
+      cardsRef: state.cards,
+    };
+    layerMapAuxCache.set(batchKey, entry);
+  }
+  return entry;
+}
+
+function getBatchAnthemSources(state: GameState, batchKey?: object | null): CardInstance[] | null {
+  if (!batchKey) return null;
+  const aux = getLayerMapAuxCache(state, batchKey);
+  if (!aux.anthemSources) {
+    const list: CardInstance[] = [];
+    const bf = state.zones.battlefield;
+    const cards = state.cards;
+    for (let i = 0; i < bf.length; i++) {
+      const perm = cards[bf[i]];
+      if (perm && getCardStaticFlags(perm.card).staticAnthems.length > 0) list.push(perm);
+    }
+    aux.anthemSources = list;
+  }
+  return aux.anthemSources;
+}
+
 /**
  * Build a shallow view of `state` where any battlefield permanent whose abilities were
  * removed in Layer 6 (e.g. Humility / Dress Down) has its ability text blanked so
  * `dynamicStaticPTResolver` / `dynamicStaticKeywordsResolver` never apply buffs from
- * ability-less creatures (like Kaheera under Humility) while preserving types/subtypes.
+ * ability-less creatures (like Kaheera or a transformed DFC anthem under Humility) while preserving types/subtypes.
  */
 function buildAbilitiesFilteredState(
   state: GameState,
   precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
 ): GameState {
+  // Fast O(1) memoized path when a read-only batch `precomputedLayerMap` is active.
+  // Cache ONLY `filteredCards` (never `GameState`), so live `state.combat`, `state.players`, `state.zones`, etc. are never stale!
+  if (precomputedLayerMap) {
+    const aux = getLayerMapAuxCache(state, precomputedLayerMap);
+    if (aux.filteredCards !== undefined) {
+      return aux.filteredCards ? { ...state, cards: aux.filteredCards } : state;
+    }
+    let mutated = false;
+    let nextCards: Record<string, CardInstance> | null = null;
+    const bf = state.zones.battlefield;
+    const cards = state.cards;
+    for (let i = 0; i < bf.length; i++) {
+      const bfId = bf[i];
+      const chars = precomputedLayerMap[bfId];
+      if (!chars?.abilitiesRemoved) continue;
+      const perm = cards[bfId];
+      if (
+        !perm ||
+        (!perm.card.oracleText &&
+          perm.card.keywords.length === 0 &&
+          !(perm.card.cardFaces && perm.card.cardFaces.length > 0))
+      ) {
+        continue;
+      }
+      if (!nextCards) nextCards = { ...cards };
+      nextCards[bfId] = {
+        ...perm,
+        card: {
+          ...perm.card,
+          name: '__abilities_removed__',
+          oracleText: '',
+          keywords: [],
+          cardFaces: undefined,
+        },
+      };
+      mutated = true;
+    }
+    aux.filteredCards = mutated && nextCards ? nextCards : null;
+    return aux.filteredCards ? { ...state, cards: aux.filteredCards } : state;
+  }
+
   if ((!layerBatchResolver && !layerCharacteristicsResolver) || !boardMayHaveAbilityRemoval(state)) {
     return state;
   }
@@ -602,7 +1026,13 @@ function buildAbilitiesFilteredState(
   for (const bfId of state.zones.battlefield) {
     const bf = state.cards[bfId];
     if (!bf) continue;
-    if (!bf.card.oracleText && bf.card.keywords.length === 0) continue;
+    if (
+      !bf.card.oracleText &&
+      bf.card.keywords.length === 0 &&
+      !(bf.card.cardFaces && bf.card.cardFaces.length > 0)
+    ) {
+      continue;
+    }
     const chars = batchMap ? batchMap[bfId] : layerCharacteristicsResolver?.(state, bfId);
     if (chars?.abilitiesRemoved) {
       if (!nextCards) nextCards = { ...state.cards };
@@ -613,6 +1043,7 @@ function buildAbilitiesFilteredState(
           name: '__abilities_removed__',
           oracleText: '',
           keywords: [],
+          cardFaces: undefined,
         },
       };
       mutated = true;
@@ -716,7 +1147,8 @@ function collectNonCreatureAndTribalStaticKeywords(
   state: GameState,
   instance: CardInstance,
   skipAbilityRemovedSources: boolean,
-  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
+  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null,
+  readOnlyBatchKey?: object | null
 ): string[] {
   if (instance.zone !== 'battlefield') return [];
   const results: string[] = [];
@@ -730,9 +1162,32 @@ function collectNonCreatureAndTribalStaticKeywords(
   let batchLayerMap: Record<string, LayerCharacteristicsView> | null =
     precomputedLayerMap !== undefined ? precomputedLayerMap : null;
 
-  for (const bfId of state.zones.battlefield) {
-    const src = state.cards[bfId];
+  // Use read-only batch-scoped non-creature keyword source list ONLY when an explicit read-only batch key is active
+  const activeBatchKey = readOnlyBatchKey ?? precomputedLayerMap ?? null;
+  let sourceList: CardInstance[] | null = null;
+  if (activeBatchKey) {
+    const aux = getLayerMapAuxCache(state, activeBatchKey);
+    if (!aux.ncKwSources) {
+      const list: CardInstance[] = [];
+      const bf = state.zones.battlefield;
+      const cards = state.cards;
+      for (let i = 0; i < bf.length; i++) {
+        const perm = cards[bf[i]];
+        if (perm && getNonCreatureKeywordRules(perm.card).length > 0) list.push(perm);
+      }
+      aux.ncKwSources = list;
+    }
+    sourceList = aux.ncKwSources;
+  }
+
+  if (sourceList && sourceList.length === 0) return results;
+
+  const bf = state.zones.battlefield;
+  const loopLen = sourceList ? sourceList.length : bf.length;
+  for (let i = 0; i < loopLen; i++) {
+    const src = sourceList ? sourceList[i] : state.cards[bf[i]];
     if (!src || src.faceDown) continue;
+    const bfId = src.instanceId;
     const rules = getNonCreatureKeywordRules(src.card);
     if (rules.length === 0) continue;
 
@@ -813,12 +1268,14 @@ export interface EffectivePT {
 export function getEffectivePowerToughness(
   state: GameState,
   instanceId: string,
-  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
+  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null,
+  readOnlyBatchKey?: object | null
 ): EffectivePT | null {
   const instance = state.cards[instanceId];
   if (!instance) return null;
 
   const isFullManual = state.settings.rulesMode === 'full_manual';
+  const activeBatchKey = readOnlyBatchKey ?? precomputedLayerMap ?? undefined;
 
   // Delegate to the full CR 613 Layer 1–7 continuous-effect pipeline in auto mode when any layer effect applies
   const computedFromPre =
@@ -851,6 +1308,7 @@ export function getEffectivePowerToughness(
             ? dynamicStaticPTResolver(filteredState, instanceId, {
                 skipLayerHandledCdas: true,
                 skipLayerHandledGlobalDebuffs: true,
+                batchCacheKey: activeBatchKey,
               })
             : { power: 0, toughness: 0 };
         const power = computed.power + dynBonus.power;
@@ -933,10 +1391,12 @@ export function getEffectivePowerToughness(
   let toughness = baseToughness + counterT + instance.toughnessMod + instance.tempToughnessMod;
 
   if (!isFullManual && instance.zone === 'battlefield') {
+    const anthemList = getBatchAnthemSources(state, activeBatchKey);
     const bf = state.zones.battlefield;
     const cards = state.cards;
-    for (let i = 0; i < bf.length; i++) {
-      const other = cards[bf[i]];
+    const loopLen = anthemList ? anthemList.length : bf.length;
+    for (let i = 0; i < loopLen; i++) {
+      const other = anthemList ? anthemList[i] : cards[bf[i]];
       if (!other) continue;
       const anthems = getCardStaticFlags(other.card).staticAnthems;
       if (anthems.length === 0) continue;
@@ -964,7 +1424,11 @@ export function getEffectivePowerToughness(
   }
 
   if (!isFullManual && dynamicStaticPTResolver) {
-    const dynBonus = dynamicStaticPTResolver(state, instanceId);
+    const dynBonus = dynamicStaticPTResolver(
+      state,
+      instanceId,
+      activeBatchKey ? { batchCacheKey: activeBatchKey } : undefined
+    );
     power += dynBonus.power;
     toughness += dynBonus.toughness;
   }
@@ -1077,12 +1541,14 @@ function applyEotKeywordStrips(
 export function getEffectiveKeywords(
   state: GameState,
   instanceId: string,
-  precomputedLayerMap?: Record<string, Pick<LayerCharacteristicsView, 'keywords' | 'abilitiesRemoved'>> | null
+  precomputedLayerMap?: Record<string, Pick<LayerCharacteristicsView, 'keywords' | 'abilitiesRemoved'>> | null,
+  readOnlyBatchKey?: object | null
 ): string[] {
   const instance = state.cards[instanceId];
   if (!instance) return [];
 
   const isFullManual = state.settings.rulesMode === 'full_manual';
+  const activeBatchKey = readOnlyBatchKey ?? precomputedLayerMap ?? undefined;
   const isFaceDownOnBf = instance.zone === 'battlefield' && Boolean(instance.faceDown);
   const removedSet = new Set(
     (instance.removedKeywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean)
@@ -1125,7 +1591,7 @@ export function getEffectiveKeywords(
             state,
             precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined
           );
-          for (const kw of dynamicStaticKeywordsResolver(filteredState, instanceId)) {
+          for (const kw of dynamicStaticKeywordsResolver(filteredState, instanceId, activeBatchKey)) {
             const trimmed = kw.trim();
             const key = trimmed.toLowerCase();
             if (trimmed && !removedSet.has(key) && !merged.has(key)) {
@@ -1137,7 +1603,8 @@ export function getEffectiveKeywords(
           state,
           instance,
           true,
-          precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined
+          precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined,
+          activeBatchKey
         )) {
           const trimmed = kw.trim();
           const key = trimmed.toLowerCase();
@@ -1169,10 +1636,12 @@ export function getEffectiveKeywords(
   for (const kw of instance.tempGrantedKeywords ?? []) addKw(kw);
 
   if (!isFullManual && instance.zone === 'battlefield' && isCreature(instance.card)) {
+    const anthemList = getBatchAnthemSources(state, activeBatchKey);
     const bf = state.zones.battlefield;
     const cards = state.cards;
-    for (let i = 0; i < bf.length; i++) {
-      const other = cards[bf[i]];
+    const loopLen = anthemList ? anthemList.length : bf.length;
+    for (let i = 0; i < loopLen; i++) {
+      const other = anthemList ? anthemList[i] : cards[bf[i]];
       if (!other) continue;
       const anthems = getCardStaticFlags(other.card).staticAnthems;
       if (anthems.length === 0) continue;
@@ -1193,13 +1662,19 @@ export function getEffectiveKeywords(
   }
 
   if (!isFullManual && dynamicStaticKeywordsResolver && instance.zone === 'battlefield') {
-    for (const kw of dynamicStaticKeywordsResolver(state, instanceId)) {
+    for (const kw of dynamicStaticKeywordsResolver(state, instanceId, activeBatchKey)) {
       addKw(kw);
     }
   }
 
   if (!isFullManual && instance.zone === 'battlefield') {
-    for (const kw of collectNonCreatureAndTribalStaticKeywords(state, instance, false)) {
+    for (const kw of collectNonCreatureAndTribalStaticKeywords(
+      state,
+      instance,
+      false,
+      undefined,
+      activeBatchKey
+    )) {
       addKw(kw);
     }
   }
@@ -1211,6 +1686,7 @@ export function getEffectiveKeywords(
 export function getPlayerBoardPower(state: GameState, playerId: string): number {
   let total = 0;
   let boardLayerMap: Record<string, LayerCharacteristicsView> | null | undefined;
+  const boardReadBatch = {};
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || inst.controllerId !== playerId || !isCreature(inst.card)) continue;
@@ -1225,7 +1701,7 @@ export function getPlayerBoardPower(state: GameState, playerId: string): number 
       boardLayerMap =
         layerBatchResolver && hasActiveLayerEffects(state) ? layerBatchResolver(state) : null;
     }
-    const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+    const pt = getEffectivePowerToughness(state, id, boardLayerMap, boardReadBatch);
     if (pt) {
       total += Math.max(0, pt.power);
     }
@@ -1347,4 +1823,142 @@ export function createTokenCardInstance(params: {
     tempGrantedKeywords: [],
     enteredBattlefieldTurn: params.turnNumber,
   };
+}
+
+// ============================================================================
+// Pure Modal Spell Parsing Helpers (CR 700.2 — shared cleanly across engine)
+// ============================================================================
+
+export interface ModalMode {
+  index: number;
+  text: string;
+}
+
+export interface ModalSpellSpec {
+  header: string;
+  minSelections: number;
+  maxSelections: number;
+  allowDuplicates: boolean;
+  modes: ModalMode[];
+}
+
+const MODAL_WORD_NUMBERS: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+};
+
+function parseModalWordOrInt(raw: string): number {
+  const clean = raw.trim().toLowerCase();
+  if (MODAL_WORD_NUMBERS[clean] !== undefined) return MODAL_WORD_NUMBERS[clean];
+  const n = parseInt(clean, 10);
+  return Number.isFinite(n) && n >= 0 ? n : 1;
+}
+
+/**
+ * Parse modal spell instructions ("Choose one —", "Choose two —", "Choose one or more —",
+ * "Choose up to two —", "Choose one or both —", etc.) and bullet mode lines (`• ...`).
+ */
+export function parseModalChoices(oracleText: string, cardTypeLine?: string): ModalSpellSpec | null {
+  if (!oracleText || !oracleText.trim()) return null;
+
+  if (cardTypeLine !== undefined) {
+    const frontTypeLine = cardTypeLine.split(' // ')[0].toLowerCase();
+    if (!/\binstant\b|\bsorcery\b/.test(frontTypeLine)) {
+      return null;
+    }
+  }
+
+  const lines = oracleText.split(/\r?\n/);
+  const allowDuplicates = /you may choose the same mode more than once/i.test(oracleText);
+
+  const headerRegex =
+    /choose\s+(one or more|one or both|one or two|up to\s+(?:one|two|three|four|five|\d+)|one|two|three|four|five|\d+)(?:\s+that hasn't been chosen)?(?:\.\s*you may choose the same mode more than once\.?(?:\s*(?:—|\u2014|\u2013|--|-))?|\s*(?:—|\u2014|\u2013|--|-))/i;
+
+  let headerLineIndex = -1;
+  let headerMatch: RegExpMatchArray | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const m = line.match(headerRegex);
+    if (m) {
+      if (cardTypeLine !== undefined) {
+        const beforeChoose = line.slice(0, m.index ?? 0).trim();
+        if (beforeChoose.includes(':') || /^(?:when|whenever|at\s+the\s+beginning)\b/i.test(beforeChoose)) {
+          continue;
+        }
+      }
+      headerLineIndex = i;
+      headerMatch = m;
+      break;
+    }
+  }
+
+  if (headerLineIndex === -1 || !headerMatch) return null;
+
+  const modes: ModalMode[] = [];
+  for (let i = headerLineIndex + 1; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      if (modes.length > 0) break;
+      continue;
+    }
+    const bulletMatch = trimmed.match(/^(?:\u2022|•|\*|-)\s+(.+)$/);
+    if (bulletMatch) {
+      modes.push({ index: modes.length, text: bulletMatch[1].trim() });
+    } else if (modes.length > 0) {
+      break;
+    }
+  }
+
+  if (modes.length < 2) return null;
+
+  const phrase = headerMatch[1].trim().toLowerCase();
+  let minSelections = 1;
+  let maxSelections = 1;
+
+  if (phrase === 'one or more') {
+    minSelections = 1;
+    maxSelections = modes.length;
+  } else if (phrase === 'one or both' || phrase === 'one or two') {
+    minSelections = 1;
+    maxSelections = Math.min(2, modes.length);
+  } else if (phrase.startsWith('up to')) {
+    const n = parseModalWordOrInt(phrase.replace(/^up to\s+/, ''));
+    minSelections = 0;
+    maxSelections = Math.min(Math.max(1, n), modes.length);
+  } else {
+    const n = parseModalWordOrInt(phrase);
+    minSelections = Math.min(Math.max(1, n), modes.length);
+    maxSelections = allowDuplicates ? Math.max(1, n) : minSelections;
+  }
+
+  return {
+    header: headerMatch[0].trim(),
+    minSelections,
+    maxSelections,
+    allowDuplicates,
+    modes,
+  };
+}
+
+/**
+ * Return the selected mode clauses for `chosenModes` in printed card order (CR 700.2 / 608.2c).
+ * Deduplicates repeated indices unless the card explicitly allows choosing the same mode more than once.
+ */
+export function getSelectedModeClauses(oracleText: string, chosenModes: number[]): string[] {
+  const spec = parseModalChoices(oracleText);
+  if (!spec || chosenModes.length === 0) return [];
+
+  const valid = chosenModes.filter(
+    (idx) => Number.isInteger(idx) && idx >= 0 && idx < spec.modes.length
+  );
+
+  const normalized = spec.allowDuplicates ? [...valid] : Array.from(new Set(valid));
+  normalized.sort((a, b) => a - b);
+
+  const capped = normalized.slice(0, spec.maxSelections);
+  return capped.map((idx) => spec.modes[idx].text);
 }

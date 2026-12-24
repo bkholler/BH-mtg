@@ -236,7 +236,7 @@ const ENDURING_GLIMMERS: ReadonlyArray<[string, TriggerCondition, CompiledEffect
   [
     'Enduring Tenacity',
     'gain_life',
-    [sh('v4:life:target_opponent:-1')],
+    [sh('dynamic:lose_life:target_opponent:that_many')],
     'Whenever you gain life, target opponent loses that much life.',
   ],
   [
@@ -2144,7 +2144,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Amulet of Vigor',
-    () => [trigEff('t2k_amulet_of_vigor_etb', 'etb', [sh('v4:untap:own_all:1')], 'Whenever a permanent you control enters tapped, untap it.')],
+    () => [trigEff('t2k_amulet_of_vigor_etb', 'etb', [sh('v4:untap_context_permanent')], 'Whenever a permanent you control enters tapped, untap it.')],
   ],
   [
     'Coveted Jewel',
@@ -2331,7 +2331,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Simulacrum Synthesizer',
     () => [
       trigEff('t2k_simulacrum_synth_etb', 'etb', [{ type: 'scry', amount: 2 }], 'When Simulacrum Synthesizer enters, scry 2.'),
-      trigEff('t2k_simulacrum_synth_art', 'etb', [sh('urzas_saga_construct')], 'Whenever another artifact you control with MV 3+ enters, create a Construct token scaling with artifacts.'),
+      trigEff('t2k_simulacrum_synth_art', 'etb', [sh('urzas_saga_construct')], 'Whenever another artifact you control with mana value 3 or greater enters, create a 0/0 colorless Construct artifact creature token.'),
     ],
   ],
   [
@@ -2346,7 +2346,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Sting, the Glinting Dagger',
     () => [
       staticEff('t2k_sting_dagger_static', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 1, keywords: ['Haste'], scope: 'equipped_or_enchanted' }], 'Equipped creature gets +1/+1 and haste.'),
-      trigEff('t2k_sting_dagger_combat', 'upkeep', [sh('v4:untap:own_creatures:1')], 'At the beginning of each combat, untap equipped creature.'),
+      trigEff('t2k_sting_dagger_combat', 'beginning_of_combat', [sh('v4:untap:equipped_creature')], 'At the beginning of each combat, untap equipped creature.'),
       actEff('t2k_sting_dagger_equip', { mana: '{2}' }, [{ type: 'equip', cost: '{2}', powerMod: 1, toughnessMod: 1, keywords: ['Haste'] }], 'Equip {2}'),
     ],
   ],
@@ -2450,7 +2450,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Wedding Ring',
     () => [
-      trigEff('t2k_wedding_ring_etb', 'etb', [sh('v4:token_copy:self')], 'When Wedding Ring enters, target opponent creates a token copy of it.'),
+      trigEff('t2k_wedding_ring_etb', 'etb', [sh('v4:token_copy:self:to_opponent')], "When Wedding Ring enters, if it was cast, target opponent creates a token that's a copy of it."),
       trigEff('t2k_wedding_ring_draw', 'draw_card', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent with Wedding Ring draws on their turn, draw a card.'),
     ],
   ],
@@ -2892,8 +2892,8 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Sheltered by Ghosts',
     () => [
-      trigEff('t2k_sheltered_ghosts_etb', 'etb', [sh('v4:exile:target_opp_nonland')], 'When Sheltered by Ghosts enters, exile target nonland permanent an opponent controls until this Aura leaves the battlefield.'),
-      staticEff('t2k_sheltered_ghosts_static', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 0, keywords: ['Lifelink', 'Ward'], scope: 'equipped_or_enchanted' }], 'Enchanted creature gets +1/+0, lifelink, and ward {2}.'),
+      trigEff('t2k_sheltered_ghosts_etb', 'etb', [sh('v4:exile_until_leaves:target_opp_nonland')], 'When Sheltered by Ghosts enters, exile target nonland permanent an opponent controls until this Aura leaves the battlefield.'),
+      staticEff('t2k_sheltered_ghosts_static', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 0, keywords: ['Lifelink', 'Ward'], scope: 'equipped_or_enchanted' }], 'Enchanted creature gets +1/+0 and has lifelink and ward {2}.'),
     ],
   ],
   [
@@ -3325,7 +3325,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     name,
     () => [
       trigEff(`t2k_${slug(name)}_trig`, trig, actions, desc),
-      trigEff(`t2k_${slug(name)}_dies`, 'dies', [sh('v4:enduring_return_enchantment')], `When ${name} dies as a creature, return it as an enchantment.`),
+      trigEff(`t2k_${slug(name)}_dies`, 'dies', [sh('enduring_return_enchantment')], `When ${name} dies, if it was a creature, return it to the battlefield under its owner's control. It's an enchantment. (It's not a creature.)`),
     ],
   ]),
 
@@ -4091,7 +4091,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Hydroid Krasis',
     () => [
       trigEff('t2k_hydroid_krasis_cast', 'cast_spell', [sh('v4:multi:v4:life:self:half_x_floor;;v4:draw:self:half_x_floor')], 'When you cast this spell, you gain half X life and draw half X cards. Round down each time.'),
-      trigEff('t2k_hydroid_krasis_etb', 'etb', [sh('v4:counters:self:+1/+1:x')], 'Hydroid Krasis enters with X +1/+1 counters on it.'),
+      staticEff('t2k_hydroid_krasis_etb', [sh('dynamic:enters_with_counters:+1/+1:x')], 'Flying, trample. Hydroid Krasis enters with X +1/+1 counters on it.'),
     ],
   ],
   [
@@ -4433,7 +4433,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Drumbellower',
-    () => [trigEff('t2k_drumbellower_untap', 'upkeep', [sh('v4:untap:own_creatures')], "Flying. Untap all creatures you control during each other player's untap step.")],
+    () => [staticEff('t2k_drumbellower_untap', [sh('v4:static:ability:untap_own_creatures_each_untap')], "Flying. Untap all creatures you control during each other player's untap step.")],
   ],
   [
     'Claim Jumper',
@@ -4651,7 +4651,10 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Generous Plunderer',
     () => [
-      trigEff('t2k_generous_plunderer_upkeep', 'upkeep', [sh('v4:generous_plunderer_upkeep')], 'At the beginning of your upkeep, you may create a Treasure token. When you do, target opponent creates a tapped Treasure token.'),
+      trigEff('t2k_generous_plunderer_upkeep', 'upkeep', [
+        { type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' },
+        sh('v4:tokens_opp:Treasure:0/0:C:1:tapped'),
+      ], 'At the beginning of your upkeep, you may create a Treasure token. When you do, target opponent creates a tapped Treasure token.'),
       trigEff('t2k_generous_plunderer_atk', 'attacks', [sh('v4:damage:target_opponent:all_artifacts')], 'Whenever Generous Plunderer attacks, deal damage to defending player equal to artifacts they control.'),
     ],
   ],
@@ -4703,7 +4706,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Cybermen Squadron',
     () => [
       staticEff('t2k_cybermen_squadron_kw', [sh('v4:static:anthem_kw:own_artifact_creatures:Myriad')], 'Nonlegendary artifact creatures you control have myriad.'),
-      trigEff('t2k_cybermen_squadron_atk', 'attacks', [sh('v4:token_copy:own_creature:nonlegendary:tapped')], 'Myriad trigger for nonlegendary artifact creatures.'),
+      trigEff('t2k_cybermen_squadron_atk', 'attacks', [sh('v4:token_copy:own_creature:nonlegendary:tapped:allow_self')], 'Myriad trigger for nonlegendary artifact creatures.'),
     ],
   ],
   [
@@ -4807,6 +4810,20 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Ramunap Excavator',
     () => [manualStaticEff('t2k_ramunap_excavator', 'You may play lands from your graveyard.')],
   ],
+  [
+    'Blasting Station',
+    () => [
+      actEff('t2k_blasting_station_act', { tap: true }, [{ type: 'deal_damage', amount: 1, target: 'any' }], '{T}, Sacrifice a creature: Blasting Station deals 1 damage to any target.'),
+      trigEff('t2k_blasting_station_etb', 'etb', [sh('v4:untap:self')], 'Whenever a creature enters, you may untap Blasting Station.'),
+    ],
+  ],
+  [
+    'Grinding Station',
+    () => [
+      actEff('t2k_grinding_station_act', { tap: true }, [{ type: 'mill', amount: 3, target: 'target_player' }], '{T}, Sacrifice an artifact: Target player mills three cards.'),
+      trigEff('t2k_grinding_station_etb', 'etb', [sh('v4:untap:self')], 'Whenever an artifact enters, you may untap Grinding Station.'),
+    ],
+  ],
 
   // -------------------------------------------------------------------------
   // SECTION 9: FDTOMLIN POD STAPLES & SPECIALIZED ENGINE CARDS
@@ -4816,8 +4833,8 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ["Bucknard's Everfull Purse", () => [actEff('t2k_bucknards_purse', { mana: '{1}', tap: true }, [sh('v4:bucknards_purse')], '{1}, {T}: Roll a d4 and create that many Treasure tokens. The player to your right gains control of this artifact.')]],
   ['Cauldron of Souls', () => [actEff('t2k_cauldron_of_souls', { tap: true }, [sh('v4:cauldron_of_souls')], '{T}: Choose any number of target creatures. Each of those creatures gains persist until end of turn.')]],
   ['Clan Crafter', () => [staticEff('t2k_clan_crafter', [sh('static_engine:clan_crafter')], 'Commander creatures you own have "{2}, Sacrifice an artifact: Put a +1/+1 counter on this creature and draw a card."')]],
-  ['Comeuppance', () => [spellEff('t2k_comeuppance', [sh('v4:comeuppance')], 'Prevent all damage that would be dealt to you and planeswalkers you control this turn by sources you don\'t control.')]],
-  ['Cone of Cold', () => [spellEff('t2k_cone_of_cold', [sh('v4:cone_of_cold')], 'Roll a d20. Tap all creatures your opponents control (10+: they don\'t untap during their next untap step; 20: creatures you control untap).')]],
+  ['Comeuppance', () => [spellEff('t2k_comeuppance', [sh('v4:comeuppance')], 'Prevent all damage that would be dealt to you and planeswalkers you control this turn by sources you don\'t control. If damage from a creature source is prevented this way, Comeuppance deals that much damage to that creature. If damage from a noncreature source is prevented this way, Comeuppance deals that much damage to the source\'s controller.')]],
+  ['Cone of Cold', () => [spellEff('t2k_cone_of_cold', [sh('v4:cone_of_cold')], "Roll a d20. 1–9: Tap all creatures your opponents control. 10–19: Tap all creatures your opponents control; they don't untap during their controllers' next untap steps. 20: Tap all creatures your opponents control; they don't untap during their controllers' next untap steps, and until your next turn, creatures your opponents control enter tapped.")]],
   ['Crackdown', () => [staticEff('t2k_crackdown', [sh('static_engine:crackdown')], "Nonwhite creatures with power 3 or greater don't untap during their controllers' untap steps.")]],
   ['Dingus Staff', () => [trigEff('t2k_dingus_staff', 'dies', [sh('v4:dingus_staff')], "Whenever a creature dies, Dingus Staff deals 2 damage to that creature's controller.")]],
   ['Dissipation Field', () => [staticEff('t2k_dissipation_field', [sh('static_engine:dissipation_field')], "Whenever a permanent deals damage to you, return it to its owner's hand.")]],
@@ -4834,7 +4851,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     staticEff('t2k_glaring_spotlight_static', [sh('static_engine:glaring_spotlight')], 'Creatures your opponents control with hexproof can be the targets of spells and abilities you control as though they didn\'t have hexproof.'),
     actEff('t2k_glaring_spotlight_sac', { mana: '{3}', tap: true, sacrificeSelf: true }, [sh('v4:glaring_spotlight_sac')], "{3}, {T}, Sacrifice Glaring Spotlight: Creatures you control gain hexproof until end of turn and can't be blocked this turn."),
   ]],
-  ['Grave Betrayal', () => [trigEff('t2k_grave_betrayal', 'dies', [sh('v4:grave_betrayal_return')], "Whenever a creature you don't control dies, return it to the battlefield under your control with an additional +1/+1 counter on it; it's a black Zombie in addition to its other colors and types.")]],
+  ['Grave Betrayal', () => [trigEff('t2k_grave_betrayal', 'dies', [sh('v4:grave_betrayal_return')], "Whenever a creature you don't control dies, return it to the battlefield under your control with an additional +1/+1 counter on it at the beginning of the next end step; it's a black Zombie in addition to its other colors and types.")]],
   ['Heartstone', () => [staticEff('t2k_heartstone', [sh('static_engine:heartstone')], "Activated abilities of creatures cost {1} less to activate. This effect can't reduce the mana in that cost to less than one mana.")]],
   ['Holy Day', () => [spellEff('t2k_holy_day', [sh('v4:prevent_damage:combat')], 'Prevent all combat damage that would be dealt this turn.')]],
   ['Insight', () => [trigEff('t2k_insight', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent casts a green spell, you draw a card.')]],
@@ -4842,7 +4859,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ['Iron Maiden', () => [trigEff('t2k_iron_maiden', 'upkeep', [sh('v4:iron_maiden_upkeep')], "At the beginning of each opponent's upkeep, Iron Maiden deals X damage to that player, where X is the number of cards in their hand minus 4.")]],
   ['Ivory Tower', () => [trigEff('t2k_ivory_tower', 'upkeep', [sh('v4:ivory_tower_upkeep')], 'At the beginning of your upkeep, you gain X life, where X is the number of cards in your hand minus 4.')]],
   ['Judgment of Alexander', () => [spellEff('t2k_judgment_of_alexander', [sh('v4:judgment_of_alexander')], 'Prevent all damage that would be dealt to you this turn by sources your opponents control.')]],
-  ['Karmic Justice', () => [trigEff('t2k_karmic_justice', 'dies', [sh('v4:destroy:target_opp_permanent')], 'Whenever a spell or ability an opponent controls destroys a noncreature permanent you control, you may destroy target permanent that opponent controls.')]],
+  ['Karmic Justice', () => [trigEff('t2k_karmic_justice', 'dies', [sh('v4:karmic_justice_destroy')], 'Whenever a spell or ability an opponent controls destroys a noncreature permanent you control, you may destroy target permanent that opponent controls.')]],
   ['Lantern of Insight', () => [
     staticEff('t2k_lantern_reveal', [sh('static_engine:lantern_of_insight')], 'Players play with the top card of their libraries revealed.'),
     actEff('t2k_lantern_shuffle', { tap: true, sacrificeSelf: true }, [sh('v4:lantern_shuffle')], '{T}, Sacrifice Lantern of Insight: Target player shuffles.'),
@@ -4911,8 +4928,12 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     trigEff('t2k_honest_work_etb', 'etb', [sh('v4:honest_work_etb')], 'When Honest Work enters, tap enchanted creature and remove all counters from it.'),
     staticEff('t2k_honest_work_static', [sh('static_engine:honest_work')], 'Enchanted creature loses all abilities and is a 1/1 Citizen with "{T}: Add {C}."'),
   ]],
-  ['Journey to Nowhere', () => [trigEff('t2k_journey_to_nowhere_etb', 'etb', [sh('v4:exile:target_opp_creature')], 'When Journey to Nowhere enters, exile target creature until Journey to Nowhere leaves the battlefield.')]],
-  ['Angel of Sanctions', () => [trigEff('t2k_angel_of_sanctions_etb', 'etb', [sh('v4:exile:target_opp_nonland')], 'Flying. When Angel of Sanctions enters, exile target nonland permanent an opponent controls until Angel of Sanctions leaves the battlefield.')]],
+  ['Chains of Custody', () => [
+    trigEff('t2k_chains_of_custody_etb', 'etb', [sh('v4:exile_until_leaves:target_opp_nonland')], 'When Chains of Custody enters, exile target nonland permanent an opponent controls until Chains of Custody leaves the battlefield.'),
+    staticEff('t2k_chains_of_custody_ward', [{ type: 'static_anthem', powerMod: 0, toughnessMod: 0, keywords: ['Ward'], scope: 'equipped_or_enchanted' }], 'Enchanted creature has ward {2}.'),
+  ]],
+  ['Journey to Nowhere', () => [trigEff('t2k_journey_to_nowhere_etb', 'etb', [sh('v4:exile_until_leaves:target_opp_creature')], 'When Journey to Nowhere enters, exile target creature until Journey to Nowhere leaves the battlefield.')]],
+  ['Angel of Sanctions', () => [trigEff('t2k_angel_of_sanctions_etb', 'etb', [sh('v4:exile_until_leaves:target_opp_nonland')], 'Flying. When Angel of Sanctions enters, exile target nonland permanent an opponent controls until Angel of Sanctions leaves the battlefield.')]],
   ['Killer Service', () => [
     trigEff('t2k_killer_service_etb', 'etb', [sh('v4:killer_service_etb')], 'When Killer Service enters, create a Food token for each opponent.'),
     trigEff('t2k_killer_service_end', 'end_step', [sh('v4:killer_service_end')], 'At the beginning of your end step, you may pay {2} and sacrifice a token to create a 4/4 green Rhino Warrior creature token.'),
