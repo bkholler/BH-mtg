@@ -15,6 +15,8 @@ import {
   getSelectedModeClauses,
   hasActiveLayerEffects,
   hasKeyword,
+  isActiveCreature,
+  isActivePlaneswalker,
   isArtifact,
   isBasicLand,
   isCreature,
@@ -32,6 +34,7 @@ import {
   applyCounterReplacements,
   applyDamageReplacements,
   applyLifeChangeReplacements,
+  applyPlayerCounterReplacements,
   applyTokenReplacements,
   isPhasedOut,
 } from './replacements';
@@ -41,6 +44,8 @@ import {
   canTargetPermanent,
   getInternalTagValue,
   getSpellCopiesCreatedThisTurn,
+  getStablePlayerTagAnchor,
+  hasNonlandLeftThisTurn,
   moveCardToZone,
   recordSpellCopyCreatedThisTurn,
   recordTokensCreatedThisTurn,
@@ -819,7 +824,7 @@ export function getRequiredTargetForExtendedScriptId(
     }
     if (filter === 'artifact') return 'artifact';
     if (filter === 'enchantment') return 'enchantment';
-    if (filter === 'artifact_or_enchantment') return 'artifact_or_enchantment';
+    if (filter === 'artifact_or_enchantment' || filter === 'opp_artifact_or_enchantment') return 'artifact_or_enchantment';
     if (filter === 'nonland_permanent' || filter === 'nonland_mv3' || filter === 'spell_or_nonland') return 'nonland_permanent';
     if (
       filter === 'permanent' ||
@@ -831,7 +836,7 @@ export function getRequiredTargetForExtendedScriptId(
       return 'permanent';
     }
   }
-  if (scriptId === 'reanimate_lose_life' || scriptId === 'animate_dead_etb') {
+  if (scriptId === 'reanimate_lose_life' || scriptId === 'animate_dead_etb' || scriptId === 'dance_of_the_dead_etb') {
     return 'any_graveyard_creature';
   }
   if (scriptId === 'bounce_untap_lands') {
@@ -891,6 +896,9 @@ export function executeExtendedScriptedHandler(
       if (filter === 'enchantment') return isEnchantment(c.card);
       if (filter === 'instant_or_sorcery') return isInstant(c.card) || isSorcery(c.card);
       if (filter === 'artifact_or_enchantment') return isArtifact(c.card) || isEnchantment(c.card);
+      if (filter === 'opp_artifact_or_enchantment') {
+        return (isArtifact(c.card) || isEnchantment(c.card)) && c.controllerId !== controllerId;
+      }
       if (filter === 'equipment') return tl.includes('equipment');
       if (filter === 'saga_artifact_mv1') return isArtifact(c.card) && (c.card.cmc === 0 || c.card.cmc === 1);
       if (filter === 'creature_mv_x') return isCreature(c.card) && c.card.cmc <= (stackItem.xValue ?? 10);
@@ -1127,20 +1135,36 @@ export function executeExtendedScriptedHandler(
   if (scriptId.startsWith('destroy_bonus:') || scriptId.startsWith('exile_bonus:')) {
     const isExile = scriptId.startsWith('exile_bonus:');
     const [, filter = 'creature', bonus = 'none'] = scriptId.split(':');
+    const bonusLm = hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
+    const isCrea = (c: CardInstance) =>
+      bonusLm?.[c.instanceId] ? bonusLm[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber);
+    const isArt = (c: CardInstance) =>
+      bonusLm?.[c.instanceId] ? bonusLm[c.instanceId].isArtifact : isArtifact(c.card);
+    const isEnch = (c: CardInstance) =>
+      bonusLm?.[c.instanceId] ? bonusLm[c.instanceId].isEnchantment : isEnchantment(c.card);
+    const isLnd = (c: CardInstance) =>
+      bonusLm?.[c.instanceId] ? bonusLm[c.instanceId].isLand : isLand(c.card);
+    const isPw = (c: CardInstance) =>
+      bonusLm?.[c.instanceId] ? bonusLm[c.instanceId].isPlaneswalker : isActivePlaneswalker(c);
     const pred = (c: CardInstance) => {
-      if (filter === 'creature') return isCreature(c.card);
-      if (filter === 'nonartifact_creature') return isCreature(c.card) && !isArtifact(c.card);
-      if (filter === 'nonblack_creature') return isCreature(c.card) && !c.card.colors.includes('B');
-      if (filter === 'creature_or_pw') return isCreature(c.card) || c.card.typeLine.toLowerCase().includes('planeswalker');
-      if (filter === 'artifact') return isArtifact(c.card);
-      if (filter === 'enchantment') return isEnchantment(c.card);
-      if (filter === 'artifact_or_enchantment') return isArtifact(c.card) || isEnchantment(c.card);
-      if (filter === 'art_ench_land') return isArtifact(c.card) || isEnchantment(c.card) || isLand(c.card);
-      if (filter === 'land') return isLand(c.card);
-      if (filter === 'nonland_permanent') return !isLand(c.card);
-      if (filter === 'nonland_mv3') return !isLand(c.card) && c.card.cmc <= 3;
+      if (filter === 'creature') return isCrea(c);
+      if (filter === 'nonartifact_creature') return isCrea(c) && !isArt(c);
+      if (filter === 'nonblack_creature') return isCrea(c) && !(bonusLm?.[c.instanceId]?.colors ?? c.card.colors).includes('B');
+      if (filter === 'creature_or_pw') return isCrea(c) || isPw(c);
+      if (filter === 'artifact') return isArt(c);
+      if (filter === 'enchantment') return isEnch(c);
+      if (filter === 'artifact_or_enchantment') return isArt(c) || isEnch(c);
+      if (filter === 'opp_artifact_or_enchantment') {
+        return (isArt(c) || isEnch(c)) && c.controllerId !== controllerId;
+      }
+      if (filter === 'art_ench_land') return isArt(c) || isEnch(c) || isLnd(c);
+      if (filter === 'land') return isLnd(c);
+      if (filter === 'nonland_permanent') return !isLnd(c);
+      if (filter === 'nonland_mv3') return !isLnd(c) && c.card.cmc <= 3;
       if (filter === 'permanent_mv4') return c.card.cmc >= 4;
-      if (filter === 'noncreature_permanent') return !isCreature(c.card);
+      if (filter === 'noncreature_permanent') return !isCrea(c);
       if (filter === 'opp_permanent') return c.controllerId !== controllerId;
       return true;
     };
@@ -1659,13 +1683,26 @@ export function executeExtendedScriptedHandler(
     return true;
   }
 
-  // 16. Reanimate + lose life equal to MV / Animate Dead / Victimize / Living Death
-  if (scriptId === 'reanimate_lose_life' || scriptId === 'animate_dead_etb') {
+  // 16. Reanimate + lose life equal to MV / Animate Dead / Dance of the Dead / Victimize / Living Death
+  if (scriptId === 'reanimate_lose_life' || scriptId === 'animate_dead_etb' || scriptId === 'dance_of_the_dead_etb') {
+    if (scriptId === 'dance_of_the_dead_etb' || scriptId === 'animate_dead_etb') {
+      // CR 603.4: "if it's on the battlefield, it loses 'enchant creature card in a graveyard'..."
+      const src = state.cards[stackItem.sourceInstanceId];
+      if (!src || src.zone !== 'battlefield') {
+        return true;
+      }
+    }
     const pools = state.players.map((p) => p.id);
     let chosenId: string | undefined;
     const explicit = stackItem.targets.find((t) => t.type === 'card');
-    if (explicit && explicit.type === 'card' && state.cards[explicit.instanceId]?.zone === 'graveyard') {
-      chosenId = explicit.instanceId;
+    if (explicit && explicit.type === 'card') {
+      const expCard = state.cards[explicit.instanceId];
+      if (expCard && expCard.zone === 'graveyard' && isCreature(expCard.card)) {
+        chosenId = explicit.instanceId;
+      } else {
+        // Explicit target left graveyard or is illegal -> fizzle (CR 608.2b), NEVER silently reanimate a different creature!
+        return true;
+      }
     }
     if (!chosenId) {
       for (const pid of pools) {
@@ -1682,6 +1719,7 @@ export function executeExtendedScriptedHandler(
       const target = state.cards[chosenId];
       moveCardToZone(state, chosenId, 'battlefield', {
         toOwnerId: controllerId,
+        tapped: scriptId === 'dance_of_the_dead_etb',
         events,
         onEnteredBattlefield: (enteredId) =>
           cb.fireTrigger(state, 'etb', { sourceInstanceId: enteredId }, events),
@@ -1693,7 +1731,7 @@ export function executeExtendedScriptedHandler(
           recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
           emitLoseLifeIfNegative(cb, state, controllerId, lifeRep.finalDelta, events);
         }
-      } else if (scriptId === 'animate_dead_etb' && target) {
+      } else if ((scriptId === 'animate_dead_etb' || scriptId === 'dance_of_the_dead_etb') && target) {
         const src = state.cards[stackItem.sourceInstanceId];
         if (src) src.attachedTo = target.instanceId;
       }
@@ -1838,7 +1876,12 @@ export function executeExtendedScriptedHandler(
     }
     for (const opp of state.players) {
       if (opp.id !== controllerId && !opp.eliminated && opp.poison > 0) {
-        opp.poison += 1;
+        const pRep = applyPlayerCounterReplacements(state, opp.id, 'poison', 1, {
+          actingPlayerId: controllerId,
+        });
+        if (pRep.finalAmount > 0) {
+          opp.poison += pRep.finalAmount;
+        }
       }
     }
     events.push(`${controller.name} proliferates.`);
@@ -4006,6 +4049,78 @@ export function executeExtendedScriptedHandler(
     } else {
       events.push(`${stackItem.cardName} resolves.`);
     }
+    return true;
+  }
+
+  // Enduring Glimmer cycle: return to battlefield under owner's control as an enchantment (not a creature)
+  // CR 400.7: Must still be in the graveyard when the dies trigger resolves (if exiled in response, does NOT return!).
+  if (scriptId === 'enduring_return_enchantment') {
+    const selfCard = state.cards[stackItem.sourceInstanceId];
+    if (selfCard && selfCard.zone === 'graveyard') {
+      moveCardToZone(state, selfCard.instanceId, 'battlefield', {
+        toOwnerId: selfCard.ownerId,
+        events,
+        onEnteredBattlefield: (enteredId) => {
+          const ent = state.cards[enteredId];
+          if (ent) setInternalTag(ent, 'not_a_creature', '1');
+          cb.fireTrigger(state, 'etb', { sourceInstanceId: enteredId, actorPlayerId: selfCard.ownerId }, events);
+        },
+      });
+      if (state.cards[selfCard.instanceId]?.zone === 'battlefield') {
+        setInternalTag(state.cards[selfCard.instanceId], 'not_a_creature', '1');
+      }
+      const msg = `${selfCard.card.name} returns to the battlefield as an enchantment (not a creature).`;
+      events.push(msg);
+      appendLog(state, 'zone', msg, {
+        actorPlayerId: selfCard.ownerId,
+        cardName: selfCard.card.name,
+        instanceId: selfCard.instanceId,
+      });
+    }
+    return true;
+  }
+
+  // Decode Transmissions: Void replacement (nonland left battlefield this turn -> opponents lose 2, else you lose 2)
+  if (scriptId === 'decode_transmissions_void') {
+    cb.drawCards(state, controllerId, 2, events);
+    if (hasNonlandLeftThisTurn(state)) {
+      for (const opp of state.players) {
+        if (opp.id === controllerId || opp.eliminated) continue;
+        const lifeRep = applyLifeChangeReplacements(state, opp.id, -2);
+        if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+          opp.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
+          emitLoseLifeIfNegative(cb, state, opp.id, lifeRep.finalDelta, events);
+        }
+      }
+      const msg = `${controller.name} resolves Decode Transmissions (Void active): draws 2 and each opponent loses 2 life.`;
+      events.push(msg);
+      appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
+    } else {
+      const lifeRep = applyLifeChangeReplacements(state, controllerId, -2);
+      if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+        controller.life += lifeRep.finalDelta;
+        recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+        emitLoseLifeIfNegative(cb, state, controllerId, lifeRep.finalDelta, events);
+      }
+      const msg = `${controller.name} resolves Decode Transmissions: draws 2 and loses 2 life.`;
+      events.push(msg);
+      appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
+    }
+    return true;
+  }
+
+  // Thunder of Unity (Chapters II, III): Whenever a creature you control enters this turn, each opponent loses 1 life and you gain 1 life
+  if (scriptId === 'thunder_of_unity_ch23') {
+    const anchor = getStablePlayerTagAnchor(state, controllerId) ?? state.cards[stackItem.sourceInstanceId];
+    if (anchor) {
+      const key = `thunder_unity_t${state.turnNumber}`;
+      const prev = parseInt(getInternalTagValue(anchor, key) ?? '0', 10) || 0;
+      setInternalTag(anchor, key, String(prev + 1));
+    }
+    const msg = `${stackItem.cardName}: whenever a creature ${controller.name} controls enters this turn, each opponent loses 1 life and ${controller.name} gains 1 life.`;
+    events.push(msg);
+    appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
     return true;
   }
 

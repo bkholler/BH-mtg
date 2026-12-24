@@ -426,7 +426,11 @@ const COUNTER_REPLACEMENT_NAMES = new Set([
   'primal vigor',
   'pir, imaginative rascal',
   'winding constrictor',
+  'solemnity',
 ]);
+
+const SOLEMNITY_ONLY_NAMES = new Set(['solemnity']);
+const PLAYER_COUNTER_REPLACEMENT_NAMES = new Set(['solemnity', 'vorinclex, monstrous raider']);
 
 const ZONE_REPLACEMENT_BF_NAMES = new Set([
   'rest in peace',
@@ -595,6 +599,68 @@ export function applyTokenReplacements(
 }
 
 /**
+ * CR 101.2: Returns true iff an active (face-up, non-phased-out, abilities-not-removed) Solemnity
+ * is currently on the battlefield ("Players can't get counters.").
+ */
+export function isSolemnityBlockingPlayers(state: GameState): boolean {
+  if (!battlefieldHasAnyNamed(state, SOLEMNITY_ONLY_NAMES)) {
+    return false;
+  }
+  const computed = evaluateContinuousEffects(state, { battlefieldOnly: true });
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+  for (const { lowerName } of activePerms) {
+    if (lowerName === 'solemnity') return true;
+  }
+  return false;
+}
+
+/**
+ * CR 614 Player Counter Placement Replacements (poison, energy, experience, rad, ticket, etc.):
+ * - Solemnity: "Players can't get counters." (CR 101.2 overrides all placement/doubling effects!)
+ * - Vorinclex, Monstrous Raider: 2x when you put counters on a player, floor(N/2) when an opponent does.
+ */
+export function applyPlayerCounterReplacements(
+  state: GameState,
+  _targetPlayerId: string,
+  _counterType: string,
+  baseAmount: number,
+  options?: { actingPlayerId?: string }
+): CounterReplacementResult {
+  if (baseAmount <= 0) {
+    return { finalAmount: baseAmount, appliedSources: [] };
+  }
+  if (!battlefieldHasAnyNamed(state, PLAYER_COUNTER_REPLACEMENT_NAMES)) {
+    return { finalAmount: baseAmount, appliedSources: [] };
+  }
+
+  const computed = evaluateContinuousEffects(state, { battlefieldOnly: true });
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+
+  for (const { inst, lowerName } of activePerms) {
+    if (lowerName === 'solemnity') {
+      return { finalAmount: 0, appliedSources: [inst.card.name] };
+    }
+  }
+
+  const actingPlayerId = options?.actingPlayerId;
+  let finalAmount = baseAmount;
+  const appliedSources: string[] = [];
+  for (const { inst, lowerName } of activePerms) {
+    if (lowerName === 'vorinclex, monstrous raider') {
+      if (actingPlayerId && inst.controllerId === actingPlayerId) {
+        finalAmount *= 2;
+        appliedSources.push(inst.card.name);
+      } else if (actingPlayerId && inst.controllerId !== actingPlayerId) {
+        finalAmount = Math.floor(finalAmount / 2);
+        appliedSources.push(inst.card.name);
+      }
+    }
+  }
+
+  return { finalAmount, appliedSources };
+}
+
+/**
  * CR 614 Counter Placement Replacements:
  * - Doubling Season: 2x counters placed by an 'effect' or 'etb' on permanents you control.
  *   CRITICAL MTG RULE: NEVER doubles counters paid as an activation 'cost' (e.g. Planeswalker +1)!
@@ -646,8 +712,22 @@ export function applyCounterReplacements(
     targetComp?.isCreature ?? parseCardTypeLine(target.card).cardTypes.includes('Creature');
   const targetIsArtifact =
     targetComp?.isArtifact ?? parseCardTypeLine(target.card).cardTypes.includes('Artifact');
+  const targetIsEnchantment =
+    targetComp?.isEnchantment ?? parseCardTypeLine(target.card).cardTypes.includes('Enchantment');
+  const targetIsLand =
+    targetComp?.isLand ?? parseCardTypeLine(target.card).cardTypes.includes('Land');
 
   const activePerms = getActiveBattlefieldPermanents(state, computed);
+
+  // Solemnity: "Counters can't be put on artifacts, creatures, enchantments, or lands."
+  // (CR 101.2: "can't" overrides counter placement replacements! Note: Planeswalkers are unaffected.)
+  if (targetIsArtifact || targetIsCreature || targetIsEnchantment || targetIsLand) {
+    for (const { inst, lowerName } of activePerms) {
+      if (lowerName === 'solemnity') {
+        return { finalAmount: 0, appliedSources: [inst.card.name] };
+      }
+    }
+  }
 
   const additives: string[] = [];
   const doublers: string[] = [];

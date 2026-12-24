@@ -10,6 +10,7 @@ import type {
   ZoneType,
 } from '@/types';
 import {
+  boardMayHaveAbilityRemoval,
   createTokenCardInstance,
   getActiveFaceLoyalty,
   getActiveFaceTypeLine,
@@ -39,7 +40,7 @@ import {
   applyZoneChangeReplacements,
   isPhasedOut,
 } from './replacements';
-import { shuffleArray } from './rng';
+import { nextInt, shuffleArray } from './rng';
 
 export interface MoveCardOptions {
   toOwnerId?: string;
@@ -63,6 +64,14 @@ export interface MoveCardOptions {
   precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null;
   /** Skip CR 608.2h LKI capture when leaving battlefield (e.g. CR 800.4a player elimination cleanup). */
   skipLki?: boolean;
+  /** X value paid when casting a permanent spell (CR 614.1c enters-with-X-counters replacement). */
+  xValue?: number;
+  /** Exact total mana spent when casting a permanent spell (e.g. Verazol, the Split Current). */
+  manaSpent?: number;
+  /** Exact number of distinct colors of mana spent when casting a permanent spell (Sunburst). */
+  colorsSpent?: number;
+  /** True when cast via Escape (e.g. Polukranos, Unchained). */
+  escaped?: boolean;
   events?: string[];
   onDied?: (instanceId: string, controllerId: string, previousActiveFaceIndex?: number) => void;
   onEnteredBattlefield?: (instanceId: string) => void;
@@ -101,6 +110,13 @@ export interface ZoneTriggerHooks {
     previousControllerId: string,
     events: string[],
     previousActiveFaceIndex?: number
+  ) => void;
+  /** Hook fired when a permanent returns to the battlefield via internal zone cleanup (e.g. Sheltered by Ghosts LTB). */
+  onEnteredBattlefield?: (
+    state: GameState,
+    instanceId: string,
+    controllerId: string,
+    events: string[]
   ) => void;
 }
 
@@ -158,6 +174,587 @@ export function removeInternalTag(card: CardInstance, key: string): void {
     .map((p) => p.trim())
     .filter((p) => p.length > 0 && !p.startsWith(prefix));
   card.notes = kept.length > 0 ? kept.join(TAG_SEP) : undefined;
+}
+
+function getGameTurnAnchorCard(state: GameState): CardInstance | undefined {
+  for (const p of state.players) {
+    const a = getStablePlayerTagAnchor(state, p.id);
+    if (a) return a;
+  }
+  let best: CardInstance | undefined;
+  let bestId = '';
+  for (const id in state.cards) {
+    const c = state.cards[id];
+    if (!c || c.isToken) continue;
+    if (!best || id < bestId) {
+      best = c;
+      bestId = id;
+    }
+  }
+  return best;
+}
+
+/** Record that a nonland permanent left the battlefield this turn (for Void / Decode Transmissions). */
+export function recordNonlandLeftThisTurn(state: GameState): void {
+  const anchor = getGameTurnAnchorCard(state);
+  if (anchor) {
+    setInternalTag(anchor, `nonland_left_t${state.turnNumber}`, '1');
+  }
+}
+
+/** Check whether any nonland permanent left the battlefield this turn. */
+export function hasNonlandLeftThisTurn(state: GameState): boolean {
+  const anchor = getGameTurnAnchorCard(state);
+  if (anchor && getInternalTagValue(anchor, `nonland_left_t${state.turnNumber}`) === '1') {
+    return true;
+  }
+  return (state.turnStats?.creaturesDiedThisTurn ?? 0) > 0;
+}
+
+const ETB_WORD_NUMBERS: Record<string, number> = {
+  a: 1,
+  an: 1,
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+};
+
+function parseEtbWordCount(raw: string): number | null {
+  const s = raw.trim().toLowerCase();
+  if (/^\d+$/.test(s)) return parseInt(s, 10);
+  return ETB_WORD_NUMBERS[s] ?? null;
+}
+
+/**
+ * CR 614.1c: Apply "enters with N / X / dynamic counters" AND "as ~ enters" CDA replacement effects
+ * BEFORE State-Based Actions run so 0/0 Hydras, Modular/Graft/Ravenous/Devour creatures, dynamic-loyalty
+ * Planeswalkers (Jeska, Nissa, Dakkon), and as-it-enters CDAs (Ixidron, Corrupted Shapeshifter, Sewer Nemesis,
+ * Chameleon Spirit, Vedalken Squirrel-Whacker) enter with their true counters & choices cleanly!
+ */
+function applyEntersWithCountersAndAsEntersReplacements(
+  state: GameState,
+  instanceId: string,
+  options: MoveCardOptions,
+  fromZone?: ZoneType
+): void {
+  if (options.isManualOverride || state.settings.rulesMode === 'full_manual') return;
+  const card = state.cards[instanceId];
+  if (!card || card.zone !== 'battlefield' || card.faceDown) return;
+
+  const isMultiFace = Boolean(
+    card.card.cardFaces && card.card.cardFaces.length > 0 && card.card.layout !== 'split'
+  );
+  const activeFaceIdx = card.activeFaceIndex ?? 0;
+  const face = isMultiFace
+    ? (card.card.cardFaces![activeFaceIdx] ?? card.card.cardFaces![0])
+    : card.card;
+  const rawOracle = isMultiFace
+    ? (face.oracleText ?? '')
+    : (face.oracleText ?? card.card.oracleText ?? '');
+  const cleanOracle = rawOracle.replace(/\([^)]*\)/g, '');
+  const singleFaceKwsLower = isMultiFace ? [] : (card.card.keywords ?? []).map((k) => k.toLowerCase());
+  const nameLow = face.name.trim().toLowerCase();
+  const xVal = Math.max(0, options.xValue ?? 0);
+  const controllerId = card.controllerId;
+
+  const addEtbCounters = (counterType: string, rawAmount: number): void => {
+    if (rawAmount <= 0) return;
+    const rep = applyCounterReplacements(state, instanceId, counterType, rawAmount, 'etb', {
+      actingPlayerId: controllerId,
+    });
+    if (rep.finalAmount > 0) {
+      card.counters[counterType] = (card.counters[counterType] ?? 0) + rep.finalAmount;
+    }
+  };
+
+  // Intrinsic CR 306.5b Planeswalker printed `X` starting loyalty (e.g. Nissa, Steward of Elements)
+  // is a game rule, NOT a card ability — it applies even if continuous effects remove abilities (CR 614.12)!
+  if (isActivePlaneswalker(card) && !(card.counters['loyalty'] > 0)) {
+    const rawLoy = (getActiveFaceLoyalty(card) ?? '').trim();
+    if (rawLoy.toUpperCase() === 'X') {
+      addEtbCounters('loyalty', xVal);
+    }
+  }
+
+  // CR 614.12: Look ahead to how this permanent will exist on the battlefield under continuous effects
+  // already in play (e.g. Humility, Dress Down, Overwhelming Splendor). If its abilities are removed,
+  // NONE of its card-ability enters-with-counters or as-it-enters replacements apply!
+  let cachedLayerMap: ReturnType<typeof evaluateContinuousEffects> | null = null;
+  if (boardMayHaveAbilityRemoval(state)) {
+    cachedLayerMap = evaluateContinuousEffects(state, { battlefieldOnly: true });
+    if (cachedLayerMap[instanceId]?.abilitiesRemoved) {
+      return;
+    }
+  }
+  const getLayerMap = (): ReturnType<typeof evaluateContinuousEffects> | null => {
+    if (cachedLayerMap) return cachedLayerMap;
+    if (hasActiveLayerEffects(state)) {
+      cachedLayerMap = evaluateContinuousEffects(state, { battlefieldOnly: true });
+    }
+    return cachedLayerMap;
+  };
+
+  // 1. As-it-enters CDA replacements (Ixidron, Corrupted Shapeshifter, Sewer Nemesis, Chameleon Spirit, Vedalken Squirrel-Whacker)
+  if (nameLow === 'ixidron' || /as\s+.+?\s+enters,\s*turn\s+all\s+other\s+nontoken\s+creatures\s+face\s+down/i.test(cleanOracle)) {
+    for (const bfId of state.zones.battlefield) {
+      if (bfId === instanceId) continue;
+      const other = state.cards[bfId];
+      if (!other || isPhasedOut(other) || other.isToken || other.faceDown) continue;
+      if (isActiveCreature(other, state.turnNumber)) {
+        other.faceDown = true;
+      }
+    }
+  } else if (nameLow === 'corrupted shapeshifter') {
+    setInternalTag(card, 'corrupted_shape', '3/3:Flying');
+  } else if (nameLow === 'sewer nemesis' || /as\s+.+?\s+enters,\s*choose\s+a\s+player/i.test(cleanOracle)) {
+    let bestPid = controllerId;
+    let bestGy = -1;
+    for (const p of state.players) {
+      if (p.eliminated) continue;
+      const gyLen = state.zones.graveyards[p.id]?.length ?? 0;
+      if (gyLen > bestGy) {
+        bestGy = gyLen;
+        bestPid = p.id;
+      }
+    }
+    setInternalTag(card, 'chosen_player', bestPid);
+  } else if (nameLow === 'chameleon spirit') {
+    const colorOrder: ManaColor[] = ['W', 'U', 'B', 'R', 'G'];
+    const lm = getLayerMap();
+    let bestCol: ManaColor = 'G';
+    let bestCnt = -1;
+    for (const col of colorOrder) {
+      let cnt = 0;
+      for (const bfId of state.zones.battlefield) {
+        const perm = state.cards[bfId];
+        if (!perm || perm.faceDown || isPhasedOut(perm) || perm.controllerId === controllerId) continue;
+        const permColors = lm?.[bfId]?.colors ?? perm.card.colors;
+        if (permColors.includes(col)) cnt++;
+      }
+      if (cnt > bestCnt) {
+        bestCnt = cnt;
+        bestCol = col;
+      }
+    }
+    setInternalTag(card, 'chosen_color', bestCol);
+  } else if (nameLow === 'vedalken squirrel-whacker') {
+    const step1 = nextInt(state.rngSeed, 6);
+    const step2 = nextInt(step1.nextSeed, 6);
+    state.rngSeed = step2.nextSeed;
+    setInternalTag(card, 'whacker_p', String(step1.value + 1));
+    setInternalTag(card, 'whacker_t', String(step2.value + 1));
+  }
+
+  // 2. Dynamic Planeswalker ability-based starting loyalty (Jeska Thrice Reborn, Dakkon Shadow Slayer)
+  if (isActivePlaneswalker(card) && !(card.counters['loyalty'] > 0)) {
+    if (
+      nameLow === 'jeska, thrice reborn' ||
+      /enters\s+(?:the\s+battlefield\s+)?with\s+a\s+loyalty\s+counter\s+on\s+(?:him|her|it)\s+for\s+each\s+time\s+you've\s+cast\s+a\s+commander/i.test(
+        cleanOracle
+      )
+    ) {
+      const ctrl = state.players.find((p) => p.id === controllerId);
+      const cmdCasts = ctrl
+        ? Object.values(ctrl.commanderTax).reduce((s, tax) => s + Math.floor(tax / 2), 0)
+        : 0;
+      addEtbCounters('loyalty', cmdCasts);
+    } else if (
+      nameLow === 'dakkon, shadow slayer' ||
+      /enters\s+(?:the\s+battlefield\s+)?with\s+a\s+number\s+of\s+loyalty\s+counters\s+on\s+(?:him|her|it)\s+equal\s+to\s+the\s+number\s+of\s+lands\s+you\s+control/i.test(
+        cleanOracle
+      )
+    ) {
+      let ownLands = 0;
+      for (const bfId of state.zones.battlefield) {
+        const perm = state.cards[bfId];
+        if (perm && !isPhasedOut(perm) && perm.controllerId === controllerId && isActiveLand(perm)) {
+          ownLands++;
+        }
+      }
+      addEtbCounters('loyalty', ownLands);
+    }
+  }
+
+  // Synthetic card fallback (when tests instantiate Hydroid Krasis without oracleText)
+  if (!cleanOracle && nameLow === 'hydroid krasis') {
+    addEtbCounters('+1/+1', xVal);
+    return;
+  }
+  // The Goose Mother (2/2) applies its X +1/+1 counters inside its scripted ETB handler (avoid double-counting!)
+  if (nameLow === 'the goose mother') {
+    return;
+  }
+
+  const lines = cleanOracle
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Match keyword abilities strictly on standalone keyword / comma-separated keyword lines
+  // (NEVER matching sentences like "Creatures you control have riot." on Rhythm of the Wild or card names like Riot Piker!)
+  const isKeywordListLine = (l: string): boolean =>
+    !/[.:]/.test(l) &&
+    !/\b(?:have|has|gain|gains|get|gets|enters?|when|whenever|if|unless|attacks?)\b/i.test(l);
+  const hasStandaloneKeyword = (kw: string): boolean => {
+    if (!cleanOracle) return singleFaceKwsLower.includes(kw);
+    const re = new RegExp(`(?:^|,|—)\\s*${kw}(?:\\s*,|\\s*$)`, 'i');
+    return lines.some((l) => isKeywordListLine(l) && re.test(l));
+  };
+  const matchStandaloneKeywordParam = (kw: string, paramPattern: string): RegExpMatchArray | null => {
+    const re = new RegExp(`(?:^|,)\\s*${kw}\\s+(${paramPattern})(?:\\s*,|\\s*$)`, 'i');
+    for (const l of lines) {
+      if (!isKeywordListLine(l)) continue;
+      const m = l.match(re);
+      if (m) return m;
+    }
+    return null;
+  };
+
+  // 3. Keyword enters-with-counters (Modular N, Graft N, Ravenous, Sunburst, Riot, Devour)
+  const modMatch = matchStandaloneKeywordParam('modular', '\\d+');
+  if (modMatch) {
+    addEtbCounters('+1/+1', parseInt(modMatch[1], 10));
+  }
+  const graftMatch = matchStandaloneKeywordParam('graft', '\\d+');
+  if (graftMatch) {
+    addEtbCounters('+1/+1', parseInt(graftMatch[1], 10));
+  }
+  if (hasStandaloneKeyword('ravenous')) {
+    addEtbCounters('+1/+1', xVal);
+  }
+  if (hasStandaloneKeyword('sunburst')) {
+    // CR 702.44a: Strictly uses the number of distinct COLORS of mana spent to cast it (0 if not cast or cast with colorless mana!)
+    const tagColors = fromZone === 'stack' ? getInternalTagValue(card, 'cast_colors_spent') : null;
+    const sunburstN =
+      options.colorsSpent !== undefined
+        ? Math.min(5, Math.max(0, options.colorsSpent))
+        : tagColors !== null
+          ? Math.min(5, Math.max(0, parseInt(tagColors, 10) || 0))
+          : 0;
+    if (sunburstN > 0) {
+      addEtbCounters(isActiveCreature(card, state.turnNumber) ? '+1/+1' : 'charge', sunburstN);
+    }
+  }
+  if (hasStandaloneKeyword('riot')) {
+    addEtbCounters('+1/+1', 1);
+  }
+  const devourMatch = matchStandaloneKeywordParam('devour', 'x|\\d+');
+  if (devourMatch) {
+    const baseTgh = parseStatNumber(face.toughness ?? card.card.toughness);
+    if (baseTgh <= 0) {
+      // Devour on a 0/0 creature (e.g. Thromok): sacrifice up to 1 smallest non-commander other creature you control so it survives if fodder exists!
+      const fodder = state.zones.battlefield
+        .map((id) => state.cards[id])
+        .filter(
+          (c): c is CardInstance =>
+            Boolean(
+              c &&
+                c.instanceId !== instanceId &&
+                !isPhasedOut(c) &&
+                c.controllerId === controllerId &&
+                !c.isCommander &&
+                isActiveCreature(c, state.turnNumber)
+            )
+        )
+        .sort((a, b) => (a.isToken ? 0 : 1) - (b.isToken ? 0 : 1) || (a.card.cmc ?? 0) - (b.card.cmc ?? 0));
+      if (fodder.length > 0) {
+        const sac = fodder[0];
+        moveCardToZone(state, sac.instanceId, 'graveyard', { events: options.events });
+        const devoured = 1;
+        const mult = devourMatch[1].toLowerCase() === 'x' ? devoured : parseInt(devourMatch[1], 10) || 1;
+        addEtbCounters('+1/+1', devoured * mult);
+      }
+    }
+  }
+
+  // 4. Clean Oracle "enters with ..." lines (strictly skipping triggered abilities, conditionals, activated abilities, and lord/other replacements!)
+  for (const line of lines) {
+    const lLow = line.toLowerCase();
+    if (
+      lLow.startsWith('when ') ||
+      lLow.startsWith('whenever ') ||
+      lLow.startsWith('at the beginning') ||
+      lLow.startsWith('if ') ||
+      lLow.startsWith('unless ') ||
+      lLow.startsWith('you may ') ||
+      line.includes(':')
+    ) {
+      continue;
+    }
+
+    // Mimeoplasm, Revered One: "As Mimeoplasm enters, exile up to X creature cards from your graveyard. It enters with three +1/+1 counters on it for each creature card exiled this way."
+    if (
+      /as\s+.+?\s+enters,\s*exile\s+up\s+to\s+x\s+creature\s+cards?\s+from\s+your\s+graveyard/i.test(line) &&
+      /three\s+\+1\/\+1\s+counters/i.test(line)
+    ) {
+      if (xVal > 0) {
+        const gy = [...(state.zones.graveyards[controllerId] ?? [])];
+        let exiledCount = 0;
+        for (const gid of gy) {
+          if (exiledCount >= xVal) break;
+          const gc = state.cards[gid];
+          if (gc && isCreature(gc.card)) {
+            moveCardToZone(state, gid, 'exile', { events: options.events });
+            exiledCount++;
+          }
+        }
+        addEtbCounters('+1/+1', exiledCount * 3);
+      }
+      continue;
+    }
+
+    if (!lLow.includes('enters') || !lLow.includes(' with ')) continue;
+
+    // Exclude lord / non-self replacements ("Other creatures you control enter with...", "that artifact enters with...", etc.)
+    if (
+      /\b(?:that\s+(?:artifact|creature|land|enchantment|permanent|spell)|each\s+other|other(?:\s+[a-z]+){0,2}|creatures?\s+you\s+control|each\s+creature|artifacts?\s+you\s+control|lands?\s+you\s+control|a\s+creature\s+you\s+control|another\s+creature|noncreature\s+artifacts?)\s+enters?\b/i.test(
+        line
+      )
+    ) {
+      continue;
+    }
+
+    // Polukranos, Unchained: escapes with 12 instead of 6
+    if (options.escaped && /escapes\s+with\s+(twelve|\d+)\s+\+1\/\+1\s+counters/i.test(line)) {
+      const em = line.match(/escapes\s+with\s+(twelve|\d+)\s+\+1\/\+1\s+counters/i)!;
+      const escN = parseEtbWordCount(em[1]) ?? 12;
+      addEtbCounters('+1/+1', escN);
+      continue;
+    }
+
+    // Ulasht, the Hate Seed: +1/+1 for each other red creature and +1/+1 for each other green creature
+    if (
+      /for\s+each\s+other\s+red\s+creature\s+you\s+control\s+and\s+a\s+\+1\/\+1\s+counter\s+on\s+it\s+for\s+each\s+other\s+green\s+creature\s+you\s+control/i.test(
+        line
+      )
+    ) {
+      const lm = getLayerMap();
+      let total = 0;
+      for (const bfId of state.zones.battlefield) {
+        if (bfId === instanceId) continue;
+        const c = state.cards[bfId];
+        if (!c || c.faceDown || isPhasedOut(c) || c.controllerId !== controllerId || !isActiveCreature(c, state.turnNumber)) {
+          continue;
+        }
+        const cols = lm?.[bfId]?.colors ?? c.card.colors;
+        if (cols.includes('R')) total++;
+        if (cols.includes('G')) total++;
+      }
+      addEtbCounters('+1/+1', total);
+      continue;
+    }
+
+    // Unbreathing Horde: for each other Zombie you control and each Zombie card in your graveyard
+    if (
+      /for\s+each\s+other\s+zombie\s+you\s+control\s+and\s+each\s+zombie\s+card\s+in\s+your\s+graveyard/i.test(line)
+    ) {
+      const lm = getLayerMap();
+      let total = 0;
+      for (const bfId of state.zones.battlefield) {
+        if (bfId === instanceId) continue;
+        const c = state.cards[bfId];
+        if (!c || c.faceDown || isPhasedOut(c) || c.controllerId !== controllerId) continue;
+        const comp = lm?.[bfId];
+        const isZombiePerm = comp
+          ? comp.subtypes.some((s) => s.toLowerCase() === 'zombie') ||
+            (comp.isCreature && comp.keywords.includes('Changeling'))
+          : c.card.typeLine.toLowerCase().includes('zombie') ||
+            (isActiveCreature(c, state.turnNumber) && hasKeyword(c.card.keywords, 'changeling'));
+        if (isZombiePerm) {
+          total++;
+        }
+      }
+      for (const gid of state.zones.graveyards[controllerId] ?? []) {
+        const gc = state.cards[gid];
+        if (gc && (gc.card.typeLine.toLowerCase().includes('zombie') || hasKeyword(gc.card.keywords, 'changeling'))) {
+          total++;
+        }
+      }
+      addEtbCounters('+1/+1', total);
+      continue;
+    }
+
+    // Verazol, the Split Current: for each mana spent to cast it (ONLY when entering from stack!)
+    if (/for\s+each\s+mana\s+spent\s+to\s+cast\s+it/i.test(line)) {
+      const tagSpent = fromZone === 'stack' ? getInternalTagValue(card, 'cast_mana_spent') : null;
+      const spent =
+        options.manaSpent !== undefined
+          ? options.manaSpent
+          : tagSpent !== null
+            ? parseInt(tagSpent, 10) || 0
+            : 0;
+      addEtbCounters('+1/+1', spent);
+      continue;
+    }
+
+    // Dynamic "with X <counterType> counters on it, where X is ..." OR "with a number of <counterType> counters on it equal to ..."
+    const whereXMatch =
+      line.match(
+        /enters\s+(?:the\s+battlefield\s+)?(?:tapped\s+)?with\s+x\s+([+-]\d+\/[+-]\d+|[a-z]+)\s+counters?\s+on\s+(?:it|him|her|this\b[^,.]*),?\s*where\s+x\s+is\s+(.+?)(?:\.|$)/i
+      ) ??
+      line.match(
+        /enters\s+(?:the\s+battlefield\s+)?(?:tapped\s+)?with\s+a\s+number\s+of\s+([+-]\d+\/[+-]\d+|[a-z]+)\s+counters?\s+on\s+(?:it|him|her|this\b[^,.]*)\s+equal\s+to\s+(.+?)(?:\.|$)/i
+      );
+    if (whereXMatch) {
+      const cType = whereXMatch[1];
+      if (cType.toLowerCase() === 'loyalty' && (card.counters['loyalty'] ?? 0) > 0) {
+        continue;
+      }
+      const expr = whereXMatch[2].trim().toLowerCase();
+      let dynVal = 0;
+      if (expr.includes('total toughness of other creatures you control')) {
+        for (const bfId of state.zones.battlefield) {
+          if (bfId === instanceId) continue;
+          const c = state.cards[bfId];
+          if (!c || isPhasedOut(c) || c.controllerId !== controllerId || !isActiveCreature(c, state.turnNumber)) {
+            continue;
+          }
+          dynVal += Math.max(0, getEffectivePowerToughness(state, bfId)?.toughness ?? 0);
+        }
+      } else if (expr.includes("total number of cards in all players' hands")) {
+        for (const p of state.players) {
+          if (!p.eliminated) dynVal += state.zones.hands[p.id]?.length ?? 0;
+        }
+      } else if (expr.includes('total life lost by your opponents this turn')) {
+        for (const p of state.players) {
+          if (p.id !== controllerId && !p.eliminated) {
+            dynVal += state.turnStats?.lifeLostByPlayer[p.id] ?? 0;
+          }
+        }
+      } else if (expr.includes('one plus the number of other creatures you control')) {
+        dynVal = 1;
+        for (const bfId of state.zones.battlefield) {
+          if (bfId === instanceId) continue;
+          const c = state.cards[bfId];
+          if (c && !isPhasedOut(c) && c.controllerId === controllerId && isActiveCreature(c, state.turnNumber)) {
+            dynVal++;
+          }
+        }
+      } else if (expr.includes('number of other creatures you control')) {
+        for (const bfId of state.zones.battlefield) {
+          if (bfId === instanceId) continue;
+          const c = state.cards[bfId];
+          if (c && !isPhasedOut(c) && c.controllerId === controllerId && isActiveCreature(c, state.turnNumber)) {
+            dynVal++;
+          }
+        }
+      } else if (expr.includes('number of creatures you control')) {
+        for (const bfId of state.zones.battlefield) {
+          const c = state.cards[bfId];
+          if (c && !isPhasedOut(c) && c.controllerId === controllerId && isActiveCreature(c, state.turnNumber)) {
+            dynVal++;
+          }
+        }
+      } else if (expr.includes('number of creature cards in your graveyard')) {
+        for (const gid of state.zones.graveyards[controllerId] ?? []) {
+          if (state.cards[gid] && isCreature(state.cards[gid].card)) dynVal++;
+        }
+      } else if (expr.includes('number of lands you control')) {
+        for (const bfId of state.zones.battlefield) {
+          const c = state.cards[bfId];
+          if (c && !isPhasedOut(c) && c.controllerId === controllerId && isActiveLand(c)) dynVal++;
+        }
+      } else if (expr.includes('number of cards in your hand')) {
+        dynVal = state.zones.hands[controllerId]?.length ?? 0;
+      } else if (expr.includes('number of opponents')) {
+        dynVal = state.players.filter((p) => p.id !== controllerId && !p.eliminated).length;
+      }
+      addEtbCounters(cType, dynVal);
+      continue;
+    }
+
+    // Dynamic "with a/an <counterType> counter on it for each ..."
+    const forEachMatch = line.match(
+      /enters\s+(?:the\s+battlefield\s+)?(?:tapped\s+)?with\s+(?:a|an|one|two|three|\d+)\s+([+-]\d+\/[+-]\d+|[a-z]+)\s+counters?\s+on\s+(?:it|him|her|this\b[^,.]*)\s+for\s+each\s+(.+?)(?:\.|$)/i
+    );
+    if (forEachMatch) {
+      const multMatch = line.match(/with\s+(a|an|one|two|three|\d+)\s+/i);
+      const mult = multMatch ? (parseEtbWordCount(multMatch[1]) ?? 1) : 1;
+      const cType = forEachMatch[1];
+      const expr = forEachMatch[2].trim().toLowerCase();
+      let cnt = 0;
+      if (expr.includes('creature card in your graveyard')) {
+        for (const gid of state.zones.graveyards[controllerId] ?? []) {
+          if (state.cards[gid] && isCreature(state.cards[gid].card)) cnt++;
+        }
+      } else if (expr.includes('card in your graveyard')) {
+        cnt = state.zones.graveyards[controllerId]?.length ?? 0;
+      } else if (expr.includes('other creature you control')) {
+        for (const bfId of state.zones.battlefield) {
+          if (bfId === instanceId) continue;
+          const c = state.cards[bfId];
+          if (c && !isPhasedOut(c) && c.controllerId === controllerId && isActiveCreature(c, state.turnNumber)) cnt++;
+        }
+      } else if (expr.includes('creature you control')) {
+        for (const bfId of state.zones.battlefield) {
+          const c = state.cards[bfId];
+          if (c && !isPhasedOut(c) && c.controllerId === controllerId && isActiveCreature(c, state.turnNumber)) cnt++;
+        }
+      } else if (expr.includes('land you control')) {
+        for (const bfId of state.zones.battlefield) {
+          const c = state.cards[bfId];
+          if (c && !isPhasedOut(c) && c.controllerId === controllerId && isActiveLand(c)) cnt++;
+        }
+      } else if (expr.includes('artifact you control')) {
+        const lm = getLayerMap();
+        for (const bfId of state.zones.battlefield) {
+          const c = state.cards[bfId];
+          if (!c || c.faceDown || isPhasedOut(c) || c.controllerId !== controllerId) continue;
+          if (lm?.[bfId] ? lm[bfId].isArtifact : isArtifact(c.card)) cnt++;
+        }
+      } else if (expr.includes('enchantment you control')) {
+        const lm = getLayerMap();
+        for (const bfId of state.zones.battlefield) {
+          const c = state.cards[bfId];
+          if (!c || c.faceDown || isPhasedOut(c) || c.controllerId !== controllerId) continue;
+          if (lm?.[bfId] ? lm[bfId].isEnchantment : isEnchantment(c.card)) cnt++;
+        }
+      } else if (expr.includes('opponent')) {
+        cnt = state.players.filter((p) => p.id !== controllerId && !p.eliminated).length;
+      } else if (expr.includes('card in your hand')) {
+        cnt = state.zones.hands[controllerId]?.length ?? 0;
+      }
+      addEtbCounters(cType, cnt * mult);
+      continue;
+    }
+
+    // X / twice X counters ("This creature enters with X +1/+1 counters on it." + Apocalypse Hydra bonus)
+    const xMatch = line.match(
+      /enters\s+(?:the\s+battlefield\s+)?(?:tapped\s+)?with\s+(twice\s+x|x)\s+([+-]\d+\/[+-]\d+|[a-z]+)\s+counters?\s+on\s+(?:it|him|her|this\b)/i
+    );
+    if (xMatch && !/\bwhere\s+x\s+is\b/i.test(line)) {
+      const cType = xMatch[2];
+      let amount = xMatch[1].toLowerCase().startsWith('twice') ? xVal * 2 : xVal;
+      if (
+        /if\s+x\s+is\s+5\s+or\s+more,\s*it\s+enters\s+(?:the\s+battlefield\s+)?with\s+an\s+additional\s+x\s+\+1\/\+1\s+counters/i.test(line) &&
+        xVal >= 5
+      ) {
+        amount += xVal;
+      }
+      addEtbCounters(cType, amount);
+      continue;
+    }
+
+    // Fixed count counters ("This creature enters with four +1/+1 counters on it.", "enters tapped with three charge counters on it.")
+    const fixedMatch = line.match(
+      /enters\s+(?:the\s+battlefield\s+)?(?:tapped\s+)?with\s+(a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+)\s+([+-]\d+\/[+-]\d+|[a-z]+)\s+counters?\s+on\s+(?:it|him|her|this\b)/i
+    );
+    if (fixedMatch && !/\bfor\s+each\b/i.test(line)) {
+      const n = parseEtbWordCount(fixedMatch[1]);
+      if (n !== null && n > 0) {
+        addEtbCounters(fixedMatch[2], n);
+      }
+    }
+  }
 }
 
 /** Create a fresh zeroed `TurnStats` snapshot. */
@@ -271,9 +868,11 @@ export function recordTurnCreatureDied(state: GameState, controllerId: string): 
   }
 }
 
-function getStablePlayerTagAnchor(state: GameState, playerId: string): CardInstance | null {
-  // Strictly zone-invariant & deterministic: O(1) lookup via player.commanders (lexicographically
-  // smallest commander instanceId, identical to the full scan below without iterating 1,500+ tokens!).
+export function getStablePlayerTagAnchor(state: GameState, playerId: string): CardInstance | null {
+  // Strictly zone-invariant & deterministic: NEVER consult `state.zones.command`
+  // (which drifts mid-turn when one Partner/Background commander is cast!).
+  // Fast O(1) lookup via player.commanders (lexicographically smallest commander instanceId,
+  // identical to the full scan below without iterating 1,500+ tokens!).
   const player = state.players.find((p) => p.id === playerId);
   if (player && player.commanders.length > 0) {
     let bestCmd: CardInstance | null = null;
@@ -805,8 +1404,19 @@ export function moveCardToZone(
     if (options.precomputedLki) {
       lkiSnapshot = options.precomputedLki;
     } else {
-      const activeCrea = isActiveCreature(card, state.turnNumber);
-      const activeLand = isActiveLand(card);
+      if (
+        bfLayerMap === undefined &&
+        state.settings.rulesMode !== 'full_manual' &&
+        hasActiveLayerEffects(state, instanceId)
+      ) {
+        bfLayerMap = evaluateContinuousEffects(state, {
+          battlefieldOnly: true,
+          includeInstanceIds: [instanceId],
+        });
+      }
+      const lkiChars = bfLayerMap?.[instanceId];
+      const activeCrea = lkiChars ? lkiChars.isCreature : isActiveCreature(card, state.turnNumber);
+      const activeLand = lkiChars ? lkiChars.isLand : isActiveLand(card);
       const activeLeg = isActiveLegendary(card);
       const lkiPt = activeCrea ? getEffectivePowerToughness(state, instanceId, bfLayerMap) : null;
       const countersCopy: Record<string, number> = {};
@@ -830,14 +1440,21 @@ export function moveCardToZone(
   // Remove from all zone arrays so a card can NEVER appear in two zones
   removeCardFromAllZones(state, instanceId);
 
+  let ltbExileReturns: string[] = [];
+  let ltbReanimateSacHostId: string | undefined;
+
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield') {
+    if (!isLand(card.card) && !options.isManualOverride) {
+      recordNonlandLeftThisTurn(state);
+    }
+    const prevAttachedTo = card.attachedTo;
     // If this was a control-changing Aura leaving the battlefield, return host control to owner (CR 302.6 / 506.4)
     if (
-      card.attachedTo &&
+      prevAttachedTo &&
       (card.card.name.toLowerCase() === 'control magic' ||
         /you control enchanted (?:creature|permanent)/i.test(card.card.oracleText ?? ''))
     ) {
-      const host = state.cards[card.attachedTo];
+      const host = state.cards[prevAttachedTo];
       if (host && host.zone === 'battlefield') {
         const hostPrevCtrl = host.controllerId;
         host.controllerId = host.ownerId;
@@ -845,6 +1462,24 @@ export function moveCardToZone(
           host.summoningSick = isCreature(host.card);
           removePermanentFromCombat(state, host.instanceId);
         }
+      }
+    }
+    // Dance of the Dead LTB sacrifice ("When this Aura leaves the battlefield, that creature's controller sacrifices it.")
+    if (
+      !options.isManualOverride &&
+      prevAttachedTo &&
+      card.card.name.trim().toLowerCase() === 'dance of the dead'
+    ) {
+      const host = state.cards[prevAttachedTo];
+      if (host && host.zone === 'battlefield') {
+        ltbReanimateSacHostId = prevAttachedTo;
+      }
+    }
+    // Collect any permanents exiled "until this permanent leaves the battlefield" (e.g. Sheltered by Ghosts)
+    for (const exId of state.zones.exile) {
+      const exCard = state.cards[exId];
+      if (exCard && getInternalTagValue(exCard, 'exiled_until_leaves') === instanceId) {
+        ltbExileReturns.push(exId);
       }
     }
 
@@ -885,6 +1520,17 @@ export function moveCardToZone(
     removeInternalTag(card, 'sakashima_copy_tgh');
     removeInternalTag(card, 'sakashima_copy_kws');
     removeInternalTag(card, 'sakashima_copy_name');
+    removeInternalTag(card, 'not_a_creature');
+    removeInternalTag(card, 'chosen_player');
+    removeInternalTag(card, 'chosen_color');
+    removeInternalTag(card, 'corrupted_shape');
+    removeInternalTag(card, 'whacker_p');
+    removeInternalTag(card, 'whacker_t');
+    removeInternalTag(card, 'cast_mana_spent');
+    removeInternalTag(card, 'cast_colors_spent');
+    removeInternalTag(card, 'last_sac_power');
+    removeInternalTag(card, 'last_sac_toughness');
+    removeInternalTag(card, 'last_sac_mv');
     removeInternalTag(card, 'granted_subtypes');
     removeInternalTag(card, 'cant_block');
 
@@ -979,6 +1625,38 @@ export function moveCardToZone(
     recordTurnCreatureExiledFromBattlefield(state, previousControllerId);
   }
 
+  // Clear stale `exiled_until_leaves` whenever a card leaves exile for any other zone (CR 400.7)
+  if (fromZone === 'exile' && replacedZone !== 'exile') {
+    removeInternalTag(card, 'exiled_until_leaves');
+  }
+
+  const runLtbExileAndReanimateCleanup = (): void => {
+    if (fromZone !== 'battlefield' || replacedZone === 'battlefield' || options.isManualOverride) return;
+    // Return any cards exiled "until this permanent leaves the battlefield" (e.g. Sheltered by Ghosts)
+    for (const exId of ltbExileReturns) {
+      const exCard = state.cards[exId];
+      if (exCard && exCard.zone === 'exile') {
+        removeInternalTag(exCard, 'exiled_until_leaves');
+        moveCardToZone(state, exId, 'battlefield', {
+          toOwnerId: exCard.ownerId,
+          events: options.events,
+          onEnteredBattlefield: (enteredId) => {
+            zoneTriggerHooks?.onEnteredBattlefield?.(
+              state,
+              enteredId,
+              exCard.ownerId,
+              options.events ?? []
+            );
+          },
+        });
+      }
+    }
+    // Dance of the Dead LTB sacrifice
+    if (ltbReanimateSacHostId && state.cards[ltbReanimateSacHostId]?.zone === 'battlefield') {
+      moveCardToZone(state, ltbReanimateSacHostId, 'graveyard', { events: options.events });
+    }
+  };
+
   const shouldClearActiveFace =
     fromZone === 'battlefield' && replacedZone !== 'battlefield' && options.activeFaceIndex === undefined;
 
@@ -987,6 +1665,11 @@ export function moveCardToZone(
   // Keep LKI entry in `state.cards` while still referenced by a live stack ability / pending choice (pruned cleanly by SBA step 5 once resolved).
   if (card.isToken && replacedZone !== 'battlefield') {
     card.zone = replacedZone;
+    if (fromZone === 'stack') {
+      removeInternalTag(card, 'cast_mana_spent');
+      removeInternalTag(card, 'cast_colors_spent');
+    }
+    runLtbExileAndReanimateCleanup();
     if (fromZone === 'battlefield' && !options.isManualOverride) {
       zoneTriggerHooks?.onLeftBattlefield?.(
         state,
@@ -1183,6 +1866,8 @@ export function moveCardToZone(
             }
           }
         }
+        // CR 614.1c: Apply enters-with-counters & as-it-enters CDA replacements BEFORE ETB triggers and SBA!
+        applyEntersWithCountersAndAsEntersReplacements(state, instanceId, options, fromZone);
       }
       break;
     }
@@ -1211,7 +1896,14 @@ export function moveCardToZone(
     }
   }
 
+  // Unconditionally clear stack cast-payment tags on every transition away from stack (preventing stale Verazol / Sunburst tags!)
+  if (fromZone === 'stack' && finalZone !== 'stack') {
+    removeInternalTag(card, 'cast_mana_spent');
+    removeInternalTag(card, 'cast_colors_spent');
+  }
+
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield' && !options.isManualOverride) {
+    runLtbExileAndReanimateCleanup();
     zoneTriggerHooks?.onLeftBattlefield?.(
       state,
       instanceId,

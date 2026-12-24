@@ -337,7 +337,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Witch Enchanter // Witch-Blessed Meadow',
     () => [
-      trigEff('t5_witch_enchanter_etb', 'etb', [sh('destroy_bonus:artifact_or_enchantment:none')], 'When Witch Enchanter enters, destroy target artifact or enchantment an opponent controls.'),
+      trigEff('t5_witch_enchanter_etb', 'etb', [sh('destroy_bonus:opp_artifact_or_enchantment:none')], 'When Witch Enchanter enters, destroy target artifact or enchantment an opponent controls.'),
       manaEff('t5_witch_blessed_meadow', [{ type: 'add_mana', colors: ['W'], amount: 1 }], '{T}: Add {W}.'),
     ],
   ],
