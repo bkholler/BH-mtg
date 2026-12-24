@@ -46,6 +46,8 @@ import {
   canTargetPermanent,
   getInternalTagValue,
   moveCardToZone,
+  recordTurnLifeChange,
+  recordTurnSpellCast,
   removeInternalTag,
   removePermanentFromCombat,
   setInternalTag,
@@ -3575,6 +3577,7 @@ function dealDamageToPlayer(
   const lifeRep = applyLifeChangeReplacements(state, targetPlayer.id, -rep.finalAmount);
   if (!lifeRep.blocked) {
     targetPlayer.life += lifeRep.finalDelta;
+    recordTurnLifeChange(state, targetPlayer.id, lifeRep.finalDelta);
   }
   if (hasLL) applyLifeDelta(state, controllerId, rep.finalAmount, events, cb);
   return rep.finalAmount;
@@ -3593,6 +3596,7 @@ function applyLifeDelta(
   const rep = applyLifeChangeReplacements(state, playerId, delta);
   if (rep.blocked || rep.finalDelta === 0) return 0;
   player.life += rep.finalDelta;
+  recordTurnLifeChange(state, playerId, rep.finalDelta);
   if (rep.finalDelta > 0) {
     recordLifeGainedThisTurn(state, playerId, rep.finalDelta);
     cb.fireTrigger(state, 'gain_life', { actorPlayerId: playerId }, events);
@@ -3916,6 +3920,7 @@ function executeDiscover(
       state.stack.push(castItem);
       state.passedPriorityPlayerIds = [];
       player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+      recordTurnSpellCast(state, player.id);
       player.cardsCastThisGame[hitCard.card.name] =
         (player.cardsCastThisGame[hitCard.card.name] ?? 0) + 1;
       hitOutcome = `casts ${hitCard.card.name} (MV ${hitCard.card.cmc}) without paying its mana cost`;
@@ -8216,6 +8221,7 @@ function tryPayOptionalCost(
     const cost = parseInt(lifeMatch[1], 10);
     if (controller.life > cost) {
       controller.life -= cost;
+      recordTurnLifeChange(state, controller.id, -cost);
       return true;
     }
     return false;

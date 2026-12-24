@@ -28,6 +28,7 @@ import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
 import { COMBAT_SUBSTEP_SHORT, PHASE_RAIL, STEP_LABELS } from './helpers';
 import type { MobileSidebarTab } from './RightSidebar';
 import { TableSettingsPopover } from './TableSettingsPopover';
+import { TurnTrackerPill } from './TurnTrackerPill';
 
 export interface TopControlBarProps {
   room: GameRoom;
@@ -295,6 +296,11 @@ export function TopControlBar({
             </span>
           </div>
         )}
+
+        {/* Live Turn-Tracker Pill (Storm, Creatures Died, Life +/-, Lands) */}
+        {isPlaying && (
+          <TurnTrackerPill gameState={gameState} myPlayerId={myPlayerId} />
+        )}
       </div>
 
       {/* Center (Row 2 on <lg): Horizontally Scrollable Single-Line Phase Rail + Compact Mobile Drawer Triggers */}
@@ -555,6 +561,9 @@ export function TopControlBar({
             onUpdatePrefs={onUpdatePrefs}
             onApplyPreset={onApplyPreset}
             onResetPrefs={onResetPrefs}
+            gameState={gameState}
+            myPlayerId={myPlayerId}
+            onDispatchAction={onDispatchAction}
             variant="topbar"
           />
         </div>

@@ -25,12 +25,15 @@ export {
 } from './cardUtils';
 
 export {
+  buildPendingDamageAssignment,
   canCreatureBlockAttacker,
+  computeDefaultDamageAssignment,
   getBlockIneligibilityReason,
   getAttackablePlaneswalkers,
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
   isActivePlaneswalker,
+  validateCombatDamageAssignment,
 } from './combat';
 
 export { parseManaCost, canPayManaCost } from './mana';

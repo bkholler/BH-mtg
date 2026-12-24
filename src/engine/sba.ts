@@ -3,6 +3,7 @@ import type {
   GameLogCategory,
   GameState,
   PlayerState,
+  TurnStats,
   ZoneType,
 } from '@/types';
 import {
@@ -112,6 +113,96 @@ export function removeInternalTag(card: CardInstance, key: string): void {
     .map((p) => p.trim())
     .filter((p) => p.length > 0 && !p.startsWith(prefix));
   card.notes = kept.length > 0 ? kept.join(TAG_SEP) : undefined;
+}
+
+/** Create a fresh zeroed `TurnStats` snapshot. */
+export function createEmptyTurnStats(): TurnStats {
+  return {
+    spellsCastThisTurn: 0,
+    creaturesDiedThisTurn: 0,
+    creaturesDiedByPlayer: {},
+    lifeGainedByPlayer: {},
+    lifeLostByPlayer: {},
+    landsPlayedByPlayer: {},
+  };
+}
+
+/** Lazily initialize `state.turnStats` on states created without it (backwards-compatible with saved snapshots). */
+export function ensureTurnStats(state: GameState): TurnStats {
+  if (!state.turnStats) {
+    state.turnStats = {
+      spellsCastThisTurn: state.players.reduce((sum, p) => sum + Math.max(0, p.cardsCastThisTurn ?? 0), 0),
+      creaturesDiedThisTurn: 0,
+      creaturesDiedByPlayer: {},
+      lifeGainedByPlayer: {},
+      lifeLostByPlayer: {},
+      landsPlayedByPlayer: {},
+    };
+  }
+  return state.turnStats;
+}
+
+/** Reset all per-turn counters cleanly at the start of every turn. */
+export function resetTurnStats(state: GameState): void {
+  state.turnStats = createEmptyTurnStats();
+  for (const p of state.players) {
+    p.cardsCastThisTurn = 0;
+    p.spellsCastThisTurn = 0;
+    p.creaturesDiedThisTurn = 0;
+    p.lifeGainedThisTurn = 0;
+    p.lifeLostThisTurn = 0;
+    p.landsPlayedThisTurn = 0;
+  }
+}
+
+/** Increment Storm count (total spells cast this turn across all players) and per-player spell counter. */
+export function recordTurnSpellCast(state: GameState, playerId: string): void {
+  const stats = ensureTurnStats(state);
+  stats.spellsCastThisTurn += 1;
+  const player = state.players.find((p) => p.id === playerId);
+  if (player) {
+    player.spellsCastThisTurn = (player.spellsCastThisTurn ?? 0) + 1;
+  }
+}
+
+/** Increment per-turn creatures-died counters (total + controller breakdown) per CR 700.4. */
+export function recordTurnCreatureDied(state: GameState, controllerId: string): void {
+  const stats = ensureTurnStats(state);
+  stats.creaturesDiedThisTurn += 1;
+  stats.creaturesDiedByPlayer[controllerId] = (stats.creaturesDiedByPlayer[controllerId] ?? 0) + 1;
+  const player = state.players.find((p) => p.id === controllerId);
+  if (player) {
+    player.creaturesDiedThisTurn = (player.creaturesDiedThisTurn ?? 0) + 1;
+  }
+}
+
+/** Track positive life gain and negative life loss (damage, drain, life payments) separately for the current turn. */
+export function recordTurnLifeChange(state: GameState, playerId: string, delta: number): void {
+  if (state.status !== 'playing' || !Number.isFinite(delta) || delta === 0) return;
+  const stats = ensureTurnStats(state);
+  const player = state.players.find((p) => p.id === playerId);
+  if (delta > 0) {
+    stats.lifeGainedByPlayer[playerId] = (stats.lifeGainedByPlayer[playerId] ?? 0) + delta;
+    if (player) {
+      player.lifeGainedThisTurn = (player.lifeGainedThisTurn ?? 0) + delta;
+    }
+  } else {
+    const lost = Math.abs(delta);
+    stats.lifeLostByPlayer[playerId] = (stats.lifeLostByPlayer[playerId] ?? 0) + lost;
+    if (player) {
+      player.lifeLostThisTurn = (player.lifeLostThisTurn ?? 0) + lost;
+    }
+  }
+}
+
+/** Increment per-turn lands-played counter for `playerId`. */
+export function recordTurnLandPlayed(state: GameState, playerId: string): void {
+  const stats = ensureTurnStats(state);
+  stats.landsPlayedByPlayer[playerId] = (stats.landsPlayedByPlayer[playerId] ?? 0) + 1;
+  const player = state.players.find((p) => p.id === playerId);
+  if (player) {
+    player.landsPlayedThisTurn = (player.landsPlayedThisTurn ?? 0) + 1;
+  }
 }
 
 /** Remove a permanent from active combat declarations (CR 506.4). */
@@ -276,6 +367,11 @@ export function moveCardToZone(
 
   const fromZone = card.zone;
   const previousControllerId = card.controllerId;
+  // Snapshot creature status BEFORE clearing battlefield overrides / activeFaceIndex (CR 700.4)
+  const wasActiveCreatureOnBf =
+    fromZone === 'battlefield' &&
+    !isPhasedOut(card) &&
+    isActiveCreature(card, state.turnNumber);
 
   // CR 614.4 & 614.10a: Evaluate zone-change replacements BEFORE removing card from battlefield or
   // stripping battlefield state (so Rest in Peace exiles itself on destruction, Humility suppresses
@@ -437,6 +533,11 @@ export function moveCardToZone(
         zoneTriggerHooks.onTokenCreated(state, tok.id, tok.controllerId, outEvents);
       }
     }
+  }
+
+  // CR 700.4: Track creature death (battlefield -> graveyard, including tokens & commanders before CR 903.9a replacement)
+  if (state.status === 'playing' && wasActiveCreatureOnBf && replacedZone === 'graveyard') {
+    recordTurnCreatureDied(state, previousControllerId);
   }
 
   // CR 111.7 & 603.10a: Tokens leaving battlefield briefly enter destination (firing `dies` & `leaves_battlefield`) BEFORE ceasing to exist
@@ -674,6 +775,27 @@ export function eliminatePlayer(
     }
   }
   state.stack = keptStack;
+
+  // Clean up pending trigger ordering / combat damage assignment owned by the eliminated player (CR 800.4a)
+  if (state.pendingTriggerOrder) {
+    if (state.pendingTriggerOrder.controllerId === player.id) {
+      const rem = (state.pendingTriggerOrder.remainingQueue ?? []).filter(
+        (item) => item.controllerId !== player.id
+      );
+      state.pendingTriggerOrder = undefined;
+      for (const item of rem) {
+        state.stack.push(item);
+      }
+    } else if (state.pendingTriggerOrder.remainingQueue) {
+      const rem = state.pendingTriggerOrder.remainingQueue.filter(
+        (item) => item.controllerId !== player.id
+      );
+      state.pendingTriggerOrder.remainingQueue = rem.length > 0 ? rem : undefined;
+    }
+  }
+  if (state.pendingDamageAssignment && state.pendingDamageAssignment.playerId === player.id) {
+    state.pendingDamageAssignment = undefined;
+  }
 
   // Remove any active combat attackers targeting the eliminated player (CR 800.4a)
   const removedAtkIds = new Set(

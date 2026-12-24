@@ -77,6 +77,14 @@ function needsBotStep(state: GameState): boolean {
   if (state.status === 'mulligan') {
     return state.players.some((p) => p.isBot && !p.hasKeptHand);
   }
+  if (state.pendingTriggerOrder) {
+    const ctrl = state.players.find((p) => p.id === state.pendingTriggerOrder?.controllerId);
+    return Boolean(ctrl?.isBot && !ctrl.eliminated);
+  }
+  if (state.pendingDamageAssignment) {
+    const ctrl = state.players.find((p) => p.id === state.pendingDamageAssignment?.playerId);
+    return Boolean(ctrl?.isBot && !ctrl.eliminated);
+  }
   if (state.pendingChoice) {
     const chooser = state.players.find((p) => p.id === state.pendingChoice?.playerId);
     return Boolean(chooser?.isBot && !chooser.eliminated);
@@ -678,7 +686,14 @@ function AuthenticatedApp({
   useEffect(() => {
     if (!inTableView || !playableGameState) return;
     if (playableGameState.settings.rulesMode === 'full_manual') return;
-    if (playableGameState.status !== 'playing' || playableGameState.pendingChoice) return;
+    if (
+      playableGameState.status !== 'playing' ||
+      playableGameState.pendingChoice ||
+      playableGameState.pendingTriggerOrder ||
+      playableGameState.pendingDamageAssignment
+    ) {
+      return;
+    }
     if (!isHost && (!privateView || privateView.actionSequence < playableGameState.actionSequence)) {
       return;
     }

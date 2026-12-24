@@ -1,15 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   FastForward,
+  Layers,
   LayoutGrid,
   Monitor,
   Palette,
   RotateCcw,
   Settings,
   Sparkles,
+  Swords,
   Trees,
   X,
 } from 'lucide-react';
+import type { GameAction, GameState } from '@/types';
 import type { TableDisplayPrefs, TableViewPreset } from './displayPrefs';
 
 export interface TableSettingsPopoverProps {
@@ -17,6 +20,10 @@ export interface TableSettingsPopoverProps {
   onUpdatePrefs: (patch: Partial<TableDisplayPrefs>) => void;
   onApplyPreset: (preset: TableViewPreset) => void;
   onResetPrefs?: () => void;
+  /** Optional in-game engine state and dispatcher for live per-player stack & combat preferences. */
+  gameState?: GameState;
+  myPlayerId?: string;
+  onDispatchAction?: (action: GameAction) => void;
   /** Compact button style for in-game TopControlBar vs standard style for AppShell header. */
   variant?: 'topbar' | 'shell';
 }
@@ -26,6 +33,9 @@ export function TableSettingsPopover({
   onUpdatePrefs,
   onApplyPreset,
   onResetPrefs,
+  gameState,
+  myPlayerId,
+  onDispatchAction,
   variant = 'topbar',
 }: TableSettingsPopoverProps): React.JSX.Element {
   const [open, setOpen] = useState(false);
@@ -52,6 +62,39 @@ export function TableSettingsPopover({
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [open]);
+
+  const myPlayer =
+    gameState && myPlayerId
+      ? gameState.players.find((p) => p.id === myPlayerId)
+      : undefined;
+  const manualTriggersOn = myPlayer
+    ? Boolean(myPlayer.manualTriggerOrdering)
+    : prefs.manualTriggerOrdering;
+  const manualDamageOn = myPlayer
+    ? Boolean(myPlayer.manualCombatDamageAssignment)
+    : prefs.manualCombatDamageAssignment;
+
+  const setManualTriggers = (enabled: boolean) => {
+    onUpdatePrefs({ manualTriggerOrdering: enabled });
+    if (onDispatchAction && myPlayerId) {
+      onDispatchAction({
+        type: 'SET_PLAYER_PREFERENCES',
+        playerId: myPlayerId,
+        manualTriggerOrdering: enabled,
+      });
+    }
+  };
+
+  const setManualDamage = (enabled: boolean) => {
+    onUpdatePrefs({ manualCombatDamageAssignment: enabled });
+    if (onDispatchAction && myPlayerId) {
+      onDispatchAction({
+        type: 'SET_PLAYER_PREFERENCES',
+        playerId: myPlayerId,
+        manualCombatDamageAssignment: enabled,
+      });
+    }
+  };
 
   // Bespoke recessed segmented control thumb styling (adapts seamlessly to Obsidian & Rustic themes)
   const segTrackStyle: React.CSSProperties = {
@@ -390,6 +433,82 @@ export function TableSettingsPopover({
             <p className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
               Never skips Main 1/2, Combat with creatures, End Step with instants/triggers, or stack responses.
             </p>
+          </div>
+
+          {/* 7. Stack Control: Manual Trigger Ordering (APNAP) */}
+          <div className="space-y-1">
+            <span
+              className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <Layers className="w-3 h-3" />
+              Manual Trigger Ordering
+            </span>
+            <div
+              role="group"
+              aria-label="Manual Trigger Ordering"
+              className="grid grid-cols-2 gap-1 rounded-[var(--radius-sm)] p-0.5"
+              style={segTrackStyle}
+            >
+              <button
+                type="button"
+                aria-pressed={!manualTriggersOn}
+                onClick={() => setManualTriggers(false)}
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
+                style={segOptionStyle(!manualTriggersOn)}
+                title="Automatically stack simultaneous triggers in default APNAP order"
+              >
+                Auto-Order
+              </button>
+              <button
+                type="button"
+                aria-pressed={manualTriggersOn}
+                onClick={() => setManualTriggers(true)}
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
+                style={segOptionStyle(manualTriggersOn)}
+                title="Prompt to choose stack order whenever 2+ of your triggers happen simultaneously"
+              >
+                Manual Order
+              </button>
+            </div>
+          </div>
+
+          {/* 8. Combat Control: Multi-Blocker Damage Assignment */}
+          <div className="space-y-1">
+            <span
+              className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <Swords className="w-3 h-3" />
+              Multi-Blocker Combat Damage
+            </span>
+            <div
+              role="group"
+              aria-label="Multi-Blocker Combat Damage Assignment"
+              className="grid grid-cols-2 gap-1 rounded-[var(--radius-sm)] p-0.5"
+              style={segTrackStyle}
+            >
+              <button
+                type="button"
+                aria-pressed={!manualDamageOn}
+                onClick={() => setManualDamage(false)}
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
+                style={segOptionStyle(!manualDamageOn)}
+                title="Automatically assign lethal combat damage across multiple blockers"
+              >
+                Auto-Assign
+              </button>
+              <button
+                type="button"
+                aria-pressed={manualDamageOn}
+                onClick={() => setManualDamage(true)}
+                className="rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium cursor-pointer transition-colors"
+                style={segOptionStyle(manualDamageOn)}
+                title="Prompt with damage stepper whenever an attacker is blocked by 2+ creatures"
+              >
+                Manual Split
+              </button>
+            </div>
           </div>
 
           {/* Footer: Reset Defaults */}

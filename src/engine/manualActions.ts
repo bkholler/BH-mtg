@@ -32,8 +32,12 @@ import {
   getInternalTagValue,
   hasInternalTag,
   moveCardToZone,
+  recordTurnLandPlayed,
+  recordTurnLifeChange,
+  recordTurnSpellCast,
   removeInternalTag,
   removePermanentFromCombat,
+  resetTurnStats,
   setInternalTag,
   shufflePlayerLibrary,
 } from './sba';
@@ -464,6 +468,7 @@ export function handleFullManualPlayLand(
     events,
   });
   pruneActivePeeksForCard(next, land.instanceId);
+  recordTurnLandPlayed(next, player.id);
 
   const msg = `${player.name} plays ${land.card.name}.`;
   events.push(msg);
@@ -524,6 +529,7 @@ export function handleFullManualCastSpell(
   player.cardsCastThisGame[cardInst.card.name] =
     (player.cardsCastThisGame[cardInst.card.name] ?? 0) + 1;
   player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+  recordTurnSpellCast(next, player.id);
   next.passedPriorityPlayerIds = [];
 
   const zoneSuffix =
@@ -969,13 +975,16 @@ export function executeManualTabletopAction(
       if (!target) return { ok: false, error: 'Target player not found.' };
       if (action.setLife !== undefined) {
         if (!Number.isFinite(action.setLife)) return { ok: false, error: 'Invalid life value.' };
+        const prevLife = target.life;
         target.life = Math.trunc(action.setLife);
+        recordTurnLifeChange(next, target.id, target.life - prevLife);
         const msg = `[Tabletop Assist] ${target.name}'s life set to ${target.life}.`;
         events.push(msg);
         appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
       } else {
         const delta = safeInt(action.delta, 0);
         target.life += delta;
+        recordTurnLifeChange(next, target.id, delta);
         const msg = `[Tabletop Assist] ${target.name}'s life adjusted by ${delta >= 0 ? '+' : ''}${delta} (now ${target.life}).`;
         events.push(msg);
         appendLog(next, 'manual', msg, { actorPlayerId: action.playerId, isManualOverride: true });
@@ -2484,9 +2493,7 @@ export function executeManualTabletopAction(
         }
         active.landPlaysRemaining = active.landPlaysPerTurn ?? 1;
       }
-      for (const p of next.players) {
-        p.cardsCastThisTurn = 0;
-      }
+      resetTurnStats(next);
 
       const msg = `--- Turn ${next.turnNumber}: ${active?.name ?? 'Active player'}'s turn${
         action.extraTurn ? ' (Extra Turn)' : ''
