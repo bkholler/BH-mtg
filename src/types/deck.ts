@@ -10,6 +10,9 @@ export interface DeckCardEntry {
   card?: CardData;
 }
 
+/** Visibility of a Commander deck within the whitelisted friend pod. */
+export type DeckVisibility = 'public' | 'private';
+
 /**
  * A Commander deck owned by a pod member.
  *
@@ -17,12 +20,15 @@ export interface DeckCardEntry {
  * - `commanders` holds the 1–2 commander entries (Partner / Partner With / Choose a Background).
  * - `cards` holds the mainboard library entries (typically 99 cards, or 98 with two commanders).
  * - Total deck size = sum(commanders.quantity) + sum(cards.quantity).
+ * - `visibility`: `'public'` is visible/playable/cloneable by whitelisted pod members;
+ *   `'private'` (default) is visible only to `ownerUid`.
  */
 export interface Deck {
   id: string;
   name: string;
   ownerUid: string;
   ownerName: string;
+  visibility?: DeckVisibility;
   format: 'commander';
   commanders: DeckCardEntry[];
   cards: DeckCardEntry[];

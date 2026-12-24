@@ -23,6 +23,7 @@ import { ColorIdentityPips } from '@/ui/shared/ManaPips';
 export interface LobbyViewProps {
   user: UserProfile;
   decks: Deck[];
+  sharedDecks?: Deck[];
   activeRoom: GameRoom | null;
   onRoomEntered: (room: GameRoom) => void;
   onLeaveRoom: () => Promise<void>;
@@ -34,6 +35,7 @@ export interface LobbyViewProps {
 export function LobbyView({
   user,
   decks,
+  sharedDecks = [],
   activeRoom,
   onRoomEntered,
   onLeaveRoom,
@@ -41,7 +43,8 @@ export function LobbyView({
   onQuickSoloGoldfish,
   onQuickBotPod,
 }: LobbyViewProps) {
-  const [quickDeckId, setQuickDeckId] = useState<string>(decks[0]?.id ?? '');
+  const allAvailableDecks = useMemo(() => [...decks, ...sharedDecks], [decks, sharedDecks]);
+  const [quickDeckId, setQuickDeckId] = useState<string>(allAvailableDecks[0]?.id ?? '');
   const [quickLaunching, setQuickLaunching] = useState<'solo' | 'bots' | null>(null);
 
   // Create room form
@@ -60,16 +63,18 @@ export function LobbyView({
   // Waiting room state
   const [copiedCode, setCopiedCode] = useState(false);
   const [startingGame, setStartingGame] = useState(false);
-  const [botDeckId, setBotDeckId] = useState<string>(decks[1]?.id ?? decks[0]?.id ?? '');
+  const [botDeckId, setBotDeckId] = useState<string>(
+    allAvailableDecks[1]?.id ?? allAvailableDecks[0]?.id ?? ''
+  );
 
   useEffect(() => {
-    if (!quickDeckId && decks.length > 0) {
-      setQuickDeckId(decks[0].id);
+    if (!quickDeckId && allAvailableDecks.length > 0) {
+      setQuickDeckId(allAvailableDecks[0].id);
     }
-    if (!botDeckId && decks.length > 0) {
-      setBotDeckId(decks[1]?.id ?? decks[0].id);
+    if (!botDeckId && allAvailableDecks.length > 0) {
+      setBotDeckId(allAvailableDecks[1]?.id ?? allAvailableDecks[0].id);
     }
-  }, [decks, quickDeckId, botDeckId]);
+  }, [allAvailableDecks, quickDeckId, botDeckId]);
 
   const refreshActiveRooms = async () => {
     setLoadingRooms(true);
@@ -90,8 +95,40 @@ export function LobbyView({
   }, [activeRoom]);
 
   const selectedQuickDeck = useMemo(
-    () => decks.find((d) => d.id === quickDeckId) ?? decks[0] ?? null,
-    [decks, quickDeckId]
+    () => allAvailableDecks.find((d) => d.id === quickDeckId) ?? allAvailableDecks[0] ?? null,
+    [allAvailableDecks, quickDeckId]
+  );
+
+  const renderDeckOptions = (prefix = '') => (
+    <>
+      {sharedDecks.length > 0 ? (
+        <>
+          <optgroup label="My Decks">
+            {decks.map((d) => (
+              <option key={d.id} value={d.id}>
+                {prefix}
+                {d.name}
+              </option>
+            ))}
+          </optgroup>
+          <optgroup label="Pod Shared Decks">
+            {sharedDecks.map((d) => (
+              <option key={d.id} value={d.id}>
+                {prefix}
+                {d.name} (by {d.ownerName})
+              </option>
+            ))}
+          </optgroup>
+        </>
+      ) : (
+        decks.map((d) => (
+          <option key={d.id} value={d.id}>
+            {prefix}
+            {d.name}
+          </option>
+        ))
+      )}
+    </>
   );
 
   const handleQuickSolo = async () => {
@@ -200,7 +237,7 @@ export function LobbyView({
 
     const handleSelectMyDeck = async (deckId: string) => {
       if (!mySeat) return;
-      const deck = decks.find((d) => d.id === deckId);
+      const deck = allAvailableDecks.find((d) => d.id === deckId);
       if (!deck) return;
       await roomService.updateSeatDeck(activeRoom.id, mySeat.playerId, deck);
     };
@@ -208,8 +245,8 @@ export function LobbyView({
     const handleAddBot = async () => {
       if (activeRoom.seats.length >= activeRoom.maxPlayers) return;
       const chosenDeck =
-        decks.find((d) => d.id === botDeckId) ??
-        decks[activeRoom.seats.length % Math.max(1, decks.length)];
+        allAvailableDecks.find((d) => d.id === botDeckId) ??
+        allAvailableDecks[activeRoom.seats.length % Math.max(1, allAvailableDecks.length)];
       const botNumber = activeRoom.seats.filter((s) => s.isBot).length + 1;
       await roomService.addBotToRoom(activeRoom.id, `AI Bot ${botNumber}`, chosenDeck);
     };
@@ -352,11 +389,7 @@ export function LobbyView({
                       borderRadius: 'var(--radius-sm)',
                     }}
                   >
-                    {decks.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        Bot Deck: {d.name}
-                      </option>
-                    ))}
+                    {renderDeckOptions('Bot Deck: ')}
                   </select>
                   <button
                     type="button"
@@ -516,11 +549,7 @@ export function LobbyView({
                     }}
                   >
                     <option value="">-- Choose a Deck --</option>
-                    {decks.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.name}
-                      </option>
-                    ))}
+                    {renderDeckOptions()}
                   </select>
                 </label>
 
@@ -664,11 +693,7 @@ export function LobbyView({
                   borderRadius: 'var(--radius-md)',
                 }}
               >
-                {decks.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
+                {renderDeckOptions()}
               </select>
             </label>
             {selectedQuickDeck?.colorIdentity && (

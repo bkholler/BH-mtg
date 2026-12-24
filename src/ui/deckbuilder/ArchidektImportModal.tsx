@@ -1,6 +1,16 @@
 import { useState, type FormEvent } from 'react';
-import { AlertCircle, CheckCircle2, FileText, Link2, Loader2, Upload, X } from 'lucide-react';
-import type { Deck, DeckImportResult, ManaColor, UserProfile } from '@/types';
+import {
+  AlertCircle,
+  CheckCircle2,
+  FileText,
+  Globe,
+  Link2,
+  Loader2,
+  Lock,
+  Upload,
+  X,
+} from 'lucide-react';
+import type { Deck, DeckImportResult, DeckVisibility, ManaColor, UserProfile } from '@/types';
 import { archidektService } from '@/services';
 import { getCardImageUrl } from '@/ui/shared/ManaPips';
 
@@ -25,6 +35,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<DeckImportResult | null>(null);
   const [finalName, setFinalName] = useState('');
+  const [visibility, setVisibility] = useState<DeckVisibility>('private');
   const [saving, setSaving] = useState(false);
 
   const extractedId = urlInput.trim() ? archidektService.extractArchidektDeckId(urlInput.trim()) : null;
@@ -95,13 +106,14 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
         name: finalName.trim() || preview.name || 'Imported Deck',
         ownerUid: user.uid,
         ownerName: user.displayName,
+        visibility,
         format: 'commander',
         commanders: preview.commanders,
         cards: preview.cards,
         customCategories: Array.from(
           new Set([
             ...preview.customCategories,
-            ...preview.cards.flatMap((c) => c.categories),
+            ...preview.cards.map((c) => c.categories[0]).filter(Boolean),
           ])
         ).filter(Boolean),
         sourceUrl: preview.sourceUrl,
@@ -225,7 +237,7 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                     ? extractedId
                       ? `Valid Archidekt Deck ID detected: #${extractedId}`
                       : 'Enter an official archidekt.com/decks/<id> URL or numeric deck ID.'
-                    : 'Fetches categories & commander assignments directly from Archidekt.'}
+                    : 'Automatically scrapes the Archidekt deck and recreates all of its page categories.'}
                 </span>
                 <button
                   type="submit"
@@ -375,6 +387,57 @@ export function ArchidektImportModal({ user, onClose, onImportDeck }: ArchidektI
                   }}
                 />
               </label>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                  Deck Visibility
+                </span>
+                <div
+                  className="inline-flex border p-0.5"
+                  role="group"
+                  aria-label="Imported deck visibility"
+                  style={{
+                    backgroundColor: 'var(--bg-canvas)',
+                    borderColor: 'var(--border-subtle)',
+                    borderRadius: 'var(--radius-md)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setVisibility('private')}
+                    className="px-2.5 py-1 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                    style={{
+                      backgroundColor:
+                        visibility === 'private' ? 'var(--bg-elevated)' : 'transparent',
+                      color:
+                        visibility === 'private'
+                          ? 'var(--text-primary)'
+                          : 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    <Lock className="w-3 h-3" />
+                    Private (Only Me)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVisibility('public')}
+                    className="px-2.5 py-1 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+                    style={{
+                      backgroundColor:
+                        visibility === 'public' ? 'rgba(34, 197, 94, 0.16)' : 'transparent',
+                      color:
+                        visibility === 'public'
+                          ? 'var(--status-success)'
+                          : 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    <Globe className="w-3 h-3" />
+                    Public (Pod Shared)
+                  </button>
+                </div>
+              </div>
 
               {preview.customCategories.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">

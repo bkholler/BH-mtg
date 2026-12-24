@@ -5,8 +5,9 @@ import { normalizeCardLookupName, scryfallService } from './scryfallService';
 
 const PURE_DECK_ID_REGEX = /^\d{1,12}$/;
 const STRICT_ARCHIDEKT_URL_REGEX =
-  /^https?:\/\/(?:www\.)?archidekt\.com\/decks\/(\d{1,12})(?:\/[A-Za-z0-9._~-]*)?\/?(?:\?[^#\s]*)?(?:#[^\s]*)?$/i;
-const STRICT_DECK_PATH_REGEX = /^\/decks\/(\d{1,12})(?:\/[A-Za-z0-9._~-]*)?\/?$/;
+  /^(?:https?:\/\/)?(?:www\.)?archidekt\.com\/decks\/(\d{1,12})(?:\/[^/\\?#\s]+)?\/?(?:\?[^#\s]*)?(?:#[^\s]*)?$/i;
+const STRICT_DECK_PATH_REGEX = /^\/decks\/(\d{1,12})(?:\/[^/\\?#]+)?\/?$/;
+const ARCHIDEKT_PUBLIC_RELAY_BASE = 'https://r.jina.ai/https://archidekt.com/api';
 
 const EXCLUDED_CATEGORIES = new Set([
   'maybeboard',
@@ -14,8 +15,6 @@ const EXCLUDED_CATEGORIES = new Set([
   'considering',
   'companion',
   'companions',
-  'tokens',
-  'token',
   'outside the game',
 ]);
 const COMMANDER_CATEGORIES = new Set(['commander', 'commanders', 'command zone']);
@@ -85,7 +84,14 @@ export function extractArchidektDeckId(urlOrId: string): string | null {
 
   // Reject any control characters, whitespace inside value, backslashes, or traversal tokens
   if (/[\u0000-\u001F\u007F\s\\]/.test(trimmed)) return null;
-  if (trimmed.includes('..') || /%2e/i.test(trimmed) || /%2f/i.test(trimmed)) return null;
+  if (
+    trimmed.includes('..') ||
+    /%2e/i.test(trimmed) ||
+    /%2f/i.test(trimmed) ||
+    /%5c/i.test(trimmed)
+  ) {
+    return null;
+  }
 
   if (PURE_DECK_ID_REGEX.test(trimmed)) {
     return trimmed;
@@ -95,9 +101,11 @@ export function extractArchidektDeckId(urlOrId: string): string | null {
     return null;
   }
 
+  const normalizedUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(normalizedUrl);
   } catch {
     return null;
   }
@@ -155,8 +163,267 @@ interface ArchidektApiCardItem {
 interface ArchidektApiDeckResponse {
   id?: number;
   name?: string;
+  description?: string;
   categories?: ArchidektApiCategory[];
   cards?: ArchidektApiCardItem[];
+  error?: string;
+}
+
+interface ArchidektNextDataDeck {
+  id?: number;
+  name?: string;
+  description?: string;
+  categories?: Record<string, ArchidektApiCategory> | ArchidektApiCategory[];
+  cardMap?: Record<
+    string,
+    {
+      name?: string;
+      qty?: number;
+      quantity?: number;
+      categories?: string[];
+      uid?: string;
+      setCode?: string;
+      collectorNumber?: string;
+      cmc?: number;
+      text?: string;
+      types?: string[];
+      subTypes?: string[];
+      superTypes?: string[];
+      colors?: string[];
+      colorIdentity?: string[];
+      power?: string;
+      toughness?: string;
+      loyalty?: string;
+    }
+  >;
+}
+
+/**
+ * Extract an Archidekt deck payload from an Archidekt web page's embedded `__NEXT_DATA__` JSON
+ * so page scrapes produce the exact same categories and cards as the Archidekt API.
+ */
+export function extractArchidektDeckFromHtml(html: string): ArchidektApiDeckResponse | null {
+  const match = html.match(/<script\s+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (!match?.[1]) return null;
+
+  let parsed: { props?: { pageProps?: { redux?: { deck?: ArchidektNextDataDeck } } } };
+  try {
+    parsed = JSON.parse(match[1]) as {
+      props?: { pageProps?: { redux?: { deck?: ArchidektNextDataDeck } } };
+    };
+  } catch {
+    return null;
+  }
+
+  const deck = parsed?.props?.pageProps?.redux?.deck;
+  if (!deck || !deck.cardMap) return null;
+
+  const categories: ArchidektApiCategory[] = Array.isArray(deck.categories)
+    ? deck.categories
+    : Object.values(deck.categories ?? {});
+
+  const cards: ArchidektApiCardItem[] = Object.values(deck.cardMap).map((entry) => ({
+    quantity: entry.qty ?? entry.quantity ?? 1,
+    categories: Array.isArray(entry.categories) ? entry.categories : [],
+    card: {
+      uid: entry.uid,
+      collectorNumber: entry.collectorNumber,
+      edition: entry.setCode ? { editioncode: entry.setCode } : undefined,
+      oracleCard: {
+        name: entry.name,
+        cmc: entry.cmc,
+        types: entry.types,
+        subTypes: entry.subTypes,
+        superTypes: entry.superTypes,
+        text: entry.text,
+        colors: entry.colors,
+        colorIdentity: entry.colorIdentity,
+        power: entry.power,
+        toughness: entry.toughness,
+        loyalty: entry.loyalty,
+      },
+    },
+  }));
+
+  return {
+    id: deck.id,
+    name: deck.name,
+    description: deck.description,
+    categories,
+    cards,
+  };
+}
+
+function isValidArchidektDeckPayload(value: unknown): value is ArchidektApiDeckResponse {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  return Array.isArray(obj.cards);
+}
+
+function extractHttpStatusFromWarning(warning?: string): number | null {
+  if (!warning) return null;
+  const m = warning.match(/\b(401|403|404|410|429|500|502|503)\b/);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+async function parseArchidektResponseBody(
+  response: Response
+): Promise<
+  | { kind: 'ok'; data: ArchidektApiDeckResponse }
+  | { kind: 'upstream_error'; status: number; message?: string }
+  | { kind: 'not_archidekt_json'; detail: string }
+> {
+  const rawText = await response.text();
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { kind: 'not_archidekt_json', detail: 'empty response body' };
+  }
+
+  // Detect SPA HTML fallback (e.g. Firebase Hosting rewriting /api/archidekt/** to /index.html)
+  if (trimmed.startsWith('<')) {
+    const htmlDeck = extractArchidektDeckFromHtml(trimmed);
+    if (htmlDeck && Array.isArray(htmlDeck.cards)) {
+      return { kind: 'ok', data: htmlDeck };
+    }
+    return { kind: 'not_archidekt_json', detail: 'received HTML instead of Archidekt JSON' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { kind: 'not_archidekt_json', detail: 'invalid JSON response' };
+  }
+
+  if (parsed && typeof parsed === 'object') {
+    const record = parsed as Record<string, unknown>;
+
+    // Unwrap r.jina.ai JSON envelope (`{ code, data: { content, warning, httpStatus } }`)
+    if (record.data && typeof record.data === 'object' && 'content' in (record.data as object)) {
+      const dataObj = record.data as {
+        content?: unknown;
+        warning?: string;
+        httpStatus?: number;
+      };
+      const warningStatus = extractHttpStatusFromWarning(dataObj.warning);
+      const innerText = typeof dataObj.content === 'string' ? dataObj.content.trim() : '';
+
+      if (innerText.startsWith('{')) {
+        try {
+          const inner = JSON.parse(innerText) as unknown;
+          if (isValidArchidektDeckPayload(inner)) {
+            return { kind: 'ok', data: inner };
+          }
+          const innerRecord =
+            inner && typeof inner === 'object' ? (inner as Record<string, unknown>) : null;
+          if (innerRecord && typeof innerRecord.error === 'string' && innerRecord.error.trim()) {
+            return {
+              kind: 'upstream_error',
+              status: warningStatus ?? (typeof dataObj.httpStatus === 'number' ? dataObj.httpStatus : 404),
+              message: innerRecord.error.trim(),
+            };
+          }
+        } catch {
+          // Fall through to warning check
+        }
+      } else if (innerText.startsWith('<')) {
+        const htmlDeck = extractArchidektDeckFromHtml(innerText);
+        if (htmlDeck && Array.isArray(htmlDeck.cards)) {
+          return { kind: 'ok', data: htmlDeck };
+        }
+      }
+
+      if (warningStatus && warningStatus >= 400) {
+        return { kind: 'upstream_error', status: warningStatus, message: dataObj.warning };
+      }
+      return { kind: 'not_archidekt_json', detail: 'relay response did not contain deck JSON' };
+    }
+
+    if (isValidArchidektDeckPayload(parsed)) {
+      return { kind: 'ok', data: parsed };
+    }
+
+    if (typeof record.error === 'string' && record.error.trim()) {
+      return {
+        kind: 'upstream_error',
+        status: response.status >= 400 ? response.status : 404,
+        message: record.error.trim(),
+      };
+    }
+  }
+
+  return { kind: 'not_archidekt_json', detail: 'unexpected JSON payload' };
+}
+
+async function fetchArchidektDeckData(deckId: string): Promise<ArchidektApiDeckResponse> {
+  const proxyBase = getArchidektProxyBase();
+  const primaryEndpoint = `${proxyBase}/decks/${deckId}/`;
+  const relayEndpoint = `${ARCHIDEKT_PUBLIC_RELAY_BASE}/decks/${deckId}/`;
+
+  let lastFailureDetail = 'network or CORS error';
+
+  // Stage 1: Configured proxy (`VITE_ARCHIDEKT_PROXY_URL`) or Vite local dev `/api/archidekt` proxy
+  let primaryResponse: Response | null = null;
+  try {
+    primaryResponse = await fetch(primaryEndpoint, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+  } catch (err) {
+    lastFailureDetail = err instanceof Error ? err.message : 'network or CORS error';
+  }
+
+  if (primaryResponse) {
+    const parsed = await parseArchidektResponseBody(primaryResponse);
+    if (parsed.kind === 'ok') {
+      return parsed.data;
+    }
+    if (parsed.kind === 'upstream_error') {
+      throw new Error(
+        `Archidekt returned HTTP ${parsed.status} for deck #${deckId}${parsed.message ? ` (${parsed.message})` : ''}. Make sure the deck is public, or use Extras → Export Deck → Text and paste it in the "Paste Archidekt Decklist Text" tab.`
+      );
+    }
+    if (!primaryResponse.ok && primaryResponse.status !== 404) {
+      lastFailureDetail = `HTTP ${primaryResponse.status}`;
+    } else {
+      // Static hosting SPA fallback (HTML 200 or 404 without proxy): transparently fall through to Stage 2
+      lastFailureDetail = parsed.detail;
+    }
+  }
+
+  // Stage 2: CORS-enabled read-only Archidekt API relay for static production hosting
+  // (Only triggered when Stage 1 returned HTML SPA fallback or failed to connect — never on authoritative 401/403/404.)
+  if (primaryEndpoint !== relayEndpoint) {
+    try {
+      const relayResponse = await fetch(relayEndpoint, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      const parsedRelay = await parseArchidektResponseBody(relayResponse);
+      if (parsedRelay.kind === 'ok') {
+        return parsedRelay.data;
+      }
+      if (parsedRelay.kind === 'upstream_error') {
+        throw new Error(
+          `Archidekt returned HTTP ${parsedRelay.status} for deck #${deckId}${parsedRelay.message ? ` (${parsedRelay.message})` : ''}. Make sure the deck is public, or use Extras → Export Deck → Text and paste it in the "Paste Archidekt Decklist Text" tab.`
+        );
+      }
+      if (!relayResponse.ok) {
+        lastFailureDetail = `HTTP ${relayResponse.status}`;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Archidekt returned HTTP')) {
+        throw err;
+      }
+      if (err instanceof Error && err.message) {
+        lastFailureDetail = err.message;
+      }
+    }
+  }
+
+  throw new Error(
+    `Could not fetch Archidekt deck #${deckId} (${lastFailureDetail}). Tip: In Archidekt, choose Extras → Export Deck → Text and paste it into the "Paste Archidekt Decklist Text" tab.`
+  );
 }
 
 function buildFallbackCardFromArchidekt(item: ArchidektApiCardItem): CardData | undefined {
@@ -529,45 +796,49 @@ export const archidektService = {
       );
     }
 
-    const proxyBase = getArchidektProxyBase();
-    const endpoint = `${proxyBase}/decks/${deckId}/`;
-
-    let response: Response;
-    try {
-      response = await fetch(endpoint, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-      });
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : 'network or CORS error';
-      throw new Error(
-        `Could not fetch Archidekt deck #${deckId} (${detail}). Tip: In Archidekt, choose Extras → Export Deck → Text and paste it into the "Paste Archidekt Decklist Text" tab.`
-      );
-    }
-
-    if (!response.ok) {
-      throw new Error(
-        `Archidekt returned HTTP ${response.status} for deck #${deckId}. Make sure the deck is public, or use Extras → Export Deck → Text and paste it in the "Paste Archidekt Decklist Text" tab.`
-      );
-    }
-
-    const data = (await response.json()) as ArchidektApiDeckResponse;
+    const data = await fetchArchidektDeckData(deckId);
     const rawItems = Array.isArray(data.cards) ? data.cards : [];
-    const excludedCategoryNames = new Set<string>(EXCLUDED_CATEGORIES);
-    const initialCategories: string[] = [];
+
+    // Preserve exact Archidekt page category metadata (includedInDeck, isPremier, canonical names & order)
+    const categoryMetaByLower = new Map<
+      string,
+      { name: string; includedInDeck: boolean; isPremier: boolean }
+    >();
+    const orderedDeckCategories: string[] = [];
 
     for (const cat of data.categories ?? []) {
       const clean = normalizeCategoryName(cat.name ?? '');
       if (!clean) continue;
-      if (cat.includedInDeck === false) {
-        excludedCategoryNames.add(clean.toLowerCase());
-      } else if (!excludedCategoryNames.has(clean.toLowerCase())) {
-        initialCategories.push(clean);
+      const lower = clean.toLowerCase();
+      const includedInDeck = cat.includedInDeck !== false;
+      const isPremier = Boolean(cat.isPremier);
+      categoryMetaByLower.set(lower, { name: clean, includedInDeck, isPremier });
+      if (includedInDeck && !EXCLUDED_CATEGORIES.has(lower)) {
+        orderedDeckCategories.push(clean);
       }
     }
 
+    const isCategoryExcluded = (catName: string): boolean => {
+      const lower = catName.toLowerCase();
+      const meta = categoryMetaByLower.get(lower);
+      if (meta) {
+        if (!meta.includedInDeck) return true;
+        // Even if Archidekt leaves Sideboard/Maybeboard marked includedInDeck=true in legacy decks,
+        // keep standard non-mainboard zones excluded for 100-card Commander decks.
+        return EXCLUDED_CATEGORIES.has(lower);
+      }
+      return EXCLUDED_CATEGORIES.has(lower);
+    };
+
+    const isCategoryCommander = (catName: string): boolean => {
+      const lower = catName.toLowerCase();
+      if (COMMANDER_CATEGORIES.has(lower)) return true;
+      return Boolean(categoryMetaByLower.get(lower)?.isPremier);
+    };
+
     const parsedLines: ParsedLine[] = [];
     const fallbackMap: Record<string, CardData> = {};
+    const usedPrimaryCategories = new Set<string>();
     let skippedExcludedCount = 0;
 
     for (const item of rawItems) {
@@ -576,16 +847,46 @@ export const archidektService = {
       );
       if (!cardName) continue;
       const quantity = Math.max(1, item.quantity ?? 1);
-      const rawCats = (item.categories ?? []).map(normalizeCategoryName).filter(Boolean);
+      const rawCats = (item.categories ?? [])
+        .map((c) => {
+          const clean = normalizeCategoryName(c);
+          if (!clean) return '';
+          return categoryMetaByLower.get(clean.toLowerCase())?.name ?? clean;
+        })
+        .filter(Boolean);
 
-      const isExcluded = rawCats.some((c) => excludedCategoryNames.has(c.toLowerCase()));
+      // Follow Archidekt's page grouping rules:
+      // - Skip cards whose primary category is excluded, or any card tagged with an explicit `includedInDeck: false` category.
+      const primaryCat = rawCats[0];
+      const hasExplicitNonDeckCat = rawCats.some(
+        (c) => categoryMetaByLower.get(c.toLowerCase())?.includedInDeck === false
+      );
+      const isExcluded =
+        hasExplicitNonDeckCat ||
+        (primaryCat ? isCategoryExcluded(primaryCat) : false) ||
+        (rawCats.length > 0 && rawCats.every((c) => isCategoryExcluded(c)));
+
       if (isExcluded) {
         skippedExcludedCount += quantity;
         continue;
       }
 
-      const isCommander = rawCats.some((c) => COMMANDER_CATEGORIES.has(c.toLowerCase()));
-      const categories = rawCats.filter((c) => !excludedCategoryNames.has(c.toLowerCase()));
+      const isCommander = rawCats.some((c) => isCategoryCommander(c));
+      const categories = rawCats.filter((c) => !isCategoryExcluded(c));
+
+      // On Archidekt's page, cards with no explicit custom category display under their primary card type.
+      if (categories.length === 0 && !isCommander) {
+        const defaultTypeCat = normalizeCategoryName(item.card?.oracleCard?.types?.[0] ?? '');
+        if (defaultTypeCat && !isCategoryExcluded(defaultTypeCat)) {
+          categories.push(defaultTypeCat);
+        }
+      }
+
+      if (isCommander) {
+        usedPrimaryCategories.add('Commander');
+      } else if (categories[0]) {
+        usedPrimaryCategories.add(categories[0]);
+      }
 
       const fallbackCard = buildFallbackCardFromArchidekt(item);
       if (fallbackCard) {
@@ -601,6 +902,20 @@ export const archidektService = {
         isCommander,
         isExcluded: false,
       });
+    }
+
+    // Create the exact categories that actually appear on the Archidekt page (preserving Archidekt order,
+    // without creating empty boxes for unused template categories).
+    const activeOrderedCategories: string[] = [];
+    for (const cat of orderedDeckCategories) {
+      if (usedPrimaryCategories.has(cat) && !activeOrderedCategories.includes(cat)) {
+        activeOrderedCategories.push(cat);
+      }
+    }
+    for (const cat of usedPrimaryCategories) {
+      if (!activeOrderedCategories.includes(cat)) {
+        activeOrderedCategories.push(cat);
+      }
     }
 
     const warnings: string[] = [];
@@ -624,7 +939,7 @@ export const archidektService = {
       resolvedMap,
       fallbackMap,
       sourceUrl: `https://archidekt.com/decks/${deckId}`,
-      initialCategories,
+      initialCategories: activeOrderedCategories,
       warnings,
     });
   },

@@ -278,6 +278,22 @@ describe('Firestore Security Rules Static Audit (firestore.rules)', () => {
     expect(rulesText).toMatch(/request\.resource\.data\.hostUid == resource\.data\.hostUid/);
     expect(rulesText).toMatch(/affectedKeys\(\)\.hasOnly\(\['seats',\s*'updatedAt'\]\)/);
 
+    // Decks must enforce private/public visibility on read and validate visibility on write
+    const decksBlock = rulesText.match(/match \/decks\/\{deckId\}\s*\{[\s\S]*?\n\s*\}/);
+    expect(decksBlock![0]).toMatch(
+      /resource\.data\.ownerUid == request\.auth\.uid \|\| resource\.data\.visibility == 'public'/
+    );
+    expect(decksBlock![0]).toMatch(
+      /request\.resource\.data\.get\('visibility',\s*'private'\) in \['public',\s*'private'\]/
+    );
+
+    // Seat deck snapshots must restrict access strictly to the seat player or room host and deny listing
+    const seatDecksBlock = rulesText.match(/match \/seatDecks\/\{playerId\}\s*\{[\s\S]*?\n\s*\}/);
+    expect(seatDecksBlock).not.toBeNull();
+    expect(seatDecksBlock![0]).toMatch(/allow get:\s*if isWhitelisted\(\)/);
+    expect(seatDecksBlock![0]).toMatch(/allow list:\s*if false;/);
+    expect(seatDecksBlock![0]).toMatch(/request\.auth\.uid == playerId \|\| isRoomHost\(roomId\)/);
+
     // Private views must restrict get strictly to the seat player or room host and deny listing
     const privateViewsBlock = rulesText.match(
       /match \/privateViews\/\{playerId\}\s*\{[\s\S]*?\n\s*\}/
@@ -314,6 +330,21 @@ describe('Archidekt SSRF & URL Sanitization Guard', () => {
     expect(
       archidektService.extractArchidektDeckId('http://archidekt.com/decks/42/')
     ).toBe('42');
+    expect(
+      archidektService.extractArchidektDeckId(
+        'https://archidekt.com/decks/28445376/chatterfang_squirrel_stampede'
+      )
+    ).toBe('28445376');
+    expect(
+      archidektService.extractArchidektDeckId(
+        'https://archidekt.com/decks/29594711/thunderbolts_and_lightning,_very_very_frightening'
+      )
+    ).toBe('29594711');
+    expect(
+      archidektService.extractArchidektDeckId(
+        'archidekt.com/decks/12345/aurelia,_the_warleader_(v2)'
+      )
+    ).toBe('12345');
   });
 
   it('rejects ALL foreign hosts, SSRF targets, path traversals, userinfo smuggling, and non-numeric IDs', () => {
@@ -368,6 +399,13 @@ describe('Room Privacy Redaction in Local Dev Sync', () => {
     const joined = await roomService.joinRoomByCode(room.code.toLowerCase(), guest);
     expect(joined.seats).toHaveLength(2);
     expect(joined.seats[1].uid).toBe(guest.uid);
+
+    // Seat deck snapshot allows private deck playback in host-authoritative rooms
+    const privateGuestDeck = { ...SAMPLE_DECKS[1], visibility: 'private' as const };
+    await roomService.updateSeatDeck(room.id, guest.uid, privateGuestDeck);
+    const storedSeatDeck = await roomService.getSeatDeck(room.id, guest.uid);
+    expect(storedSeatDeck?.id).toBe(privateGuestDeck.id);
+    expect(storedSeatDeck?.visibility).toBe('private');
 
     const fullState = createGame({
       roomId: room.id,

@@ -8,7 +8,7 @@ import {
   setDoc,
   where,
 } from 'firebase/firestore';
-import type { Deck, ManaColor, UserProfile } from '@/types';
+import type { Deck, DeckVisibility, ManaColor, UserProfile } from '@/types';
 import { SAMPLE_DECKS } from '@/data';
 import { sanitizeImportText } from './archidektService';
 import { getFirebaseDb, isFirebaseConfigured, stripUndefinedDeep } from './firebaseClient';
@@ -54,16 +54,21 @@ function deriveDeckColorIdentity(deck: Deck): ManaColor[] {
   return order.filter((c) => set.has(c));
 }
 
+/** Normalize missing/legacy deck visibility to `'private'` so unflagged decks stay private by default. */
+export function getDeckVisibility(deck: Pick<Deck, 'visibility'> | null | undefined): DeckVisibility {
+  return deck?.visibility === 'public' ? 'public' : 'private';
+}
+
 function normalizeDeckForSave(deck: Deck): Deck {
   const now = new Date().toISOString();
   const cleanName = sanitizeImportText(deck.name, 100) || 'Untitled Commander Deck';
   const cleanDesc = deck.description ? sanitizeImportText(deck.description, 400) : undefined;
+  const primaryCardCategories = [
+    ...deck.commanders.map((c) => c.categories?.[0] ?? ''),
+    ...deck.cards.map((c) => c.categories?.[0] ?? ''),
+  ];
   const categories = Array.from(
-    new Set([
-      ...(deck.customCategories ?? []),
-      ...deck.commanders.flatMap((c) => c.categories ?? []),
-      ...deck.cards.flatMap((c) => c.categories ?? []),
-    ])
+    new Set([...(deck.customCategories ?? []), ...primaryCardCategories])
   )
     .map((c) => sanitizeImportText(c, 40))
     .filter(Boolean);
@@ -78,6 +83,7 @@ function normalizeDeckForSave(deck: Deck): Deck {
     ...deck,
     name: cleanName,
     description: cleanDesc,
+    visibility: getDeckVisibility(deck),
     format: 'commander',
     customCategories: categories,
     colorIdentity: deriveDeckColorIdentity(deck),
@@ -87,42 +93,99 @@ function normalizeDeckForSave(deck: Deck): Deck {
   };
 }
 
+function normalizeDeckFromRead(deck: Deck): Deck {
+  return {
+    ...deck,
+    visibility: getDeckVisibility(deck),
+  };
+}
+
 function sortByUpdatedDesc(decks: Deck[]): Deck[] {
   return [...decks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 export const deckService = {
-  /** List Commander decks (optionally scoped to a single `ownerUid`), newest first. */
+  /** List Commander decks owned by `ownerUid` (or public pod decks if `ownerUid` is omitted), newest first. */
   async listDecks(ownerUid?: string): Promise<Deck[]> {
     if (isFirebaseConfigured()) {
       const db = getFirebaseDb();
       if (!db) return [];
       const colRef = collection(db, 'decks');
-      const q = ownerUid ? query(colRef, where('ownerUid', '==', ownerUid)) : colRef;
+      const q = ownerUid
+        ? query(colRef, where('ownerUid', '==', ownerUid))
+        : query(colRef, where('visibility', '==', 'public'));
       const snap = await getDocs(q);
-      const decks = snap.docs.map((d) => d.data() as Deck);
+      const decks = snap.docs.map((d) => normalizeDeckFromRead(d.data() as Deck));
       return sortByUpdatedDesc(decks);
     }
 
-    const all = Object.values(readLocalDecks());
-    const filtered = ownerUid ? all.filter((d) => d.ownerUid === ownerUid) : all;
+    const all = Object.values(readLocalDecks()).map(normalizeDeckFromRead);
+    const filtered = ownerUid
+      ? all.filter((d) => d.ownerUid === ownerUid)
+      : all.filter((d) => d.visibility === 'public');
     return sortByUpdatedDesc(filtered);
   },
 
-  /** Fetch a single deck by ID. */
+  /** List public decks shared by whitelisted pod members (optionally excluding `excludeOwnerUid`). */
+  async listPublicDecks(excludeOwnerUid?: string): Promise<Deck[]> {
+    if (isFirebaseConfigured()) {
+      const db = getFirebaseDb();
+      if (!db) return [];
+      const q = query(collection(db, 'decks'), where('visibility', '==', 'public'));
+      const snap = await getDocs(q);
+      const decks = snap.docs
+        .map((d) => normalizeDeckFromRead(d.data() as Deck))
+        .filter((d) => !excludeOwnerUid || d.ownerUid !== excludeOwnerUid);
+      return sortByUpdatedDesc(decks);
+    }
+
+    const all = Object.values(readLocalDecks()).map(normalizeDeckFromRead);
+    const filtered = all.filter(
+      (d) => d.visibility === 'public' && (!excludeOwnerUid || d.ownerUid !== excludeOwnerUid)
+    );
+    return sortByUpdatedDesc(filtered);
+  },
+
+  /** Load both the viewer's own decks (public + private) and other pod members' public decks. */
+  async listAccessibleDecks(
+    viewerUid: string
+  ): Promise<{ ownDecks: Deck[]; sharedDecks: Deck[] }> {
+    const [ownDecks, sharedDecks] = await Promise.all([
+      this.listDecks(viewerUid),
+      this.listPublicDecks(viewerUid),
+    ]);
+    return { ownDecks, sharedDecks };
+  },
+
+  /** Update a deck's visibility (`'public'` or `'private'`) and persist immediately. */
+  async setDeckVisibility(deckId: string, visibility: DeckVisibility): Promise<Deck | null> {
+    const existing = await this.getDeck(deckId);
+    if (!existing) return null;
+    return this.saveDeck({
+      ...existing,
+      visibility,
+    });
+  },
+
+  /** Fetch a single deck by ID (returns null if missing or private to another user). */
   async getDeck(deckId: string): Promise<Deck | null> {
     if (!deckId) return null;
 
     if (isFirebaseConfigured()) {
       const db = getFirebaseDb();
       if (!db) return null;
-      const snap = await getDoc(doc(db, 'decks', deckId));
-      return snap.exists() ? (snap.data() as Deck) : null;
+      try {
+        const snap = await getDoc(doc(db, 'decks', deckId));
+        return snap.exists() ? normalizeDeckFromRead(snap.data() as Deck) : null;
+      } catch {
+        return null;
+      }
     }
 
     const local = readLocalDecks()[deckId];
-    if (local) return local;
-    return SAMPLE_DECKS.find((d) => d.id === deckId) ?? null;
+    if (local) return normalizeDeckFromRead(local);
+    const sample = SAMPLE_DECKS.find((d) => d.id === deckId);
+    return sample ? normalizeDeckFromRead(sample) : null;
   },
 
   /** Create or update a Commander deck in Firestore or Local Dev storage. */
@@ -178,6 +241,7 @@ export const deckService = {
         id: `${template.id}-${user.uid}`,
         ownerUid: user.uid,
         ownerName: user.displayName,
+        visibility: 'private',
         createdAt: now,
         updatedAt: now,
       };

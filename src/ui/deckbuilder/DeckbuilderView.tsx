@@ -8,21 +8,33 @@ import {
   Crown,
   Download,
   FolderPlus,
+  Globe,
   Image as ImageIcon,
   Info,
   Loader2,
+  Lock,
   Minus,
   Play,
   Plus,
+  RefreshCw,
   Save,
   Search,
   Trash2,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
-import type { CardData, Deck, DeckCardEntry, DeckGroupBy, ManaColor, UserProfile } from '@/types';
+import type {
+  CardData,
+  Deck,
+  DeckCardEntry,
+  DeckGroupBy,
+  DeckVisibility,
+  ManaColor,
+  UserProfile,
+} from '@/types';
 import { getCardAutomationTier, validateDeck } from '@/engine';
-import { archidektService, scryfallService } from '@/services';
+import { archidektService, getDeckVisibility, scryfallService } from '@/services';
 import {
   AutomationTierBadge,
   ColorIdentityPips,
@@ -37,6 +49,8 @@ import { CardPrintingModal } from './CardPrintingModal';
 export interface DeckbuilderViewProps {
   user: UserProfile;
   decks: Deck[];
+  sharedDecks?: Deck[];
+  onRefreshSharedDecks?: () => Promise<void>;
   onSaveDeck: (deck: Deck) => Promise<Deck>;
   onDeleteDeck: (deckId: string) => Promise<void>;
   onQuickSoloGoldfish: (deck: Deck) => Promise<void>;
@@ -96,15 +110,19 @@ function inferDefaultCategory(card: CardData): string {
 export function DeckbuilderView({
   user,
   decks,
+  sharedDecks = [],
+  onRefreshSharedDecks,
   onSaveDeck,
   onDeleteDeck,
   onQuickSoloGoldfish,
   onQuickBotPod,
 }: DeckbuilderViewProps) {
-  const [selectedDeckId, setSelectedDeckId] = useState<string | null>(decks[0]?.id ?? null);
-  const [draftDeck, setDraftDeck] = useState<Deck | null>(decks[0] ?? null);
+  const allDecks = useMemo(() => [...decks, ...sharedDecks], [decks, sharedDecks]);
+  const [selectedDeckId, setSelectedDeckId] = useState<string | null>(decks[0]?.id ?? sharedDecks[0]?.id ?? null);
+  const [draftDeck, setDraftDeck] = useState<Deck | null>(decks[0] ?? sharedDecks[0] ?? null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [refreshingShared, setRefreshingShared] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [launchingMode, setLaunchingMode] = useState<'solo' | 'bots' | null>(null);
 
@@ -128,19 +146,22 @@ export function DeckbuilderView({
     currentScryfallId?: string;
   } | null>(null);
 
-  // Keep selected deck synced when decks prop updates (e.g. initial async load)
+  const isOwnDeck = Boolean(draftDeck && draftDeck.ownerUid === user.uid);
+  const currentVisibility: DeckVisibility = getDeckVisibility(draftDeck);
+
+  // Keep selected deck synced when decks/sharedDecks props update (e.g. initial async load)
   useEffect(() => {
-    if (!selectedDeckId && decks.length > 0) {
-      setSelectedDeckId(decks[0].id);
-      setDraftDeck(decks[0]);
+    if (!selectedDeckId && allDecks.length > 0) {
+      setSelectedDeckId(allDecks[0].id);
+      setDraftDeck(allDecks[0]);
       setDirty(false);
-    } else if (selectedDeckId && !decks.some((d) => d.id === selectedDeckId)) {
-      const next = decks[0] ?? null;
+    } else if (selectedDeckId && !allDecks.some((d) => d.id === selectedDeckId)) {
+      const next = allDecks[0] ?? null;
       setSelectedDeckId(next?.id ?? null);
       setDraftDeck(next);
       setDirty(false);
     }
-  }, [decks, selectedDeckId]);
+  }, [allDecks, selectedDeckId]);
 
   // Set default inspected card to the deck's commander when switching decks
   useEffect(() => {
@@ -196,6 +217,7 @@ export function DeckbuilderView({
   };
 
   const updateDraft = (updater: (prev: Deck) => Deck) => {
+    if (!isOwnDeck) return;
     setDraftDeck((prev) => {
       if (!prev) return prev;
       const next = updater(prev);
@@ -212,6 +234,7 @@ export function DeckbuilderView({
       name: `New Commander Deck ${decks.length + 1}`,
       ownerUid: user.uid,
       ownerName: user.displayName,
+      visibility: 'private',
       format: 'commander',
       commanders: [],
       cards: [],
@@ -233,21 +256,60 @@ export function DeckbuilderView({
       name: `${draftDeck.name} (Copy)`,
       ownerUid: user.uid,
       ownerName: user.displayName,
+      visibility: 'private',
       createdAt: now,
       updatedAt: now,
     };
     const saved = await onSaveDeck(copy);
     selectDeck(saved);
+    setSaveMessage('Copied to your decks (Private)');
   };
 
-  const handleSave = async () => {
-    if (!draftDeck) return;
+  const handleToggleVisibility = async (nextVisibility: DeckVisibility) => {
+    if (!draftDeck || !isOwnDeck || currentVisibility === nextVisibility) return;
     setSaving(true);
     try {
       const validationResult = validateDeck(draftDeck);
       const firstCmd = draftDeck.commanders[0]?.card;
       const toSave: Deck = {
         ...draftDeck,
+        visibility: nextVisibility,
+        colorIdentity: validationResult.colorIdentity,
+        coverImageUrl: firstCmd ? getCardImageUrl(firstCmd, 'artCrop') : draftDeck.coverImageUrl,
+        updatedAt: new Date().toISOString(),
+      };
+      const saved = await onSaveDeck(toSave);
+      setDraftDeck(saved);
+      setDirty(false);
+      setSaveMessage(
+        nextVisibility === 'public'
+          ? 'Public — shared with your pod'
+          : 'Private — only visible to you'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRefreshPodDecks = async () => {
+    if (!onRefreshSharedDecks) return;
+    setRefreshingShared(true);
+    try {
+      await onRefreshSharedDecks();
+    } finally {
+      setRefreshingShared(false);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!draftDeck || !isOwnDeck) return;
+    setSaving(true);
+    try {
+      const validationResult = validateDeck(draftDeck);
+      const firstCmd = draftDeck.commanders[0]?.card;
+      const toSave: Deck = {
+        ...draftDeck,
+        visibility: currentVisibility,
         colorIdentity: validationResult.colorIdentity,
         coverImageUrl: firstCmd ? getCardImageUrl(firstCmd, 'artCrop') : draftDeck.coverImageUrl,
         updatedAt: new Date().toISOString(),
@@ -262,7 +324,7 @@ export function DeckbuilderView({
   };
 
   const handleDeleteCurrent = async () => {
-    if (!draftDeck) return;
+    if (!draftDeck || !isOwnDeck) return;
     await onDeleteDeck(draftDeck.id);
     setDirty(false);
   };
@@ -307,8 +369,8 @@ export function DeckbuilderView({
     if (!draftDeck) return;
     setLaunchingMode(mode);
     try {
-      const targetDeck = dirty ? await onSaveDeck(draftDeck) : draftDeck;
-      if (dirty) {
+      const targetDeck = isOwnDeck && dirty ? await onSaveDeck(draftDeck) : draftDeck;
+      if (isOwnDeck && dirty) {
         setDraftDeck(targetDeck);
         setDirty(false);
       }
@@ -411,8 +473,10 @@ export function DeckbuilderView({
       entries.sort((a, b) => order.indexOf(a.label) - order.indexOf(b.label));
     } else if (groupBy === 'category') {
       entries.sort((a, b) => {
-        if (a.label === 'Lands') return 1;
-        if (b.label === 'Lands') return -1;
+        const aIsLand = a.label.toLowerCase() === 'land' || a.label.toLowerCase() === 'lands';
+        const bIsLand = b.label.toLowerCase() === 'land' || b.label.toLowerCase() === 'lands';
+        if (aIsLand && !bIsLand) return 1;
+        if (bIsLand && !aIsLand) return -1;
         return a.label.localeCompare(b.label);
       });
     } else {
@@ -623,7 +687,7 @@ export function DeckbuilderView({
           Import from Archidekt
         </button>
 
-        <div className="space-y-1.5 max-h-[420px] overflow-y-auto pr-0.5">
+        <div className="space-y-1.5 max-h-[340px] overflow-y-auto pr-0.5">
           {decks.map((deck) => {
             const isSelected = deck.id === selectedDeckId;
             const total =
@@ -631,6 +695,7 @@ export function DeckbuilderView({
               deck.cards.reduce((s, c) => s + c.quantity, 0);
             const cmdLabel =
               deck.commanders.map((c) => c.cardName).join(' + ') || 'No commander';
+            const isPublic = getDeckVisibility(deck) === 'public';
 
             return (
               <button
@@ -644,17 +709,32 @@ export function DeckbuilderView({
                   borderRadius: 'var(--radius-md)',
                 }}
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-1.5">
                   <span className="text-xs font-semibold truncate">{deck.name}</span>
-                  <span
-                    className="text-[10px] shrink-0"
-                    style={{
-                      color: total === 100 ? 'var(--status-success)' : 'var(--status-warning)',
-                      fontFamily: 'var(--font-mono)',
-                    }}
-                  >
-                    {total}/100
-                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span
+                      title={isPublic ? 'Public — visible to pod' : 'Private — only visible to you'}
+                      aria-label={isPublic ? 'Public deck' : 'Private deck'}
+                      style={{
+                        color: isPublic ? 'var(--status-success)' : 'var(--text-muted)',
+                      }}
+                    >
+                      {isPublic ? (
+                        <Globe className="w-3 h-3" />
+                      ) : (
+                        <Lock className="w-3 h-3" />
+                      )}
+                    </span>
+                    <span
+                      className="text-[10px]"
+                      style={{
+                        color: total === 100 ? 'var(--status-success)' : 'var(--status-warning)',
+                        fontFamily: 'var(--font-mono)',
+                      }}
+                    >
+                      {total}/100
+                    </span>
+                  </div>
                 </div>
                 <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
                   {cmdLabel}
@@ -675,6 +755,87 @@ export function DeckbuilderView({
           )}
         </div>
 
+        {/* Pod Shared Public Decks */}
+        <div className="pt-2 border-t space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
+          <div className="flex items-center justify-between gap-2">
+            <h2
+              className="text-xs font-semibold uppercase tracking-wider flex items-center gap-1"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <Users className="w-3 h-3" style={{ color: 'var(--status-success)' }} />
+              Pod Shared ({sharedDecks.length})
+            </h2>
+            {onRefreshSharedDecks && (
+              <button
+                type="button"
+                onClick={() => void handleRefreshPodDecks()}
+                disabled={refreshingShared}
+                aria-label="Refresh pod shared decks"
+                title="Refresh pod shared decks"
+                className="p-1 cursor-pointer hover:opacity-80 disabled:opacity-50"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <RefreshCw className={`w-3 h-3 ${refreshingShared ? 'animate-spin' : ''}`} />
+              </button>
+            )}
+          </div>
+
+          {sharedDecks.length > 0 ? (
+            <div className="space-y-1.5 max-h-[220px] overflow-y-auto pr-0.5">
+              {sharedDecks.map((deck) => {
+                const isSelected = deck.id === selectedDeckId;
+                const total =
+                  deck.commanders.reduce((s, c) => s + c.quantity, 0) +
+                  deck.cards.reduce((s, c) => s + c.quantity, 0);
+                const cmdLabel =
+                  deck.commanders.map((c) => c.cardName).join(' + ') || 'No commander';
+
+                return (
+                  <button
+                    key={deck.id}
+                    type="button"
+                    onClick={() => selectDeck(deck)}
+                    className="w-full p-2.5 text-left border transition-colors cursor-pointer space-y-1"
+                    style={{
+                      backgroundColor: isSelected ? 'var(--bg-elevated)' : 'var(--bg-canvas)',
+                      borderColor: isSelected ? 'var(--status-success)' : 'var(--border-subtle)',
+                      borderRadius: 'var(--radius-md)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="text-xs font-semibold truncate">{deck.name}</span>
+                      <span
+                        className="text-[10px] shrink-0"
+                        style={{
+                          color: total === 100 ? 'var(--status-success)' : 'var(--status-warning)',
+                          fontFamily: 'var(--font-mono)',
+                        }}
+                      >
+                        {total}/100
+                      </span>
+                    </div>
+                    <div className="text-[10px] truncate" style={{ color: 'var(--status-success)' }}>
+                      by {deck.ownerName}
+                    </div>
+                    <div className="text-[11px] truncate" style={{ color: 'var(--text-muted)' }}>
+                      {cmdLabel}
+                    </div>
+                    {deck.colorIdentity && (
+                      <div className="pt-0.5">
+                        <ColorIdentityPips colors={deck.colorIdentity} size="xs" />
+                      </div>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-[11px] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              Public decks from friends in your pod appear here.
+            </p>
+          )}
+        </div>
+
         {draftDeck && (
           <div className="pt-2 border-t space-y-2" style={{ borderColor: 'var(--border-subtle)' }}>
             <div className="grid grid-cols-2 gap-1.5">
@@ -683,14 +844,14 @@ export function DeckbuilderView({
                 onClick={() => void handleDuplicateDeck()}
                 className="py-1.5 px-2 text-[11px] border flex items-center justify-center gap-1 cursor-pointer"
                 style={{
-                  backgroundColor: 'var(--bg-canvas)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)',
+                  backgroundColor: isOwnDeck ? 'var(--bg-canvas)' : 'var(--accent-primary)',
+                  borderColor: isOwnDeck ? 'var(--border-subtle)' : 'var(--accent-primary)',
+                  color: isOwnDeck ? 'var(--text-secondary)' : '#ffffff',
                   borderRadius: 'var(--radius-sm)',
                 }}
               >
                 <Copy className="w-3 h-3" />
-                Duplicate
+                {isOwnDeck ? 'Duplicate' : 'Copy Deck'}
               </button>
               <button
                 type="button"
@@ -737,20 +898,22 @@ export function DeckbuilderView({
               <Bot className="w-3.5 h-3.5" style={{ color: 'var(--accent-primary)' }} />
               {launchingMode === 'bots' ? 'Starting...' : 'Playtest vs Bots'}
             </button>
-            <button
-              type="button"
-              onClick={() => void handleDeleteCurrent()}
-              className="w-full py-1.5 px-2 text-[11px] border flex items-center justify-center gap-1 cursor-pointer"
-              style={{
-                backgroundColor: 'transparent',
-                borderColor: 'var(--border-subtle)',
-                color: 'var(--status-damage)',
-                borderRadius: 'var(--radius-sm)',
-              }}
-            >
-              <Trash2 className="w-3 h-3" />
-              Delete Deck
-            </button>
+            {isOwnDeck && (
+              <button
+                type="button"
+                onClick={() => void handleDeleteCurrent()}
+                className="w-full py-1.5 px-2 text-[11px] border flex items-center justify-center gap-1 cursor-pointer"
+                style={{
+                  backgroundColor: 'transparent',
+                  borderColor: 'var(--border-subtle)',
+                  color: 'var(--status-damage)',
+                  borderRadius: 'var(--radius-sm)',
+                }}
+              >
+                <Trash2 className="w-3 h-3" />
+                Delete Deck
+              </button>
+            )}
           </div>
         )}
       </aside>
@@ -782,11 +945,44 @@ export function DeckbuilderView({
                 borderRadius: 'var(--radius-lg)',
               }}
             >
+              {!isOwnDeck && (
+                <div
+                  className="px-3 py-2 border flex flex-wrap items-center justify-between gap-2 text-xs"
+                  style={{
+                    backgroundColor: 'rgba(34, 197, 94, 0.08)',
+                    borderColor: 'var(--status-success)',
+                    borderRadius: 'var(--radius-md)',
+                  }}
+                >
+                  <div className="flex items-center gap-2">
+                    <Globe className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-success)' }} />
+                    <span>
+                      Shared by <strong>{draftDeck.ownerName}</strong> &middot; Public Pod Deck
+                      (Read-Only)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleDuplicateDeck()}
+                    className="px-2.5 py-1 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--accent-primary)',
+                      color: '#ffffff',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    <Copy className="w-3 h-3" />
+                    Copy to My Decks
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex-1 min-w-[200px] space-y-1">
                     <input
                       type="text"
                       aria-label="Deck name"
+                      readOnly={!isOwnDeck}
                       value={draftDeck.name}
                       onChange={(e) => updateDraft((prev) => ({ ...prev, name: e.target.value }))}
                       className="w-full text-lg font-semibold bg-transparent border-b border-transparent focus:border-[var(--accent-primary)] outline-none pb-0.5"
@@ -794,11 +990,16 @@ export function DeckbuilderView({
                     <input
                       type="text"
                       aria-label="Deck description"
+                      readOnly={!isOwnDeck}
                       value={draftDeck.description ?? ''}
                       onChange={(e) =>
                         updateDraft((prev) => ({ ...prev, description: e.target.value }))
                       }
-                      placeholder="Add deck notes, gameplan, or power level..."
+                      placeholder={
+                        isOwnDeck
+                          ? 'Add deck notes, gameplan, or power level...'
+                          : 'No deck description.'
+                      }
                       className="w-full text-xs bg-transparent outline-none"
                       style={{ color: 'var(--text-muted)' }}
                     />
@@ -829,13 +1030,71 @@ export function DeckbuilderView({
                     {saveMessage && (
                       <span style={{ color: 'var(--status-success)' }}>{saveMessage}</span>
                     )}
-                    {dirty && (
+                    {isOwnDeck && dirty && (
                       <span style={{ color: 'var(--status-warning)' }}>Unsaved changes</span>
                     )}
                   </div>
                 </div>
 
                 <div className="flex items-center gap-2 flex-wrap">
+                  {isOwnDeck && (
+                    <div
+                      className="inline-flex border p-0.5"
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        borderColor: 'var(--border-subtle)',
+                        borderRadius: 'var(--radius-md)',
+                      }}
+                      role="group"
+                      aria-label="Deck visibility"
+                    >
+                      <button
+                        type="button"
+                        disabled={saving}
+                        aria-pressed={currentVisibility === 'private'}
+                        onClick={() => void handleToggleVisibility('private')}
+                        title="Only visible to you"
+                        className="px-2.5 py-1 text-xs font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor:
+                            currentVisibility === 'private'
+                              ? 'var(--bg-elevated)'
+                              : 'transparent',
+                          color:
+                            currentVisibility === 'private'
+                              ? 'var(--text-primary)'
+                              : 'var(--text-secondary)',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      >
+                        <Lock className="w-3 h-3" />
+                        Private
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        aria-pressed={currentVisibility === 'public'}
+                        onClick={() => void handleToggleVisibility('public')}
+                        title="Shared with everyone in your whitelisted pod"
+                        className="px-2.5 py-1 text-xs font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor:
+                            currentVisibility === 'public'
+                              ? 'rgba(34, 197, 94, 0.16)'
+                              : 'transparent',
+                          color:
+                            currentVisibility === 'public'
+                              ? 'var(--status-success)'
+                              : 'var(--text-secondary)',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      >
+                        <Globe className="w-3 h-3" />
+                        Public
+                      </button>
+                    </div>
+                  )}
+
                   <div
                     className="inline-flex border p-0.5"
                     style={{
@@ -865,25 +1124,28 @@ export function DeckbuilderView({
                     ))}
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() => void handleSave()}
-                    className="px-3.5 py-1.5 text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    style={{
-                      backgroundColor: dirty ? 'var(--accent-primary)' : 'var(--bg-elevated)',
-                      color: dirty ? '#ffffff' : 'var(--text-primary)',
-                      border: '1px solid var(--border-strong)',
-                      borderRadius: 'var(--radius-md)',
-                    }}
-                  >
-                    <Save className="w-3.5 h-3.5" />
-                    {saving ? 'Saving...' : 'Save Deck'}
-                  </button>
+                  {isOwnDeck && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void handleSave()}
+                      className="px-3.5 py-1.5 text-xs font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      style={{
+                        backgroundColor: dirty ? 'var(--accent-primary)' : 'var(--bg-elevated)',
+                        color: dirty ? '#ffffff' : 'var(--text-primary)',
+                        border: '1px solid var(--border-strong)',
+                        borderRadius: 'var(--radius-md)',
+                      }}
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      {saving ? 'Saving...' : 'Save Deck'}
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {/* Scryfall Live Search Bar */}
+              {/* Scryfall Live Search Bar (Owner Only) */}
+              {isOwnDeck && (
               <div className="space-y-2">
                 <div className="flex flex-wrap gap-2">
                   <div className="relative flex-1 min-w-[220px]">
@@ -1081,6 +1343,7 @@ export function DeckbuilderView({
                   </div>
                 )}
               </div>
+              )}
             </div>
 
             {/* Analytics + Soft Legality Strip */}
@@ -1323,6 +1586,7 @@ export function DeckbuilderView({
                           </div>
                         </div>
 
+                        {isOwnDeck && (
                         <div className="flex items-center gap-1 shrink-0">
                           <button
                             type="button"
@@ -1376,6 +1640,7 @@ export function DeckbuilderView({
                             <X className="w-3.5 h-3.5" />
                           </button>
                         </div>
+                        )}
                       </div>
                     );
                   })}
@@ -1451,32 +1716,61 @@ export function DeckbuilderView({
                             </div>
 
                             <div className="flex items-center justify-between gap-1.5 pt-0.5">
-                              <div className="flex items-center gap-1">
+                              <div className="flex items-center gap-1 flex-wrap min-w-0">
                                 <AutomationTierBadge tier={tier} />
-                                <select
-                                  aria-label={`Category for ${entry.cardName}`}
-                                  value={entry.categories[0] || 'Uncategorized'}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onChange={(e) => moveCardCategory(entry.cardName, e.target.value)}
-                                  className="text-[10px] px-1 py-0.5 border outline-none max-w-[100px]"
-                                  style={{
-                                    backgroundColor: 'var(--bg-canvas)',
-                                    borderColor: 'var(--border-subtle)',
-                                    color: 'var(--text-muted)',
-                                    borderRadius: 'var(--radius-sm)',
-                                  }}
-                                >
-                                  {!availableCategories.includes('Uncategorized') && (
-                                    <option value="Uncategorized">Uncategorized</option>
-                                  )}
-                                  {availableCategories.map((cat) => (
-                                    <option key={cat} value={cat}>
-                                      {cat}
-                                    </option>
-                                  ))}
-                                </select>
+                                {isOwnDeck ? (
+                                  <select
+                                    aria-label={`Category for ${entry.cardName}`}
+                                    value={entry.categories[0] || 'Uncategorized'}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) => moveCardCategory(entry.cardName, e.target.value)}
+                                    className="text-[10px] px-1 py-0.5 border outline-none max-w-[100px]"
+                                    style={{
+                                      backgroundColor: 'var(--bg-canvas)',
+                                      borderColor: 'var(--border-subtle)',
+                                      color: 'var(--text-muted)',
+                                      borderRadius: 'var(--radius-sm)',
+                                    }}
+                                  >
+                                    {!availableCategories.includes('Uncategorized') && (
+                                      <option value="Uncategorized">Uncategorized</option>
+                                    )}
+                                    {availableCategories.map((cat) => (
+                                      <option key={cat} value={cat}>
+                                        {cat}
+                                      </option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <span
+                                    className="text-[10px] px-1.5 py-0.5 border"
+                                    style={{
+                                      backgroundColor: 'var(--bg-canvas)',
+                                      borderColor: 'var(--border-subtle)',
+                                      color: 'var(--text-muted)',
+                                      borderRadius: 'var(--radius-sm)',
+                                    }}
+                                  >
+                                    {entry.categories[0] || 'Uncategorized'}
+                                  </span>
+                                )}
+                                {entry.categories.slice(1, 3).map((extraCat) => (
+                                  <span
+                                    key={extraCat}
+                                    className="text-[9px] px-1 py-0.5 border"
+                                    style={{
+                                      backgroundColor: 'var(--bg-canvas)',
+                                      borderColor: 'var(--border-subtle)',
+                                      color: 'var(--text-muted)',
+                                      borderRadius: 'var(--radius-sm)',
+                                    }}
+                                  >
+                                    {extraCat}
+                                  </span>
+                                ))}
                               </div>
 
+                              {isOwnDeck && (
                               <div
                                 className="flex items-center gap-0.5 shrink-0"
                                 onClick={(e) => e.stopPropagation()}
@@ -1541,6 +1835,7 @@ export function DeckbuilderView({
                                   <X className="w-3 h-3" />
                                 </button>
                               </div>
+                              )}
                             </div>
                           </div>
                         );
@@ -1625,7 +1920,8 @@ export function DeckbuilderView({
               {inspectedCard.oracleText || 'No oracle text.'}
             </div>
 
-            {draftDeck &&
+            {isOwnDeck &&
+              draftDeck &&
               (draftDeck.commanders.some(
                 (c) => c.cardName.toLowerCase() === inspectedCard.name.toLowerCase()
               ) ||

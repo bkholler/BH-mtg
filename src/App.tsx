@@ -87,6 +87,7 @@ function AuthenticatedApp({
 }) {
   const [activeTab, setActiveTab] = useState<AppTab>('lobby');
   const [decks, setDecks] = useState<Deck[]>([]);
+  const [sharedDecks, setSharedDecks] = useState<Deck[]>([]);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [activeRoom, setActiveRoom] = useState<GameRoom | null>(null);
   const [inTableView, setInTableView] = useState(false);
@@ -109,7 +110,16 @@ function AuthenticatedApp({
     activeRoomRef.current = activeRoom;
   }, [activeRoom]);
 
-  // Seed & load user decks upon sign-in
+  // Seed & load user decks + pod members' public shared decks upon sign-in
+  const refreshSharedDecks = useCallback(async () => {
+    try {
+      const publicDecks = await deckService.listPublicDecks(user.uid);
+      setSharedDecks(publicDecks);
+    } catch {
+      setSharedDecks([]);
+    }
+  }, [user.uid]);
+
   useEffect(() => {
     let cancelled = false;
     void deckService
@@ -119,6 +129,14 @@ function AuthenticatedApp({
       })
       .catch(() => {
         if (!cancelled) setDecks([]);
+      });
+    void deckService
+      .listPublicDecks(user.uid)
+      .then((publicDecks) => {
+        if (!cancelled) setSharedDecks(publicDecks);
+      })
+      .catch(() => {
+        if (!cancelled) setSharedDecks([]);
       });
     return () => {
       cancelled = true;
@@ -279,11 +297,14 @@ function AuthenticatedApp({
     setDecks((prev) => prev.filter((d) => d.id !== deckId));
   }, []);
 
-  // Resolve a deck by ID from local state or deckService fallback
+  // Resolve a deck for a room seat (prefers host-readable seat snapshot so Private decks work in multiplayer)
   const resolveSeatDeck = useCallback(
-    async (deckId?: string, fallbackIndex = 0): Promise<Deck> => {
+    async (roomId: string, playerId: string, deckId?: string, fallbackIndex = 0): Promise<Deck> => {
+      const seatSnapshot = await roomService.getSeatDeck(roomId, playerId);
+      if (seatSnapshot) return seatSnapshot;
       if (deckId) {
-        const local = decks.find((d) => d.id === deckId);
+        const local =
+          decks.find((d) => d.id === deckId) ?? sharedDecks.find((d) => d.id === deckId);
         if (local) return local;
         const remote = await deckService.getDeck(deckId);
         if (remote) return remote;
@@ -293,7 +314,7 @@ function AuthenticatedApp({
       }
       throw new Error('No deck available to launch the Commander game.');
     },
-    [decks]
+    [decks, sharedDecks]
   );
 
   // Start a game from a configured lobby room
@@ -306,7 +327,7 @@ function AuthenticatedApp({
           name: seat.displayName,
           isBot: seat.isBot,
           botDifficulty: seat.botDifficulty ?? 'standard',
-          deck: await resolveSeatDeck(seat.deckId, idx),
+          deck: await resolveSeatDeck(room.id, seat.playerId, seat.deckId, idx),
         }))
       );
 
@@ -588,6 +609,7 @@ function AuthenticatedApp({
         <LobbyView
           user={user}
           decks={decks}
+          sharedDecks={sharedDecks}
           activeRoom={activeRoom}
           onRoomEntered={(room) => {
             setActiveRoomId(room.id);
@@ -604,6 +626,8 @@ function AuthenticatedApp({
         <DeckbuilderView
           user={user}
           decks={decks}
+          sharedDecks={sharedDecks}
+          onRefreshSharedDecks={refreshSharedDecks}
           onSaveDeck={handleSaveDeck}
           onDeleteDeck={handleDeleteDeck}
           onQuickSoloGoldfish={handleQuickSoloGoldfish}

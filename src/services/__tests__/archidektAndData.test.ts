@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SAMPLE_CARDS_BY_NAME, SAMPLE_DECKS } from '@/data';
 import { validateDeck } from '@/engine';
-import { archidektService } from '@/services/archidektService';
+import { archidektService, extractArchidektDeckFromHtml } from '@/services/archidektService';
 import { authService } from '@/services/authService';
-import { deckService } from '@/services/deckService';
+import { deckService, getDeckVisibility } from '@/services/deckService';
 import { localStore } from '@/services/localStore';
 import { clearScryfallCaches, mapScryfallCard, scryfallService } from '@/services/scryfallService';
 
@@ -188,8 +188,10 @@ Lands:
     expect(imported.commanders[0].cardName).toBe('Aesi, Tyrant of Gyre Strait');
     expect(imported.cards.map((c) => c.cardName)).toEqual(['Cultivate']);
 
-    // Network/CORS failure gives actionable fallback message
-    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    // Network/CORS failure across both proxy and relay gives actionable fallback message
+    fetchMock
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'));
     await expect(archidektService.importFromArchidektUrl('555123')).rejects.toThrow(
       /Export Deck.*Text/i
     );
@@ -200,6 +202,198 @@ Lands:
       archidektService.importFromArchidektUrl('https://evil.com/decks/555123')
     ).rejects.toThrow(/Invalid Archidekt URL/i);
     expect(fetchMock.mock.calls.length).toBe(beforeCalls);
+  });
+
+  it('recovers from static hosting SPA HTML fallback via relay, keeps "Tokens" category cards, and recreates exact Archidekt page categories', async () => {
+    const archidektDeckJson = {
+      id: 28445376,
+      name: 'Chatterfang: Squirrel Stampede',
+      categories: [
+        { name: 'Commander', isPremier: true, includedInDeck: true },
+        { name: 'Tokens', isPremier: false, includedInDeck: true },
+        { name: 'Ramp', isPremier: false, includedInDeck: true },
+        { name: 'Land', isPremier: false, includedInDeck: true },
+        { name: 'Unused Template Cat', isPremier: false, includedInDeck: true },
+        { name: 'Tokens & Extras', isPremier: false, includedInDeck: false },
+        { name: 'Maybeboard', isPremier: false, includedInDeck: false },
+      ],
+      cards: [
+        {
+          quantity: 1,
+          categories: ['Commander'],
+          card: {
+            edition: { editioncode: 'mh2' },
+            collectorNumber: '151',
+            oracleCard: {
+              name: 'Meren of Clan Nel Toth',
+              types: ['Creature'],
+              superTypes: ['Legendary'],
+              subTypes: ['Human', 'Shaman'],
+              manaCost: '{2}{B}{G}',
+              cmc: 4,
+              colors: ['Black', 'Green'],
+              colorIdentity: ['Black', 'Green'],
+            },
+          },
+        },
+        {
+          quantity: 1,
+          categories: ['Tokens'],
+          card: {
+            oracleCard: {
+              name: 'Sol Ring',
+              types: ['Artifact'],
+              manaCost: '{1}',
+              cmc: 1,
+              colors: [],
+              colorIdentity: [],
+            },
+          },
+        },
+        {
+          quantity: 1,
+          categories: ['Ramp'],
+          card: {
+            oracleCard: {
+              name: 'Cultivate',
+              types: ['Sorcery'],
+              manaCost: '{2}{G}',
+              cmc: 3,
+              colors: ['Green'],
+              colorIdentity: ['Green'],
+            },
+          },
+        },
+        {
+          quantity: 2,
+          categories: ['Land'],
+          card: {
+            oracleCard: {
+              name: 'Forest',
+              types: ['Land'],
+              superTypes: ['Basic'],
+              subTypes: ['Forest'],
+            },
+          },
+        },
+        {
+          quantity: 1,
+          categories: ['Tokens & Extras'],
+          card: { oracleCard: { name: 'Squirrel Token', types: ['Creature'] } },
+        },
+        {
+          quantity: 1,
+          categories: ['Maybeboard'],
+          card: { oracleCard: { name: 'Counterspell', types: ['Instant'] } },
+        },
+      ],
+    };
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      // Stage 1: Firebase Hosting SPA catch-all returns 200 HTML instead of JSON
+      .mockResolvedValueOnce(
+        new Response('<!doctype html><html><body><div id="root"></div></body></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        })
+      )
+      // Stage 2: Relay returns the full Archidekt API JSON inside data.content
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: 200,
+            status: 20000,
+            data: {
+              httpStatus: 200,
+              content: JSON.stringify(archidektDeckJson),
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const imported = await archidektService.importFromArchidektUrl(
+      'https://archidekt.com/decks/28445376/chatterfang_squirrel_stampede'
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/archidekt/decks/28445376/');
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      'https://r.jina.ai/https://archidekt.com/api/decks/28445376/'
+    );
+
+    expect(imported.name).toBe('Chatterfang: Squirrel Stampede');
+    expect(imported.commanders).toHaveLength(1);
+    expect(imported.cards.map((c) => c.cardName)).toEqual(['Sol Ring', 'Cultivate', 'Forest']);
+    // "Tokens" card was kept (NOT deleted!), while "Tokens & Extras" + "Maybeboard" were skipped
+    expect(imported.cards.find((c) => c.cardName === 'Sol Ring')?.categories).toEqual(['Tokens']);
+    // Exact Archidekt page categories recreated without unused empty template categories
+    expect(imported.customCategories).toEqual(['Commander', 'Tokens', 'Ramp', 'Land']);
+    expect(imported.customCategories).not.toContain('Unused Template Cat');
+    expect(imported.customCategories).not.toContain('Maybeboard');
+    expect(imported.customCategories).not.toContain('Tokens & Extras');
+
+    // Relay returning upstream 404 surfaces clear HTTP 404 message
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response('<!doctype html><html></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: 200,
+            data: {
+              content: JSON.stringify({ error: 'Deck not found.' }),
+              warning: 'Target URL returned error 404: Not Found',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    await expect(archidektService.importFromArchidektUrl('100000')).rejects.toThrow(
+      /HTTP 404.*Deck not found/i
+    );
+  });
+
+  it('extracts deck categories and cards cleanly from Archidekt __NEXT_DATA__ HTML pages', () => {
+    const html = `<!doctype html><html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+      props: {
+        pageProps: {
+          redux: {
+            deck: {
+              id: 28445376,
+              name: 'Chatterfang HTML',
+              categories: {
+                Commander: { name: 'Commander', isPremier: true, includedInDeck: true },
+                Tokens: { name: 'Tokens', isPremier: false, includedInDeck: true },
+              },
+              cardMap: {
+                c1: {
+                  name: 'Doubling Season',
+                  qty: 1,
+                  categories: ['Tokens'],
+                  setCode: 'cmm',
+                  collectorNumber: '283',
+                  types: ['Enchantment'],
+                },
+              },
+            },
+          },
+        },
+      },
+    })}</script></body></html>`;
+
+    const extracted = extractArchidektDeckFromHtml(html);
+    expect(extracted).not.toBeNull();
+    expect(extracted?.name).toBe('Chatterfang HTML');
+    expect(extracted?.categories?.map((c) => c.name)).toEqual(['Commander', 'Tokens']);
+    expect(extracted?.cards?.[0]?.card?.oracleCard?.name).toBe('Doubling Season');
+    expect(extracted?.cards?.[0]?.categories).toEqual(['Tokens']);
   });
 });
 
@@ -236,6 +430,32 @@ describe('Deck Service Local Dev Storage & Scryfall Offline Fallback', () => {
     await deckService.deleteDeck(updated.id);
     expect(await deckService.getDeck(updated.id)).toBeNull();
     expect(await deckService.listDecks(user!.uid)).toHaveLength(3);
+  });
+
+  it('defaults decks to private and toggles public/private visibility cleanly across pod users', async () => {
+    const ben = (await authService.signInLocalDev('ben@pod.local')).user!;
+    const alex = (await authService.signInLocalDev('alex@pod.local')).user!;
+
+    const benDecks = await deckService.ensureStarterDecksForUser(ben);
+    expect(benDecks.every((d) => getDeckVisibility(d) === 'private')).toBe(true);
+
+    // Private decks must NOT appear in another user's public pod decks list
+    expect(await deckService.listPublicDecks(alex.uid)).toEqual([]);
+
+    // Flip one of Ben's decks to Public -> immediately visible to Alex as a shared deck
+    const madePublic = await deckService.setDeckVisibility(benDecks[0].id, 'public');
+    expect(madePublic?.visibility).toBe('public');
+
+    const alexView = await deckService.listAccessibleDecks(alex.uid);
+    expect(alexView.sharedDecks).toHaveLength(1);
+    expect(alexView.sharedDecks[0].id).toBe(benDecks[0].id);
+    expect(alexView.sharedDecks[0].ownerUid).toBe(ben.uid);
+
+    // Flip back to Private -> immediately hidden from Alex, still visible to Ben
+    const madePrivate = await deckService.setDeckVisibility(benDecks[0].id, 'private');
+    expect(madePrivate?.visibility).toBe('private');
+    expect(await deckService.listPublicDecks(alex.uid)).toEqual([]);
+    expect((await deckService.listDecks(ben.uid)).some((d) => d.id === benDecks[0].id)).toBe(true);
   });
 
   it('falls back to sample card search with Scryfall filters when offline', async () => {

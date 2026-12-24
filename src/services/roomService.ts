@@ -29,6 +29,7 @@ import { localStore } from './localStore';
 
 const LOCAL_ROOMS_KEY = 'bh-mtg:rooms';
 const LOCAL_PRIVATE_VIEWS_PREFIX = 'bh-mtg:privateViews:';
+const LOCAL_SEAT_DECKS_PREFIX = 'bh-mtg:seatDecks:';
 const LOCAL_ACTIONS_PREFIX = 'bh-mtg:roomActions:';
 const ROOM_CHANNEL_NAME = 'bh-mtg-rooms';
 
@@ -92,6 +93,32 @@ function writeLocalPrivateViews(
   views: Record<string, PlayerPrivateView>
 ): void {
   localStore.setItem(`${LOCAL_PRIVATE_VIEWS_PREFIX}${roomId}`, JSON.stringify(views));
+}
+
+function readLocalSeatDecks(roomId: string): Record<string, Deck> {
+  try {
+    const raw = localStore.getItem(`${LOCAL_SEAT_DECKS_PREFIX}${roomId}`);
+    if (!raw) return {};
+    return JSON.parse(raw) as Record<string, Deck>;
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalSeatDecks(roomId: string, seatDecks: Record<string, Deck>): void {
+  localStore.setItem(`${LOCAL_SEAT_DECKS_PREFIX}${roomId}`, JSON.stringify(seatDecks));
+}
+
+async function saveSeatDeckSnapshot(roomId: string, playerId: string, deck: Deck): Promise<void> {
+  if (isFirebaseConfigured()) {
+    const db = getFirebaseDb();
+    if (!db) throw new Error('Firestore is not initialized.');
+    await setDoc(doc(db, 'rooms', roomId, 'seatDecks', playerId), stripUndefinedDeep(deck));
+    return;
+  }
+  const map = readLocalSeatDecks(roomId);
+  map[playerId] = deck;
+  writeLocalSeatDecks(roomId, map);
 }
 
 function readLocalRoomActions(roomId: string): RoomActionIntent[] {
@@ -471,7 +498,7 @@ export const roomService = {
     };
   },
 
-  /** Assign a selected Commander deck to a player's seat. */
+  /** Assign a selected Commander deck to a player's seat (and store a host-readable seat snapshot for Private decks). */
   async updateSeatDeck(roomId: string, playerId: string, deck: Deck): Promise<void> {
     const room = await getRoomInternal(roomId);
     if (!room) throw new Error('Room not found.');
@@ -480,7 +507,24 @@ export const roomService = {
     const nextSeats = room.seats.map((seat) =>
       seat.playerId === playerId ? { ...seat, ...summary } : seat
     );
+    await saveSeatDeckSnapshot(roomId, playerId, deck);
     await updateRoomSeatsInternal(room, nextSeats, new Date().toISOString());
+  },
+
+  /** Retrieve the deck snapshot submitted for a seated player (readable only by that player or the room host). */
+  async getSeatDeck(roomId: string, playerId: string): Promise<Deck | null> {
+    if (!roomId || !playerId) return null;
+    if (isFirebaseConfigured()) {
+      const db = getFirebaseDb();
+      if (!db) return null;
+      try {
+        const snap = await getDoc(doc(db, 'rooms', roomId, 'seatDecks', playerId));
+        return snap.exists() ? (snap.data() as Deck) : null;
+      } catch {
+        return null;
+      }
+    }
+    return readLocalSeatDecks(roomId)[playerId] ?? null;
   },
 
   /** Toggle a seat's ready state in the lobby. */
@@ -524,6 +568,9 @@ export const roomService = {
       seats: [...room.seats, botSeat],
       updatedAt: new Date().toISOString(),
     };
+    if (chosenDeck) {
+      await saveSeatDeckSnapshot(roomId, botId, chosenDeck);
+    }
     await persistRoomInternal(updated);
   },
 

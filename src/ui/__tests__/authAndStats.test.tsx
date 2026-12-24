@@ -404,6 +404,57 @@ describe('DeckbuilderView', () => {
       screen.queryByRole('dialog', { name: /Choose Art and Printing for Sol Ring/i })
     ).not.toBeInTheDocument();
   });
+
+  it('toggles own deck between Private and Public and views friend public decks read-only with Copy to My Decks', async () => {
+    const onSaveDeck = vi.fn(async (d: Deck) => d);
+    const friendDeck: Deck = {
+      ...SAMPLE_TEST_DECK,
+      id: 'deck-friend-public',
+      name: "Alex's Squirrel Stampede",
+      ownerUid: 'local-alex',
+      ownerName: 'Alex',
+      visibility: 'public',
+    };
+
+    render(
+      <DeckbuilderView
+        user={TEST_USER}
+        decks={[{ ...SAMPLE_TEST_DECK, visibility: 'private' }]}
+        sharedDecks={[friendDeck]}
+        onSaveDeck={onSaveDeck}
+        onDeleteDeck={vi.fn(async () => undefined)}
+        onQuickSoloGoldfish={vi.fn(async () => undefined)}
+        onQuickBotPod={vi.fn(async () => undefined)}
+      />
+    );
+
+    // Own deck starts Private; clicking Public immediately saves visibility: 'public'
+    const publicBtn = screen.getByRole('button', { name: /^Public$/i });
+    fireEvent.click(publicBtn);
+
+    await waitFor(() => {
+      expect(onSaveDeck).toHaveBeenCalledTimes(1);
+    });
+    expect(onSaveDeck.mock.calls[0][0].visibility).toBe('public');
+
+    // Select friend's public deck under Pod Shared
+    expect(screen.getByText(/Pod Shared \(1\)/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Alex's Squirrel Stampede"));
+
+    expect(screen.getByText(/Public Pod Deck \(Read-Only\)/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Delete Deck/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Save Deck/i })).not.toBeInTheDocument();
+
+    // Clicking "Copy to My Decks" clones as current user's own private deck
+    fireEvent.click(screen.getByRole('button', { name: /Copy to My Decks/i }));
+    await waitFor(() => {
+      expect(onSaveDeck).toHaveBeenCalledTimes(2);
+    });
+    const copied = onSaveDeck.mock.calls[1][0];
+    expect(copied.ownerUid).toBe(TEST_USER.uid);
+    expect(copied.visibility).toBe('private');
+    expect(copied.name).toBe("Alex's Squirrel Stampede (Copy)");
+  });
 });
 
 describe('StatsView', () => {

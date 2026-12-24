@@ -36,14 +36,17 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // Commander decks (shared read among whitelisted pod; write only by deck owner)
+    // Commander decks (private decks readable only by owner; public decks readable by whitelisted pod; write only by deck owner)
     match /decks/{deckId} {
-      allow read: if isWhitelisted();
+      allow read: if isWhitelisted()
+        && (resource.data.ownerUid == request.auth.uid || resource.data.visibility == 'public');
       allow create: if isWhitelisted()
-        && request.resource.data.ownerUid == request.auth.uid;
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.get('visibility', 'private') in ['public', 'private'];
       allow update: if isWhitelisted()
         && resource.data.ownerUid == request.auth.uid
-        && request.resource.data.ownerUid == resource.data.ownerUid;
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.get('visibility', 'private') in ['public', 'private'];
       allow delete: if isWhitelisted()
         && resource.data.ownerUid == request.auth.uid;
     }
@@ -71,6 +74,16 @@ service cloud.firestore {
           && (request.auth.uid == playerId || isRoomHost(roomId));
         allow list: if false;
         allow write: if isWhitelisted() && isRoomHost(roomId);
+      }
+
+      // Per-seat deck snapshots so players can play Private decks in a friend's hosted room
+      // without exposing their private decklist to other opponents.
+      match /seatDecks/{playerId} {
+        allow get: if isWhitelisted()
+          && (request.auth.uid == playerId || isRoomHost(roomId));
+        allow list: if false;
+        allow write: if isWhitelisted()
+          && (request.auth.uid == playerId || isRoomHost(roomId));
       }
 
       // Player action intents submitted to the host rules engine
