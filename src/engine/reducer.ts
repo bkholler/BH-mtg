@@ -1350,7 +1350,7 @@ function hasStepTriggerForPlayer(
   const boardHasLayers = hasActiveLayerEffects(state);
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || inst.controllerId !== playerId || isPhasedOut(inst)) continue;
+    if (!inst || inst.controllerId !== playerId || isPhasedOut(inst) || inst.faceDown) continue;
     if (boardHasLayers && evaluateCardCharacteristics(state, id)?.abilitiesRemoved) continue;
     const text = getEffectiveOracleTextForTriggerCheck(inst);
     if (text && pattern.test(text)) {

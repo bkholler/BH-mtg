@@ -278,6 +278,15 @@ describe('Auto Mode Phase Flow & Smart Stopping Rules', () => {
       mana: { W: 1 },
     });
     expect(shouldAutoSkipEmptyBeginningStep(withMana, 'p1')).toBe(false);
+
+    // Face-down permanent (CR 708.2a: no abilities) with underlying upkeep trigger -> does NOT block auto-skip
+    const withFaceDown = structuredClone(withUpkeepTrig);
+    const trigId = withFaceDown.zones.battlefield.find(
+      (id) => withFaceDown.cards[id].card.name === UPKEEP_TRIGGER_CARD.name
+    )!;
+    withFaceDown.cards[trigId].faceDown = true;
+    expect(shouldAutoSkipEmptyBeginningStep(withFaceDown, 'p1')).toBe(true);
+    expect(shouldAutoPassPriority(withFaceDown, 'p1')).toBe(true);
   });
 
   it('stops non-active player with autoPass for manual stack items, each-end-step triggers, and blocking windows', () => {

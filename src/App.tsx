@@ -225,7 +225,15 @@ function AuthenticatedApp({
         return;
       }
 
-      // Host-authoritative Game Log entry when a seated human player leaves or rejoins an active match
+      activeRoomRef.current = room;
+      setActiveRoom(room);
+      if (room.status === 'playing') {
+        setInTableView(true);
+      }
+
+      // Host-authoritative Game Log entry when a seated human player leaves or rejoins an active match.
+      // Runs AFTER updating activeRoomRef/activeRoom so synchronous re-entrant notifications from
+      // commitHostGameState (e.g. Local Dev sync) are never clobbered by the outer pre-log room snapshot!
       if (
         prevRoom &&
         prevRoom.id === room.id &&
@@ -282,19 +290,14 @@ function AuthenticatedApp({
           commitHostGameState(room, nextState);
         }
       }
-
-      activeRoomRef.current = room;
-      setActiveRoom(room);
-      if (room.status === 'playing') {
-        setInTableView(true);
-      }
     });
     return unsubscribe;
   }, [activeRoomId, user.uid, commitHostGameState]);
 
-  // Non-host private view subscription
+  // Non-host private view subscription (keep subscription stable across publicState updates)
+  const hasActiveRoom = Boolean(activeRoom);
   useEffect(() => {
-    if (!activeRoomId || !activeRoom || isHost) {
+    if (!activeRoomId || !hasActiveRoom || isHost) {
       setPrivateView(null);
       return;
     }
@@ -302,7 +305,7 @@ function AuthenticatedApp({
       setPrivateView(view);
     });
     return unsubscribe;
-  }, [activeRoomId, activeRoom, isHost, myPlayerId]);
+  }, [activeRoomId, hasActiveRoom, isHost, myPlayerId]);
 
   // Host action-intent subscription (processes remote player intents deterministically)
   useEffect(() => {
@@ -674,6 +677,9 @@ function AuthenticatedApp({
   useEffect(() => {
     if (!inTableView || !playableGameState) return;
     if (playableGameState.status !== 'playing' || playableGameState.pendingChoice) return;
+    if (!isHost && (!privateView || privateView.actionSequence < playableGameState.actionSequence)) {
+      return;
+    }
 
     const myPlayer = playableGameState.players.find((p) => p.id === myPlayerId);
     if (!myPlayer || myPlayer.isBot || myPlayer.eliminated || myPlayer.holdFullControl) return;
@@ -701,6 +707,8 @@ function AuthenticatedApp({
   }, [
     inTableView,
     playableGameState,
+    isHost,
+    privateView,
     myPlayerId,
     tablePrefs.autoSkipEmptyUpkeepDraw,
     handleDispatchAction,

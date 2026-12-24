@@ -9,11 +9,12 @@ import type {
   GameAction,
   GameRoom,
   GameState,
+  PlayerPrivateView,
   PlayerState,
   RoomActionIntent,
   UserProfile,
 } from '@/types';
-import { DEFAULT_GAME_SETTINGS } from '@/engine';
+import { DEFAULT_GAME_SETTINGS, redactGameStateForPublic } from '@/engine';
 import { authService, roomService } from '@/services';
 import { localStore } from '@/services/localStore';
 import { SAMPLE_DECKS } from '@/data';
@@ -314,6 +315,211 @@ describe('Bug 1 UI — Table Settings Auto-Skip Empty Upkeep & Draw & App Phase 
     });
     expect(screen.getByRole('button', { name: /To Combat/i })).toBeInTheDocument();
   });
+
+  it('never auto-passes on a non-host client while privateView is null or stale, and stops when fresh privateView reveals a playable instant', async () => {
+    const whitelist = authService.getLocalDevWhitelist();
+    const guestEntry = whitelist[1];
+    const guestId = 'local-alex';
+
+    const plainsCard = makeCard({
+      name: 'Plains',
+      typeLine: 'Basic Land — Plains',
+      oracleText: '({T}: Add {W}.)',
+      colorIdentity: ['W'],
+      producedMana: ['W'],
+    });
+    const bearCard = makeCard({
+      name: 'Grizzly Bears',
+      manaCost: '{1}{G}',
+      cmc: 2,
+      typeLine: 'Creature — Bear',
+      power: '2',
+      toughness: '2',
+      colors: ['G'],
+      colorIdentity: ['G'],
+    });
+    const swordsCard = makeCard({
+      name: 'Swords to Plowshares',
+      manaCost: '{W}',
+      cmc: 1,
+      typeLine: 'Instant',
+      oracleText: 'Exile target creature. Its controller gains life equal to its power.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+    });
+    const forestCard = makeCard({
+      name: 'Forest',
+      typeLine: 'Basic Land — Forest',
+      oracleText: '({T}: Add {G}.)',
+      colorIdentity: ['G'],
+      producedMana: ['G'],
+    });
+
+    const fullDrawStateSeq5 = buildMultiplayerGameState({
+      roomId: 'room-sync-race',
+      actionSequence: 5,
+      activePlayerIndex: 1,
+      priorityPlayerIndex: 1,
+      phase: 'beginning',
+      step: 'draw',
+      players: [
+        makePlayer('local-ben', 'Ben', 0),
+        makePlayer(guestId, 'Alex', 1),
+      ],
+      cards: {
+        'c-plains': makeInstance('c-plains', plainsCard, guestId, 'battlefield'),
+        'c-opp-bear': makeInstance('c-opp-bear', bearCard, 'local-ben', 'battlefield'),
+        'c-swords': makeInstance('c-swords', swordsCard, guestId, 'hand'),
+      },
+      zones: {
+        libraries: { 'local-ben': [], [guestId]: [] },
+        hands: { 'local-ben': [], [guestId]: ['c-swords'] },
+        battlefield: ['c-plains', 'c-opp-bear'],
+        graveyards: { 'local-ben': [], [guestId]: [] },
+        exile: [],
+        command: { 'local-ben': [], [guestId]: [] },
+      },
+    });
+    const redactedSeq5 = redactGameStateForPublic(fullDrawStateSeq5);
+
+    const fullDrawStateSeq6 = buildMultiplayerGameState({
+      ...fullDrawStateSeq5,
+      actionSequence: 6,
+      cards: {
+        'c-opp-bear': makeInstance('c-opp-bear', bearCard, 'local-ben', 'battlefield'),
+        'c-forest-hand': makeInstance('c-forest-hand', forestCard, guestId, 'hand'),
+      },
+      zones: {
+        ...fullDrawStateSeq5.zones,
+        hands: { 'local-ben': [], [guestId]: ['c-forest-hand'] },
+        battlefield: ['c-opp-bear'],
+      },
+    });
+    const redactedSeq6 = redactGameStateForPublic(fullDrawStateSeq6);
+
+    const baseRoom: GameRoom = {
+      id: 'room-sync-race',
+      code: 'SYNC99',
+      name: 'Sync Race Pod',
+      hostUid: 'local-ben',
+      hostName: 'Ben',
+      status: 'playing',
+      maxPlayers: 2,
+      settings: { ...DEFAULT_GAME_SETTINGS },
+      seats: [
+        { seatIndex: 0, playerId: 'local-ben', uid: 'local-ben', displayName: 'Ben', isBot: false, ready: true, connected: true },
+        { seatIndex: 1, playerId: guestId, uid: guestId, displayName: 'Alex', isBot: false, ready: true, connected: true },
+      ],
+      publicState: redactedSeq5.publicState,
+      actionSequence: 5,
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    let emitRoom: ((r: GameRoom | null) => void) | null = null;
+    let emitPrivateView: ((v: PlayerPrivateView | null) => void) | null = null;
+
+    vi.spyOn(roomService, 'joinRoomByCode').mockResolvedValue(baseRoom);
+    vi.spyOn(roomService, 'subscribeRoom').mockImplementation((_roomId, cb) => {
+      emitRoom = cb;
+      cb(baseRoom);
+      return () => {
+        if (emitRoom === cb) emitRoom = null;
+      };
+    });
+    vi.spyOn(roomService, 'subscribePrivateView').mockImplementation((_roomId, _pid, cb) => {
+      emitPrivateView = cb;
+      // Intentionally deliver null initially to simulate Firestore publicState arriving before privateView!
+      cb(null);
+      return () => {
+        if (emitPrivateView === cb) emitPrivateView = null;
+      };
+    });
+    const submitSpy = vi.spyOn(roomService, 'submitPlayerAction').mockResolvedValue();
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(guestEntry.email)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText(guestEntry.email));
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Room join code/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/Room join code/i), { target: { value: 'SYNC99' } });
+    fireEvent.click(screen.getAllByRole('button', { name: /^Join$/i })[0]);
+
+    await waitFor(() => {
+      expect(screen.getByText('Sync Race Pod')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /To Main 1/i })).toBeInTheDocument();
+    });
+
+    vi.useFakeTimers();
+
+    // 1. privateView is null -> MUST NOT auto-pass even after 1500ms!
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+      await Promise.resolve();
+    });
+    expect(submitSpy).not.toHaveBeenCalled();
+
+    // 2. Stale privateView (actionSequence 4 < publicState actionSequence 5) -> MUST NOT auto-pass!
+    await act(async () => {
+      emitPrivateView?.({
+        roomId: 'room-sync-race',
+        playerId: guestId,
+        actionSequence: 4,
+        handCards: [],
+        handOrder: [],
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+      await Promise.resolve();
+    });
+    expect(submitSpy).not.toHaveBeenCalled();
+
+    // 3. Fresh privateView (actionSequence 5) delivers newly drawn Swords to Plowshares -> MUST STOP!
+    await act(async () => {
+      emitPrivateView?.({
+        ...redactedSeq5.privateViews[guestId],
+        roomId: 'room-sync-race',
+        updatedAt: '2026-01-01T00:00:01.000Z',
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(1500);
+      await Promise.resolve();
+    });
+    expect(submitSpy).not.toHaveBeenCalled();
+
+    // 4. Fresh publicState + fresh privateView (actionSequence 6) with zero instant responses -> auto-passes cleanly!
+    await act(async () => {
+      emitRoom?.({
+        ...baseRoom,
+        publicState: redactedSeq6.publicState,
+        actionSequence: 6,
+      });
+    });
+    await act(async () => {
+      emitPrivateView?.({
+        ...redactedSeq6.privateViews[guestId],
+        roomId: 'room-sync-race',
+        updatedAt: '2026-01-01T00:00:02.000Z',
+      });
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(250);
+      await Promise.resolve();
+    });
+    expect(submitSpy).toHaveBeenCalledTimes(1);
+    expect(submitSpy).toHaveBeenCalledWith('room-sync-race', guestId, guestId, {
+      type: 'PASS_PRIORITY',
+      playerId: guestId,
+    });
+  });
 });
 
 describe('Bug 2 UI & Integration — Clear Player Quit, Concede, and Host Room Closure Notifications', () => {
@@ -437,7 +643,47 @@ describe('Bug 2 UI & Integration — Clear Player Quit, Concede, and Host Room C
     );
 
     expect(screen.getByRole('alert')).toHaveTextContent('Host Ben left the game.');
+    expect(screen.getByRole('alert')).toHaveTextContent(/Rules sync is paused/i);
     expect(screen.getByTestId('seat-disconnected-banner-p1')).toHaveTextContent(/Left \/ Disconnected/i);
+  });
+
+  it('omits the rules-sync-paused danger alert when the host leaves after a match is already finished', () => {
+    const initialRoom = buildMultiplayerRoom({ status: 'finished' });
+    const finishedState = buildMultiplayerGameState({ status: 'finished', winnerId: 'p2' });
+
+    const { rerender } = render(
+      <GameTableView
+        room={initialRoom}
+        gameState={finishedState}
+        myPlayerId="p2"
+        isHost={false}
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const hostLeftRoom: GameRoom = {
+      ...initialRoom,
+      seats: initialRoom.seats.map((s) =>
+        s.playerId === 'p1' ? { ...s, connected: false, leftAt: '2026-01-01T00:10:00.000Z' } : s,
+      ),
+    };
+    rerender(
+      <GameTableView
+        room={hostLeftRoom}
+        gameState={finishedState}
+        myPlayerId="p2"
+        isHost={false}
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const notice = screen.getByTestId('player-presence-notices');
+    expect(notice).toHaveTextContent('Host Ben left the game.');
+    expect(notice).not.toHaveTextContent(/Rules sync is paused/i);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Host Ben left the game.');
   });
 
   it('announces clearly when a player leaves a Lobby waiting room and displays Host room closure banner', async () => {
@@ -638,13 +884,16 @@ describe('Bug 2 UI & Integration — Clear Player Quit, Concede, and Host Room C
       expect(screen.getByRole('button', { name: /Keep 7 Cards/i })).toBeInTheDocument();
     });
 
+    const preLeaveRooms = await roomService.listActiveRooms();
+    const preLeaveSeq = preLeaveRooms.find((r) => r.id === createdRoom!.id)!.actionSequence;
+
     // Alex quits during the active match via roomService.leaveOrCloseRoom
     await act(async () => {
       await roomService.leaveOrCloseRoom(createdRoom!.id, alexUser.uid);
     });
 
     // Host sees prominent notification banner, Left / Disconnected seat badge, AND Game Log system entry!
-    await waitFor(() => {
+    await waitFor(async () => {
       expect(screen.getByTestId('player-presence-notices')).toHaveTextContent(
         `${alexUser.displayName} left the game.`,
       );
@@ -653,6 +902,11 @@ describe('Bug 2 UI & Integration — Clear Player Quit, Concede, and Host Room C
       );
       // Game Log in RightSidebar shows the authoritative system entry
       expect(screen.getAllByText(`${alexUser.displayName} left the game.`).length).toBeGreaterThanOrEqual(2);
+      // Room actionSequence advances cleanly without re-entrant stale activeRoom overwrite
+      const postLeaveRooms = await roomService.listActiveRooms();
+      const postLeaveRoom = postLeaveRooms.find((r) => r.id === createdRoom!.id);
+      expect(postLeaveRoom?.actionSequence).toBe(preLeaveSeq + 1);
+      expect(postLeaveRoom?.seats.find((s) => s.uid === alexUser.uid)?.connected).toBe(false);
     });
   });
 });

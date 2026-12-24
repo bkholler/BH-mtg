@@ -161,9 +161,10 @@ export function GameTableView({
         const isRoomHost =
           Boolean(prevSeat.uid && prevSeat.uid === room.hostUid) ||
           prevSeat.playerId === room.hostUid;
+        const isMatchFinished = gameState.status === 'finished' || room.status === 'finished';
         noticeCounterRef.current += 1;
         incoming.push(
-          isRoomHost
+          isRoomHost && !isMatchFinished
             ? {
                 id: `presence-${room.id}-${prevSeat.playerId}-${noticeCounterRef.current}`,
                 tone: 'danger',
@@ -175,7 +176,9 @@ export function GameTableView({
                 id: `presence-${room.id}-${prevSeat.playerId}-${noticeCounterRef.current}`,
                 tone: 'warning',
                 kind: 'left',
-                message: `${prevSeat.displayName} left the game.`,
+                message: isRoomHost
+                  ? `Host ${prevSeat.displayName} left the game.`
+                  : `${prevSeat.displayName} left the game.`,
               },
         );
       } else if (!prevSeat.connected && nextSeat && nextSeat.connected) {
@@ -193,7 +196,7 @@ export function GameTableView({
     if (incoming.length > 0) {
       setPresenceNotices((curr) => [...curr, ...incoming].slice(-3));
     }
-  }, [room.id, room.hostUid, room.seats, myPlayerId]);
+  }, [room.id, room.hostUid, room.status, room.seats, gameState.status, myPlayerId]);
 
   useEffect(() => {
     const prev = prevPlayersRef.current;
