@@ -187,9 +187,21 @@ export interface ModalSpellSpec {
 /**
  * Parse modal spell instructions ("Choose one —", "Choose two —", "Choose one or more —",
  * "Choose up to two —", "Choose one or both —", etc.) and bullet mode lines (`• ...`).
+ *
+ * When `cardTypeLine` is supplied (cast-time spell checks), ONLY Instant and Sorcery spells
+ * are parsed as cast-time modal spells — triggered/activated abilities on Creatures, Artifacts,
+ * Enchantments, Planeswalkers, or Lands (e.g. Hylda, Jin Sakai, Shambling Ghast, Umezawa's Jitte,
+ * Black Market Connections) NEVER trigger false cast-time modal prompts.
  */
-export function parseModalChoices(oracleText: string): ModalSpellSpec | null {
+export function parseModalChoices(oracleText: string, cardTypeLine?: string): ModalSpellSpec | null {
   if (!oracleText || !oracleText.trim()) return null;
+
+  if (cardTypeLine !== undefined) {
+    const frontTypeLine = cardTypeLine.split(' // ')[0].toLowerCase();
+    if (!/\binstant\b|\bsorcery\b/.test(frontTypeLine)) {
+      return null;
+    }
+  }
 
   const lines = oracleText.split(/\r?\n/);
   const allowDuplicates = /you may choose the same mode more than once/i.test(oracleText);
@@ -200,8 +212,16 @@ export function parseModalChoices(oracleText: string): ModalSpellSpec | null {
   let headerLineIndex = -1;
   let headerMatch: RegExpMatchArray | null = null;
   for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(headerRegex);
+    const line = lines[i];
+    const m = line.match(headerRegex);
     if (m) {
+      if (cardTypeLine !== undefined) {
+        const beforeChoose = line.slice(0, m.index ?? 0).trim();
+        // Skip activated abilities ("cost: Choose one —") and triggered abilities ("When/Whenever/At the beginning..., choose one —")
+        if (beforeChoose.includes(':') || /^(?:when|whenever|at\s+the\s+beginning)\b/i.test(beforeChoose)) {
+          continue;
+        }
+      }
       headerLineIndex = i;
       headerMatch = m;
       break;
@@ -259,17 +279,39 @@ export function parseModalChoices(oracleText: string): ModalSpellSpec | null {
 
 /**
  * Construct a clean `PendingChoice` (`kind: 'modal'`) for a modal spell or ability.
+ * When `allowedModeIndices` is supplied, ONLY modes that currently have legal targets are exposed!
  */
 export function buildModalPendingChoice(params: {
   state: GameState;
   playerId: string;
   cardName: string;
   oracleText: string;
+  cardTypeLine?: string;
+  allowedModeIndices?: number[];
   sourceInstanceId?: string;
   stackItemId?: string;
 }): PendingChoice | null {
-  const spec = parseModalChoices(params.oracleText);
+  const spec = parseModalChoices(params.oracleText, params.cardTypeLine);
   if (!spec) return null;
+
+  const allowedSet =
+    params.allowedModeIndices !== undefined ? new Set(params.allowedModeIndices) : null;
+  const exposedModes = allowedSet
+    ? spec.modes.filter((m) => allowedSet.has(m.index))
+    : spec.modes;
+
+  const minRequiredUnique = spec.allowDuplicates
+    ? spec.minSelections > 0
+      ? 1
+      : 0
+    : spec.minSelections;
+  if (exposedModes.length < minRequiredUnique) {
+    return null;
+  }
+
+  const maxSelections = spec.allowDuplicates
+    ? spec.maxSelections
+    : Math.min(spec.maxSelections, exposedModes.length);
 
   return {
     id: `choice_modal_${params.state.actionSequence}_${params.state.stack.length}`,
@@ -280,8 +322,8 @@ export function buildModalPendingChoice(params: {
     stackItemId: params.stackItemId,
     cardName: params.cardName,
     minSelections: spec.minSelections,
-    maxSelections: spec.maxSelections,
-    options: spec.modes.map((m) => ({
+    maxSelections,
+    options: exposedModes.map((m) => ({
       id: `mode_${m.index}`,
       label: `Mode ${m.index + 1}: ${m.text}`,
       description: m.text,

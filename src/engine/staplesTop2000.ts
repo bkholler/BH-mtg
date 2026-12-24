@@ -1585,7 +1585,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Arachnogenesis',
-    () => [spellEff('t2k_arachnogenesis', [sh('v4:multi:v4:tokens:Spider:1/2:G:opp_creatures:Reach;;v4:prevent_damage:combat')], 'Create 1/2 reach Spiders equal to attackers; prevent non-Spider combat damage this turn.')],
+    () => [spellEff('t2k_arachnogenesis', [sh('v4:multi:v4:tokens:Spider:1/2:G:attackers_attacking_you:Reach;;v4:prevent_damage:combat')], 'Create 1/2 reach Spiders equal to creatures attacking you; prevent non-Spider combat damage this turn.')],
   ],
   [
     'Fracture',
@@ -2610,7 +2610,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Trouble in Pairs',
     () => [
       manualStaticEff('t2k_trouble_in_pairs_turn', 'Opponents skip extra turns.'),
-      trigEff('t2k_trouble_in_pairs_draw', 'draw_card', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent attacks with 2+ creatures, draws 2nd card, or casts 2nd spell, draw a card.'),
+      trigEff('t2k_trouble_in_pairs_draw', 'draw_card', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent draws their second card each turn, draw a card.'),
     ],
   ],
   [
@@ -3921,7 +3921,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Restoration Angel',
-    () => [trigEff('t2k_restoration_angel_etb', 'etb', [sh('v4:blink:own_creature')], 'Flash, flying. ETB exile target non-Angel creature you control and return it.')],
+    () => [trigEff('t2k_restoration_angel_etb', 'etb', [sh('v4:blink:other_own_creature')], 'Flash, flying. ETB exile target non-Angel creature you control and return it.')],
   ],
   [
     'Cavern-Hoard Dragon',
@@ -4178,7 +4178,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Felidar Guardian',
-    () => [trigEff('t2k_felidar_guardian_etb', 'etb', [sh('v4:blink:own_permanent')], 'When Felidar Guardian enters, exile another target permanent you control and return it.')],
+    () => [trigEff('t2k_felidar_guardian_etb', 'etb', [sh('v4:blink:other_own_permanent')], 'When Felidar Guardian enters, exile another target permanent you control and return it.')],
   ],
   [
     'Wild-Magic Sorcerer',
@@ -4231,7 +4231,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Curiosity Crafter',
     () => [
-      staticEff('t2k_curiosity_crafter_hand', [sh('v4:static:ability:no_max_hand')], 'Flying. You have no maximum hand size.'),
+      staticEff('t2k_curiosity_crafter_hand', [sh('v4:static:ability:no_max_hand_size')], 'Flying. You have no maximum hand size.'),
       trigEff('t2k_curiosity_crafter_dmg', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever a creature token you control deals combat damage to a player, draw a card.'),
     ],
   ],
@@ -4341,7 +4341,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Charming Prince',
-    () => [trigEff('t2k_charming_prince_etb', 'etb', [sh('v4:blink:own_creature')], 'When Charming Prince enters, choose one — Scry 2; gain 3 life; or blink another creature you own.')],
+    () => [trigEff('t2k_charming_prince_etb', 'etb', [sh('v4:blink:other_own_creature')], 'When Charming Prince enters, choose one — Scry 2; gain 3 life; or blink another creature you own.')],
   ],
   [
     'Overlord of the Hauntwoods',

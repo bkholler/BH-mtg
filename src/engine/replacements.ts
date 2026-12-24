@@ -296,7 +296,7 @@ export function applyTokenReplacements(
   }
 
   const isCreatureToken = options?.isCreatureToken ?? true;
-  const computed = evaluateContinuousEffects(state);
+  const computed = evaluateContinuousEffects(state, { battlefieldOnly: true });
   const activePerms = getActiveBattlefieldPermanents(state, computed);
 
   let allTokenMultiplier = 1;
@@ -418,7 +418,10 @@ export function applyCounterReplacements(
     return { finalAmount: baseAmount, appliedSources: [] };
   }
 
-  const computed = evaluateContinuousEffects(state);
+  const computed = evaluateContinuousEffects(state, {
+    battlefieldOnly: true,
+    includeInstanceIds: [targetInstanceId],
+  });
   const targetComp = computed[targetInstanceId];
   const targetControllerId = target.controllerId;
   const actingPlayerId = options?.actingPlayerId ?? targetControllerId;
@@ -623,7 +626,10 @@ export function applyZoneChangeReplacements(
     return { finalZone: toZone };
   }
 
-  const computed = evaluateContinuousEffects(state);
+  const computed = evaluateContinuousEffects(state, {
+    battlefieldOnly: true,
+    includeInstanceIds: [instanceId],
+  });
   const cardComp = computed[instanceId];
   const cardLowerName = card.card.name.trim().toLowerCase();
   const isDying = fromZone === 'battlefield';
@@ -780,7 +786,10 @@ export function applyDamageReplacements(
     return { finalAmount: 0, prevented: false, appliedSources: [] };
   }
 
-  const computed = evaluateContinuousEffects(state);
+  const computed = evaluateContinuousEffects(state, {
+    battlefieldOnly: true,
+    includeInstanceIds: sourceInstanceId ? [sourceInstanceId] : undefined,
+  });
   const activePerms = getActiveBattlefieldPermanents(state, computed);
   const unpreventable = isDamageUnpreventable(state, computed);
 
@@ -934,7 +943,7 @@ export function applyLifeChangeReplacements(
     return { finalDelta: 0, blocked: false, appliedSources: [] };
   }
 
-  const computed = evaluateContinuousEffects(state);
+  const computed = evaluateContinuousEffects(state, { battlefieldOnly: true });
   const activePerms = getActiveBattlefieldPermanents(state, computed);
 
   // 1. "Your life total can't change" (blocks BOTH life gain and life loss)
@@ -1011,7 +1020,10 @@ export function evaluateEnteredTapped(
     return { entersTapped: false, appliedSources: [], hasAmuletOfVigor: false, amuletOfVigorCount: 0 };
   }
 
-  const computed = evaluateContinuousEffects(state);
+  const computed = evaluateContinuousEffects(state, {
+    battlefieldOnly: true,
+    includeInstanceIds: [instanceId],
+  });
   const targetComp = computed[instanceId];
   const activePerms = getActiveBattlefieldPermanents(state, computed);
 

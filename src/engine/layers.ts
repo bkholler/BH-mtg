@@ -487,7 +487,9 @@ function cloneWorkingForDependencyProbe(
   working: Map<string, WorkingCardState>
 ): Map<string, WorkingCardState> {
   const copy = new Map<string, WorkingCardState>();
+  // Layer 4 & Layer 6 continuous effects ONLY inspect/modify battlefield permanents — never clone 380+ library/hand/GY cards!
   for (const [id, w] of working) {
+    if (w.bfIndex < 0) continue;
     copy.set(id, {
       ...w,
       supertypes: [...w.supertypes],
@@ -538,6 +540,12 @@ function resolveLayerEffectsWithDependencies(
       }
     }
     if (remaining.length === 0) break;
+
+    // Fast path: a single remaining effect in this layer cannot depend on any other effect!
+    if (remaining.length === 1) {
+      remaining.pop()!.apply(working, true);
+      break;
+    }
 
     // Precompute baseline affected sets for each remaining effect
     const baseAffected = new Map<string, string[]>();
@@ -2317,11 +2325,14 @@ function computeEnteredTappedOverride(
 }
 
 /**
- * Evaluate the complete CR 613 Layer 1–7 continuous-effects pipeline for every card in `state`.
+ * Evaluate the complete CR 613 Layer 1–7 continuous-effects pipeline.
+ * Pass `{ battlefieldOnly: true }` (plus optional `includeInstanceIds`) on hot paths
+ * to iterate ONLY battlefield permanents (~15–30 cards) instead of all 400+ library/hand/GY cards!
  * Pure & deterministic — does NOT mutate `state`.
  */
 export function evaluateContinuousEffects(
-  state: GameState
+  state: GameState,
+  options?: { battlefieldOnly?: boolean; includeInstanceIds?: string[] }
 ): Record<string, ComputedCardCharacteristics> {
   const bfIndexMap = new Map<string, number>();
   for (let i = 0; i < state.zones.battlefield.length; i++) {
@@ -2331,7 +2342,27 @@ export function evaluateContinuousEffects(
   // Layer 0 / Layer 1: Baseline copiable characteristics (including face-down & DFC active face)
   const working = new Map<string, WorkingCardState>();
 
-  for (const [instanceId, instance] of Object.entries(state.cards)) {
+  const targetIds: string[] = [];
+  if (options?.battlefieldOnly) {
+    for (const bfId of state.zones.battlefield) {
+      if (state.cards[bfId]) targetIds.push(bfId);
+    }
+    if (options.includeInstanceIds) {
+      for (const extraId of options.includeInstanceIds) {
+        if (!bfIndexMap.has(extraId) && state.cards[extraId]) {
+          targetIds.push(extraId);
+        }
+      }
+    }
+  } else {
+    for (const id of Object.keys(state.cards)) {
+      targetIds.push(id);
+    }
+  }
+
+  for (const instanceId of targetIds) {
+    const instance = state.cards[instanceId];
+    if (!instance) continue;
     const bfIndex = bfIndexMap.get(instanceId) ?? -1;
     const phasedOut = checkPhasedOut(instance);
 
@@ -2548,14 +2579,17 @@ export function evaluateContinuousEffects(
 }
 
 /**
- * Evaluate CR 613 computed characteristics for a single card instance.
+ * Evaluate CR 613 computed characteristics for a single card instance (battlefield + requested card only).
  */
 export function evaluateCardCharacteristics(
   state: GameState,
   instanceId: string
 ): ComputedCardCharacteristics | null {
   if (!state.cards[instanceId]) return null;
-  const all = evaluateContinuousEffects(state);
+  const all = evaluateContinuousEffects(state, {
+    battlefieldOnly: true,
+    includeInstanceIds: [instanceId],
+  });
   return all[instanceId] ?? null;
 }
 

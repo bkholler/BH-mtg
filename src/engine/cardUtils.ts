@@ -297,7 +297,17 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
       return true;
     }
     const staticEffs = getStaticEffectsForCard(bf.card);
-    if (staticEffs.some((e) => e.timing === 'static' && e.actions.some((a) => a.type === 'static_anthem'))) {
+    if (
+      staticEffs.some(
+        (e) =>
+          e.timing === 'static' &&
+          e.actions.some(
+            (a) =>
+              a.type === 'static_anthem' &&
+              (a.scope !== 'equipped_or_enchanted' || Boolean(bf.attachedTo))
+          )
+      )
+    ) {
       return true;
     }
   }
@@ -368,11 +378,19 @@ function boardMayHaveAbilityRemoval(state: GameState): boolean {
  * `dynamicStaticPTResolver` / `dynamicStaticKeywordsResolver` never apply buffs from
  * ability-less creatures (like Kaheera under Humility) while preserving types/subtypes.
  */
-function buildAbilitiesFilteredState(state: GameState): GameState {
+function buildAbilitiesFilteredState(
+  state: GameState,
+  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
+): GameState {
   if ((!layerBatchResolver && !layerCharacteristicsResolver) || !boardMayHaveAbilityRemoval(state)) {
     return state;
   }
-  const batchMap = layerBatchResolver ? layerBatchResolver(state) : null;
+  const batchMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : layerBatchResolver
+        ? layerBatchResolver(state)
+        : null;
   let mutated = false;
   let nextCards: Record<string, CardInstance> | null = null;
   for (const bfId of state.zones.battlefield) {
@@ -491,7 +509,8 @@ function getNonCreatureKeywordRules(card: CardData): NonCreatureKeywordRule[] {
 function collectNonCreatureAndTribalStaticKeywords(
   state: GameState,
   instance: CardInstance,
-  skipAbilityRemovedSources: boolean
+  skipAbilityRemovedSources: boolean,
+  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
 ): string[] {
   if (instance.zone !== 'battlefield') return [];
   const results: string[] = [];
@@ -502,7 +521,8 @@ function collectNonCreatureAndTribalStaticKeywords(
   let targetIsCreature = false;
   let abilityRemovalChecked = false;
   let hasAbilityRemoval = false;
-  let batchLayerMap: Record<string, LayerCharacteristicsView> | null = null;
+  let batchLayerMap: Record<string, LayerCharacteristicsView> | null =
+    precomputedLayerMap !== undefined ? precomputedLayerMap : null;
 
   for (const bfId of state.zones.battlefield) {
     const src = state.cards[bfId];
@@ -517,8 +537,8 @@ function collectNonCreatureAndTribalStaticKeywords(
     ) {
       continue;
     }
-    if (skipAbilityRemovedSources && (layerBatchResolver || layerCharacteristicsResolver)) {
-      if (!abilityRemovalChecked) {
+    if (skipAbilityRemovedSources && (batchLayerMap || layerBatchResolver || layerCharacteristicsResolver)) {
+      if (!batchLayerMap && !abilityRemovalChecked) {
         abilityRemovalChecked = true;
         hasAbilityRemoval = boardMayHaveAbilityRemoval(state);
         if (hasAbilityRemoval && layerBatchResolver) {
@@ -586,7 +606,8 @@ export interface EffectivePT {
  */
 export function getEffectivePowerToughness(
   state: GameState,
-  instanceId: string
+  instanceId: string,
+  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
 ): EffectivePT | null {
   const instance = state.cards[instanceId];
   if (!instance) return null;
@@ -594,8 +615,19 @@ export function getEffectivePowerToughness(
   const isFullManual = state.settings.rulesMode === 'full_manual';
 
   // Delegate to the full CR 613 Layer 1–7 continuous-effect pipeline in auto mode when any layer effect applies
-  if (!isFullManual && layerCharacteristicsResolver && hasActiveLayerEffects(state, instanceId)) {
-    const computed = layerCharacteristicsResolver(state, instanceId);
+  const computedFromPre =
+    precomputedLayerMap !== undefined ? (precomputedLayerMap?.[instanceId] ?? null) : undefined;
+  const shouldUseLayers =
+    !isFullManual &&
+    (computedFromPre !== undefined
+      ? computedFromPre !== null
+      : Boolean(layerCharacteristicsResolver && hasActiveLayerEffects(state, instanceId)));
+
+  if (shouldUseLayers) {
+    const computed =
+      computedFromPre !== undefined
+        ? computedFromPre
+        : layerCharacteristicsResolver!(state, instanceId);
     if (computed) {
       if (!computed.isCreature && computed.power === null && computed.toughness === null) {
         if (!isCrewedVehicle(instance, state.turnNumber)) {
@@ -606,7 +638,7 @@ export function getEffectivePowerToughness(
         const baseToughness = computed.baseToughness ?? parseStatNumber(instance.card.toughness);
         const filteredState =
           dynamicStaticPTResolver && instance.zone === 'battlefield'
-            ? buildAbilitiesFilteredState(state)
+            ? buildAbilitiesFilteredState(state, precomputedLayerMap)
             : state;
         const dynBonus =
           dynamicStaticPTResolver && instance.zone === 'battlefield'
@@ -825,7 +857,11 @@ function applyEotKeywordStrips(
  * intrinsic card keywords, permanent/temp granted keywords, and battlefield
  * static anthems / attached Equipment & Auras.
  */
-export function getEffectiveKeywords(state: GameState, instanceId: string): string[] {
+export function getEffectiveKeywords(
+  state: GameState,
+  instanceId: string,
+  precomputedLayerMap?: Record<string, Pick<LayerCharacteristicsView, 'keywords' | 'abilitiesRemoved'>> | null
+): string[] {
   const instance = state.cards[instanceId];
   if (!instance) return [];
 
@@ -837,13 +873,20 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
   const activeFaceKeywords = isFaceDownOnBf ? [] : extractActiveFaceKeywords(instance);
 
   // Delegate battlefield keyword evaluation to CR 613 Layer 6 in auto mode when any layer effect applies
-  if (
+  const computedFromPre =
+    precomputedLayerMap !== undefined ? (precomputedLayerMap?.[instanceId] ?? null) : undefined;
+  const shouldUseLayers =
     !isFullManual &&
-    layerCharacteristicsResolver &&
     instance.zone === 'battlefield' &&
-    hasActiveLayerEffects(state, instanceId)
-  ) {
-    const computed = layerCharacteristicsResolver(state, instanceId);
+    (computedFromPre !== undefined
+      ? computedFromPre !== null
+      : Boolean(layerCharacteristicsResolver && hasActiveLayerEffects(state, instanceId)));
+
+  if (shouldUseLayers) {
+    const computed =
+      computedFromPre !== undefined
+        ? computedFromPre
+        : layerCharacteristicsResolver!(state, instanceId);
     if (computed) {
       const merged = new Map<string, string>();
       for (const kw of computed.keywords) {
@@ -861,7 +904,10 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
           }
         }
         if (dynamicStaticKeywordsResolver) {
-          const filteredState = buildAbilitiesFilteredState(state);
+          const filteredState = buildAbilitiesFilteredState(
+            state,
+            precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined
+          );
           for (const kw of dynamicStaticKeywordsResolver(filteredState, instanceId)) {
             const trimmed = kw.trim();
             const key = trimmed.toLowerCase();
@@ -870,7 +916,12 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
             }
           }
         }
-        for (const kw of collectNonCreatureAndTribalStaticKeywords(state, instance, true)) {
+        for (const kw of collectNonCreatureAndTribalStaticKeywords(
+          state,
+          instance,
+          true,
+          precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined
+        )) {
           const trimmed = kw.trim();
           const key = trimmed.toLowerCase();
           if (trimmed && !removedSet.has(key) && !merged.has(key)) {

@@ -1,5 +1,5 @@
 import type { CardInstance, GameState, ManaColor, ManaCost, ManaPool } from '@/types';
-import { getActiveFaceTypeLine, getEffectiveKeywords, hasActiveLayerEffects, hasKeyword, isActiveLand } from './cardUtils';
+import { getActiveFaceTypeLine, getEffectiveKeywords, getEffectivePowerToughness, hasActiveLayerEffects, hasKeyword, isActiveLand } from './cardUtils';
 import { evaluateCardCharacteristics, evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import { isPhasedOut } from './replacements';
 import { getInternalTagValue } from './sba';
@@ -36,7 +36,11 @@ export function addManaToPool(pool: ManaPool, color: ManaColor, amount = 1): Man
  * Parse an MTG mana cost string like "{2}{W}{W}", "{X}{U}{R}", "{W/U}", "{2/B}", "{G/P}", "{C}".
  */
 export function parseManaCost(manaCost: string): ManaCost {
-  const raw = (manaCost ?? '').trim();
+  const fullRaw = (manaCost ?? '').trim();
+  // Split / Adventure / MDFC cards carry "front // back": parse ONLY the active/front face (never sum both halves!)
+  const raw = fullRaw.includes(' // ')
+    ? fullRaw.split(' // ')[0].trim() || fullRaw.split(' // ')[1].trim()
+    : fullRaw;
   const result: ManaCost = {
     raw,
     generic: 0,
@@ -440,7 +444,9 @@ export function getManaSourceInfo(
   const isCreatureCard = layerChars
     ? layerChars.isCreature
     : instance.card.typeLine.toLowerCase().includes('creature');
-  const effectiveKeywords = layerChars ? layerChars.keywords : getEffectiveKeywords(state, instance.instanceId);
+  const effectiveKeywords = layerChars
+    ? layerChars.keywords
+    : getEffectiveKeywords(state, instance.instanceId, precomputedLayerMap);
   const hasHaste = hasKeyword(effectiveKeywords, 'haste');
 
   if (isCreatureCard && instance.summoningSick && !hasHaste) {
@@ -551,6 +557,26 @@ function lineCostHasSacrifice(line: string): boolean {
   const colonIdx = line.indexOf(':');
   if (colonIdx === -1) return false;
   return line.slice(0, colonIdx).toLowerCase().includes('sacrifice');
+}
+
+/** Reject lines whose activation cost requires extra mana pips (generic, colored, hybrid `{B/R}`, Phyrexian, twobrid, or `{X}`). */
+function lineCostRequiresExtraMana(line: string): boolean {
+  const colonIdx = line.indexOf(':');
+  if (colonIdx === -1) return false;
+  const costPart = line.slice(0, colonIdx);
+  return /\{\d+\}|\{[WUBRGC]\}|\{[WUBRGC]\/[WUBRGC]\}|\{[WUBRGC]\/P\}|\{2\/[WUBRGC]\}|\{X\}/i.test(costPart);
+}
+
+/** Returns true when `{T}: Add ...` ONLY appears inside quoted granted ability text (e.g. Nexos, Cryptolith Rite). */
+function isGrantedQuotedTapManaLine(line: string): boolean {
+  if (!line.includes('"')) return false;
+  const unquoted = line.replace(/"[^"]*"/g, '');
+  return !/\{t\}[^:]*:\s*add\s+/i.test(unquoted);
+}
+
+/** Returns true when a mana ability has an unimplemented conditional activation or spend restriction. */
+function isConditionalOrRestrictedMultiManaLine(line: string): boolean {
+  return /\bactivate\s+only\s+if\b|\bactivate\s+only\s+during\b|\bspend\s+this\s+mana\s+only\b/i.test(line);
 }
 
 function getPrintedManaSourceInfo(
@@ -863,12 +889,51 @@ function getPrintedManaSourceInfo(
     };
   }
 
+  if (nameLower === 'shrine of the forsaken gods') {
+    let landCount = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (c && !isPhasedOut(c) && c.controllerId === playerId && isActiveLand(c)) {
+        landCount++;
+      }
+    }
+    return {
+      instanceId: instance.instanceId,
+      colors: ['C'],
+      amount: landCount >= 7 ? 2 : 1,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: landCount >= 7 ? 16 : 12,
+    };
+  }
+
+  if (nameLower === 'fanatic of rhonas') {
+    let hasPower4 = false;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      const pt = getEffectivePowerToughness(state, id, precomputedLayerMap);
+      if (pt && pt.power >= 4) {
+        hasPower4 = true;
+        break;
+      }
+    }
+    return {
+      instanceId: instance.instanceId,
+      colors: ['G'],
+      amount: hasPower4 ? 4 : 1,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: hasPower4 ? 29 : 34,
+    };
+  }
+
   if (nameLower === 'cabal coffers') {
     const coffersLayerMap =
       precomputedLayerMap !== undefined
         ? precomputedLayerMap
         : hasActiveLayerEffects(state)
-          ? evaluateContinuousEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
           : null;
     let swamps = 0;
     for (const id of state.zones.battlefield) {
@@ -907,17 +972,23 @@ function getPrintedManaSourceInfo(
 
   // Split oracle text by line so sacrifice clauses on a SEPARATE ability (e.g. Commander's Sphere, Hedron Archive,
   // Dreamstone Hedron, Mind Stone) NEVER disqualify the permanent's non-sacrifice "{T}: Add ..." mana ability!
+  // Also strip quoted abilities granted to OTHER permanents (e.g. Nexos: Basic lands you control have "{T}: Add {C}{C}...").
   const oracleLines = oracle.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const nonSacTapManaLines = oracleLines.filter(
-    (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && !lineCostHasSacrifice(line)
+  const ownTapManaLines = oracleLines.filter(
+    (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && !isGrantedQuotedTapManaLine(line)
   );
-  const sacOnlyTapManaLines = oracleLines.filter(
-    (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && lineCostHasSacrifice(line)
+  const nonSacTapManaLines = ownTapManaLines.filter((line) => !lineCostHasSacrifice(line));
+  const sacOnlyTapManaLines = ownTapManaLines.filter((line) => lineCostHasSacrifice(line));
+  const hasQuotedGrantedManaAbility = oracleLines.some(
+    (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && isGrantedQuotedTapManaLine(line)
   );
 
   // Per-line "{T}: Add one mana of any color [in your commander's color identity]" (fixes Commander's Sphere!)
-  const anyColorLine = nonSacTapManaLines.find((line) =>
-    /\{T\}[^:]*:\s*Add\s+one mana of any color/i.test(line)
+  const anyColorLine = nonSacTapManaLines.find(
+    (line) =>
+      /\{T\}[^:]*:\s*Add\s+one mana of any color/i.test(line) &&
+      !lineCostRequiresExtraMana(line) &&
+      !/\bactivate\s+only\s+if\b/i.test(line)
   );
   if (anyColorLine) {
     const isIdentityOnly = /commander's\s+color\s+identity/i.test(anyColorLine);
@@ -939,9 +1010,10 @@ function getPrintedManaSourceInfo(
   for (const line of nonSacTapManaLines) {
     const multiSameMatch = line.match(/\{T\}[^:]*:\s*Add\s+(\{[WUBRGC]\}(?:\{[WUBRGC]\})+)/i);
     if (!multiSameMatch) continue;
-    // Skip lines that require an extra mana cost before {T} (handled by Signets / Filter lands)
-    const costPart = line.slice(0, line.indexOf(':'));
-    if (/\{\d+\}|\{[WUBRGC]\}/i.test(costPart)) continue;
+    // Skip lines that require an extra mana cost before {T} (Signets, hybrid filter lands like Graven Cairns / Fetid Heath!)
+    if (lineCostRequiresExtraMana(line)) continue;
+    // Skip unimplemented conditional/restricted multi-mana abilities ("Activate only if...", "Spend this mana only...")
+    if (isConditionalOrRestrictedMultiManaLine(line)) continue;
     const syms = Array.from(multiSameMatch[1].matchAll(/\{([WUBRGC])\}/gi)).map(
       (m) => m[1].toUpperCase() as ManaColor
     );
@@ -978,6 +1050,8 @@ function getPrintedManaSourceInfo(
     let painDamage: number | undefined;
 
     for (const line of nonSacTapManaLines) {
+      if (lineCostRequiresExtraMana(line)) continue;
+      if (/\bactivate\s+only\s+if\b/i.test(line)) continue;
       const m = line.match(/\{T\}[^:]*:\s*Add\s+((?:\{[WUBRGC]\}(?:,\s*or\s+|\s+or\s+|,\s*)?)+)/i);
       if (!m) continue;
       const syms = Array.from(m[1].matchAll(/\{([WUBRGC])\}/gi)).map(
@@ -1045,7 +1119,9 @@ function getPrintedManaSourceInfo(
   if (
     instance.card.producedMana &&
     instance.card.producedMana.length > 0 &&
-    sacOnlyTapManaLines.length === 0
+    sacOnlyTapManaLines.length === 0 &&
+    !hasQuotedGrantedManaAbility &&
+    !nonSacTapManaLines.some((l) => lineCostRequiresExtraMana(l) || /\bactivate\s+only\s+if\b/i.test(l))
   ) {
     const unique = Array.from(new Set(instance.card.producedMana));
     return {
@@ -1114,7 +1190,9 @@ export function computeAutoTapPlan(
   playerId: string,
   cost: ManaCost,
   additionalGeneric = 0,
-  xValue = 0
+  xValue = 0,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
+  precomputedHighTideCount?: number
 ): AutoTapPlan | null {
   const player = state.players.find((p) => p.id === playerId);
   if (!player) return null;
@@ -1124,9 +1202,15 @@ export function computeAutoTapPlan(
     return { taps: [], resultingPool: workingPool };
   }
 
-  // Gather all currently available mana sources (evaluate layers & High Tide ONCE!)
-  const boardLayerMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
-  const highTideCount = getActiveHighTideCount(state);
+  // Gather all currently available mana sources (reuse precomputed battlefield layers & High Tide!)
+  const boardLayerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const highTideCount =
+    precomputedHighTideCount !== undefined ? precomputedHighTideCount : getActiveHighTideCount(state);
   const sources: ManaSourceInfo[] = [];
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];

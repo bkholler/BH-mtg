@@ -60,6 +60,7 @@ import {
   drawCardsForPlayer,
   fireTriggers,
   getRequiredTargetKind,
+  getRequiredTargetKindForCard,
   registerMechanicsEffectHooks,
   resolveTopOfStack,
   type RequiredTargetKind,
@@ -138,7 +139,7 @@ import {
 
 // Wire CR 613 Layer pipeline & dynamic static evaluators into `cardUtils`, and mechanics hooks into `effects` at module load
 registerLayerCharacteristicsResolver(evaluateCardCharacteristics);
-registerLayerBatchResolver(evaluateContinuousEffects);
+registerLayerBatchResolver((state) => evaluateContinuousEffects(state, { battlefieldOnly: true }));
 registerDynamicStaticResolvers({
   evaluatePTBonus: evaluateDynamicStaticPTBonus,
   evaluateKeywords: evaluateDynamicStaticKeywords,
@@ -331,7 +332,9 @@ function getExtraLandDropsForPlayer(state: GameState, playerId: string): number 
     }
     if (cardExtra <= 0) continue;
     if (layerMap === undefined) {
-      layerMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+      layerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
     }
     if (layerMap?.[id]?.abilitiesRemoved) continue;
     extra += cardExtra;
@@ -351,7 +354,9 @@ function hasUnlimitedHandSize(state: GameState, playerId: string): boolean {
       continue;
     }
     if (layerMap === undefined) {
-      layerMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+      layerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
     }
     if (layerMap?.[id]?.abilitiesRemoved) continue;
     return true;
@@ -398,13 +403,18 @@ function getExilePlayPermission(
     return { allowed: false, allowLand: false, freeCast: false, anyMana: false };
   }
 
-  // 1. Maralen once-per-turn free cast from exile ("cast a spell", NOT play a land!)
+  // 1. Maralen once-per-turn free cast from exile ("cast a spell exiled with Maralen THIS TURN", NOT prior turns or lands!)
   const maralenTag =
     getInternalTagValue(cardInst, 'maralen_exiled') ??
     getInternalTagValue(cardInst, 'maralen_free_cast');
   if (maralenTag) {
-    const [ctrlId, maralenId] = maralenTag.split('@');
-    if (ctrlId === player.id && maralenId) {
+    const [ctrlId, maralenId, exiledTurnStr] = maralenTag.split('@');
+    if (
+      ctrlId === player.id &&
+      maralenId &&
+      exiledTurnStr !== undefined &&
+      Number(exiledTurnStr) === state.turnNumber
+    ) {
       const maralenPerm = state.cards[maralenId];
       const activePlayer = state.players[state.activePlayerIndex];
       if (
@@ -506,7 +516,9 @@ function getTopOfLibraryPlayPermission(
     if (!TOP_OF_LIBRARY_NAMES.has(pName) && !oracle.includes('top of your library')) continue;
     if (isPhasedOut(perm)) continue;
     if (resolvedLayers === undefined) {
-      resolvedLayers = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+      resolvedLayers = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
     }
     if (resolvedLayers?.[id]?.abilitiesRemoved) continue;
 
@@ -625,7 +637,9 @@ function canPlayLandFromGraveyard(
     if (!GRAVEYARD_LAND_PLAY_NAMES.has(pName) && !oracle.toLowerCase().includes('graveyard')) continue;
     if (isPhasedOut(perm)) continue;
     if (resolvedLayers === undefined) {
-      resolvedLayers = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+      resolvedLayers = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
     }
     if (resolvedLayers?.[id]?.abilitiesRemoved) continue;
     if (
@@ -680,7 +694,9 @@ function collectGlobalFlashGrantors(
     }
     if (isPhasedOut(perm)) continue;
     if (resolvedLayers === undefined) {
-      resolvedLayers = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+      resolvedLayers = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
     }
     if (resolvedLayers?.[id]?.abilitiesRemoved) continue;
 
@@ -792,10 +808,11 @@ function getReducedTotalManaCost(cost: ReturnType<typeof parseManaCost>): number
   return total;
 }
 
-function computeEffectiveSpellCost(
+export function computeEffectiveSpellCost(
   state: GameState,
   player: PlayerState,
-  cardInst: CardInstance
+  cardInst: CardInstance,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
 ): { cost: ReturnType<typeof parseManaCost>; additionalGeneric: number } {
   const exilePerm = getExilePlayPermission(state, player, cardInst);
   if (exilePerm.allowed && exilePerm.freeCast) {
@@ -807,13 +824,17 @@ function computeEffectiveSpellCost(
       ? (player.commanderTax[cardInst.instanceId] ?? 0)
       : 0;
 
-  if (isFreeWithCommander(state, player, cardInst)) {
+  if (isFreeWithCommander(state, player, cardInst, precomputedLayerMap)) {
     return { cost: parseManaCost(''), additionalGeneric: tax };
   }
 
-  const baseCost = parseManaCost(cardInst.card.manaCost);
+  const activeFaceMana =
+    cardInst.activeFaceIndex !== undefined
+      ? cardInst.card.cardFaces?.[cardInst.activeFaceIndex]?.manaCost
+      : undefined;
+  const baseCost = parseManaCost(activeFaceMana ?? cardInst.card.manaCost);
   const reduction =
-    getExtendedSpellCostReduction(state, player, cardInst) +
+    getExtendedSpellCostReduction(state, player, cardInst, precomputedLayerMap) +
     evaluateDynamicCostReduction(state, player, cardInst, { skipExtendedHandled: true });
   let remainingTax = tax;
   if (reduction > 0) {
@@ -829,17 +850,57 @@ function computeEffectiveSpellCost(
   return { cost: baseCost, additionalGeneric: remainingTax };
 }
 
-function getLegalTargetsForKind(
+/**
+ * Determine which mode indices of a cast-time modal spell currently have legal targets (CR 601.2c / 700.2).
+ */
+export function getLegalModalModeIndices(
+  state: GameState,
+  playerId: string,
+  card: CardData,
+  modalSpec: NonNullable<ReturnType<typeof parseModalChoices>>,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+): number[] {
+  const legalIndices: number[] = [];
+  for (const mode of modalSpec.modes) {
+    const modeEffects = compileModalModeClauses(card, [mode.text]);
+    const reqKind = getRequiredTargetKind(modeEffects);
+    if (!reqKind || getLegalTargetsForKind(state, playerId, reqKind, precomputedLayerMap).length > 0) {
+      legalIndices.push(mode.index);
+    }
+  }
+  return legalIndices;
+}
+
+export function getLegalTargetsForKind(
   state: GameState,
   controllerId: string,
-  kind: RequiredTargetKind
+  kind: RequiredTargetKind,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
+  excludeStackItemId?: string
 ): TargetRef[] {
   const refs: TargetRef[] = [];
-  if (kind === 'spell' || kind === 'noncreature_spell') {
+  if (kind === 'player') {
+    for (const p of state.players) {
+      if (!p.eliminated) {
+        refs.push({ type: 'player', playerId: p.id });
+      }
+    }
+    return refs;
+  }
+
+  if (
+    kind === 'spell' ||
+    kind === 'noncreature_spell' ||
+    kind === 'instant_spell' ||
+    kind === 'sorcery_spell'
+  ) {
     for (let i = state.stack.length - 1; i >= 0; i--) {
       const item = state.stack[i];
       if (item.kind !== 'spell') continue;
+      if (excludeStackItemId && item.id === excludeStackItemId) continue;
       if (kind === 'noncreature_spell' && item.card && isCreature(item.card)) continue;
+      if (kind === 'sorcery_spell' && (!item.card || !isSorcery(item.card))) continue;
+      if (kind === 'instant_spell' && (!item.card || !isInstant(item.card))) continue;
       refs.push({ type: 'stack', stackItemId: item.id });
     }
     return refs;
@@ -870,7 +931,7 @@ function getLegalTargetsForKind(
 
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || !canTargetPermanent(state, id, controllerId)) continue;
+    if (!inst || !canTargetPermanent(state, id, controllerId, precomputedLayerMap)) continue;
     if (kind === 'creature' && !isCreature(inst.card)) continue;
     if (kind === 'artifact' && !isArtifact(inst.card)) continue;
     if (kind === 'enchantment' && !isEnchantment(inst.card)) continue;
@@ -878,7 +939,23 @@ function getLegalTargetsForKind(
       continue;
     if (kind === 'own_creature' && (!isCreature(inst.card) || inst.controllerId !== controllerId))
       continue;
+    if (kind === 'opponent_creature' && (!isCreature(inst.card) || inst.controllerId === controllerId))
+      continue;
+    if (kind === 'land' && !isLand(inst.card)) continue;
+    if (kind === 'own_land' && (!isLand(inst.card) || inst.controllerId !== controllerId)) continue;
+    if (kind === 'forest' && !inst.card.typeLine.toLowerCase().includes('forest')) continue;
+    if (kind === 'own_permanent' && inst.controllerId !== controllerId) continue;
     if (kind === 'nonland_permanent' && isLand(inst.card)) continue;
+    if (kind === 'creature_or_planeswalker' && !isCreature(inst.card) && !isPlaneswalker(inst.card))
+      continue;
+    if (
+      kind === 'creature_land_or_planeswalker' &&
+      !isCreature(inst.card) &&
+      !isLand(inst.card) &&
+      !isPlaneswalker(inst.card)
+    ) {
+      continue;
+    }
     if (kind === 'any' && !isCreature(inst.card) && !isPlaneswalker(inst.card)) continue;
     refs.push({ type: 'card', instanceId: id });
   }
@@ -902,14 +979,24 @@ function isValidExplicitTarget(
   reqKind: RequiredTargetKind | null
 ): boolean {
   if (ref.type === 'player') {
-    if (reqKind && reqKind !== 'any') return false;
+    if (reqKind && reqKind !== 'any' && reqKind !== 'player') return false;
     return state.players.some((p) => p.id === ref.playerId && !p.eliminated);
   }
   if (ref.type === 'stack') {
     const sItem = state.stack.find((s) => s.id === ref.stackItemId);
     if (!sItem || sItem.kind !== 'spell') return false;
     if (reqKind === 'noncreature_spell' && sItem.card && isCreature(sItem.card)) return false;
-    if (reqKind && reqKind !== 'spell' && reqKind !== 'noncreature_spell') return false;
+    if (reqKind === 'sorcery_spell' && (!sItem.card || !isSorcery(sItem.card))) return false;
+    if (reqKind === 'instant_spell' && (!sItem.card || !isInstant(sItem.card))) return false;
+    if (
+      reqKind &&
+      reqKind !== 'spell' &&
+      reqKind !== 'noncreature_spell' &&
+      reqKind !== 'sorcery_spell' &&
+      reqKind !== 'instant_spell'
+    ) {
+      return false;
+    }
     return true;
   }
   // ref.type === 'card'
@@ -952,6 +1039,20 @@ function isValidExplicitTarget(
       return !isLand(card.card);
     case 'own_creature':
       return isCreature(card.card) && card.controllerId === controllerId;
+    case 'opponent_creature':
+      return isCreature(card.card) && card.controllerId !== controllerId;
+    case 'land':
+      return isLand(card.card);
+    case 'own_land':
+      return isLand(card.card) && card.controllerId === controllerId;
+    case 'forest':
+      return card.card.typeLine.toLowerCase().includes('forest');
+    case 'own_permanent':
+      return card.controllerId === controllerId;
+    case 'creature_or_planeswalker':
+      return isCreature(card.card) || isPlaneswalker(card.card);
+    case 'creature_land_or_planeswalker':
+      return isCreature(card.card) || isLand(card.card) || isPlaneswalker(card.card);
     case 'permanent':
       return true;
     case 'any':
@@ -1212,7 +1313,9 @@ export function getLegalActions(
   const sorceryTiming = hasPriority && isActive && isMainPhase && stackEmpty;
 
   const boardLayerMap =
-    hasPriority && hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+    hasPriority && hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
 
   // 1. Playable lands (hand, MDFC back-face lands, impulse-playable exile, top of library, graveyard with Crucible)
   const playableLandIds: string[] = [];
@@ -1258,7 +1361,7 @@ export function getLegalActions(
   if (hasPriority) {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (c && getManaSourceInfo(state, c, playerId)) {
+      if (c && getManaSourceInfo(state, c, playerId, boardLayerMap)) {
         canTapForManaIds.push(id);
       }
     }
@@ -1296,28 +1399,42 @@ export function getLegalActions(
       if (!sorceryTiming) {
         const instantSpeed =
           isInstant(c.card) ||
-          hasFlash(c.card, getEffectiveKeywords(state, id)) ||
+          hasFlash(c.card, getEffectiveKeywords(state, id, boardLayerMap)) ||
           matchesGlobalFlashGrantors(state, playerId, c, flashGrantors);
         if (!instantSpeed) continue;
       }
 
       const compiled = compileCard(c.card);
-      const reqTarget = getRequiredTargetKind(compiled.effects);
-      if (reqTarget && getLegalTargetsForKind(state, playerId, reqTarget).length === 0) {
-        continue;
+      const modalSpec = parseModalChoices(c.card.oracleText ?? '', c.card.typeLine);
+      if (modalSpec) {
+        const legalModes = getLegalModalModeIndices(state, playerId, c.card, modalSpec, boardLayerMap);
+        const minUnique = modalSpec.allowDuplicates
+          ? modalSpec.minSelections > 0
+            ? 1
+            : 0
+          : modalSpec.minSelections;
+        if (legalModes.length < minUnique) {
+          continue;
+        }
+      } else {
+        const reqTarget = getRequiredTargetKindForCard(c.card, compiled.effects);
+        if (reqTarget && getLegalTargetsForKind(state, playerId, reqTarget, boardLayerMap).length === 0) {
+          continue;
+        }
       }
 
-      const { cost, additionalGeneric } = computeEffectiveSpellCost(state, player, c);
+      const { cost, additionalGeneric } = computeEffectiveSpellCost(state, player, c, boardLayerMap);
       const exilePerm = c.zone === 'exile' ? getExilePlayPermission(state, player, c) : null;
       const canPay =
-        computeAutoTapPlan(state, playerId, cost, additionalGeneric, 0) !== null ||
+        computeAutoTapPlan(state, playerId, cost, additionalGeneric, 0, boardLayerMap) !== null ||
         (Boolean(exilePerm?.anyMana) &&
           computeAutoTapPlan(
             state,
             playerId,
             { ...parseManaCost(''), generic: getReducedTotalManaCost(cost) },
             additionalGeneric,
-            0
+            0,
+            boardLayerMap
           ) !== null);
       if (canPay) {
         castableSpellIds.push(id);
@@ -1363,13 +1480,17 @@ export function getLegalActions(
         }
         if (eff.activationCost?.tap) {
           if (c.tapped) return false;
-          if (isCreature(c.card) && c.summoningSick && !hasKeyword(getEffectiveKeywords(state, id), 'haste')) {
+          if (
+            isCreature(c.card) &&
+            c.summoningSick &&
+            !hasKeyword(getEffectiveKeywords(state, id, boardLayerMap), 'haste')
+          ) {
             return false;
           }
         }
         if (eff.activationCost?.mana) {
           const actCost = parseManaCost(eff.activationCost.mana);
-          if (computeAutoTapPlan(state, playerId, actCost, 0, 0) === null) return false;
+          if (computeAutoTapPlan(state, playerId, actCost, 0, 0, boardLayerMap) === null) return false;
         }
         if (eff.activationCost?.life && eff.activationCost.life > 0) {
           if (player.life < eff.activationCost.life) return false;
@@ -2020,7 +2141,9 @@ function hasStepTriggerForPlayer(
 
   if (!pattern) return false;
 
-  const layerMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+  const layerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || inst.controllerId !== playerId || isPhasedOut(inst) || inst.faceDown) continue;
@@ -2197,6 +2320,7 @@ function processPassPriority(
           isFullManualMode(state) ||
           (topItem?.kind === 'spell' &&
             topItem.isCopy &&
+            !state.cards[topItem.sourceInstanceId] &&
             topItem.card &&
             isCardPermanentFace(topItem.card))
         ) {
@@ -2729,7 +2853,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
         const stackItem = next.stack.find((s) => s.id === choice.stackItemId);
         const modalSpecForChoice = stackItem?.card
-          ? parseModalChoices(stackItem.card.oracleText ?? '')
+          ? parseModalChoices(stackItem.card.oracleText ?? '', stackItem.card.typeLine)
           : null;
         if (!modalSpecForChoice?.allowDuplicates && new Set(selected).size !== selected.length) {
           return fail('Duplicate mode selections are not allowed.');
@@ -2743,20 +2867,47 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           .filter((n) => !Number.isNaN(n));
 
         let nextCompiledEffects = stackItem?.compiledEffects;
+        let modalLegalTargets: TargetRef[] = [];
+        let needsModalTarget = false;
         if (stackItem && stackItem.card && chosenIndices.length > 0) {
           const modeClauses = getSelectedModeClauses(stackItem.card.oracleText ?? '', chosenIndices);
           if (modeClauses.length > 0) {
+            // CR 601.2c: Validate EVERY chosen mode has legal targets before committing modal selection!
+            for (const clause of modeClauses) {
+              const singleModeEffects = compileModalModeClauses(stackItem.card, [clause]);
+              const reqSingle = getRequiredTargetKind(singleModeEffects);
+              if (reqSingle && stackItem.targets.length === 0) {
+                const legalForClause = getLegalTargetsForKind(
+                  next,
+                  choice.playerId,
+                  reqSingle,
+                  undefined,
+                  stackItem.id
+                );
+                if (legalForClause.length === 0) {
+                  return fail(`Selected mode for ${stackItem.cardName} has no legal targets.`);
+                }
+                if (!needsModalTarget) {
+                  modalLegalTargets = legalForClause;
+                  needsModalTarget = true;
+                }
+              }
+            }
             nextCompiledEffects = compileModalModeClauses(stackItem.card, modeClauses);
           }
         }
 
-        // CR 601.2c: Validate chosen mode has legal targets before committing modal selection
-        let modalLegalTargets: TargetRef[] = [];
-        let needsModalTarget = false;
-        if (stackItem && nextCompiledEffects && stackItem.targets.length === 0) {
+        // Fallback single-effect target check if mode clauses were not separately compiled
+        if (stackItem && nextCompiledEffects && stackItem.targets.length === 0 && !needsModalTarget) {
           const reqModeTarget = getRequiredTargetKind(nextCompiledEffects);
           if (reqModeTarget) {
-            modalLegalTargets = getLegalTargetsForKind(next, choice.playerId, reqModeTarget);
+            modalLegalTargets = getLegalTargetsForKind(
+              next,
+              choice.playerId,
+              reqModeTarget,
+              undefined,
+              stackItem.id
+            );
             if (modalLegalTargets.length === 0) {
               return fail(`Selected mode for ${stackItem.cardName} has no legal targets.`);
             }
@@ -3520,29 +3671,56 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
 
       // Check modal pre-selection & targeting validity (CR 700.2 / 601.2c)
       const compiled = compileCard(cardInst.card);
-      const modalSpec = parseModalChoices(cardInst.card.oracleText ?? '');
+      const modalSpec = parseModalChoices(cardInst.card.oracleText ?? '', cardInst.card.typeLine);
       let effectiveEffects = compiled.effects;
-      if (modalSpec && action.chosenModes && action.chosenModes.length > 0) {
-        if (
-          action.chosenModes.length < modalSpec.minSelections ||
-          action.chosenModes.length > modalSpec.maxSelections
-        ) {
-          return fail(
-            `${cardInst.card.name} requires selecting between ${modalSpec.minSelections} and ${modalSpec.maxSelections} mode(s).`
-          );
-        }
-        if (
-          action.chosenModes.some((idx) => idx < 0 || idx >= modalSpec.modes.length) ||
-          (!modalSpec.allowDuplicates && new Set(action.chosenModes).size !== action.chosenModes.length)
-        ) {
-          return fail(`Invalid or duplicate mode selection for ${cardInst.card.name}.`);
-        }
-        const modeClauses = getSelectedModeClauses(cardInst.card.oracleText ?? '', action.chosenModes);
-        if (modeClauses.length > 0) {
-          effectiveEffects = compileModalModeClauses(cardInst.card, modeClauses);
+      let legalModalModeIndices: number[] | undefined;
+      if (modalSpec) {
+        if (action.chosenModes && action.chosenModes.length > 0) {
+          if (
+            action.chosenModes.length < modalSpec.minSelections ||
+            action.chosenModes.length > modalSpec.maxSelections
+          ) {
+            return fail(
+              `${cardInst.card.name} requires selecting between ${modalSpec.minSelections} and ${modalSpec.maxSelections} mode(s).`
+            );
+          }
+          if (
+            action.chosenModes.some((idx) => idx < 0 || idx >= modalSpec.modes.length) ||
+            (!modalSpec.allowDuplicates && new Set(action.chosenModes).size !== action.chosenModes.length)
+          ) {
+            return fail(`Invalid or duplicate mode selection for ${cardInst.card.name}.`);
+          }
+          const modeClauses = getSelectedModeClauses(cardInst.card.oracleText ?? '', action.chosenModes);
+          if (modeClauses.length > 0) {
+            for (const clause of modeClauses) {
+              const singleEffs = compileModalModeClauses(cardInst.card, [clause]);
+              const reqSingle = getRequiredTargetKind(singleEffs);
+              if (reqSingle && getLegalTargetsForKind(next, player.id, reqSingle).length === 0) {
+                return fail(`Selected mode for ${cardInst.card.name} has no legal targets.`);
+              }
+            }
+            effectiveEffects = compileModalModeClauses(cardInst.card, modeClauses);
+          }
+        } else {
+          // Block casting modal spells unless at least `minSelections` modes currently have legal targets (prevents human Abrade deadlock!)
+          legalModalModeIndices = getLegalModalModeIndices(next, player.id, cardInst.card, modalSpec);
+          const minUnique = modalSpec.allowDuplicates
+            ? modalSpec.minSelections > 0
+              ? 1
+              : 0
+            : modalSpec.minSelections;
+          if (legalModalModeIndices.length < minUnique) {
+            return fail(`No legal modes with valid targets available for ${cardInst.card.name}.`);
+          }
         }
       }
-      const reqTarget = getRequiredTargetKind(effectiveEffects);
+
+      const deferTargetsToModalChoice = Boolean(
+        modalSpec && (!action.chosenModes || action.chosenModes.length === 0)
+      );
+      const reqTarget = deferTargetsToModalChoice
+        ? null
+        : getRequiredTargetKindForCard(cardInst.card, effectiveEffects);
       const targets: TargetRef[] = action.targets ? [...action.targets] : [];
 
       if (targets.length > 0) {
@@ -3558,7 +3736,12 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         if (legalTargets.length === 0) {
           return fail(`No legal targets available for ${cardInst.card.name}.`);
         }
-        if (reqTarget === 'spell' || reqTarget === 'noncreature_spell') {
+        if (
+          reqTarget === 'spell' ||
+          reqTarget === 'noncreature_spell' ||
+          reqTarget === 'sorcery_spell' ||
+          reqTarget === 'instant_spell'
+        ) {
           targets.push(legalTargets[0]);
         }
       }
@@ -3691,6 +3874,8 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           playerId: player.id,
           cardName: cardInst.card.name,
           oracleText: cardInst.card.oracleText ?? '',
+          cardTypeLine: cardInst.card.typeLine,
+          allowedModeIndices: legalModalModeIndices,
           sourceInstanceId: cardInst.instanceId,
           stackItemId: stackItem.id,
         });

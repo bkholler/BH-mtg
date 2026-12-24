@@ -10,7 +10,7 @@ import {
   isPlaneswalker,
 } from './cardUtils';
 import { fireTriggers } from './effects';
-import { evaluateCardCharacteristics } from './layers';
+import { evaluateContinuousEffects } from './layers';
 import {
   handleMonarchCombatTransfer,
   validateGoadAttackDeclarations,
@@ -189,12 +189,14 @@ export function getBlockIneligibilityReason(
   }
   if (blocker.tapped) return 'Tapped';
 
-  const boardHasLayers = hasActiveLayerEffects(state);
-  const atkChars = boardHasLayers ? evaluateCardCharacteristics(state, attackerId) : null;
-  const blkChars = boardHasLayers ? evaluateCardCharacteristics(state, blockerId) : null;
+  const layerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
+  const atkChars = layerMap?.[attackerId] ?? null;
+  const blkChars = layerMap?.[blockerId] ?? null;
 
-  const atkKws = getEffectiveKeywords(state, attackerId);
-  const blkKws = getEffectiveKeywords(state, blockerId);
+  const atkKws = getEffectiveKeywords(state, attackerId, layerMap);
+  const blkKws = getEffectiveKeywords(state, blockerId, layerMap);
   const atkColors: ManaColor[] = atkChars ? atkChars.colors : attacker.card.colors;
   const blkColors: ManaColor[] = blkChars ? blkChars.colors : blocker.card.colors;
   const blkIsArtifact = blkChars ? blkChars.isArtifact : isArtifact(blocker.card);
@@ -247,7 +249,7 @@ export function getBlockIneligibilityReason(
     const powerLteMatch = atkOracle.match(/can't be blocked by creatures with power (\d+) or less/);
     if (powerLteMatch) {
       const maxPower = parseInt(powerLteMatch[1], 10);
-      const blkPt = getEffectivePowerToughness(state, blockerId);
+      const blkPt = getEffectivePowerToughness(state, blockerId, layerMap);
       if (blkPt && blkPt.power <= maxPower) {
         return `Unblockable (power ≤ ${maxPower})`;
       }
@@ -256,7 +258,7 @@ export function getBlockIneligibilityReason(
     const powerGteMatch = atkOracle.match(/can't be blocked by creatures with power (\d+) or greater/);
     if (powerGteMatch) {
       const minPower = parseInt(powerGteMatch[1], 10);
-      const blkPt = getEffectivePowerToughness(state, blockerId);
+      const blkPt = getEffectivePowerToughness(state, blockerId, layerMap);
       if (blkPt && blkPt.power >= minPower) {
         return `Unblockable (power ≥ ${minPower})`;
       }
@@ -266,7 +268,7 @@ export function getBlockIneligibilityReason(
   for (const bfId of state.zones.battlefield) {
     const att = state.cards[bfId];
     if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
-      if (boardHasLayers && evaluateCardCharacteristics(state, bfId)?.abilitiesRemoved) {
+      if (layerMap?.[bfId]?.abilitiesRemoved) {
         continue;
       }
       const attName = att.card.name.toLowerCase();
@@ -304,8 +306,8 @@ export function getBlockIneligibilityReason(
 
   // Skulk (CR 702.118): can't be blocked by creatures with greater power
   if (hasKeyword(atkKws, 'skulk')) {
-    const atkPt = getEffectivePowerToughness(state, attackerId);
-    const blkPt = getEffectivePowerToughness(state, blockerId);
+    const atkPt = getEffectivePowerToughness(state, attackerId, layerMap);
+    const blkPt = getEffectivePowerToughness(state, blockerId, layerMap);
     if (atkPt && blkPt && blkPt.power > atkPt.power) {
       return 'Skulk';
     }
@@ -331,8 +333,8 @@ export function getBlockIneligibilityReason(
     const defenderControlsMatchingLand = state.zones.battlefield.some((bfId) => {
       const perm = state.cards[bfId];
       if (!perm || isPhasedOut(perm) || perm.controllerId !== blocker.controllerId) return false;
-      if (boardHasLayers) {
-        const chars = evaluateCardCharacteristics(state, bfId);
+      if (layerMap) {
+        const chars = layerMap[bfId];
         if (!chars || !chars.isLand) return false;
         return chars.subtypes.some((s) => s.toLowerCase() === lw.subtype);
       }
@@ -400,7 +402,7 @@ export function getBlockIneligibilityReason(
   for (const bfId of state.zones.battlefield) {
     const att = state.cards[bfId];
     if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
-      if (boardHasLayers && evaluateCardCharacteristics(state, bfId)?.abilitiesRemoved) {
+      if (layerMap?.[bfId]?.abilitiesRemoved) {
         continue;
       }
       const attOracle = getActiveOracleText(att).toLowerCase();

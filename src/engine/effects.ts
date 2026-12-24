@@ -101,7 +101,7 @@ registerDynamicStaticResolvers({
   evaluatePTBonus: evaluateDynamicStaticPTBonus,
   evaluateKeywords: evaluateDynamicStaticKeywords,
 });
-registerLayerBatchResolver(evaluateContinuousEffects);
+registerLayerBatchResolver((state) => evaluateContinuousEffects(state, { battlefieldOnly: true }));
 
 registerZoneTriggerHooks({
   onTokenCreated: (state, tokenInstanceId, controllerId, events) => {
@@ -920,6 +920,14 @@ function matchesTriggerByKind(
           if (source.controllerId !== perm.controllerId) return false;
         }
         if (/\bmodified\b/.test(rawHdrLower) && !isModifiedCreature(state, source)) return false;
+        if (
+          /\b(?:creature\s+token|token\s+creature|a\s+token|tokens?)\b/.test(rawHdrLower) &&
+          !/\bnontoken\b/.test(rawHdrLower) &&
+          !source.isToken
+        ) {
+          return false;
+        }
+        if (/\bnontoken\b/.test(rawHdrLower) && source.isToken) return false;
         if (/\bcombat\s+damage\s+to\s+an\s+opponent\b/.test(rawHdrLower) && context.targetPlayerId === perm.controllerId) {
           return false;
         }
@@ -1123,7 +1131,7 @@ function matchesTriggerByKind(
         const mode =
           kind === 'v4_opp_extra_draw'
             ? 'extra'
-            : /\bthird\s+card\b/.test(rawHdrLower)
+            : /\b(?:third|3rd)\s+card\b/.test(rawHdrLower)
             ? 'third'
             : 'second';
         return checkPerTurnDrawTrigger(state, perm, context.actorPlayerId, mode, onlyDuringTurn);
@@ -1441,6 +1449,9 @@ function matchesScriptedTrigger(
     ) {
       return isCreature(src.card) && src.controllerId === perm.controllerId;
     }
+    if (nameLower === 'curiosity crafter') {
+      return isCreature(src.card) && src.isToken && src.controllerId === perm.controllerId;
+    }
     if (nameLower === 'kutzil, malamet exemplar') {
       return src.controllerId === perm.controllerId && isModifiedCreature(state, src);
     }
@@ -1695,7 +1706,12 @@ function matchesScriptedTrigger(
       }
       if (/\bequipped\b|\benchanted\b/.test(desc)) return perm.attachedTo === src.instanceId;
       if (/\bwhenever\s+(?:one\s+or\s+more|a\s+|an\s+|another\s+)/.test(desc)) {
-        return isCreature(src.card) && src.controllerId === perm.controllerId;
+        if (!isCreature(src.card) || src.controllerId !== perm.controllerId) return false;
+        if (/\b(?:creature\s+token|token\s+creature|a\s+token|tokens?)\b/.test(desc) && !/\bnontoken\b/.test(desc) && !src.isToken) {
+          return false;
+        }
+        if (/\bnontoken\b/.test(desc) && src.isToken) return false;
+        return true;
       }
       return isSelf;
     }
@@ -1784,16 +1800,20 @@ function matchesScriptedTrigger(
       // Fail closed: non-draw descriptions (e.g. Waste Not discard trigger) MUST NEVER match draw_card!
       if (!/\bdraws?\b/.test(desc)) return false;
       const isOwnDraw = context.actorPlayerId === perm.controllerId;
-      if (/\bwhenever\s+an\s+opponent\s+draws\b/.test(desc)) {
+      // Match BOTH direct "whenever an opponent draws" AND multi-clause "whenever an opponent ..., draws ..." (fixes Trouble in Pairs!)
+      if (
+        /\bwhenever\s+(?:an\s+opponent|opponents?)\b/.test(desc) &&
+        !/\bwhenever\s+(?:a|each)\s+player\b/.test(desc)
+      ) {
         if (isOwnDraw) return false;
-      } else if (!/\bwhenever\s+a\s+player\s+draws\b/.test(desc)) {
+      } else if (!/\bwhenever\s+(?:a|each)\s+player\s+draws\b/.test(desc)) {
         if (!isOwnDraw) return false;
       }
       const onlyDuringTurn = /\bduring\s+(?:their|your|each)\s+turn\b/.test(desc);
-      if (/\bthird\s+card\b/.test(desc)) {
+      if (/\b(?:third|3rd)\s+card\b/.test(desc)) {
         return checkPerTurnDrawTrigger(state, perm, context.actorPlayerId, 'third', onlyDuringTurn);
       }
-      if (/\bsecond\s+card\b/.test(desc)) {
+      if (/\b(?:second|2nd)\s+card\b/.test(desc)) {
         return checkPerTurnDrawTrigger(state, perm, context.actorPlayerId, 'second', onlyDuringTurn);
       }
       if (/\bextra\s+card\b|\bexcept\s+the\s+first\b/.test(desc)) {
@@ -2153,10 +2173,10 @@ export function fireTriggers(
     condition === 'dies' && Boolean(context.extraObservers && context.extraObservers.length > 0);
 
   if (bfCandidates.length > 0 || hasExtraObservers) {
-    // Evaluate Layer 6 abilitiesRemoved AT MOST ONCE per fireTriggers call (O(N), never O(N^2)!)
+    // Evaluate Layer 6 abilitiesRemoved AT MOST ONCE per fireTriggers call (battlefield-only for speed)
     const layerMap =
       bfCandidates.length > 0 && hasActiveLayerEffects(state)
-        ? evaluateContinuousEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
 
     const playerCount = state.players.length;
@@ -3674,7 +3694,9 @@ function executeAction(
       const destroyBatchSimultaneously = (predicate: (c: CardInstance) => boolean) => {
         // Snapshot all pre-wipe observers BEFORE moving anything to graveyard (CR 603.10a),
         // filtering out phased-out, face-down, and Layer 6 abilitiesRemoved permanents!
-        const layerMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+        const layerMap = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
         const preWipeObservers: Array<{ instanceId: string; controllerId: string }> = [];
         for (const id of state.zones.battlefield) {
           const c = state.cards[id];
@@ -4274,11 +4296,7 @@ function hasAnyLegalTargetOnResolution(
   effects: CompiledCardEffect[]
 ): boolean {
   if (stackItem.targets.length === 0) return true;
-  const reqKind = getRequiredTargetKind(
-    effects,
-    stackItem.kind === 'triggered_ability',
-    stackItem.kind === 'activated_ability'
-  );
+  const reqKind = itemCardForTargetKind(stackItem, effects);
   // Non-targeting spells/abilities (e.g. untargeted triggered abilities) NEVER fizzle under CR 608.2b!
   if (reqKind === null && stackItem.kind === 'triggered_ability') {
     const explicitlyTargets = effects.some((e) => /\btarget\b/i.test(e.description ?? ''));
@@ -4291,6 +4309,8 @@ function hasAnyLegalTargetOnResolution(
       const sItem = state.stack.find((s) => s.id === ref.stackItemId);
       if (sItem) {
         if (reqKind === 'noncreature_spell' && sItem.card && isCreature(sItem.card)) continue;
+        if (reqKind === 'sorcery_spell' && (!sItem.card || !isSorcery(sItem.card))) continue;
+        if (reqKind === 'instant_spell' && (!sItem.card || !isInstant(sItem.card))) continue;
         return true;
       }
     } else if (ref.type === 'card') {
@@ -4311,15 +4331,38 @@ function hasAnyLegalTargetOnResolution(
       if (!canTargetPermanent(state, ref.instanceId, stackItem.controllerId)) continue;
       if (reqKind === 'creature' && !isCreature(card.card)) continue;
       if (reqKind === 'own_creature' && (!isCreature(card.card) || card.controllerId !== stackItem.controllerId)) continue;
+      if (reqKind === 'opponent_creature' && (!isCreature(card.card) || card.controllerId === stackItem.controllerId)) continue;
       if (reqKind === 'artifact' && !isArtifact(card.card)) continue;
       if (reqKind === 'enchantment' && !isEnchantment(card.card)) continue;
       if (reqKind === 'artifact_or_enchantment' && !isArtifact(card.card) && !isEnchantment(card.card)) continue;
+      if (reqKind === 'land' && !isLand(card.card)) continue;
+      if (reqKind === 'own_land' && (!isLand(card.card) || card.controllerId !== stackItem.controllerId)) continue;
+      if (reqKind === 'forest' && !card.card.typeLine.toLowerCase().includes('forest')) continue;
+      if (reqKind === 'own_permanent' && card.controllerId !== stackItem.controllerId) continue;
       if (reqKind === 'nonland_permanent' && isLand(card.card)) continue;
+      if (reqKind === 'creature_or_planeswalker' && !isCreature(card.card) && !isPlaneswalker(card.card)) continue;
+      if (
+        reqKind === 'creature_land_or_planeswalker' &&
+        !isCreature(card.card) &&
+        !isLand(card.card) &&
+        !isPlaneswalker(card.card)
+      ) {
+        continue;
+      }
       if (reqKind === 'any' && !isCreature(card.card) && !isPlaneswalker(card.card)) continue;
       return true;
     }
   }
   return false;
+}
+
+function itemCardForTargetKind(stackItem: StackItem, effects: CompiledCardEffect[]): RequiredTargetKind | null {
+  const includeTriggered = stackItem.kind === 'triggered_ability';
+  const includeActivated = stackItem.kind === 'activated_ability';
+  if (stackItem.card && stackItem.kind === 'spell') {
+    return getRequiredTargetKindForCard(stackItem.card, effects, includeTriggered, includeActivated);
+  }
+  return getRequiredTargetKind(effects, includeTriggered, includeActivated);
 }
 
 /**
@@ -4348,7 +4391,37 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
           auraNameLower === 'dance of the dead' ||
           auraNameLower === 'necromancy' ||
           /enchant\s+creature\s+card\s+in\s+a\s+graveyard/i.test(cardInst.card.oracleText ?? ''));
-      if (isAura(cardInst.card) && !isGraveyardReanimationAura) {
+      const isPlayerAura =
+        isAura(cardInst.card) &&
+        !isGraveyardReanimationAura &&
+        (/enchant\s+(?:target\s+)?(?:player|opponent)\b/i.test(cardInst.card.oracleText ?? '') ||
+          (cardInst.card.typeLine.toLowerCase().includes('curse') &&
+            !/enchant\s+(?:a\s+)?(?:creature|land|artifact|enchantment|permanent|planeswalker)/i.test(
+              cardInst.card.oracleText ?? ''
+            )));
+      if (isPlayerAura) {
+        const playerRef = item.targets.find((ref): ref is { type: 'player'; playerId: string } => {
+          if (ref.type !== 'player') return false;
+          return state.players.some((p) => p.id === ref.playerId && !p.eliminated);
+        });
+        if (!playerRef) {
+          moveCardToZone(state, cardInst.instanceId, 'graveyard', { events });
+          const msg = `${cardInst.card.name} fizzles (no legal target player) and is put into its owner's graveyard.`;
+          events.push(msg);
+          appendLog(state, 'cast', msg, {
+            actorPlayerId: item.controllerId,
+            cardName: cardInst.card.name,
+            instanceId: cardInst.instanceId,
+          });
+          runStateBasedActions(state, events, (deadId, deadCtrl) =>
+            fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+          );
+          return { events };
+        }
+        cardInst.attachedTo = playerRef.playerId;
+      } else if (isAura(cardInst.card) && !isGraveyardReanimationAura) {
+        // Set controller BEFORE host check so "Enchant creature you control" checks against caster!
+        cardInst.controllerId = item.controllerId;
         auraTarget = getTargetPermanentFromRefs(state, item.targets, item.controllerId, (host) =>
           isLegalAuraHost(cardInst, host)
         );
@@ -4428,6 +4501,51 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
         tapped: entersTapped,
         events,
         onEnteredBattlefield: (enteredId) => {
+          // CR 707.5: As-it-enters clone replacement for Glasspool Mimic / Mirror Image (non-destructive,
+          // zone-resettable via internal counter/tags — NEVER mutates CardData; runs BEFORE SBA so 0/0 clones survive!)
+          const enteredNameLow = cardInst.card.name.trim().toLowerCase();
+          if (
+            enteredNameLow === 'glasspool mimic' ||
+            enteredNameLow === 'glasspool mimic // glasspool shore' ||
+            enteredNameLow === 'mirror image'
+          ) {
+            let bestHost: CardInstance | null = null;
+            let bestScore = -1;
+            for (const bid of state.zones.battlefield) {
+              if (bid === enteredId) continue;
+              const cand = state.cards[bid];
+              if (!cand || isPhasedOut(cand) || cand.controllerId !== item.controllerId || !isCreature(cand.card)) {
+                continue;
+              }
+              const pt = getEffectivePowerToughness(state, bid);
+              const score = (pt?.power ?? 0) * 2 + (pt?.toughness ?? 0);
+              if (score > bestScore) {
+                bestScore = score;
+                bestHost = cand;
+              }
+            }
+            if (bestHost) {
+              const hostFace =
+                bestHost.activeFaceIndex !== undefined && bestHost.card.cardFaces?.[bestHost.activeFaceIndex]
+                  ? bestHost.card.cardFaces[bestHost.activeFaceIndex]
+                  : bestHost.card;
+              const hostPt = getEffectivePowerToughness(state, bestHost.instanceId);
+              const copiedPow = parseInt(hostFace.power ?? '', 10);
+              const copiedTgh = parseInt(hostFace.toughness ?? '', 10);
+              const finalPow = Number.isNaN(copiedPow) ? (hostPt?.basePower ?? hostPt?.power ?? 0) : copiedPow;
+              const finalTgh = Number.isNaN(copiedTgh) ? (hostPt?.baseToughness ?? hostPt?.toughness ?? 0) : copiedTgh;
+              const copiedKws = Array.from(new Set([...(bestHost.card.keywords ?? [])]));
+              cardInst.counters['__sakashima_clone_active'] = 1;
+              setInternalTag(cardInst, 'sakashima_copy_pow', String(finalPow));
+              setInternalTag(cardInst, 'sakashima_copy_tgh', String(finalTgh));
+              if (copiedKws.length > 0) {
+                setInternalTag(cardInst, 'sakashima_copy_kws', copiedKws.join('|'));
+              }
+              setInternalTag(cardInst, 'sakashima_copy_name', hostFace.name);
+              events.push(`${cardInst.card.name} enters as a copy of ${hostFace.name} (${finalPow}/${finalTgh}).`);
+            }
+          }
+
           // CR 714.3a: Sagas enter with a lore counter and trigger Chapter I immediately
           if (cardInst.card.typeLine.toLowerCase().includes('saga')) {
             const rep = applyCounterReplacements(state, enteredId, 'lore', 1, 'etb');
@@ -4556,8 +4674,12 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
       }
     }
   } else {
-    // Activated or Triggered ability
-    const effects = item.compiledEffects ?? [];
+    // Activated / Triggered ability, OR copied non-permanent spell (`item.kind === 'spell' && item.isCopy && !cardInst`)
+    const effects =
+      item.compiledEffects ??
+      (item.kind === 'spell' && item.card
+        ? compileCard(item.card).effects.filter((e) => e.timing === 'spell_resolution')
+        : []);
     if (hasAnyLegalTargetOnResolution(state, item, effects)) {
       const allActions: CompiledEffectAction[] = effects.flatMap((e) => e.actions);
       for (let i = 0; i < allActions.length; i++) {
@@ -4574,20 +4696,24 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
         const assist = executeAction(state, act, item, events);
         if (assist) manualAssistNeeded = assist;
       }
-      const msg = `${item.cardName}'s ability resolves.`;
+      const isSpellCopy = item.kind === 'spell' && Boolean(item.isCopy);
+      const msg = isSpellCopy ? `${item.cardName} (copy) resolves.` : `${item.cardName}'s ability resolves.`;
       events.push(msg);
-      appendLog(state, 'ability', msg, {
+      appendLog(state, isSpellCopy ? 'cast' : 'ability', msg, {
         actorPlayerId: item.controllerId,
         cardName: item.cardName,
-        instanceId: item.sourceInstanceId,
+        instanceId: item.sourceInstanceId || undefined,
       });
     } else {
-      const msg = `${item.cardName}'s ability fizzles (all targets illegal).`;
+      const isSpellCopy = item.kind === 'spell' && Boolean(item.isCopy);
+      const msg = isSpellCopy
+        ? `${item.cardName} (copy) fizzles (all targets illegal).`
+        : `${item.cardName}'s ability fizzles (all targets illegal).`;
       events.push(msg);
-      appendLog(state, 'ability', msg, {
+      appendLog(state, isSpellCopy ? 'cast' : 'ability', msg, {
         actorPlayerId: item.controllerId,
         cardName: item.cardName,
-        instanceId: item.sourceInstanceId,
+        instanceId: item.sourceInstanceId || undefined,
       });
     }
   }
@@ -4608,11 +4734,125 @@ export type RequiredTargetKind =
   | 'nonland_permanent'
   | 'spell'
   | 'noncreature_spell'
+  | 'instant_spell'
+  | 'sorcery_spell'
   | 'graveyard_card'
   | 'own_graveyard_creature'
   | 'any_graveyard_creature'
   | 'any'
-  | 'own_creature';
+  | 'own_creature'
+  | 'opponent_creature'
+  | 'land'
+  | 'own_land'
+  | 'forest'
+  | 'own_permanent'
+  | 'player'
+  | 'creature_or_planeswalker'
+  | 'creature_land_or_planeswalker';
+
+/**
+ * Determine the cast-time target requirement for an Aura or Curse card from its `"Enchant <object/player>"`
+ * clause (CR 303.4a). Returns `null` for non-Aura cards.
+ */
+export function getAuraRequiredTargetKind(card: CardData): RequiredTargetKind | null {
+  if (!isAura(card)) return null;
+  const nameLower = card.name.trim().toLowerCase();
+  const oracle = card.oracleText ?? '';
+
+  if (
+    nameLower === 'animate dead' ||
+    nameLower === 'dance of the dead' ||
+    nameLower === 'necromancy' ||
+    /enchant\s+creature\s+card\s+in\s+(?:a|any)\s+graveyard/i.test(oracle)
+  ) {
+    return 'any_graveyard_creature';
+  }
+  if (/enchant\s+creature\s+card\s+in\s+your\s+graveyard/i.test(oracle)) {
+    return 'own_graveyard_creature';
+  }
+
+  const enchantMatch = oracle.match(/^Enchant\s+([^\n.(]+)/im);
+  if (enchantMatch) {
+    const desc = enchantMatch[1].trim().toLowerCase();
+    if (/\b(?:player|opponent)\b/.test(desc)) return 'player';
+    if (/\bnonland\s+permanent\b/.test(desc)) return 'nonland_permanent';
+    if (/\bcreature\b/.test(desc) && /\bland\b/.test(desc) && /\bplaneswalker\b/.test(desc)) {
+      return 'creature_land_or_planeswalker';
+    }
+    if (/\bcreature\b/.test(desc) && /\bplaneswalker\b/.test(desc)) {
+      return 'creature_or_planeswalker';
+    }
+    if (/\bartifact\b/.test(desc) && /\benchantment\b/.test(desc)) {
+      return 'artifact_or_enchantment';
+    }
+    if (/\bcreature\b/.test(desc)) {
+      if (/\byou\s+control\b/.test(desc)) return 'own_creature';
+      if (/\ban\s+opponent\s+controls\b|\byou\s+don't\s+control\b/.test(desc)) return 'opponent_creature';
+      return 'creature';
+    }
+    if (/\bforest\b/.test(desc)) return 'forest';
+    if (/\bland\b|\bisland\b|\bplains\b|\bswamp\b|\bmountain\b/.test(desc)) {
+      return /\byou\s+control\b/.test(desc) ? 'own_land' : 'land';
+    }
+    if (/\bartifact\b/.test(desc)) return 'artifact';
+    if (/\benchantment\b/.test(desc)) return 'enchantment';
+    if (/\bpermanent\b/.test(desc)) {
+      return /\byou\s+control\b/.test(desc) ? 'own_permanent' : 'permanent';
+    }
+  }
+
+  // Fallback for Aura/Curse cards whose oracle text omits an explicit "Enchant ..." header
+  if (card.typeLine.toLowerCase().includes('curse') || /\benchanted\s+player\b/i.test(oracle)) {
+    return 'player';
+  }
+  if (/\benchanted\s+land\b/i.test(oracle)) return 'land';
+  if (/\benchanted\s+artifact\b/i.test(oracle)) return 'artifact';
+  if (/\benchanted\s+permanent\b/i.test(oracle)) return 'permanent';
+  return 'creature';
+}
+
+/**
+ * Card-aware cast-time target requirement resolver: checks Aura/Curse `Enchant ...` rules (CR 303.4a),
+ * stack-targeting spells like Reprieve & Wash Away, and compiled effects.
+ */
+export function getRequiredTargetKindForCard(
+  card: CardData,
+  effects: CompiledCardEffect[],
+  includeTriggered = false,
+  includeActivated = false
+): RequiredTargetKind | null {
+  if (!includeTriggered && !includeActivated && isAura(card)) {
+    return getAuraRequiredTargetKind(card);
+  }
+  const fromEffects = getRequiredTargetKind(effects, includeTriggered, includeActivated);
+  if (fromEffects) return fromEffects;
+
+  // Fallback for Instant/Sorcery stack-targeting spells whose oracle uses Cleave brackets or special clauses
+  // (e.g. Wash Away: "Counter target spell [that wasn't cast from its owner's hand].", Reprieve: "Return target spell...")
+  if (!includeTriggered && !includeActivated && (isInstant(card) || isSorcery(card))) {
+    const nameLower = card.name.trim().toLowerCase();
+    const oracle = card.oracleText ?? '';
+    if (nameLower === 'wash away' || nameLower === 'reprieve') {
+      return 'spell';
+    }
+    if (
+      /^(?:cleave\s+\{[^}]+\}(?:\{[^}]+\})*\s*\n)?(?:counter|return|exile)\s+target\s+noncreature\s+spell\b/im.test(
+        oracle
+      )
+    ) {
+      return 'noncreature_spell';
+    }
+    if (
+      /^(?:cleave\s+\{[^}]+\}(?:\{[^}]+\})*\s*\n)?(?:counter|return|exile)\s+target\s+(?:instant\s+or\s+sorcery\s+)?spell\b/im.test(
+        oracle
+      ) &&
+      !/target\s+spell\s+or\s+(?:nonland\s+)?permanent/i.test(oracle)
+    ) {
+      return 'spell';
+    }
+  }
+  return null;
+}
 
 /** Check whether a compiled spell/ability requires a target before casting/activating. */
 export function getRequiredTargetKind(

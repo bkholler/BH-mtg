@@ -1,9 +1,11 @@
-import type { CardInstance, GameAction, GameState, TargetRef } from '@/types';
+import type { CardData, CardInstance, CompiledCardEffect, GameAction, GameState, PlayerState, TargetRef } from '@/types';
 import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
+  hasActiveLayerEffects,
   hasKeyword,
   isArtifact,
+  isAura,
   isCreature,
   isEquipment,
   isInstant,
@@ -16,17 +18,30 @@ import {
   getEligibleBlockers,
   hasDefenderDeclaredBlockers,
 } from './combat';
-import { compileCard } from './compiler';
-import { getRequiredTargetKind } from './effects';
-import { getGoadConstraints } from './mechanics';
-import { applyAction, getLegalActions } from './reducer';
+import { compileCard, compileModalModeClauses } from './compiler';
+import { getRequiredTargetKind, getRequiredTargetKindForCard } from './effects';
+import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
+import { computeAutoTapPlan, getManaSourceInfo, getTotalMana, parseManaCost } from './mana';
+import { getGoadConstraints, getSelectedModeClauses, parseModalChoices } from './mechanics';
+import {
+  applyAction,
+  computeEffectiveSpellCost,
+  getLegalActions,
+  getLegalModalModeIndices,
+  getLegalTargetsForKind,
+} from './reducer';
+import { applyLifeChangeReplacements } from './replacements';
 import { canTargetPermanent } from './sba';
 
-function scoreCreatureThreat(state: GameState, instanceId: string): number {
+function scoreCreatureThreat(
+  state: GameState,
+  instanceId: string,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): number {
   const inst = state.cards[instanceId];
   if (!inst) return 0;
-  const pt = getEffectivePowerToughness(state, instanceId);
-  const kws = getEffectiveKeywords(state, instanceId);
+  const pt = getEffectivePowerToughness(state, instanceId, boardLayerMap);
+  const kws = getEffectiveKeywords(state, instanceId, boardLayerMap);
   let score = (pt?.power ?? 0) * 2 + (pt?.toughness ?? 0);
   if (inst.isCommander) score += 5;
   if (hasKeyword(kws, 'flying')) score += 2;
@@ -35,6 +50,56 @@ function scoreCreatureThreat(state: GameState, instanceId: string): number {
   if (hasKeyword(kws, 'lifelink')) score += 1.5;
   if (hasKeyword(kws, 'double strike')) score += 3;
   return score;
+}
+
+function isHostileAuraCard(card: CardData): boolean {
+  const nameLower = card.name.trim().toLowerCase();
+  const oracle = (card.oracleText ?? '').toLowerCase();
+  if (
+    nameLower === 'control magic' ||
+    nameLower === 'darksteel mutation' ||
+    nameLower === 'unable to scream' ||
+    nameLower === 'imprisoned in the moon' ||
+    nameLower === 'song of the dryads' ||
+    nameLower === "kenrith's transformation" ||
+    nameLower === 'lignify' ||
+    nameLower === 'pacifism' ||
+    nameLower === 'witness protection' ||
+    nameLower === 'frogify' ||
+    nameLower === 'overwhelming splendor'
+  ) {
+    return true;
+  }
+  return (
+    card.typeLine.toLowerCase().includes('curse') ||
+    /you control enchanted|loses all abilities|can't attack|can't block|doesn't untap|gets -\d+\/-\d+/i.test(
+      oracle
+    )
+  );
+}
+
+function isPositiveTargetSpell(card: CardData, compiledEffects: CompiledCardEffect[]): boolean {
+  if (isAura(card)) {
+    return !isHostileAuraCard(card);
+  }
+  const oracle = (card.oracleText ?? '').toLowerCase();
+  if (/\b(?:destroy|exile|deals?\s+(?:\d+|x)\s+damage|-\d+\/-\d+|fight|bite|goad|tap target)\b/.test(oracle)) {
+    return false;
+  }
+  return compiledEffects.some((e) =>
+    e.actions.some(
+      (a) =>
+        a.type === 'pump_until_eot' ||
+        (a.type === 'add_counters' && a.counterType === '+1/+1') ||
+        (a.type === 'scripted_handler' &&
+          (a.scriptId === 'snakeskin_veil' ||
+            a.scriptId === 'mother_of_runes' ||
+            a.scriptId === 'cant_be_blocked_eot' ||
+            a.scriptId.startsWith('pump_eot:') ||
+            a.scriptId.startsWith('grant_keywords_eot:') ||
+            a.scriptId.startsWith('v4:grant_eot:')))
+    )
+  );
 }
 
 function isRampCard(card: CardInstance): boolean {
@@ -93,66 +158,221 @@ function isRemovalSpell(card: CardInstance): boolean {
 
 function isCounterspell(card: CardInstance): boolean {
   const compiled = compileCard(card.card);
-  return compiled.effects.some((e) => e.actions.some((a) => a.type === 'counter_spell'));
+  const reqKind = getRequiredTargetKindForCard(card.card, compiled.effects);
+  return (
+    reqKind === 'spell' ||
+    reqKind === 'noncreature_spell' ||
+    reqKind === 'instant_spell' ||
+    reqKind === 'sorcery_spell' ||
+    compiled.effects.some((e) => e.actions.some((a) => a.type === 'counter_spell'))
+  );
 }
 
 function chooseTargetForBotSpell(
   state: GameState,
   botId: string,
-  card: CardInstance
+  card: CardInstance,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): TargetRef[] | null {
+  // Cast-time modal spells (Abrade, Warping Wail, Over the Edge, Collective Resistance) defer mode & target
+  // selection to `RESOLVE_CHOICE` (`modal` -> `targeting`); verify at least one sensible legal mode exists!
+  const modalSpec = parseModalChoices(card.card.oracleText ?? '', card.card.typeLine);
+  if (modalSpec) {
+    const legalModeIndices = getLegalModalModeIndices(state, botId, card.card, modalSpec, boardLayerMap);
+    const minUnique = modalSpec.allowDuplicates
+      ? modalSpec.minSelections > 0
+        ? 1
+        : 0
+      : modalSpec.minSelections;
+    if (legalModeIndices.length < minUnique) return null;
+    // Avoid casting a pure removal modal spell (like Abrade) when ONLY the bot's own permanents are legal targets
+    const hasSensibleMode = legalModeIndices.some((idx) => {
+      const mode = modalSpec.modes[idx];
+      if (!mode) return false;
+      const modeEffects = compileModalModeClauses(card.card, [mode.text]);
+      const req = getRequiredTargetKind(modeEffects);
+      if (!req) return true;
+      if (req === 'own_creature' || req === 'own_permanent' || req === 'own_land') return true;
+      const tlist = getLegalTargetsForKind(state, botId, req, boardLayerMap);
+      return tlist.some((ref) =>
+        ref.type === 'card'
+          ? state.cards[ref.instanceId]?.controllerId !== botId
+          : ref.type === 'player'
+            ? ref.playerId !== botId
+            : state.stack.find((s) => s.id === ref.stackItemId)?.controllerId !== botId
+      );
+    });
+    return hasSensibleMode ? [] : null;
+  }
+
   const compiled = compileCard(card.card);
-  const reqKind = getRequiredTargetKind(compiled.effects);
+  const reqKind = getRequiredTargetKindForCard(card.card, compiled.effects);
   if (!reqKind) return [];
 
-  if (reqKind === 'spell' || reqKind === 'noncreature_spell') {
-    for (let i = state.stack.length - 1; i >= 0; i--) {
-      const item = state.stack[i];
-      if (item.kind !== 'spell' || item.controllerId === botId) continue;
-      if (reqKind === 'noncreature_spell' && item.card && isCreature(item.card)) continue;
-      // Only spend counterspells on meaningful opponent spells (CMC >= 3 or removal/board wipe)
+  // Single source of truth: draw STRICTLY from `getLegalTargetsForKind` so bot NEVER submits illegal targets!
+  const legalTargets = getLegalTargetsForKind(state, botId, reqKind, boardLayerMap);
+  if (legalTargets.length === 0) return null;
+
+  if (
+    reqKind === 'spell' ||
+    reqKind === 'noncreature_spell' ||
+    reqKind === 'instant_spell' ||
+    reqKind === 'sorcery_spell'
+  ) {
+    for (const ref of legalTargets) {
+      if (ref.type !== 'stack') continue;
+      const item = state.stack.find((s) => s.id === ref.stackItemId);
+      if (!item || item.controllerId === botId) continue;
       if ((item.card?.cmc ?? 0) >= 3 || (item.card && (isSorcery(item.card) || isInstant(item.card)))) {
-        return [{ type: 'stack', stackItemId: item.id }];
+        return [ref];
       }
     }
     return null;
   }
 
-  if (reqKind === 'own_creature') {
-    const ownCreatures = state.zones.battlefield
-      .filter((id) => {
-        const c = state.cards[id];
-        return c && c.controllerId === botId && isCreature(c.card) && canTargetPermanent(state, id, botId);
-      })
-      .sort((a, b) => scoreCreatureThreat(state, b) - scoreCreatureThreat(state, a));
-    return ownCreatures.length > 0 ? [{ type: 'card', instanceId: ownCreatures[0] }] : null;
+  if (reqKind === 'player') {
+    const oppRefs = legalTargets
+      .filter((r): r is { type: 'player'; playerId: string } => r.type === 'player' && r.playerId !== botId)
+      .sort((a, b) => {
+        const pa = state.players.find((p) => p.id === a.playerId);
+        const pb = state.players.find((p) => p.id === b.playerId);
+        return (pb?.life ?? 0) - (pa?.life ?? 0);
+      });
+    return oppRefs.length > 0 ? [oppRefs[0]] : null;
   }
 
-  // Hostile permanent targeting: pick highest-threat opposing target
-  const oppTargets = state.zones.battlefield
-    .filter((id) => {
-      const c = state.cards[id];
-      if (!c || c.controllerId === botId || !canTargetPermanent(state, id, botId)) return false;
-      if (reqKind === 'creature') return isCreature(c.card);
-      if (reqKind === 'nonland_permanent') return !isLand(c.card);
-      if (reqKind === 'any') return isCreature(c.card);
-      return !isLand(c.card);
-    })
-    .sort((a, b) => scoreCreatureThreat(state, b) - scoreCreatureThreat(state, a));
+  if (
+    reqKind === 'own_graveyard_creature' ||
+    reqKind === 'any_graveyard_creature' ||
+    reqKind === 'graveyard_card'
+  ) {
+    const isGyHate = /\bexile\b/i.test(card.card.oracleText ?? '');
+    const cardRefs = legalTargets.filter((r): r is { type: 'card'; instanceId: string } => r.type === 'card');
+    const pool = isGyHate
+      ? cardRefs.filter((r) => state.cards[r.instanceId]?.ownerId !== botId)
+      : cardRefs;
+    const sorted = [...pool].sort((a, b) => {
+      const ca = state.cards[a.instanceId];
+      const cb = state.cards[b.instanceId];
+      return (cb?.card.cmc ?? 0) - (ca?.card.cmc ?? 0);
+    });
+    return sorted.length > 0 ? [sorted[0]] : null;
+  }
 
-  if (oppTargets.length > 0) {
-    return [{ type: 'card', instanceId: oppTargets[0] }];
+  const cardRefs = legalTargets.filter((r): r is { type: 'card'; instanceId: string } => r.type === 'card');
+  const scorePerm = (id: string) => {
+    const c = state.cards[id];
+    if (!c) return 0;
+    if (isCreature(c.card)) return scoreCreatureThreat(state, id, boardLayerMap) + 10;
+    return (c.card.cmc ?? 0) * 2 + (isLand(c.card) ? 1 : 5);
+  };
+
+  // Positive buffs / own-target spells / beneficial Auras (e.g. Rancor, Combat Research, Utopia Sprawl, Snakeskin Veil, Tyvar's Stand)
+  if (
+    reqKind === 'own_creature' ||
+    reqKind === 'own_land' ||
+    reqKind === 'own_permanent' ||
+    reqKind === 'forest' ||
+    isPositiveTargetSpell(card.card, compiled.effects)
+  ) {
+    const ownRefs = cardRefs
+      .filter((r) => state.cards[r.instanceId]?.controllerId === botId)
+      .sort((a, b) => scorePerm(b.instanceId) - scorePerm(a.instanceId));
+    return ownRefs.length > 0 ? [ownRefs[0]] : null;
+  }
+
+  // Hostile removal / debuff Auras / Control Magic: target highest-threat OPPONENT permanent
+  const oppRefs = cardRefs
+    .filter((r) => state.cards[r.instanceId]?.controllerId !== botId)
+    .sort((a, b) => scorePerm(b.instanceId) - scorePerm(a.instanceId));
+  if (oppRefs.length > 0) {
+    return [oppRefs[0]];
   }
 
   // Fallback for `any` damage spell: target opponent with lowest life
   if (reqKind === 'any') {
-    const opp = state.players
-      .filter((p) => p.id !== botId && !p.eliminated)
-      .sort((a, b) => a.life - b.life)[0];
-    if (opp) return [{ type: 'player', playerId: opp.id }];
+    const oppPlayerRefs = legalTargets
+      .filter((r): r is { type: 'player'; playerId: string } => r.type === 'player' && r.playerId !== botId)
+      .sort((a, b) => {
+        const pa = state.players.find((p) => p.id === a.playerId);
+        const pb = state.players.find((p) => p.id === b.playerId);
+        return (pa?.life ?? 999) - (pb?.life ?? 999);
+      });
+    if (oppPlayerRefs.length > 0) return [oppPlayerRefs[0]];
   }
 
   return null;
+}
+
+function canBotPayActivatedEffect(
+  state: GameState,
+  bot: PlayerState,
+  perm: CardInstance,
+  eff: CompiledCardEffect,
+  boardLayerMap: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  if (eff.timing !== 'activated') return false;
+  if (eff.id.startsWith('ext_act:')) {
+    const parts = eff.id.split(':');
+    if (parts.length >= 3 && parts[1].length > 0) return false;
+  }
+  if (eff.activationCost?.tap) {
+    if (perm.tapped) return false;
+    if (
+      isCreature(perm.card) &&
+      perm.summoningSick &&
+      !hasKeyword(getEffectiveKeywords(state, perm.instanceId, boardLayerMap), 'haste')
+    ) {
+      return false;
+    }
+  }
+  if (eff.activationCost?.mana) {
+    const actCost = parseManaCost(eff.activationCost.mana);
+    if (computeAutoTapPlan(state, bot.id, actCost, 0, 0, boardLayerMap) === null) return false;
+  }
+  if (eff.activationCost?.life && eff.activationCost.life > 0) {
+    if (bot.life < eff.activationCost.life) return false;
+    if (applyLifeChangeReplacements(state, bot.id, -eff.activationCost.life).blocked) return false;
+  }
+  if (
+    eff.activationCost?.discard &&
+    (state.zones.hands[bot.id]?.length ?? 0) < eff.activationCost.discard
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function computeMaxAffordableX(
+  state: GameState,
+  bot: PlayerState,
+  inst: CardInstance,
+  boardLayerMap: Record<string, ComputedCardCharacteristics> | null
+): number {
+  const { cost, additionalGeneric } = computeEffectiveSpellCost(state, bot, inst, boardLayerMap);
+  if (cost.xCount <= 0) return 0;
+
+  let upperMana = getTotalMana(bot.manaPool);
+  for (const id of state.zones.battlefield) {
+    const c = state.cards[id];
+    if (!c) continue;
+    const info = getManaSourceInfo(state, c, bot.id, boardLayerMap);
+    if (info) upperMana += Math.max(0, info.amount - info.requiresGenericInput);
+  }
+
+  let lo = 1;
+  let hi = Math.min(20, Math.floor(upperMana / cost.xCount));
+  let best = 0;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (computeAutoTapPlan(state, bot.id, cost, additionalGeneric, mid, boardLayerMap) !== null) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
 }
 
 /**
@@ -239,8 +459,68 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
         };
       }
 
-      case 'targeting':
-      case 'modal':
+      case 'modal': {
+        // Pick ONLY valid modes that currently have legal targets (defensively filters even if choice wasn't pre-filtered)
+        const stackItem = state.stack.find((s) => s.id === choice.stackItemId);
+        let candidateOpts = choice.options;
+        if (stackItem?.card) {
+          const legalOpts = choice.options.filter((opt) => {
+            const m = opt.id.match(/(\d+)$/);
+            if (!m) return true;
+            const idx = parseInt(m[1], 10);
+            const clauses = getSelectedModeClauses(stackItem.card!.oracleText ?? '', [idx]);
+            if (clauses.length === 0) return true;
+            const effs = compileModalModeClauses(stackItem.card!, clauses);
+            const req = getRequiredTargetKind(effs);
+            return !req || getLegalTargetsForKind(state, botPlayerId, req, undefined, stackItem.id).length > 0;
+          });
+          if (legalOpts.length >= choice.minSelections) {
+            candidateOpts = legalOpts;
+          }
+        }
+        const picked = candidateOpts.slice(0, choice.minSelections).map((o) => o.id);
+        return {
+          type: 'RESOLVE_CHOICE',
+          playerId: botPlayerId,
+          choiceId: choice.id,
+          selectedIds: picked,
+        };
+      }
+
+      case 'targeting': {
+        const stackItem = state.stack.find((s) => s.id === choice.stackItemId);
+        const wantOwn = Boolean(
+          stackItem?.card &&
+            isPositiveTargetSpell(
+              stackItem.card,
+              stackItem.compiledEffects ?? compileCard(stackItem.card).effects
+            )
+        );
+        const scoredOpts = [...choice.options].sort((a, b) => {
+          const scoreOpt = (o: (typeof choice.options)[number]) => {
+            if (o.target?.type === 'card') {
+              const c = state.cards[o.target.instanceId];
+              if (!c) return 0;
+              const isOwn = c.controllerId === botPlayerId;
+              const sideBonus = wantOwn ? (isOwn ? 100 : 0) : isOwn ? 0 : 100;
+              return sideBonus + (isCreature(c.card) ? scoreCreatureThreat(state, c.instanceId) : c.card.cmc);
+            }
+            if (o.target?.type === 'player') {
+              return o.target.playerId !== botPlayerId ? 80 : 0;
+            }
+            return 50;
+          };
+          return scoreOpt(b) - scoreOpt(a);
+        });
+        const picked = scoredOpts.slice(0, choice.minSelections).map((o) => o.id);
+        return {
+          type: 'RESOLVE_CHOICE',
+          playerId: botPlayerId,
+          choiceId: choice.id,
+          selectedIds: picked,
+        };
+      }
+
       case 'manual_resolve':
       case 'mulligan_bottom': {
         const picked = choice.options.slice(0, choice.minSelections).map((o) => o.id);
@@ -304,6 +584,9 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
   }
 
   const legal = getLegalActions(state, botPlayerId);
+  const boardLayerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
   const activePlayer = state.players[state.activePlayerIndex];
   const isActive = activePlayer?.id === botPlayerId;
 
@@ -458,7 +741,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     for (const spellId of legal.castableSpellIds) {
       const card = state.cards[spellId];
       if (!card || !isCounterspell(card)) continue;
-      const targets = chooseTargetForBotSpell(state, botPlayerId, card);
+      const targets = chooseTargetForBotSpell(state, botPlayerId, card, boardLayerMap);
       if (targets && targets.length > 0) {
         return {
           type: 'CAST_SPELL',
@@ -500,21 +783,33 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     }
 
     // Priority 2: Cast spells in strategic order:
-    // Ramp -> Commander -> Creatures / Enchantments / Artifacts -> Draw -> Removal (if opponent has threats)
+    // Ramp -> Commander -> Creatures / Auras / Enchantments / Artifacts -> Draw -> Removal (if opponent has threats)
     if (legal.castableSpellIds.length > 0) {
       const scored = legal.castableSpellIds
         .map((id) => {
           const inst = state.cards[id];
-          if (!inst) return { id, priority: -1, targets: null as TargetRef[] | null };
-          if (isCounterspell(inst)) return { id, priority: -1, targets: null };
+          if (!inst) return { id, priority: -1, targets: null as TargetRef[] | null, xValue: undefined as number | undefined };
+          if (isCounterspell(inst)) return { id, priority: -1, targets: null, xValue: undefined };
 
-          const targets = chooseTargetForBotSpell(state, botPlayerId, inst);
-          if (targets === null) return { id, priority: -1, targets: null };
+          // Compute excess available mana for {X} spells; skip casting {X} spells when max affordable X === 0!
+          const { cost } = computeEffectiveSpellCost(state, bot, inst, boardLayerMap);
+          let xValue: number | undefined;
+          if (cost.xCount > 0) {
+            const bestX = computeMaxAffordableX(state, bot, inst, boardLayerMap);
+            if (bestX < 1) {
+              return { id, priority: -1, targets: null, xValue: undefined };
+            }
+            xValue = bestX;
+          }
+
+          const targets = chooseTargetForBotSpell(state, botPlayerId, inst, boardLayerMap);
+          if (targets === null) return { id, priority: -1, targets: null, xValue: undefined };
 
           let priority = 30;
           if (isRampCard(inst)) priority = 90;
           else if (inst.isCommander && inst.zone === 'command') priority = 80;
           else if (isCreature(inst.card)) priority = 65 + Math.min(10, inst.card.cmc);
+          else if (isAura(inst.card)) priority = 58;
           else if (isEquipment(inst.card) || isArtifact(inst.card)) priority = 55;
           else if (isRemovalSpell(inst)) {
             // Avoid casting board wipe when bot is ahead on creatures
@@ -526,12 +821,12 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
               (bid) => state.cards[bid]?.controllerId !== botPlayerId && isCreature(state.cards[bid].card)
             ).length;
             if (isWipe && oppCount <= ownCount) {
-              return { id, priority: -1, targets: null };
+              return { id, priority: -1, targets: null, xValue: undefined };
             }
-            priority = oppCount > 0 ? 50 : -1;
+            priority = targets.length > 0 || oppCount > 0 ? 50 : -1;
           }
 
-          return { id, priority, targets };
+          return { id, priority, targets, xValue };
         })
         .filter((s) => s.priority >= 0)
         .sort((a, b) => b.priority - a.priority);
@@ -542,40 +837,47 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
           playerId: botPlayerId,
           instanceId: scored[0].id,
           targets: scored[0].targets ?? undefined,
+          xValue: scored[0].xValue,
         };
       }
     }
 
-    // Priority 3: Activate unattached Equipment or ramp-sacrifice creatures (e.g. Sakura-Tribe Elder, Evolving Wilds)
+    // Priority 3: Activate unattached Equipment or ramp-sacrifice creatures (verifying EACH specific ability's cost!)
     for (const permId of legal.activatablePermanentIds) {
       const perm = state.cards[permId];
       if (!perm) continue;
       const compiled = compileCard(perm.card);
 
-      // Equip unattached equipment to strongest creature (never re-equip if already attached!)
-      const equipEff = compiled.effects.find(
-        (e) => e.timing === 'activated' && e.actions.some((a) => a.type === 'equip')
-      );
-      if (equipEff && !perm.attachedTo) {
-        const bestCreature = state.zones.battlefield
-          .filter((id) => {
-            const c = state.cards[id];
-            return (
-              c &&
-              c.controllerId === botPlayerId &&
-              isCreature(c.card) &&
-              canTargetPermanent(state, id, botPlayerId)
-            );
-          })
-          .sort((a, b) => scoreCreatureThreat(state, b) - scoreCreatureThreat(state, a))[0];
-        if (bestCreature) {
-          return {
-            type: 'ACTIVATE_ABILITY',
-            playerId: botPlayerId,
-            instanceId: permId,
-            effectId: equipEff.id,
-            targets: [{ type: 'card', instanceId: bestCreature }],
-          };
+      // Equip unattached equipment to strongest creature (check THAT specific equip/reconfigure ability is payable!)
+      if (!perm.attachedTo) {
+        const affordableEquipEff = compiled.effects.find(
+          (e) =>
+            e.timing === 'activated' &&
+            e.actions.some((a) => a.type === 'equip') &&
+            canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap)
+        );
+        if (affordableEquipEff) {
+          const bestCreature = state.zones.battlefield
+            .filter((id) => {
+              const c = state.cards[id];
+              return (
+                c &&
+                c.controllerId === botPlayerId &&
+                isCreature(c.card) &&
+                id !== permId &&
+                canTargetPermanent(state, id, botPlayerId, boardLayerMap)
+              );
+            })
+            .sort((a, b) => scoreCreatureThreat(state, b, boardLayerMap) - scoreCreatureThreat(state, a, boardLayerMap))[0];
+          if (bestCreature) {
+            return {
+              type: 'ACTIVATE_ABILITY',
+              playerId: botPlayerId,
+              instanceId: permId,
+              effectId: affordableEquipEff.id,
+              targets: [{ type: 'card', instanceId: bestCreature }],
+            };
+          }
         }
       }
 
@@ -583,7 +885,8 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       const rampEff = compiled.effects.find(
         (e) =>
           e.timing === 'activated' &&
-          e.actions.some((a) => a.type === 'ramp_basic_land')
+          e.actions.some((a) => a.type === 'ramp_basic_land') &&
+          canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap)
       );
       if (rampEff) {
         return {

@@ -88,6 +88,8 @@ export type DynamicRequiredTargetKind =
   | 'nonland_permanent'
   | 'spell'
   | 'noncreature_spell'
+  | 'instant_spell'
+  | 'sorcery_spell'
   | 'graveyard_card'
   | 'own_graveyard_creature'
   | 'any_graveyard_creature'
@@ -1149,6 +1151,16 @@ export function evaluateDynamicMetric(
   }
   if (m === 'opp_creatures' || m === 'creatures_your_opponents_control' || m === 'creature_an_opponent_controls') {
     return bfCount((c) => c.controllerId !== controllerId && (isCreature(c.card) || Boolean(c.faceDown)));
+  }
+  if (m === 'attackers_attacking_you' || m === 'creatures_attacking_you') {
+    if (!state.combat.active) return 0;
+    let count = 0;
+    for (const atk of state.combat.attackers) {
+      if (atk.defendingPlayerId !== controllerId) continue;
+      const c = state.cards[atk.attackerId];
+      if (c && c.zone === 'battlefield' && !isPhasedOutFast(c)) count++;
+    }
+    return count;
   }
   if (m === 'own_creatures_with_counters' || m === 'creatures_with_counters') {
     return bfCount(
@@ -2925,11 +2937,19 @@ export function getRequiredTargetForDynamicScriptId(
       return null;
     }
     if (cmd === 'grant_eot' || cmd === 'counters' || cmd === 'goad' || cmd === 'phase_out' || cmd === 'blink') {
+      if (
+        arg1 === 'target_creature_you_control' ||
+        arg1 === 'another_target_creature_you_control' ||
+        arg1 === 'target_own_creature'
+      ) {
+        return 'own_creature';
+      }
       if (arg1 === 'target_creature') return 'creature';
       if (arg1 === 'target_permanent') return 'permanent';
       return null;
     }
     if (cmd === 'tap' || cmd === 'untap') {
+      if (arg1 === 'target_creature_you_control' || arg1 === 'target_own_creature') return 'own_creature';
       if (arg1 === 'target_creature') return 'creature';
       if (arg1 === 'target_permanent' || arg1 === 'target_land' || arg1 === 'target_artifact') return 'permanent';
       return null;
@@ -2969,6 +2989,8 @@ export function getRequiredTargetForDynamicScriptId(
   }
   if (scriptId.startsWith('counter_spell:')) {
     const filter = scriptId.slice('counter_spell:'.length);
+    if (filter.includes('sorcery_spell') && !filter.includes('instant_spell')) return 'sorcery_spell';
+    if (filter.includes('instant_spell') && !filter.includes('sorcery_spell')) return 'instant_spell';
     return filter.includes('noncreature') ? 'noncreature_spell' : 'spell';
   }
   if (scriptId.startsWith('deal_damage:') || scriptId.startsWith('dynamic:deal_damage:')) {
@@ -2993,12 +3015,22 @@ export function getRequiredTargetForDynamicScriptId(
   ) {
     const stripped = scriptId.replace(/^dynamic:/, '');
     const tgt = stripped.split(':')[1] ?? '';
+    // Check "target creature you control" BEFORE generic `target_creature` (fixes Tyvar's Stand & combat tricks!)
+    if (
+      tgt.startsWith('target_creature_you_control') ||
+      tgt.startsWith('another_target_creature_you_control') ||
+      tgt === 'target_own_creature' ||
+      (tgt.includes('creature') && (tgt.includes('you_control') || tgt.includes('_own_')))
+    ) {
+      return 'own_creature';
+    }
     if (tgt.startsWith('target_creature') || tgt === 'another_target_creature') return 'creature';
     if (tgt.startsWith('target_permanent')) return 'permanent';
     return null;
   }
   if (scriptId.startsWith('tap:') || scriptId.startsWith('untap:') || scriptId.startsWith('tap_or_untap:')) {
     const tgt = scriptId.slice(scriptId.indexOf(':') + 1);
+    if (tgt.includes('creature') && (tgt.includes('you_control') || tgt.includes('_own_'))) return 'own_creature';
     if (tgt.startsWith('target_creature')) return 'creature';
     if (tgt.startsWith('target_')) return 'permanent';
     return null;
@@ -3052,11 +3084,16 @@ function mapFilterToTargetKind(
   if (!f.startsWith('target_') && !f.startsWith('up_to_') && !f.startsWith('another_target_')) {
     return null;
   }
+  if (f.includes('noncreature_spell')) return 'noncreature_spell';
+  if (f.includes('spell') && !f.includes('spell_or_')) return 'spell';
   if (f.includes('nonland')) return 'nonland_permanent';
   if (f.includes('artifact_or_enchantment') || f.includes('enchantment_or_artifact') || f.includes('artifact_and_enchantment')) {
     return 'artifact_or_enchantment';
   }
-  if (f.includes('creature') && !f.includes('noncreature')) return 'creature';
+  if (f.includes('creature') && !f.includes('noncreature')) {
+    if (f.includes('you_control') || f.includes('_own_')) return 'own_creature';
+    return 'creature';
+  }
   if (f.includes('artifact') && !f.includes('nonartifact')) return 'artifact';
   if (f.includes('enchantment') && !f.includes('nonenchantment')) return 'enchantment';
   return 'permanent';
@@ -3763,7 +3800,8 @@ function executeSpellCopy(
     const copyItem: StackItem = {
       id: `${targetSpell.id}_v4copy_${state.actionSequence}_${copyNum}`,
       kind: 'spell',
-      sourceInstanceId: `${targetSpell.id}_v4copy_src_${state.actionSequence}_${copyNum}`,
+      sourceInstanceId: '',
+      isCopy: true,
       controllerId,
       cardName: targetSpell.cardName,
       card: targetSpell.card,
@@ -5613,7 +5651,23 @@ function executeDynamicInternal(
       case 'blink': {
         const scope = parts[2] ?? 'own_creature';
         const tapped = parts[3] === 'tapped';
-        const affected = collectAffectedPermanentsForScope(state, controllerId, stackItem, scope, false);
+        const scopeLower = scope.toLowerCase();
+        const textLower = (stackItem.abilityText ?? stackItem.card?.oracleText ?? '').toLowerCase();
+        const isSelfExplicit = scopeLower === 'self' || scopeLower === 'self_card';
+        const excludesSelf =
+          !isSelfExplicit &&
+          (scopeLower.includes('other') ||
+            /\banother\b|\bnon-?angel\b|\bother\s+target\b/.test(textLower) ||
+            stackItem.kind === 'triggered_ability');
+        const effectiveScope =
+          excludesSelf && !scopeLower.includes('other') ? `other_${scope}` : scope;
+        let affected = collectAffectedPermanentsForScope(state, controllerId, stackItem, effectiveScope, false);
+        if (excludesSelf) {
+          affected = affected.filter((c) => c.instanceId !== stackItem.sourceInstanceId);
+        }
+        if (/\bnon-?angel\b/.test(textLower)) {
+          affected = affected.filter((c) => !c.card.typeLine.toLowerCase().includes('angel'));
+        }
         for (const c of affected) {
           executeBlinkPermanent(state, c, c.ownerId, tapped, events, cb);
         }
@@ -5868,10 +5922,65 @@ function executeDynamicInternal(
         const srcEffects =
           targetSpell.compiledEffects ?? (targetSpell.card ? compileCard(targetSpell.card).effects : []);
         const resolutionEffects = srcEffects.filter((e) => e.timing === 'spell_resolution');
+
+        // Ivy's trigger is "you may" — decline auto-copying hostile removal/debuff spells onto Ivy herself!
+        const isHostileForSelf = (() => {
+          const cardOracle = (targetSpell.card?.oracleText ?? '').toLowerCase();
+          for (const eff of srcEffects) {
+            if (eff.timing !== 'spell_resolution' && eff.timing !== 'static') continue;
+            for (const act of eff.actions) {
+              if (
+                act.type === 'destroy' ||
+                act.type === 'exile' ||
+                act.type === 'bounce' ||
+                act.type === 'deal_damage'
+              ) {
+                return true;
+              }
+              if (act.type === 'scripted_handler') {
+                const sid = act.scriptId.toLowerCase();
+                if (
+                  sid === 'swords_to_plowshares' ||
+                  sid === 'path_to_exile' ||
+                  sid === 'beast_within' ||
+                  sid === 'generous_gift' ||
+                  sid === 'chaos_warp' ||
+                  sid === 'pongify' ||
+                  sid === 'rapid_hybridization' ||
+                  sid === 'reality_shift' ||
+                  sid === 'dispatch_tap_exile' ||
+                  sid.startsWith('v4:destroy:') ||
+                  sid.startsWith('v4:exile:') ||
+                  sid.startsWith('v4:bounce:') ||
+                  sid.startsWith('v4:damage:') ||
+                  sid.startsWith('destroy:') ||
+                  sid.startsWith('exile:') ||
+                  sid.startsWith('bounce:') ||
+                  sid.startsWith('destroy_bonus:') ||
+                  sid.startsWith('exile_bonus:') ||
+                  sid.startsWith('bounce_filtered:') ||
+                  sid.startsWith('deal_damage:') ||
+                  sid.startsWith('dynamic:deal_damage:') ||
+                  sid.startsWith('fight:') ||
+                  sid.startsWith('bite:')
+                ) {
+                  return true;
+                }
+              }
+            }
+          }
+          return /\bdestroy\s+target\b|\bexile\s+target\b|\breturn\s+target\b[^.\n]*\bto\s+its\s+owner's\s+hand\b|\bdeals?\s+(?:\d+|x)\s+damage\s+to\b|\bgets?\s+-\d+\/-\d+\b|\bgets?\s+-x\/-x\b|\bloses?\s+all\s+abilities\b|\bcan't\s+attack\s+or\s+block\b|\bdoesn't\s+untap\b|\bput\s+target\s+creature\s+on\s+(?:the\s+)?(?:top|bottom)\b|\bshuffle\s+target\b/i.test(
+            cardOracle
+          );
+        })();
+        if (isHostileForSelf) {
+          return true;
+        }
+
         // CR 707.10f: If copying a permanent spell (e.g. Aura like Rancor / Ethereal Armor), create a real `isToken: true`
         // CardInstance in `state.cards` (`zone: 'stack'`) so `resolveTopOfStack` puts the token Aura onto the battlefield
-        // attached directly to Ivy (and cleans it up via SBA if it fizzles).
-        let copySourceId = `${targetSpell.id}_ivycopy_src_${state.actionSequence}`;
+        // attached directly to Ivy (and cleans it up via SBA if it fizzles). For non-permanent copies, use `sourceInstanceId: ''`.
+        let copySourceId = '';
         if (targetSpell.card && isPermanentCard(targetSpell.card)) {
           copySourceId = nextDynId(state, 'ivy_tok_spell', state.stack.length + 1);
           const clonedCard: CardData = {
@@ -5906,6 +6015,7 @@ function executeDynamicInternal(
           id: `${targetSpell.id}_ivycopy_${state.actionSequence}_${state.stack.length + 1}`,
           kind: 'spell',
           sourceInstanceId: copySourceId,
+          isCopy: true,
           controllerId,
           cardName: targetSpell.cardName,
           card: targetSpell.card,
@@ -7875,6 +7985,31 @@ function executeRemoval(
   cb: DynamicRuntimeCallbacks
 ): void {
   const f = filter.toLowerCase();
+
+  // Stack spell bounce (e.g. Reprieve: "Return target spell to its owner's hand.")
+  if (mode === 'bounce' && (f === 'target_spell' || f === 'spell' || f === 'target_noncreature_spell')) {
+    const stackRef = stackItem.targets.find((t) => t.type === 'stack');
+    let idx = -1;
+    if (stackRef && stackRef.type === 'stack') {
+      idx = state.stack.findIndex((s) => s.id === stackRef.stackItemId && s.kind === 'spell');
+    } else {
+      for (let i = state.stack.length - 1; i >= 0; i--) {
+        const s = state.stack[i];
+        if (s.id === stackItem.id || s.kind !== 'spell') continue;
+        if (f === 'target_noncreature_spell' && s.card && isCreature(s.card)) continue;
+        idx = i;
+        break;
+      }
+    }
+    if (idx !== -1) {
+      const [bounced] = state.stack.splice(idx, 1);
+      if (!bounced.isCopy && bounced.sourceInstanceId && state.cards[bounced.sourceInstanceId]) {
+        moveCardToZone(state, bounced.sourceInstanceId, 'hand', { events });
+      }
+      events.push(`${stackItem.cardName} returns ${bounced.cardName} to its owner's hand.`);
+    }
+    return;
+  }
 
   // Graveyard exile scopes (`gy_target`, `gy_opp`, `gy_all`, `target_card_from_a_graveyard`)
   if (mode === 'exile' && (f === 'gy_target' || f === 'gy_opp' || f === 'gy_all' || f.includes('graveyard'))) {

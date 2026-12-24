@@ -933,6 +933,8 @@ export function parseTargetSpecification(rawPhrase: string): ParsedTargetSpec | 
     cardTypes.push('artifact', 'enchantment', 'creature');
   else if (/^artifacts?\s+(?:or|and)\s+lands?$/i.test(normType)) cardTypes.push('artifact', 'land');
   else if (/^instants?\s+(?:or|and)\s+sorcery\s+spells?$/i.test(normType)) cardTypes.push('instant_spell', 'sorcery_spell');
+  else if (/^instant\s+spells?$/i.test(normType)) cardTypes.push('instant_spell');
+  else if (/^sorcery\s+spells?$/i.test(normType)) cardTypes.push('sorcery_spell');
   else if (/^creature\s+spells?$/i.test(normType)) cardTypes.push('creature_spell');
   else if (/^artifact\s+spells?$/i.test(normType)) cardTypes.push('artifact_spell');
   else if (/^enchantment\s+spells?$/i.test(normType)) cardTypes.push('enchantment_spell');
@@ -1601,7 +1603,16 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   );
   if (counterMatch) {
     const tgtSpec = parseTargetSpecification(counterMatch[1]);
-    if (!tgtSpec) return [];
+    if (!tgtSpec) {
+      // Handle Cleave / conditional spell counter clauses (e.g. Wash Away: "Counter target spell [that wasn't cast from its owner's hand].")
+      if (/^target\s+noncreature\s+spell(?:\s+\[.+?\]|\s+that\s+.+)?$/i.test(counterMatch[1])) {
+        return [{ type: 'counter_spell', target: 'target_noncreature_spell' }];
+      }
+      if (/^target\s+spell(?:\s+\[.+?\]|\s+that\s+.+)?$/i.test(counterMatch[1])) {
+        return [{ type: 'counter_spell', target: 'target_spell' }];
+      }
+      return [];
+    }
     const unlessPay = counterMatch[2]?.trim();
     if (unlessPay) {
       return [

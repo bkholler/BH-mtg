@@ -278,7 +278,9 @@ function countMetric(
     }).length;
   }
   if (m === 'swamps_you_control') {
-    const evalMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+    const evalMap = hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
     return state.zones.battlefield.filter((id) => {
       const c = state.cards[id];
       if (!c || isPhasedOut(c) || c.controllerId !== controllerId) return false;
@@ -348,7 +350,8 @@ function countMetric(
 export function getExtendedSpellCostReduction(
   state: GameState,
   player: PlayerState,
-  cardInst: CardInstance
+  cardInst: CardInstance,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
 ): number {
   let reduction = 0;
   const nameLower = cardInst.card.name.toLowerCase();
@@ -420,7 +423,12 @@ export function getExtendedSpellCostReduction(
   }
 
   // Battlefield static cost reducers controlled by player (or global like Helm of Awakening)
-  const evalMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+  const evalMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
   for (const id of state.zones.battlefield) {
     const perm = state.cards[id];
     if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
@@ -569,15 +577,21 @@ export function getExtendedSpellCostReduction(
 export function isFreeWithCommander(
   state: GameState,
   player: PlayerState,
-  cardInst: CardInstance
+  cardInst: CardInstance,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
 ): boolean {
   if (cardInst.zone === 'hand') {
-    const boardHasLayers = hasActiveLayerEffects(state);
     const hasOmniscience = state.zones.battlefield.some((id) => {
       const perm = state.cards[id];
       if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== player.id) return false;
       if (perm.card.name.trim().toLowerCase() !== 'omniscience') return false;
-      if (boardHasLayers && evaluateCardCharacteristics(state, id)?.abilitiesRemoved) return false;
+      const chars =
+        precomputedLayerMap !== undefined
+          ? precomputedLayerMap?.[id] ?? null
+          : hasActiveLayerEffects(state)
+            ? evaluateCardCharacteristics(state, id)
+            : null;
+      if (chars?.abilitiesRemoved) return false;
       return true;
     });
     if (hasOmniscience) return true;
@@ -616,13 +630,17 @@ export function getRequiredTargetForExtendedScriptId(
   | 'own_creature'
   | null {
   if (
-    scriptId === 'cant_be_blocked_eot' ||
+    scriptId === 'snakeskin_veil' ||
     scriptId === 'mother_of_runes' ||
+    scriptId === 'chandras_ignition'
+  ) {
+    return 'own_creature';
+  }
+  if (
+    scriptId === 'cant_be_blocked_eot' ||
     scriptId === 'flicker_target_creature' ||
     scriptId === 'kessig_wolf_run_pump' ||
-    scriptId === 'snakeskin_veil' ||
     scriptId === 'dispatch_tap_exile' ||
-    scriptId === 'chandras_ignition' ||
     scriptId === 'malakir_rebirth'
   ) {
     return 'creature';

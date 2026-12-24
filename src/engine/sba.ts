@@ -135,6 +135,17 @@ export function isLegalAuraHost(auraCard: CardInstance, host: CardInstance): boo
   }
   const targetDesc = match[1].trim().toLowerCase();
 
+  // Controller restrictions ("Enchant creature you control", "Enchant creature an opponent controls")
+  if (/\byou\s+control\b/.test(targetDesc) && host.controllerId !== auraCard.controllerId) {
+    return false;
+  }
+  if (
+    (/\ban\s+opponent\s+controls\b/.test(targetDesc) || /\byou\s+don't\s+control\b/.test(targetDesc)) &&
+    host.controllerId === auraCard.controllerId
+  ) {
+    return false;
+  }
+
   // Handle "nonland permanent" before generic land/permanent checks!
   if (/\bnonland\s+permanent\b/.test(targetDesc)) {
     return !isLand(host.card);
@@ -143,8 +154,17 @@ export function isLegalAuraHost(auraCard: CardInstance, host: CardInstance): boo
     return true;
   }
 
+  // Basic land subtype Auras (e.g. Utopia Sprawl -> "Enchant Forest")
+  const hostTypeLower = host.card.typeLine.toLowerCase();
+  const landSubtypeChecks: boolean[] = [];
+  if (/\bforest\b/.test(targetDesc)) landSubtypeChecks.push(hostTypeLower.includes('forest'));
+  if (/\bisland\b/.test(targetDesc)) landSubtypeChecks.push(hostTypeLower.includes('island'));
+  if (/\bplains\b/.test(targetDesc)) landSubtypeChecks.push(hostTypeLower.includes('plains'));
+  if (/\bswamp\b/.test(targetDesc)) landSubtypeChecks.push(hostTypeLower.includes('swamp'));
+  if (/\bmountain\b/.test(targetDesc)) landSubtypeChecks.push(hostTypeLower.includes('mountain'));
+
   // Collect ALL type predicates for multi-type Auras (e.g. "Enchant creature, land, or planeswalker")
-  const checks: boolean[] = [];
+  const checks: boolean[] = [...landSubtypeChecks];
   if (/\bcreature\b/.test(targetDesc)) checks.push(isCreature(host.card));
   if (/\bland\b/.test(targetDesc)) checks.push(isLand(host.card));
   if (/\bartifact\b/.test(targetDesc)) checks.push(isArtifact(host.card));
@@ -822,7 +842,9 @@ export function runStateBasedActions(
 
     if (sbaDyingIds.length > 0) {
       changed = true;
-      const layerMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+      const layerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
       if (sbaDyingIds.length === 1) {
         const d = sbaDyingIds[0];
         const deadInst = state.cards[d.id];
@@ -976,9 +998,10 @@ export function runStateBasedActions(
       }
     }
 
-    // 5. CR 704.5d: Remove any stray tokens outside battlefield
+    // 5. CR 704.5d / CR 707.10f: Remove stray tokens in graveyard/exile/hand/library/command,
+    //    NEVER deleting permanent-spell copy tokens while `inst.zone === 'stack'`!
     for (const [id, inst] of Object.entries(state.cards)) {
-      if (inst.isToken && inst.zone !== 'battlefield') {
+      if (inst.isToken && inst.zone !== 'battlefield' && inst.zone !== 'stack') {
         removeCardFromAllZones(state, id);
         delete state.cards[id];
         changed = true;
@@ -996,11 +1019,12 @@ export function runStateBasedActions(
 export function canTargetPermanent(
   state: GameState,
   targetInstanceId: string,
-  sourceControllerId: string
+  sourceControllerId: string,
+  precomputedLayerMap?: Record<string, { keywords: string[]; abilitiesRemoved: boolean }> | null
 ): boolean {
   const target = state.cards[targetInstanceId];
   if (!target || target.zone !== 'battlefield' || isPhasedOut(target)) return false;
-  const kws = getEffectiveKeywords(state, targetInstanceId);
+  const kws = getEffectiveKeywords(state, targetInstanceId, precomputedLayerMap);
   if (hasKeyword(kws, 'shroud')) return false;
   if (hasKeyword(kws, 'hexproof') && target.controllerId !== sourceControllerId) return false;
   return true;

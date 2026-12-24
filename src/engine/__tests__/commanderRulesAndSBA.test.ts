@@ -5,6 +5,7 @@ import {
   mergePrivateView,
   redactGameStateForPublic,
 } from '../index';
+import { runStateBasedActions } from '../sba';
 import {
   advanceToStep,
   CARDS,
@@ -496,17 +497,21 @@ describe('Commander Rules, State-Based Actions, Mulligans & Privacy Redaction', 
     expect(state.zones.battlefield).toContain(moonId);
     expect(state.cards[moonId].attachedTo).toBe(forestId);
 
-    // "Enchant nonland permanent" cast targeting a Land fizzles straight to graveyard (CR 303.4g / 704.5m)!
+    // CR 303.4a: "Enchant nonland permanent" CANNOT legally be cast targeting a Land (rejected at cast time!)
     state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: fettersId, toZone: 'hand' });
     state = mustApply(state, { type: 'UNTAP_ALL', playerId: 'p1' });
     state.players[0].manaPool.W = 4;
-    state = mustApply(state, {
+    const illegalLandAuraRes = applyAction(state, {
       type: 'CAST_SPELL',
       playerId: 'p1',
       instanceId: fettersId,
       targets: [{ type: 'card', instanceId: forestId }],
     });
-    state = passAllPriority(state);
+    expect(illegalLandAuraRes.ok).toBe(false);
+    // CR 704.5m: If an "Enchant nonland permanent" Aura ends up on the battlefield attached to a Land, SBA bins it!
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: fettersId, toZone: 'battlefield' });
+    state.cards[fettersId].attachedTo = forestId;
+    runStateBasedActions(state, []);
     expect(state.zones.graveyards.p1).toContain(fettersId);
     expect(state.zones.battlefield).not.toContain(fettersId);
 
