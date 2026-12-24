@@ -571,7 +571,7 @@ describe('Oracle Compiler v4 — Positive Compilation Across Real Top-2,000 MTG 
     const refl = parseV4FullLine('When Test Card enters, you may pay {2}. When you do, draw two cards.', DUMMY, ref)!;
     expect(refl?.recognized).toBe(true);
     expect(refl.effects[0].timing).toBe('triggered');
-    expect(refl.effects[0].actions).toEqual([{ type: 'scripted_handler', scriptId: 'optional_do:pay_2->draw' }]);
+    expect(refl.effects[0].actions).toEqual([{ type: 'scripted_handler', scriptId: 'optional_do:pay_2->v4:draw:self:2' }]);
 
     // Multi-sentence Look-Top-Take block
     const silverback = parseV4FullLine(

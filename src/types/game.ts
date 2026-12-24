@@ -35,6 +35,19 @@ export type RulesMode = 'auto' | 'full_manual';
 export type BotDifficulty = 'casual' | 'standard' | 'competitive';
 export type DayNightState = 'day' | 'night' | null;
 
+/** Internal CR 608.2h Last Known Information snapshot captured right before leaving the battlefield. */
+export interface CardLastKnownInfo {
+  power: number;
+  toughness: number;
+  manaValue: number;
+  isCreature: boolean;
+  isLand: boolean;
+  isLegendary: boolean;
+  activeFaceIndex: number;
+  controllerId: string;
+  counters?: Record<string, number>;
+}
+
 /** Runtime instance of a card (or token) inside an active game. */
 export interface CardInstance {
   instanceId: string;
@@ -84,6 +97,8 @@ export interface CardInstance {
    * Automatically cleared whenever the card leaves `hand` / `library` or the library is shuffled.
    */
   revealedTo?: string[];
+  /** Internal CR 608.2h Last Known Information snapshot from the last battlefield departure (cleared on entering BF/hand/library). */
+  lastKnownInfo?: CardLastKnownInfo;
 }
 
 export type TargetRef =

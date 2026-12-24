@@ -1,6 +1,6 @@
 import type { AutomationTier, CardData, CompiledCardEffect } from '@/types';
 import { isInstant, isLand, isSorcery, registerStaticEffectsResolver } from './cardUtils';
-import { classifyCardCoverage, parseExtendedCardEffects } from './compilerPatterns';
+import { compileExtendedCardWithCoverage } from './compilerPatterns';
 import { getScriptedStapleEffects } from './staples';
 import { getExtraScriptedStapleTier } from './staplesExtra';
 
@@ -100,9 +100,8 @@ export function compileCard(card: CardData): {
     return result;
   }
 
-  // 3. Hardened Oracle Compiler v2 (PRIMARY compiler path for all non-staple cards)
-  const extEffects = parseExtendedCardEffects(card);
-  const report = classifyCardCoverage(card, extEffects);
+  // 3. Hardened Oracle Compiler v2 (PRIMARY compiler path for all non-staple cards — single pass!)
+  const { effects: extEffects, report } = compileExtendedCardWithCoverage(card);
   const finalEffects = [...extEffects];
 
   if (report.tier !== 'compiled') {
@@ -147,8 +146,8 @@ export function compileModalModeClauses(
   if (cachedModal) return cachedModal;
 
   const syntheticCard: CardData = { ...card, oracleText: joined };
-  const effects = parseExtendedCardEffects(syntheticCard);
-  const report = classifyCardCoverage(syntheticCard, effects);
+  const { effects: rawEffects, report } = compileExtendedCardWithCoverage(syntheticCard);
+  const effects = [...rawEffects];
   if (report.tier !== 'compiled' && !effects.some((e) => e.actions.some((a) => a.type === 'manual_fallback'))) {
     effects.push({
       id: `manual_fallback_modal_${effects.length + 1}`,

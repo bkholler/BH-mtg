@@ -15,6 +15,7 @@ import {
   hasActiveLayerEffects,
   hasKeyword,
   isActiveCreature,
+  isActivePlaneswalker as isCardActivePlaneswalker,
   isArtifact,
   isLand,
   isPlaneswalker,
@@ -36,6 +37,7 @@ import {
   appendLog,
   getInternalTagValue,
   hasInternalTag,
+  recordPlayerAttackedThisTurn,
   recordTurnLifeChange,
   runStateBasedActions,
   setInternalTag,
@@ -44,13 +46,7 @@ import {
 /** Check whether a battlefield permanent is currently an active Planeswalker (respecting DFC active faces). */
 export function isActivePlaneswalker(inst: CardInstance): boolean {
   if (inst.zone !== 'battlefield' || inst.faceDown || isPhasedOut(inst)) return false;
-  if (inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]) {
-    return inst.card.cardFaces[inst.activeFaceIndex].typeLine.toLowerCase().includes('planeswalker');
-  }
-  if (inst.card.cardFaces && inst.card.cardFaces.length > 0 && inst.card.cardFaces[0]?.typeLine) {
-    return inst.card.cardFaces[0].typeLine.toLowerCase().includes('planeswalker');
-  }
-  return isPlaneswalker(inst.card);
+  return isCardActivePlaneswalker(inst);
 }
 
 /** Return all opposing Planeswalker instanceIds legally attackable by `playerId` right now. */
@@ -167,13 +163,20 @@ export function getEligibleBlockers(
   if (candidateBlockers.length === 0) return [];
 
   const ctx = precomputedCtx ?? createCombatBlockContext(state, layerMap);
+  const filteredBlockers = ctx.layerMap
+    ? candidateBlockers.filter((bid) => {
+        const lc = ctx.layerMap![bid];
+        return !lc || lc.isCreature;
+      })
+    : candidateBlockers;
+  if (filteredBlockers.length === 0) return [];
 
   // Respect Menace (CR 702.110): a lone blocker cannot legally block a Menace attacker alone.
   // Compute legal (blocker, attacker) pairs ONCE instead of re-evaluating O(A * B) twice!
   const eligibleBlockerSet = new Set<string>();
   for (const atk of incomingAttackers) {
     const legalForAtk: string[] = [];
-    for (const bid of candidateBlockers) {
+    for (const bid of filteredBlockers) {
       if (getBlockIneligibilityReason(state, bid, atk.attackerId, ctx.layerMap, ctx) === null) {
         legalForAtk.push(bid);
       }
@@ -473,12 +476,13 @@ export function createCombatBlockContext(
     return subs.has(subtype);
   };
 
+  const blockReadBatch = {};
   return {
     layerMap,
     getKeywords(instanceId: string): string[] {
       let kws = keywordsCache.get(instanceId);
       if (kws === undefined) {
-        kws = getEffectiveKeywords(state, instanceId, layerMap);
+        kws = getEffectiveKeywords(state, instanceId, layerMap, blockReadBatch);
         keywordsCache.set(instanceId, kws);
       }
       return kws;
@@ -486,7 +490,7 @@ export function createCombatBlockContext(
     getPT(instanceId: string) {
       let pt = ptCache.get(instanceId);
       if (pt === undefined) {
-        pt = getEffectivePowerToughness(state, instanceId, layerMap);
+        pt = getEffectivePowerToughness(state, instanceId, layerMap, blockReadBatch);
         ptCache.set(instanceId, pt);
       }
       return pt;
@@ -525,6 +529,9 @@ export function getBlockIneligibilityReason(
         : null;
   const atkChars = layerMap?.[attackerId] ?? null;
   const blkChars = layerMap?.[blockerId] ?? null;
+  if ((blkChars && !blkChars.isCreature) || (atkChars && !atkChars.isCreature)) {
+    return 'Not a creature';
+  }
 
   const blkIsCreature = blkChars ? blkChars.isCreature : isActiveCreature(blocker, state.turnNumber);
   const atkIsCreature = atkChars ? atkChars.isCreature : isActiveCreature(attacker, state.turnNumber);
@@ -544,6 +551,9 @@ export function getBlockIneligibilityReason(
   }
   if (blocker.notes && hasInternalTag(blocker, 'cant_block_eot')) {
     return 'Cannot block this turn';
+  }
+  if (blocker.notes && hasInternalTag(blocker, 'cant_block')) {
+    return 'Cannot block';
   }
   const blkEvasion = !blkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(blocker) : null;
   if (blkEvasion?.cannotBlockByOracle) {
@@ -811,16 +821,29 @@ export function executeDeclareAttackers(
     blockers: [],
     damageAssigned: false,
   };
+  if (combatAttackers.length > 0) {
+    recordPlayerAttackedThisTurn(state, playerId);
+  }
 
-  // Tap attackers (unless Vigilance) and fire attack triggers
-  const attackBatchKeys = new Set<string>();
+  // CR 508.1f: Tap declared attackers without Vigilance using post-declaration combat state
+  // (so "Attacking creatures you control have vigilance." sees live `state.combat.attackers`!).
+  const postDeclareLayerMap =
+    combatAttackers.length > 0 && hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
   for (const atk of combatAttackers) {
     const inst = state.cards[atk.attackerId];
     if (!inst) continue;
-    const kws = getEffectiveKeywords(state, atk.attackerId, atkLayerMap);
+    const kws = getEffectiveKeywords(state, atk.attackerId, postDeclareLayerMap);
     if (!hasKeyword(kws, 'vigilance')) {
       inst.tapped = true;
     }
+  }
+
+  // CR 508.1m: Fire attack triggers after attackers are declared and tapped
+  const attackBatchKeys = new Set<string>();
+  for (const atk of combatAttackers) {
+    if (!state.cards[atk.attackerId]) continue;
     fireTriggers(
       state,
       'attacks',
@@ -1043,11 +1066,12 @@ export function hasFirstStrikeDamageStep(
 function attackerDealsDamageInStep(
   state: GameState,
   attackerId: string,
-  isFirstStrikeStep: boolean
+  isFirstStrikeStep: boolean,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): boolean {
   const atkCard = state.cards[attackerId];
   if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) return false;
-  const atkKws = getEffectiveKeywords(state, attackerId);
+  const atkKws = getEffectiveKeywords(state, attackerId, precomputedLayerMap);
   const atkHasFS = hasKeyword(atkKws, 'first strike');
   const atkHasDS = hasKeyword(atkKws, 'double strike');
   const atkDealtFS = hasInternalTag(atkCard, 'dealt_first_strike_damage');
@@ -1062,9 +1086,10 @@ function attackerDealsDamageInStep(
 function computeBlockerLethalNeeded(
   state: GameState,
   blockerId: string,
-  attackerHasDeathtouch: boolean
+  attackerHasDeathtouch: boolean,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): number {
-  const blkPt = getEffectivePowerToughness(state, blockerId);
+  const blkPt = getEffectivePowerToughness(state, blockerId, precomputedLayerMap);
   if (!blkPt || blkPt.remainingToughness <= 0) return 0;
   return attackerHasDeathtouch ? 1 : blkPt.remainingToughness;
 }
@@ -1076,15 +1101,22 @@ function computeBlockerLethalNeeded(
 export function computeDefaultDamageAssignment(
   state: GameState,
   attackerId: string,
-  customBlockerOrder?: string[]
+  customBlockerOrder?: string[],
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): CombatDamageAssignment | null {
   const atk = state.combat.attackers.find((a) => a.attackerId === attackerId);
   if (!atk) return null;
   const atkCard = state.cards[attackerId];
   if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) return null;
 
-  const atkPt = getEffectivePowerToughness(state, attackerId);
-  const atkKws = getEffectiveKeywords(state, attackerId);
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const atkPt = getEffectivePowerToughness(state, attackerId, layerMap);
+  const atkKws = getEffectiveKeywords(state, attackerId, layerMap);
   const atkHasTrample = hasKeyword(atkKws, 'trample');
   const atkHasDeathtouch = hasKeyword(atkKws, 'deathtouch');
 
@@ -1120,7 +1152,7 @@ export function computeDefaultDamageAssignment(
       blockerDamage[bid] = 0;
       continue;
     }
-    const neededLethal = computeBlockerLethalNeeded(state, bid, atkHasDeathtouch);
+    const neededLethal = computeBlockerLethalNeeded(state, bid, atkHasDeathtouch, layerMap);
     const isLastBlocker = i === blockerOrder.length - 1;
     const assigned =
       isLastBlocker && !atkHasTrample
@@ -1161,14 +1193,17 @@ export function buildPendingDamageAssignment(
   }
 
   const pendingAttackers: PendingAttackerDamageInfo[] = [];
+  const damageLayerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
 
   for (const atk of state.combat.attackers) {
     const atkCard = state.cards[atk.attackerId];
     if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) continue;
     if (atkCard.controllerId !== activePlayer.id) continue;
-    if (!attackerDealsDamageInStep(state, atk.attackerId, isFirstStrikeStep)) continue;
+    if (!attackerDealsDamageInStep(state, atk.attackerId, isFirstStrikeStep, damageLayerMap)) continue;
 
-    const atkPt = getEffectivePowerToughness(state, atk.attackerId);
+    const atkPt = getEffectivePowerToughness(state, atk.attackerId, damageLayerMap);
     if (!atkPt || atkPt.power <= 0) continue;
 
     const activeBlockerIds = atk.blockerIds.filter((id) => {
@@ -1177,7 +1212,7 @@ export function buildPendingDamageAssignment(
     });
     if (activeBlockerIds.length < 2) continue;
 
-    const atkKws = getEffectiveKeywords(state, atk.attackerId);
+    const atkKws = getEffectiveKeywords(state, atk.attackerId, damageLayerMap);
     const hasTrample = hasKeyword(atkKws, 'trample');
     const hasDeathtouch = hasKeyword(atkKws, 'deathtouch');
     const hasFirstStrike = hasKeyword(atkKws, 'first strike');
@@ -1186,8 +1221,8 @@ export function buildPendingDamageAssignment(
 
     const blockers: CombatDamageBlockerInfo[] = activeBlockerIds.map((bid) => {
       const bCard = state.cards[bid];
-      const bPt = getEffectivePowerToughness(state, bid);
-      const bKws = getEffectiveKeywords(state, bid);
+      const bPt = getEffectivePowerToughness(state, bid, damageLayerMap);
+      const bKws = getEffectiveKeywords(state, bid, damageLayerMap);
       return {
         blockerId: bid,
         cardName: bCard?.card.name ?? bid,
@@ -1195,12 +1230,12 @@ export function buildPendingDamageAssignment(
         toughness: bPt?.toughness ?? 0,
         damageMarked: bCard?.damageMarked ?? 0,
         remainingToughness: bPt?.remainingToughness ?? 0,
-        lethalNeeded: computeBlockerLethalNeeded(state, bid, hasDeathtouch),
+        lethalNeeded: computeBlockerLethalNeeded(state, bid, hasDeathtouch, damageLayerMap),
         keywords: bKws,
       };
     });
 
-    const defaultAssignment = computeDefaultDamageAssignment(state, atk.attackerId);
+    const defaultAssignment = computeDefaultDamageAssignment(state, atk.attackerId, undefined, damageLayerMap);
     if (!defaultAssignment) continue;
 
     const defendingPlayer = state.players.find((p) => p.id === atk.defendingPlayerId);
@@ -1426,6 +1461,13 @@ export function resolveCombatDamage(
     isCommander: boolean;
     sourceName: string;
   }> = [];
+  const reflectedDamages: Array<{
+    amount: number;
+    targetPlayerId: string;
+    controllerId: string;
+    sourceName: string;
+    sourceInstanceId?: string | null;
+  }> = [];
   const lifeGainedByPlayer = new Map<string, number>();
 
   const vigorCountersToAdd = new Map<string, number>();
@@ -1543,6 +1585,9 @@ export function resolveCombatDamage(
         if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
           recordVigorCounters(rep.vigorTargetId, rep.vigorCounterCount);
           return 0;
+        }
+        if (rep.reflectedDamage) {
+          reflectedDamages.push(rep.reflectedDamage);
         }
         if (rep.prevented || rep.finalAmount <= 0) return 0;
         if (rep.redirectToCreatureId) {
@@ -1778,6 +1823,7 @@ export function resolveCombatDamage(
   }
 
   const actuallyDamagedPlayers: typeof damageToPlayers = [];
+  const lifeLostByPlayer = new Map<string, number>();
   for (const pd of damageToPlayers) {
     const player = state.players.find((p) => p.id === pd.playerId);
     if (!player || player.eliminated) continue;
@@ -1785,6 +1831,12 @@ export function resolveCombatDamage(
     if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
       player.life += lifeRep.finalDelta;
       recordTurnLifeChange(state, player.id, lifeRep.finalDelta);
+      if (lifeRep.finalDelta < 0) {
+        lifeLostByPlayer.set(
+          player.id,
+          (lifeLostByPlayer.get(player.id) ?? 0) + Math.abs(lifeRep.finalDelta)
+        );
+      }
     }
 
     if (pd.isCommander) {
@@ -1810,7 +1862,54 @@ export function resolveCombatDamage(
     actuallyDamagedPlayers.push(pd);
   }
 
-  const actuallyGainedLifePlayers: string[] = [];
+  // Apply Deflecting Palm reflected damage (noncombat damage from Deflecting Palm to the prevented source's controller)
+  // Route through CR 614/615 `applyDamageReplacements(..., false)` with loop guard so Protection/Furnaces/etc. apply!
+  for (const initialRefl of reflectedDamages) {
+    let curRefl: typeof initialRefl | undefined = initialRefl;
+    for (let depth = 0; curRefl && depth < 4; depth++) {
+      const targetP = state.players.find((p) => p.id === curRefl!.targetPlayerId && !p.eliminated);
+      if (!targetP || curRefl.amount <= 0) break;
+      const dmgRep = applyDamageReplacements(
+        state,
+        curRefl.sourceInstanceId ?? null,
+        { kind: 'player', id: targetP.id },
+        curRefl.amount,
+        false,
+        depth >= 3
+      );
+      if (dmgRep.reflectedDamage) {
+        const nextRefl = dmgRep.reflectedDamage;
+        const msg = `${nextRefl.sourceName} prevents ${nextRefl.amount} damage from ${curRefl.sourceName} and reflects it.`;
+        events.push(msg);
+        appendLog(state, 'damage', msg, { actorPlayerId: nextRefl.controllerId, cardName: nextRefl.sourceName });
+        curRefl = nextRefl;
+        continue;
+      }
+      if (!dmgRep.prevented && dmgRep.finalAmount > 0) {
+        const lifeRep = applyLifeChangeReplacements(state, targetP.id, -dmgRep.finalAmount);
+        if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+          targetP.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, targetP.id, lifeRep.finalDelta);
+          if (lifeRep.finalDelta < 0) {
+            lifeLostByPlayer.set(
+              targetP.id,
+              (lifeLostByPlayer.get(targetP.id) ?? 0) + Math.abs(lifeRep.finalDelta)
+            );
+          }
+        }
+        const msg = `${curRefl.sourceName} prevents ${curRefl.amount} damage and deals ${dmgRep.finalAmount} damage to ${targetP.name} (life: ${targetP.life}).`;
+        events.push(msg);
+        appendLog(state, 'damage', msg, { actorPlayerId: curRefl.controllerId, cardName: curRefl.sourceName });
+      } else {
+        const msg = `${curRefl.sourceName}'s reflected damage (${curRefl.amount}) to ${targetP.name} was prevented.`;
+        events.push(msg);
+        appendLog(state, 'damage', msg, { actorPlayerId: curRefl.controllerId, cardName: curRefl.sourceName });
+      }
+      break;
+    }
+  }
+
+  const actuallyGainedLifePlayers: Array<{ controllerId: string; amount: number }> = [];
   for (const [controllerId, gain] of lifeGainedByPlayer) {
     const player = state.players.find((p) => p.id === controllerId);
     if (!player || player.eliminated) continue;
@@ -1818,7 +1917,7 @@ export function resolveCombatDamage(
     if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
       player.life += lifeRep.finalDelta;
       recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
-      actuallyGainedLifePlayers.push(controllerId);
+      actuallyGainedLifePlayers.push({ controllerId, amount: lifeRep.finalDelta });
       const msg = `${player.name} gains ${lifeRep.finalDelta} life from Lifelink (life: ${player.life}).`;
       events.push(msg);
       appendLog(state, 'damage', msg, { actorPlayerId: controllerId });
@@ -1827,7 +1926,7 @@ export function resolveCombatDamage(
 
   state.combat.damageAssigned = true;
 
-  // 2. Capture & fire combat-damage / lifelink triggers and Monarch transfer BEFORE lethal combat SBAs
+  // 2. Capture & fire combat-damage / lose_life / lifelink triggers and Monarch transfer BEFORE lethal combat SBAs
   // remove dying creatures from the battlefield (CR 510.3a / CR 603.2 / CR 722.2).
   // Use a per-step `batchedTriggerKeys` set so "one or more creatures..." triggers fire once per
   // damaged player while per-creature triggers (e.g. Toski, Edric, Coastal Piracy) still fire per hit.
@@ -1846,14 +1945,29 @@ export function resolveCombatDamage(
       events
     );
   }
-  for (const controllerId of actuallyGainedLifePlayers) {
-    fireTriggers(state, 'gain_life', { actorPlayerId: controllerId }, events);
+  for (const [lostPlayerId, lostAmt] of lifeLostByPlayer) {
+    if (lostAmt > 0) {
+      fireTriggers(state, 'lose_life', { actorPlayerId: lostPlayerId, xValue: lostAmt }, events);
+    }
+  }
+  for (const gainEntry of actuallyGainedLifePlayers) {
+    fireTriggers(
+      state,
+      'gain_life',
+      { actorPlayerId: gainEntry.controllerId, xValue: gainEntry.amount },
+      events
+    );
   }
 
   // 3. Run State-Based Actions IMMEDIATELY after combat damage & trigger capture (CR 704.3):
   // kills lethally damaged creatures (firing 'dies' triggers), destroys 0-loyalty planeswalkers,
   // and eliminates players at <=0 life / >=21 commander damage (cleaning up eliminated players' stack items).
-  runStateBasedActions(state, events, (deadId, deadCtrl) => {
-    fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events);
+  runStateBasedActions(state, events, (deadId, deadCtrl, prevFace) => {
+    fireTriggers(
+      state,
+      'dies',
+      { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+      events
+    );
   });
 }

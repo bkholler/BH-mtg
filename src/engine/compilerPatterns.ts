@@ -13,6 +13,7 @@ import {
   parseV4KeywordLine,
   parseV4StaticLine,
   parseV4TriggerHeader,
+  serializeActionForEmbeddedExpr,
 } from './compilerV4';
 
 // ============================================================================
@@ -289,6 +290,11 @@ const EXACT_KEYWORD_LOOKUP = new Map<string, string>(
 const PROTECTION_QUALITY_PATTERN =
   '(?:white|blue|black|red|green|colorless|all\\s+colors|everything|multicolored|monocolored|creatures|artifacts|enchantments|instants|sorceries|planeswalkers|lands|demons|dragons|elves|goblins|zombies|angels|vampires|humans|spells)';
 
+const PROTECTION_AND_FROM_REGEX = new RegExp(
+  `(protection\\s+from\\s+${PROTECTION_QUALITY_PATTERN})\\s+and\\s+(from\\s+${PROTECTION_QUALITY_PATTERN})`,
+  'gi'
+);
+
 const STRICT_PARAMETERIZED_KEYWORD_PATTERNS: RegExp[] = [
   /^ward\s+(?:(?:\{[^}]+\})+|—\s*(?:pay\s+\d+\s+life|discard\s+a\s+card|sacrifice\s+a\s+(?:permanent|creature|land|artifact)))$/i,
   new RegExp(
@@ -324,13 +330,7 @@ function parsePureKeywordList(
   }
 
   // Protect "protection from X and from Y" before splitting on " and "
-  const protectedAnd = cleaned.replace(
-    new RegExp(
-      `(protection\\s+from\\s+${PROTECTION_QUALITY_PATTERN})\\s+and\\s+(from\\s+${PROTECTION_QUALITY_PATTERN})`,
-      'gi'
-    ),
-    '$1 __AND_FROM__ $2'
-  );
+  const protectedAnd = cleaned.replace(PROTECTION_AND_FROM_REGEX, '$1 __AND_FROM__ $2');
 
   const parts = protectedAnd
     .split(/,\s*and\s+|,\s*|\s+and\s+/i)
@@ -484,12 +484,16 @@ function extractKeywordsFromSegment(segment: string): string[] {
   return parsed.keywords;
 }
 
+const COLOR_WORD_PATTERNS: ReadonlyArray<readonly [RegExp, ManaColor]> = Object.entries(COLOR_MAP)
+  .filter(([, code]) => code !== 'C')
+  .map(([word, code]) => [new RegExp(`\\b${word}\\b`, 'i'), code] as const);
+
 function parseColorsFromWords(text: string): ManaColor[] {
   const lower = text.toLowerCase();
   const colors: ManaColor[] = [];
-  for (const [word, code] of Object.entries(COLOR_MAP)) {
-    if (code === 'C') continue;
-    if (new RegExp(`\\b${word}\\b`, 'i').test(lower)) {
+  for (let i = 0; i < COLOR_WORD_PATTERNS.length; i++) {
+    const [re, code] = COLOR_WORD_PATTERNS[i];
+    if (re.test(lower)) {
       colors.push(code);
     }
   }
@@ -1065,6 +1069,78 @@ function parseSubjectPrefix(rawSubject: string): SubjectScope | null {
 const SUBJECT_PREFIX_PATTERN =
   '(?:(?:you(?:\\s+may)?|each\\s+other\\s+player|each\\s+player|all\\s+players|each\\s+opponent|each\\s+of\\s+your\\s+opponents|an\\s+opponent|another\\s+target\\s+player|target\\s+player|target\\s+opponent|(?:the\\s+)?chosen\\s+player|(?:its|target\\s+(?:creature\'s|permanent\'s|spell\'s)|that\\s+(?:creature\'s|permanent\'s|spell\'s|artifact\'s|enchantment\'s|land\'s))\\s+controller|(?:its|target\\s+(?:creature\'s|permanent\'s|spell\'s)|that\\s+(?:creature\'s|permanent\'s|spell\'s|card\'s))\\s+owner|that\\s+player|they|(?:the\\s+)?defending\\s+player|(?:the\\s+)?attacking\\s+player|(?:the\\s+)?active\\s+player)(?:\\s+may)?\\s+)?';
 
+// Pre-compiled module-level RegExps (zero per-clause RegExp construction / V8 JIT re-compilation!)
+const RE_INVESTIGATE = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(investigates?)(?:\\s+(twice|(?:one|two|three|four|five|\\d+|x)\\s+times))?$`,
+  'i'
+);
+const RE_DRAW = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(draws?)\\s+(a|an|\\w+|\\d+)\\s+cards?(?:\\s+(for\\s+each\\s+.+|equal\\s+to\\s+.+))?$`,
+  'i'
+);
+const RE_DRAW_EQUAL = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(draws?)\\s+cards?\\s+(equal\\s+to\\s+.+)$`,
+  'i'
+);
+const RE_GAIN_LIFE_EQUAL = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(gains?)\\s+life\\s+(equal\\s+to\\s+.+)$`,
+  'i'
+);
+const RE_GAIN_LIFE = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(gains?)\\s+(that\\s+much|\\w+|\\d+)\\s+life(?:\\s+(for\\s+each\\s+.+))?$`,
+  'i'
+);
+const RE_LOSE_LIFE_EQUAL = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(loses?)\\s+life\\s+(equal\\s+to\\s+.+)$`,
+  'i'
+);
+const RE_LOSE_HALF_LIFE = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(loses?)\\s+(half\\s+(?:their|your)\\s+life(?:\\s+total)?(?:,\\s*rounded\\s+(?:up|down))?)$`,
+  'i'
+);
+const RE_LOSE_LIFE = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(loses?)\\s+(that\\s+much|\\w+|\\d+)\\s+life(?:\\s+(for\\s+each\\s+.+))?$`,
+  'i'
+);
+const RE_TOKEN_COPY = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(creates?)\\s+(a|an|\\w+|\\d+)\\s+tokens?\\s+that(?:'s|\\s+is|\\s+are)\\s+(?:a\\s+)?cop(?:y|ies)\\s+of\\s+(.+)$`,
+  'i'
+);
+const RE_STD_TOKEN = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(creates?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+(tapped\\s+)?(treasure|clue|food|blood|map|powerstone|gold|junk)\\s+tokens?(?:\\s+(tapped))?(?:\\s+(for\\s+each\\s+.+|equal\\s+to\\s+.+))?$`,
+  'i'
+);
+const RE_CREATURE_TOKEN = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(creates?)\\s+(a|an|that\\s+many|x\\s+(?:minus|plus)\\s+(?:\\w+|\\d+)|\\w+|\\d+)\\s+(tapped\\s+)?(?:legendary\\s+)?(\\d+|x|\\*)\\/(\\d+|x|\\*)\\s+([a-z\\s-]+?)\\s+(?:(artifact|enchantment)\\s+)?creature\\s+tokens?(?:\\s+with\\s+([^.;]+?))?(?:\\s+(tapped(?:\\s+and\\s+attacking)?|that's\\s+tapped(?:\\s+and\\s+attacking)?|that\\s+are\\s+tapped(?:\\s+and\\s+attacking)?))?(?:\\s+(for\\s+each\\s+.+|equal\\s+to\\s+.+))?$`,
+  'i'
+);
+const RE_POISON_COUNTER = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(gets?)\\s+(a|an|\\w+|\\d+)\\s+(poison|experience|rad)\\s+counters?(?:\\s+(for\\s+each\\s+.+))?$`,
+  'i'
+);
+const RE_SEARCH_LIBRARY = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(search(?:es)?)\\s+(?:your|their)\\s+library\\s+for\\s+(.+)$`,
+  'i'
+);
+const RE_SCRY = new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(scry|scries)\\s+(\\w+|\\d+)$`, 'i');
+const RE_SURVEIL = new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(surveils?)\\s+(\\w+|\\d+)$`, 'i');
+const RE_MILL = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(mills?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+cards?(?:\\s+(for\\s+each\\s+.+|equal\\s+to\\s+.+))?$`,
+  'i'
+);
+const RE_DISCARD_HAND = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(discards?)\\s+(?:your|their|his\\s+or\\s+her)\\s+hand$`,
+  'i'
+);
+const RE_DISCARD = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(discards?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+cards?(?:\\s+at\\s+random)?(?:\\s+(for\\s+each\\s+.+))?$`,
+  'i'
+);
+const RE_SACRIFICE = new RegExp(
+  `^(${SUBJECT_PREFIX_PATTERN})(sacrifices?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+(?:nontoken\\s+)?(creature|permanent|artifact|land|enchantment|nonland\\s+permanent|creature\\s+or\\s+planeswalker)s?(?:\\s+of\\s+(?:their|his\\s+or\\s+her)\\s+choice)?(?:\\s+(for\\s+each\\s+.+))?$`,
+  'i'
+);
+
 const EXPLICIT_PLAYER_SUBJECT_REGEX =
   /^((?:each\s+other\s+player|each\s+player|all\s+players|each\s+opponent|each\s+of\s+your\s+opponents|an\s+opponent|another\s+target\s+player|target\s+player|target\s+opponent|(?:the\s+)?chosen\s+player|(?:its|target\s+(?:creature's|permanent's|spell's)|that\s+(?:creature's|permanent's|spell's|artifact's|enchantment's|land's))\s+controller|(?:its|target\s+(?:creature's|permanent's|spell's)|that\s+(?:creature's|permanent's|spell's|card's))\s+owner|that\s+player|they|(?:the\s+)?defending\s+player|(?:the\s+)?attacking\s+player|(?:the\s+)?active\s+player)(?:\s+may)?)\s+/i;
 
@@ -1129,6 +1205,9 @@ function resolveStrictTargetOrSelf(
 // ============================================================================
 // Compound & Multi-Sentence Splitting
 // ============================================================================
+
+const AND_SPLIT_REGEX =
+  /(?:,\s*|\s+)and\s+(?=(?:you(?:\s+may)?\s+|each\s+(?:other\s+)?(?:player|opponent)\s+|all\s+players\s+|target\s+(?:player|opponent|creature|artifact|enchantment|permanent|nonland)\s+|its\s+controller\s+|that\s+player\s+|(?:draws?|gains?|loses?|scry|scries|surveils?|mills?|discards?|creates?|destroy|exile|return|counter|put|tap|untap|sacrifices?|add|search(?:es)?|proliferate|investigates?|populate|explore|connive|goad|amass|become)\b))/i;
 
 function splitIntoClauses(rawText: string): string[] {
   const cleaned = stripReminderText(rawText).trim();
@@ -1241,15 +1320,12 @@ function splitIntoClauses(rawText: string): string[] {
     // Split on ", then " (e.g. "Draw two cards, then discard a card", "Target opponent draws two cards, then discards a card")
     const thenParts = sentence.split(/,\s*then\s+/i).map((p) => p.trim()).filter(Boolean);
 
-    const andSplitRegex =
-      /(?:,\s*|\s+)and\s+(?=(?:you(?:\s+may)?\s+|each\s+(?:other\s+)?(?:player|opponent)\s+|all\s+players\s+|target\s+(?:player|opponent|creature|artifact|enchantment|permanent|nonland)\s+|its\s+controller\s+|that\s+player\s+|(?:draws?|gains?|loses?|scry|scries|surveils?|mills?|discards?|creates?|destroy|exile|return|counter|put|tap|untap|sacrifices?|add|search(?:es)?|proliferate|investigates?|populate|explore|connive|goad|amass|become)\b))/i;
-
     let partIndex = 0;
     for (const part of thenParts) {
       // Don't split "gets +N/+N and gains <kw> until end of turn" or "has <kw> and <kw>"
       const subParts = /\bgets?\s+[+-][\dx]+\/[+-][\dx]+\s+and\s+gains?\b/i.test(part)
         ? [part]
-        : part.split(andSplitRegex).map((p) => p.trim()).filter(Boolean);
+        : part.split(AND_SPLIT_REGEX).map((p) => p.trim()).filter(Boolean);
 
       for (const sp of subParts) {
         let finalClause = sp;
@@ -1308,19 +1384,21 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   }
 
   // Kicker conditional bonus ("If ~ was kicked, <effect>")
-  const selfPatForKicker = getCardNameRegexPattern(card);
-  const kickerBonusMatch = text.match(new RegExp(`^if\\s+(?:${selfPatForKicker}|this\\s+spell|it)\\s+was\\s+kicked,\\s*(.+)$`, 'i'));
-  if (kickerBonusMatch) {
-    const inner = parseExtendedEffectClause(kickerBonusMatch[1], card);
-    if (inner.length > 0 && !inner.some((a) => a.type === 'manual_fallback')) {
-      return [
-        {
-          type: 'scripted_handler',
-          scriptId: `if_kicked:${inner.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+')}`,
-        },
-      ];
+  if (text.toLowerCase().includes('was kicked,')) {
+    const selfPatForKicker = getCardNameRegexPattern(card);
+    const kickerBonusMatch = text.match(new RegExp(`^if\\s+(?:${selfPatForKicker}|this\\s+spell|it)\\s+was\\s+kicked,\\s*(.+)$`, 'i'));
+    if (kickerBonusMatch) {
+      const inner = parseExtendedEffectClause(kickerBonusMatch[1], card);
+      if (inner.length > 0 && !inner.some((a) => a.type === 'manual_fallback')) {
+        return [
+          {
+            type: 'scripted_handler',
+            scriptId: `if_kicked:${inner.map(serializeActionForEmbeddedExpr).join('+')}`,
+          },
+        ];
+      }
+      return [];
     }
-    return [];
   }
 
   // GUARDRAIL 2b: Reject ALL remaining leading conditionals ("If ...", "Otherwise, ...", "As long as ...", "Unless ...")
@@ -1339,7 +1417,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
         return [
           {
             type: 'scripted_handler',
-            scriptId: `optional_do:${costSlug}->${effActions.map((a) => a.type).join('+')}`,
+            scriptId: `optional_do:${costSlug}->${effActions.map(serializeActionForEmbeddedExpr).join('+')}`,
           },
         ];
       }
@@ -1368,6 +1446,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   // Strip standalone optional self prefix ("You may destroy ..." -> "destroy ...").
   // Non-self subjects ("Its controller may ...", "Target opponent may ...") are preserved untouched.
   const optSelfText = text.replace(/^you\s+may\s+/i, '').trim();
+  const lower = text.toLowerCase();
 
   // A2. Blink / Flicker ("Exile <target>, then return it to the battlefield under its owner's control [at the beginning of the next end step]")
   const blinkMatch = optSelfText.match(
@@ -1446,9 +1525,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   }
 
   // B3. Investigate (creates Clue token(s))
-  const investigateMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(investigates?)(?:\\s+(twice|(?:one|two|three|four|five|\\d+|x)\\s+times))?$`, 'i')
-  );
+  const investigateMatch = lower.includes('investigat') ? text.match(RE_INVESTIGATE) : null;
   if (investigateMatch) {
     const subject = parseSubjectPrefix(investigateMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(investigateMatch[2], subject)) return [];
@@ -1657,157 +1734,151 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   // -------------------------------------------------------------------------
   // E. Draw Cards (Strict subject attribution + verb agreement + dynamic scaling!)
   // -------------------------------------------------------------------------
-  const drawMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(draws?)\\s+(a|an|\\w+|\\d+)\\s+cards?(?:\\s+(for\\s+each\\s+.+|equal\\s+to\\s+.+))?$`, 'i')
-  );
-  const drawEqualMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(draws?)\\s+cards?\\s+(equal\\s+to\\s+.+)$`, 'i')
-  );
-  if (drawEqualMatch) {
-    const subject = parseSubjectPrefix(drawEqualMatch[1] ?? '');
-    if (!subject || !isValidVerbForSubject(drawEqualMatch[2], subject)) return [];
-    const dyn = parseDynamicAmount(text);
-    return [{ type: 'scripted_handler', scriptId: `dynamic:draw:${subject}:${dyn?.formula ?? slugify(drawEqualMatch[3])}` }];
-  }
-  if (drawMatch) {
-    const subject = parseSubjectPrefix(drawMatch[1] ?? '');
-    if (!subject || !isValidVerbForSubject(drawMatch[2], subject)) return [];
-    if (dynAmount || drawMatch[4]) {
-      return [{ type: 'scripted_handler', scriptId: `dynamic:draw:${subject}:${dynAmount?.formula ?? 'dynamic'}` }];
+  if (lower.includes('draw')) {
+    const drawEqualMatch = text.match(RE_DRAW_EQUAL);
+    if (drawEqualMatch) {
+      const subject = parseSubjectPrefix(drawEqualMatch[1] ?? '');
+      if (!subject || !isValidVerbForSubject(drawEqualMatch[2], subject)) return [];
+      const dyn = parseDynamicAmount(text);
+      return [{ type: 'scripted_handler', scriptId: `dynamic:draw:${subject}:${dyn?.formula ?? slugify(drawEqualMatch[3])}` }];
     }
-    const amt = parseFixedAmount(drawMatch[3]);
-    if (amt === null) {
-      return [{ type: 'scripted_handler', scriptId: `dynamic:draw:${subject}:${slugify(drawMatch[3])}` }];
+    const drawMatch = text.match(RE_DRAW);
+    if (drawMatch) {
+      const subject = parseSubjectPrefix(drawMatch[1] ?? '');
+      if (!subject || !isValidVerbForSubject(drawMatch[2], subject)) return [];
+      if (dynAmount || drawMatch[4]) {
+        return [{ type: 'scripted_handler', scriptId: `dynamic:draw:${subject}:${dynAmount?.formula ?? 'dynamic'}` }];
+      }
+      const amt = parseFixedAmount(drawMatch[3]);
+      if (amt === null) {
+        return [{ type: 'scripted_handler', scriptId: `dynamic:draw:${subject}:${slugify(drawMatch[3])}` }];
+      }
+      if (subject === 'self' || subject === 'each_player' || subject === 'target_player') {
+        return [{ type: 'draw', amount: amt, target: subject }];
+      }
+      // Opponent / controller / that_player draws MUST NEVER be misattributed to 'self' or 'target_player'!
+      return [{ type: 'scripted_handler', scriptId: `draw:${subject}:${amt}` }];
     }
-    if (subject === 'self' || subject === 'each_player' || subject === 'target_player') {
-      return [{ type: 'draw', amount: amt, target: subject }];
-    }
-    // Opponent / controller / that_player draws MUST NEVER be misattributed to 'self' or 'target_player'!
-    return [{ type: 'scripted_handler', scriptId: `draw:${subject}:${amt}` }];
   }
 
   // -------------------------------------------------------------------------
   // F. Gain Life / Lose Life (Strict subject attribution + verb agreement + dynamic scaling!)
   // -------------------------------------------------------------------------
-  const gainLifeEqualMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(gains?)\\s+life\\s+(equal\\s+to\\s+.+)$`, 'i')
-  );
-  if (gainLifeEqualMatch) {
-    const subject = parseSubjectPrefix(gainLifeEqualMatch[1] ?? '');
-    if (!subject || !isValidVerbForSubject(gainLifeEqualMatch[2], subject)) return [];
-    const dyn = parseDynamicAmount(text);
-    return [{ type: 'scripted_handler', scriptId: `dynamic:gain_life:${subject}:${dyn?.formula ?? slugify(gainLifeEqualMatch[3])}` }];
-  }
-  const gainLifeMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(gains?)\\s+(that\\s+much|\\w+|\\d+)\\s+life(?:\\s+(for\\s+each\\s+.+))?$`, 'i')
-  );
-  if (gainLifeMatch) {
-    const subject = parseSubjectPrefix(gainLifeMatch[1] ?? '');
-    if (!subject || !isValidVerbForSubject(gainLifeMatch[2], subject)) return [];
-    if (dynAmount || gainLifeMatch[4]) {
-      return [{ type: 'scripted_handler', scriptId: `dynamic:gain_life:${subject}:${dynAmount?.formula ?? 'dynamic'}` }];
+  if (lower.includes('life')) {
+    const gainLifeEqualMatch = lower.includes('gain') ? text.match(RE_GAIN_LIFE_EQUAL) : null;
+    if (gainLifeEqualMatch) {
+      const subject = parseSubjectPrefix(gainLifeEqualMatch[1] ?? '');
+      if (!subject || !isValidVerbForSubject(gainLifeEqualMatch[2], subject)) return [];
+      const dyn = parseDynamicAmount(text);
+      return [{ type: 'scripted_handler', scriptId: `dynamic:gain_life:${subject}:${dyn?.formula ?? slugify(gainLifeEqualMatch[3])}` }];
     }
-    const amt = parseFixedAmount(gainLifeMatch[3]);
-    if (amt === null) {
-      return [{ type: 'scripted_handler', scriptId: `dynamic:gain_life:${subject}:${slugify(gainLifeMatch[3])}` }];
+    const gainLifeMatch = lower.includes('gain') ? text.match(RE_GAIN_LIFE) : null;
+    if (gainLifeMatch) {
+      const subject = parseSubjectPrefix(gainLifeMatch[1] ?? '');
+      if (!subject || !isValidVerbForSubject(gainLifeMatch[2], subject)) return [];
+      if (dynAmount || gainLifeMatch[4]) {
+        return [{ type: 'scripted_handler', scriptId: `dynamic:gain_life:${subject}:${dynAmount?.formula ?? 'dynamic'}` }];
+      }
+      const amt = parseFixedAmount(gainLifeMatch[3]);
+      if (amt === null) {
+        return [{ type: 'scripted_handler', scriptId: `dynamic:gain_life:${subject}:${slugify(gainLifeMatch[3])}` }];
+      }
+      if (subject === 'self' || subject === 'each_player' || subject === 'target_player') {
+        return [{ type: 'gain_life', amount: amt, target: subject }];
+      }
+      return [{ type: 'scripted_handler', scriptId: `gain_life:${subject}:${amt}` }];
     }
-    if (subject === 'self' || subject === 'each_player' || subject === 'target_player') {
-      return [{ type: 'gain_life', amount: amt, target: subject }];
-    }
-    return [{ type: 'scripted_handler', scriptId: `gain_life:${subject}:${amt}` }];
-  }
 
-  const loseLifeEqualMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(loses?)\\s+life\\s+(equal\\s+to\\s+.+)$`, 'i')
-  );
-  if (loseLifeEqualMatch) {
-    const subject = parseSubjectPrefix(loseLifeEqualMatch[1] ?? '');
-    if (!subject || !isValidVerbForSubject(loseLifeEqualMatch[2], subject)) return [];
-    const dyn = parseDynamicAmount(text);
-    return [{ type: 'scripted_handler', scriptId: `dynamic:lose_life:${subject}:${dyn?.formula ?? slugify(loseLifeEqualMatch[3])}` }];
-  }
-  const loseHalfLifeMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(loses?)\\s+(half\\s+(?:their|your)\\s+life(?:\\s+total)?(?:,\\s*rounded\\s+(?:up|down))?)$`, 'i')
-  );
-  if (loseHalfLifeMatch) {
-    const subject = parseSubjectPrefix(loseHalfLifeMatch[1] ?? '');
-    if (!subject || !isValidVerbForSubject(loseHalfLifeMatch[2], subject)) return [];
-    const dyn = parseDynamicAmount(text);
-    return [{ type: 'scripted_handler', scriptId: `dynamic:lose_life:${subject}:${dyn?.formula ?? 'half_life'}` }];
-  }
-  const loseLifeMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(loses?)\\s+(that\\s+much|\\w+|\\d+)\\s+life(?:\\s+(for\\s+each\\s+.+))?$`, 'i')
-  );
-  if (loseLifeMatch) {
-    const subject = parseSubjectPrefix(loseLifeMatch[1] ?? '');
-    if (!subject || !isValidVerbForSubject(loseLifeMatch[2], subject)) return [];
-    if (dynAmount || loseLifeMatch[4]) {
-      return [{ type: 'scripted_handler', scriptId: `dynamic:lose_life:${subject}:${dynAmount?.formula ?? 'dynamic'}` }];
+    const loseLifeEqualMatch = lower.includes('lose') ? text.match(RE_LOSE_LIFE_EQUAL) : null;
+    if (loseLifeEqualMatch) {
+      const subject = parseSubjectPrefix(loseLifeEqualMatch[1] ?? '');
+      if (!subject || !isValidVerbForSubject(loseLifeEqualMatch[2], subject)) return [];
+      const dyn = parseDynamicAmount(text);
+      return [{ type: 'scripted_handler', scriptId: `dynamic:lose_life:${subject}:${dyn?.formula ?? slugify(loseLifeEqualMatch[3])}` }];
     }
-    const amt = parseFixedAmount(loseLifeMatch[3]);
-    if (amt === null) {
-      return [{ type: 'scripted_handler', scriptId: `dynamic:lose_life:${subject}:${slugify(loseLifeMatch[3])}` }];
+    const loseHalfLifeMatch = lower.includes('half') && lower.includes('lose') ? text.match(RE_LOSE_HALF_LIFE) : null;
+    if (loseHalfLifeMatch) {
+      const subject = parseSubjectPrefix(loseHalfLifeMatch[1] ?? '');
+      if (!subject || !isValidVerbForSubject(loseHalfLifeMatch[2], subject)) return [];
+      const dyn = parseDynamicAmount(text);
+      return [{ type: 'scripted_handler', scriptId: `dynamic:lose_life:${subject}:${dyn?.formula ?? 'half_life'}` }];
     }
-    if (subject === 'self' || subject === 'each_opponent' || subject === 'each_player' || subject === 'target_player') {
-      return [{ type: 'lose_life', amount: amt, target: subject }];
+    const loseLifeMatch = lower.includes('lose') ? text.match(RE_LOSE_LIFE) : null;
+    if (loseLifeMatch) {
+      const subject = parseSubjectPrefix(loseLifeMatch[1] ?? '');
+      if (!subject || !isValidVerbForSubject(loseLifeMatch[2], subject)) return [];
+      if (dynAmount || loseLifeMatch[4]) {
+        return [{ type: 'scripted_handler', scriptId: `dynamic:lose_life:${subject}:${dynAmount?.formula ?? 'dynamic'}` }];
+      }
+      const amt = parseFixedAmount(loseLifeMatch[3]);
+      if (amt === null) {
+        return [{ type: 'scripted_handler', scriptId: `dynamic:lose_life:${subject}:${slugify(loseLifeMatch[3])}` }];
+      }
+      if (subject === 'self' || subject === 'each_opponent' || subject === 'each_player' || subject === 'target_player') {
+        return [{ type: 'lose_life', amount: amt, target: subject }];
+      }
+      return [{ type: 'scripted_handler', scriptId: `lose_life:${subject}:${amt}` }];
     }
-    return [{ type: 'scripted_handler', scriptId: `lose_life:${subject}:${amt}` }];
   }
 
   // -------------------------------------------------------------------------
   // G. Deal Damage (Fixed & Dynamic + Exact target legality + Source check!)
   // -------------------------------------------------------------------------
-  const selfSourcePattern = `(?:${getCardNameRegexPattern(card)}|it)`;
+  if (lower.includes('damage')) {
+    const selfSourcePattern = `(?:${getCardNameRegexPattern(card)}|it)`;
 
-  // Bite spell: "Target creature you control deals damage equal to its power to target creature you don't control"
-  const biteMatch = text.match(
-    /^(target\s+creature(?:\s+you\s+control)?)\s+deals?\s+damage\s+equal\s+to\s+its\s+power\s+to\s+(.+)$/i
-  );
-  if (biteMatch) {
-    const srcSpec = parseTargetSpecification(biteMatch[1]);
-    const dstTgt = normalizeDamageTarget(biteMatch[2]);
-    if (srcSpec && dstTgt) {
-      return [{ type: 'scripted_handler', scriptId: `bite:${srcSpec.canonicalId}_to_${dstTgt.id}` }];
+    // Bite spell: "Target creature you control deals damage equal to its power to target creature you don't control"
+    const biteMatch = text.match(
+      /^(target\s+creature(?:\s+you\s+control)?)\s+deals?\s+damage\s+equal\s+to\s+its\s+power\s+to\s+(.+)$/i
+    );
+    if (biteMatch) {
+      const srcSpec = parseTargetSpecification(biteMatch[1]);
+      const dstTgt = normalizeDamageTarget(biteMatch[2]);
+      if (srcSpec && dstTgt) {
+        return [{ type: 'scripted_handler', scriptId: `bite:${srcSpec.canonicalId}_to_${dstTgt.id}` }];
+      }
     }
-  }
 
-  const dmgEqualMatch = text.match(
-    new RegExp(
-      `^(?:${selfSourcePattern}\\s+)?deals?\\s+damage\\s+(?:(equal\\s+to\\s+.+?)\\s+to\\s+(.+)|to\\s+(.+?)\\s+(equal\\s+to\\s+.+))$`,
-      'i'
-    )
-  );
-  if (dmgEqualMatch) {
-    const rawTarget = (dmgEqualMatch[2] ?? dmgEqualMatch[3] ?? '').trim();
-    const dyn = parseDynamicAmount(text);
-    const tgt = normalizeDamageTarget(rawTarget);
-    if (tgt) {
-      return [{ type: 'scripted_handler', scriptId: `dynamic:deal_damage:${tgt.id}:${dyn?.formula ?? 'equal_to'}` }];
+    const dmgEqualMatch = lower.includes('equal to')
+      ? text.match(
+          new RegExp(
+            `^(?:${selfSourcePattern}\\s+)?deals?\\s+damage\\s+(?:(equal\\s+to\\s+.+?)\\s+to\\s+(.+)|to\\s+(.+?)\\s+(equal\\s+to\\s+.+))$`,
+            'i'
+          )
+        )
+      : null;
+    if (dmgEqualMatch) {
+      const rawTarget = (dmgEqualMatch[2] ?? dmgEqualMatch[3] ?? '').trim();
+      const dyn = parseDynamicAmount(text);
+      const tgt = normalizeDamageTarget(rawTarget);
+      if (tgt) {
+        return [{ type: 'scripted_handler', scriptId: `dynamic:deal_damage:${tgt.id}:${dyn?.formula ?? 'equal_to'}` }];
+      }
     }
-  }
 
-  const dmgMatch = text.match(
-    new RegExp(
-      `^(?:${selfSourcePattern}\\s+)?deals?\\s+(twice\\s+x|x\\s+plus\\s+\\w+|x\\s+minus\\s+\\w+|that\\s+much|\\w+|\\d+)\\s+damage\\s+to\\s+(.+?)(?:\\s+(for\\s+each\\s+.+))?$`,
-      'i'
-    )
-  );
-  if (dmgMatch) {
-    const rawAmt = dmgMatch[1];
-    const rawTarget = dmgMatch[2].trim();
-    const tgt = normalizeDamageTarget(rawTarget);
-    if (tgt) {
-      if (dynAmount || dmgMatch[3]) {
-        return [{ type: 'scripted_handler', scriptId: `dynamic:deal_damage:${tgt.id}:${dynAmount?.formula ?? slugify(rawAmt)}` }];
+    const dmgMatch = text.match(
+      new RegExp(
+        `^(?:${selfSourcePattern}\\s+)?deals?\\s+(twice\\s+x|x\\s+plus\\s+\\w+|x\\s+minus\\s+\\w+|that\\s+much|\\w+|\\d+)\\s+damage\\s+to\\s+(.+?)(?:\\s+(for\\s+each\\s+.+))?$`,
+        'i'
+      )
+    );
+    if (dmgMatch) {
+      const rawAmt = dmgMatch[1];
+      const rawTarget = dmgMatch[2].trim();
+      const tgt = normalizeDamageTarget(rawTarget);
+      if (tgt) {
+        if (dynAmount || dmgMatch[3]) {
+          return [{ type: 'scripted_handler', scriptId: `dynamic:deal_damage:${tgt.id}:${dynAmount?.formula ?? slugify(rawAmt)}` }];
+        }
+        const amt = parseFixedAmount(rawAmt);
+        if (amt === null) {
+          return [{ type: 'scripted_handler', scriptId: `dynamic:deal_damage:${tgt.id}:${slugify(rawAmt)}` }];
+        }
+        if (tgt.baseTarget) {
+          return [{ type: 'deal_damage', amount: amt, target: tgt.baseTarget }];
+        }
+        return [{ type: 'scripted_handler', scriptId: `deal_damage:${tgt.id}:${amt}` }];
       }
-      const amt = parseFixedAmount(rawAmt);
-      if (amt === null) {
-        return [{ type: 'scripted_handler', scriptId: `dynamic:deal_damage:${tgt.id}:${slugify(rawAmt)}` }];
-      }
-      if (tgt.baseTarget) {
-        return [{ type: 'deal_damage', amount: amt, target: tgt.baseTarget }];
-      }
-      return [{ type: 'scripted_handler', scriptId: `deal_damage:${tgt.id}:${amt}` }];
     }
   }
 
@@ -1947,9 +2018,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   // K. Token Creation (Standard Artifact Tokens, Generic Creature Tokens, Copy Tokens)
   // -------------------------------------------------------------------------
   // K1. Copy token ("create a token that's a copy of..." / "create two tokens that are copies of...")
-  const tokenCopyMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(creates?)\\s+(a|an|\\w+|\\d+)\\s+tokens?\\s+that(?:'s|\\s+is|\\s+are)\\s+(?:a\\s+)?cop(?:y|ies)\\s+of\\s+(.+)$`, 'i')
-  );
+  const tokenCopyMatch = lower.includes('create') && lower.includes('cop') ? text.match(RE_TOKEN_COPY) : null;
   if (tokenCopyMatch) {
     const subject = parseSubjectPrefix(tokenCopyMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(tokenCopyMatch[2], subject)) return [];
@@ -1976,12 +2045,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   }
 
   // K2. Standard predefined artifact tokens (Treasure, Clue, Food, Blood, Map, Powerstone, Gold, Junk)
-  const stdTokenMatch = text.match(
-    new RegExp(
-      `^(${SUBJECT_PREFIX_PATTERN})(creates?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+(tapped\\s+)?(treasure|clue|food|blood|map|powerstone|gold|junk)\\s+tokens?(?:\\s+(tapped))?(?:\\s+(for\\s+each\\s+.+|equal\\s+to\\s+.+))?$`,
-      'i'
-    )
-  );
+  const stdTokenMatch = lower.includes('create') && lower.includes('token') ? text.match(RE_STD_TOKEN) : null;
   if (stdTokenMatch) {
     const subject = parseSubjectPrefix(stdTokenMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(stdTokenMatch[2], subject)) return [];
@@ -2023,12 +2087,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   }
 
   // K3. Generic Creature Tokens (supports multi-color, artifact/enchantment creature, multi-word subtypes, multiple keywords with commas, tapped & attacking, X/X)
-  const creatureTokenMatch = text.match(
-    new RegExp(
-      `^(${SUBJECT_PREFIX_PATTERN})(creates?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+(tapped\\s+)?(?:legendary\\s+)?(\\d+|x|\\*)\\/(\\d+|x|\\*)\\s+([a-z\\s-]+?)\\s+(?:(artifact|enchantment)\\s+)?creature\\s+tokens?(?:\\s+with\\s+([^.;]+?))?(?:\\s+(tapped(?:\\s+and\\s+attacking)?|that's\\s+tapped(?:\\s+and\\s+attacking)?|that\\s+are\\s+tapped(?:\\s+and\\s+attacking)?))?(?:\\s+(for\\s+each\\s+.+|equal\\s+to\\s+.+))?$`,
-      'i'
-    )
-  );
+  const creatureTokenMatch = lower.includes('create') && lower.includes('creature token') ? text.match(RE_CREATURE_TOKEN) : null;
   if (creatureTokenMatch) {
     const subject = parseSubjectPrefix(creatureTokenMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(creatureTokenMatch[2], subject)) return [];
@@ -2075,7 +2134,9 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     }
 
     if (dynAmount || trailingScale || isDynamicPT || parseFixedAmount(rawCount) === null) {
-      const countPart = dynAmount?.formula ?? slugify(rawCount);
+      const countPart = /^x\s+(?:minus|plus)\s+/i.test(rawCount)
+        ? slugify(rawCount)
+        : (dynAmount?.formula ?? slugify(rawCount));
       const kwSuffix = kwList.length > 0 ? `:${kwList.map(slugify).join('+')}` : '';
       return [
         {
@@ -2121,9 +2182,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   // L. Counters (+1/+1, -1/-1, Keyword Counters, Poison, Experience, Energy)
   // -------------------------------------------------------------------------
   // L1. Poison / Experience / Energy counters on players
-  const poisonMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(gets?)\\s+(a|an|\\w+|\\d+)\\s+(poison|experience|rad)\\s+counters?(?:\\s+(for\\s+each\\s+.+))?$`, 'i')
-  );
+  const poisonMatch = lower.includes('counter') ? text.match(RE_POISON_COUNTER) : null;
   if (poisonMatch) {
     const subject = parseSubjectPrefix(poisonMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(poisonMatch[2], subject)) return [];
@@ -2298,9 +2357,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   // -------------------------------------------------------------------------
   // N. Search Library / Ramp Basic Land (Strict subject, exact filter, explicit destination!)
   // -------------------------------------------------------------------------
-  const searchMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(search(?:es)?)\\s+(?:your|their)\\s+library\\s+for\\s+(.+)$`, 'i')
-  );
+  const searchMatch = lower.includes('search') && lower.includes('library') ? text.match(RE_SEARCH_LIBRARY) : null;
   if (searchMatch) {
     const subject = parseSubjectPrefix(searchMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(searchMatch[2], subject)) return [];
@@ -2428,7 +2485,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   // -------------------------------------------------------------------------
   // O. Scry, Surveil, Mill, Discard (Strict subject attribution + verb agreement + dynamic X!)
   // -------------------------------------------------------------------------
-  const scryMatch = text.match(new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(scry|scries)\\s+(\\w+|\\d+)$`, 'i'));
+  const scryMatch = lower.includes('scr') ? text.match(RE_SCRY) : null;
   if (scryMatch) {
     const subject = parseSubjectPrefix(scryMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(scryMatch[2], subject)) return [];
@@ -2440,7 +2497,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     return [{ type: 'scripted_handler', scriptId: `scry:${subject}:${amt}` }];
   }
 
-  const surveilMatch = text.match(new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(surveils?)\\s+(\\w+|\\d+)$`, 'i'));
+  const surveilMatch = lower.includes('surveil') ? text.match(RE_SURVEIL) : null;
   if (surveilMatch) {
     const subject = parseSubjectPrefix(surveilMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(surveilMatch[2], subject)) return [];
@@ -2452,9 +2509,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     return [{ type: 'scripted_handler', scriptId: `surveil:${subject}:${amt}` }];
   }
 
-  const millMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(mills?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+cards?(?:\\s+(for\\s+each\\s+.+|equal\\s+to\\s+.+))?$`, 'i')
-  );
+  const millMatch = lower.includes('mill') ? text.match(RE_MILL) : null;
   if (millMatch) {
     const subject = parseSubjectPrefix(millMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(millMatch[2], subject)) return [];
@@ -2469,18 +2524,14 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   }
 
   // Discard whole hand (Wheel of Fortune, Windfall)
-  const discardHandMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(discards?)\\s+(?:your|their|his\\s+or\\s+her)\\s+hand$`, 'i')
-  );
+  const discardHandMatch = lower.includes('discard') && lower.includes('hand') ? text.match(RE_DISCARD_HAND) : null;
   if (discardHandMatch) {
     const subject = parseSubjectPrefix(discardHandMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(discardHandMatch[2], subject)) return [];
     return [{ type: 'scripted_handler', scriptId: `discard_hand:${subject}` }];
   }
 
-  const discardMatch = text.match(
-    new RegExp(`^(${SUBJECT_PREFIX_PATTERN})(discards?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+cards?(?:\\s+at\\s+random)?(?:\\s+(for\\s+each\\s+.+))?$`, 'i')
-  );
+  const discardMatch = lower.includes('discard') ? text.match(RE_DISCARD) : null;
   if (discardMatch) {
     const subject = parseSubjectPrefix(discardMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(discardMatch[2], subject)) return [];
@@ -2498,12 +2549,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   // -------------------------------------------------------------------------
   // P. Sacrifice / Edicts (supports 2024+ "... of their choice" templating!)
   // -------------------------------------------------------------------------
-  const sacMatch = text.match(
-    new RegExp(
-      `^(${SUBJECT_PREFIX_PATTERN})(sacrifices?)\\s+(a|an|that\\s+many|\\w+|\\d+)\\s+(?:nontoken\\s+)?(creature|permanent|artifact|land|enchantment|nonland\\s+permanent|creature\\s+or\\s+planeswalker)s?(?:\\s+of\\s+(?:their|his\\s+or\\s+her)\\s+choice)?(?:\\s+(for\\s+each\\s+.+))?$`,
-      'i'
-    )
-  );
+  const sacMatch = lower.includes('sacrific') ? text.match(RE_SACRIFICE) : null;
   if (sacMatch) {
     const subject = parseSubjectPrefix(sacMatch[1] ?? '');
     if (!subject || !isValidVerbForSubject(sacMatch[2], subject)) return [];
@@ -2976,37 +3022,39 @@ export function parseTriggerHeader(rawHeader: string, card: CardData): ParsedTri
   }
 
   // 7. Leaves the battlefield (strictly anchored to $)
-  if (new RegExp(`^when(?:ever)?\\s+${selfPattern}\\s+leaves\\s+the\\s+battlefield$`, 'i').test(working)) {
+  if (lower.includes('leaves the battlefield') && new RegExp(`^when(?:ever)?\\s+${selfPattern}\\s+leaves\\s+the\\s+battlefield$`, 'i').test(working)) {
     return { kind: 'leaves_battlefield', baseTrigger: 'leaves_battlefield', actorScope: 'self', abilityWord, rawHeader: working };
   }
 
   // 8. Combat damage to a player or opponent (strictly anchored to $)
-  if (/^whenever\s+equipped\s+creature\s+deals\s+combat\s+damage\s+to\s+(?:a\s+player|an\s+opponent)$/i.test(lower)) {
-    return {
-      kind: 'equipped_creature_combat_damage',
-      baseTrigger: 'deals_combat_damage_to_player',
-      actorScope: 'you',
-      abilityWord,
-      rawHeader: working,
-    };
-  }
-  if (/^whenever\s+enchanted\s+creature\s+deals\s+combat\s+damage\s+to\s+(?:a\s+player|an\s+opponent)$/i.test(lower)) {
-    return {
-      kind: 'enchanted_creature_combat_damage',
-      baseTrigger: 'deals_combat_damage_to_player',
-      actorScope: 'you',
-      abilityWord,
-      rawHeader: working,
-    };
-  }
-  if (new RegExp(`^whenever\\s+${selfPattern}\\s+deals\\s+combat\\s+damage\\s+to\\s+(?:a\\s+player|an\\s+opponent)$`, 'i').test(working)) {
-    return {
-      kind: 'self_combat_damage_player',
-      baseTrigger: 'deals_combat_damage_to_player',
-      actorScope: 'self',
-      abilityWord,
-      rawHeader: working,
-    };
+  if (lower.includes('combat damage')) {
+    if (/^whenever\s+equipped\s+creature\s+deals\s+combat\s+damage\s+to\s+(?:a\s+player|an\s+opponent)$/i.test(lower)) {
+      return {
+        kind: 'equipped_creature_combat_damage',
+        baseTrigger: 'deals_combat_damage_to_player',
+        actorScope: 'you',
+        abilityWord,
+        rawHeader: working,
+      };
+    }
+    if (/^whenever\s+enchanted\s+creature\s+deals\s+combat\s+damage\s+to\s+(?:a\s+player|an\s+opponent)$/i.test(lower)) {
+      return {
+        kind: 'enchanted_creature_combat_damage',
+        baseTrigger: 'deals_combat_damage_to_player',
+        actorScope: 'you',
+        abilityWord,
+        rawHeader: working,
+      };
+    }
+    if (new RegExp(`^whenever\\s+${selfPattern}\\s+deals\\s+combat\\s+damage\\s+to\\s+(?:a\\s+player|an\\s+opponent)$`, 'i').test(working)) {
+      return {
+        kind: 'self_combat_damage_player',
+        baseTrigger: 'deals_combat_damage_to_player',
+        actorScope: 'self',
+        abilityWord,
+        rawHeader: working,
+      };
+    }
   }
   if (
     /^whenever\s+(?:one\s+or\s+more\s+creatures|a\s+creature)\s+you\s+control\s+deals?\s+combat\s+damage\s+to\s+(?:a\s+player|an\s+opponent)$/i.test(
@@ -4093,11 +4141,92 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
     .map((l) => l.trim())
     .filter(Boolean);
 
+  // Special replacement sorcery: Decode Transmissions (Void — instead draw 2 and each opponent loses 2 life)
+  if (
+    (isInstant(card) || isSorcery(card)) &&
+    /void\s*—\s*if\s+a\s+nonland\s+permanent\s+left\s+the\s+battlefield\s+this\s+turn[\s\S]*instead\s+(?:you\s+)?draw\s+two\s+cards\s+and\s+each\s+opponent\s+loses\s+2\s+life/i.test(
+      strippedOracle
+    )
+  ) {
+    return {
+      effects: [
+        {
+          id: `ext_spell_${++effectIdxRef.n}`,
+          timing: 'spell_resolution',
+          actions: [{ type: 'scripted_handler', scriptId: 'decode_transmissions_void' }],
+          description: strippedOracle,
+          tier: 'compiled',
+        },
+      ],
+      recognizedSentences: lines.length,
+      totalSentences: lines.length,
+      unrecognizedClauses: [],
+    };
+  }
+
+  const isGyReanimateAuraCard =
+    card.typeLine.toLowerCase().includes('aura') &&
+    /enchant\s+creature\s+card\s+in\s+(?:a|any)\s+graveyard/i.test(strippedOracle);
+
+  const hasDfcSep = lines.includes('//');
+  let currentFaceIndex: 0 | 1 | undefined = hasDfcSep ? 0 : undefined;
+  const tagNewEffectsFace = (prevLen: number) => {
+    if (currentFaceIndex === undefined) return;
+    for (let ei = prevLen; ei < effects.length; ei++) {
+      (effects[ei] as CompiledCardEffect & { faceIndex?: 0 | 1 }).faceIndex = currentFaceIndex;
+    }
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const effectsLenBeforeLine = effects.length;
 
     // 0. MDFC / Split card face separator (`//`) — recognized delimiter, not an unrecognized clause!
     if (line === '//') {
+      currentFaceIndex = 1;
+      continue;
+    }
+
+    try {
+    // 0a. Graveyard-reanimation Auras (Dance of the Dead / Necromancy)
+    if (
+      isGyReanimateAuraCard &&
+      /^when\s+.+\s+enters[\s\S]*(?:put|return)\s+enchanted\s+creature\s+card\s+(?:onto|to)\s+the\s+battlefield/i.test(line)
+    ) {
+      const entersTapped = /\btapped\b/i.test(line);
+      totalSentences++;
+      recognizedSentences++;
+      effects.push({
+        id: `ext_trig:self_etb:${++effectIdxRef.n}`,
+        timing: 'triggered',
+        trigger: 'etb',
+        actions: [{ type: 'scripted_handler', scriptId: entersTapped ? 'dance_of_the_dead_etb' : 'animate_dead_etb' }],
+        description: line,
+        tier: 'compiled',
+      });
+      continue;
+    }
+    if (
+      isGyReanimateAuraCard &&
+      /^enchanted\s+creature\s+gets\s+([+-]\d+)\/([+-]\d+)\s+and\s+doesn't\s+untap/i.test(line)
+    ) {
+      const m = line.match(/^enchanted\s+creature\s+gets\s+([+-]\d+)\/([+-]\d+)/i)!;
+      totalSentences++;
+      recognizedSentences++;
+      effects.push({
+        id: `ext_static:aura_pt:${++effectIdxRef.n}`,
+        timing: 'static',
+        actions: [
+          {
+            type: 'static_anthem',
+            scope: 'equipped_or_enchanted',
+            powerMod: parseInt(m[1], 10),
+            toughnessMod: parseInt(m[2], 10),
+          },
+        ],
+        description: line,
+        tier: 'compiled',
+      });
       continue;
     }
 
@@ -4108,7 +4237,24 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
       const chapters = sagaMatch[1]
         .split(',')
         .map((r) => romanMap[r.trim()] ?? 1);
-      const bodyClauses = splitIntoClauses(sagaMatch[2].trim());
+      const chapterBody = sagaMatch[2].trim();
+      if (
+        /^whenever\s+a\s+creature\s+you\s+control\s+enters\s+this\s+turn,\s*each\s+opponent\s+loses\s+1\s+life\s+and\s+you\s+gain\s+1\s+life\.?$/i.test(
+          chapterBody
+        )
+      ) {
+        totalSentences++;
+        recognizedSentences++;
+        effects.push({
+          id: `saga_ch_${chapters.join('_')}_${++effectIdxRef.n}`,
+          timing: 'triggered',
+          actions: [{ type: 'scripted_handler', scriptId: 'thunder_of_unity_ch23' }],
+          description: line,
+          tier: 'compiled',
+        });
+        continue;
+      }
+      const bodyClauses = splitIntoClauses(chapterBody);
       const clauseTotal = Math.max(1, bodyClauses.length);
       totalSentences += clauseTotal;
       const actions: CompiledEffectAction[] = [];
@@ -4185,7 +4331,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
         totalSentences++;
         if (prefixRecognized && mode.recognized) {
           recognizedSentences++;
-          modeSummaries.push(mode.actions.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+'));
+          modeSummaries.push(mode.actions.map(serializeActionForEmbeddedExpr).join('+'));
         } else {
           unrecognizedClauses.push(mode.text);
           modeSummaries.push('manual');
@@ -4554,6 +4700,9 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
     // 10. Any remaining permanent line (replacement effect, prohibition, exotic static rule)
     totalSentences++;
     unrecognizedClauses.push(line);
+    } finally {
+      tagNewEffectsFace(effectsLenBeforeLine);
+    }
   }
 
   return { effects, recognizedSentences, totalSentences, unrecognizedClauses };
@@ -4568,21 +4717,16 @@ export function parseExtendedCardEffects(card: CardData): CompiledCardEffect[] {
   return analyzeCardExtended(card).effects;
 }
 
-/**
- * Compute an honest, deterministic coverage report (`tier`, `recognizedSentences`,
- * `totalSentences`, `unrecognizedClauses`) for `card` given its compiled `effects`.
- */
-export function classifyCardCoverage(
+function buildCoverageFromAnalysis(
   card: CardData,
-  effects: CompiledCardEffect[]
+  effects: CompiledCardEffect[],
+  analysis: InternalCardAnalysis
 ): {
   tier: AutomationTier;
   recognizedSentences: number;
   totalSentences: number;
   unrecognizedClauses: string[];
 } {
-  const analysis = analyzeCardExtended(card);
-
   // Hand-scripted Commander staples are always 'scripted'
   if (effects.length > 0 && effects.every((e) => e.tier === 'scripted')) {
     return {
@@ -4625,4 +4769,40 @@ export function classifyCardCoverage(
     totalSentences: analysis.totalSentences,
     unrecognizedClauses: analysis.unrecognizedClauses,
   };
+}
+
+/**
+ * Single-pass extended compilation + coverage classification (eliminates duplicate `analyzeCardExtended` work!).
+ */
+export function compileExtendedCardWithCoverage(card: CardData): {
+  effects: CompiledCardEffect[];
+  report: {
+    tier: AutomationTier;
+    recognizedSentences: number;
+    totalSentences: number;
+    unrecognizedClauses: string[];
+  };
+} {
+  const analysis = analyzeCardExtended(card);
+  return {
+    effects: analysis.effects,
+    report: buildCoverageFromAnalysis(card, analysis.effects, analysis),
+  };
+}
+
+/**
+ * Compute an honest, deterministic coverage report (`tier`, `recognizedSentences`,
+ * `totalSentences`, `unrecognizedClauses`) for `card` given its compiled `effects`.
+ */
+export function classifyCardCoverage(
+  card: CardData,
+  effects: CompiledCardEffect[]
+): {
+  tier: AutomationTier;
+  recognizedSentences: number;
+  totalSentences: number;
+  unrecognizedClauses: string[];
+} {
+  const analysis = analyzeCardExtended(card);
+  return buildCoverageFromAnalysis(card, effects, analysis);
 }

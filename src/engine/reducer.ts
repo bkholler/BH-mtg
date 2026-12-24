@@ -4,6 +4,7 @@ import type {
   CardInstance,
   CombatDamageAssignment,
   CompiledCardEffect,
+  CompiledEffectAction,
   Deck,
   EngineStepResult,
   GameAction,
@@ -22,19 +23,25 @@ import type {
   ZoneType,
 } from '@/types';
 import {
+  boardMayHaveAbilityRemoval,
   createFallbackCardData,
   createTokenCardInstance,
+  effectBelongsToActiveFace,
+  getActiveFaceOracleText,
   getActiveFaceTypeLine,
   getEffectiveKeywords,
+  getEffectivePowerToughness,
   hasActiveLayerEffects,
   hasFlash,
   hasKeyword,
   hasLandBackFace,
   isActiveCreature,
+  isActivePlaneswalker,
   isArtifact,
   isAura,
   isCreature,
   isEnchantment,
+  isEquipment,
   isInstant,
   isLand,
   isLegendary,
@@ -58,11 +65,14 @@ import {
 import { compileCard, compileModalModeClauses } from './compiler';
 import {
   evaluateDynamicCostReduction,
+  evaluateDynamicMetric,
   evaluateDynamicStaticKeywords,
   evaluateDynamicStaticPTBonus,
   getPlayerEmblems,
+  getPlayerEnergy,
   hasCastMatchingSpellThisTurn,
   matchesSpellCostFilter,
+  setPlayerEnergy,
 } from './dynamicRuntime';
 import {
   drawCardsForPlayer,
@@ -98,8 +108,9 @@ import {
   getSelectedModeClauses,
   handleMonarchEndStepDraw,
   handleMonarchPlayerLeftGame,
-  hasCascade,
+  countCascadeInstances,
   hasStorm,
+  parseAlternateCosts,
   parseModalChoices,
   phaseInPlayerBoard,
   resolveCascade,
@@ -142,8 +153,10 @@ import {
   eliminatePlayer,
   flushTriggerQueueAPNAP,
   getInternalTagValue,
+  getStablePlayerTagAnchor,
   isLegalAuraHost,
   moveCardToZone,
+  recordInstantSorceryCastThisTurn,
   recordTurnLandPlayed,
   recordTurnLifeChange,
   recordTurnSpellCast,
@@ -164,17 +177,940 @@ registerDynamicStaticResolvers({
 });
 registerMechanicsEffectHooks({ resolveEvokeSacrifice, exileIfFlashback });
 
-/** Check if an `ext_act:` effect ID carries an unsupported extended cost tag (cannot be activated for free!). */
-function hasUnsupportedExtendedActCost(effectId: string): boolean {
-  if (!effectId.startsWith('ext_act:')) return false;
+// ============================================================================
+// Extended Activated Cost Engine (`ext_act:<tag>[:<tag>...]:<n>`) & Special Mana Abilities
+// ============================================================================
+
+type ParsedExtActCost =
+  | { kind: 'sac'; other: boolean; filter: string; count: number }
+  | {
+      kind: 'remove_counter';
+      count: number;
+      counterType: string;
+      fromSelf: boolean;
+      targetFilter: 'creature' | 'permanent';
+      singlePermanent: boolean;
+    }
+  | { kind: 'tap'; count: number; filter: string }
+  | { kind: 'exile_gy'; filter: string; count: number }
+  | { kind: 'discard_filter'; filter: string; count: number }
+  | { kind: 'discard_hand' }
+  | { kind: 'energy'; amount: number }
+  | { kind: 'untap_self' }
+  | { kind: 'bounce'; filter: string };
+
+const EXT_WORD_COUNT: Record<string, number> = {
+  a: 1,
+  an: 1,
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+};
+
+function parseExtWordCount(token: string): number | null {
+  const clean = token.trim().toLowerCase();
+  if (/^\d+$/.test(clean)) return parseInt(clean, 10);
+  return EXT_WORD_COUNT[clean] ?? null;
+}
+
+function parseScriptedDescriptionCosts(
+  eff: CompiledCardEffect | undefined,
+  description: string,
+  cardName?: string
+): ParsedExtActCost[] {
+  if (!description) return [];
+  if (eff?.activationCost?.sacrificeSelf) return [];
+  if (eff && getStationSacrificeRequirement(eff.id)) return [];
+  if (
+    eff?.actions.some(
+      (a) =>
+        a.type === 'scripted_handler' &&
+        (a.scriptId.startsWith('altar_sac_mana:') ||
+          a.scriptId.startsWith('sac_') ||
+          a.scriptId === 'v4:jitte_activate' ||
+          a.scriptId === 'v4:koma_sac_serpent' ||
+          a.scriptId === 'koma_sac_serpent' ||
+          a.scriptId === 'v4:sivriss_activate' ||
+          a.scriptId === 'commander_effect:bolas_citadel_drain')
+    )
+  ) {
+    return [];
+  }
+  const firstLine = description.split(/\r?\n/)[0] ?? '';
+  const colonIdx = firstLine.indexOf(':');
+  if (colonIdx <= 0) return [];
+  const rawCost = firstLine
+    .slice(0, colonIdx)
+    .replace(/^[A-Za-z0-9'\s-]{2,36}\s+[—–-]\s+/, '')
+    .trim();
+  if (!rawCost) return [];
+
+  const cardLow = (cardName ?? '').trim().toLowerCase();
+  const shortCardLow = cardLow.includes(',') ? cardLow.slice(0, cardLow.indexOf(',')).trim() : cardLow;
+  const parsed: ParsedExtActCost[] = [];
+  const parts = rawCost.split(',').map((p) => p.trim()).filter(Boolean);
+
+  for (const part of parts) {
+    // Sacrifice permanent cost ("Sacrifice another creature", "Sacrifice a Food", "Sacrifice two Saprolings", "Sacrifice another creature or artifact")
+    const sacMatch = part.match(/^sacrifice\s+(.+)$/i);
+    if (sacMatch) {
+      const rest = sacMatch[1].trim();
+      const restLow = rest.toLowerCase();
+      if (
+        restLow === '~' ||
+        restLow === 'it' ||
+        /^this\s+(?:creature|artifact|enchantment|land|permanent|planeswalker)\b/.test(restLow) ||
+        (cardLow && restLow === cardLow) ||
+        (shortCardLow && restLow === shortCardLow)
+      ) {
+        continue;
+      }
+      const m = rest.match(/^(another|a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(.+)$/i);
+      if (m) {
+        const cntToken = m[1].toLowerCase();
+        const isAnother = cntToken === 'another';
+        const count = isAnother ? 1 : (parseExtWordCount(cntToken) ?? 1);
+        const objRaw = m[2].trim().toLowerCase();
+        const other = isAnother || /^other\s+/.test(objRaw);
+        const filter = objRaw
+          .replace(/^other\s+/, '')
+          .replace(/\s+you\s+control$/, '')
+          .replace(/[^a-z0-9]+/g, '_')
+          .replace(/^_|_$/g, '');
+        if (filter && filter !== 'x') {
+          parsed.push({ kind: 'sac', other, filter, count });
+        }
+      }
+      continue;
+    }
+
+    // Remove counter cost ("Remove a counter from a creature you control", "Remove six +1/+1 counters from Karlov")
+    const remMatch = part.match(
+      /^remove\s+(a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:([+-]\d+\/[+-]\d+|[a-z]+)\s+)?counters?\s+from\s+(.+)$/i
+    );
+    if (remMatch) {
+      const cnt = parseExtWordCount(remMatch[1]) ?? 1;
+      const counterType = remMatch[2] ? remMatch[2].toLowerCase() : 'any';
+      const tgt = remMatch[3].trim().toLowerCase();
+      const fromSelf = Boolean(
+        tgt === '~' ||
+        tgt === 'it' ||
+        /^this\s+(?:creature|artifact|enchantment|land|permanent|planeswalker)\b/.test(tgt) ||
+        (cardLow && tgt === cardLow) ||
+        (shortCardLow && tgt === shortCardLow)
+      );
+      const targetFilter: 'creature' | 'permanent' =
+        tgt.includes('permanent') && !tgt.includes('creature') ? 'permanent' : 'creature';
+      parsed.push({
+        kind: 'remove_counter',
+        count: cnt,
+        counterType,
+        fromSelf,
+        targetFilter,
+        singlePermanent: !tgt.includes('among'),
+      });
+    }
+  }
+
+  return parsed;
+}
+
+/**
+ * Parse all extended activation cost tags inside `ext_act:<tag1>[:<tag2>...]:<idx>`,
+ * as well as sacrifice/remove-counter costs declared in scripted (`c1k_*`, `t2k_*`) or `ext_modal:` descriptions.
+ * Returns `null` if ANY `ext_act:` tag is unsupported (preserving fail-closed #63 guardrail!).
+ */
+function parseExtendedActCostTags(
+  effectId: string,
+  description = '',
+  eff?: CompiledCardEffect,
+  cardName?: string
+): ParsedExtActCost[] | null {
+  if (!effectId.startsWith('ext_act:')) {
+    if (effectId.startsWith('ext_loyalty:')) return [];
+    return parseScriptedDescriptionCosts(eff, description, cardName);
+  }
   const parts = effectId.split(':');
-  // Format without extended cost tag is `ext_act:<n>` (2 parts); with tag is `ext_act:<tag>:<n>` (3+ parts)
-  return parts.length >= 3 && parts[1].length > 0;
+  if (parts.length < 3 || !parts[1]) return [];
+  const rawTags = parts.slice(1, -1);
+  const parsed: ParsedExtActCost[] = [];
+  const descLow = description.toLowerCase();
+  const costPortion = descLow.includes(':') ? descLow.slice(0, descLow.indexOf(':')) : descLow;
+
+  for (const rawTag of rawTags) {
+    const tag = rawTag.trim().toLowerCase();
+    if (!tag) continue;
+
+    // 1. Untap self ({Q})
+    if (tag === 'untap') {
+      parsed.push({ kind: 'untap_self' });
+      continue;
+    }
+
+    // 2. Energy payment (`energy_<N>` or `pay_e[_e]*`)
+    const enNum = tag.match(/^energy_(\d+)$/);
+    if (enNum) {
+      parsed.push({ kind: 'energy', amount: parseInt(enNum[1], 10) });
+      continue;
+    }
+    const enSym = tag.match(/^pay_(e(?:_e)*)$/);
+    if (enSym) {
+      parsed.push({ kind: 'energy', amount: enSym[1].split('_').length });
+      continue;
+    }
+
+    // 3. Sacrifice permanent (`sac_(other_)?<filter>_<N>` OR v4 `sac_(another_|a_|an_|two_|three_...)?<filter>`)
+    if (tag.startsWith('sac_')) {
+      if (/(?:^|_)x(?:_|$)|or_more/.test(tag)) return null;
+      const fmtA = tag.match(/^sac_(other_)?(.+?)_(\d+)$/);
+      if (fmtA) {
+        parsed.push({
+          kind: 'sac',
+          other: Boolean(fmtA[1]),
+          filter: fmtA[2],
+          count: Math.max(1, parseInt(fmtA[3], 10)),
+        });
+        continue;
+      }
+      const rest = tag.slice(4);
+      const other = rest.startsWith('another_') || rest.startsWith('other_');
+      const noOther = rest.replace(/^(?:another_|other_)/, '');
+      const leadCntMatch = noOther.match(/^(a|an|one|two|three|four|five|six|\d+)_(.+)$/);
+      const count = leadCntMatch ? (parseExtWordCount(leadCntMatch[1]) ?? 1) : 1;
+      const rawFilter = (leadCntMatch ? leadCntMatch[2] : noOther).replace(/_you_control$/, '');
+      if (!rawFilter || rawFilter === 'x') return null;
+      parsed.push({ kind: 'sac', other, filter: rawFilter, count });
+      continue;
+    }
+
+    // 4. Remove counter(s) (`rem_<N>_<counterType>(_self)?` OR v4 `rem_remove_<cnt>_<counter>_counters?_from_<target>`)
+    if (tag.startsWith('rem_')) {
+      if (/^rem_x_|_x_counters?/.test(tag)) return null;
+      const fmtA = tag.match(/^rem_(\d+)_(.+?)(_self)?$/);
+      if (fmtA) {
+        const fromSelf = Boolean(fmtA[3]);
+        const targetFilter: 'creature' | 'permanent' =
+          !fromSelf && /\b(?:permanent|artifact|enchantment|planeswalker)s?\b/.test(costPortion) && !/\bcreatures?\b/.test(costPortion)
+            ? 'permanent'
+            : 'creature';
+        const singlePermanent = !/\bamong\b/.test(costPortion);
+        parsed.push({
+          kind: 'remove_counter',
+          count: Math.max(1, parseInt(fmtA[1], 10)),
+          counterType: fmtA[2].replace(/_/g, ' '),
+          fromSelf,
+          targetFilter,
+          singlePermanent,
+        });
+        continue;
+      }
+      const fmtB = tag.match(/^rem_remove_(a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)_(.+?)_counters?_from_(.+)$/);
+      if (fmtB) {
+        const cnt = parseExtWordCount(fmtB[1]);
+        if (!cnt) return null;
+        let cType = fmtB[2].replace(/_/g, ' ');
+        if (cType === '1 1') {
+          cType = costPortion.includes('-1/-1') ? '-1/-1' : '+1/+1';
+        }
+        const tgtSlug = fmtB[3];
+        const fromSelf =
+          tgtSlug === 'this_creature' ||
+          tgtSlug === 'this_permanent' ||
+          tgtSlug === 'it' ||
+          (!tgtSlug.includes('a_creature') &&
+            !tgtSlug.includes('a_permanent') &&
+            !tgtSlug.includes('creatures') &&
+            !tgtSlug.includes('permanents') &&
+            !tgtSlug.includes('among_'));
+        const targetFilter: 'creature' | 'permanent' =
+          tgtSlug.includes('permanent') && !tgtSlug.includes('creature') ? 'permanent' : 'creature';
+        const singlePermanent = !tgtSlug.includes('among_') && !/\bamong\b/.test(costPortion);
+        parsed.push({ kind: 'remove_counter', count: cnt, counterType: cType, fromSelf, targetFilter, singlePermanent });
+        continue;
+      }
+      return null;
+    }
+
+    // 5. Tap untapped permanents (`tap_<N>_<filter>` OR v4 `tap_<cnt>_untapped_<filter>`)
+    if (tag.startsWith('tap_')) {
+      if (/^tap_x_|_x_untapped/.test(tag)) return null;
+      const fmtA = tag.match(/^tap_(\d+)_(.+)$/);
+      if (fmtA) {
+        parsed.push({
+          kind: 'tap',
+          count: Math.max(1, parseInt(fmtA[1], 10)),
+          filter: fmtA[2].replace(/_you_control$/, ''),
+        });
+        continue;
+      }
+      const fmtB = tag.match(/^tap_(a|an|one|two|three|four|five|\d+)_untapped_(.+)$/);
+      if (fmtB) {
+        const cnt = parseExtWordCount(fmtB[1]);
+        if (!cnt) return null;
+        parsed.push({
+          kind: 'tap',
+          count: cnt,
+          filter: fmtB[2].replace(/_you_control$/, ''),
+        });
+        continue;
+      }
+      return null;
+    }
+
+    // 6. Exile card(s) from your graveyard (`exile_gy_<filter>_<N>` OR v4 `exile_gy_<cnt>_<filter>`)
+    if (tag.startsWith('exile_gy_') && tag !== 'exile_gy_self') {
+      if (/(?:^|_)x(?:_|$)/.test(tag)) return null;
+      const fmtA = tag.match(/^exile_gy_(.+?)_(\d+)$/);
+      if (fmtA) {
+        parsed.push({
+          kind: 'exile_gy',
+          filter: fmtA[1],
+          count: Math.max(1, parseInt(fmtA[2], 10)),
+        });
+        continue;
+      }
+      const rest = tag.slice('exile_gy_'.length);
+      const lead = rest.match(/^(a|an|one|two|three|four|five|\d+)_(.+)$/);
+      const cnt = lead ? (parseExtWordCount(lead[1]) ?? 1) : 1;
+      const filt = (lead ? lead[2] : rest).replace(/_cards?$/, '') || 'card';
+      parsed.push({ kind: 'exile_gy', filter: filt, count: cnt });
+      continue;
+    }
+
+    // 7. Discard filtered card(s) / hand (`discard_hand`, `discard_<filter>_<N>`, v4 `discard_<cnt>_<filter>`)
+    if (tag === 'discard_hand') {
+      parsed.push({ kind: 'discard_hand' });
+      continue;
+    }
+    if (tag.startsWith('discard_') && tag !== 'discard_self') {
+      if (/(?:^|_)x(?:_|$)/.test(tag)) return null;
+      const fmtA = tag.match(/^discard_(.+?)_(\d+)$/);
+      if (fmtA) {
+        parsed.push({
+          kind: 'discard_filter',
+          filter: fmtA[1],
+          count: Math.max(1, parseInt(fmtA[2], 10)),
+        });
+        continue;
+      }
+      const rest = tag.slice('discard_'.length);
+      const lead = rest.match(/^(a|an|one|two|three|four|\d+)_(.+)$/);
+      const cnt = lead ? (parseExtWordCount(lead[1]) ?? 1) : 1;
+      const filt = (lead ? lead[2] : rest).replace(/_cards?$/, '') || 'card';
+      parsed.push({ kind: 'discard_filter', filter: filt, count: cnt });
+      continue;
+    }
+
+    // 8. Bounce own permanent (`bounce_<filter>`)
+    if (tag.startsWith('bounce_')) {
+      parsed.push({ kind: 'bounce', filter: tag.slice('bounce_'.length).replace(/_you_control$/, '') });
+      continue;
+    }
+
+    // Unrecognized extended cost tag (e.g. `pay_x_life`, `forage`, `exert`, non-GY `exile_*`, `mill_*`) -> fail closed!
+    return null;
+  }
+
+  return parsed;
+}
+
+// CR 702.73a: Changeling grants ONLY creature types — never artifact, enchantment, land, or spell subtypes!
+const EXT_NON_CREATURE_SUBTYPES = new Set<string>([
+  'food', 'clue', 'treasure', 'blood', 'map', 'shard', 'powerstone', 'junk', 'gold', 'incubator',
+  'vehicle', 'equipment', 'fortification', 'aura', 'saga', 'shrine', 'curse', 'class', 'case',
+  'room', 'background', 'forest', 'plains', 'island', 'swamp', 'mountain', 'desert', 'gate',
+  'cave', 'locus', 'lair', 'sphere', 'town', 'mine', 'tower', 'power-plant', 'urza', 'siege',
+  'adventure', 'arcane', 'lesson', 'trap', 'omen', 'attraction', 'contraption', 'role', 'bobblehead',
+]);
+
+/**
+ * CR 602.2: When ACTIVATE_ABILITY already paid a sacrifice cost parsed from the ability description,
+ * strip ONLY redundant `v4:sac:self:*` sub-actions on the cloned stack effect so resolution runs the
+ * remaining effects once without double-sacrificing (preserving `v4:sac:each_opponent:*` etc.!).
+ */
+function stripPaidSelfSacrificeActions(eff: CompiledCardEffect): CompiledCardEffect {
+  const descLow = (eff.description ?? '').toLowerCase();
+  const usesSacPower = /(?:sacrificed\s+creature's|its)\s+power/.test(descLow);
+  const nextActions: CompiledEffectAction[] = [];
+  for (const act of eff.actions) {
+    if (act.type === 'scripted_handler') {
+      if (act.scriptId.startsWith('v4:sac:self:')) {
+        continue;
+      }
+      if (act.scriptId.startsWith('v4:multi:')) {
+        const rawSegs = act.scriptId
+          .slice('v4:multi:'.length)
+          .split(';;')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        let strippedCreatureSac = false;
+        const kept: string[] = [];
+        for (const seg of rawSegs) {
+          if (seg.startsWith('v4:sac:self:')) {
+            if (seg.startsWith('v4:sac:self:creature')) strippedCreatureSac = true;
+            continue;
+          }
+          kept.push(seg);
+        }
+        if (kept.length === 0) continue;
+        const rewritten =
+          strippedCreatureSac && usesSacPower
+            ? kept.map((seg) => seg.replace(/:greatest_power\b/g, ':sac_power'))
+            : kept;
+        nextActions.push({
+          type: 'scripted_handler',
+          scriptId: rewritten.length === 1 ? rewritten[0] : `v4:multi:${rewritten.join(';;')}`,
+        });
+        continue;
+      }
+    }
+    nextActions.push(act);
+  }
+  return { ...eff, actions: nextActions };
+}
+
+/** Check if an `ext_act:` effect ID carries an unsupported extended cost tag (cannot be activated for free!). */
+function hasUnsupportedExtendedActCost(effectId: string, description = ''): boolean {
+  if (!effectId.startsWith('ext_act:')) return false;
+  return parseExtendedActCostTags(effectId, description) === null;
+}
+
+function cardMatchesExtFilter(
+  state: GameState,
+  inst: CardInstance,
+  rawFilter: string,
+  checkBattlefieldActive: boolean
+): boolean {
+  let f = rawFilter
+    .trim()
+    .toLowerCase()
+    .replace(/^an?_/, '')
+    .replace(/_cards?$/, '')
+    .replace(/_and_or_/g, '_or_');
+  if (f.includes('_or_')) {
+    return f.split('_or_').some((part) => cardMatchesExtFilter(state, inst, part, checkBattlefieldActive));
+  }
+  const card = inst.card;
+  const tl = card.typeLine.toLowerCase();
+  if (!f || f === 'card' || f === 'permanent' || f === 'permanents' || f === 'any') return true;
+  if (f.startsWith('nontoken_')) {
+    if (inst.isToken) return false;
+    f = f.slice('nontoken_'.length);
+  }
+  if (f.endsWith('_token') || f.endsWith('_tokens')) {
+    if (!inst.isToken) return false;
+    f = f.replace(/_tokens?$/, '');
+  }
+  if (f.startsWith('nonland_')) {
+    if (isLand(card)) return false;
+    f = f.slice('nonland_'.length);
+  }
+  if (f.startsWith('noncreature_')) {
+    const isCreaNow = checkBattlefieldActive ? isActiveCreature(inst, state.turnNumber) : isCreature(card);
+    if (isCreaNow) return false;
+    f = f.slice('noncreature_'.length);
+  }
+  const colPrefix = f.match(/^(white|blue|black|red|green)_(.+)$/);
+  if (colPrefix) {
+    const colMap: Record<string, ManaColor> = { white: 'W', blue: 'U', black: 'B', red: 'R', green: 'G' };
+    if (!card.colors.includes(colMap[colPrefix[1]])) return false;
+    f = colPrefix[2];
+  }
+  // Singularize common plurals (`tokens` -> `token`, `artifacts` -> `artifact`, `foods` -> `food`, `spirits` -> `spirit`)
+  const sing = f.endsWith('ies') ? `${f.slice(0, -3)}y` : f.endsWith('s') && f.length > 3 ? f.slice(0, -1) : f;
+  if (sing === 'token') return inst.isToken;
+  if (sing === 'creature') return checkBattlefieldActive ? isActiveCreature(inst, state.turnNumber) : isCreature(card);
+  if (sing === 'artifact_creature') {
+    const isCreaNow = checkBattlefieldActive ? isActiveCreature(inst, state.turnNumber) : isCreature(card);
+    return isArtifact(card) && isCreaNow;
+  }
+  if (sing === 'artifact') return isArtifact(card);
+  if (sing === 'enchantment') return isEnchantment(card);
+  if (sing === 'land') return isLand(card);
+  if (sing === 'planeswalker') return isPlaneswalker(card);
+  if (sing === 'equipment') return isEquipment(card);
+  if (sing === 'aura') return isAura(card);
+  if (sing === 'instant') return isInstant(card);
+  if (sing === 'sorcery') return isSorcery(card);
+  if (sing === 'instant_or_sorcery') return isInstant(card) || isSorcery(card);
+  if (sing === 'historic') return isArtifact(card) || isLegendary(card) || tl.includes('saga');
+  if (sing === 'legendary') return isLegendary(card);
+  if (sing === 'permanent' || sing === 'card') return true;
+  if (tl.includes(sing)) return true;
+  // CR 702.73a: Changeling creatures have all CREATURE types only (never Food, Clue, Treasure, Forest, etc.!)
+  if (
+    !EXT_NON_CREATURE_SUBTYPES.has(sing) &&
+    (checkBattlefieldActive ? isActiveCreature(inst, state.turnNumber) : isCreature(card)) &&
+    hasKeyword(card.keywords, 'changeling')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function selectExtendedActCostResources(
+  state: GameState,
+  player: PlayerState,
+  perm: CardInstance,
+  eff: CompiledCardEffect,
+  costs: ParsedExtActCost[],
+  excludedTapIds?: ReadonlySet<string>
+): {
+  ok: boolean;
+  error?: string;
+  sacIds: string[];
+  tapIds: string[];
+  exileGyIds: string[];
+  discardIds: string[];
+  bounceIds: string[];
+  counterRemovals: Array<{ instanceId: string; counterType: string; count: number }>;
+  energyCost: number;
+  untapSelf: boolean;
+} {
+  const empty = {
+    ok: false,
+    sacIds: [] as string[],
+    tapIds: [] as string[],
+    exileGyIds: [] as string[],
+    discardIds: [] as string[],
+    bounceIds: [] as string[],
+    counterRemovals: [] as Array<{ instanceId: string; counterType: string; count: number }>,
+    energyCost: 0,
+    untapSelf: false,
+  };
+  const reservedSac = new Set<string>();
+  const reservedTap = new Set<string>(excludedTapIds ?? []);
+  if (eff.activationCost?.tap) reservedTap.add(perm.instanceId);
+  const reservedGy = new Set<string>();
+  const reservedHand = new Set<string>();
+  const reservedBounce = new Set<string>();
+  const counterDeductions = new Map<string, number>();
+
+  for (const c of costs) {
+    switch (c.kind) {
+      case 'untap_self':
+        if (!perm.tapped) return { ...empty, error: `${perm.card.name} must be tapped to pay {Q}.` };
+        if (
+          isActiveCreature(perm, state.turnNumber) &&
+          perm.summoningSick &&
+          !hasKeyword(getEffectiveKeywords(state, perm.instanceId), 'haste')
+        ) {
+          return { ...empty, error: `${perm.card.name} has summoning sickness.` };
+        }
+        empty.untapSelf = true;
+        break;
+      case 'energy': {
+        empty.energyCost += c.amount;
+        if (getPlayerEnergy(state, player.id) < empty.energyCost) {
+          return { ...empty, error: `Requires ${empty.energyCost} energy counters.` };
+        }
+        break;
+      }
+      case 'sac': {
+        const candidates = state.zones.battlefield
+          .map((id) => state.cards[id])
+          .filter((inst): inst is CardInstance => {
+            if (!inst || isPhasedOut(inst) || inst.controllerId !== player.id) return false;
+            if (reservedSac.has(inst.instanceId)) return false;
+            if (c.other && inst.instanceId === perm.instanceId) return false;
+            return cardMatchesExtFilter(state, inst, c.filter, true);
+          })
+          // Prefer sacrificing tokens first, then lowest-CMC / lowest-power non-commander non-source, then source, then commander DEAD LAST!
+          .sort((a, b) => {
+            const rank = (x: CardInstance) =>
+              x.isCommander ? 4 : x.instanceId === perm.instanceId ? 3 : x.isToken ? 0 : 1;
+            const rDiff = rank(a) - rank(b);
+            if (rDiff !== 0) return rDiff;
+            const cmcDiff = (a.card.cmc ?? 0) - (b.card.cmc ?? 0);
+            if (cmcDiff !== 0) return cmcDiff;
+            const pA = isActiveCreature(a, state.turnNumber) ? (getEffectivePowerToughness(state, a.instanceId)?.power ?? 0) : 0;
+            const pB = isActiveCreature(b, state.turnNumber) ? (getEffectivePowerToughness(state, b.instanceId)?.power ?? 0) : 0;
+            return pA - pB;
+          });
+        if (candidates.length < c.count) {
+          return { ...empty, error: `Requires sacrificing ${c.count} ${c.filter.replace(/_/g, ' ')}(s).` };
+        }
+        for (let i = 0; i < c.count; i++) {
+          reservedSac.add(candidates[i].instanceId);
+          empty.sacIds.push(candidates[i].instanceId);
+        }
+        break;
+      }
+      case 'remove_counter': {
+        const getAvailForCounter = (inst: CardInstance, ct: string): { type: string; avail: number } => {
+          if (ct !== 'any') {
+            const key = `${inst.instanceId}::${ct}`;
+            return { type: ct, avail: Math.max(0, (inst.counters[ct] ?? 0) - (counterDeductions.get(key) ?? 0)) };
+          }
+          let bestType = '+1/+1';
+          let bestAvail = 0;
+          for (const [k, v] of Object.entries(inst.counters)) {
+            if (k.startsWith('__') || k === 'loyalty_activated_turn' || v <= 0) continue;
+            const key = `${inst.instanceId}::${k}`;
+            const avail = Math.max(0, v - (counterDeductions.get(key) ?? 0));
+            if (avail > bestAvail) {
+              bestAvail = avail;
+              bestType = k;
+            }
+          }
+          return { type: bestType, avail: bestAvail };
+        };
+        const pool = c.fromSelf
+          ? [perm]
+          : state.zones.battlefield
+              .map((id) => state.cards[id])
+              .filter((inst): inst is CardInstance => {
+                if (!inst || isPhasedOut(inst) || inst.controllerId !== player.id) return false;
+                if (c.targetFilter === 'creature' && !isActiveCreature(inst, state.turnNumber)) return false;
+                return true;
+              })
+              .sort((a, b) => {
+                // Prefer non-commanders with counters, breaking ties by highest available counters
+                const rA = a.isCommander ? 1 : 0;
+                const rB = b.isCommander ? 1 : 0;
+                const availA = getAvailForCounter(a, c.counterType).avail;
+                const availB = getAvailForCounter(b, c.counterType).avail;
+                if (c.singlePermanent) {
+                  const okA = availA >= c.count ? 0 : 1;
+                  const okB = availB >= c.count ? 0 : 1;
+                  if (okA !== okB) return okA - okB;
+                }
+                if (rA !== rB) return rA - rB;
+                return availB - availA;
+              });
+        if (c.singlePermanent) {
+          let chosenType = c.counterType;
+          const singleHolder = pool.find((inst) => {
+            const info = getAvailForCounter(inst, c.counterType);
+            if (info.avail >= c.count) {
+              chosenType = info.type;
+              return true;
+            }
+            return false;
+          });
+          if (!singleHolder) {
+            return { ...empty, error: `Requires removing ${c.count} ${c.counterType} counter(s).` };
+          }
+          const key = `${singleHolder.instanceId}::${chosenType}`;
+          counterDeductions.set(key, (counterDeductions.get(key) ?? 0) + c.count);
+          empty.counterRemovals.push({ instanceId: singleHolder.instanceId, counterType: chosenType, count: c.count });
+        } else {
+          let remaining = c.count;
+          for (const inst of pool) {
+            if (remaining <= 0) break;
+            const info = getAvailForCounter(inst, c.counterType);
+            if (info.avail <= 0) continue;
+            const key = `${inst.instanceId}::${info.type}`;
+            const already = counterDeductions.get(key) ?? 0;
+            const take = Math.min(info.avail, remaining);
+            counterDeductions.set(key, already + take);
+            empty.counterRemovals.push({ instanceId: inst.instanceId, counterType: info.type, count: take });
+            remaining -= take;
+          }
+          if (remaining > 0) {
+            return { ...empty, error: `Requires removing ${c.count} ${c.counterType} counter(s).` };
+          }
+        }
+        break;
+      }
+      case 'tap': {
+        // CR 302.6: Tapping untapped permanents as an activation cost does NOT require haste (no {T} symbol!).
+        const candidates = state.zones.battlefield
+          .map((id) => state.cards[id])
+          .filter((inst): inst is CardInstance => {
+            if (!inst || isPhasedOut(inst) || inst.controllerId !== player.id || inst.tapped) return false;
+            if (reservedTap.has(inst.instanceId) || reservedSac.has(inst.instanceId)) return false;
+            return cardMatchesExtFilter(state, inst, c.filter, true);
+          })
+          .sort((a, b) => {
+            const rank = (x: CardInstance) =>
+              x.instanceId === perm.instanceId ? 3 : x.isCommander ? 2 : x.isToken ? 0 : 1;
+            const rDiff = rank(a) - rank(b);
+            if (rDiff !== 0) return rDiff;
+            return (a.card.cmc ?? 0) - (b.card.cmc ?? 0);
+          });
+        if (candidates.length < c.count) {
+          return { ...empty, error: `Requires tapping ${c.count} untapped ${c.filter.replace(/_/g, ' ')}(s).` };
+        }
+        for (let i = 0; i < c.count; i++) {
+          reservedTap.add(candidates[i].instanceId);
+          empty.tapIds.push(candidates[i].instanceId);
+        }
+        break;
+      }
+      case 'exile_gy': {
+        const gy = state.zones.graveyards[player.id] ?? [];
+        const candidates = gy
+          .map((id) => state.cards[id])
+          .filter(
+            (inst): inst is CardInstance =>
+              Boolean(inst && !reservedGy.has(inst.instanceId) && cardMatchesExtFilter(state, inst, c.filter, false))
+          );
+        if (candidates.length < c.count) {
+          return { ...empty, error: `Requires exiling ${c.count} ${c.filter.replace(/_/g, ' ')} card(s) from graveyard.` };
+        }
+        for (let i = 0; i < c.count; i++) {
+          reservedGy.add(candidates[i].instanceId);
+          empty.exileGyIds.push(candidates[i].instanceId);
+        }
+        break;
+      }
+      case 'discard_hand': {
+        const hand = state.zones.hands[player.id] ?? [];
+        for (const id of hand) {
+          if (!reservedHand.has(id)) {
+            reservedHand.add(id);
+            empty.discardIds.push(id);
+          }
+        }
+        break;
+      }
+      case 'discard_filter': {
+        const hand = state.zones.hands[player.id] ?? [];
+        const candidates = hand
+          .map((id) => state.cards[id])
+          .filter(
+            (inst): inst is CardInstance =>
+              Boolean(inst && !reservedHand.has(inst.instanceId) && cardMatchesExtFilter(state, inst, c.filter, false))
+          );
+        if (candidates.length < c.count) {
+          return { ...empty, error: `Requires discarding ${c.count} ${c.filter.replace(/_/g, ' ')} card(s).` };
+        }
+        for (let i = 0; i < c.count; i++) {
+          reservedHand.add(candidates[i].instanceId);
+          empty.discardIds.push(candidates[i].instanceId);
+        }
+        break;
+      }
+      case 'bounce': {
+        const bounceCandidates = state.zones.battlefield
+          .map((id) => state.cards[id])
+          .filter(
+            (inst): inst is CardInstance =>
+              Boolean(
+                inst &&
+                  !isPhasedOut(inst) &&
+                  inst.controllerId === player.id &&
+                  !reservedBounce.has(inst.instanceId) &&
+                  !reservedSac.has(inst.instanceId) &&
+                  cardMatchesExtFilter(state, inst, c.filter, true)
+              )
+          )
+          .sort((a, b) => {
+            const rank = (x: CardInstance) =>
+              x.isCommander ? 3 : x.instanceId === perm.instanceId ? 2 : x.isToken ? 0 : 1;
+            const rDiff = rank(a) - rank(b);
+            if (rDiff !== 0) return rDiff;
+            return (a.card.cmc ?? 0) - (b.card.cmc ?? 0);
+          });
+        const cand = bounceCandidates[0];
+        if (!cand) {
+          return { ...empty, error: `Requires returning a ${c.filter.replace(/_/g, ' ')} to hand.` };
+        }
+        reservedBounce.add(cand.instanceId);
+        empty.bounceIds.push(cand.instanceId);
+        break;
+      }
+    }
+  }
+
+  return { ...empty, ok: true };
+}
+
+/** Check sorcery-speed, turn-phase, and once-each-turn activation restrictions from effect descriptions. */
+export function checkActivationRestrictions(
+  state: GameState,
+  perm: CardInstance,
+  eff: CompiledCardEffect,
+  isActive: boolean,
+  isMainPhase: boolean
+): string | null {
+  const desc = (eff.description ?? '').toLowerCase();
+  if (/activate\s+only\s+as\s+a\s+sorcery/.test(desc) && (!isActive || !isMainPhase || state.stack.length > 0)) {
+    return `${perm.card.name}'s ability can only be activated as a sorcery.`;
+  }
+  if (/activate\s+only\s+during\s+your\s+turn/.test(desc) && !isActive) {
+    return `${perm.card.name}'s ability can only be activated during your turn.`;
+  }
+  if (/activate\s+only\s+during\s+combat/.test(desc) && state.phase !== 'combat') {
+    return `${perm.card.name}'s ability can only be activated during combat.`;
+  }
+  if (/(?:activate\s+(?:only\s+)?once\s+each\s+turn|only\s+once\s+each\s+turn|\bonce\s+each\s+turn\.)/.test(desc)) {
+    const onceKey = `act_once_${eff.id.replace(/[^a-z0-9_]/gi, '')}`;
+    if (getInternalTagValue(perm, onceKey) === String(state.turnNumber)) {
+      return `${perm.card.name}'s ability can only be activated once each turn.`;
+    }
+  }
+  const lifeMoreMatch = desc.match(
+    /activate\s+only\s+if\s+you\s+have\s+at\s+least\s+(\d+)\s+life\s+more\s+than\s+your\s+starting\s+life\s+total/
+  );
+  if (lifeMoreMatch) {
+    const reqLife = state.settings.startingLife + (parseInt(lifeMoreMatch[1], 10) || 0);
+    const ctrl = state.players.find((p) => p.id === perm.controllerId);
+    if (ctrl && ctrl.life < reqLife) {
+      return `${perm.card.name}'s ability can only be activated with at least ${reqLife} life.`;
+    }
+  }
+  return null;
+}
+
+/** Detect pure mana abilities on extended-cost `ext_act:<tag>:<n>` effects (CR 605.3b — resolve immediately without using the stack!). */
+function isPureExtendedManaAbility(eff: CompiledCardEffect, hasExtCosts: boolean): boolean {
+  if (!hasExtCosts || !eff.id.startsWith('ext_act:') || eff.actions.length === 0) return false;
+  return eff.actions.every(
+    (a) =>
+      a.type === 'add_mana' ||
+      (a.type === 'scripted_handler' &&
+        (a.scriptId.startsWith('v4:mana_add:') || a.scriptId.startsWith('v4:mana_scaled:')))
+  );
+}
+
+/** Detect special non-tap or token/artifact-tapping `mana_ability` entries handled directly in ACTIVATE_ABILITY (Vivi, Baylen, Urza LHA, Hazel). */
+function getSpecialDirectManaKind(
+  perm: CardInstance,
+  eff: CompiledCardEffect
+): 'vivi' | 'baylen' | 'urza_lha' | 'hazel' | null {
+  if (eff.timing !== 'mana_ability') return null;
+  const pName = perm.card.name.toLowerCase();
+  const desc = (eff.description ?? '').toLowerCase();
+  if (pName === 'vivi ornitier') {
+    return 'vivi';
+  }
+  if (pName === 'baylen, the haymaker' || /^tap\s+two\s+untapped\s+tokens\s+you\s+control\s*:/.test(desc)) {
+    return 'baylen';
+  }
+  if (
+    pName === 'urza, lord high artificer' ||
+    /^tap\s+an\s+untapped\s+artifact\s+you\s+control\s*:/.test(desc)
+  ) {
+    return 'urza_lha';
+  }
+  if (pName === 'hazel of the rootbloom' || /pay\s+2\s+life,\s*tap\s+x\s+untapped\s+tokens/.test(desc)) {
+    return 'hazel';
+  }
+  return null;
+}
+
+function canActivateSpecialDirectMana(
+  state: GameState,
+  player: PlayerState,
+  perm: CardInstance,
+  eff: CompiledCardEffect,
+  kind: 'vivi' | 'baylen' | 'urza_lha' | 'hazel',
+  isActive: boolean
+): boolean {
+  if (kind === 'vivi') {
+    if (!isActive) return false;
+    const onceKey = `act_once_${eff.id.replace(/[^a-z0-9_]/gi, '')}`;
+    return getInternalTagValue(perm, onceKey) !== String(state.turnNumber);
+  }
+  if (kind === 'baylen') {
+    let untappedTokens = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (c && !isPhasedOut(c) && c.controllerId === player.id && c.isToken && !c.tapped) {
+        untappedTokens++;
+        if (untappedTokens >= 2) return true;
+      }
+    }
+    return false;
+  }
+  if (kind === 'urza_lha') {
+    return state.zones.battlefield.some((id) => {
+      const c = state.cards[id];
+      return Boolean(c && !isPhasedOut(c) && c.controllerId === player.id && isArtifact(c.card) && !c.tapped);
+    });
+  }
+  if (kind === 'hazel') {
+    if (perm.tapped) return false;
+    if (
+      isActiveCreature(perm, state.turnNumber) &&
+      perm.summoningSick &&
+      !hasKeyword(getEffectiveKeywords(state, perm.instanceId), 'haste')
+    ) {
+      return false;
+    }
+    if (player.life < 2 || applyLifeChangeReplacements(state, player.id, -2).blocked) return false;
+    return state.zones.battlefield.some((id) => {
+      const c = state.cards[id];
+      return Boolean(
+        c &&
+          !isPhasedOut(c) &&
+          c.controllerId === player.id &&
+          c.isToken &&
+          !c.tapped &&
+          c.instanceId !== perm.instanceId
+      );
+    });
+  }
+  return false;
+}
+
+/** Return the required permanent sacrifice type for dedicated supported station activated abilities. */
+function getStationSacrificeRequirement(effectId: string): 'creature' | 'artifact' | null {
+  if (effectId === 't2k_blasting_station_act') return 'creature';
+  if (effectId === 't2k_grinding_station_act') return 'artifact';
+  return null;
+}
+
+/** Find eligible battlefield sacrifice candidates for supported station activated abilities (tokens/low-MV other permanents first, self last). */
+function findStationSacrificeCandidates(
+  state: GameState,
+  playerId: string,
+  reqType: 'creature' | 'artifact',
+  sourceId: string,
+  boardLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+): CardInstance[] {
+  const matches: CardInstance[] = [];
+  for (const bid of state.zones.battlefield) {
+    const c = state.cards[bid];
+    if (!c || c.controllerId !== playerId || isPhasedOut(c)) continue;
+    const ok =
+      reqType === 'creature'
+        ? (boardLayerMap?.[bid]?.isCreature ?? isActiveCreature(c, state.turnNumber))
+        : (boardLayerMap?.[bid]?.isArtifact ?? (!c.faceDown && isArtifact(c.card)));
+    if (ok) matches.push(c);
+  }
+  matches.sort((a, b) => {
+    const aSelf = a.instanceId === sourceId ? 1 : 0;
+    const bSelf = b.instanceId === sourceId ? 1 : 0;
+    if (aSelf !== bSelf) return aSelf - bSelf;
+    const aTok = a.isToken ? 0 : 1;
+    const bTok = b.isToken ? 0 : 1;
+    if (aTok !== bTok) return aTok - bTok;
+    const aCmd = a.isCommander ? 1 : 0;
+    const bCmd = b.isCommander ? 1 : 0;
+    if (aCmd !== bCmd) return aCmd - bCmd;
+    return (a.card.cmc ?? 0) - (b.card.cmc ?? 0);
+  });
+  return matches;
+}
+
+/** Extract an Overload alternate mana cost string if `card` has Overload (CR 702.96). */
+function getOverloadCostString(card: CardData): string | null {
+  const parsed = parseAlternateCosts(card.oracleText ?? '').overload?.cost;
+  if (parsed) return parsed;
+  const lowName = card.name.trim().toLowerCase();
+  if (lowName === 'vandalblast') return '{4}{R}';
+  if (lowName === 'cyclonic rift') return '{6}{U}';
+  if (lowName === 'mizzium mortars') return '{3}{R}{R}{R}';
+  return null;
 }
 
 /** Resolve the 0-based loyalty ability index on a Planeswalker for an `ext_loyalty:` effect. */
-function findLoyaltyAbilityIndex(card: CardInstance['card'], eff: CompiledCardEffect): number {
-  const abilities = parseLoyaltyAbilities(card);
+function findLoyaltyAbilityIndex(
+  card: CardInstance['card'],
+  eff: CompiledCardEffect,
+  activeFaceIndex = 0
+): number {
+  const abilities = parseLoyaltyAbilities(card, activeFaceIndex);
   const byLine = abilities.findIndex(
     (a) => a.fullLine.trim().toLowerCase() === eff.description.trim().toLowerCase()
   );
@@ -299,6 +1235,12 @@ function cloneCardInstance(c: CardInstance): CardInstance {
       ? c.revealedTo.length === 0
         ? []
         : c.revealedTo.slice()
+      : undefined,
+    lastKnownInfo: c.lastKnownInfo
+      ? {
+          ...c.lastKnownInfo,
+          counters: c.lastKnownInfo.counters ? cloneCounters(c.lastKnownInfo.counters) : undefined,
+        }
       : undefined,
   };
 }
@@ -856,11 +1798,18 @@ function collectGlobalFlashGrantors(
     const pName = perm.card.name.toLowerCase();
     if (pName !== 'tidal barracuda' && perm.controllerId !== playerId) continue;
 
-    const oracle = (perm.card.oracleText ?? '').toLowerCase();
+    // Gate DFC flash grantors strictly to the active face (e.g. Heliod, the Radiant Dawn front face must NOT grant Flash!)
+    const oracle = getActiveFaceOracleText(perm).toLowerCase();
+    const firstFlashMatch = oracle.match(
+      /the\s+first\s+([a-z\s]*?)spell\s+you\s+cast\s+each\s+turn\b[^.\n]*\bas\s+though\s+it\s+had\s+flash/i
+    );
+    const isRadagast = pName === 'radagast of rhosgobel';
     if (
       !GLOBAL_FLASH_GRANTOR_NAMES.has(pName) &&
       !oracle.includes('as though they had flash') &&
-      !oracle.includes('as though it had flash')
+      !oracle.includes('as though it had flash') &&
+      !firstFlashMatch &&
+      !isRadagast
     ) {
       continue;
     }
@@ -880,16 +1829,11 @@ function collectGlobalFlashGrantors(
       /you\s+may\s+cast\s+spells\s+as\s+though\s+they\s+had\s+flash/.test(oracle);
 
     let firstSpellFilter: string | undefined;
-    if (pName === 'radagast of rhosgobel') {
+    if (isRadagast) {
       firstSpellFilter = 'creature';
-    } else {
-      const firstFlashMatch = oracle.match(
-        /the\s+first\s+([a-z\s]*?)spell\s+you\s+cast\s+each\s+turn[^.\n]*as\s+though\s+it\s+had\s+flash/
-      );
-      if (firstFlashMatch) {
-        const raw = firstFlashMatch[1].trim();
-        firstSpellFilter = raw === '' ? 'any' : raw === 'instant or sorcery' ? 'instant_sorcery' : raw;
-      }
+    } else if (firstFlashMatch) {
+      const raw = firstFlashMatch[1].trim();
+      firstSpellFilter = raw === '' ? 'any' : raw === 'instant or sorcery' ? 'instant_sorcery' : raw;
     }
 
     if (!grantsAll && !firstSpellFilter && !GLOBAL_FLASH_GRANTOR_NAMES.has(pName)) {
@@ -897,6 +1841,7 @@ function collectGlobalFlashGrantors(
       grantsAll = compiled.effects.some(
         (e) =>
           e.timing === 'static' &&
+          effectBelongsToActiveFace(perm, e, compiled.effects) &&
           e.actions.some(
             (a) =>
               a.type === 'scripted_handler' &&
@@ -910,6 +1855,7 @@ function collectGlobalFlashGrantors(
         compiled.effects.some(
           (e) =>
             e.timing === 'static' &&
+            effectBelongsToActiveFace(perm, e, compiled.effects) &&
             e.actions.some(
               (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:static:ability:first_creature_flash'
             )
@@ -1035,10 +1981,11 @@ export function computeEffectiveSpellCost(
   state: GameState,
   player: PlayerState,
   cardInst: CardInstance,
-  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
+  options?: { overload?: boolean }
 ): { cost: ReturnType<typeof parseManaCost>; additionalGeneric: number } {
   const exilePerm = getExilePlayPermission(state, player, cardInst);
-  if (exilePerm.allowed && exilePerm.freeCast) {
+  if (!options?.overload && exilePerm.allowed && exilePerm.freeCast) {
     return { cost: parseManaCost(''), additionalGeneric: 0 };
   }
 
@@ -1047,15 +1994,16 @@ export function computeEffectiveSpellCost(
       ? (player.commanderTax[cardInst.instanceId] ?? 0)
       : 0;
 
-  if (isFreeWithCommander(state, player, cardInst, precomputedLayerMap)) {
+  if (!options?.overload && isFreeWithCommander(state, player, cardInst, precomputedLayerMap)) {
     return { cost: parseManaCost(''), additionalGeneric: tax };
   }
 
+  const overloadCostStr = options?.overload ? getOverloadCostString(cardInst.card) : null;
   const activeFaceMana =
     cardInst.activeFaceIndex !== undefined
       ? cardInst.card.cardFaces?.[cardInst.activeFaceIndex]?.manaCost
       : undefined;
-  const baseCost = parseManaCost(activeFaceMana ?? cardInst.card.manaCost);
+  const baseCost = parseManaCost(overloadCostStr ?? activeFaceMana ?? cardInst.card.manaCost);
   const reduction =
     getExtendedSpellCostReduction(state, player, cardInst, precomputedLayerMap) +
     evaluateDynamicCostReduction(state, player, cardInst, {
@@ -1116,14 +2064,15 @@ export function getLegalTargetsForKind(
 
   if (
     kind === 'spell' ||
+    kind === 'spell_or_ability' ||
     kind === 'noncreature_spell' ||
     kind === 'instant_spell' ||
     kind === 'sorcery_spell'
   ) {
     for (let i = state.stack.length - 1; i >= 0; i--) {
       const item = state.stack[i];
-      if (item.kind !== 'spell') continue;
       if (excludeStackItemId && item.id === excludeStackItemId) continue;
+      if (kind !== 'spell_or_ability' && item.kind !== 'spell') continue;
       if (kind === 'noncreature_spell' && item.card && isCreature(item.card)) continue;
       if (kind === 'sorcery_spell' && (!item.card || !isSorcery(item.card))) continue;
       if (kind === 'instant_spell' && (!item.card || !isInstant(item.card))) continue;
@@ -1158,45 +2107,39 @@ export function getLegalTargetsForKind(
   const resolvedLayerMap =
     precomputedLayerMap !== undefined
       ? precomputedLayerMap
-      : kind === 'forest' && hasActiveLayerEffects(state)
+      : hasActiveLayerEffects(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
 
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst) continue;
+    const chars = resolvedLayerMap?.[id];
+    const isCrea = chars ? chars.isCreature : isActiveCreature(inst, state.turnNumber);
+    const isArt = chars ? chars.isArtifact : isArtifact(inst.card);
+    const isEnch = chars ? chars.isEnchantment : isEnchantment(inst.card);
+    const isLnd = chars ? chars.isLand : isLand(inst.card);
+    const isPw = chars ? chars.isPlaneswalker : isActivePlaneswalker(inst);
     // Check O(1) type/controller filters BEFORE `canTargetPermanent` (avoids keyword/layer checks on mismatched types!)
-    if (kind === 'creature' && !isCreature(inst.card)) continue;
-    if (kind === 'artifact' && !isArtifact(inst.card)) continue;
-    if (kind === 'enchantment' && !isEnchantment(inst.card)) continue;
-    if (kind === 'artifact_or_enchantment' && !isArtifact(inst.card) && !isEnchantment(inst.card))
-      continue;
-    if (kind === 'own_creature' && (inst.controllerId !== controllerId || !isCreature(inst.card)))
-      continue;
-    if (kind === 'opponent_creature' && (inst.controllerId === controllerId || !isCreature(inst.card)))
-      continue;
-    if (kind === 'land' && !isLand(inst.card)) continue;
-    if (kind === 'own_land' && (inst.controllerId !== controllerId || !isLand(inst.card))) continue;
+    if (kind === 'creature' && !isCrea) continue;
+    if (kind === 'artifact' && !isArt) continue;
+    if (kind === 'enchantment' && !isEnch) continue;
+    if (kind === 'artifact_or_enchantment' && !isArt && !isEnch) continue;
+    if (kind === 'own_creature' && (inst.controllerId !== controllerId || !isCrea)) continue;
+    if (kind === 'opponent_creature' && (inst.controllerId === controllerId || !isCrea)) continue;
+    if (kind === 'land' && !isLnd) continue;
+    if (kind === 'own_land' && (inst.controllerId !== controllerId || !isLnd)) continue;
     if (kind === 'forest') {
-      const chars = resolvedLayerMap?.[id];
       const isForest = chars
         ? chars.subtypes.some((s) => s.toLowerCase() === 'forest')
         : inst.card.typeLine.toLowerCase().includes('forest');
       if (!isForest) continue;
     }
     if (kind === 'own_permanent' && inst.controllerId !== controllerId) continue;
-    if (kind === 'nonland_permanent' && isLand(inst.card)) continue;
-    if (kind === 'creature_or_planeswalker' && !isCreature(inst.card) && !isPlaneswalker(inst.card))
-      continue;
-    if (
-      kind === 'creature_land_or_planeswalker' &&
-      !isCreature(inst.card) &&
-      !isLand(inst.card) &&
-      !isPlaneswalker(inst.card)
-    ) {
-      continue;
-    }
-    if (kind === 'any' && !isCreature(inst.card) && !isPlaneswalker(inst.card)) continue;
+    if (kind === 'nonland_permanent' && isLnd) continue;
+    if (kind === 'creature_or_planeswalker' && !isCrea && !isPw) continue;
+    if (kind === 'creature_land_or_planeswalker' && !isCrea && !isLnd && !isPw) continue;
+    if (kind === 'any' && !isCrea && !isPw) continue;
     if (!canTargetPermanent(state, id, controllerId, precomputedLayerMap)) continue;
     refs.push({ type: 'card', instanceId: id });
   }
@@ -1268,14 +2211,14 @@ function isValidExplicitTarget(
     if (sItem.kind === 'activated_ability' || sItem.kind === 'triggered_ability') {
       const srcOracle = (sourceCardInst?.card.oracleText ?? '').toLowerCase();
       const targetsLoyalty = /\bloyalty\s+ability\b/.test(srcOracle);
-      const targetsAbility =
-        targetsLoyalty || /\b(?:activated|triggered)\s+ability\b|\bability\b/.test(srcOracle);
-      if (!targetsAbility) return false;
       if (targetsLoyalty) {
         return sItem.kind === 'activated_ability' && Boolean(sItem.card && isPlaneswalker(sItem.card));
       }
-      return true;
+      if (reqKind === 'spell_or_ability') return true;
+      const targetsAbility = /\b(?:activated|triggered)\s+ability\b|\bability\b/.test(srcOracle);
+      return targetsAbility;
     }
+    if (reqKind === 'spell_or_ability') return true;
     if (sItem.kind !== 'spell') return false;
     if (reqKind === 'noncreature_spell' && sItem.card && isCreature(sItem.card)) return false;
     if (reqKind === 'sorcery_spell' && (!sItem.card || !isSorcery(sItem.card))) return false;
@@ -1320,10 +2263,8 @@ function isValidExplicitTarget(
   const layerMap =
     precomputedLayerMap !== undefined
       ? precomputedLayerMap
-      : (sourceCardInst && isAura(sourceCardInst.card)) || reqKind === 'forest'
-        ? hasActiveLayerEffects(state)
-          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-          : null
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
 
   // Enforce exact `isLegalAuraHost` parity for battlefield Aura spells (Chained to the Rocks, Utopia Sprawl + Yavimaya, etc.)
@@ -1337,27 +2278,33 @@ function isValidExplicitTarget(
 
   if (!reqKind) return true;
 
+  const chars = layerMap?.[card.instanceId];
+  const isCrea = chars ? chars.isCreature : isActiveCreature(card, state.turnNumber);
+  const isArt = chars ? chars.isArtifact : isArtifact(card.card);
+  const isEnch = chars ? chars.isEnchantment : isEnchantment(card.card);
+  const isLnd = chars ? chars.isLand : isLand(card.card);
+  const isPw = chars ? chars.isPlaneswalker : isActivePlaneswalker(card);
+
   switch (reqKind) {
     case 'creature':
-      return isCreature(card.card);
+      return isCrea;
     case 'artifact':
-      return isArtifact(card.card);
+      return isArt;
     case 'enchantment':
-      return isEnchantment(card.card);
+      return isEnch;
     case 'artifact_or_enchantment':
-      return isArtifact(card.card) || isEnchantment(card.card);
+      return isArt || isEnch;
     case 'nonland_permanent':
-      return !isLand(card.card);
+      return !isLnd;
     case 'own_creature':
-      return isCreature(card.card) && card.controllerId === controllerId;
+      return isCrea && card.controllerId === controllerId;
     case 'opponent_creature':
-      return isCreature(card.card) && card.controllerId !== controllerId;
+      return isCrea && card.controllerId !== controllerId;
     case 'land':
-      return isLand(card.card);
+      return isLnd;
     case 'own_land':
-      return isLand(card.card) && card.controllerId === controllerId;
+      return isLnd && card.controllerId === controllerId;
     case 'forest': {
-      const chars = layerMap?.[card.instanceId];
       return chars
         ? chars.subtypes.some((s) => s.toLowerCase() === 'forest')
         : card.card.typeLine.toLowerCase().includes('forest');
@@ -1365,13 +2312,13 @@ function isValidExplicitTarget(
     case 'own_permanent':
       return card.controllerId === controllerId;
     case 'creature_or_planeswalker':
-      return isCreature(card.card) || isPlaneswalker(card.card);
+      return isCrea || isPw;
     case 'creature_land_or_planeswalker':
-      return isCreature(card.card) || isLand(card.card) || isPlaneswalker(card.card);
+      return isCrea || isLnd || isPw;
     case 'permanent':
       return true;
     case 'any':
-      return isCreature(card.card) || isPlaneswalker(card.card);
+      return isCrea || isPw;
     default:
       return false;
   }
@@ -1739,6 +2686,7 @@ export function getLegalActions(
 
       const compiled = compileCard(c.card);
       const modalSpec = parseModalChoices(c.card.oracleText ?? '', c.card.typeLine);
+      let reqTargetForCost: ReturnType<typeof getRequiredTargetKindForCard> = null;
       if (modalSpec) {
         const legalModes = getLegalModalModeIndices(state, playerId, c.card, modalSpec, boardLayerMap);
         const minUnique = modalSpec.allowDuplicates
@@ -1750,16 +2698,20 @@ export function getLegalActions(
           continue;
         }
       } else {
-        const reqTarget = getRequiredTargetKindForCard(c.card, compiled.effects);
+        reqTargetForCost = getRequiredTargetKindForCard(c.card, compiled.effects);
         if (
-          reqTarget &&
-          getLegalTargetsForCardSpell(state, playerId, c, reqTarget, boardLayerMap).length === 0
+          reqTargetForCost &&
+          getLegalTargetsForCardSpell(state, playerId, c, reqTargetForCost, boardLayerMap).length === 0
         ) {
           continue;
         }
       }
 
-      const { cost, additionalGeneric } = computeEffectiveSpellCost(state, player, c, boardLayerMap);
+      const overloadCostStr = getOverloadCostString(c.card);
+      const isOverloadOnly = Boolean(overloadCostStr && !modalSpec && !reqTargetForCost);
+      const { cost, additionalGeneric } = computeEffectiveSpellCost(state, player, c, boardLayerMap, {
+        overload: isOverloadOnly,
+      });
       const exilePerm = c.zone === 'exile' ? getExilePlayPermission(state, player, c) : null;
       const canPay =
         computeAutoTapPlan(
@@ -1814,9 +2766,9 @@ export function getLegalActions(
       // CR 613 Layer 6: Permanents with abilities removed cannot activate abilities
       if (boardLayerMap?.[id]?.abilitiesRemoved) continue;
 
-      // Planeswalker loyalty abilities (CR 306.5d)
-      if (isPlaneswalker(c.card)) {
-        const loyaltyAbilities = parseLoyaltyAbilities(c.card);
+      // Planeswalker loyalty abilities (CR 306.5d) — check ACTIVE face so Creature//PW DFCs don't fire back-face loyalty on front face!
+      if (isActivePlaneswalker(c)) {
+        const loyaltyAbilities = parseLoyaltyAbilities(c.card, c.activeFaceIndex ?? 0);
         if (loyaltyAbilities.some((a) => canActivateLoyaltyAbility(state, playerId, id, a.index))) {
           activatablePermanentIds.push(id);
           continue;
@@ -1825,13 +2777,27 @@ export function getLegalActions(
 
       const compiled = compileCard(c.card);
       const canActivate = compiled.effects.some((eff) => {
+        if (!effectBelongsToActiveFace(c, eff, compiled.effects)) return false;
+        const specialManaKind = getSpecialDirectManaKind(c, eff);
+        if (specialManaKind) {
+          return canActivateSpecialDirectMana(state, player, c, eff, specialManaKind, isActive);
+        }
         if (eff.timing !== 'activated') return false;
-        // #63 rule: NEVER expose extended-cost abilities (`ext_act:<tag>:...`) as free battlefield activations!
-        if (hasUnsupportedExtendedActCost(eff.id)) return false;
+        // #63 rule: NEVER expose truly unsupported extended-cost abilities (`ext_act:<tag>:...`) as free battlefield activations!
+        const parsedExtCosts = parseExtendedActCostTags(eff.id, eff.description, eff, c.card.name);
+        if (parsedExtCosts === null) return false;
         if (eff.id.startsWith('ext_loyalty:')) {
-          const lIdx = findLoyaltyAbilityIndex(c.card, eff);
+          if (!isActivePlaneswalker(c)) return false;
+          const lIdx = findLoyaltyAbilityIndex(c.card, eff, c.activeFaceIndex ?? 0);
           return lIdx !== -1 && canActivateLoyaltyAbility(state, playerId, id, lIdx);
         }
+        const stationSacReq = getStationSacrificeRequirement(eff.id);
+        if (stationSacReq) {
+          if (findStationSacrificeCandidates(state, playerId, stationSacReq, id, boardLayerMap).length === 0) {
+            return false;
+          }
+        }
+        if (checkActivationRestrictions(state, c, eff, isActive, isMainPhase)) return false;
         const isEquip = eff.actions.some((a) => a.type === 'equip');
         if (isEquip) {
           if (!sorceryTiming) return false;
@@ -1900,13 +2866,14 @@ export function getLegalActions(
         if (eff.activationCost?.tap) {
           if (c.tapped) return false;
           if (
-            isCreature(c.card) &&
+            isActiveCreature(c, state.turnNumber) &&
             c.summoningSick &&
             !hasKeyword(getEffectiveKeywords(state, id, boardLayerMap), 'haste')
           ) {
             return false;
           }
         }
+        let autoTapExcluded: Set<string> | undefined;
         if (eff.activationCost?.mana) {
           const actCost = parseManaCost(eff.activationCost.mana);
           const minX =
@@ -1914,19 +2881,21 @@ export function getLegalActions(
             eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId.startsWith('v4:animate_land:'))
               ? 1
               : 0;
-          if (
-            computeAutoTapPlan(
-              state,
-              playerId,
-              actCost,
-              0,
-              minX,
-              boardLayerMap,
-              highTideCount,
-              sortedManaSources
-            ) === null
-          ) {
+          const plan = computeAutoTapPlan(
+            state,
+            playerId,
+            actCost,
+            0,
+            minX,
+            boardLayerMap,
+            highTideCount,
+            sortedManaSources
+          );
+          if (plan === null) {
             return false;
+          }
+          if (plan.taps.length > 0) {
+            autoTapExcluded = new Set(plan.taps.map((t) => t.instanceId));
           }
         }
         if (eff.activationCost?.life && eff.activationCost.life > 0) {
@@ -1941,6 +2910,10 @@ export function getLegalActions(
           (state.zones.hands[playerId]?.length ?? 0) < eff.activationCost.discard
         ) {
           return false;
+        }
+        if (parsedExtCosts.length > 0) {
+          const extCheck = selectExtendedActCostResources(state, player, c, eff, parsedExtCosts, autoTapExcluded);
+          if (!extCheck.ok) return false;
         }
         return true;
       });
@@ -2043,9 +3016,30 @@ function beginNewTurn(state: GameState, events: string[]): void {
   }
 
   // Untap step (no priority in MTG): untap non-phased permanents, clear summoning sickness, reset land plays
-  const untapLayerMap = !fullManual && hasActiveLayerEffects(state)
-    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-    : null;
+  const untapLayerMap =
+    !fullManual && boardMayHaveAbilityRemoval(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
+
+  const doesNotUntapNormally = (inst: CardInstance): boolean => {
+    if (inst.faceDown || untapLayerMap?.[inst.instanceId]?.abilitiesRemoved) {
+      return false;
+    }
+    const lowName = inst.card.name.trim().toLowerCase();
+    if (lowName === 'mana vault' || lowName === 'basalt monolith' || lowName === 'grim monolith') {
+      return true;
+    }
+    // Strictly anchor to self-subject so cards like Dungeon Geists / Ty Lee / Vorinclex NEVER freeze themselves!
+    const oracle = (inst.card.oracleText ?? '').replace(/\([^()]*\)/g, ' ');
+    const fullEsc = lowName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const shortName = lowName.includes(',') ? lowName.split(',')[0].trim() : '';
+    const shortEsc = shortName.length >= 3 ? `|${shortName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}` : '';
+    const selfSubjRe = new RegExp(
+      `(?:^|\\n|\\.\\s+)(?:this\\s+(?:artifact|creature|land|enchantment|permanent)|~|${fullEsc}${shortEsc})\\s+(?:doesn't|does\\s+not)\\s+untap\\s+during\\s+(?:your|its\\s+controller's)\\s+untap\\s+step\\b`,
+      'i'
+    );
+    return selfSubjRe.test(oracle);
+  };
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || isPhasedOut(inst)) continue;
@@ -2062,11 +3056,101 @@ function beginNewTurn(state: GameState, events: string[]): void {
     if (!isOwnPerm && !untapsOnOtherTurn) continue;
     if (inst.cantUntapNextUntap) {
       inst.cantUntapNextUntap = false;
-    } else {
+    } else if (fullManual || !doesNotUntapNormally(inst)) {
       inst.tapped = false;
     }
     if (isOwnPerm) {
       inst.summoningSick = false;
+    }
+  }
+
+  // Static untap-on-other-players'-untap-step effects (Drumbellower, Seedborn Muse, Quest for Renewal, Prophet of Kruphix, Murkfiend Liege, Awakening)
+  // Per CR 502.3 / Gatherer rulings, "doesn't untap during YOUR untap step" & "during its controller's next untap step"
+  // do NOT prevent untapping during OTHER players' untap steps!
+  if (!fullManual) {
+    const untapAllForPlayers = new Set<string>();
+    const untapCreaturesForPlayers = new Set<string>();
+    const untapLandsForPlayers = new Set<string>();
+    const untapGreenBlueCreaturesForPlayers = new Set<string>();
+
+    for (const id of state.zones.battlefield) {
+      const perm = state.cards[id];
+      if (!perm || perm.faceDown || isPhasedOut(perm)) continue;
+      if (untapLayerMap?.[id]?.abilitiesRemoved) continue;
+      const lowName = perm.card.name.trim().toLowerCase();
+      if (lowName === 'awakening') {
+        for (const p of state.players) {
+          if (!p.eliminated && p.id !== active.id) {
+            untapCreaturesForPlayers.add(p.id);
+            untapLandsForPlayers.add(p.id);
+          }
+        }
+        continue;
+      }
+      if (perm.controllerId === active.id) continue;
+      if (lowName === 'seedborn muse') {
+        untapAllForPlayers.add(perm.controllerId);
+      } else if (lowName === 'quest for renewal') {
+        if ((perm.counters['quest'] ?? 0) >= 4) {
+          untapCreaturesForPlayers.add(perm.controllerId);
+        }
+      } else if (lowName === 'prophet of kruphix') {
+        untapCreaturesForPlayers.add(perm.controllerId);
+        untapLandsForPlayers.add(perm.controllerId);
+      } else if (lowName === 'murkfiend liege') {
+        untapGreenBlueCreaturesForPlayers.add(perm.controllerId);
+      } else if (
+        lowName === 'drumbellower' ||
+        /\buntap\s+all\s+creatures\s+you\s+control\s+during\s+each\s+other\s+player's\s+untap\s+step\b/i.test(
+          perm.card.oracleText ?? ''
+        )
+      ) {
+        untapCreaturesForPlayers.add(perm.controllerId);
+      } else if (
+        /\buntap\s+all\s+permanents\s+you\s+control\s+during\s+each\s+other\s+player's\s+untap\s+step\b/i.test(
+          perm.card.oracleText ?? ''
+        )
+      ) {
+        untapAllForPlayers.add(perm.controllerId);
+      }
+    }
+
+    if (
+      untapAllForPlayers.size > 0 ||
+      untapCreaturesForPlayers.size > 0 ||
+      untapLandsForPlayers.size > 0 ||
+      untapGreenBlueCreaturesForPlayers.size > 0
+    ) {
+      for (const otherPlayer of state.players) {
+        if (otherPlayer.eliminated || otherPlayer.id === active.id) continue;
+        const allPerm = untapAllForPlayers.has(otherPlayer.id);
+        const allCrea = untapCreaturesForPlayers.has(otherPlayer.id);
+        const allLands = untapLandsForPlayers.has(otherPlayer.id);
+        const gbCrea = untapGreenBlueCreaturesForPlayers.has(otherPlayer.id);
+        if (!allPerm && !allCrea && !allLands && !gbCrea) continue;
+        let untappedCount = 0;
+        for (const id of state.zones.battlefield) {
+          const inst = state.cards[id];
+          if (!inst || inst.controllerId !== otherPlayer.id || isPhasedOut(inst) || !inst.tapped) continue;
+          const isCrea = isCreature(inst.card) || isActiveCreature(inst, state.turnNumber);
+          const isLandCard = !inst.faceDown && isLand(inst.card);
+          const isGreenOrBlueCrea =
+            isCrea && !inst.faceDown && (inst.card.colors.includes('G') || inst.card.colors.includes('U'));
+          const eligible =
+            allPerm ||
+            (allCrea && isCrea) ||
+            (allLands && isLandCard) ||
+            (gbCrea && isGreenOrBlueCrea);
+          if (!eligible) continue;
+          inst.tapped = false;
+          untappedCount++;
+        }
+        if (untappedCount > 0) {
+          const msg = `${otherPlayer.name} untaps ${untappedCount} ${allPerm ? 'permanent(s)' : allLands ? 'creature(s)/land(s)' : 'creature(s)'} during ${active.name}'s untap step.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, { actorPlayerId: otherPlayer.id });
+        }
+      }
     }
   }
 
@@ -2278,10 +3362,12 @@ function advanceToNextStep(state: GameState, events: string[]): void {
             (e) =>
               e.id.startsWith(`saga_ch_${nextLore}`) ||
               e.id.includes(`_ch${nextLore}_`) ||
-              (nextLore === 1 && e.id.includes('_ch1_2_')) ||
-              (nextLore === 2 && e.id.includes('_ch1_2_')) ||
-              (nextLore === 2 && e.id.includes('_ch2_3_')) ||
-              (nextLore === 3 && e.id.includes('_ch2_3_'))
+              (nextLore === 1 && (e.id.includes('_ch1_2_') || e.id.includes('_ch_1_2_'))) ||
+              (nextLore === 2 && (e.id.includes('_ch1_2_') || e.id.includes('_ch_1_2_'))) ||
+              (nextLore === 2 && (e.id.includes('_ch2_3_') || e.id.includes('_ch_2_3_'))) ||
+              (nextLore === 3 && (e.id.includes('_ch2_3_') || e.id.includes('_ch_2_3_'))) ||
+              (nextLore === 3 && (e.id.includes('_ch3_4_') || e.id.includes('_ch_3_4_'))) ||
+              (nextLore === 4 && (e.id.includes('_ch3_4_') || e.id.includes('_ch_3_4_')))
           );
           for (const eff of chapterEffs) {
             state.stack.push({
@@ -2512,6 +3598,18 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       setStep(state, 'end_step');
       state.priorityPlayerIndex = state.activePlayerIndex;
       if (!fullManual && active) {
+        // Exile any tokens/permanents tagged `exile_at_end_step` (e.g. Valduk, Keeper of the Flame Elementals!)
+        for (const bfId of [...state.zones.battlefield]) {
+          const perm = state.cards[bfId];
+          if (!perm || isPhasedOut(perm)) continue;
+          const eotTag = getInternalTagValue(perm, 'exile_at_end_step');
+          if (eotTag !== null && (eotTag === String(state.turnNumber) || eotTag === '1' || eotTag === 'true')) {
+            moveCardToZone(state, bfId, 'exile', { events });
+            const exMsg = `${perm.card.name} is exiled at the beginning of the end step.`;
+            events.push(exMsg);
+            appendLog(state, 'zone', exMsg, { actorPlayerId: perm.controllerId, cardName: perm.card.name });
+          }
+        }
         handleMonarchEndStepDraw(state, active.id, events);
         fireTriggers(state, 'end_step', { actorPlayerId: active.id }, events);
       }
@@ -2978,7 +4076,7 @@ function executeAutoTap(
     fireTriggers(
       state,
       'tap_for_mana',
-      { sourceInstanceId: src.instanceId, actorPlayerId: player.id },
+      { sourceInstanceId: src.instanceId, actorPlayerId: player.id, producedColor: tap.color },
       events
     );
   }
@@ -3186,7 +4284,46 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
     events: [],
   });
 
+  const reconcileEliminatedActorPointers = (): void => {
+    if (next.status !== 'playing') return;
+
+    // Clear any pendingChoice belonging to an eliminated player (e.g. Vampiric Tutor life loss killing caster before tutor choice resolves)
+    if (next.pendingChoice) {
+      const choiceOwner = next.players.find((p) => p.id === next.pendingChoice!.playerId);
+      if (!choiceOwner || choiceOwner.eliminated) {
+        next.pendingChoice = null;
+      }
+    }
+
+    // If the active player was eliminated mid-turn (e.g. lethal painland/life-cost during CAST_SPELL / ACTIVATE_ABILITY / TAP_FOR_MANA),
+    // advance cleanly to the next living player's turn (bounded loop in case consecutive upkeep SBAs eliminate another player).
+    for (let guard = 0; guard < next.players.length + 1 && next.status === 'playing'; guard++) {
+      if (!next.players[next.activePlayerIndex]?.eliminated) break;
+      flushAllPendingTriggerOrders(next, events);
+      for (const existing of next.stack) {
+        preActionStackIds.add(existing.id);
+      }
+      next.pendingDamageAssignment = undefined;
+      next.activePlayerIndex = getNextAlivePlayerIndex(next, next.activePlayerIndex);
+      beginNewTurn(next, events);
+    }
+
+    // If a non-active priority holder was eliminated mid-action, advance priority to the next living player in APNAP order.
+    if (next.status === 'playing' && next.players[next.priorityPlayerIndex]?.eliminated) {
+      next.priorityPlayerIndex = getNextAlivePlayerIndex(next, next.priorityPlayerIndex);
+    }
+
+    // Re-check pendingChoice in case beginNewTurn's upkeep SBA eliminated someone
+    if (next.status === 'playing' && next.pendingChoice) {
+      const choiceOwner = next.players.find((p) => p.id === next.pendingChoice!.playerId);
+      if (!choiceOwner || choiceOwner.eliminated) {
+        next.pendingChoice = null;
+      }
+    }
+  };
+
   const finish = (manualAssistNeeded?: EngineStepResult['manualAssistNeeded']): EngineStepResult => {
+    reconcileEliminatedActorPointers();
     finalizePendingTriggerOrder(next, preActionStackIds, events);
     return {
       state: next,
@@ -3268,12 +4405,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       next.pendingDamageAssignment?.playerId === p.id
     ) {
       autoResolvePendingDamageAssignment(next, events);
-      finalizePendingTriggerOrder(next, preActionStackIds, events);
     }
     if (changes.length > 0) {
       events.push(`${p.name} updated preferences (${changes.join(', ')}).`);
     }
-    return { state: next, ok: true, events };
+    return finish();
   }
 
   if (action.type === 'SET_CUSTOM_GROUP') {
@@ -3560,31 +4696,37 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
         const isSurveil = choice.id.startsWith('choice_surveil');
         const lib = next.zones.libraries[choice.playerId] ?? [];
+        // Guard against stale candidate IDs that left the library before RESOLVE_CHOICE ran:
+        // ONLY reorder cards that are STILL present in `lib` with `zone === 'library'` (prevents ZONE_DUPLICATE_CARD / ZONE_PROPERTY_MISMATCH!).
+        const liveInLib = new Set<string>();
         for (const id of candidates) {
           const idx = lib.indexOf(id);
-          if (idx !== -1) lib.splice(idx, 1);
           const c = next.cards[id];
-          if (c) {
+          if (idx !== -1 && c && c.zone === 'library') {
+            lib.splice(idx, 1);
+            liveInLib.add(id);
             c.revealedTo = undefined;
             c.revealedToAll = false;
             c.visibleToPlayerIds = undefined;
             removeInternalTag(c, 'static_top_reveal');
           }
         }
-        for (let i = topIds.length - 1; i >= 0; i--) {
-          lib.unshift(topIds[i]);
+        const liveTopIds = topIds.filter((id) => liveInLib.has(id));
+        const liveBottomIds = bottomIds.filter((id) => liveInLib.has(id));
+        for (let i = liveTopIds.length - 1; i >= 0; i--) {
+          lib.unshift(liveTopIds[i]);
         }
         if (isSurveil) {
           // CR 701.42: Surveil puts rejected cards into graveyard (NOT bottom of library!)
-          for (const id of bottomIds) {
+          for (const id of liveBottomIds) {
             moveCardToZone(next, id, 'graveyard', { events });
           }
-          events.push(`Surveil complete (${topIds.length} top, ${bottomIds.length} graveyard).`);
+          events.push(`Surveil complete (${liveTopIds.length} top, ${liveBottomIds.length} graveyard).`);
         } else {
-          for (const id of bottomIds) {
+          for (const id of liveBottomIds) {
             lib.push(id);
           }
-          events.push(`Scry complete (${topIds.length} top, ${bottomIds.length} bottom).`);
+          events.push(`Scry complete (${liveTopIds.length} top, ${liveBottomIds.length} bottom).`);
         }
         next.pendingChoice = null;
 
@@ -3594,6 +4736,31 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           const drawAmt = parseInt(drawMatch[1], 10);
           if (drawAmt > 0) {
             drawCardsForPlayer(next, choice.playerId, drawAmt, events);
+          }
+        }
+
+        // Execute deferred post-scry/post-surveil impulse exile (e.g. Cait Sith, Fortune Teller: Scry 1, THEN exile top card!)
+        const impulseMatch = choice.id.match(/_impulse(\d+)_/);
+        if (impulseMatch) {
+          const impAmt = parseInt(impulseMatch[1], 10);
+          if (impAmt > 0) {
+            let exiled = 0;
+            for (let i = 0; i < impAmt; i++) {
+              const topId = next.zones.libraries[choice.playerId]?.[0];
+              if (!topId) break;
+              const inst = next.cards[topId];
+              moveCardToZone(next, topId, 'exile', { events });
+              if (inst && inst.zone === 'exile') {
+                setInternalTag(inst, 'impulse_playable', `${choice.playerId}@${next.turnNumber + 1}`);
+              }
+              exiled++;
+            }
+            const msg = `${choice.cardName ?? 'Card'} impulse-exiles ${exiled} card(s) (playable until end of turn).`;
+            events.push(msg);
+            appendLog(next, 'zone', msg, {
+              actorPlayerId: choice.playerId,
+              cardName: choice.cardName,
+            });
           }
         }
         break;
@@ -3618,7 +4785,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
             if (foundCard) {
               foundCard.controllerId = choice.playerId;
               const tappedEval = evaluateEnteredTapped(next, chosenId);
-              if (tappedEval.entersTapped && !tappedEval.hasAmuletOfVigor) {
+              if (tappedEval.entersTapped) {
                 entersTapped = true;
               }
             }
@@ -4440,7 +5607,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       land.controllerId = player.id;
       const tappedEval = evaluateEnteredTapped(next, land.instanceId);
-      const entersTapped = tappedEval.entersTapped && !tappedEval.hasAmuletOfVigor;
+      const entersTapped = tappedEval.entersTapped;
       moveCardToZone(next, land.instanceId, 'battlefield', {
         toOwnerId: player.id,
         tapped: entersTapped,
@@ -4591,7 +5758,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       }
       perm.tapped = true;
 
+      let tappedProducedColor: ManaColor | undefined;
       if (info.producesMultiBundle) {
+        tappedProducedColor = info.producesMultiBundle[0];
         for (const c of info.producesMultiBundle) {
           player.manaPool[c] += 1;
         }
@@ -4615,6 +5784,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         if (action.color && (info.anyColor || info.colors.includes(action.color))) {
           chosenColor = action.color;
         }
+        tappedProducedColor = chosenColor;
         // When tapping for a color granted solely by Chromatic Lantern / Urborg / Yavimaya (outside native baseColors),
         // produce 1 painless mana instead of native multi-mana/pain (e.g. Ancient Tomb tapped for {U} adds 1 {U}, 0 pain)!
         const usingGrantedColor = Boolean(info.baseColors && !info.baseColors.includes(chosenColor));
@@ -4651,7 +5821,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       fireTriggers(
         next,
         'tap_for_mana',
-        { sourceInstanceId: perm.instanceId, actorPlayerId: player.id },
+        { sourceInstanceId: perm.instanceId, actorPlayerId: player.id, producedColor: tappedProducedColor },
         events
       );
 
@@ -4755,6 +5925,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
         if (
           reqTarget === 'spell' ||
+          reqTarget === 'spell_or_ability' ||
           reqTarget === 'noncreature_spell' ||
           reqTarget === 'sorcery_spell' ||
           reqTarget === 'instant_spell'
@@ -4763,8 +5934,14 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
+      const overloadCostStr = getOverloadCostString(cardInst.card);
+      // CR 702.96: Casting an Overload spell (Vandalblast, Cyclonic Rift, Mizzium Mortars) with no targets casts it for its Overload cost!
+      const isOverloadCast = Boolean(overloadCostStr && !reqTarget && targets.length === 0);
+
       const xValue = Math.max(0, action.xValue ?? 0);
-      const { cost: rawCost, additionalGeneric } = computeEffectiveSpellCost(next, player, cardInst);
+      const { cost: rawCost, additionalGeneric } = computeEffectiveSpellCost(next, player, cardInst, undefined, {
+        overload: isOverloadCast,
+      });
       let costToPay = rawCost;
       let tapPlan = computeAutoTapPlan(next, player.id, costToPay, additionalGeneric, xValue);
       if (!tapPlan && exilePerm.anyMana) {
@@ -4774,7 +5951,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       }
       if (!tapPlan) {
         return fail(
-          `Not enough mana to cast ${cardInst.card.name}${additionalGeneric > 0 ? ` (includes +${additionalGeneric} commander tax)` : ''}.`
+          `Not enough mana to cast ${cardInst.card.name}${isOverloadCast ? ` (Overload ${overloadCostStr})` : ''}${additionalGeneric > 0 ? ` (includes +${additionalGeneric} commander tax)` : ''}.`
         );
       }
 
@@ -4783,11 +5960,34 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       // Auto-tap required mana sources & deduct exact mana cost
       executeAutoTap(next, player, tapPlan.taps, events);
+      const manaBeforeW = player.manaPool.W;
+      const manaBeforeU = player.manaPool.U;
+      const manaBeforeB = player.manaPool.B;
+      const manaBeforeR = player.manaPool.R;
+      const manaBeforeG = player.manaPool.G;
+      const manaBeforeTotal =
+        manaBeforeW + manaBeforeU + manaBeforeB + manaBeforeR + manaBeforeG + player.manaPool.C;
       const remainingPool = payManaCost(player.manaPool, costToPay, additionalGeneric, xValue);
       if (!remainingPool) {
         return fail('Mana payment failed unexpectedly.');
       }
+      const manaAfterTotal =
+        remainingPool.W +
+        remainingPool.U +
+        remainingPool.B +
+        remainingPool.R +
+        remainingPool.G +
+        remainingPool.C;
+      const totalManaSpent = Math.max(0, manaBeforeTotal - manaAfterTotal);
+      const colorsSpent =
+        (manaBeforeW > remainingPool.W ? 1 : 0) +
+        (manaBeforeU > remainingPool.U ? 1 : 0) +
+        (manaBeforeB > remainingPool.B ? 1 : 0) +
+        (manaBeforeR > remainingPool.R ? 1 : 0) +
+        (manaBeforeG > remainingPool.G ? 1 : 0);
       player.manaPool = remainingPool;
+      setInternalTag(cardInst, 'cast_mana_spent', String(totalManaSpent));
+      setInternalTag(cardInst, 'cast_colors_spent', String(colorsSpent));
 
       // Record Maralen once-per-turn free cast usage & clear exile play tags
       if (fromExile) {
@@ -4839,6 +6039,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         (player.cardsCastThisGame[cardInst.card.name] ?? 0) + 1;
       recordTurnSpellCast(next, player.id);
       player.castSpellIdsThisTurn = [...(player.castSpellIdsThisTurn ?? []), cardInst.instanceId];
+      if (isInstant(cardInst.card) || isSorcery(cardInst.card)) {
+        recordInstantSorceryCastThisTurn(next, player.id);
+      }
 
       // Reset passed priority so everyone gets a chance to respond
       next.passedPriorityPlayerIds = [];
@@ -4911,11 +6114,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
-      // Trigger Storm (CR 702.40) and Cascade (CR 702.85) cast triggers!
+      // Trigger Storm (CR 702.40) and Cascade (CR 702.85 — including multiple Cascade instances like Maelstrom Wanderer!)
       if (hasStorm(cardInst.card)) {
         createStormCopies(next, stackItem, events);
       }
-      if (hasCascade(cardInst.card)) {
+      const cascadeCount = countCascadeInstances(cardInst.card);
+      for (let ci = 0; ci < cascadeCount; ci++) {
         resolveCascade(next, player.id, cardInst.card.cmc, { acceptCast: true, events });
       }
 
@@ -4951,13 +6155,14 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         });
       }
 
-      // Fire `cast_spell` triggers (e.g. Rhystic Study, Niv-Mizzet, Parun, Prosper, Ivy)
+      // Fire `cast_spell` triggers (e.g. Rhystic Study, Niv-Mizzet, Parun, Prosper, Ivy, Thousand-Year Storm)
       fireTriggers(
         next,
         'cast_spell',
         {
           actorPlayerId: player.id,
           spellCard: cardInst,
+          spellStackItemId: stackItem.id,
           spellTargets: targets,
           castFromZone: originalZone,
           xValue: stackItem.xValue,
@@ -5004,16 +6209,17 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
-      // Planeswalker loyalty ability routing (CR 306.5d / 606 — loyalty delta paid as a cost, NEVER doubled by Doubling Season!)
-      if (isPlaneswalker(perm.card)) {
-        const loyaltyAbilities = parseLoyaltyAbilities(perm.card);
+      // Planeswalker loyalty ability routing (CR 306.5d / 606 — check ACTIVE face so Creature//PW DFCs can activate front-face abilities!)
+      if (isActivePlaneswalker(perm) && (!action.effectId || action.effectId.startsWith('ext_loyalty:'))) {
+        const activeFaceIdx = perm.activeFaceIndex ?? 0;
+        const loyaltyAbilities = parseLoyaltyAbilities(perm.card, activeFaceIdx);
         if (loyaltyAbilities.length > 0) {
           let loyaltyIdx = action.abilityIndex ?? 0;
           if (action.effectId && action.effectId.startsWith('ext_loyalty:')) {
             const compiledPw = compileCard(perm.card);
             const matchedEff = compiledPw.effects.find((e) => e.id === action.effectId);
             if (matchedEff) {
-              const foundIdx = findLoyaltyAbilityIndex(perm.card, matchedEff);
+              const foundIdx = findLoyaltyAbilityIndex(perm.card, matchedEff, activeFaceIdx);
               if (foundIdx !== -1) loyaltyIdx = foundIdx;
             }
           }
@@ -5022,14 +6228,24 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           const pwRes = activateLoyaltyAbility(next, player.id, perm.instanceId, loyaltyIdx, undefined, {
             targets: action.targets,
             events,
-            onDied: (deadId, deadCtrl) =>
-              fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
+            onDied: (deadId, deadCtrl, prevFace) =>
+              fireTriggers(
+                next,
+                'dies',
+                { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+                events
+              ),
           });
           if (!pwRes.ok) return fail(pwRes.error ?? 'Cannot activate loyalty ability.');
           events.push(...pwRes.events);
           next.passedPriorityPlayerIds = [];
-          runStateBasedActions(next, events, (deadId, deadCtrl) =>
-            fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+          runStateBasedActions(next, events, (deadId, deadCtrl, prevFace) =>
+            fireTriggers(
+              next,
+              'dies',
+              { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+              events
+            )
           );
           return finish();
         }
@@ -5037,7 +6253,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       const compiled = compileCard(perm.card);
       const activatable = compiled.effects.filter(
-        (e) => e.timing === 'activated' || e.timing === 'mana_ability'
+        (e) =>
+          (e.timing === 'activated' || e.timing === 'mana_ability') &&
+          effectBelongsToActiveFace(perm, e, compiled.effects)
       );
       let chosen: CompiledCardEffect | undefined;
       if (action.effectId) {
@@ -5049,14 +6267,88 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       }
       if (!chosen) return fail(`${perm.card.name} has no activatable ability.`);
 
-      // #63 rule: NEVER allow activating `ext_act:<tag>:...` abilities with un-enforced extended costs for free!
-      if (hasUnsupportedExtendedActCost(chosen.id)) {
+      // Special non-tap / token-tap / artifact-tap mana abilities (Vivi Ornitier, Baylen, Urza LHA, Hazel)
+      const specialManaKind = getSpecialDirectManaKind(perm, chosen);
+      if (specialManaKind) {
+        if (!canActivateSpecialDirectMana(next, player, perm, chosen, specialManaKind, isActive)) {
+          return fail(`${perm.card.name}'s mana ability cannot be activated right now.`);
+        }
+        recordUndoSnapshot(next, `${player.name} activates ${perm.card.name}`);
+        next.actionSequence += 1;
+        if (specialManaKind === 'vivi') {
+          const onceKey = `act_once_${chosen.id.replace(/[^a-z0-9_]/gi, '')}`;
+          setInternalTag(perm, onceKey, String(next.turnNumber));
+          const amt = Math.max(0, getEffectivePowerToughness(next, perm.instanceId)?.power ?? 0);
+          const col: ManaColor = action.manaColorChoice === 'U' ? 'U' : 'R';
+          player.manaPool[col] += amt;
+          const m = `${player.name} activates ${perm.card.name} for ${amt} {${col}}.`;
+          events.push(m);
+          appendLog(next, 'ability', m, { actorPlayerId: player.id, cardName: perm.card.name, instanceId: perm.instanceId });
+        } else if (specialManaKind === 'baylen') {
+          const toks = next.zones.battlefield
+            .map((id) => next.cards[id])
+            .filter((c): c is CardInstance => Boolean(c && !isPhasedOut(c) && c.controllerId === player.id && c.isToken && !c.tapped))
+            .slice(0, 2);
+          for (const t of toks) t.tapped = true;
+          const col: ManaColor = action.manaColorChoice && action.manaColorChoice !== 'C' ? action.manaColorChoice : 'G';
+          player.manaPool[col] += 1;
+          const m = `${player.name} taps 2 tokens for ${perm.card.name} and adds {${col}}.`;
+          events.push(m);
+          appendLog(next, 'ability', m, { actorPlayerId: player.id, cardName: perm.card.name, instanceId: perm.instanceId });
+        } else if (specialManaKind === 'urza_lha') {
+          const art = next.zones.battlefield
+            .map((id) => next.cards[id])
+            .find((c) => c && !isPhasedOut(c) && c.controllerId === player.id && isArtifact(c.card) && !c.tapped);
+          if (art) art.tapped = true;
+          player.manaPool.U += 1;
+          const m = `${player.name} taps ${art?.card.name ?? 'an artifact'} for ${perm.card.name} and adds {U}.`;
+          events.push(m);
+          appendLog(next, 'ability', m, { actorPlayerId: player.id, cardName: perm.card.name, instanceId: perm.instanceId });
+        } else if (specialManaKind === 'hazel') {
+          perm.tapped = true;
+          const lifeRep = applyLifeChangeReplacements(next, player.id, -2);
+          if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+            player.life += lifeRep.finalDelta;
+            if (lifeRep.finalDelta < 0) {
+              fireTriggers(next, 'lose_life', { actorPlayerId: player.id, xValue: Math.abs(lifeRep.finalDelta) }, events);
+            }
+          }
+          const availToks = next.zones.battlefield
+            .map((id) => next.cards[id])
+            .filter(
+              (c): c is CardInstance =>
+                Boolean(
+                  c &&
+                    !isPhasedOut(c) &&
+                    c.controllerId === player.id &&
+                    c.isToken &&
+                    !c.tapped &&
+                    c.instanceId !== perm.instanceId
+                )
+            );
+          const chosenToks = availToks;
+          for (const t of chosenToks) t.tapped = true;
+          const col: ManaColor = action.manaColorChoice && action.manaColorChoice !== 'C' ? action.manaColorChoice : 'G';
+          player.manaPool[col] += chosenToks.length;
+          const m = `${player.name} taps ${perm.card.name} and ${chosenToks.length} token(s) for ${chosenToks.length} {${col}}.`;
+          events.push(m);
+          appendLog(next, 'ability', m, { actorPlayerId: player.id, cardName: perm.card.name, instanceId: perm.instanceId });
+        }
+        runStateBasedActions(next, events, (deadId, deadCtrl) =>
+          fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+        );
+        return { state: next, ok: true, events };
+      }
+
+      // #63 rule: NEVER allow activating `ext_act:<tag>:...` abilities with truly unsupported extended costs for free!
+      const parsedExtCosts = parseExtendedActCostTags(chosen.id, chosen.description, chosen, perm.card.name);
+      if (parsedExtCosts === null) {
         return fail(
           `${perm.card.name}'s ability requires an additional cost — resolve via Tabletop Assist.`
         );
       }
 
-      // Route pure mana abilities to TAP_FOR_MANA cleanly
+      // Route pure tap mana abilities to TAP_FOR_MANA cleanly
       if (chosen.timing === 'mana_ability') {
         return applyAction(state, {
           type: 'TAP_FOR_MANA',
@@ -5064,6 +6356,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           instanceId: action.instanceId,
           color: action.manaColorChoice,
         });
+      }
+
+      const restrictionErr = checkActivationRestrictions(next, perm, chosen, isActive, isMainPhase);
+      if (restrictionErr) {
+        return fail(restrictionErr);
       }
 
       const isEquip = chosen.actions.some((a) => a.type === 'equip');
@@ -5219,10 +6516,27 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       }
 
       const cost = chosen.activationCost;
+      const stationSacReq = getStationSacrificeRequirement(chosen.id);
+      const stationSacCandidates = stationSacReq
+        ? findStationSacrificeCandidates(next, player.id, stationSacReq, perm.instanceId)
+        : [];
+      if (stationSacReq && stationSacCandidates.length === 0) {
+        return fail(`${perm.card.name} requires sacrificing a ${stationSacReq}.`);
+      }
+      if (!isEquip && actTargets.length > 0) {
+        const actReqKind = getRequiredTargetKind([chosen], false, true);
+        if (actReqKind) {
+          for (const ref of actTargets) {
+            if (!isValidExplicitTarget(next, player.id, ref, actReqKind, perm)) {
+              return fail(`Invalid target for ${perm.card.name}'s activated ability.`);
+            }
+          }
+        }
+      }
       if (cost?.tap) {
         if (perm.tapped) return fail(`${perm.card.name} is already tapped.`);
         if (
-          isCreature(perm.card) &&
+          isActiveCreature(perm, next.turnNumber) &&
           perm.summoningSick &&
           !hasKeyword(getEffectiveKeywords(next, perm.instanceId), 'haste')
         ) {
@@ -5260,28 +6574,56 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
+      const extRes =
+        parsedExtCosts.length > 0
+          ? selectExtendedActCostResources(
+              next,
+              player,
+              perm,
+              chosen,
+              parsedExtCosts,
+              tapPlan ? new Set(tapPlan.taps.map((t) => t.instanceId)) : undefined
+            )
+          : null;
+      if (extRes && !extRes.ok) {
+        return fail(extRes.error ?? `Cannot pay additional cost for ${perm.card.name}.`);
+      }
+
       recordUndoSnapshot(next, `${player.name} activates ${perm.card.name}`);
       next.actionSequence += 1;
 
-      // CR 602.2a / 603.3: Put the activated ability onto the stack BEFORE paying costs so triggers
-      // fired during cost payment (e.g. Sakura-Tribe Elder sacrifice + Blood Artist + Zulaport Cutthroat)
-      // go on top of the activated ability and are captured cleanly by simultaneous trigger ordering!
-      const stackItem: StackItem = {
-        id: `stk_${next.actionSequence}_${perm.instanceId}`,
-        kind: 'activated_ability',
-        sourceInstanceId: perm.instanceId,
-        controllerId: player.id,
-        cardName: perm.card.name,
-        card: perm.card,
-        abilityText: chosen.description,
-        targets: actTargets,
-        xValue: actXValue,
-        automationTier: chosen.tier,
-        compiledEffects: [chosen],
-        createdAtTurn: next.turnNumber,
-      };
-      next.stack.push(stackItem);
-      next.passedPriorityPlayerIds = [];
+      if (/(?:activate\s+(?:only\s+)?once\s+each\s+turn|only\s+once\s+each\s+turn|\bonce\s+each\s+turn\.)/i.test(chosen.description ?? '')) {
+        const onceKey = `act_once_${chosen.id.replace(/[^a-z0-9_]/gi, '')}`;
+        setInternalTag(perm, onceKey, String(next.turnNumber));
+      }
+
+      const effectiveChosen =
+        extRes && extRes.ok && extRes.sacIds.length > 0
+          ? stripPaidSelfSacrificeActions(chosen)
+          : chosen;
+      const isImmediateMana = isPureExtendedManaAbility(chosen, parsedExtCosts.length > 0);
+      let stackItem: StackItem | null = null;
+      if (!isImmediateMana) {
+        // CR 602.2a / 603.3: Put the activated ability onto the stack BEFORE paying costs so triggers
+        // fired during cost payment (e.g. Sakura-Tribe Elder sacrifice + Blood Artist + Zulaport Cutthroat)
+        // go on top of the activated ability and are captured cleanly by simultaneous trigger ordering!
+        stackItem = {
+          id: `stk_${next.actionSequence}_${perm.instanceId}`,
+          kind: 'activated_ability',
+          sourceInstanceId: perm.instanceId,
+          controllerId: player.id,
+          cardName: perm.card.name,
+          card: perm.card,
+          abilityText: chosen.description,
+          targets: actTargets,
+          xValue: actXValue,
+          automationTier: chosen.tier,
+          compiledEffects: [effectiveChosen],
+          createdAtTurn: next.turnNumber,
+        };
+        next.stack.push(stackItem);
+        next.passedPriorityPlayerIds = [];
+      }
 
       if (manaCost && tapPlan) {
         executeAutoTap(next, player, tapPlan.taps, events);
@@ -5323,14 +6665,231 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
       if (cost?.sacrificeSelf) {
+        const selfSacSnapshot = { ...perm.card };
         moveCardToZone(next, perm.instanceId, 'graveyard', {
           events,
-          onDied: (deadId, deadCtrl) =>
-            fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
+          onDied: (deadId, deadCtrl, prevFace) =>
+            fireTriggers(
+              next,
+              'dies',
+              { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+              events
+            ),
         });
-        fireTriggers(next, 'sacrifice', { sourceInstanceId: perm.instanceId, actorPlayerId: player.id }, events);
+        fireTriggers(
+          next,
+          'sacrifice',
+          { sourceInstanceId: perm.instanceId, actorPlayerId: player.id, sacrificedCard: selfSacSnapshot },
+          events
+        );
+      }
+      if (stationSacReq && stationSacCandidates.length > 0) {
+        const sacPerm = stationSacCandidates[0];
+        const stationSacSnapshot = { ...sacPerm.card };
+        moveCardToZone(next, sacPerm.instanceId, 'graveyard', {
+          events,
+          onDied: (deadId, deadCtrl, prevFace) =>
+            fireTriggers(
+              next,
+              'dies',
+              { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+              events
+            ),
+        });
+        fireTriggers(
+          next,
+          'sacrifice',
+          { sourceInstanceId: sacPerm.instanceId, actorPlayerId: player.id, sacrificedCard: stationSacSnapshot },
+          events
+        );
       }
 
+      // Pay validated extended activation costs (sac, remove counters, tap untapped, exile GY, discard, energy, untap, bounce)
+      let sacrificedPower: number | undefined;
+      let sacrificedToughness: number | undefined;
+      let sacrificedManaValue: number | undefined;
+      if (extRes && extRes.ok) {
+        if (extRes.untapSelf) perm.tapped = false;
+        if (extRes.energyCost > 0) {
+          setPlayerEnergy(next, player.id, Math.max(0, getPlayerEnergy(next, player.id) - extRes.energyCost));
+        }
+        for (const rem of extRes.counterRemovals) {
+          const targetInst = next.cards[rem.instanceId];
+          if (!targetInst) continue;
+          const left = (targetInst.counters[rem.counterType] ?? 0) - rem.count;
+          if (left <= 0) delete targetInst.counters[rem.counterType];
+          else targetInst.counters[rem.counterType] = left;
+        }
+        for (const tid of extRes.tapIds) {
+          const tInst = next.cards[tid];
+          if (tInst) tInst.tapped = true;
+        }
+        for (const bid of extRes.bounceIds) {
+          if (next.cards[bid]?.zone === 'battlefield') {
+            moveCardToZone(next, bid, 'hand', { events });
+          }
+        }
+        for (const gid of extRes.exileGyIds) {
+          if (next.cards[gid]?.zone === 'graveyard') {
+            moveCardToZone(next, gid, 'exile', { events });
+          }
+        }
+        for (const did of extRes.discardIds) {
+          if (next.cards[did]?.zone === 'hand') {
+            moveCardToZone(next, did, 'graveyard', { events });
+            fireTriggers(next, 'discard', { sourceInstanceId: did, actorPlayerId: player.id }, events);
+          }
+        }
+        for (const sid of extRes.sacIds) {
+          const sacInst = next.cards[sid];
+          if (!sacInst || sacInst.zone !== 'battlefield') continue;
+          sacrificedManaValue = (sacrificedManaValue ?? 0) + Math.max(0, sacInst.card.cmc ?? 0);
+          if (isActiveCreature(sacInst, next.turnNumber)) {
+            const pt = getEffectivePowerToughness(next, sid);
+            sacrificedPower = (sacrificedPower ?? 0) + Math.max(0, pt?.power ?? 0);
+            sacrificedToughness = (sacrificedToughness ?? 0) + Math.max(0, pt?.toughness ?? 0);
+          }
+          const sacSnapshot = { ...sacInst.card };
+          moveCardToZone(next, sid, 'graveyard', {
+            events,
+            onDied: (deadId, deadCtrl, prevFace) =>
+              fireTriggers(
+                next,
+                'dies',
+                { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+                events
+              ),
+          });
+          fireTriggers(
+            next,
+            'sacrifice',
+            { sourceInstanceId: sid, actorPlayerId: player.id, sacrificedCard: sacSnapshot },
+            events
+          );
+        }
+        if (
+          stackItem &&
+          (sacrificedPower !== undefined || sacrificedToughness !== undefined || sacrificedManaValue !== undefined)
+        ) {
+          const lkiAnchor = getStablePlayerTagAnchor(next, player.id) ?? next.cards[perm.instanceId];
+          if (lkiAnchor) {
+            const safeId = stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_');
+            const pStr = sacrificedPower !== undefined ? String(sacrificedPower) : '';
+            const tStr = sacrificedToughness !== undefined ? String(sacrificedToughness) : '';
+            const mStr = sacrificedManaValue !== undefined ? String(sacrificedManaValue) : '';
+            setInternalTag(lkiAnchor, `sac_lki_${safeId}`, `${pStr},${tStr},${mStr}`);
+          }
+        }
+      }
+
+      if (stackItem) {
+        const descLow = (chosen.description ?? '').toLowerCase();
+        if (sacrificedToughness !== undefined && descLow.includes('toughness') && !descLow.includes('power')) {
+          stackItem.xValue = sacrificedToughness;
+        } else if (sacrificedManaValue !== undefined && descLow.includes('mana value')) {
+          stackItem.xValue = sacrificedManaValue;
+        } else if (sacrificedPower !== undefined) {
+          stackItem.xValue = sacrificedPower;
+        }
+      }
+
+      // CR 605.3b: Pure extended-cost mana abilities (Kykar, Ramos, Meria) resolve IMMEDIATELY without using the stack!
+      if (isImmediateMana) {
+        for (const act of chosen.actions) {
+          if (act.type === 'add_mana') {
+            if (act.anyColor) {
+              const col: ManaColor = action.manaColorChoice && action.manaColorChoice !== 'C' ? action.manaColorChoice : 'G';
+              player.manaPool[col] += act.amount;
+            } else if (act.colors.length > 1 && act.amount === act.colors.length) {
+              for (const col of act.colors) player.manaPool[col] += 1;
+            } else {
+              const col: ManaColor =
+                (action.manaColorChoice && act.colors.includes(action.manaColorChoice)
+                  ? action.manaColorChoice
+                  : act.colors[0]) ?? 'C';
+              player.manaPool[col] += act.amount;
+            }
+          } else if (act.type === 'scripted_handler' && act.scriptId.startsWith('v4:mana_add:')) {
+            const mParts = act.scriptId.split(':');
+            const colsRaw = (mParts[2] ?? 'C').toUpperCase();
+            const amtRaw = mParts[3];
+            const parsedAmt = Math.max(0, parseInt(amtRaw ?? '1', 10) || 1);
+            const validCols = colsRaw
+              .split('')
+              .filter(
+                (ch): ch is ManaColor =>
+                  ch === 'W' || ch === 'U' || ch === 'B' || ch === 'R' || ch === 'G' || ch === 'C'
+              );
+            const isChoiceClause = /\bin\s+any\s+combination\b|\bor\s+\{[WUBRGC]\}/i.test(chosen.description ?? '');
+            if (colsRaw === 'ANY') {
+              const col: ManaColor =
+                action.manaColorChoice && action.manaColorChoice !== 'C' ? action.manaColorChoice : 'G';
+              player.manaPool[col] += parsedAmt;
+            } else if (
+              validCols.length > 1 &&
+              (amtRaw === undefined || (parsedAmt === validCols.length && !isChoiceClause))
+            ) {
+              for (const ch of validCols) {
+                player.manaPool[ch] += 1;
+              }
+            } else {
+              // Strictly validate `manaColorChoice` against allowed colors so a caller cannot forge `{U}` from `v4:mana_add:R:1`!
+              const col: ManaColor =
+                action.manaColorChoice && validCols.includes(action.manaColorChoice)
+                  ? action.manaColorChoice
+                  : (validCols[0] ?? 'C');
+              player.manaPool[col] += parsedAmt;
+            }
+          } else if (act.type === 'scripted_handler' && act.scriptId.startsWith('v4:mana_scaled:')) {
+            const mParts = act.scriptId.split(':');
+            const colsRaw = (mParts[2] ?? 'G').toUpperCase();
+            const metricSpec = mParts[3] ?? '1';
+            const probeItem: StackItem = {
+              id: `stk_mana_${next.actionSequence}_${perm.instanceId}`,
+              kind: 'activated_ability',
+              sourceInstanceId: perm.instanceId,
+              controllerId: player.id,
+              cardName: perm.card.name,
+              card: perm.card,
+              abilityText: chosen.description,
+              targets: actTargets,
+              xValue: sacrificedPower,
+              automationTier: chosen.tier,
+              compiledEffects: [chosen],
+              createdAtTurn: next.turnNumber,
+            };
+            const amt = Math.max(0, evaluateDynamicMetric(next, player.id, metricSpec, probeItem));
+            if (amt > 0) {
+              const validCols = colsRaw
+                .split('')
+                .filter(
+                  (ch): ch is ManaColor =>
+                    ch === 'W' || ch === 'U' || ch === 'B' || ch === 'R' || ch === 'G' || ch === 'C'
+                );
+              const col: ManaColor =
+                colsRaw === 'ANY'
+                  ? action.manaColorChoice && action.manaColorChoice !== 'C'
+                    ? action.manaColorChoice
+                    : 'G'
+                  : action.manaColorChoice && validCols.includes(action.manaColorChoice)
+                    ? action.manaColorChoice
+                    : (validCols[0] ?? 'G');
+              player.manaPool[col] += amt;
+            }
+          }
+        }
+        const m = `${player.name} activates ${perm.card.name}: ${chosen.description}`;
+        events.push(m);
+        appendLog(next, 'ability', m, {
+          actorPlayerId: player.id,
+          cardName: perm.card.name,
+          instanceId: perm.instanceId,
+        });
+        runStateBasedActions(next, events, (deadId, deadCtrl) =>
+          fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+        );
+        return { state: next, ok: true, events };
+      }
       for (const ref of actTargets) {
         if (ref.type === 'card' && next.cards[ref.instanceId]?.zone === 'battlefield') {
           fireTriggers(
@@ -5342,7 +6901,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
-      if (isEquip && actTargets.length === 0) {
+      if (isEquip && actTargets.length === 0 && stackItem) {
         const legalEquipTargets = getLegalTargetsForKind(next, player.id, 'own_creature');
         next.pendingChoice = {
           id: `choice_target_${next.actionSequence}`,

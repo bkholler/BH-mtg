@@ -53,6 +53,14 @@ export interface DamageReplacementResult {
   /** If set (Vigor), prevented damage is converted into this many +1/+1 counters on `vigorTargetId`. */
   vigorTargetId?: string;
   vigorCounterCount?: number;
+  /** Populated when Deflecting Palm prevents damage and reflects that much damage to the source's controller. */
+  reflectedDamage?: {
+    amount: number;
+    targetPlayerId: string;
+    controllerId: string;
+    sourceName: string;
+    sourceInstanceId?: string | null;
+  };
 }
 
 export interface LifeChangeReplacementResult {
@@ -257,6 +265,65 @@ export function hasProtectionFromEverything(
 }
 
 /**
+ * CR 615: Check and consume an active Deflecting Palm one-shot prevention shield for `targetPlayerId`
+ * on `state.turnNumber` matching `sourceInstanceId` (or wildcard `any`).
+ * Returns reflection payload if prevented, else `null`.
+ */
+function consumeDeflectingPalmShield(
+  state: GameState,
+  sourceInstanceId: string | null,
+  targetPlayerId: string,
+  amount: number
+): DamageReplacementResult | null {
+  if (amount <= 0) return null;
+  const turnStr = String(state.turnNumber);
+  const cards = state.cards;
+  for (const id in cards) {
+    const inst = cards[id];
+    const notes = inst.notes;
+    if (!notes || !notes.includes('__deflecting_palm:')) continue;
+    // Tag format: `__deflecting_palm:<turn>@<protectedPlayerId>@<chosenSourceIdOrAny>`
+    const parts = notes.split(/\s*\|\s*/);
+    let matchedIdx = -1;
+    for (let i = 0; i < parts.length; i++) {
+      const tok = parts[i].trim();
+      if (!tok.startsWith('__deflecting_palm:')) continue;
+      const payload = tok.slice('__deflecting_palm:'.length);
+      const [tStr, protPlayerId, chosenSrcId] = payload.split('@');
+      if (tStr !== turnStr || protPlayerId !== targetPlayerId) continue;
+      if (chosenSrcId && chosenSrcId !== 'any' && chosenSrcId !== sourceInstanceId) {
+        continue;
+      }
+      matchedIdx = i;
+      break;
+    }
+    if (matchedIdx !== -1) {
+      // Consume one-shot shield immediately so only "The next time" is prevented
+      parts.splice(matchedIdx, 1);
+      inst.notes = parts.filter(Boolean).join(' | ') || undefined;
+      const srcInst = sourceInstanceId ? state.cards[sourceInstanceId] : undefined;
+      const reflectTargetId =
+        srcInst?.controllerId ??
+        state.players.find((p) => p.id !== targetPlayerId && !p.eliminated)?.id ??
+        targetPlayerId;
+      return {
+        finalAmount: 0,
+        prevented: true,
+        appliedSources: [inst.card.name || 'Deflecting Palm'],
+        reflectedDamage: {
+          amount,
+          targetPlayerId: reflectTargetId,
+          controllerId: targetPlayerId,
+          sourceName: inst.card.name || 'Deflecting Palm',
+          sourceInstanceId: inst.instanceId,
+        },
+      };
+    }
+  }
+  return null;
+}
+
+/**
  * Check whether a combat-damage prevention effect (e.g. Fog, Constant Mists) is active this turn.
  */
 export function getActiveCombatFogSource(state: GameState): string | null {
@@ -309,15 +376,15 @@ function isDamageUnpreventable(
   for (const bfId of state.zones.battlefield) {
     const inst = state.cards[bfId];
     const c = computed[bfId];
-    if (!inst || !c || isPhasedOut(inst) || inst.faceDown || c.abilitiesRemoved) continue;
-    const lower = inst.card.name.trim().toLowerCase();
+    if (!inst || !c || inst.faceDown || isPhasedOut(inst) || c.abilitiesRemoved) continue;
+    const lower = (c.activeName !== undefined ? c.activeName : inst.card.name).trim().toLowerCase();
     if (lower === 'leyline of punishment') return true;
     if (isCombat && (lower === 'frenzied baloth' || lower === 'questing beast')) return true;
   }
   return false;
 }
 
-/** Return active battlefield permanents (not phased out, abilities not removed by Layer 4/6). */
+/** Return active battlefield permanents (not phased out, face-up, abilities not removed by Layer 4/6). */
 function getActiveBattlefieldPermanents(
   state: GameState,
   computed: Record<string, ComputedCardCharacteristics>
@@ -327,8 +394,10 @@ function getActiveBattlefieldPermanents(
   for (const bfId of state.zones.battlefield) {
     const inst = state.cards[bfId];
     const comp = computed[bfId];
-    if (!inst || !comp || isPhasedOut(inst) || inst.faceDown || comp.abilitiesRemoved) continue;
-    result.push({ inst, comp, lowerName: inst.card.name.trim().toLowerCase() });
+    if (!inst || !comp || inst.faceDown || isPhasedOut(inst) || comp.abilitiesRemoved) continue;
+    const lowerName = (comp.activeName !== undefined ? comp.activeName : inst.card.name).trim().toLowerCase();
+    if (!lowerName) continue;
+    result.push({ inst, comp, lowerName });
   }
   return result;
 }
@@ -364,13 +433,18 @@ const COUNTER_REPLACEMENT_NAMES = new Set([
   'primal vigor',
   'pir, imaginative rascal',
   'winding constrictor',
+  'solemnity',
 ]);
+
+const SOLEMNITY_ONLY_NAMES = new Set(['solemnity']);
+const PLAYER_COUNTER_REPLACEMENT_NAMES = new Set(['solemnity', 'vorinclex, monstrous raider']);
 
 const ZONE_REPLACEMENT_BF_NAMES = new Set([
   'rest in peace',
   'leyline of the void',
   'dauthi voidwalker',
   'kalitas, traitor of ghet',
+  'vren, the relentless',
   'wheel of sun and moon',
 ]);
 
@@ -422,8 +496,12 @@ function battlefieldHasAnyNamed(state: GameState, names: ReadonlySet<string>): b
   const cards = state.cards;
   for (let i = 0; i < bf.length; i++) {
     const inst = cards[bf[i]];
-    if (!inst || isPhasedOut(inst) || inst.faceDown) continue;
-    if (names.has(inst.card.name.trim().toLowerCase())) return true;
+    if (!inst || inst.faceDown || isPhasedOut(inst)) continue;
+    const activeName =
+      inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]?.name
+        ? inst.card.cardFaces[inst.activeFaceIndex].name
+        : inst.card.name;
+    if (names.has(activeName.trim().toLowerCase())) return true;
   }
   return false;
 }
@@ -532,6 +610,68 @@ export function applyTokenReplacements(
 }
 
 /**
+ * CR 101.2: Returns true iff an active (face-up, non-phased-out, abilities-not-removed) Solemnity
+ * is currently on the battlefield ("Players can't get counters.").
+ */
+export function isSolemnityBlockingPlayers(state: GameState): boolean {
+  if (!battlefieldHasAnyNamed(state, SOLEMNITY_ONLY_NAMES)) {
+    return false;
+  }
+  const computed = evaluateContinuousEffects(state, { battlefieldOnly: true });
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+  for (const { lowerName } of activePerms) {
+    if (lowerName === 'solemnity') return true;
+  }
+  return false;
+}
+
+/**
+ * CR 614 Player Counter Placement Replacements (poison, energy, experience, rad, ticket, etc.):
+ * - Solemnity: "Players can't get counters." (CR 101.2 overrides all placement/doubling effects!)
+ * - Vorinclex, Monstrous Raider: 2x when you put counters on a player, floor(N/2) when an opponent does.
+ */
+export function applyPlayerCounterReplacements(
+  state: GameState,
+  _targetPlayerId: string,
+  _counterType: string,
+  baseAmount: number,
+  options?: { actingPlayerId?: string }
+): CounterReplacementResult {
+  if (baseAmount <= 0) {
+    return { finalAmount: baseAmount, appliedSources: [] };
+  }
+  if (!battlefieldHasAnyNamed(state, PLAYER_COUNTER_REPLACEMENT_NAMES)) {
+    return { finalAmount: baseAmount, appliedSources: [] };
+  }
+
+  const computed = evaluateContinuousEffects(state, { battlefieldOnly: true });
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+
+  for (const { inst, lowerName } of activePerms) {
+    if (lowerName === 'solemnity') {
+      return { finalAmount: 0, appliedSources: [inst.card.name] };
+    }
+  }
+
+  const actingPlayerId = options?.actingPlayerId;
+  let finalAmount = baseAmount;
+  const appliedSources: string[] = [];
+  for (const { inst, lowerName } of activePerms) {
+    if (lowerName === 'vorinclex, monstrous raider') {
+      if (actingPlayerId && inst.controllerId === actingPlayerId) {
+        finalAmount *= 2;
+        appliedSources.push(inst.card.name);
+      } else if (actingPlayerId && inst.controllerId !== actingPlayerId) {
+        finalAmount = Math.floor(finalAmount / 2);
+        appliedSources.push(inst.card.name);
+      }
+    }
+  }
+
+  return { finalAmount, appliedSources };
+}
+
+/**
  * CR 614 Counter Placement Replacements:
  * - Doubling Season: 2x counters placed by an 'effect' or 'etb' on permanents you control.
  *   CRITICAL MTG RULE: NEVER doubles counters paid as an activation 'cost' (e.g. Planeswalker +1)!
@@ -583,8 +723,22 @@ export function applyCounterReplacements(
     targetComp?.isCreature ?? parseCardTypeLine(target.card).cardTypes.includes('Creature');
   const targetIsArtifact =
     targetComp?.isArtifact ?? parseCardTypeLine(target.card).cardTypes.includes('Artifact');
+  const targetIsEnchantment =
+    targetComp?.isEnchantment ?? parseCardTypeLine(target.card).cardTypes.includes('Enchantment');
+  const targetIsLand =
+    targetComp?.isLand ?? parseCardTypeLine(target.card).cardTypes.includes('Land');
 
   const activePerms = getActiveBattlefieldPermanents(state, computed);
+
+  // Solemnity: "Counters can't be put on artifacts, creatures, enchantments, or lands."
+  // (CR 101.2: "can't" overrides counter placement replacements! Note: Planeswalkers are unaffected.)
+  if (targetIsArtifact || targetIsCreature || targetIsEnchantment || targetIsLand) {
+    for (const { inst, lowerName } of activePerms) {
+      if (lowerName === 'solemnity') {
+        return { finalAmount: 0, appliedSources: [inst.card.name] };
+      }
+    }
+  }
 
   const additives: string[] = [];
   const doublers: string[] = [];
@@ -777,9 +931,22 @@ export function applyZoneChangeReplacements(
   }
 
   const cardLowerName = card.card.name.trim().toLowerCase();
-  const isSelfShuffler =
-    TRUE_SHUFFLE_REPLACEMENT_CARDS.has(cardLowerName) || ELDRAZI_GRAVEYARD_SHUFFLERS.has(cardLowerName);
-  if (!isSelfShuffler && !battlefieldHasAnyNamed(state, ZONE_REPLACEMENT_BF_NAMES)) {
+  const isTrueSelfShuffler = TRUE_SHUFFLE_REPLACEMENT_CARDS.has(cardLowerName);
+  const isSelfShuffler = isTrueSelfShuffler || ELDRAZI_GRAVEYARD_SHUFFLERS.has(cardLowerName);
+  const hasFinalityCounter = fromZone === 'battlefield' && (card.counters['finality'] ?? 0) > 0;
+
+  // CR 122.1h: Finality counter — if a permanent with a finality counter on it would be put into a graveyard
+  // from the battlefield, exile it instead (rule of the counter itself, so Humility does NOT remove it!).
+  // Eldrazi graveyard shufflers (Kozilek/Ulamog) are triggered abilities, NOT replacement effects, so finality
+  // counters ALWAYS replace them into exile; only active TRUE_SHUFFLE_REPLACEMENT_CARDS (e.g. Blightsteel) compete!
+  if (hasFinalityCounter && !isTrueSelfShuffler) {
+    return {
+      finalZone: 'exile',
+      appliedSource: 'Finality counter',
+    };
+  }
+
+  if (!isSelfShuffler && !hasFinalityCounter && !battlefieldHasAnyNamed(state, ZONE_REPLACEMENT_BF_NAMES)) {
     return { finalZone: toZone };
   }
 
@@ -796,9 +963,9 @@ export function applyZoneChangeReplacements(
   // 1. True self-shuffle replacement cards (Blightsteel Colossus, Darksteel Colossus, Progenitus, etc.)
   //    On battlefield, Humility/Dress Down removes this ability before the move (CR 614.10a).
   //    From hand/library/stack, Humility does not apply so it ALWAYS replaces into library!
-  //    Under CR 616.1, if both Blightsteel and Rest in Peace apply, owner chooses Blightsteel -> library!
+  //    Under CR 616.1, if both Blightsteel and Rest in Peace / Finality counter apply, owner chooses Blightsteel -> library!
   const cardAbilitiesActive = !(fromZone === 'battlefield' && cardComp?.abilitiesRemoved);
-  if (cardAbilitiesActive && TRUE_SHUFFLE_REPLACEMENT_CARDS.has(cardLowerName)) {
+  if (cardAbilitiesActive && isTrueSelfShuffler) {
     return {
       finalZone: 'library',
       appliedSource: card.card.name,
@@ -810,6 +977,13 @@ export function applyZoneChangeReplacements(
   //    Check Kalitas first for dying opponent nontoken creatures (grants Zombie + exile),
   //    then Rest in Peace, Leyline of the Void, Dauthi Voidwalker, Wheel of Sun and Moon.
   const candidates: ZoneChangeReplacementResult[] = [];
+  if (hasFinalityCounter) {
+    // Humility-stripped true self-shuffler (e.g. Blightsteel under Humility) with a finality counter STILL exiles!
+    candidates.push({
+      finalZone: 'exile',
+      appliedSource: 'Finality counter',
+    });
+  }
 
   for (const { inst, lowerName } of activePerms) {
     // Rest in Peace: replaces BOTH cards AND tokens for ALL players from ANY zone!
@@ -862,6 +1036,17 @@ export function applyZoneChangeReplacements(
               source: inst.card.name,
             },
           ],
+        });
+      }
+      continue;
+    }
+
+    // Vren, the Relentless: If a creature an OPPONENT CONTROLS would die, exile it instead (includes tokens!).
+    if (lowerName === 'vren, the relentless') {
+      if (isDying && cardIsCreature && card.controllerId !== inst.controllerId) {
+        candidates.push({
+          finalZone: 'exile',
+          appliedSource: inst.card.name,
         });
       }
       continue;
@@ -936,7 +1121,8 @@ export function applyDamageReplacements(
   sourceInstanceId: string | null,
   target: { kind: 'player' | 'creature'; id: string },
   amount: number,
-  isCombat: boolean
+  isCombat: boolean,
+  skipDeflectingPalm = false
 ): DamageReplacementResult {
   if (amount <= 0) {
     return { finalAmount: 0, prevented: false, appliedSources: [] };
@@ -966,6 +1152,10 @@ export function applyDamageReplacements(
             prevented: true,
             appliedSources: [prot.source ?? 'Protection from everything'],
           };
+        }
+        if (!skipDeflectingPalm) {
+          const palmRes = consumeDeflectingPalmShield(state, sourceInstanceId, target.id, amount);
+          if (palmRes) return palmRes;
         }
       }
       if (isCombat) {
@@ -1001,6 +1191,10 @@ export function applyDamageReplacements(
           prevented: true,
           appliedSources: [prot.source ?? 'Protection from everything'],
         };
+      }
+      if (!skipDeflectingPalm) {
+        const palmRes = consumeDeflectingPalmShield(state, sourceInstanceId, target.id, amount);
+        if (palmRes) return palmRes;
       }
     }
 

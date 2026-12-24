@@ -1,5 +1,6 @@
 import type { CardData, CardInstance, GameState, PeekSession, PlayerPrivateView } from '@/types';
-import { hasActiveLayerEffects } from './cardUtils';
+import { effectBelongsToActiveFace, hasActiveLayerEffects } from './cardUtils';
+import { compileCard } from './compiler';
 import { evaluateContinuousEffects } from './layers';
 import { isPhasedOut } from './replacements';
 import { hasInternalTag, removeInternalTag, setInternalTag } from './sba';
@@ -138,7 +139,8 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
       OWN_TOP_LIB_REVEALED_NAMES.has(pName) ||
       ALL_TOP_LIB_REVEALED_NAMES.has(pName) ||
       OWN_TOP_LIB_LOOK_NAMES.has(pName) ||
-      oracle.includes('top card of');
+      oracle.includes('top card of') ||
+      oracle.includes('library');
 
     if (!maybeRevealsHands && !maybeRevealsTop) continue;
     if (hasAbilitiesRemoved(bfId)) continue;
@@ -189,7 +191,20 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
     } else if (
       // 5. Controller may look at top card of their library any time (private to controller only!)
       OWN_TOP_LIB_LOOK_NAMES.has(pName) ||
-      /you\s+may\s+look\s+at\s+the\s+top\s+card\s+of\s+your\s+library\s+any\s+time/.test(oracle)
+      /you\s+may\s+look\s+at\s+the\s+top\s+card\s+of\s+your\s+library\s+any\s+time/.test(oracle) ||
+      (() => {
+        const compiled = compileCard(perm.card);
+        return compiled.effects.some(
+          (eff) =>
+            eff.timing === 'static' &&
+            effectBelongsToActiveFace(perm, eff, compiled.effects) &&
+            eff.actions.some(
+              (act) =>
+                act.type === 'scripted_handler' &&
+                act.scriptId === 'v4:static:ability:look_top_of_library'
+            )
+        );
+      })()
     ) {
       const topId = state.zones.libraries[perm.controllerId]?.[0];
       if (topId) {
@@ -598,7 +613,7 @@ export function redactGameStateForPublic(state: GameState): {
     ) {
       continue;
     }
-    if (inst.zone === 'hand' || inst.zone === 'library') {
+    if (!inst.isToken && (inst.zone === 'hand' || inst.zone === 'library')) {
       publicState.cards[cid] = makeRedactedInstance(cid, inst.ownerId, inst.zone);
     } else if (inst.faceDown) {
       publicState.cards[cid] = {
