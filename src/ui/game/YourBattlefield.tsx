@@ -172,8 +172,15 @@ export function YourBattlefield({
   const isDeclareAttackers =
     gameState.status === 'playing' &&
     gameState.step === 'declare_attackers' &&
+    gameState.combat.attackers.length === 0 &&
     isMyTurn &&
     livingOpponents.length > 0;
+
+  const hasDeclaredAttackersWaitingBlockers =
+    gameState.status === 'playing' &&
+    gameState.step === 'declare_attackers' &&
+    gameState.combat.attackers.length > 0 &&
+    isMyTurn;
 
   const incomingAttackers = useMemo(
     () =>
@@ -740,29 +747,33 @@ export function YourBattlefield({
             </span>
 
             {livingOpponents.length > 0 && (
-              <div className="inline-flex items-center gap-1">
+              <div className="inline-flex items-center gap-1 flex-wrap">
                 <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
                   Defending player:
                 </span>
-                {livingOpponents.map((opp) => (
-                  <button
-                    key={opp.id}
-                    type="button"
-                    onClick={() => onChangeDefaultDefender(opp.id)}
-                    className="rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-                    style={
-                      defaultDefenderId === opp.id
-                        ? { backgroundColor: 'var(--status-damage)', color: '#120909' }
-                        : {
-                            backgroundColor: 'var(--bg-elevated)',
-                            color: 'var(--text-secondary)',
-                            border: '1px solid var(--border-subtle)',
-                          }
-                    }
-                  >
-                    {opp.name} ({opp.life})
-                  </button>
-                ))}
+                {livingOpponents.map((opp) => {
+                  const assignedCount = draftAttackerEntries.filter(([, defId]) => defId === opp.id).length;
+                  return (
+                    <button
+                      key={opp.id}
+                      type="button"
+                      onClick={() => onChangeDefaultDefender(opp.id)}
+                      className="rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+                      style={
+                        defaultDefenderId === opp.id
+                          ? { backgroundColor: 'var(--status-damage)', color: '#120909' }
+                          : {
+                              backgroundColor: 'var(--bg-elevated)',
+                              color: 'var(--text-secondary)',
+                              border: '1px solid var(--border-subtle)',
+                            }
+                      }
+                    >
+                      {opp.name} ({opp.life})
+                      {assignedCount > 0 ? ` · ${assignedCount}⚔` : ''}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -780,6 +791,9 @@ export function YourBattlefield({
                 }}
               >
                 Attack All ({canAttackIds.size})
+                {defaultDefenderId
+                  ? ` → ${livingOpponents.find((o) => o.id === defaultDefenderId)?.name ?? ''}`
+                  : ''}
               </button>
             )}
             {draftAttackerEntries.length > 0 && (
@@ -842,6 +856,27 @@ export function YourBattlefield({
               })}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Post-Declaration Combat Status Banner (Attackers locked in, passing priority to Blockers) */}
+      {hasDeclaredAttackersWaitingBlockers && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b shrink-0 text-xs"
+          style={{
+            backgroundColor: 'rgba(248, 113, 113, 0.1)',
+            borderColor: 'rgba(248, 113, 113, 0.32)',
+          }}
+        >
+          <div className="flex items-center gap-2 flex-wrap">
+            <Swords className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--status-damage)' }} />
+            <strong style={{ color: 'var(--text-primary)' }}>
+              {gameState.combat.attackers.length} Attacker{gameState.combat.attackers.length === 1 ? '' : 's'} Declared
+            </strong>
+            <span style={{ color: 'var(--text-secondary)' }}>
+              — Cast instant-speed responses or click &ldquo;To Blockers&rdquo; (Space) to continue combat.
+            </span>
+          </div>
         </div>
       )}
 

@@ -54,6 +54,7 @@ export interface QuadTableLayoutProps {
   defaultDefenderId: string | null;
   onChangeDefaultDefender: (playerId: string) => void;
   onToggleDraftAttacker: (attackerId: string) => void;
+  onAssignAttackerDefender?: (attackerId: string, defenderId: string) => void;
   onAttackAll: () => void;
   onConfirmAttackers: () => void;
   draftBlockers: Record<string, string>;
@@ -103,6 +104,7 @@ export function QuadTableLayout({
   defaultDefenderId,
   onChangeDefaultDefender,
   onToggleDraftAttacker,
+  onAssignAttackerDefender,
   onAttackAll,
   onConfirmAttackers,
   draftBlockers,
@@ -148,6 +150,7 @@ export function QuadTableLayout({
   const isDeclareAttackers =
     gameState.status === 'playing' &&
     gameState.step === 'declare_attackers' &&
+    gameState.combat.attackers.length === 0 &&
     isMyTurn &&
     livingOpponents.length > 0;
 
@@ -176,6 +179,9 @@ export function QuadTableLayout({
     const targeted = isPlayerTargeted(player.id);
     const isAttackTarget = !isMe && isDeclareAttackers && !player.eliminated;
     const isSelectedDefender = isAttackTarget && defaultDefenderId === player.id;
+    const draftedOnSeatCount = isAttackTarget
+      ? Object.values(draftAttackers).filter((defId) => defId === player.id).length
+      : 0;
     const playmatStyle = getCommanderPlaymatStyle(gameState, player.id, playmatTint, tableTheme);
     const boardPower = getPlayerBoardPower(gameState, player.id);
     const lifeDelta = playerLifeDeltas[player.id];
@@ -311,6 +317,11 @@ export function QuadTableLayout({
         canActivate={isMe && activatablePermanentIds.has(inst.instanceId)}
         canAttack={isMe && isDeclareAttackers && canAttackIds.has(inst.instanceId)}
         isDraftAttacker={Boolean(draftAttackers[inst.instanceId])}
+        draftDefenderName={
+          draftAttackers[inst.instanceId]
+            ? gameState.players.find((p) => p.id === draftAttackers[inst.instanceId])?.name
+            : undefined
+        }
         canBlock={isMe && isDeclareBlockers && canBlockIds.has(inst.instanceId)}
         isDraftBlocker={Boolean(draftBlockers[inst.instanceId])}
         isActiveAttacker={gameState.combat.attackers.some((a) => a.attackerId === inst.instanceId)}
@@ -459,7 +470,8 @@ export function QuadTableLayout({
             : 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.78))',
           borderColor: 'var(--border-subtle)',
         }}
-        onClick={() => {
+        onClick={(e) => {
+          e.stopPropagation();
           if (targetable) onTargetPlayer(player.id);
           else if (isAttackTarget) onChangeDefaultDefender(player.id);
         }}
@@ -481,9 +493,26 @@ export function QuadTableLayout({
               {targeted ? 'Targeted' : 'Target'}
             </span>
           )}
-          {isSelectedDefender && (
-            <span className="rounded px-1 py-0.5 text-[9px] font-bold uppercase" style={{ backgroundColor: 'var(--status-damage)', color: '#120909' }}>
-              Defender
+          {isAttackTarget && !targetable && (
+            <span
+              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
+              style={{
+                backgroundColor:
+                  draftedOnSeatCount > 0 || isSelectedDefender
+                    ? 'var(--status-damage)'
+                    : 'rgba(255,255,255,0.08)',
+                color:
+                  draftedOnSeatCount > 0 || isSelectedDefender
+                    ? '#120909'
+                    : 'var(--text-primary)',
+              }}
+            >
+              <Swords className="w-2.5 h-2.5" />
+              {draftedOnSeatCount > 0
+                ? `Attacking (${draftedOnSeatCount})`
+                : isSelectedDefender
+                  ? 'Attack Target'
+                  : 'Click to Attack'}
             </span>
           )}
         </div>
@@ -558,23 +587,30 @@ export function QuadTableLayout({
         key={player.id}
         className={`flex flex-col rounded-[var(--radius-md)] border overflow-hidden min-h-0 ${
           player.eliminated ? 'opacity-55' : ''
-        }`}
+        } ${isAttackTarget || targetable ? 'cursor-pointer' : ''}`}
         style={{
           ...playmatStyle,
           borderColor: targeted
             ? 'var(--status-warning)'
             : targetable
               ? 'var(--accent-hover)'
-              : isSelectedDefender
+              : draftedOnSeatCount > 0 || isSelectedDefender
                 ? 'var(--status-damage)'
                 : isActive
                   ? 'var(--mtg-active-seat-border, rgba(59, 130, 246, 0.55))'
                   : 'var(--border-subtle)',
         }}
         data-quad-seat={player.id}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (targetable) onTargetPlayer(player.id);
+          else if (isAttackTarget) onChangeDefaultDefender(player.id);
+        }}
         onDragOver={(e) => {
           const payload = activeDrag ?? getActiveCardDrag();
           if (isMe && payload && (payload.source === 'hand' || payload.source === 'command')) {
+            e.preventDefault();
+          } else if (isAttackTarget && onAssignAttackerDefender && payload && payload.source === 'battlefield') {
             e.preventDefault();
           }
         }}
@@ -582,6 +618,14 @@ export function QuadTableLayout({
           setDragOverZone(null);
           const payload = decodeCardDrag(e);
           if (!payload) return;
+          if (isAttackTarget && onAssignAttackerDefender && payload.source === 'battlefield') {
+            e.preventDefault();
+            e.stopPropagation();
+            onAssignAttackerDefender(payload.instanceId, player.id);
+            clearCardDrag();
+            onCardDragChange?.(null);
+            return;
+          }
           if (isMe && (payload.source === 'hand' || payload.source === 'command')) {
             e.preventDefault();
             onDropCardToCast?.(payload);
@@ -764,6 +808,36 @@ export function QuadTableLayout({
         <div className="flex items-center gap-1.5 flex-wrap">
           {isDeclareAttackers && (
             <>
+              {livingOpponents.length > 0 && (
+                <div className="inline-flex items-center gap-1 flex-wrap">
+                  <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                    Attack:
+                  </span>
+                  {livingOpponents.map((opp) => {
+                    const cnt = Object.values(draftAttackers).filter((d) => d === opp.id).length;
+                    return (
+                      <button
+                        key={opp.id}
+                        type="button"
+                        onClick={() => onChangeDefaultDefender(opp.id)}
+                        className="rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
+                        style={
+                          defaultDefenderId === opp.id
+                            ? { backgroundColor: 'var(--status-damage)', color: '#120909' }
+                            : {
+                                backgroundColor: 'var(--bg-elevated)',
+                                color: 'var(--text-secondary)',
+                                border: '1px solid var(--border-subtle)',
+                              }
+                        }
+                      >
+                        {opp.name}
+                        {cnt > 0 ? ` (${cnt}⚔)` : ''}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               {canAttackIds.size > 0 && (
                 <button
                   type="button"
@@ -781,10 +855,20 @@ export function QuadTableLayout({
                 style={{ backgroundColor: 'var(--status-damage)', color: '#120909' }}
               >
                 <Check className="w-3 h-3" />
-                Confirm Attackers ({Object.keys(draftAttackers).length})
+                {Object.keys(draftAttackers).length > 0
+                  ? `Confirm Attackers (${Object.keys(draftAttackers).length})`
+                  : 'No Attacks'}
               </button>
             </>
           )}
+          {gameState.status === 'playing' &&
+            gameState.step === 'declare_attackers' &&
+            gameState.combat.attackers.length > 0 &&
+            isMyTurn && (
+              <span className="text-[11px] font-semibold" style={{ color: 'var(--status-damage)' }}>
+                {gameState.combat.attackers.length} attacker(s) declared — click &ldquo;To Blockers&rdquo;
+              </span>
+            )}
           {isDeclareBlockers && (
             <button
               type="button"

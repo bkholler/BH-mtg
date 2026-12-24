@@ -71,7 +71,15 @@ export function TopControlBar({
       case 'beginning_of_combat':
         return 'To Attackers';
       case 'declare_attackers':
-        return 'Skip Combat';
+        return gameState.combat.attackers.length > 0 ? 'To Blockers' : 'Skip Combat';
+      case 'declare_blockers':
+        return 'To Damage';
+      case 'first_strike_damage':
+        return 'To Combat Dmg';
+      case 'combat_damage':
+        return 'End Combat';
+      case 'end_of_combat':
+        return 'To Main 2';
       case 'postcombat_main':
         return 'End Turn';
       case 'end_step':

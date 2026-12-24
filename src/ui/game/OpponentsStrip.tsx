@@ -45,8 +45,10 @@ export interface OpponentsStripProps {
   onToggleExpandOpponent: (playerId: string) => void;
   onInspectFullBoard: (playerId: string) => void;
   selectedDefenderId?: string | null;
+  draftAttackers?: Record<string, string>;
   isDeclareAttackersActive?: boolean;
   onSelectDefender?: (playerId: string) => void;
+  onAssignAttackerDefender?: (attackerId: string, defenderId: string) => void;
   isPlayerTargetable: (playerId: string) => boolean;
   isPlayerTargeted: (playerId: string) => boolean;
   onTargetPlayer: (playerId: string) => void;
@@ -78,8 +80,10 @@ export function OpponentsStrip({
   onToggleExpandOpponent,
   onInspectFullBoard,
   selectedDefenderId,
+  draftAttackers = {},
   isDeclareAttackersActive = false,
   onSelectDefender,
+  onAssignAttackerDefender,
   isPlayerTargetable,
   isPlayerTargeted,
   onTargetPlayer,
@@ -219,6 +223,9 @@ export function OpponentsStrip({
     const targeted = isPlayerTargeted(opp.id);
     const isAttackTarget = isDeclareAttackersActive && !opp.eliminated;
     const isSelectedDefender = isAttackTarget && selectedDefenderId === opp.id;
+    const draftedOnOppCount = isAttackTarget
+      ? Object.values(draftAttackers).filter((defId) => defId === opp.id).length
+      : 0;
     const lifeDelta = playerLifeDeltas[opp.id];
 
     const permanents = getPlayerBattlefield(opp.id);
@@ -334,7 +341,13 @@ export function OpponentsStrip({
         onMouseLeave={handleCorridorPointerLeave}
         onDragOver={(e) => {
           const drag = activeDrag ?? getActiveCardDrag();
-          if (!onDropCardToCast || !drag || (drag.source !== 'hand' && drag.source !== 'command')) {
+          const isCastDrop = Boolean(
+            onDropCardToCast && drag && (drag.source === 'hand' || drag.source === 'command'),
+          );
+          const isAttackDrop = Boolean(
+            isAttackTarget && onAssignAttackerDefender && drag && drag.source === 'battlefield',
+          );
+          if (!isCastDrop && !isAttackDrop) {
             return;
           }
           e.preventDefault();
@@ -346,17 +359,34 @@ export function OpponentsStrip({
         }}
         onDrop={(e) => {
           setDragOverOppId(null);
-          if (!onDropCardToCast) return;
           const payload = decodeCardDrag(e);
-          if (!payload || (payload.source !== 'hand' && payload.source !== 'command')) return;
+          if (!payload) return;
+          if (isAttackTarget && onAssignAttackerDefender && payload.source === 'battlefield') {
+            e.preventDefault();
+            e.stopPropagation();
+            onAssignAttackerDefender(payload.instanceId, opp.id);
+            clearCardDrag();
+            return;
+          }
+          if (!onDropCardToCast) return;
+          if (payload.source !== 'hand' && payload.source !== 'command') return;
           e.preventDefault();
           e.stopPropagation();
           onDropCardToCast(payload, { type: 'player', playerId: opp.id });
           clearCardDrag();
         }}
+        onClick={() => {
+          if (targetable) {
+            onTargetPlayer(opp.id);
+          } else if (isAttackTarget && onSelectDefender) {
+            onSelectDefender(opp.id);
+          }
+        }}
         className={`relative flex flex-col rounded-[var(--radius-md)] border overflow-hidden transition-all ${
           opp.eliminated ? 'opacity-55' : ''
-        } ${isDragOverSeat ? 'ring-2 ring-amber-400' : isDraggingCastable ? 'ring-1 ring-white/10' : ''}`}
+        } ${isAttackTarget || targetable ? 'cursor-pointer' : ''} ${
+          isDragOverSeat ? 'ring-2 ring-amber-400' : isDraggingCastable ? 'ring-1 ring-white/10' : ''
+        }`}
         style={{
           ...playmatStyle,
           borderColor: isDragOverSeat ? 'var(--status-warning)' : borderColor,
@@ -390,7 +420,10 @@ export function OpponentsStrip({
               ? 'var(--mtg-active-seat-bg, rgba(59, 130, 246, 0.14))'
               : 'var(--mtg-seat-header-bg, rgba(17, 20, 27, 0.65))',
           }}
-          onClick={handleHeaderAction}
+          onClick={(e) => {
+            e.stopPropagation();
+            handleHeaderAction();
+          }}
         >
           <div className="flex items-center gap-1 min-w-0 flex-1">
             <span
@@ -437,12 +470,22 @@ export function OpponentsStrip({
               <span
                 className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase shrink-0"
                 style={{
-                  backgroundColor: isSelectedDefender ? 'var(--status-damage)' : 'rgba(255,255,255,0.06)',
-                  color: isSelectedDefender ? '#120909' : 'var(--text-secondary)',
+                  backgroundColor:
+                    draftedOnOppCount > 0 || isSelectedDefender
+                      ? 'var(--status-damage)'
+                      : 'rgba(255,255,255,0.08)',
+                  color:
+                    draftedOnOppCount > 0 || isSelectedDefender
+                      ? '#120909'
+                      : 'var(--text-primary)',
                 }}
               >
                 <Swords className="w-2.5 h-2.5" />
-                {isSelectedDefender ? 'Defender' : 'Attack'}
+                {draftedOnOppCount > 0
+                  ? `Attacking (${draftedOnOppCount})`
+                  : isSelectedDefender
+                    ? 'Attack Target'
+                    : 'Click to Attack'}
               </span>
             )}
           </div>
@@ -806,6 +849,27 @@ export function OpponentsStrip({
               </div>
 
               <div className="flex items-center gap-1.5">
+                {isDeclareAttackersActive && !opp.eliminated && onSelectDefender && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectDefender(opp.id)}
+                    className="inline-flex items-center gap-1 rounded px-2.5 py-0.5 text-[10px] font-bold cursor-pointer"
+                    style={
+                      selectedDefenderId === opp.id
+                        ? { backgroundColor: 'var(--status-damage)', color: '#120909' }
+                        : {
+                            backgroundColor: 'rgba(248, 113, 113, 0.18)',
+                            color: 'var(--status-damage)',
+                            border: '1px solid rgba(248, 113, 113, 0.45)',
+                          }
+                    }
+                  >
+                    <Swords className="w-3 h-3" />
+                    {selectedDefenderId === opp.id
+                      ? `Attacking ${opp.name}`
+                      : `Attack ${opp.name}`}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onToggleExpandOpponent(opp.id)}

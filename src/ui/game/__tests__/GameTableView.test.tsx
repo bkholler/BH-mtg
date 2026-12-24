@@ -657,6 +657,69 @@ describe('GameTableView', () => {
     });
   });
 
+  it('redirects drafted attackers when selecting a different opponent and switches top-bar button from Skip Combat to To Blockers once declared', () => {
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    const atkState = buildPlayingState({
+      phase: 'combat',
+      step: 'declare_attackers',
+      stack: [],
+    });
+
+    const { rerender } = render(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={atkState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // Before declaring attackers, top bar offers "Skip Combat"
+    expect(screen.getByRole('button', { name: /Skip Combat/i })).toBeInTheDocument();
+
+    // Click Attack All (initially defaults to p2 Aurelia Bot), then click Meren Bot (p3)
+    fireEvent.click(screen.getByRole('button', { name: /Attack All/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Meren Bot \(28\)/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Attackers \(1\)/i }));
+
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: 'c-beast', defendingPlayerId: 'p3' }],
+    });
+
+    // After attackers are declared (still in declare_attackers priority window), button MUST say "To Blockers" (never "Skip Combat")!
+    const postDeclareState = buildPlayingState({
+      phase: 'combat',
+      step: 'declare_attackers',
+      stack: [],
+      combat: {
+        active: true,
+        attackers: [{ attackerId: 'c-beast', defendingPlayerId: 'p3', blockerIds: [], blocked: false }],
+        blockers: [],
+        damageAssigned: false,
+      },
+    });
+
+    rerender(
+      <GameTableView
+        room={buildTestRoom()}
+        gameState={postDeclareState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: /To Blockers/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Skip Combat/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /No Attacks/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/1 Attacker Declared/i)).toBeInTheDocument();
+  });
+
   it('supports PendingChoiceModal Peek Board, Undo Approval, Scry, and VictoryOverlay', () => {
     const onDispatch = vi.fn<(action: GameAction) => void>();
     const onExit = vi.fn();

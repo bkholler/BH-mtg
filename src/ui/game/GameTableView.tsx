@@ -103,6 +103,8 @@ export function GameTableView({
   // Combat UI draft state
   const [draftAttackers, setDraftAttackers] = useState<Record<string, string>>({});
   const [defaultDefenderId, setDefaultDefenderId] = useState<string | null>(null);
+  const [defenderExplicitlyChosen, setDefenderExplicitlyChosen] = useState(false);
+  const [bulkAttackAllActive, setBulkAttackAllActive] = useState(false);
   const [draftBlockers, setDraftBlockers] = useState<Record<string, string>>({});
   const [selectedBlockerId, setSelectedBlockerId] = useState<string | null>(null);
 
@@ -139,6 +141,7 @@ export function GameTableView({
   const isDeclareAttackersActive =
     gameState.status === 'playing' &&
     gameState.step === 'declare_attackers' &&
+    gameState.combat.attackers.length === 0 &&
     activePlayer?.id === myPlayerId &&
     livingOpponents.length > 0;
 
@@ -153,14 +156,16 @@ export function GameTableView({
   }, [livingOpponents, defaultDefenderId]);
 
   useEffect(() => {
-    if (gameState.step !== 'declare_attackers') {
+    if (gameState.step !== 'declare_attackers' || gameState.combat.attackers.length > 0) {
       setDraftAttackers({});
+      setDefenderExplicitlyChosen(false);
+      setBulkAttackAllActive(false);
     }
     if (gameState.step !== 'declare_blockers') {
       setDraftBlockers({});
       setSelectedBlockerId(null);
     }
-  }, [gameState.step, gameState.turnNumber]);
+  }, [gameState.step, gameState.turnNumber, gameState.combat.attackers.length]);
 
   useEffect(() => {
     setMinimizedManualChoice(false);
@@ -492,8 +497,47 @@ export function GameTableView({
     setPendingCast(null);
   }, [myPlayerId, onDispatchAction, pendingCast]);
 
+  const handleSelectDefender = useCallback(
+    (defenderId: string) => {
+      if (!livingOpponents.some((o) => o.id === defenderId)) return;
+      setDefaultDefenderId(defenderId);
+      setDraftAttackers((prev) => {
+        const draftedIds = Object.keys(prev);
+        if (draftedIds.length === 0) return prev;
+        const hasUnselectedEligible = legalActions.canAttackIds.some((id) => !prev[id]);
+        // Reassign existing drafted attackers when:
+        // 1. User clicked "Attack All", OR
+        // 2. User clicked creatures BEFORE ever choosing an opponent, OR
+        // 3. All eligible creatures are already drafted (so there are none left to assign separately).
+        if (bulkAttackAllActive || !defenderExplicitlyChosen || !hasUnselectedEligible) {
+          const reassigned: Record<string, string> = {};
+          for (const id of draftedIds) {
+            reassigned[id] = defenderId;
+          }
+          return reassigned;
+        }
+        return prev;
+      });
+      setDefenderExplicitlyChosen(true);
+    },
+    [bulkAttackAllActive, defenderExplicitlyChosen, legalActions.canAttackIds, livingOpponents],
+  );
+
+  const handleAssignAttackerDefender = useCallback(
+    (attackerId: string, defenderId: string) => {
+      if (!livingOpponents.some((o) => o.id === defenderId)) return;
+      if (!canAttackSet.has(attackerId)) return;
+      setDefaultDefenderId(defenderId);
+      setDefenderExplicitlyChosen(true);
+      setBulkAttackAllActive(false);
+      setDraftAttackers((prev) => ({ ...prev, [attackerId]: defenderId }));
+    },
+    [canAttackSet, livingOpponents],
+  );
+
   const handleToggleDraftAttacker = useCallback(
     (attackerId: string) => {
+      setBulkAttackAllActive(false);
       setDraftAttackers((prev) => {
         if (prev[attackerId]) {
           const next = { ...prev };
@@ -515,6 +559,7 @@ export function GameTableView({
     for (const id of legalActions.canAttackIds) {
       next[id] = defender;
     }
+    setBulkAttackAllActive(true);
     setDraftAttackers(next);
   }, [defaultDefenderId, legalActions.canAttackIds, livingOpponents]);
 
@@ -529,6 +574,8 @@ export function GameTableView({
       attackers,
     });
     setDraftAttackers({});
+    setDefenderExplicitlyChosen(false);
+    setBulkAttackAllActive(false);
   }, [draftAttackers, myPlayerId, onDispatchAction]);
 
   const handleAssignBlockerToAttacker = useCallback((blockerId: string, attackerId: string) => {
@@ -817,8 +864,10 @@ export function GameTableView({
               }
               onInspectFullBoard={setFullBoardOpponentId}
               selectedDefenderId={defaultDefenderId}
+              draftAttackers={draftAttackers}
               isDeclareAttackersActive={isDeclareAttackersActive}
-              onSelectDefender={(id) => setDefaultDefenderId(id)}
+              onSelectDefender={handleSelectDefender}
+              onAssignAttackerDefender={handleAssignAttackerDefender}
               isPlayerTargetable={isPlayerTargetable}
               isPlayerTargeted={isPlayerTargeted}
               onTargetPlayer={(playerId) => applyPendingTarget({ type: 'player', playerId })}
@@ -856,8 +905,9 @@ export function GameTableView({
                   canBlockIds={canBlockSet}
                   draftAttackers={draftAttackers}
                   defaultDefenderId={defaultDefenderId}
-                  onChangeDefaultDefender={setDefaultDefenderId}
+                  onChangeDefaultDefender={handleSelectDefender}
                   onToggleDraftAttacker={handleToggleDraftAttacker}
+                  onAssignAttackerDefender={handleAssignAttackerDefender}
                   onAttackAll={handleAttackAll}
                   onConfirmAttackers={handleConfirmAttackers}
                   draftBlockers={draftBlockers}
@@ -902,13 +952,14 @@ export function GameTableView({
                   canBlockIds={canBlockSet}
                   draftAttackers={draftAttackers}
                   defaultDefenderId={defaultDefenderId}
-                  onChangeDefaultDefender={setDefaultDefenderId}
+                  onChangeDefaultDefender={handleSelectDefender}
                   onToggleDraftAttacker={handleToggleDraftAttacker}
-                  onAssignAttackerDefender={(attackerId, defenderId) =>
-                    setDraftAttackers((prev) => ({ ...prev, [attackerId]: defenderId }))
-                  }
+                  onAssignAttackerDefender={handleAssignAttackerDefender}
                   onAttackAll={handleAttackAll}
-                  onClearAttackers={() => setDraftAttackers({})}
+                  onClearAttackers={() => {
+                    setDraftAttackers({});
+                    setBulkAttackAllActive(false);
+                  }}
                   onConfirmAttackers={handleConfirmAttackers}
                   draftBlockers={draftBlockers}
                   selectedBlockerId={selectedBlockerId}
