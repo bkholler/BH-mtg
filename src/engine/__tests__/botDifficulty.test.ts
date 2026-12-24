@@ -2152,4 +2152,286 @@ describe('AI Bot Difficulty Tiers (casual | standard | competitive)', () => {
       }
     });
   });
+
+  describe('8. Adversarial Review Round 2 Hardening Regressions (P0 Parity & P2 Polish)', () => {
+    it('P0 #1: respects negative effective power in Skulk blocking legality (2/5 Skulk with powerMod=-3 vs 0/5 defender)', () => {
+      const deck = makeBlankDeck();
+      const skulkAttacker = makeCard({
+        name: 'Shadow Skulker',
+        manaCost: '{2}{U}',
+        cmc: 3,
+        typeLine: 'Creature — Rogue',
+        oracleText: 'Skulk',
+        colors: ['U'],
+        colorIdentity: ['U'],
+        keywords: ['Skulk'],
+        power: '2',
+        toughness: '5',
+      });
+      const zeroFiveDefender = makeCard({
+        name: 'Sturdy Wall',
+        manaCost: '{1}{W}',
+        cmc: 2,
+        typeLine: 'Creature — Soldier',
+        oracleText: '',
+        colors: ['W'],
+        colorIdentity: ['W'],
+        power: '0',
+        toughness: '5',
+      });
+
+      let state = createSandboxGame({
+        startingStep: 'declare_attackers',
+        players: [
+          {
+            id: 'opp',
+            uid: 'opp',
+            name: 'Opp',
+            isBot: false,
+            deck,
+            clearOpeningHand: true,
+            placements: [{ card: skulkAttacker, zone: 'battlefield' }],
+          },
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            life: 20,
+            clearOpeningHand: true,
+            placements: [{ card: zeroFiveDefender, zone: 'battlefield' }],
+          },
+        ],
+      });
+
+      const skulkId = findCardId(state, 'opp', 'Shadow Skulker', 'battlefield');
+      // Give Shadow Skulker powerMod = -3 so rawPower = -1 < defender's 0 power!
+      state = {
+        ...state,
+        cards: {
+          ...state.cards,
+          [skulkId]: { ...state.cards[skulkId], powerMod: -3 },
+        },
+      };
+      state = mustApply(state, {
+        type: 'DECLARE_ATTACKERS',
+        playerId: 'opp',
+        attackers: [{ attackerId: skulkId, defendingPlayerId: 'bot' }],
+      });
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'opp' });
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'bot' });
+      expect(state.step).toBe('declare_blockers');
+
+      // 0/5 cannot legally block a -1/5 Skulk creature! Must submit blockers: [] and apply cleanly!
+      const act = computeBotAction(state, 'bot');
+      expect(act).toEqual({ type: 'DECLARE_BLOCKERS', playerId: 'bot', blockers: [] });
+      expect(applyAction(state, act!).ok).toBe(true);
+    });
+
+    it('P0 #2: maintains 100% declare_blockers parity with combat.ts for face-down permanents when boardLayerMap is null', () => {
+      const deck = makeBlankDeck();
+      const protBlackKnight = makeCard({
+        name: 'White Knight',
+        manaCost: '{W}{W}',
+        cmc: 2,
+        typeLine: 'Creature — Human Knight',
+        oracleText: 'First strike, protection from black',
+        colors: ['W'],
+        colorIdentity: ['W'],
+        keywords: ['First Strike', 'Protection from black'],
+        power: '2',
+        toughness: '2',
+      });
+      const blackCreature = makeCard({
+        name: 'Black Cat',
+        manaCost: '{1}{B}',
+        cmc: 2,
+        typeLine: 'Creature — Zombie Cat',
+        oracleText: '',
+        colors: ['B'],
+        colorIdentity: ['B'],
+        power: '2',
+        toughness: '2',
+      });
+      const gravecrawler = makeCard({
+        name: 'Gravecrawler',
+        manaCost: '{B}',
+        cmc: 1,
+        typeLine: 'Creature — Zombie',
+        oracleText: "Gravecrawler can't block.",
+        colors: ['B'],
+        colorIdentity: ['B'],
+        power: '2',
+        toughness: '1',
+      });
+      const forestwalker = makeCard({
+        name: 'Elvish Champion Scout',
+        manaCost: '{2}{G}',
+        cmc: 3,
+        typeLine: 'Creature — Elf',
+        oracleText: 'Forestwalk',
+        colors: ['G'],
+        colorIdentity: ['G'],
+        keywords: ['Forestwalk'],
+        power: '3',
+        toughness: '3',
+      });
+
+      // (a) Face-down Black creature vs Protection from black attacker
+      const runFaceDownBlockScenario = (
+        attackerCard: CardData,
+        botBoardCards: CardData[],
+        flipCardName: string
+      ) => {
+        let s = createSandboxGame({
+          startingStep: 'declare_attackers',
+          players: [
+            {
+              id: 'opp',
+              uid: 'opp',
+              name: 'Opp',
+              isBot: false,
+              deck,
+              clearOpeningHand: true,
+              placements: [{ card: attackerCard, zone: 'battlefield' }],
+            },
+            {
+              id: 'bot',
+              uid: 'bot',
+              name: 'Competitive Bot',
+              isBot: true,
+              botDifficulty: 'competitive',
+              deck,
+              life: 2,
+              clearOpeningHand: true,
+              placements: botBoardCards.map((card) => ({ card, zone: 'battlefield' as const })),
+            },
+          ],
+        });
+        const flipId = findCardId(s, 'bot', flipCardName, 'battlefield');
+        s = {
+          ...s,
+          cards: {
+            ...s.cards,
+            [flipId]: { ...s.cards[flipId], faceDown: true },
+          },
+        };
+        const atkId = findCardId(s, 'opp', attackerCard.name, 'battlefield');
+        s = mustApply(s, {
+          type: 'DECLARE_ATTACKERS',
+          playerId: 'opp',
+          attackers: [{ attackerId: atkId, defendingPlayerId: 'bot' }],
+        });
+        s = mustApply(s, { type: 'PASS_PRIORITY', playerId: 'opp' });
+        s = mustApply(s, { type: 'PASS_PRIORITY', playerId: 'bot' });
+        const act = computeBotAction(s, 'bot');
+        expect(act?.type).toBe('DECLARE_BLOCKERS');
+        expect(applyAction(s, act!).ok).toBe(true);
+      };
+
+      // (a) Face-down Black creature vs Protection from black attacker
+      runFaceDownBlockScenario(protBlackKnight, [blackCreature], 'Black Cat');
+
+      // (b) Face-down Gravecrawler ("can't block") vs vanilla attacker
+      runFaceDownBlockScenario(CARDS.grizzlyBears, [gravecrawler], 'Gravecrawler');
+
+      // (c) Face-down Forest vs Forestwalk attacker
+      runFaceDownBlockScenario(forestwalker, [CARDS.forest, CARDS.grizzlyBears], 'Forest');
+    });
+
+    it('P2 #3: scopes oracleText per ability in chooseTargetsForAbilityEffects so multi-ability permanents target own creature for +1/+1 pump', () => {
+      const deck = makeBlankDeck();
+      const multiAbilityArtifact = makeCard({
+        name: 'Dual Mode Relic',
+        manaCost: '{3}',
+        cmc: 3,
+        typeLine: 'Artifact',
+        oracleText:
+          '{2}, {T}: Put a +1/+1 counter on target creature.\n{5}, {T}, Sacrifice Dual Mode Relic: Destroy target creature.',
+      });
+
+      const state = createSandboxGame({
+        startingStep: 'precombat_main',
+        players: [
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: multiAbilityArtifact, zone: 'battlefield' },
+              { card: CARDS.grizzlyBears, zone: 'battlefield' },
+              { card: CARDS.plains, zone: 'battlefield', count: 2 },
+            ],
+          },
+          {
+            id: 'opp',
+            uid: 'opp',
+            name: 'Opp',
+            isBot: false,
+            deck,
+            clearOpeningHand: true,
+            placements: [{ card: EXTRA_CARDS.rumblingBaloth, zone: 'battlefield' }],
+          },
+        ],
+      });
+
+      const ownBearsId = findCardId(state, 'bot', 'Grizzly Bears', 'battlefield');
+      const act = computeBotAction(state, 'bot');
+      expect(act?.type).toBe('ACTIVATE_ABILITY');
+      if (act?.type === 'ACTIVATE_ABILITY') {
+        // Must put the +1/+1 counter on OWN Grizzly Bears, NOT opponent's Baloth!
+        expect(act.targets).toEqual([{ type: 'card', instanceId: ownBearsId }]);
+      }
+      expect(applyAction(state, act!).ok).toBe(true);
+    });
+
+    it('P2 #4: Skullclamp self-deckout guard checks remainingToughness <= 1 for damaged 2/2 creatures in postcombat_main', () => {
+      const deck = makeBlankDeck();
+      let state = createSandboxGame({
+        startingStep: 'postcombat_main',
+        players: [
+          {
+            id: 'bot',
+            uid: 'bot',
+            name: 'Competitive Bot',
+            isBot: true,
+            botDifficulty: 'competitive',
+            deck,
+            clearOpeningHand: true,
+            placements: [
+              { card: EXTRA_CARDS.skullclamp, zone: 'battlefield' },
+              { card: CARDS.plains, zone: 'battlefield', count: 2 },
+              { card: CARDS.grizzlyBears, zone: 'battlefield' },
+            ],
+          },
+          { id: 'opp', uid: 'opp', name: 'Opp', isBot: false, deck, clearOpeningHand: true },
+        ],
+      });
+
+      const bearsId = findCardId(state, 'bot', 'Grizzly Bears', 'battlefield');
+      // 2/2 with 1 marked combat damage -> remainingToughness === 1 -> equipping Skullclamp (+1/-1) kills it & decks out bot!
+      state = {
+        ...state,
+        cards: {
+          ...state.cards,
+          [bearsId]: { ...state.cards[bearsId], damageMarked: 1 },
+        },
+        zones: {
+          ...state.zones,
+          libraries: {
+            ...state.zones.libraries,
+            bot: state.zones.libraries.bot.slice(0, 1),
+          },
+        },
+      };
+
+      expect(computeBotAction(state, 'bot')?.type).toBe('PASS_PRIORITY');
+    });
+  });
 });

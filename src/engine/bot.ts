@@ -27,7 +27,7 @@ import {
   isPlaneswalker,
   isSorcery,
 } from './cardUtils';
-import { hasDefenderDeclaredBlockers } from './combat';
+import { canCreatureBlockAttacker, hasDefenderDeclaredBlockers } from './combat';
 import { compileCard, compileModalModeClauses } from './compiler';
 import { getRequiredTargetKind, getRequiredTargetKindForCard } from './effects';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
@@ -212,6 +212,7 @@ function getCreaturePoisonOnHit(
 interface PrecomputedCreatureStats {
   id: string;
   controllerId: string;
+  rawPower: number;
   power: number;
   toughness: number;
   remTgh: number;
@@ -375,7 +376,8 @@ function buildBotCombatContext(
 
     const pt = getEffectivePowerToughness(state, id, boardLayerMap);
     const kws = getEffectiveKeywords(state, id, boardLayerMap);
-    const power = Math.max(0, pt?.power ?? 0);
+    const rawPower = pt?.power ?? 0;
+    const power = Math.max(0, rawPower);
     const toughness = pt?.toughness ?? 0;
     const remTgh = Math.max(0, pt?.remainingToughness ?? 0);
     const abilitiesRemoved = Boolean(chars?.abilitiesRemoved);
@@ -417,6 +419,7 @@ function buildBotCombatContext(
     const entry: PrecomputedCreatureStats = {
       id,
       controllerId: c.controllerId,
+      rawPower,
       power,
       toughness,
       remTgh,
@@ -485,13 +488,13 @@ function canCreatureBlockFast(ctx: BotCombatContext, blockerId: string, attacker
   if (atk.unblockable || atk.unblockableBySelf || ctx.attachedUnblockable.has(attackerId)) {
     return false;
   }
-  if (atk.powerLteCap !== null && blk.power <= atk.powerLteCap) return false;
-  if (atk.powerGteCap !== null && blk.power >= atk.powerGteCap) return false;
+  if (atk.powerLteCap !== null && blk.rawPower <= atk.powerLteCap) return false;
+  if (atk.powerGteCap !== null && blk.rawPower >= atk.powerGteCap) return false;
 
   if (atk.flying && !blk.flying && !blk.reach) return false;
   if (atk.shadow !== blk.shadow) return false;
   if (atk.horsemanship && !blk.horsemanship) return false;
-  if (atk.skulk && blk.power > atk.power) return false;
+  if (atk.skulk && blk.rawPower > atk.rawPower) return false;
   if (atk.fear && !blk.isArtifact && !blk.colors.includes('B')) return false;
   if (atk.intimidate && !blk.isArtifact && !blk.colors.some((col) => atk.colors.includes(col))) {
     return false;
@@ -1472,7 +1475,8 @@ function simulateCombatBlock(
 function getEligibleBlockersFast(
   state: GameState,
   playerId: string,
-  ctx: BotCombatContext
+  ctx: BotCombatContext,
+  canBlock: (blockerId: string, attackerId: string) => boolean
 ): string[] {
   if (state.status !== 'playing' || state.step !== 'declare_blockers') return [];
   if (hasDefenderDeclaredBlockers(state, playerId)) return [];
@@ -1486,7 +1490,7 @@ function getEligibleBlockersFast(
   const legallyBlockableAttackers = incomingAttackers.filter((atk) => {
     let legalCount = 0;
     for (const bid of candidateBlockers) {
-      if (canCreatureBlockFast(ctx, bid, atk.attackerId)) legalCount += 1;
+      if (canBlock(bid, atk.attackerId)) legalCount += 1;
     }
     const isMenace = Boolean(ctx.stats.get(atk.attackerId)?.menace);
     return isMenace ? legalCount >= 2 : legalCount >= 1;
@@ -1494,7 +1498,7 @@ function getEligibleBlockersFast(
   if (legallyBlockableAttackers.length === 0) return [];
 
   return candidateBlockers.filter((id) =>
-    legallyBlockableAttackers.some((atk) => canCreatureBlockFast(ctx, id, atk.attackerId))
+    legallyBlockableAttackers.some((atk) => canBlock(id, atk.attackerId))
   );
 }
 
@@ -1529,7 +1533,8 @@ function computeBotBlockers(
   bot: PlayerState,
   difficulty: BotDifficulty,
   ctx: BotCombatContext,
-  availableBlockers: string[]
+  availableBlockers: string[],
+  canBlock: (blockerId: string, attackerId: string) => boolean
 ): Array<{ blockerId: string; blockingAttackerId: string }> {
   const incoming = state.combat.attackers.filter((a) => a.defendingPlayerId === bot.id);
   if (incoming.length === 0 || availableBlockers.length === 0) return [];
@@ -1544,7 +1549,7 @@ function computeBotBlockers(
   for (const atk of incoming) {
     const legals: string[] = [];
     for (const bid of sortedBlockersAsc) {
-      if (canCreatureBlockFast(ctx, bid, atk.attackerId)) {
+      if (canBlock(bid, atk.attackerId)) {
         legals.push(bid);
       }
     }
@@ -2505,7 +2510,7 @@ function tryCompetitiveOpponentTurnInteraction(
         const targets = chooseTargetsForAbilityEffects(
           state,
           bot.id,
-          perm.card,
+          { ...perm.card, oracleText: endStepEff.description },
           [endStepEff],
           'competitive',
           boardLayerMap
@@ -2844,7 +2849,7 @@ function tryMainPhaseActivatedAbilities(
             }
             if (isSkullclamp) {
               const pt = getEffectivePowerToughness(state, id, boardLayerMap);
-              if (pt && pt.toughness <= 1) {
+              if (pt && (pt.toughness <= 1 || pt.remainingToughness <= 1)) {
                 // NEVER self-deckout with Skullclamp across ALL tiers when libCount < 2!
                 if (libCount < 2) return false;
                 if (c.isCommander) return false;
@@ -3059,7 +3064,7 @@ function tryMainPhaseActivatedAbilities(
       const targets = chooseTargetsForAbilityEffects(
         state,
         bot.id,
-        perm.card,
+        { ...perm.card, oracleText: eff.description },
         [eff],
         'competitive',
         boardLayerMap
@@ -3577,14 +3582,22 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
 
     if (incoming.length > 0 && !alreadyDeclared) {
       const ctx = buildBotCombatContext(state, boardLayerMap);
-      const availableBlockers = getEligibleBlockersFast(state, botPlayerId, ctx);
+      const needsCombatFallback =
+        !boardLayerMap &&
+        state.zones.battlefield.some((id) => Boolean(state.cards[id]?.faceDown && !isPhasedOut(state.cards[id])));
+      const canBlock = (bid: string, atkId: string) =>
+        needsCombatFallback
+          ? canCreatureBlockAttacker(state, bid, atkId)
+          : canCreatureBlockFast(ctx, bid, atkId);
+
+      const availableBlockers = getEligibleBlockersFast(state, botPlayerId, ctx, canBlock);
 
       if (difficulty === 'competitive' && !isActive && availableBlockers.length === 0) {
         const instantPlay = tryCompetitiveOpponentTurnInteraction(state, bot, getLegal(), boardLayerMap);
         if (instantPlay) return instantPlay;
       }
 
-      const blocks = computeBotBlockers(state, bot, difficulty, ctx, availableBlockers);
+      const blocks = computeBotBlockers(state, bot, difficulty, ctx, availableBlockers, canBlock);
       return {
         type: 'DECLARE_BLOCKERS',
         playerId: botPlayerId,
