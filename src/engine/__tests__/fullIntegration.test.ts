@@ -257,7 +257,7 @@ describe('Full Cross-Module Engine Integration (Layers, Replacements, Planeswalk
       manaCost: '{2}{B}',
       cmc: 3,
       typeLine: 'Creature — Horror',
-      oracleText: 'Sacrifice a creature: Draw a card.',
+      oracleText: 'Pay X life: Draw a card.',
       colors: ['B'],
       colorIdentity: ['B'],
       power: '2',

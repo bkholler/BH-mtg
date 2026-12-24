@@ -1,4 +1,5 @@
 import type { CardData, CardInstance, GameState, ManaColor } from '@/types';
+import { effectBelongsToActiveFace, isCrewedVehicle } from './cardUtils';
 import { compileCard } from './compiler';
 
 /**
@@ -1213,23 +1214,26 @@ function buildLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
   if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName)) {
     const faceIdx = w.instance.activeFaceIndex;
     const activeFace = faceIdx !== undefined ? w.instance.card.cardFaces?.[faceIdx] : undefined;
-    const cardForCompile = activeFace
-      ? {
-          ...w.instance.card,
-          name: activeFace.name,
-          typeLine: activeFace.typeLine,
-          oracleText: activeFace.oracleText ?? '',
-          manaCost: activeFace.manaCost ?? w.instance.card.manaCost,
-          power: activeFace.power,
-          toughness: activeFace.toughness,
-          colors: activeFace.colors ?? w.instance.card.colors,
-        }
-      : w.instance.card;
-    const compiled = compileCard(cardForCompile);
+    const topCompiled = compileCard(w.instance.card);
+    const topStaticEffects = topCompiled.effects.filter(
+      (eff) => eff.timing === 'static' && effectBelongsToActiveFace(w.instance, eff, topCompiled.effects)
+    );
+    const activeStaticEffects =
+      activeFace && activeFace.oracleText && topStaticEffects.length === 0
+        ? compileCard({
+            ...w.instance.card,
+            name: activeFace.name,
+            typeLine: activeFace.typeLine,
+            oracleText: activeFace.oracleText,
+            manaCost: activeFace.manaCost ?? w.instance.card.manaCost,
+            power: activeFace.power,
+            toughness: activeFace.toughness,
+            colors: activeFace.colors ?? w.instance.card.colors,
+          }).effects.filter((eff) => eff.timing === 'static')
+        : topStaticEffects;
     let foundCompiledPt = false;
-    for (let eIdx = 0; eIdx < compiled.effects.length; eIdx++) {
-      const eff = compiled.effects[eIdx];
-      if (eff.timing !== 'static') continue;
+    for (let eIdx = 0; eIdx < activeStaticEffects.length; eIdx++) {
+      const eff = activeStaticEffects[eIdx];
       for (let aIdx = 0; aIdx < eff.actions.length; aIdx++) {
         const act = eff.actions[aIdx];
         if (act.type !== 'static_anthem') continue;
@@ -3022,11 +3026,21 @@ export function evaluateContinuousEffects(
   const hadLayer4Effects = layer4Effects.length > 0;
   resolveLayerEffectsWithDependencies(layer4Effects, working);
 
-  // Manual Base P/T Overrides animate non-creature battlefield permanents (Vehicles, Manlands, Artifacts) in Layer 4
+  // CR 702.122: Crewed Vehicles & Manual Base P/T Overrides animate non-creature battlefield permanents in Layer 4
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
     if (!w || w.phasedOut) continue;
-    if (
+    if (isCrewedVehicle(w.instance, state.turnNumber) && !w.cardTypes.includes('Creature')) {
+      w.cardTypes.push('Creature');
+      w.canonicalTypeLine = null;
+      w.appliedEffects.push({
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: 'Crew',
+        description: 'Animated as a Creature via Crew until end of turn.',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
+      });
+    } else if (
       w.instance.basePowerOverride !== undefined &&
       w.instance.baseToughnessOverride !== undefined &&
       !w.cardTypes.includes('Creature') &&

@@ -32,6 +32,7 @@ import {
   payManaCost,
 } from './mana';
 import { initPlaneswalkerCounters, LOYALTY_ACTIVATED_TURN_KEY } from './planeswalkers';
+import { applyLifeChangeReplacements } from './replacements';
 import { shuffleArray } from './rng';
 import {
   appendLog,
@@ -469,10 +470,33 @@ export interface CascadeResult {
   events: string[];
 }
 
-export function hasCascade(card: CardData): boolean {
-  if (hasKeyword(card.keywords, 'cascade')) return true;
+/**
+ * Count the exact number of Cascade instances printed on `card` (CR 702.85b: multiple instances
+ * such as Maelstrom Wanderer's "Cascade, cascade" or Apex Devastator's 4x Cascade each trigger separately!).
+ */
+export function countCascadeInstances(card: CardData): number {
   const cleaned = stripReminderText(card.oracleText ?? '');
-  return /(?:^|\n)\s*cascade\b/i.test(cleaned);
+  let oracleCount = 0;
+  for (const rawLine of cleaned.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Only count standalone keyword lists (e.g. "Cascade", "Cascade, cascade", "Haste, cascade, cascade"),
+    // NOT prose granting cascade to other spells (e.g. Zhulodok / Imoti / Abaddon).
+    if (/\bhave\b|\bgains?\b|\bspells\b/i.test(line)) continue;
+    const tokens = line.split(/[,;]/).map((t) => t.trim().toLowerCase());
+    for (const tok of tokens) {
+      if (tok === 'cascade') oracleCount += 1;
+    }
+  }
+  let kwCount = 0;
+  for (const kw of card.keywords ?? []) {
+    if (kw.trim().toLowerCase() === 'cascade') kwCount += 1;
+  }
+  return Math.max(oracleCount, kwCount);
+}
+
+export function hasCascade(card: CardData): boolean {
+  return countCascadeInstances(card) > 0;
 }
 
 /**
@@ -1383,9 +1407,12 @@ export function resolveFight(
       if (aLifelink) {
         const ctrl = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
         if (ctrl) {
-          ctrl.life += totalSelfDmg;
-          recordTurnLifeChange(state, ctrl.id, totalSelfDmg);
-          fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id }, outEvents);
+          const lifeRep = applyLifeChangeReplacements(state, ctrl.id, totalSelfDmg);
+          if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
+            ctrl.life += lifeRep.finalDelta;
+            recordTurnLifeChange(state, ctrl.id, lifeRep.finalDelta);
+            fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id, xValue: lifeRep.finalDelta }, outEvents);
+          }
         }
       }
     }
@@ -1407,27 +1434,33 @@ export function resolveFight(
       }
     }
 
-    // Apply Lifelink simultaneously before SBAs
+    // Apply Lifelink simultaneously before SBAs (honoring CR 614 life-change replacements like Erebos / Sulfuric Vortex!)
     if (dmgA > 0 && aLifelink) {
       const ctrlA = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
       if (ctrlA) {
-        ctrlA.life += dmgA;
-        recordTurnLifeChange(state, ctrlA.id, dmgA);
-        const llMsg = `${ctrlA.name} gains ${dmgA} life from ${a.card.name}'s Lifelink.`;
-        outEvents.push(llMsg);
-        appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlA.id, cardName: a.card.name });
-        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlA.id }, outEvents);
+        const lifeRep = applyLifeChangeReplacements(state, ctrlA.id, dmgA);
+        if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
+          ctrlA.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, ctrlA.id, lifeRep.finalDelta);
+          const llMsg = `${ctrlA.name} gains ${lifeRep.finalDelta} life from ${a.card.name}'s Lifelink.`;
+          outEvents.push(llMsg);
+          appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlA.id, cardName: a.card.name });
+          fireTriggers(state, 'gain_life', { actorPlayerId: ctrlA.id, xValue: lifeRep.finalDelta }, outEvents);
+        }
       }
     }
     if (dmgB > 0 && bLifelink) {
       const ctrlB = state.players.find((p) => p.id === b.controllerId && !p.eliminated);
       if (ctrlB) {
-        ctrlB.life += dmgB;
-        recordTurnLifeChange(state, ctrlB.id, dmgB);
-        const llMsg = `${ctrlB.name} gains ${dmgB} life from ${b.card.name}'s Lifelink.`;
-        outEvents.push(llMsg);
-        appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlB.id, cardName: b.card.name });
-        fireTriggers(state, 'gain_life', { actorPlayerId: ctrlB.id }, outEvents);
+        const lifeRep = applyLifeChangeReplacements(state, ctrlB.id, dmgB);
+        if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
+          ctrlB.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, ctrlB.id, lifeRep.finalDelta);
+          const llMsg = `${ctrlB.name} gains ${lifeRep.finalDelta} life from ${b.card.name}'s Lifelink.`;
+          outEvents.push(llMsg);
+          appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlB.id, cardName: b.card.name });
+          fireTriggers(state, 'gain_life', { actorPlayerId: ctrlB.id, xValue: lifeRep.finalDelta }, outEvents);
+        }
       }
     }
 
@@ -2193,9 +2226,16 @@ export function activateStandardTokenAbility(
     inst.tapped = true;
     sacrificeToken();
 
-    player.life += 3;
-    recordTurnLifeChange(state, player.id, 3);
-    const msg = `${player.name} pays {2} and sacrifices ${inst.card.name} to gain 3 life (life: ${player.life}).`;
+    const lifeRep = applyLifeChangeReplacements(state, player.id, 3);
+    const gained = !lifeRep.blocked && lifeRep.finalDelta > 0 ? lifeRep.finalDelta : 0;
+    if (gained > 0) {
+      player.life += gained;
+      recordTurnLifeChange(state, player.id, gained);
+    }
+    const msg =
+      gained > 0
+        ? `${player.name} pays {2} and sacrifices ${inst.card.name} to gain ${gained} life (life: ${player.life}).`
+        : `${player.name} pays {2} and sacrifices ${inst.card.name}, but life gain is prevented.`;
     events.push(msg);
     appendLog(state, 'ability', msg, {
       actorPlayerId: playerId,
@@ -2203,9 +2243,11 @@ export function activateStandardTokenAbility(
       instanceId,
     });
 
-    fireTriggers(state, 'gain_life', { actorPlayerId: playerId }, events);
+    if (gained > 0) {
+      fireTriggers(state, 'gain_life', { actorPlayerId: playerId, xValue: gained }, events);
+    }
     runStateBasedActions(state, events);
-    return { ok: true, tokenKind: 'food', lifeGained: 3, events };
+    return { ok: true, tokenKind: 'food', lifeGained: gained, events };
   }
 
   // --- BLOOD: {1}, {T}, Discard a card, Sacrifice: Draw 1 card (CR 111.10g) ---

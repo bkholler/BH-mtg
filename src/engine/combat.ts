@@ -15,6 +15,7 @@ import {
   hasActiveLayerEffects,
   hasKeyword,
   isActiveCreature,
+  isActivePlaneswalker as isCardActivePlaneswalker,
   isArtifact,
   isLand,
   isPlaneswalker,
@@ -42,13 +43,7 @@ import {
 /** Check whether a battlefield permanent is currently an active Planeswalker (respecting DFC active faces). */
 export function isActivePlaneswalker(inst: CardInstance): boolean {
   if (inst.zone !== 'battlefield' || inst.faceDown || isPhasedOut(inst)) return false;
-  if (inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]) {
-    return inst.card.cardFaces[inst.activeFaceIndex].typeLine.toLowerCase().includes('planeswalker');
-  }
-  if (inst.card.cardFaces && inst.card.cardFaces.length > 0 && inst.card.cardFaces[0]?.typeLine) {
-    return inst.card.cardFaces[0].typeLine.toLowerCase().includes('planeswalker');
-  }
-  return isPlaneswalker(inst.card);
+  return isCardActivePlaneswalker(inst);
 }
 
 /** Return all opposing Planeswalker instanceIds legally attackable by `playerId` right now. */
@@ -1641,7 +1636,7 @@ export function resolveCombatDamage(
     actuallyDamagedPlayers.push(pd);
   }
 
-  const actuallyGainedLifePlayers: string[] = [];
+  const actuallyGainedLifePlayers: Array<{ controllerId: string; amount: number }> = [];
   for (const [controllerId, gain] of lifeGainedByPlayer) {
     const player = state.players.find((p) => p.id === controllerId);
     if (!player || player.eliminated) continue;
@@ -1649,7 +1644,7 @@ export function resolveCombatDamage(
     if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
       player.life += lifeRep.finalDelta;
       recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
-      actuallyGainedLifePlayers.push(controllerId);
+      actuallyGainedLifePlayers.push({ controllerId, amount: lifeRep.finalDelta });
       const msg = `${player.name} gains ${lifeRep.finalDelta} life from Lifelink (life: ${player.life}).`;
       events.push(msg);
       appendLog(state, 'damage', msg, { actorPlayerId: controllerId });
@@ -1677,8 +1672,13 @@ export function resolveCombatDamage(
       events
     );
   }
-  for (const controllerId of actuallyGainedLifePlayers) {
-    fireTriggers(state, 'gain_life', { actorPlayerId: controllerId }, events);
+  for (const gainEntry of actuallyGainedLifePlayers) {
+    fireTriggers(
+      state,
+      'gain_life',
+      { actorPlayerId: gainEntry.controllerId, xValue: gainEntry.amount },
+      events
+    );
   }
 
   // 3. Run State-Based Actions IMMEDIATELY after combat damage & trigger capture (CR 704.3):
