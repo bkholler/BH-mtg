@@ -38,6 +38,7 @@ import {
   canTargetPermanent,
   getInternalTagValue,
   moveCardToZone,
+  recordTurnLifeChange,
   removePermanentFromCombat,
   setInternalTag,
   shufflePlayerLibrary,
@@ -414,10 +415,16 @@ export function getExtendedSpellCostReduction(
   } else if (nameLower === 'the great henge') {
     reduction += countMetric(state, player.id, 'greatest_power');
   } else if (nameLower === 'ghalta, primal hunger') {
+    const ghaltaMap =
+      precomputedLayerMap !== undefined
+        ? precomputedLayerMap
+        : hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
       if (!c || isPhasedOut(c) || c.controllerId !== player.id || !isCreature(c.card)) continue;
-      const pt = getEffectivePowerToughness(state, id);
+      const pt = getEffectivePowerToughness(state, id, ghaltaMap);
       if (pt) reduction += Math.max(0, pt.power);
     }
   }
@@ -434,7 +441,6 @@ export function getExtendedSpellCostReduction(
     if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
     if (evalMap?.[id]?.abilitiesRemoved) continue;
     const pName = perm.card.name.toLowerCase();
-    const pOracle = (perm.card.oracleText ?? '').toLowerCase();
     const isOwn = perm.controllerId === player.id;
 
     if (pName === 'helm of awakening') {
@@ -482,6 +488,32 @@ export function getExtendedSpellCostReduction(
           reduction += 1;
         }
       }
+      continue;
+    }
+
+    const rawOracle = perm.card.oracleText ?? '';
+    const pOracle = rawOracle.toLowerCase();
+    // Fast skip for ~97% of permanents: neither a named reducer nor containing "less" in oracle text
+    if (
+      !pOracle.includes('less') &&
+      pName !== 'goblin electromancer' &&
+      pName !== 'baral, chief of compliance' &&
+      pName !== 'primal amulet' &&
+      pName !== 'wadler' &&
+      pName !== 'foundry inspector' &&
+      pName !== 'etherium sculptor' &&
+      pName !== "jhoira's familiar" &&
+      pName !== 'enthusiastic mechanaut' &&
+      pName !== 'emerald medallion' &&
+      pName !== 'jet medallion' &&
+      pName !== 'pearl medallion' &&
+      pName !== 'ruby medallion' &&
+      pName !== 'sapphire medallion' &&
+      pName !== "herald's horn" &&
+      pName !== "urza's incubator" &&
+      pName !== 'goreclaw, terror of qal sisma' &&
+      pName !== 'historic'
+    ) {
       continue;
     }
 
@@ -755,6 +787,12 @@ export function executeExtendedScriptedHandler(
       entersTapped = false;
     }
 
+    const sourceCard = state.cards[stackItem.sourceInstanceId]?.card ?? stackItem.card;
+    const oracleSaysReveal = Boolean(
+      sourceCard?.oracleText && /\breveal\b/i.test(sourceCard.oracleText)
+    );
+    const shouldReveal = oracleSaysReveal || filter !== 'any';
+
     if (toZone === 'library') {
       // CR 701.20: Shuffle library first, then put tutored card(s) on top!
       shufflePlayerLibrary(state, controllerId);
@@ -774,9 +812,16 @@ export function executeExtendedScriptedHandler(
           },
         });
       } else if (toZone === 'library') {
-        moveCardToZone(state, id, 'library', { position: 'top', events });
+        moveCardToZone(state, id, 'library', {
+          position: 'top',
+          revealTo: shouldReveal ? ['all'] : undefined,
+          events,
+        });
       } else {
-        moveCardToZone(state, id, 'hand', { events });
+        moveCardToZone(state, id, 'hand', {
+          revealTo: shouldReveal ? ['all'] : undefined,
+          events,
+        });
       }
     }
     if (toZone !== 'library') {
@@ -1033,7 +1078,10 @@ export function executeExtendedScriptedHandler(
       const victim = state.players.find((p) => p.id === prevCtrl && !p.eliminated);
       if (victim) {
         const lifeRep = applyLifeChangeReplacements(state, victim.id, 4);
-        if (!lifeRep.blocked) victim.life += lifeRep.finalDelta;
+        if (!lifeRep.blocked) {
+          victim.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, victim.id, lifeRep.finalDelta);
+        }
       }
     } else if (bonus === 'manifest' || bonus === 'manifest_top') {
       const lib = state.zones.libraries[prevCtrl] ?? [];
@@ -1238,7 +1286,10 @@ export function executeExtendedScriptedHandler(
     } else if (kind === 'toxic_deluge') {
       const x = Math.max(1, stackItem.xValue ?? 3);
       const lifeRep = applyLifeChangeReplacements(state, controllerId, -x);
-      if (!lifeRep.blocked && lifeRep.finalDelta !== 0) controller.life += lifeRep.finalDelta;
+      if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+        controller.life += lifeRep.finalDelta;
+        recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+      }
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && isCreature(c.card)) {
@@ -1263,12 +1314,14 @@ export function executeExtendedScriptedHandler(
         const rep = applyLifeChangeReplacements(state, opp.id, -n);
         if (!rep.blocked && rep.finalDelta !== 0) {
           opp.life += rep.finalDelta;
+          recordTurnLifeChange(state, opp.id, rep.finalDelta);
           totalDrained += Math.abs(rep.finalDelta);
         }
       }
       const gainRep = applyLifeChangeReplacements(state, controllerId, totalDrained);
       if (!gainRep.blocked && gainRep.finalDelta > 0) {
         controller.life += gainRep.finalDelta;
+        recordTurnLifeChange(state, controllerId, gainRep.finalDelta);
         cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
       }
       events.push(`Gray Merchant of Asphodel drains ${n} life from each opponent (gained ${totalDrained}).`);
@@ -1396,7 +1449,10 @@ export function executeExtendedScriptedHandler(
       });
       if (scriptId === 'reanimate_lose_life' && target) {
         const lifeRep = applyLifeChangeReplacements(state, controllerId, -target.card.cmc);
-        if (!lifeRep.blocked && lifeRep.finalDelta !== 0) controller.life += lifeRep.finalDelta;
+        if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+          controller.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+        }
       } else if (scriptId === 'animate_dead_etb' && target) {
         const src = state.cards[stackItem.sourceInstanceId];
         if (src) src.attachedTo = target.instanceId;
@@ -1467,7 +1523,10 @@ export function executeExtendedScriptedHandler(
       const rep = applyDamageReplacements(state, stackItem.sourceInstanceId, { kind: 'player', id: controllerId }, 2, false);
       if (!rep.prevented && rep.finalAmount > 0) {
         const lifeRep = applyLifeChangeReplacements(state, controllerId, -rep.finalAmount);
-        if (!lifeRep.blocked) controller.life += lifeRep.finalDelta;
+        if (!lifeRep.blocked) {
+          controller.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+        }
       }
     } else if (kind === 'temple_false_god') {
       if (countMetric(state, controllerId, 'own_lands') >= 5) controller.manaPool.C += 2;
@@ -1899,12 +1958,17 @@ export function executeExtendedScriptedHandler(
   // 28. Draw based on highest power / creature count / ferocious (Return of the Wildspeaker, Rishkar's Expertise, Shamanic Revelation, Garruk's Uprising)
   if (scriptId.startsWith('draw_power_or_count:')) {
     const mode = scriptId.slice('draw_power_or_count:'.length);
+    const drawLayerMap =
+      (mode === 'highest_power' || mode === 'shamanic_revelation' || mode === 'garruks_uprising_etb') &&
+      hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
     if (mode === 'highest_power') {
       let maxP = 0;
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card)) {
-          maxP = Math.max(maxP, getEffectivePowerToughness(state, id)?.power ?? 0);
+          maxP = Math.max(maxP, getEffectivePowerToughness(state, id, drawLayerMap)?.power ?? 0);
         }
       }
       if (maxP > 0) cb.drawCards(state, controllerId, maxP, events);
@@ -1915,18 +1979,21 @@ export function executeExtendedScriptedHandler(
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card)) {
           count++;
-          if ((getEffectivePowerToughness(state, id)?.power ?? 0) >= 4) ferocious++;
+          if ((getEffectivePowerToughness(state, id, drawLayerMap)?.power ?? 0) >= 4) ferocious++;
         }
       }
       if (count > 0) cb.drawCards(state, controllerId, count, events);
       if (ferocious > 0) {
         const lifeRep = applyLifeChangeReplacements(state, controllerId, ferocious * 4);
-        if (!lifeRep.blocked) controller.life += lifeRep.finalDelta;
+        if (!lifeRep.blocked) {
+          controller.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
+        }
       }
     } else if (mode === 'garruks_uprising_etb') {
       const hasFour = state.zones.battlefield.some((id) => {
         const c = state.cards[id];
-        return c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card) && (getEffectivePowerToughness(state, id)?.power ?? 0) >= 4;
+        return c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card) && (getEffectivePowerToughness(state, id, drawLayerMap)?.power ?? 0) >= 4;
       });
       if (hasFour) cb.drawCards(state, controllerId, 1, events);
     } else if (mode === 'inspiring_call') {
@@ -1980,7 +2047,10 @@ export function executeExtendedScriptedHandler(
     const burdens = src?.counters['burden'] ?? 0;
     if (burdens > 0) {
       const rep = applyLifeChangeReplacements(state, controllerId, -burdens);
-      if (!rep.blocked) controller.life += rep.finalDelta;
+      if (!rep.blocked) {
+        controller.life += rep.finalDelta;
+        recordTurnLifeChange(state, controllerId, rep.finalDelta);
+      }
     }
     return true;
   }
@@ -1990,7 +2060,10 @@ export function executeExtendedScriptedHandler(
     spawnTokens(state, controllerId, { count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }, events, cb);
     cb.drawCards(state, controllerId, 1, events);
     const rep = applyLifeChangeReplacements(state, controllerId, -3);
-    if (!rep.blocked) controller.life += rep.finalDelta;
+    if (!rep.blocked) {
+      controller.life += rep.finalDelta;
+      recordTurnLifeChange(state, controllerId, rep.finalDelta);
+    }
     return true;
   }
 
@@ -2014,7 +2087,10 @@ export function executeExtendedScriptedHandler(
       const dmg = applyDamageReplacements(state, stackItem.sourceInstanceId, { kind: 'player', id: opp.id }, 1, false);
       if (!dmg.prevented && dmg.finalAmount > 0) {
         const lifeRep = applyLifeChangeReplacements(state, opp.id, -dmg.finalAmount);
-        if (!lifeRep.blocked) opp.life += lifeRep.finalDelta;
+        if (!lifeRep.blocked) {
+          opp.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
+        }
       }
     }
     const existingArmy = state.zones.battlefield
@@ -2153,6 +2229,7 @@ export function executeExtendedScriptedHandler(
     const lifeRep = applyLifeChangeReplacements(state, targetPlayer.id, -2);
     if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
       targetPlayer.life += lifeRep.finalDelta;
+      recordTurnLifeChange(state, targetPlayer.id, lifeRep.finalDelta);
     }
     events.push(`${targetPlayer.name} draws 2 cards and loses 2 life (Sign in Blood).`);
     return true;
@@ -2182,7 +2259,10 @@ export function executeExtendedScriptedHandler(
     const lifeLoss = colors.size;
     if (lifeLoss > 0) {
       const rep = applyLifeChangeReplacements(state, controllerId, -lifeLoss);
-      if (!rep.blocked) controller.life += rep.finalDelta;
+      if (!rep.blocked) {
+        controller.life += rep.finalDelta;
+        recordTurnLifeChange(state, controllerId, rep.finalDelta);
+      }
     }
     cb.drawCards(state, controllerId, 1, events);
     return true;
@@ -2454,6 +2534,7 @@ export function executeExtendedScriptedHandler(
               const lifeRep = applyLifeChangeReplacements(state, opp.id, -dmgRep.finalAmount);
               if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
                 opp.life += lifeRep.finalDelta;
+                recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
               }
               totalDealt += dmgRep.finalAmount;
             }
@@ -2463,6 +2544,7 @@ export function executeExtendedScriptedHandler(
           const gainRep = applyLifeChangeReplacements(state, controllerId, totalDealt);
           if (!gainRep.blocked && gainRep.finalDelta > 0) {
             controller.life += gainRep.finalDelta;
+            recordTurnLifeChange(state, controllerId, gainRep.finalDelta);
             cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
           }
         }
@@ -2666,7 +2748,10 @@ export function executeExtendedScriptedHandler(
       const opp = findTargetPlayer(state, stackItem.targets, controllerId, true);
       if (opp && opp.id !== controllerId) {
         const rep = applyLifeChangeReplacements(state, opp.id, -5);
-        if (!rep.blocked) opp.life += rep.finalDelta;
+        if (!rep.blocked) {
+          opp.life += rep.finalDelta;
+          recordTurnLifeChange(state, opp.id, rep.finalDelta);
+        }
       }
     }
     return true;
@@ -2704,12 +2789,16 @@ export function executeExtendedScriptedHandler(
       for (const opp of state.players) {
         if (opp.id !== controllerId && !opp.eliminated) {
           const rep = applyLifeChangeReplacements(state, opp.id, -10);
-          if (!rep.blocked) opp.life += rep.finalDelta;
+          if (!rep.blocked) {
+            opp.life += rep.finalDelta;
+            recordTurnLifeChange(state, opp.id, rep.finalDelta);
+          }
         }
       }
       const gain = applyLifeChangeReplacements(state, controllerId, 10);
       if (!gain.blocked && gain.finalDelta > 0) {
         controller.life += gain.finalDelta;
+        recordTurnLifeChange(state, controllerId, gain.finalDelta);
         cb.fireTrigger(state, 'gain_life', { actorPlayerId: controllerId }, events);
       }
     } else if (slug === 'bolas_citadel_drain') {
@@ -2737,7 +2826,10 @@ export function executeExtendedScriptedHandler(
       for (const opp of state.players) {
         if (opp.id !== controllerId && !opp.eliminated) {
           const rep = applyLifeChangeReplacements(state, opp.id, -10);
-          if (!rep.blocked) opp.life += rep.finalDelta;
+          if (!rep.blocked) {
+            opp.life += rep.finalDelta;
+            recordTurnLifeChange(state, opp.id, rep.finalDelta);
+          }
         }
       }
     } else if (slug === 'yuriko_flip') {
@@ -2749,7 +2841,10 @@ export function executeExtendedScriptedHandler(
         for (const opp of state.players) {
           if (opp.id !== controllerId && !opp.eliminated && mv > 0) {
             const rep = applyLifeChangeReplacements(state, opp.id, -mv);
-            if (!rep.blocked) opp.life += rep.finalDelta;
+            if (!rep.blocked) {
+              opp.life += rep.finalDelta;
+              recordTurnLifeChange(state, opp.id, rep.finalDelta);
+            }
           }
         }
       }

@@ -1,5 +1,5 @@
 import type { CardInstance, GameState, ManaColor, ManaCost, ManaPool } from '@/types';
-import { getActiveFaceTypeLine, getEffectiveKeywords, getEffectivePowerToughness, hasActiveLayerEffects, hasKeyword, isActiveLand } from './cardUtils';
+import { getActiveFaceTypeLine, getEffectiveKeywords, getEffectivePowerToughness, hasActiveLayerEffects, hasKeyword, isActiveCreature, isActiveLand } from './cardUtils';
 import { evaluateCardCharacteristics, evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import { isPhasedOut } from './replacements';
 import { getInternalTagValue } from './sba';
@@ -32,11 +32,32 @@ export function addManaToPool(pool: ManaPool, color: ManaColor, amount = 1): Man
   return next;
 }
 
+const parsedManaCostCache = new Map<string, ManaCost>();
+
 /**
  * Parse an MTG mana cost string like "{2}{W}{W}", "{X}{U}{R}", "{W/U}", "{2/B}", "{G/P}", "{C}".
  */
 export function parseManaCost(manaCost: string): ManaCost {
-  const fullRaw = (manaCost ?? '').trim();
+  const key = manaCost ?? '';
+  const cached = parsedManaCostCache.get(key);
+  if (cached) {
+    return {
+      raw: cached.raw,
+      generic: cached.generic,
+      W: cached.W,
+      U: cached.U,
+      B: cached.B,
+      R: cached.R,
+      G: cached.G,
+      C: cached.C,
+      xCount: cached.xCount,
+      cmc: cached.cmc,
+      hybrid: cached.hybrid ? cached.hybrid.slice() : undefined,
+      phyrexian: cached.phyrexian ? cached.phyrexian.slice() : undefined,
+    };
+  }
+
+  const fullRaw = key.trim();
   // Split / Adventure / MDFC cards carry "front // back": parse ONLY the active/front face (never sum both halves!)
   const raw = fullRaw.includes(' // ')
     ? fullRaw.split(' // ')[0].trim() || fullRaw.split(' // ')[1].trim()
@@ -55,6 +76,8 @@ export function parseManaCost(manaCost: string): ManaCost {
   };
 
   if (!raw) {
+    if (parsedManaCostCache.size > 1024) parsedManaCostCache.clear();
+    parsedManaCostCache.set(key, { ...result });
     return result;
   }
 
@@ -112,6 +135,12 @@ export function parseManaCost(manaCost: string): ManaCost {
     result.phyrexian = phyrexian;
   }
 
+  if (parsedManaCostCache.size > 1024) parsedManaCostCache.clear();
+  parsedManaCostCache.set(key, {
+    ...result,
+    hybrid: result.hybrid ? result.hybrid.slice() : undefined,
+    phyrexian: result.phyrexian ? result.phyrexian.slice() : undefined,
+  });
   return result;
 }
 
@@ -323,11 +352,73 @@ function getAttachedLandAuraBonusMana(
   return out;
 }
 
+interface ManaBoardContext {
+  hasChromaticLantern: boolean;
+  hasCreatureAnyColorGrantor: boolean;
+  hasSpringleafParade: boolean;
+  attachedLandBonusByHost: Map<string, ManaColor[]> | null;
+}
+
+function buildManaBoardContext(
+  state: GameState,
+  playerId: string,
+  layerMap?: Record<string, ComputedCardCharacteristics> | null
+): ManaBoardContext {
+  let hasChromaticLantern = false;
+  let hasCreatureAnyColorGrantor = false;
+  let hasSpringleafParade = false;
+  let attachedLandBonusByHost: Map<string, ManaColor[]> | null = null;
+
+  const bf = state.zones.battlefield;
+  const cards = state.cards;
+  for (let i = 0; i < bf.length; i++) {
+    const id = bf[i];
+    const c = cards[id];
+    if (!c || isPhasedOut(c)) continue;
+    const cn = c.card.name.toLowerCase();
+    if (c.controllerId === playerId) {
+      if (cn === 'chromatic lantern') hasChromaticLantern = true;
+      else if (cn === 'cryptolith rite' || cn === 'enduring vitality' || cn === 'elven chorus') {
+        hasCreatureAnyColorGrantor = true;
+      } else if (cn === 'springleaf parade') {
+        hasSpringleafParade = true;
+      }
+    }
+    if (c.attachedTo && !c.faceDown && !layerMap?.[id]?.abilitiesRemoved) {
+      if (cn === 'wild growth') {
+        if (!attachedLandBonusByHost) attachedLandBonusByHost = new Map();
+        const list = attachedLandBonusByHost.get(c.attachedTo);
+        if (list) list.push('G');
+        else attachedLandBonusByHost.set(c.attachedTo, ['G']);
+      } else if (cn === 'utopia sprawl') {
+        const chosen = (getInternalTagValue(c, 'chosen_color') ?? 'G').toUpperCase();
+        const color: ManaColor =
+          chosen === 'W' || chosen === 'U' || chosen === 'B' || chosen === 'R' || chosen === 'G'
+            ? chosen
+            : 'G';
+        if (!attachedLandBonusByHost) attachedLandBonusByHost = new Map();
+        const list = attachedLandBonusByHost.get(c.attachedTo);
+        if (list) list.push(color);
+        else attachedLandBonusByHost.set(c.attachedTo, [color]);
+      }
+    }
+  }
+
+  return {
+    hasChromaticLantern,
+    hasCreatureAnyColorGrantor,
+    hasSpringleafParade,
+    attachedLandBonusByHost,
+  };
+}
+
 /** Count active High Tide effects on the current turn (`__high_tide_turn:<turnNumber>`). */
 export function getActiveHighTideCount(state: GameState): number {
   const turnStr = String(state.turnNumber);
   let count = 0;
-  for (const inst of Object.values(state.cards)) {
+  const cards = state.cards;
+  for (const id in cards) {
+    const inst = cards[id];
     if (!inst.notes || !inst.notes.includes('__high_tide_turn:')) continue;
     const val = getInternalTagValue(inst, 'high_tide_turn');
     if (val === turnStr) {
@@ -349,7 +440,8 @@ export function getManaSourceInfo(
   instance: CardInstance,
   playerId: string,
   precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
-  precomputedHighTideCount?: number
+  precomputedHighTideCount?: number,
+  precomputedManaBoardCtx?: ManaBoardContext
 ): ManaSourceInfo | null {
   if (instance.zone !== 'battlefield') return null;
   if (instance.controllerId !== playerId) return null;
@@ -389,7 +481,9 @@ export function getManaSourceInfo(
       }
     }
     if (isLandCard) {
-      const auraBonus = getAttachedLandAuraBonusMana(state, instance.instanceId, precomputedLayerMap);
+      const auraBonus = precomputedManaBoardCtx
+        ? precomputedManaBoardCtx.attachedLandBonusByHost?.get(instance.instanceId) ?? []
+        : getAttachedLandAuraBonusMana(state, instance.instanceId, precomputedLayerMap);
       if (auraBonus.length > 0) {
         const remainingBonus: ManaColor[] = [];
         let extraSameColor = 0;
@@ -414,10 +508,13 @@ export function getManaSourceInfo(
   };
 
   // Helper: union CR 613 Layer 4/6 granted mana (Urborg -> B, Yavimaya -> G, Dryad -> WUBRG, Chromatic Lantern, Ashaya -> G)
+  // Uses `layerChars.layerGrantedMana` strictly so non-mana permanents whose Scryfall `producedMana` reflects
+  // created Treasure tokens (e.g. Smothering Tithe, Storm-Kiln Artist) never become tap-for-mana sources!
   const withLayerMana = (info: ManaSourceInfo | null): ManaSourceInfo | null => {
-    if (!layerChars || layerChars.producedMana.length === 0) return info;
+    const granted = layerChars?.layerGrantedMana;
+    if (!granted || granted.length === 0) return info;
     if (!info) {
-      const unique = Array.from(new Set(layerChars.producedMana));
+      const unique = Array.from(new Set(granted));
       return {
         instanceId: instance.instanceId,
         colors: unique,
@@ -427,7 +524,7 @@ export function getManaSourceInfo(
         priority: 15,
       };
     }
-    const extraColors = layerChars.producedMana.filter((c) => !info.colors.includes(c));
+    const extraColors = granted.filter((c) => !info.colors.includes(c));
     if (extraColors.length === 0) return info;
     const mergedColors = Array.from(new Set([...info.colors, ...extraColors]));
     const preserveBaseColors =
@@ -442,15 +539,16 @@ export function getManaSourceInfo(
   };
 
   const isCreatureCard = layerChars
-    ? layerChars.isCreature
-    : instance.card.typeLine.toLowerCase().includes('creature');
-  const effectiveKeywords = layerChars
-    ? layerChars.keywords
-    : getEffectiveKeywords(state, instance.instanceId, precomputedLayerMap);
-  const hasHaste = hasKeyword(effectiveKeywords, 'haste');
-
-  if (isCreatureCard && instance.summoningSick && !hasHaste) {
-    return null;
+    ? layerChars.isCreature ||
+      (instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined)
+    : isActiveCreature(instance, state.turnNumber);
+  if (isCreatureCard && instance.summoningSick) {
+    const effectiveKeywords = layerChars
+      ? layerChars.keywords
+      : getEffectiveKeywords(state, instance.instanceId, precomputedLayerMap);
+    if (!hasKeyword(effectiveKeywords, 'haste')) {
+      return null;
+    }
   }
 
   // If Layer 4/6 stripped abilities (e.g. Blood Moon on nonbasic lands, Humility on Llanowar Elves):
@@ -475,15 +573,17 @@ export function getManaSourceInfo(
 
   // Chromatic Lantern grants lands "{T}: Add one mana of any color" WITHOUT overriding native multi-mana (Ancient Tomb / Gaea's Cradle / Cabal Coffers)!
   if (isLandCard) {
-    const hasChromaticLantern = state.zones.battlefield.some((id) => {
-      const c = state.cards[id];
-      return (
-        c &&
-        !isPhasedOut(c) &&
-        c.controllerId === playerId &&
-        c.card.name.toLowerCase() === 'chromatic lantern'
-      );
-    });
+    const hasChromaticLantern = precomputedManaBoardCtx
+      ? precomputedManaBoardCtx.hasChromaticLantern
+      : state.zones.battlefield.some((id) => {
+          const c = state.cards[id];
+          return (
+            c &&
+            !isPhasedOut(c) &&
+            c.controllerId === playerId &&
+            c.card.name.toLowerCase() === 'chromatic lantern'
+          );
+        });
     if (hasChromaticLantern) {
       if (!afterLayer) {
         return applyHighTideIfIsland({
@@ -544,17 +644,23 @@ export function getManaSourceInfo(
   // Creature mana-granting permanents (Springleaf Parade for creature tokens; Cryptolith Rite / Enduring Vitality / Elven Chorus for all creatures)
   if (isCreatureCard) {
     let grantsAnyColorToCreature = false;
-    for (const id of state.zones.battlefield) {
-      const c = state.cards[id];
-      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
-      const cn = c.card.name.toLowerCase();
-      if (cn === 'cryptolith rite' || cn === 'enduring vitality' || cn === 'elven chorus') {
-        grantsAnyColorToCreature = true;
-        break;
-      }
-      if (cn === 'springleaf parade' && instance.isToken) {
-        grantsAnyColorToCreature = true;
-        break;
+    if (precomputedManaBoardCtx) {
+      grantsAnyColorToCreature =
+        precomputedManaBoardCtx.hasCreatureAnyColorGrantor ||
+        (precomputedManaBoardCtx.hasSpringleafParade && instance.isToken);
+    } else {
+      for (const id of state.zones.battlefield) {
+        const c = state.cards[id];
+        if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+        const cn = c.card.name.toLowerCase();
+        if (cn === 'cryptolith rite' || cn === 'enduring vitality' || cn === 'elven chorus') {
+          grantsAnyColorToCreature = true;
+          break;
+        }
+        if (cn === 'springleaf parade' && instance.isToken) {
+          grantsAnyColorToCreature = true;
+          break;
+        }
       }
     }
     if (grantsAnyColorToCreature) {
@@ -1222,17 +1328,29 @@ function getPrintedManaSourceInfo(
     instance.card.producedMana.length > 0 &&
     sacOnlyTapManaLines.length === 0 &&
     !hasQuotedGrantedManaAbility &&
+    (isLandCard || oracle.trim().length === 0) &&
     !nonSacTapManaLines.some((l) => lineCostRequiresExtraMana(l) || /\bactivate\s+only\s+if\b/i.test(l))
   ) {
-    const unique = Array.from(new Set(instance.card.producedMana));
-    return {
-      instanceId: instance.instanceId,
-      colors: unique,
-      amount: 1,
-      anyColor: unique.filter((c) => c !== 'C').length >= 5,
-      requiresGenericInput: 0,
-      priority: isLandCard ? (unique.length === 1 ? 10 : 18) : 35,
-    };
+    const hasNonTapActivatedManaLine = oracleLines.some(
+      (line) =>
+        !isGrantedQuotedTapManaLine(line) &&
+        /:\s*add\s+/i.test(line) &&
+        !/\{t\}[^:]*:\s*add\s+/i.test(line)
+    );
+    const hasTriggeredManaLine = oracleLines.some((line) =>
+      /\b(?:when|whenever|at the beginning)\b[^.]*\badd\s+(?:\{[WUBRGC]\}|one|two|three|mana)/i.test(line)
+    );
+    if (!hasNonTapActivatedManaLine && !hasTriggeredManaLine) {
+      const unique = Array.from(new Set(instance.card.producedMana));
+      return {
+        instanceId: instance.instanceId,
+        colors: unique,
+        amount: 1,
+        anyColor: unique.filter((c) => c !== 'C').length >= 5,
+        requiresGenericInput: 0,
+        priority: isLandCard ? (unique.length === 1 ? 10 : 18) : 35,
+      };
+    }
   }
 
   return null;
@@ -1286,6 +1404,45 @@ function getAmountForTap(info: ManaSourceInfo, chosenColor: ManaColor): number {
   return info.amount;
 }
 
+/**
+ * Collect all currently tappable mana sources controlled by `playerId` in a single O(B) pass,
+ * returning both raw battlefield-ordered IDs and priority-sorted `ManaSourceInfo[]` reusable
+ * across multiple `computeAutoTapPlan` calls in `getLegalActions` / `bot.ts`!
+ */
+export function collectPlayerManaSources(
+  state: GameState,
+  playerId: string,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
+  precomputedHighTideCount?: number
+): { sourceIds: string[]; sortedSources: ManaSourceInfo[] } {
+  const boardLayerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const highTideCount =
+    precomputedHighTideCount !== undefined ? precomputedHighTideCount : getActiveHighTideCount(state);
+  const manaBoardCtx = buildManaBoardContext(state, playerId, boardLayerMap);
+
+  const sourceIds: string[] = [];
+  const sortedSources: ManaSourceInfo[] = [];
+  const bf = state.zones.battlefield;
+  const cards = state.cards;
+  for (let i = 0; i < bf.length; i++) {
+    const id = bf[i];
+    const inst = cards[id];
+    if (!inst) continue;
+    const info = getManaSourceInfo(state, inst, playerId, boardLayerMap, highTideCount, manaBoardCtx);
+    if (info) {
+      sourceIds.push(id);
+      sortedSources.push(info);
+    }
+  }
+  sortedSources.sort((a, b) => a.priority - b.priority);
+  return { sourceIds, sortedSources };
+}
+
 export function computeAutoTapPlan(
   state: GameState,
   playerId: string,
@@ -1293,7 +1450,8 @@ export function computeAutoTapPlan(
   additionalGeneric = 0,
   xValue = 0,
   precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
-  precomputedHighTideCount?: number
+  precomputedHighTideCount?: number,
+  precomputedSortedSources?: readonly ManaSourceInfo[]
 ): AutoTapPlan | null {
   const player = state.players.find((p) => p.id === playerId);
   if (!player) return null;
@@ -1303,25 +1461,12 @@ export function computeAutoTapPlan(
     return { taps: [], resultingPool: workingPool };
   }
 
-  // Gather all currently available mana sources (reuse precomputed battlefield layers & High Tide!)
-  const boardLayerMap =
-    precomputedLayerMap !== undefined
-      ? precomputedLayerMap
-      : hasActiveLayerEffects(state)
-        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-        : null;
-  const highTideCount =
-    precomputedHighTideCount !== undefined ? precomputedHighTideCount : getActiveHighTideCount(state);
-  const sources: ManaSourceInfo[] = [];
-  for (const id of state.zones.battlefield) {
-    const inst = state.cards[id];
-    if (!inst) continue;
-    const info = getManaSourceInfo(state, inst, playerId, boardLayerMap, highTideCount);
-    if (info) sources.push(info);
-  }
-
-  // Sort by priority ascending (basics -> duals -> multi -> rocks -> pain -> signets)
-  sources.sort((a, b) => a.priority - b.priority);
+  // Gather all currently available mana sources (reuse precomputed sorted sources when supplied!)
+  const sources: readonly ManaSourceInfo[] =
+    precomputedSortedSources !== undefined
+      ? precomputedSortedSources
+      : collectPlayerManaSources(state, playerId, precomputedLayerMap, precomputedHighTideCount)
+          .sortedSources;
 
   const used = new Set<string>();
   const taps: AutoTapPlan['taps'] = [];

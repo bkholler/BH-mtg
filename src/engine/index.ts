@@ -27,12 +27,15 @@ export {
 } from './cardUtils';
 
 export {
+  buildPendingDamageAssignment,
   canCreatureBlockAttacker,
+  computeDefaultDamageAssignment,
   getBlockIneligibilityReason,
   getAttackablePlaneswalkers,
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
   isActivePlaneswalker,
+  validateCombatDamageAssignment,
 } from './combat';
 
 export { parseManaCost, canPayManaCost } from './mana';
@@ -41,7 +44,17 @@ export { compileCard, getCardAutomationTier } from './compiler';
 
 export { computeBotAction, runBotLoop } from './bot';
 
-export { redactGameStateForPublic, mergePrivateView } from './privacy';
+export {
+  redactGameStateForPublic,
+  mergePrivateView,
+  syncStaticRevealState,
+  computeStaticRevealExposure,
+  isCardRevealedToAll,
+  isCardRevealedToPlayer,
+  isCardKnownToOpponents,
+  getKnownHandCardsForViewer,
+  getKnownTopLibraryCardForViewer,
+} from './privacy';
 
 export { validateDeck } from './deckValidator';
 
@@ -112,6 +125,14 @@ export {
   MANUAL_STEP_TO_PHASE,
 } from './manualActions';
 
+export {
+  createPuzzleGame,
+  checkPuzzleOutcome,
+  advanceOpponentPriority,
+  computePuzzleDefenderBlocks,
+  verifyPuzzleSolution,
+} from './puzzle';
+
 export { EXTRA_SCRIPTED_STAPLE_NAMES } from './staplesExtra';
 export { TOP500_STAPLE_NAMES } from './staplesTop500';
 export { TOP2000_STAPLE_NAMES } from './staplesTop2000';
@@ -127,3 +148,44 @@ export {
   evaluateDynamicCondition,
   hasCastMatchingSpellThisTurn,
 } from './dynamicRuntime';
+
+export {
+  mulberry32,
+  seededShuffle,
+  expandDeckLibrary,
+  hypergeometricPMF,
+  hypergeometricAtLeast,
+  computeOpeningHandOdds,
+  createSampleHandSession,
+  mulliganSampleHand,
+  keepSampleHand,
+  drawNextSampleCard,
+  type SampleHandCard,
+  type SampleHandState,
+  type ColorCurveOdds,
+  type OpeningHandOdds,
+} from './sampleHand';
+
+export {
+  ALL_STEPS_ORDER,
+  PHASE_STOP_STEPS,
+  VALID_PHASE_STOP_KEYS,
+  createDefaultPriorityFlowState,
+  cancelYieldMode,
+  startYieldMode,
+  togglePhaseStop,
+  addYieldedTriggerName,
+  removeYieldedTriggerName,
+  arePriorityFlowStatesEqual,
+  getPhaseStopKeyForState,
+  hasActivePhaseStop,
+  isFutureStepInCurrentTurn,
+  evaluatePriorityAutoYield,
+  getAutoTapPreviewForCard,
+  type PhaseStopScope,
+  type PhaseStopStep,
+  type PhaseStopKey,
+  type YieldMode,
+  type PriorityFlowState,
+  type PriorityAutoYieldResult,
+} from './priorityFlow';

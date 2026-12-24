@@ -3,15 +3,20 @@ import {
   Archive,
   Bot,
   Crown,
+  Eye,
   Flame,
   Heart,
   Layers,
   Swords,
   X,
 } from 'lucide-react';
-import { getPlayerBoardPower } from '@/engine';
+import {
+  getKnownHandCardsForViewer,
+  getKnownTopLibraryCardForViewer,
+  getPlayerBoardPower,
+} from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
-import type { CardInstance, GameAction, GameState } from '@/types';
+import type { BotDifficulty, CardInstance, GameAction, GameState } from '@/types';
 import { BattlefieldCard } from './BattlefieldCard';
 import type { CardDisplayStyle, PlaymatTintMode, TableTheme } from './displayPrefs';
 import {
@@ -39,6 +44,7 @@ export interface OpponentBoardModalProps {
   onOpenCardMods?: (instanceId: string) => void;
   onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
   onDispatchAction: (action: GameAction) => void;
+  isSpectator?: boolean;
   onClose: () => void;
 }
 
@@ -61,6 +67,7 @@ export function OpponentBoardModal({
   onOpenCardMods,
   onCardContextMenu,
   onDispatchAction,
+  isSpectator = false,
   onClose,
 }: OpponentBoardModalProps): React.JSX.Element | null {
   const [tab, setTab] = useState<ModalTab>('battlefield');
@@ -112,6 +119,8 @@ export function OpponentBoardModal({
 
   const boardPower = getPlayerBoardPower(gameState, opp.id);
   const handCount = gameState.zones.hands[opp.id]?.length ?? 0;
+  const knownHandCards = getKnownHandCardsForViewer(gameState, opp.id, myPlayerId);
+  const knownTopLibCard = getKnownTopLibraryCardForViewer(gameState, opp.id, myPlayerId);
   const libCount = gameState.zones.libraries[opp.id]?.length ?? 0;
   const cmdZoneIds = gameState.zones.command[opp.id] ?? [];
   const playmatStyle = getCommanderPlaymatStyle(gameState, opp.id, playmatTint, tableTheme);
@@ -126,6 +135,7 @@ export function OpponentBoardModal({
         instance={inst}
         myPlayerId={myPlayerId}
         isOwnPermanent={false}
+        isSpectator={isSpectator}
         cardStyle={cardStyle}
         size="lg"
         vfxPulse={vfxCardPulses[inst.instanceId]}
@@ -236,15 +246,38 @@ export function OpponentBoardModal({
               <h2 className="text-sm sm:text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
                 {opp.name}&apos;s Full Board
               </h2>
-              {opp.isBot && (
-                <span
-                  className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase"
-                  style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
-                >
-                  <Bot className="w-3 h-3" />
-                  Bot
-                </span>
-              )}
+              {opp.isBot && (() => {
+                const resolved: BotDifficulty = opp.botDifficulty ?? 'standard';
+                const chip =
+                  resolved === 'casual'
+                    ? { label: 'Casual', full: 'Casual', color: 'var(--status-success)', bg: 'rgba(52, 211, 153, 0.12)', border: 'rgba(52, 211, 153, 0.35)' }
+                    : resolved === 'competitive'
+                      ? { label: 'Sharp', full: 'Competitive', color: 'var(--status-damage)', bg: 'rgba(248, 113, 113, 0.14)', border: 'rgba(248, 113, 113, 0.42)' }
+                      : { label: 'Standard', full: 'Standard', color: 'var(--accent-hover)', bg: 'var(--bg-canvas)', border: 'var(--border-subtle)' };
+                return (
+                  <>
+                    <span
+                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase shrink-0 whitespace-nowrap"
+                      style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--text-muted)' }}
+                    >
+                      <Bot className="w-3 h-3" />
+                      Bot
+                    </span>
+                    <span
+                      data-testid={`modal-bot-difficulty-chip-${opp.id}`}
+                      title={`Bot Difficulty: ${chip.full}`}
+                      className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium border shrink-0 whitespace-nowrap"
+                      style={{
+                        backgroundColor: chip.bg,
+                        color: chip.color,
+                        borderColor: chip.border,
+                      }}
+                    >
+                      {chip.label}
+                    </span>
+                  </>
+                );
+              })()}
             </div>
 
             <span className="inline-flex items-center gap-1 font-mono text-sm font-bold" style={{ color: 'var(--text-primary)' }}>
@@ -330,6 +363,79 @@ export function OpponentBoardModal({
         <div className="flex-1 min-h-0 overflow-y-auto p-3 sm:p-5 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-5 space-y-4 sm:space-y-5">
           {tab === 'battlefield' && (
             <>
+              {/* Known Hand Cards & Revealed Top of Library (MTG Arena Memory) */}
+              {(knownHandCards.length > 0 || knownTopLibCard) && (
+                <div
+                  data-testid={`modal-known-hand-${opp.id}`}
+                  className="rounded-[var(--radius-md)] border p-3 space-y-2"
+                  style={{
+                    backgroundColor: 'rgba(251, 191, 36, 0.07)',
+                    borderColor: 'rgba(251, 191, 36, 0.3)',
+                  }}
+                >
+                  <h3
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide"
+                    style={{ color: 'var(--status-warning)' }}
+                  >
+                    <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                    Known Hand Cards ({knownHandCards.length}/{handCount})
+                  </h3>
+                  <div className="flex flex-wrap gap-2 items-center">
+                    {knownHandCards.map((card) => {
+                      const img = getCardFullImageUrl(card.card);
+                      return (
+                        <button
+                          key={card.instanceId}
+                          type="button"
+                          onClick={() => onInspectPin(card.instanceId)}
+                          onMouseEnter={() => onInspectHover(card.instanceId)}
+                          onMouseLeave={() => onInspectHover(null)}
+                          onContextMenu={(e) => onCardContextMenu?.(e, card)}
+                          className="inline-flex items-center gap-2 rounded-[var(--radius-sm)] border p-1.5 pr-2.5 text-left cursor-pointer hover:brightness-110"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'rgba(251, 191, 36, 0.42)',
+                            color: 'var(--text-primary)',
+                          }}
+                        >
+                          {img && (
+                            <img
+                              src={img}
+                              alt={card.card.name}
+                              draggable={false}
+                              className="w-8 h-11 rounded-[3px] object-cover shrink-0"
+                            />
+                          )}
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="text-xs font-semibold truncate max-w-[160px]">
+                              {card.card.name}
+                            </div>
+                            <ManaPips manaCost={card.card.manaCost} size="xs" />
+                          </div>
+                        </button>
+                      );
+                    })}
+                    {knownTopLibCard && (
+                      <button
+                        type="button"
+                        onClick={() => onInspectPin(knownTopLibCard.instanceId)}
+                        onMouseEnter={() => onInspectHover(knownTopLibCard.instanceId)}
+                        onMouseLeave={() => onInspectHover(null)}
+                        onContextMenu={(e) => onCardContextMenu?.(e, knownTopLibCard)}
+                        className="inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border px-2.5 py-1.5 text-xs font-medium cursor-pointer hover:brightness-110"
+                        style={{
+                          backgroundColor: 'rgba(59, 130, 246, 0.14)',
+                          borderColor: 'rgba(59, 130, 246, 0.4)',
+                          color: 'var(--accent-hover)',
+                        }}
+                      >
+                        <span>Top of Library: {knownTopLibCard.card.name}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Command Zone Row */}
               {opp.commanders.length > 0 && (
                 <div className="space-y-2">

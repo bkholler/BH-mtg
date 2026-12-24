@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Sparkles,
 } from 'lucide-react';
+import { isCardKnownToOpponents } from '@/engine';
 import type { CardInstance, GameAction, GameState } from '@/types';
 import {
   createTouchContextEvent,
@@ -53,6 +54,9 @@ export interface HandAndZonesDockProps {
   onClickCastCommander: (instance: CardInstance) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
+  /** When true, hand dock renders strictly read-only (hiding cards behind CSS sleeves unless opted in). */
+  isSpectator?: boolean;
+  spectatorCanSeeHand?: boolean;
 }
 
 export function HandAndZonesDock({
@@ -72,6 +76,8 @@ export function HandAndZonesDock({
   onClickCastCommander,
   onOpenZoneViewer,
   onDispatchAction,
+  isSpectator = false,
+  spectatorCanSeeHand = false,
 }: HandAndZonesDockProps): React.JSX.Element {
   const [openHandMenuId, setOpenHandMenuId] = useState<string | null>(null);
   const [mobileHandCollapsed, setMobileHandCollapsed] = useState(false);
@@ -123,7 +129,7 @@ export function HandAndZonesDock({
           {MANA_COLORS.map((color) => {
             const amount = manaPool[color];
             const active = amount > 0;
-            return isFullManual ? (
+            return isFullManual && !isSpectator ? (
               <button
                 key={color}
                 type="button"
@@ -195,13 +201,19 @@ export function HandAndZonesDock({
               if (!inst) return null;
               const inCmd = cmdZoneIds.includes(cmdId);
               const tax = myPlayer?.commanderTax[cmdId] ?? 0;
-              const canCast = inCmd && castableSpellIds.has(cmdId);
+              const canCast = !isSpectator && inCmd && castableSpellIds.has(cmdId);
               return (
                 <button
                   key={cmdId}
                   type="button"
-                  draggable={inCmd}
+                  data-card-id={cmdId}
+                  draggable={inCmd && !isSpectator}
                   onDragStart={(e) => {
+                    if (isSpectator) return;
+                    if (e.shiftKey) {
+                      e.preventDefault();
+                      return;
+                    }
                     if (!inCmd) return;
                     const payload: CardDragPayload = {
                       source: 'command',
@@ -224,8 +236,8 @@ export function HandAndZonesDock({
                       onInspectPin(cmdId);
                     }
                   }}
-                  onContextMenu={(e) => onCardContextMenu?.(e, inst)}
-                  {...cardLongPress.bind(inst)}
+                  onContextMenu={(e) => !isSpectator && onCardContextMenu?.(e, inst)}
+                  {...(isSpectator ? {} : cardLongPress.bind(inst))}
                   onMouseEnter={() => onInspectHover(cmdId)}
                   onMouseLeave={() => onInspectHover(null)}
                   className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
@@ -278,20 +290,22 @@ export function HandAndZonesDock({
           <span className="text-[11px] font-mono whitespace-nowrap" style={{ color: 'var(--text-secondary)' }}>
             Hand: <strong style={{ color: 'var(--text-primary)' }}>{handIds.length}</strong>
           </span>
-          <button
-            type="button"
-            onClick={() => onDispatchAction({ type: 'UNTAP_ALL', playerId: myPlayerId })}
-            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium cursor-pointer whitespace-nowrap"
-            style={{
-              backgroundColor: 'rgba(255,255,255,0.05)',
-              color: 'var(--text-secondary)',
-              border: '1px solid rgba(255,255,255,0.08)',
-            }}
-            title="Untap all permanents you control (Tabletop Assist)"
-          >
-            <RotateCcw className="w-3 h-3" />
-            Untap All
-          </button>
+          {!isSpectator && (
+            <button
+              type="button"
+              onClick={() => onDispatchAction({ type: 'UNTAP_ALL', playerId: myPlayerId })}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium cursor-pointer whitespace-nowrap"
+              style={{
+                backgroundColor: 'rgba(255,255,255,0.05)',
+                color: 'var(--text-secondary)',
+                border: '1px solid rgba(255,255,255,0.08)',
+              }}
+              title="Untap all permanents you control (Tabletop Assist)"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Untap All
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setMobileHandCollapsed((prev) => !prev)}
@@ -341,7 +355,28 @@ export function HandAndZonesDock({
           handIds.length > 9 ? 'lg:overflow-x-auto' : 'lg:overflow-visible'
         }`}
       >
-        {handIds.length === 0 ? (
+        {isSpectator && !spectatorCanSeeHand ? (
+          <div
+            data-testid="spectator-hidden-hand"
+            className="h-[88px] sm:h-[112px] rounded-[var(--radius-md)] border border-dashed px-4 flex flex-col items-center justify-center gap-2"
+            style={{
+              borderColor: 'var(--border-subtle)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            <div className="flex items-center justify-center -space-x-2" aria-hidden="true">
+              {Array.from({ length: Math.min(7, Math.max(0, handIds.length)) }).map((_, i) => (
+                <div
+                  key={i}
+                  className="w-8 h-11 sm:w-9 sm:h-12 rounded-[5px] border shadow-md mtg-card-back"
+                />
+              ))}
+            </div>
+            <span className="text-[11px] text-center">
+              {myPlayer?.name ?? 'Player'}&apos;s hand ({handIds.length} card{handIds.length === 1 ? '' : 's'}) is private — visible only if they enable &ldquo;Let spectators see my hand&rdquo;.
+            </span>
+          </div>
+        ) : handIds.length === 0 ? (
           <div
             className="h-[88px] sm:h-[120px] rounded-[var(--radius-md)] border border-dashed flex items-center justify-center text-xs"
             style={{
@@ -349,7 +384,7 @@ export function HandAndZonesDock({
               color: 'var(--text-muted)',
             }}
           >
-            Your hand is empty
+            {isSpectator ? `${myPlayer?.name ?? 'Player'}'s hand is empty` : 'Your hand is empty'}
           </div>
         ) : (
           <div className="flex items-end w-max mx-auto pt-1 pb-0.5">
@@ -386,12 +421,23 @@ export function HandAndZonesDock({
                         ? 'ml-1.5 sm:ml-0 lg:-ml-1.5'
                         : 'ml-1.5 lg:ml-2';
 
+              const isKnownToOpps = isCardKnownToOpponents(gameState, inst);
+              const isPubliclyRevealed = Boolean(
+                inst.revealedToAll || inst.revealedTo?.includes('all')
+              );
+
               return (
                 <div key={instanceId} className={`group/hand mtg-hand-slot ${overlapClass}`}>
                   <button
                     type="button"
-                    draggable
+                    data-card-id={instanceId}
+                    draggable={!isSpectator}
                     onDragStart={(e) => {
+                      if (isSpectator) return;
+                      if (e.shiftKey) {
+                        e.preventDefault();
+                        return;
+                      }
                       const payload: CardDragPayload = {
                         source: 'hand',
                         instanceId: inst.instanceId,
@@ -407,10 +453,17 @@ export function HandAndZonesDock({
                     }}
                     onClick={() => {
                       if (cardLongPress.consumeLongPressClick()) return;
+                      if (isSpectator) {
+                        onInspectPin(inst.instanceId);
+                        return;
+                      }
                       onClickHandCard(inst);
                     }}
-                    onContextMenu={(e) => onCardContextMenu?.(e, inst)}
-                    {...cardLongPress.bind(inst)}
+                    onContextMenu={(e) => {
+                      if (isSpectator) return;
+                      onCardContextMenu?.(e, inst);
+                    }}
+                    {...(isSpectator ? {} : cardLongPress.bind(inst))}
                     onMouseEnter={() => onInspectHover(instanceId)}
                     onMouseLeave={() => onInspectHover(null)}
                     className={`relative shrink-0 rounded-[8px] border text-left overflow-hidden mtg-hand-card cursor-grab active:cursor-grabbing focus:outline-none ${
@@ -434,21 +487,23 @@ export function HandAndZonesDock({
                       transform: `translateY(${dropY + liftY}px) rotate(${angle.toFixed(2)}deg)`,
                     }}
                   >
-                    {inst.revealedToAll && (
-                      <span
-                        className="absolute top-1 left-1 z-20 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase"
-                        style={{
-                          backgroundColor: 'rgba(11, 13, 17, 0.9)',
-                          color: 'var(--status-warning)',
-                          border: '1px solid rgba(251, 191, 36, 0.45)',
-                        }}
-                      >
-                        <Eye className="w-2.5 h-2.5" />
-                        Shown
-                      </span>
-                    )}
                     {cardStyle === 'full' ? (
                       <>
+                        {isKnownToOpps && (
+                          <span
+                            data-testid={`known-card-badge-${inst.instanceId}`}
+                            className="absolute top-[22%] left-1 z-20 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase shadow"
+                            style={{
+                              backgroundColor: 'rgba(11, 13, 17, 0.92)',
+                              color: 'var(--status-warning)',
+                              border: '1px solid rgba(251, 191, 36, 0.55)',
+                            }}
+                            title="Known to opponents"
+                          >
+                            <Eye className="w-2.5 h-2.5" aria-hidden="true" />
+                            Known
+                          </span>
+                        )}
                         {fullImg ? (
                           <img
                             src={fullImg}
@@ -497,6 +552,21 @@ export function HandAndZonesDock({
                           <ManaPips manaCost={inst.card.manaCost} size="xs" nowrap />
                         </div>
                         <div className="relative h-[56px] sm:h-[68px] lg:h-[78px] w-full overflow-hidden bg-[#101319]">
+                          {isKnownToOpps && (
+                            <span
+                              data-testid={`known-card-badge-${inst.instanceId}`}
+                              className="absolute bottom-1 left-1 z-20 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase shadow"
+                              style={{
+                                backgroundColor: 'rgba(11, 13, 17, 0.92)',
+                                color: 'var(--status-warning)',
+                                border: '1px solid rgba(251, 191, 36, 0.55)',
+                              }}
+                              title="Known to opponents"
+                            >
+                              <Eye className="w-2.5 h-2.5" aria-hidden="true" />
+                              Known
+                            </span>
+                          )}
                           {artCrop ? (
                             <img src={artCrop} alt={inst.card.name} draggable={false} loading="lazy" className="w-full h-full object-cover" />
                           ) : (
@@ -552,7 +622,7 @@ export function HandAndZonesDock({
                   )}
 
                   {/* Full Manual 1-click Hand Actions Bar (desktop lg+ hover; mobile uses long-press or ⋯) */}
-                  {isFullManual && (
+                  {isFullManual && !isSpectator && (
                     <div
                       className="hidden lg:flex opacity-0 group-hover/hand:opacity-100 focus-within:opacity-100 transition-opacity absolute -top-7 left-1/2 -translate-x-1/2 z-40 items-center gap-0.5 rounded-full px-1.5 py-0.5 border shadow-xl whitespace-nowrap"
                       style={{
@@ -718,14 +788,14 @@ export function HandAndZonesDock({
                                 playerId: myPlayerId,
                                 instanceIds: [inst.instanceId],
                                 toPlayers: 'all',
-                                hide: Boolean(inst.revealedToAll),
+                                hide: isPubliclyRevealed,
                               });
                               setOpenHandMenuId(null);
                             }}
                             className="rounded px-1 py-0.5 cursor-pointer"
                             style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--accent-hover)' }}
                           >
-                            {inst.revealedToAll ? 'Hide Card' : 'Reveal Card'}
+                            {isPubliclyRevealed ? 'Hide Card' : 'Reveal Card'}
                           </button>
                         </div>
                       )}

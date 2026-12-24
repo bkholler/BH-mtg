@@ -1,4 +1,14 @@
-import type { CardInstance, CombatAttacker, CombatBlocker, GameState, ManaColor } from '@/types';
+import type {
+  CardInstance,
+  CombatAttacker,
+  CombatBlocker,
+  CombatDamageAssignment,
+  CombatDamageBlockerInfo,
+  GameState,
+  ManaColor,
+  PendingAttackerDamageInfo,
+  PendingDamageAssignment,
+} from '@/types';
 import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
@@ -10,7 +20,7 @@ import {
   isPlaneswalker,
 } from './cardUtils';
 import { fireTriggers } from './effects';
-import { evaluateContinuousEffects } from './layers';
+import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import {
   handleMonarchCombatTransfer,
   validateGoadAttackDeclarations,
@@ -22,7 +32,14 @@ import {
   applyLifeChangeReplacements,
   isPhasedOut,
 } from './replacements';
-import { appendLog, getInternalTagValue, hasInternalTag, runStateBasedActions, setInternalTag } from './sba';
+import {
+  appendLog,
+  getInternalTagValue,
+  hasInternalTag,
+  recordTurnLifeChange,
+  runStateBasedActions,
+  setInternalTag,
+} from './sba';
 
 /** Check whether a battlefield permanent is currently an active Planeswalker (respecting DFC active faces). */
 export function isActivePlaneswalker(inst: CardInstance): boolean {
@@ -79,7 +96,11 @@ export function hasDefenderDeclaredBlockers(state: GameState, defenderId: string
 }
 
 /** Return all creature instanceIds controlled by `playerId` legally able to attack right now. */
-export function getEligibleAttackers(state: GameState, playerId: string): string[] {
+export function getEligibleAttackers(
+  state: GameState,
+  playerId: string,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): string[] {
   if (state.status !== 'playing') return [];
   const activePlayer = state.players[state.activePlayerIndex];
   if (!activePlayer || activePlayer.id !== playerId || activePlayer.eliminated) return [];
@@ -89,9 +110,12 @@ export function getEligibleAttackers(state: GameState, playerId: string): string
   const hasOpponent = state.players.some((p) => p.id !== playerId && !p.eliminated);
   if (!hasOpponent) return [];
 
-  const layerMap = hasActiveLayerEffects(state)
-    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-    : null;
+  let layerMap: Record<string, ComputedCardCharacteristics> | null | undefined = precomputedLayerMap;
+  if (layerMap === undefined) {
+    layerMap = hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
+  }
   const eligible: string[] = [];
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
@@ -113,7 +137,8 @@ export function getEligibleAttackers(state: GameState, playerId: string): string
 export function getEligibleBlockers(
   state: GameState,
   playerId: string,
-  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
+  precomputedCtx?: CombatBlockContext
 ): string[] {
   if (state.status !== 'playing') return [];
   if (state.step !== 'declare_blockers') return [];
@@ -139,24 +164,32 @@ export function getEligibleBlockers(
     if (inst.tapped) continue;
     candidateBlockers.push(id);
   }
+  if (candidateBlockers.length === 0) return [];
 
-  // Respect Menace (CR 702.110): a lone blocker cannot legally block a Menace attacker alone
-  const legallyBlockableAttackers = incomingAttackers.filter((atk) => {
-    const legalForAtk = candidateBlockers.filter((bid) =>
-      canCreatureBlockAttacker(state, bid, atk.attackerId, layerMap)
-    );
-    const atkKws = getEffectiveKeywords(state, atk.attackerId, layerMap);
-    if (hasKeyword(atkKws, 'menace')) {
-      return legalForAtk.length >= 2;
+  const ctx = precomputedCtx ?? createCombatBlockContext(state, layerMap);
+
+  // Respect Menace (CR 702.110): a lone blocker cannot legally block a Menace attacker alone.
+  // Compute legal (blocker, attacker) pairs ONCE instead of re-evaluating O(A * B) twice!
+  const eligibleBlockerSet = new Set<string>();
+  for (const atk of incomingAttackers) {
+    const legalForAtk: string[] = [];
+    for (const bid of candidateBlockers) {
+      if (getBlockIneligibilityReason(state, bid, atk.attackerId, ctx.layerMap, ctx) === null) {
+        legalForAtk.push(bid);
+      }
     }
-    return legalForAtk.length >= 1;
-  });
+    const atkKws = ctx.getKeywords(atk.attackerId);
+    const minRequired = hasKeyword(atkKws, 'menace') ? 2 : 1;
+    if (legalForAtk.length >= minRequired) {
+      for (const bid of legalForAtk) {
+        eligibleBlockerSet.add(bid);
+      }
+    }
+  }
 
-  if (legallyBlockableAttackers.length === 0) return [];
-
-  return candidateBlockers.filter((id) =>
-    legallyBlockableAttackers.some((atk) => canCreatureBlockAttacker(state, id, atk.attackerId, layerMap))
-  );
+  if (eligibleBlockerSet.size === 0) return [];
+  // Preserve exact battlefield ordering of candidateBlockers
+  return candidateBlockers.filter((id) => eligibleBlockerSet.has(id));
 }
 
 const LANDWALK_SUBTYPES: Array<{ keyword: string; subtype: string; label: string }> = [
@@ -175,6 +208,14 @@ const PROTECTION_COLOR_MAP: Array<{ keyword: string; color: ManaColor; label: st
   { keyword: 'protection from green', color: 'G', label: 'Protection from green' },
 ];
 
+const COLOR_WORD_TO_CODE: Record<string, ManaColor> = {
+  white: 'W',
+  blue: 'U',
+  black: 'B',
+  red: 'R',
+  green: 'G',
+};
+
 function getActiveOracleText(inst: CardInstance): string {
   if (inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]?.oracleText) {
     return inst.card.cardFaces[inst.activeFaceIndex].oracleText ?? '';
@@ -184,6 +225,275 @@ function getActiveOracleText(inst: CardInstance): string {
 
 function escapeRegexLiteral(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+interface ProtectionClauseMeta {
+  everythingOrCreatures: boolean;
+  allColors: boolean;
+  multicolored: boolean;
+  monocolored: boolean;
+  artifacts: boolean;
+  colorPairs: Array<{ code: ManaColor; word: string }>;
+}
+
+function parseProtectionClauseMeta(text: string): ProtectionClauseMeta | null {
+  if (!text.includes('protection from ')) return null;
+  const everythingOrCreatures = /\bprotection from (?:everything|creatures)\b/.test(text);
+  const allColors = /\bprotection from all colors\b/.test(text);
+  const multicolored = /\bprotection from multicolored\b/.test(text);
+  const monocolored = /\bprotection from monocolored\b/.test(text);
+  const artifacts = /\bprotection from artifacts\b/.test(text);
+  const colorPairs: Array<{ code: ManaColor; word: string }> = [];
+  const colorProtRegex =
+    /\bprotection from (white|blue|black|red|green)(?:\s+and\s+(?:from\s+)?(white|blue|black|red|green))?/g;
+  let m: RegExpExecArray | null;
+  while ((m = colorProtRegex.exec(text)) !== null) {
+    const c1 = COLOR_WORD_TO_CODE[m[1]];
+    if (c1) colorPairs.push({ code: c1, word: m[1] });
+    if (m[2]) {
+      const c2 = COLOR_WORD_TO_CODE[m[2]];
+      if (c2) colorPairs.push({ code: c2, word: m[2] });
+    }
+  }
+  if (
+    !everythingOrCreatures &&
+    !allColors &&
+    !multicolored &&
+    !monocolored &&
+    !artifacts &&
+    colorPairs.length === 0
+  ) {
+    return null;
+  }
+  return { everythingOrCreatures, allColors, multicolored, monocolored, artifacts, colorPairs };
+}
+
+function evalProtectionMeta(
+  meta: ProtectionClauseMeta | null,
+  blkColors: readonly ManaColor[],
+  blkIsArtifact: boolean
+): string | null {
+  if (!meta) return null;
+  if (meta.everythingOrCreatures) return 'Protection';
+  if (meta.allColors && blkColors.length > 0) return 'Protection from all colors';
+  if (meta.multicolored && blkColors.length >= 2) return 'Protection from multicolored';
+  if (meta.monocolored && blkColors.length === 1) return 'Protection from monocolored';
+  if (meta.artifacts && blkIsArtifact) return 'Protection from artifacts';
+  for (let i = 0; i < meta.colorPairs.length; i++) {
+    const cp = meta.colorPairs[i];
+    if (blkColors.includes(cp.code)) {
+      return `Protection from ${cp.word}`;
+    }
+  }
+  return null;
+}
+
+interface CombatCardEvasionMeta {
+  cannotBlockByOracle: boolean;
+  unblockableByOracle: boolean;
+  powerLteMax: number | null;
+  powerGteMin: number | null;
+  oracleProtection: ProtectionClauseMeta | null;
+  isAttachedUnblockable: boolean;
+  attachedProtection: ProtectionClauseMeta | null;
+}
+
+interface CachedCombatEvasionFaces {
+  name: string;
+  oracleText: string | undefined;
+  cardFaces: CardInstance['card']['cardFaces'];
+  defaultFace: CombatCardEvasionMeta | null;
+  extraFaces?: Map<number, CombatCardEvasionMeta>;
+}
+
+const combatEvasionMetaCache = new WeakMap<CardInstance['card'], CachedCombatEvasionFaces>();
+
+function buildCombatCardEvasionMeta(inst: CardInstance): CombatCardEvasionMeta {
+  const oracleLower = getActiveOracleText(inst).toLowerCase();
+  const nameLower = inst.card.name.toLowerCase();
+  let cannotBlockByOracle = false;
+  let unblockableByOracle = false;
+  let powerLteMax: number | null = null;
+  let powerGteMin: number | null = null;
+
+  if (oracleLower.includes("can't block") || oracleLower.includes("can't be blocked")) {
+    const fullEsc = escapeRegexLiteral(nameLower);
+    const shortName = inst.card.name.includes(',')
+      ? inst.card.name.split(',')[0].trim().toLowerCase()
+      : '';
+    const shortEsc = shortName.length >= 3 ? `|${escapeRegexLiteral(shortName)}` : '';
+
+    if (oracleLower.includes("can't block")) {
+      cannotBlockByOracle = new RegExp(
+        `(?:^|\\n)(?:(?:${fullEsc}${shortEsc}|this creature)\\s+)?can't block(?:\\s+and\\s+can't\\s+be\\s+blocked)?\\.?$`,
+        'm'
+      ).test(oracleLower);
+    }
+    if (oracleLower.includes("can't be blocked")) {
+      unblockableByOracle = new RegExp(
+        `(?:^|\\n)(?:(?:${fullEsc}${shortEsc}|this creature)(?:\\s+can't block and)?\\s+)?can't be blocked\\.?$`,
+        'm'
+      ).test(oracleLower);
+      const lteMatch = oracleLower.match(/can't be blocked by creatures with power (\d+) or less/);
+      if (lteMatch) powerLteMax = parseInt(lteMatch[1], 10);
+      const gteMatch = oracleLower.match(/can't be blocked by creatures with power (\d+) or greater/);
+      if (gteMatch) powerGteMin = parseInt(gteMatch[1], 10);
+    }
+  }
+
+  const oracleProtection = parseProtectionClauseMeta(oracleLower);
+  const isAttachedUnblockable =
+    nameLower === 'whispersilk cloak' ||
+    (oracleLower.includes("can't be blocked") &&
+      /(?:equipped|enchanted) creature can't be blocked\b/.test(oracleLower));
+
+  let attachedProtection: ProtectionClauseMeta | null = null;
+  if (oracleLower.includes('protection from ')) {
+    const grantedMatch = oracleLower.match(
+      /(?:equipped|enchanted) creature[^.\n]*\b(protection from [^.\n]+)/
+    );
+    if (grantedMatch) {
+      attachedProtection = parseProtectionClauseMeta(grantedMatch[1]);
+    }
+  }
+
+  return {
+    cannotBlockByOracle,
+    unblockableByOracle,
+    powerLteMax,
+    powerGteMin,
+    oracleProtection,
+    isAttachedUnblockable,
+    attachedProtection,
+  };
+}
+
+function getCombatCardEvasionMeta(inst: CardInstance): CombatCardEvasionMeta {
+  const card = inst.card;
+  const faceIdx = inst.activeFaceIndex;
+  let cached = combatEvasionMetaCache.get(card);
+  if (
+    !cached ||
+    cached.name !== card.name ||
+    cached.oracleText !== card.oracleText ||
+    cached.cardFaces !== card.cardFaces
+  ) {
+    cached = {
+      name: card.name,
+      oracleText: card.oracleText,
+      cardFaces: card.cardFaces,
+      defaultFace: null,
+    };
+    combatEvasionMetaCache.set(card, cached);
+  }
+  if (faceIdx === undefined) {
+    if (!cached.defaultFace) {
+      cached.defaultFace = buildCombatCardEvasionMeta(inst);
+    }
+    return cached.defaultFace;
+  }
+  let extra = cached.extraFaces;
+  if (!extra) {
+    extra = new Map();
+    cached.extraFaces = extra;
+  }
+  let faceMeta = extra.get(faceIdx);
+  if (!faceMeta) {
+    faceMeta = buildCombatCardEvasionMeta(inst);
+    extra.set(faceIdx, faceMeta);
+  }
+  return faceMeta;
+}
+
+/**
+ * Reusable single-combat-step context that hoists layer evaluation, battlefield attachments,
+ * per-creature keywords/PT, and defender land subtypes ONCE instead of O(A × B × BF)!
+ */
+export interface CombatBlockContext {
+  readonly layerMap: Record<string, ComputedCardCharacteristics> | null;
+  getKeywords: (instanceId: string) => string[];
+  getPT: (instanceId: string) => ReturnType<typeof getEffectivePowerToughness>;
+  getAttachments: (hostId: string) => readonly CardInstance[];
+  defenderHasLandSubtype: (defenderId: string, subtype: string) => boolean;
+}
+
+const EMPTY_ATTACHMENTS: readonly CardInstance[] = [];
+
+export function createCombatBlockContext(
+  state: GameState,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): CombatBlockContext {
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+
+  const keywordsCache = new Map<string, string[]>();
+  const ptCache = new Map<string, ReturnType<typeof getEffectivePowerToughness>>();
+  let attachmentsByHost: Map<string, CardInstance[]> | null = null;
+  const defenderLandsCache = new Map<string, Set<string>>();
+
+  const getAttachments = (hostId: string): readonly CardInstance[] => {
+    if (attachmentsByHost === null) {
+      attachmentsByHost = new Map<string, CardInstance[]>();
+      for (const bfId of state.zones.battlefield) {
+        const att = state.cards[bfId];
+        if (!att || !att.attachedTo || isPhasedOut(att)) continue;
+        if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+        const list = attachmentsByHost.get(att.attachedTo);
+        if (list) list.push(att);
+        else attachmentsByHost.set(att.attachedTo, [att]);
+      }
+    }
+    return attachmentsByHost.get(hostId) ?? EMPTY_ATTACHMENTS;
+  };
+
+  const defenderHasLandSubtype = (defenderId: string, subtype: string): boolean => {
+    let subs = defenderLandsCache.get(defenderId);
+    if (!subs) {
+      subs = new Set<string>();
+      for (const bfId of state.zones.battlefield) {
+        const perm = state.cards[bfId];
+        if (!perm || isPhasedOut(perm) || perm.controllerId !== defenderId) continue;
+        if (layerMap) {
+          const chars = layerMap[bfId];
+          if (!chars || !chars.isLand) continue;
+          for (const s of chars.subtypes) subs.add(s.toLowerCase());
+        } else if (isLand(perm.card)) {
+          const tl = perm.card.typeLine.toLowerCase();
+          for (const lw of LANDWALK_SUBTYPES) {
+            if (tl.includes(lw.subtype)) subs.add(lw.subtype);
+          }
+        }
+      }
+      defenderLandsCache.set(defenderId, subs);
+    }
+    return subs.has(subtype);
+  };
+
+  return {
+    layerMap,
+    getKeywords(instanceId: string): string[] {
+      let kws = keywordsCache.get(instanceId);
+      if (kws === undefined) {
+        kws = getEffectiveKeywords(state, instanceId, layerMap);
+        keywordsCache.set(instanceId, kws);
+      }
+      return kws;
+    },
+    getPT(instanceId: string) {
+      let pt = ptCache.get(instanceId);
+      if (pt === undefined) {
+        pt = getEffectivePowerToughness(state, instanceId, layerMap);
+        ptCache.set(instanceId, pt);
+      }
+      return pt;
+    },
+    getAttachments,
+    defenderHasLandSubtype,
+  };
 }
 
 /**
@@ -196,7 +506,8 @@ export function getBlockIneligibilityReason(
   state: GameState,
   blockerId: string,
   attackerId: string,
-  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
+  ctx?: CombatBlockContext
 ): string | null {
   const blocker = state.cards[blockerId];
   const attacker = state.cards[attackerId];
@@ -208,8 +519,9 @@ export function getBlockIneligibilityReason(
   }
   if (blocker.tapped) return 'Tapped';
 
-  const layerMap =
-    precomputedLayerMap !== undefined
+  const layerMap = ctx
+    ? ctx.layerMap
+    : precomputedLayerMap !== undefined
       ? precomputedLayerMap
       : hasActiveLayerEffects(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
@@ -217,8 +529,8 @@ export function getBlockIneligibilityReason(
   const atkChars = layerMap?.[attackerId] ?? null;
   const blkChars = layerMap?.[blockerId] ?? null;
 
-  const atkKws = getEffectiveKeywords(state, attackerId, layerMap);
-  const blkKws = getEffectiveKeywords(state, blockerId, layerMap);
+  const atkKws = ctx ? ctx.getKeywords(attackerId) : getEffectiveKeywords(state, attackerId, layerMap);
+  const blkKws = ctx ? ctx.getKeywords(blockerId) : getEffectiveKeywords(state, blockerId, layerMap);
   const atkColors: ManaColor[] = atkChars ? atkChars.colors : attacker.card.colors;
   const blkColors: ManaColor[] = blkChars ? blkChars.colors : blocker.card.colors;
   const blkIsArtifact = blkChars ? blkChars.isArtifact : isArtifact(blocker.card);
@@ -227,24 +539,15 @@ export function getBlockIneligibilityReason(
   if (hasKeyword(blkKws, 'decayed')) {
     return 'Decayed (cannot block)';
   }
-  if (hasInternalTag(blocker, 'cant_block_eot')) {
+  if (blocker.notes && hasInternalTag(blocker, 'cant_block_eot')) {
     return 'Cannot block this turn';
+  }
+  const blkEvasion = !blkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(blocker) : null;
+  if (blkEvasion?.cannotBlockByOracle) {
+    return 'Cannot block';
   }
   if (!blkChars?.abilitiesRemoved) {
     const blkOracle = getActiveOracleText(blocker).toLowerCase();
-    const blkFullEsc = escapeRegexLiteral(blocker.card.name.toLowerCase());
-    const blkShort = blocker.card.name.includes(',')
-      ? blocker.card.name.split(',')[0].trim().toLowerCase()
-      : '';
-    const blkShortEsc = blkShort.length >= 3 ? `|${escapeRegexLiteral(blkShort)}` : '';
-    if (
-      new RegExp(
-        `(?:^|\\n)(?:(?:${blkFullEsc}${blkShortEsc}|this creature)\\s+)?can't block(?:\\s+and\\s+can't\\s+be\\s+blocked)?\\.?$`,
-        'm'
-      ).test(blkOracle)
-    ) {
-      return 'Cannot block';
-    }
     if (/can block only creatures with flying/i.test(blkOracle) && !hasKeyword(atkKws, 'flying')) {
       return 'Can block only creatures with flying';
     }
@@ -256,66 +559,52 @@ export function getBlockIneligibilityReason(
     if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== attacker.controllerId) continue;
     if (perm.card.name.trim().toLowerCase() !== 'champion of lambholt') continue;
     if (layerMap?.[bfId]?.abilitiesRemoved) continue;
-    const champPt = getEffectivePowerToughness(state, bfId, layerMap);
-    const blkPt = getEffectivePowerToughness(state, blockerId, layerMap);
+    const champPt = ctx ? ctx.getPT(bfId) : getEffectivePowerToughness(state, bfId, layerMap);
+    const blkPt = ctx ? ctx.getPT(blockerId) : getEffectivePowerToughness(state, blockerId, layerMap);
     if (champPt && blkPt && blkPt.power < champPt.power) {
       return `Champion of Lambholt (power < ${champPt.power})`;
     }
   }
 
   // Unblockable checks: keyword (`Unblockable`), EOT tags, intrinsic oracle text, power-gated evasion, attached unblockable
-  if (hasInternalTag(attacker, 'unblockable_eot') || hasKeyword(atkKws, 'unblockable')) {
+  if ((attacker.notes && hasInternalTag(attacker, 'unblockable_eot')) || hasKeyword(atkKws, 'unblockable')) {
     return 'Unblockable';
   }
 
-  if (!atkChars?.abilitiesRemoved) {
-    const atkOracle = getActiveOracleText(attacker).toLowerCase();
-    const atkFullEsc = escapeRegexLiteral(attacker.card.name.toLowerCase());
-    const atkShort = attacker.card.name.includes(',')
-      ? attacker.card.name.split(',')[0].trim().toLowerCase()
-      : '';
-    const atkShortEsc = atkShort.length >= 3 ? `|${escapeRegexLiteral(atkShort)}` : '';
-    if (
-      new RegExp(
-        `(?:^|\\n)(?:(?:${atkFullEsc}${atkShortEsc}|this creature)(?:\\s+can't block and)?\\s+)?can't be blocked\\.?$`,
-        'm'
-      ).test(atkOracle)
-    ) {
+  const atkEvasion = !atkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(attacker) : null;
+  if (atkEvasion) {
+    if (atkEvasion.unblockableByOracle) {
       return 'Unblockable';
     }
-
-    const powerLteMatch = atkOracle.match(/can't be blocked by creatures with power (\d+) or less/);
-    if (powerLteMatch) {
-      const maxPower = parseInt(powerLteMatch[1], 10);
-      const blkPt = getEffectivePowerToughness(state, blockerId, layerMap);
-      if (blkPt && blkPt.power <= maxPower) {
-        return `Unblockable (power ≤ ${maxPower})`;
+    if (atkEvasion.powerLteMax !== null) {
+      const blkPt = ctx ? ctx.getPT(blockerId) : getEffectivePowerToughness(state, blockerId, layerMap);
+      if (blkPt && blkPt.power <= atkEvasion.powerLteMax) {
+        return `Unblockable (power ≤ ${atkEvasion.powerLteMax})`;
       }
     }
-
-    const powerGteMatch = atkOracle.match(/can't be blocked by creatures with power (\d+) or greater/);
-    if (powerGteMatch) {
-      const minPower = parseInt(powerGteMatch[1], 10);
-      const blkPt = getEffectivePowerToughness(state, blockerId, layerMap);
-      if (blkPt && blkPt.power >= minPower) {
-        return `Unblockable (power ≥ ${minPower})`;
+    if (atkEvasion.powerGteMin !== null) {
+      const blkPt = ctx ? ctx.getPT(blockerId) : getEffectivePowerToughness(state, blockerId, layerMap);
+      if (blkPt && blkPt.power >= atkEvasion.powerGteMin) {
+        return `Unblockable (power ≥ ${atkEvasion.powerGteMin})`;
       }
     }
   }
 
-  for (const bfId of state.zones.battlefield) {
-    const att = state.cards[bfId];
-    if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
-      if (layerMap?.[bfId]?.abilitiesRemoved) {
-        continue;
-      }
-      const attName = att.card.name.toLowerCase();
-      const attOracle = getActiveOracleText(att).toLowerCase();
-      if (
-        attName === 'whispersilk cloak' ||
-        /(?:equipped|enchanted) creature can't be blocked\b/.test(attOracle)
-      ) {
+  const atkAttachments = ctx ? ctx.getAttachments(attackerId) : null;
+  if (atkAttachments) {
+    for (let i = 0; i < atkAttachments.length; i++) {
+      if (getCombatCardEvasionMeta(atkAttachments[i]).isAttachedUnblockable) {
         return 'Unblockable';
+      }
+    }
+  } else {
+    for (const bfId of state.zones.battlefield) {
+      const att = state.cards[bfId];
+      if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
+        if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+        if (getCombatCardEvasionMeta(att).isAttachedUnblockable) {
+          return 'Unblockable';
+        }
       }
     }
   }
@@ -344,8 +633,8 @@ export function getBlockIneligibilityReason(
 
   // Skulk (CR 702.118): can't be blocked by creatures with greater power
   if (hasKeyword(atkKws, 'skulk')) {
-    const atkPt = getEffectivePowerToughness(state, attackerId, layerMap);
-    const blkPt = getEffectivePowerToughness(state, blockerId, layerMap);
+    const atkPt = ctx ? ctx.getPT(attackerId) : getEffectivePowerToughness(state, attackerId, layerMap);
+    const blkPt = ctx ? ctx.getPT(blockerId) : getEffectivePowerToughness(state, blockerId, layerMap);
     if (atkPt && blkPt && blkPt.power > atkPt.power) {
       return 'Skulk';
     }
@@ -368,85 +657,52 @@ export function getBlockIneligibilityReason(
   // Landwalk (CR 702.14)
   for (const lw of LANDWALK_SUBTYPES) {
     if (!hasKeyword(atkKws, lw.keyword)) continue;
-    const defenderControlsMatchingLand = state.zones.battlefield.some((bfId) => {
-      const perm = state.cards[bfId];
-      if (!perm || isPhasedOut(perm) || perm.controllerId !== blocker.controllerId) return false;
-      if (layerMap) {
-        const chars = layerMap[bfId];
-        if (!chars || !chars.isLand) return false;
-        return chars.subtypes.some((s) => s.toLowerCase() === lw.subtype);
-      }
-      return isLand(perm.card) && perm.card.typeLine.toLowerCase().includes(lw.subtype);
-    });
+    const defenderControlsMatchingLand = ctx
+      ? ctx.defenderHasLandSubtype(blocker.controllerId, lw.subtype)
+      : state.zones.battlefield.some((bfId) => {
+          const perm = state.cards[bfId];
+          if (!perm || isPhasedOut(perm) || perm.controllerId !== blocker.controllerId) return false;
+          if (layerMap) {
+            const chars = layerMap[bfId];
+            if (!chars || !chars.isLand) return false;
+            return chars.subtypes.some((s) => s.toLowerCase() === lw.subtype);
+          }
+          return isLand(perm.card) && perm.card.typeLine.toLowerCase().includes(lw.subtype);
+        });
     if (defenderControlsMatchingLand) {
       return lw.label;
     }
   }
 
   // Protection (CR 702.16e — DEBT: cannot be blocked by creatures matching the protected quality)
-  // Note: Scryfall stores generic "Protection" in `card.keywords` while the actual quality lives in
-  // oracle text (e.g. "Protection from red and from black", "Protection from everything") or on
-  // attached Equipment/Auras (e.g. Sword of Feast and Famine).
-  const COLOR_WORD_TO_CODE: Record<string, ManaColor> = {
-    white: 'W',
-    blue: 'U',
-    black: 'B',
-    red: 'R',
-    green: 'G',
-  };
-  const checkProtectionText = (text: string): string | null => {
-    if (/\bprotection from (?:everything|creatures)\b/.test(text)) {
-      return 'Protection';
-    }
-    if (/\bprotection from all colors\b/.test(text) && blkColors.length > 0) {
-      return 'Protection from all colors';
-    }
-    if (/\bprotection from multicolored\b/.test(text) && blkColors.length >= 2) {
-      return 'Protection from multicolored';
-    }
-    if (/\bprotection from monocolored\b/.test(text) && blkColors.length === 1) {
-      return 'Protection from monocolored';
-    }
-    if (/\bprotection from artifacts\b/.test(text) && blkIsArtifact) {
-      return 'Protection from artifacts';
-    }
-    const colorProtRegex =
-      /\bprotection from (white|blue|black|red|green)(?:\s+and\s+(?:from\s+)?(white|blue|black|red|green))?/g;
-    let m: RegExpExecArray | null;
-    while ((m = colorProtRegex.exec(text)) !== null) {
-      const c1 = COLOR_WORD_TO_CODE[m[1]];
-      if (c1 && blkColors.includes(c1)) {
-        return `Protection from ${m[1]}`;
-      }
-      if (m[2]) {
-        const c2 = COLOR_WORD_TO_CODE[m[2]];
-        if (c2 && blkColors.includes(c2)) {
-          return `Protection from ${m[2]}`;
-        }
-      }
-    }
-    return null;
-  };
-
   for (const prot of PROTECTION_COLOR_MAP) {
     if (hasKeyword(atkKws, prot.keyword) && blkColors.includes(prot.color)) {
       return prot.label;
     }
   }
-  if (!atkChars?.abilitiesRemoved) {
-    const oracleProt = checkProtectionText(getActiveOracleText(attacker).toLowerCase());
+  if (atkEvasion?.oracleProtection) {
+    const oracleProt = evalProtectionMeta(atkEvasion.oracleProtection, blkColors, blkIsArtifact);
     if (oracleProt) return oracleProt;
   }
-  for (const bfId of state.zones.battlefield) {
-    const att = state.cards[bfId];
-    if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
-      if (layerMap?.[bfId]?.abilitiesRemoved) {
-        continue;
-      }
-      const attOracle = getActiveOracleText(att).toLowerCase();
-      const grantedMatch = attOracle.match(/(?:equipped|enchanted) creature[^.\n]*\b(protection from [^.\n]+)/);
-      if (grantedMatch) {
-        const attProt = checkProtectionText(grantedMatch[1]);
+  if (atkAttachments) {
+    for (let i = 0; i < atkAttachments.length; i++) {
+      const attProt = evalProtectionMeta(
+        getCombatCardEvasionMeta(atkAttachments[i]).attachedProtection,
+        blkColors,
+        blkIsArtifact
+      );
+      if (attProt) return attProt;
+    }
+  } else {
+    for (const bfId of state.zones.battlefield) {
+      const att = state.cards[bfId];
+      if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
+        if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+        const attProt = evalProtectionMeta(
+          getCombatCardEvasionMeta(att).attachedProtection,
+          blkColors,
+          blkIsArtifact
+        );
         if (attProt) return attProt;
       }
     }
@@ -460,9 +716,10 @@ export function canCreatureBlockAttacker(
   state: GameState,
   blockerId: string,
   attackerId: string,
-  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
+  ctx?: CombatBlockContext
 ): boolean {
-  return getBlockIneligibilityReason(state, blockerId, attackerId, precomputedLayerMap) === null;
+  return getBlockIneligibilityReason(state, blockerId, attackerId, precomputedLayerMap, ctx) === null;
 }
 
 /** Validate and execute `DECLARE_ATTACKERS` on mutable draft `state` (CR 508.1). */
@@ -491,7 +748,10 @@ export function executeDeclareAttackers(
     return { ok: false, error: 'Attackers have already been declared this combat.' };
   }
 
-  const eligibleSet = new Set(getEligibleAttackers(state, playerId));
+  const atkLayerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
+  const eligibleSet = new Set(getEligibleAttackers(state, playerId, atkLayerMap));
   const seenAttackers = new Set<string>();
   const combatAttackers: CombatAttacker[] = [];
 
@@ -554,7 +814,7 @@ export function executeDeclareAttackers(
   for (const atk of combatAttackers) {
     const inst = state.cards[atk.attackerId];
     if (!inst) continue;
-    const kws = getEffectiveKeywords(state, atk.attackerId);
+    const kws = getEffectiveKeywords(state, atk.attackerId, atkLayerMap);
     if (!hasKeyword(kws, 'vigilance')) {
       inst.tapped = true;
     }
@@ -621,10 +881,7 @@ export function executeDeclareBlockers(
 
   const seenBlockers = new Set<string>();
   const blockersPerAttacker = new Map<string, string[]>();
-  const blkLayerMap =
-    declarations.length > 0 && hasActiveLayerEffects(state)
-      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-      : null;
+  const blockCtx = declarations.length > 0 ? createCombatBlockContext(state) : null;
 
   for (const decl of declarations) {
     if (seenBlockers.has(decl.blockerId)) {
@@ -644,7 +901,8 @@ export function executeDeclareBlockers(
       state,
       decl.blockerId,
       decl.blockingAttackerId,
-      blkLayerMap
+      blockCtx?.layerMap,
+      blockCtx ?? undefined
     );
     if (blockReason !== null) {
       const bName = blocker.card.name;
@@ -660,7 +918,7 @@ export function executeDeclareBlockers(
 
   // Enforce Menace: an attacker with Menace must be blocked by 0 or >= 2 creatures!
   for (const [attackerId, blkIds] of blockersPerAttacker) {
-    const atkKws = getEffectiveKeywords(state, attackerId, blkLayerMap);
+    const atkKws = blockCtx ? blockCtx.getKeywords(attackerId) : getEffectiveKeywords(state, attackerId);
     if (hasKeyword(atkKws, 'menace') && blkIds.length === 1) {
       const aName = state.cards[attackerId]?.card.name ?? attackerId;
       return {
@@ -710,15 +968,21 @@ export function executeDeclareBlockers(
 }
 
 /** Check if any creature currently in combat has First Strike or Double Strike. */
-export function hasFirstStrikeDamageStep(state: GameState): boolean {
+export function hasFirstStrikeDamageStep(
+  state: GameState,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
   if (!state.combat.active || state.combat.attackers.length === 0) return false;
-  const fsLayerMap = hasActiveLayerEffects(state)
-    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-    : null;
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
   for (const atk of state.combat.attackers) {
     const atkCard = state.cards[atk.attackerId];
     if (atkCard && atkCard.zone === 'battlefield') {
-      const kws = getEffectiveKeywords(state, atk.attackerId, fsLayerMap);
+      const kws = getEffectiveKeywords(state, atk.attackerId, layerMap);
       if (hasKeyword(kws, 'first strike') || hasKeyword(kws, 'double strike')) {
         return true;
       }
@@ -726,7 +990,7 @@ export function hasFirstStrikeDamageStep(state: GameState): boolean {
     for (const blkId of atk.blockerIds) {
       const blkCard = state.cards[blkId];
       if (blkCard && blkCard.zone === 'battlefield') {
-        const kws = getEffectiveKeywords(state, blkId, fsLayerMap);
+        const kws = getEffectiveKeywords(state, blkId, layerMap);
         if (hasKeyword(kws, 'first strike') || hasKeyword(kws, 'double strike')) {
           return true;
         }
@@ -734,6 +998,361 @@ export function hasFirstStrikeDamageStep(state: GameState): boolean {
     }
   }
   return false;
+}
+
+/** Compute whether an attacker deals combat damage in the given step (CR 510.4). */
+function attackerDealsDamageInStep(
+  state: GameState,
+  attackerId: string,
+  isFirstStrikeStep: boolean
+): boolean {
+  const atkCard = state.cards[attackerId];
+  if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) return false;
+  const atkKws = getEffectiveKeywords(state, attackerId);
+  const atkHasFS = hasKeyword(atkKws, 'first strike');
+  const atkHasDS = hasKeyword(atkKws, 'double strike');
+  const atkDealtFS = hasInternalTag(atkCard, 'dealt_first_strike_damage');
+  return isFirstStrikeStep
+    ? atkHasFS || atkHasDS
+    : state.combat.damageAssigned
+      ? !atkDealtFS || atkHasDS
+      : !atkHasFS || atkHasDS;
+}
+
+/** Compute minimum lethal damage needed for `blockerId` given attacker's Deathtouch & pre-existing marked damage (CR 510.1c / 702.2c). */
+function computeBlockerLethalNeeded(
+  state: GameState,
+  blockerId: string,
+  attackerHasDeathtouch: boolean
+): number {
+  const blkPt = getEffectivePowerToughness(state, blockerId);
+  if (!blkPt || blkPt.remainingToughness <= 0) return 0;
+  return attackerHasDeathtouch ? 1 : blkPt.remainingToughness;
+}
+
+/**
+ * Pure engine helper computing a legal MTG CR 510.1c / 702.2 / 702.19 default combat damage
+ * assignment for `attackerId` (optionally using a custom `blockerOrder` permutation).
+ */
+export function computeDefaultDamageAssignment(
+  state: GameState,
+  attackerId: string,
+  customBlockerOrder?: string[]
+): CombatDamageAssignment | null {
+  const atk = state.combat.attackers.find((a) => a.attackerId === attackerId);
+  if (!atk) return null;
+  const atkCard = state.cards[attackerId];
+  if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) return null;
+
+  const atkPt = getEffectivePowerToughness(state, attackerId);
+  const atkKws = getEffectiveKeywords(state, attackerId);
+  const atkHasTrample = hasKeyword(atkKws, 'trample');
+  const atkHasDeathtouch = hasKeyword(atkKws, 'deathtouch');
+
+  const activeBlockerIds = atk.blockerIds.filter((id) => {
+    const b = state.cards[id];
+    return Boolean(b && b.zone === 'battlefield' && !isPhasedOut(b));
+  });
+
+  // Use customBlockerOrder only if it is an exact permutation of activeBlockerIds
+  let blockerOrder = [...activeBlockerIds];
+  if (customBlockerOrder && customBlockerOrder.length === activeBlockerIds.length) {
+    const activeSet = new Set(activeBlockerIds);
+    const seen = new Set<string>();
+    const validCustom = customBlockerOrder.every((id) => {
+      if (!activeSet.has(id) || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    if (validCustom) {
+      blockerOrder = [...customBlockerOrder];
+    }
+  }
+
+  let remainingPower = Math.max(0, atkPt?.power ?? 0);
+  const blockerDamage: Record<string, number> = {};
+  for (const bid of blockerOrder) {
+    blockerDamage[bid] = 0;
+  }
+
+  for (let i = 0; i < blockerOrder.length; i++) {
+    const bid = blockerOrder[i];
+    if (remainingPower <= 0) {
+      blockerDamage[bid] = 0;
+      continue;
+    }
+    const neededLethal = computeBlockerLethalNeeded(state, bid, atkHasDeathtouch);
+    const isLastBlocker = i === blockerOrder.length - 1;
+    const assigned =
+      isLastBlocker && !atkHasTrample
+        ? remainingPower
+        : Math.min(remainingPower, neededLethal);
+    blockerDamage[bid] = assigned;
+    remainingPower -= assigned;
+  }
+
+  const trampleOverflow = atkHasTrample ? remainingPower : 0;
+  return {
+    attackerId,
+    blockerOrder,
+    blockerDamage,
+    ...(atkHasTrample ? { trampleOverflow } : {}),
+  };
+}
+
+/**
+ * Inspect active combat attackers when entering `first_strike_damage` or `combat_damage`.
+ * Returns a `PendingDamageAssignment` ONLY if the active attacking player has opted in via
+ * `manualCombatDamageAssignment === true` (human, non-eliminated) AND at least one attacker
+ * dealing combat damage in this step is blocked by 2+ active creatures.
+ */
+export function buildPendingDamageAssignment(
+  state: GameState,
+  isFirstStrikeStep: boolean
+): PendingDamageAssignment | null {
+  if (!state.combat.active || state.combat.attackers.length === 0) return null;
+  const activePlayer = state.players[state.activePlayerIndex];
+  if (
+    !activePlayer ||
+    activePlayer.eliminated ||
+    activePlayer.isBot ||
+    !activePlayer.manualCombatDamageAssignment
+  ) {
+    return null;
+  }
+
+  const pendingAttackers: PendingAttackerDamageInfo[] = [];
+
+  for (const atk of state.combat.attackers) {
+    const atkCard = state.cards[atk.attackerId];
+    if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) continue;
+    if (atkCard.controllerId !== activePlayer.id) continue;
+    if (!attackerDealsDamageInStep(state, atk.attackerId, isFirstStrikeStep)) continue;
+
+    const atkPt = getEffectivePowerToughness(state, atk.attackerId);
+    if (!atkPt || atkPt.power <= 0) continue;
+
+    const activeBlockerIds = atk.blockerIds.filter((id) => {
+      const b = state.cards[id];
+      return Boolean(b && b.zone === 'battlefield' && !isPhasedOut(b));
+    });
+    if (activeBlockerIds.length < 2) continue;
+
+    const atkKws = getEffectiveKeywords(state, atk.attackerId);
+    const hasTrample = hasKeyword(atkKws, 'trample');
+    const hasDeathtouch = hasKeyword(atkKws, 'deathtouch');
+    const hasFirstStrike = hasKeyword(atkKws, 'first strike');
+    const hasDoubleStrike = hasKeyword(atkKws, 'double strike');
+    const hasLifelink = hasKeyword(atkKws, 'lifelink');
+
+    const blockers: CombatDamageBlockerInfo[] = activeBlockerIds.map((bid) => {
+      const bCard = state.cards[bid];
+      const bPt = getEffectivePowerToughness(state, bid);
+      const bKws = getEffectiveKeywords(state, bid);
+      return {
+        blockerId: bid,
+        cardName: bCard?.card.name ?? bid,
+        power: bPt?.power ?? 0,
+        toughness: bPt?.toughness ?? 0,
+        damageMarked: bCard?.damageMarked ?? 0,
+        remainingToughness: bPt?.remainingToughness ?? 0,
+        lethalNeeded: computeBlockerLethalNeeded(state, bid, hasDeathtouch),
+        keywords: bKws,
+      };
+    });
+
+    const defaultAssignment = computeDefaultDamageAssignment(state, atk.attackerId);
+    if (!defaultAssignment) continue;
+
+    const defendingPlayer = state.players.find((p) => p.id === atk.defendingPlayerId);
+    const defendingPw =
+      atk.defendingPlaneswalkerId &&
+      state.cards[atk.defendingPlaneswalkerId]?.zone === 'battlefield' &&
+      !isPhasedOut(state.cards[atk.defendingPlaneswalkerId])
+        ? state.cards[atk.defendingPlaneswalkerId]
+        : undefined;
+
+    pendingAttackers.push({
+      attackerId: atk.attackerId,
+      cardName: atkCard.card.name,
+      power: atkPt.power,
+      toughness: atkPt.toughness,
+      hasTrample,
+      hasDeathtouch,
+      hasFirstStrike,
+      hasDoubleStrike,
+      hasLifelink,
+      defendingPlayerId: atk.defendingPlayerId,
+      defendingPlayerName: defendingPlayer?.name ?? atk.defendingPlayerId,
+      defendingPlaneswalkerId: defendingPw?.instanceId,
+      defendingPlaneswalkerName: defendingPw?.card.name,
+      blockers,
+      defaultAssignment,
+    });
+  }
+
+  if (pendingAttackers.length === 0) return null;
+
+  return {
+    id: `dmg_assign_${state.actionSequence}_${state.turnNumber}_${isFirstStrikeStep ? 'fs' : 'reg'}`,
+    playerId: activePlayer.id,
+    isFirstStrikeStep,
+    attackers: pendingAttackers,
+  };
+}
+
+/**
+ * Strictly validate an `ASSIGN_COMBAT_DAMAGE` payload against MTG CR 510.1c / 702.2 / 702.19:
+ * - Covers every multi-blocked attacker in `pending.attackers` with no duplicates or extras
+ * - Each `blockerOrder` is an exact permutation of that attacker's active blockers
+ * - Total damage assigned (blockers + trampleOverflow) equals attacker's combat power
+ * - Every blocker earlier in `blockerOrder` receives at least `lethalNeeded` damage before
+ *   any damage is assigned to subsequent blockers or trample overflow
+ * - `trampleOverflow > 0` is only legal if the attacker has Trample
+ */
+export function validateCombatDamageAssignment(
+  _state: GameState,
+  pending: PendingDamageAssignment,
+  assignments: CombatDamageAssignment[]
+): { ok: boolean; error?: string; perAttackerErrors: Record<string, string> } {
+  const perAttackerErrors: Record<string, string> = {};
+  if (!Array.isArray(assignments)) {
+    return { ok: false, error: 'Combat damage assignments must be an array.', perAttackerErrors };
+  }
+
+  const expectedByAttacker = new Map<string, PendingAttackerDamageInfo>();
+  for (const atkInfo of pending.attackers) {
+    expectedByAttacker.set(atkInfo.attackerId, atkInfo);
+  }
+
+  const seenAttackers = new Set<string>();
+  for (const asgn of assignments) {
+    if (!asgn || typeof asgn.attackerId !== 'string') {
+      return { ok: false, error: 'Malformed combat damage assignment entry.', perAttackerErrors };
+    }
+    if (seenAttackers.has(asgn.attackerId)) {
+      return {
+        ok: false,
+        error: `Duplicate combat damage assignment for attacker ${asgn.attackerId}.`,
+        perAttackerErrors,
+      };
+    }
+    const atkInfo = expectedByAttacker.get(asgn.attackerId);
+    if (!atkInfo) {
+      return {
+        ok: false,
+        error: `Unexpected attacker in combat damage assignment: ${asgn.attackerId}.`,
+        perAttackerErrors,
+      };
+    }
+    seenAttackers.add(asgn.attackerId);
+
+    const blockerMap = new Map<string, CombatDamageBlockerInfo>();
+    for (const b of atkInfo.blockers) {
+      blockerMap.set(b.blockerId, b);
+    }
+
+    if (!Array.isArray(asgn.blockerOrder) || asgn.blockerOrder.length !== atkInfo.blockers.length) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} must order all ${atkInfo.blockers.length} blockers.`;
+      continue;
+    }
+
+    const seenBlockers = new Set<string>();
+    let orderValid = true;
+    for (const bid of asgn.blockerOrder) {
+      if (!blockerMap.has(bid) || seenBlockers.has(bid)) {
+        orderValid = false;
+        break;
+      }
+      seenBlockers.add(bid);
+    }
+    if (!orderValid) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} has an invalid or duplicate blocker order.`;
+      continue;
+    }
+
+    if (
+      !asgn.blockerDamage ||
+      typeof asgn.blockerDamage !== 'object' ||
+      Array.isArray(asgn.blockerDamage)
+    ) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} must provide a valid blockerDamage map.`;
+      continue;
+    }
+
+    const damageRecord = asgn.blockerDamage;
+    let damageValuesValid = true;
+    for (const [k, v] of Object.entries(damageRecord)) {
+      if (!blockerMap.has(k)) {
+        damageValuesValid = false;
+        break;
+      }
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+        damageValuesValid = false;
+        break;
+      }
+    }
+    if (!damageValuesValid) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} has invalid blocker damage amounts (must be non-negative integers).`;
+      continue;
+    }
+
+    const overflow = asgn.trampleOverflow ?? 0;
+    if (typeof overflow !== 'number' || !Number.isInteger(overflow) || overflow < 0) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} has an invalid trample overflow amount.`;
+      continue;
+    }
+    if (overflow > 0 && !atkInfo.hasTrample) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} does not have Trample and cannot assign overflow damage.`;
+      continue;
+    }
+
+    const expectedPower = Math.max(0, atkInfo.power);
+    let totalAssigned = overflow;
+    for (const bid of asgn.blockerOrder) {
+      totalAssigned += damageRecord[bid] ?? 0;
+    }
+    if (totalAssigned !== expectedPower) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `${atkInfo.cardName} must assign exactly ${expectedPower} combat damage (currently ${totalAssigned}).`;
+      continue;
+    }
+
+    // CR 510.1c / 702.2 / 702.19: Each blocker in order must receive at least lethal damage
+    // before any damage can be assigned to a subsequent blocker or trample overflow.
+    for (let i = 0; i < asgn.blockerOrder.length; i++) {
+      const bid = asgn.blockerOrder[i];
+      const bInfo = blockerMap.get(bid)!;
+      const dmg = damageRecord[bid] ?? 0;
+      let laterDamage = overflow;
+      for (let j = i + 1; j < asgn.blockerOrder.length; j++) {
+        laterDamage += damageRecord[asgn.blockerOrder[j]] ?? 0;
+      }
+      if (laterDamage > 0 && dmg < bInfo.lethalNeeded) {
+        perAttackerErrors[atkInfo.attackerId] =
+          `${atkInfo.cardName} must assign at least ${bInfo.lethalNeeded} lethal damage to ${bInfo.cardName} before assigning damage to later blockers${atkInfo.hasTrample ? ' or trample overflow' : ''}.`;
+        break;
+      }
+    }
+  }
+
+  for (const atkInfo of pending.attackers) {
+    if (!seenAttackers.has(atkInfo.attackerId)) {
+      perAttackerErrors[atkInfo.attackerId] =
+        `Missing combat damage assignment for ${atkInfo.cardName}.`;
+    }
+  }
+
+  const firstError = Object.values(perAttackerErrors)[0];
+  return firstError
+    ? { ok: false, error: firstError, perAttackerErrors }
+    : { ok: true, perAttackerErrors };
 }
 
 /**
@@ -747,7 +1366,8 @@ export function hasFirstStrikeDamageStep(state: GameState): boolean {
 export function resolveCombatDamage(
   state: GameState,
   isFirstStrikeStep: boolean,
-  events: string[]
+  events: string[],
+  customAssignments?: Map<string, CombatDamageAssignment>
 ): void {
   if (!state.combat.active || state.combat.attackers.length === 0) return;
 
@@ -783,6 +1403,8 @@ export function resolveCombatDamage(
     sourceId: string
   ): number => {
     if (amount <= 0) return 0;
+    const tgt = state.cards[id];
+    if (!tgt || tgt.zone !== 'battlefield' || isPhasedOut(tgt)) return 0;
     const rep = applyDamageReplacements(state, sourceId, { kind: 'creature', id }, amount, true);
     if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
       recordVigorCounters(rep.vigorTargetId, rep.vigorCounterCount);
@@ -827,12 +1449,16 @@ export function resolveCombatDamage(
     lifeGainedByPlayer.set(controllerId, (lifeGainedByPlayer.get(controllerId) ?? 0) + amount);
   };
 
+  const combatLayerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
+
   for (const atk of state.combat.attackers) {
     const atkCard = state.cards[atk.attackerId];
     if (!atkCard || atkCard.zone !== 'battlefield' || isPhasedOut(atkCard)) continue;
 
-    const atkPt = getEffectivePowerToughness(state, atk.attackerId);
-    const atkKws = getEffectiveKeywords(state, atk.attackerId);
+    const atkPt = getEffectivePowerToughness(state, atk.attackerId, combatLayerMap);
+    const atkKws = getEffectiveKeywords(state, atk.attackerId, combatLayerMap);
     const atkHasFS = hasKeyword(atkKws, 'first strike');
     const atkHasDS = hasKeyword(atkKws, 'double strike');
     const atkDealtFS = hasInternalTag(atkCard, 'dealt_first_strike_damage');
@@ -916,34 +1542,52 @@ export function resolveCombatDamage(
           totalDealtByAtk += dealToDefender(remainingPower);
         }
       } else {
-        for (let i = 0; i < activeBlockerIds.length && remainingPower > 0; i++) {
-          const blkId = activeBlockerIds[i];
-          const blkCard = state.cards[blkId];
-          const blkPt = getEffectivePowerToughness(state, blkId);
-          if (!blkPt || !blkCard) continue;
-
-          const neededLethal =
-            blkPt.remainingToughness <= 0
-              ? 0
-              : atkHasDeathtouch
-              ? 1
-              : blkPt.remainingToughness;
-          const isLastBlocker = i === activeBlockerIds.length - 1;
-
-          const assigned =
-            isLastBlocker && !atkHasTrample
-              ? remainingPower
-              : Math.min(remainingPower, neededLethal);
-
-          if (assigned > 0) {
-            const actualDealt = addCreatureDamage(blkId, assigned, atkHasDeathtouch, atk.attackerId);
-            remainingPower -= assigned;
-            totalDealtByAtk += actualDealt;
+        const customAsgn = customAssignments?.get(atk.attackerId);
+        if (customAsgn) {
+          atk.blockerIds = [...customAsgn.blockerOrder];
+          for (const blkId of customAsgn.blockerOrder) {
+            const assigned = Math.max(0, Math.trunc(customAsgn.blockerDamage[blkId] ?? 0));
+            if (assigned > 0) {
+              const actualDealt = addCreatureDamage(blkId, assigned, atkHasDeathtouch, atk.attackerId);
+              remainingPower -= assigned;
+              totalDealtByAtk += actualDealt;
+            }
           }
-        }
+          const overflow = Math.max(0, Math.trunc(customAsgn.trampleOverflow ?? 0));
+          if (overflow > 0 && atkHasTrample) {
+            totalDealtByAtk += dealToDefender(overflow);
+            remainingPower -= overflow;
+          }
+        } else {
+          for (let i = 0; i < activeBlockerIds.length && remainingPower > 0; i++) {
+            const blkId = activeBlockerIds[i];
+            const blkCard = state.cards[blkId];
+            const blkPt = getEffectivePowerToughness(state, blkId, combatLayerMap);
+            if (!blkPt || !blkCard) continue;
 
-        if (remainingPower > 0 && atkHasTrample) {
-          totalDealtByAtk += dealToDefender(remainingPower);
+            const neededLethal =
+              blkPt.remainingToughness <= 0
+                ? 0
+                : atkHasDeathtouch
+                ? 1
+                : blkPt.remainingToughness;
+            const isLastBlocker = i === activeBlockerIds.length - 1;
+
+            const assigned =
+              isLastBlocker && !atkHasTrample
+                ? remainingPower
+                : Math.min(remainingPower, neededLethal);
+
+            if (assigned > 0) {
+              const actualDealt = addCreatureDamage(blkId, assigned, atkHasDeathtouch, atk.attackerId);
+              remainingPower -= assigned;
+              totalDealtByAtk += actualDealt;
+            }
+          }
+
+          if (remainingPower > 0 && atkHasTrample) {
+            totalDealtByAtk += dealToDefender(remainingPower);
+          }
         }
       }
 
@@ -957,8 +1601,8 @@ export function resolveCombatDamage(
       const blkCard = state.cards[blkId];
       if (!blkCard || blkCard.zone !== 'battlefield') continue;
 
-      const blkPt = getEffectivePowerToughness(state, blkId);
-      const blkKws = getEffectiveKeywords(state, blkId);
+      const blkPt = getEffectivePowerToughness(state, blkId, combatLayerMap);
+      const blkKws = getEffectiveKeywords(state, blkId, combatLayerMap);
       const blkHasFS = hasKeyword(blkKws, 'first strike');
       const blkHasDS = hasKeyword(blkKws, 'double strike');
       const blkDealtFS = hasInternalTag(blkCard, 'dealt_first_strike_damage');
@@ -1073,6 +1717,7 @@ export function resolveCombatDamage(
     const lifeRep = applyLifeChangeReplacements(state, player.id, -pd.amount);
     if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
       player.life += lifeRep.finalDelta;
+      recordTurnLifeChange(state, player.id, lifeRep.finalDelta);
     }
 
     if (pd.isCommander) {
@@ -1105,6 +1750,7 @@ export function resolveCombatDamage(
     const lifeRep = applyLifeChangeReplacements(state, controllerId, gain);
     if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
       player.life += lifeRep.finalDelta;
+      recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
       actuallyGainedLifePlayers.push(controllerId);
       const msg = `${player.name} gains ${lifeRep.finalDelta} life from Lifelink (life: ${player.life}).`;
       events.push(msg);

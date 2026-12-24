@@ -2021,15 +2021,18 @@ export function parseV4StaticLine(
   const cleaned = normalizeMinus(stripReminderText(line)).trim();
   if (!cleaned) return null;
 
-  const selfPat = getCardNameRegexPattern(card);
+  const lower = cleaned.toLowerCase();
+  let cachedSelfPat: string | null = null;
+  const getSelfPat = () => (cachedSelfPat ??= getCardNameRegexPattern(card));
 
   // SAFE UNBLOCKABLE EXCEPTION BEFORE PROHIBITION CHECK:
   // Strictly allows ONLY "~ can't be blocked.", "This creature can't be blocked.",
   // "Equipped/Enchanted creature can't be blocked.", "~ can't be blocked by creatures with power N or less."
   // NEVER matches "Flying creatures can't block this creature." (Ground Guard)!
   if (
+    lower.includes("can't be blocked") &&
     new RegExp(
-      `^(?:${selfPat}|equipped\\s+creature|enchanted\\s+creature)\\s+can't\\s+be\\s+blocked(?:\\s+by\\s+creatures\\s+with\\s+power\\s+\\d+\\s+or\\s+(?:less|greater))?\\.?$`,
+      `^(?:${getSelfPat()}|equipped\\s+creature|enchanted\\s+creature)\\s+can't\\s+be\\s+blocked(?:\\s+by\\s+creatures\\s+with\\s+power\\s+\\d+\\s+or\\s+(?:less|greater))?\\.?$`,
       'i'
     ).test(cleaned)
   ) {
@@ -2073,7 +2076,10 @@ export function parseV4StaticLine(
   }
 
   // 1. "<Card> can be your commander."
-  if (new RegExp(`^${selfPat}\\s+can\\s+be\\s+your\\s+commander\\.?$`, 'i').test(cleaned)) {
+  if (
+    lower.includes('commander') &&
+    new RegExp(`^${getSelfPat()}\\s+can\\s+be\\s+your\\s+commander\\.?$`, 'i').test(cleaned)
+  ) {
     return {
       id: `v4_static_${++effectIdxRef.n}`,
       timing: 'static',
@@ -2147,7 +2153,10 @@ export function parseV4StaticLine(
       tier: 'compiled',
     };
   }
-  if (new RegExp(`^${selfPat}\\s+attacks\\s+each\\s+combat\\s+if\\s+able\\.?$`, 'i').test(cleaned)) {
+  if (
+    lower.includes('attacks each combat') &&
+    new RegExp(`^${getSelfPat()}\\s+attacks\\s+each\\s+combat\\s+if\\s+able\\.?$`, 'i').test(cleaned)
+  ) {
     return {
       id: `v4_static_${++effectIdxRef.n}`,
       timing: 'static',
@@ -2192,7 +2201,13 @@ export function parseV4StaticLine(
       tier: 'compiled',
     };
   }
-  if (new RegExp(`^as\\s+long\\s+as\\s+your\\s+devotion\\s+to\\s+[a-z\\s]+\\s+is\\s+less\\s+than\\s+(?:five|seven|\\d+),\\s*${selfPat}\\s+isn't\\s+a\\s+creature\\.?$`, 'i').test(cleaned)) {
+  if (
+    lower.includes('devotion') &&
+    new RegExp(
+      `^as\\s+long\\s+as\\s+your\\s+devotion\\s+to\\s+[a-z\\s]+\\s+is\\s+less\\s+than\\s+(?:five|seven|\\d+),\\s*${getSelfPat()}\\s+isn't\\s+a\\s+creature\\.?$`,
+      'i'
+    ).test(cleaned)
+  ) {
     return {
       id: `v4_static_${++effectIdxRef.n}`,
       timing: 'static',
@@ -2365,9 +2380,11 @@ export function parseV4StaticLine(
   }
 
   // 5. Scaling */* and "+N/+N for each ..." P/T
-  const starStarMatch = cleaned.match(
-    new RegExp(`^${selfPat}'s\\s+(power\\s+and\\s+toughness\\s+are\\s+each|power\\s+is|toughness\\s+is)\\s+equal\\s+to\\s+(.+?)\\.?$`, 'i')
-  );
+  const starStarMatch = lower.includes('equal to')
+    ? cleaned.match(
+        new RegExp(`^${getSelfPat()}'s\\s+(power\\s+and\\s+toughness\\s+are\\s+each|power\\s+is|toughness\\s+is)\\s+equal\\s+to\\s+(.+?)\\.?$`, 'i')
+      )
+    : null;
   if (starStarMatch) {
     const metric = normalizeV4Metric(starStarMatch[2], card);
     if (metric) {
@@ -2386,12 +2403,14 @@ export function parseV4StaticLine(
     }
   }
 
-  const forEachPtMatch = cleaned.match(
-    new RegExp(
-      `^(${selfPat}|equipped\\s+creature|enchanted\\s+creature|creatures\\s+you\\s+control)\\s+gets?\\s+([+-]\\d+\\/[+-]\\d+)\\s+for\\s+each\\s+(.+?)\\.?$`,
-      'i'
-    )
-  );
+  const forEachPtMatch = lower.includes('for each')
+    ? cleaned.match(
+        new RegExp(
+          `^(${getSelfPat()}|equipped\\s+creature|enchanted\\s+creature|creatures\\s+you\\s+control)\\s+gets?\\s+([+-]\\d+\\/[+-]\\d+)\\s+for\\s+each\\s+(.+?)\\.?$`,
+          'i'
+        )
+      )
+    : null;
   if (forEachPtMatch && !/\buntil\s+end\s+of\s+turn\b/i.test(cleaned)) {
     const rawSubj = forEachPtMatch[1].toLowerCase();
     const scope = rawSubj.startsWith('equipped')
@@ -2416,10 +2435,11 @@ export function parseV4StaticLine(
   // Reject any remaining conditional anthems ("as long as", "if", "during your turn") to protect Metalcraft/Your Turn Anthem guardrails!
   if (/\bas\s+long\s+as\b|\bif\b|\bunless\b|\bduring\s+your\s+turn\b/i.test(cleaned)) {
     // Allow ONLY conditional enters-tapped lands (non-shockland) and enters-with-counter lines below!
-    const condEtbLand = cleaned.match(
-      new RegExp(`^${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+.+\\.?$`, 'i')
-    );
-    if (condEtbLand) {
+    if (
+      lower.includes('tapped') &&
+      lower.includes('enters') &&
+      new RegExp(`^${getSelfPat()}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+.+\\.?$`, 'i').test(cleaned)
+    ) {
       return {
         id: `v4_static_${++effectIdxRef.n}`,
         timing: 'static',
@@ -2428,9 +2448,12 @@ export function parseV4StaticLine(
         tier: 'compiled',
       };
     }
-    const entersCounterCond = cleaned.match(
-      new RegExp(`^${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?\\s+with\\s+(a|an|\\w+|\\d+|x)\\s+([+-]\\d+\\/[+-]\\d+|[a-z]+)\\s+counters?\\s+on\\s+it(?:\\s+.+)?\\.?$`, 'i')
-    );
+    const entersCounterCond =
+      lower.includes('enters') && lower.includes('counter')
+        ? cleaned.match(
+            new RegExp(`^${getSelfPat()}\\s+enters(?:\\s+the\\s+battlefield)?\\s+with\\s+(a|an|\\w+|\\d+|x)\\s+([+-]\\d+\\/[+-]\\d+|[a-z]+)\\s+counters?\\s+on\\s+it(?:\\s+.+)?\\.?$`, 'i')
+          )
+        : null;
     if (entersCounterCond) {
       const n = parseFixedAmount(entersCounterCond[1]) ?? 1;
       return {
@@ -2583,8 +2606,10 @@ export function parseV4StaticLine(
 
   // Enters tapped + choose a color/creature type ("This land enters tapped. As it enters, choose a color.")
   if (
+    lower.includes('enters') &&
+    lower.includes('choose') &&
     new RegExp(
-      `^(?:${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.\\s*)?as\\s+(?:${selfPat}|it)\\s+enters(?:\\s+the\\s+battlefield)?,\\s*choose\\s+(?:a\\s+color|a\\s+creature\\s+type|a\\s+player|an\\s+opponent|a\\s+card\\s+name|a\\s+number|one\\s+of\\s+.+)\\.?$`,
+      `^(?:${getSelfPat()}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.\\s*)?as\\s+(?:${getSelfPat()}|it)\\s+enters(?:\\s+the\\s+battlefield)?,\\s*choose\\s+(?:a\\s+color|a\\s+creature\\s+type|a\\s+player|an\\s+opponent|a\\s+card\\s+name|a\\s+number|one\\s+of\\s+.+)\\.?$`,
       'i'
     ).test(cleaned)
   ) {
@@ -2598,12 +2623,15 @@ export function parseV4StaticLine(
   }
 
   // Enters with counters (with "for each ..." scaling)
-  const entersScaleCounters = cleaned.match(
-    new RegExp(
-      `^${selfPat}\\s+enters(?:\\s+the\\s+battlefield)?\\s+with\\s+(a|an|\\w+|\\d+)\\s+([+-]\\d+\\/[+-]\\d+|[a-z]+)\\s+counters?\\s+on\\s+it\\s+for\\s+each\\s+.+\\.?$`,
-      'i'
-    )
-  );
+  const entersScaleCounters =
+    lower.includes('enters') && lower.includes('counter') && lower.includes('for each')
+      ? cleaned.match(
+          new RegExp(
+            `^${getSelfPat()}\\s+enters(?:\\s+the\\s+battlefield)?\\s+with\\s+(a|an|\\w+|\\d+)\\s+([+-]\\d+\\/[+-]\\d+|[a-z]+)\\s+counters?\\s+on\\s+it\\s+for\\s+each\\s+.+\\.?$`,
+            'i'
+          )
+        )
+      : null;
   if (entersScaleCounters) {
     const n = parseFixedAmount(entersScaleCounters[1]) ?? 1;
     return {
@@ -2622,8 +2650,9 @@ export function parseV4StaticLine(
 
   // "This creature is the chosen type in addition to its other types." / "This creature is every creature type."
   if (
+    lower.includes('type') &&
     new RegExp(
-      `^${selfPat}\\s+is\\s+(?:the\\s+chosen\\s+type\\s+in\\s+addition\\s+to\\s+its\\s+other\\s+types|every\\s+creature\\s+type)\\.?$`,
+      `^${getSelfPat()}\\s+is\\s+(?:the\\s+chosen\\s+type\\s+in\\s+addition\\s+to\\s+its\\s+other\\s+types|every\\s+creature\\s+type)\\.?$`,
       'i'
     ).test(cleaned)
   ) {

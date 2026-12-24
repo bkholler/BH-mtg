@@ -1,6 +1,8 @@
 import type {
+  BotDifficulty,
   CardData,
   CardInstance,
+  CombatDamageAssignment,
   CompiledCardEffect,
   Deck,
   EngineStepResult,
@@ -43,6 +45,7 @@ import {
   registerLayerCharacteristicsResolver,
 } from './cardUtils';
 import {
+  buildPendingDamageAssignment,
   executeDeclareAttackers,
   executeDeclareBlockers,
   getEligibleAttackers,
@@ -50,6 +53,7 @@ import {
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
   resolveCombatDamage,
+  validateCombatDamageAssignment,
 } from './combat';
 import { compileCard, compileModalModeClauses } from './compiler';
 import {
@@ -107,6 +111,7 @@ import {
   getStartingLoyalty,
   parseLoyaltyAbilities,
 } from './planeswalkers';
+import { syncStaticRevealState } from './privacy';
 import {
   applyCounterReplacements,
   applyDamageReplacements,
@@ -115,8 +120,10 @@ import {
   isPhasedOut,
 } from './replacements';
 import {
+  collectPlayerManaSources,
   computeAutoTapPlan,
   createEmptyManaPool,
+  getActiveHighTideCount,
   getManaSourceInfo,
   parseManaCost,
   payManaCost,
@@ -130,12 +137,18 @@ import {
   appendLog,
   canTargetPermanent,
   checkWinCondition,
+  createEmptyTurnStats,
   eliminatePlayer,
+  flushTriggerQueueAPNAP,
   getInternalTagValue,
   isLegalAuraHost,
   moveCardToZone,
+  recordTurnLandPlayed,
+  recordTurnLifeChange,
+  recordTurnSpellCast,
   removeInternalTag,
   removePermanentFromCombat,
+  resetTurnStats,
   runStateBasedActions,
   setInternalTag,
   shufflePlayerLibrary,
@@ -200,61 +213,141 @@ const STEP_TO_PHASE: Record<Step, Phase> = {
   cleanup: 'ending',
 };
 
-function deepCloneState(state: GameState): GameState {
-  const clonedCards: GameState['cards'] = {};
-  for (const [id, c] of Object.entries(state.cards)) {
-    clonedCards[id] = {
-      ...c,
-      counters: { ...c.counters },
-      grantedKeywords: [...c.grantedKeywords],
-      tempGrantedKeywords: c.tempGrantedKeywords ? [...c.tempGrantedKeywords] : undefined,
-      removedKeywords: c.removedKeywords ? [...c.removedKeywords] : undefined,
-      visibleToPlayerIds: c.visibleToPlayerIds ? [...c.visibleToPlayerIds] : undefined,
-    };
-  }
-
-  const cloneZoneRecord = (rec: Record<string, string[]>): Record<string, string[]> => {
-    const out: Record<string, string[]> = {};
-    for (const [k, arr] of Object.entries(rec)) {
-      out[k] = [...arr];
-    }
-    return out;
+function cloneStackItem(item: StackItem): StackItem {
+  return {
+    ...item,
+    targets: item.targets.map((t) => ({ ...t })),
+    chosenModes: item.chosenModes ? item.chosenModes.slice() : undefined,
+    manaPaid: item.manaPaid ? { ...item.manaPaid } : undefined,
   };
+}
+
+function cloneFlatRecord<V>(rec: Record<string, V>): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const k in rec) {
+    out[k] = rec[k];
+  }
+  return out;
+}
+
+function cloneZoneRecord(rec: Record<string, string[]>): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const k in rec) {
+    out[k] = rec[k].slice();
+  }
+  return out;
+}
+
+function cloneCounters(rec: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const k in rec) {
+    out[k] = rec[k];
+  }
+  return out;
+}
+
+function cloneCardInstance(c: CardInstance): CardInstance {
+  // Explicit monomorphic copy (avoids megamorphic `{ ...c }` spread across 400+ cards per action!)
+  // Shares immutable `CardData` (`c.card`) while isolating EVERY mutable field & container!
+  return {
+    instanceId: c.instanceId,
+    card: c.card,
+    ownerId: c.ownerId,
+    controllerId: c.controllerId,
+    zone: c.zone,
+    tapped: c.tapped,
+    summoningSick: c.summoningSick,
+    damageMarked: c.damageMarked,
+    counters: cloneCounters(c.counters),
+    powerMod: c.powerMod,
+    toughnessMod: c.toughnessMod,
+    tempPowerMod: c.tempPowerMod,
+    tempToughnessMod: c.tempToughnessMod,
+    attachedTo: c.attachedTo,
+    isCommander: c.isCommander,
+    isToken: c.isToken,
+    customGroup: c.customGroup,
+    automationTier: c.automationTier,
+    grantedKeywords: c.grantedKeywords.length === 0 ? [] : c.grantedKeywords.slice(),
+    tempGrantedKeywords: c.tempGrantedKeywords
+      ? c.tempGrantedKeywords.length === 0
+        ? []
+        : c.tempGrantedKeywords.slice()
+      : undefined,
+    removedKeywords: c.removedKeywords
+      ? c.removedKeywords.length === 0
+        ? []
+        : c.removedKeywords.slice()
+      : undefined,
+    faceDown: c.faceDown,
+    activeFaceIndex: c.activeFaceIndex,
+    enteredBattlefieldTurn: c.enteredBattlefieldTurn,
+    cantUntapNextUntap: c.cantUntapNextUntap,
+    notes: c.notes,
+    note: c.note,
+    basePowerOverride: c.basePowerOverride,
+    baseToughnessOverride: c.baseToughnessOverride,
+    phasedOut: c.phasedOut,
+    revealedToAll: c.revealedToAll,
+    visibleToPlayerIds: c.visibleToPlayerIds
+      ? c.visibleToPlayerIds.length === 0
+        ? []
+        : c.visibleToPlayerIds.slice()
+      : undefined,
+    revealedTo: c.revealedTo
+      ? c.revealedTo.length === 0
+        ? []
+        : c.revealedTo.slice()
+      : undefined,
+  };
+}
+
+function deepCloneState(state: GameState): GameState {
+  // Share immutable `CardData` references (`card: orig.card`) and immutable `GameLogEntry` objects
+  // (`log: state.log.slice()`) while cleanly cloning every mutable `CardInstance` and state field!
+  const clonedCards: GameState['cards'] = {};
+  const srcCards = state.cards;
+  for (const id in srcCards) {
+    clonedCards[id] = cloneCardInstance(srcCards[id]);
+  }
 
   return {
     ...state,
     settings: { ...state.settings },
-    passedPriorityPlayerIds: [...state.passedPriorityPlayerIds],
+    passedPriorityPlayerIds: state.passedPriorityPlayerIds.slice(),
     players: state.players.map((p) => ({
       ...p,
-      playerCounters: p.playerCounters ? { ...p.playerCounters } : undefined,
+      playerCounters: p.playerCounters ? cloneFlatRecord(p.playerCounters) : undefined,
       emblems: p.emblems ? p.emblems.map((e) => ({ ...e })) : undefined,
-      commanderDamageTaken: { ...p.commanderDamageTaken },
-      commanderTax: { ...p.commanderTax },
-      manaPool: { ...p.manaPool },
-      commanders: [...p.commanders],
-      cardsCastThisGame: { ...p.cardsCastThisGame },
-      deckCardNames: p.deckCardNames ? [...p.deckCardNames] : undefined,
+      commanderDamageTaken: cloneFlatRecord(p.commanderDamageTaken),
+      commanderTax: cloneFlatRecord(p.commanderTax),
+      manaPool: {
+        W: p.manaPool.W,
+        U: p.manaPool.U,
+        B: p.manaPool.B,
+        R: p.manaPool.R,
+        G: p.manaPool.G,
+        C: p.manaPool.C,
+      },
+      commanders: p.commanders.slice(),
+      cardsCastThisGame: cloneFlatRecord(p.cardsCastThisGame),
+      castSpellIdsThisTurn: p.castSpellIdsThisTurn ? p.castSpellIdsThisTurn.slice() : undefined,
+      deckCardNames: p.deckCardNames ? p.deckCardNames.slice() : undefined,
     })),
     cards: clonedCards,
     zones: {
       libraries: cloneZoneRecord(state.zones.libraries),
       hands: cloneZoneRecord(state.zones.hands),
-      battlefield: [...state.zones.battlefield],
+      battlefield: state.zones.battlefield.slice(),
       graveyards: cloneZoneRecord(state.zones.graveyards),
-      exile: [...state.zones.exile],
+      exile: state.zones.exile.slice(),
       command: cloneZoneRecord(state.zones.command),
     },
-    stack: state.stack.map((item) => ({
-      ...item,
-      targets: item.targets.map((t) => ({ ...t })),
-      chosenModes: item.chosenModes ? [...item.chosenModes] : undefined,
-      manaPaid: item.manaPaid ? { ...item.manaPaid } : undefined,
-    })),
+    stack: state.stack.map(cloneStackItem),
     combat: {
       active: state.combat.active,
       damageAssigned: state.combat.damageAssigned,
-      attackers: state.combat.attackers.map((a) => ({ ...a, blockerIds: [...a.blockerIds] })),
+      attackers: state.combat.attackers.map((a) => ({ ...a, blockerIds: a.blockerIds.slice() })),
       blockers: state.combat.blockers.map((b) => ({ ...b })),
     },
     pendingChoice: state.pendingChoice
@@ -265,7 +358,10 @@ function deepCloneState(state: GameState): GameState {
             target: o.target ? { ...o.target } : undefined,
           })),
           candidateInstanceIds: state.pendingChoice.candidateInstanceIds
-            ? [...state.pendingChoice.candidateInstanceIds]
+            ? state.pendingChoice.candidateInstanceIds.slice()
+            : undefined,
+          deferredTriggerOrderIds: state.pendingChoice.deferredTriggerOrderIds
+            ? state.pendingChoice.deferredTriggerOrderIds.slice()
             : undefined,
           undoRequest: state.pendingChoice.undoRequest
             ? {
@@ -275,31 +371,64 @@ function deepCloneState(state: GameState): GameState {
             : undefined,
         }
       : null,
-    log: [...state.log],
-    winnerIds: state.winnerIds ? [...state.winnerIds] : undefined,
+    pendingTriggerOrder: state.pendingTriggerOrder
+      ? {
+          ...state.pendingTriggerOrder,
+          items: state.pendingTriggerOrder.items.map(cloneStackItem),
+          remainingQueue: state.pendingTriggerOrder.remainingQueue
+            ? state.pendingTriggerOrder.remainingQueue.map(cloneStackItem)
+            : undefined,
+        }
+      : undefined,
+    pendingDamageAssignment: state.pendingDamageAssignment
+      ? {
+          ...state.pendingDamageAssignment,
+          attackers: state.pendingDamageAssignment.attackers.map((a) => ({
+            ...a,
+            blockers: a.blockers.map((b) => ({ ...b, keywords: b.keywords.slice() })),
+            defaultAssignment: {
+              ...a.defaultAssignment,
+              blockerOrder: a.defaultAssignment.blockerOrder.slice(),
+              blockerDamage: cloneFlatRecord(a.defaultAssignment.blockerDamage),
+            },
+          })),
+        }
+      : undefined,
+    turnStats: state.turnStats
+      ? {
+          spellsCastThisTurn: state.turnStats.spellsCastThisTurn,
+          creaturesDiedThisTurn: state.turnStats.creaturesDiedThisTurn,
+          creaturesDiedByPlayer: cloneFlatRecord(state.turnStats.creaturesDiedByPlayer),
+          lifeGainedByPlayer: cloneFlatRecord(state.turnStats.lifeGainedByPlayer),
+          lifeLostByPlayer: cloneFlatRecord(state.turnStats.lifeLostByPlayer),
+          landsPlayedByPlayer: cloneFlatRecord(state.turnStats.landsPlayedByPlayer),
+        }
+      : undefined,
+    log: state.log.slice(),
+    winnerIds: state.winnerIds ? state.winnerIds.slice() : undefined,
     markers: state.markers
       ? {
           ...state.markers,
           ringLevelByPlayer: state.markers.ringLevelByPlayer
-            ? { ...state.markers.ringLevelByPlayer }
+            ? cloneFlatRecord(state.markers.ringLevelByPlayer)
             : undefined,
           citysBlessingByPlayer: state.markers.citysBlessingByPlayer
             ? { ...state.markers.citysBlessingByPlayer }
             : undefined,
           dungeonRoomByPlayer: state.markers.dungeonRoomByPlayer
-            ? { ...state.markers.dungeonRoomByPlayer }
+            ? cloneFlatRecord(state.markers.dungeonRoomByPlayer)
             : undefined,
         }
       : undefined,
     activePeeks: state.activePeeks
       ? state.activePeeks.map((pk) => ({
           ...pk,
-          cardInstanceIds: [...pk.cardInstanceIds],
+          cardInstanceIds: pk.cardInstanceIds.slice(),
         }))
       : undefined,
-    extraTurnQueue: state.extraTurnQueue ? [...state.extraTurnQueue] : undefined,
+    extraTurnQueue: state.extraTurnQueue ? state.extraTurnQueue.slice() : undefined,
     // Undo snapshots are immutable once created — shallow-copy array only (avoids O(N^2) JSON cloning!)
-    undoHistory: state.undoHistory ? [...state.undoHistory] : undefined,
+    undoHistory: state.undoHistory ? state.undoHistory.slice() : undefined,
   };
 }
 
@@ -398,7 +527,7 @@ interface ExilePlayPermission {
   maralenId?: string;
 }
 
-function getExilePlayPermission(
+export function getExilePlayPermission(
   state: GameState,
   player: PlayerState,
   cardInst: CardInstance
@@ -873,7 +1002,7 @@ export function canCastSpellAtInstantSpeed(
 }
 
 /** Sum the total mana value of an effective (already-reduced) `ManaCost` for `any_mana_exile` generic payment. */
-function getReducedTotalManaCost(cost: ReturnType<typeof parseManaCost>): number {
+export function getReducedTotalManaCost(cost: ReturnType<typeof parseManaCost>): number {
   let total = cost.generic + cost.W + cost.U + cost.B + cost.R + cost.G + cost.C;
   if (cost.hybrid) {
     for (const h of cost.hybrid) {
@@ -1020,18 +1149,19 @@ export function getLegalTargetsForKind(
 
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || !canTargetPermanent(state, id, controllerId, precomputedLayerMap)) continue;
+    if (!inst) continue;
+    // Check O(1) type/controller filters BEFORE `canTargetPermanent` (avoids keyword/layer checks on mismatched types!)
     if (kind === 'creature' && !isCreature(inst.card)) continue;
     if (kind === 'artifact' && !isArtifact(inst.card)) continue;
     if (kind === 'enchantment' && !isEnchantment(inst.card)) continue;
     if (kind === 'artifact_or_enchantment' && !isArtifact(inst.card) && !isEnchantment(inst.card))
       continue;
-    if (kind === 'own_creature' && (!isCreature(inst.card) || inst.controllerId !== controllerId))
+    if (kind === 'own_creature' && (inst.controllerId !== controllerId || !isCreature(inst.card)))
       continue;
-    if (kind === 'opponent_creature' && (!isCreature(inst.card) || inst.controllerId === controllerId))
+    if (kind === 'opponent_creature' && (inst.controllerId === controllerId || !isCreature(inst.card)))
       continue;
     if (kind === 'land' && !isLand(inst.card)) continue;
-    if (kind === 'own_land' && (!isLand(inst.card) || inst.controllerId !== controllerId)) continue;
+    if (kind === 'own_land' && (inst.controllerId !== controllerId || !isLand(inst.card))) continue;
     if (kind === 'forest') {
       const chars = resolvedLayerMap?.[id];
       const isForest = chars
@@ -1052,6 +1182,7 @@ export function getLegalTargetsForKind(
       continue;
     }
     if (kind === 'any' && !isCreature(inst.card) && !isPlaneswalker(inst.card)) continue;
+    if (!canTargetPermanent(state, id, controllerId, precomputedLayerMap)) continue;
     refs.push({ type: 'card', instanceId: id });
   }
 
@@ -1230,7 +1361,7 @@ export function createGame(options: {
     uid: string;
     name: string;
     isBot?: boolean;
-    botDifficulty?: 'casual' | 'standard';
+    botDifficulty?: BotDifficulty;
     deck: Deck;
   }>;
   settings?: Partial<GameSettings>;
@@ -1371,9 +1502,16 @@ export function createGame(options: {
       commanders: commanderIds,
       autoPass: false,
       holdFullControl: false,
+      manualTriggerOrdering: false,
+      manualCombatDamageAssignment: false,
       cardsCastThisGame: {},
       cardsCastThisTurn: 0,
       castSpellIdsThisTurn: [],
+      spellsCastThisTurn: 0,
+      creaturesDiedThisTurn: 0,
+      lifeGainedThisTurn: 0,
+      lifeLostThisTurn: 0,
+      landsPlayedThisTurn: 0,
       deckCardNames,
     });
   });
@@ -1409,6 +1547,7 @@ export function createGame(options: {
       damageAssigned: false,
     },
     pendingChoice: null,
+    turnStats: createEmptyTurnStats(),
     log: [],
     rngSeed: seed,
     actionSequence: 0,
@@ -1430,7 +1569,8 @@ export function createGame(options: {
  */
 export function getLegalActions(
   state: GameState,
-  playerId: string
+  playerId: string,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
 ): {
   canPlayLand: boolean;
   playableLandIds: string[];
@@ -1460,7 +1600,13 @@ export function getLegalActions(
   }
   const player = state.players.find((p) => p.id === playerId);
   if (!player || player.eliminated) return empty;
-  if (state.pendingChoice !== null) return empty;
+  if (
+    state.pendingChoice !== null ||
+    Boolean(state.pendingTriggerOrder) ||
+    Boolean(state.pendingDamageAssignment)
+  ) {
+    return empty;
+  }
 
   const activePlayer = state.players[state.activePlayerIndex];
   const priorityPlayer = state.players[state.priorityPlayerIndex];
@@ -1470,10 +1616,15 @@ export function getLegalActions(
   const stackEmpty = state.stack.length === 0;
   const sorceryTiming = hasPriority && isActive && isMainPhase && stackEmpty;
 
+  // Defending players during `declare_blockers` do NOT hold priority yet, so evaluate CR 613 layers
+  // whenever either `hasPriority` OR `state.step === 'declare_blockers'` (ensuring `canBlockIds` honors
+  // Archetype of Imagination / Humility / Levitation / Skulk / face-down isolation!).
   const boardLayerMap =
-    hasPriority && hasActiveLayerEffects(state)
-      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-      : null;
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : (hasPriority || state.step === 'declare_blockers') && hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
 
   // 1. Playable lands (hand, MDFC back-face lands, impulse-playable exile, top of library, graveyard with Crucible)
   const playableLandIds: string[] = [];
@@ -1514,16 +1665,13 @@ export function getLegalActions(
     }
   }
 
-  // 2. Tap for mana sources
-  const canTapForManaIds: string[] = [];
-  if (hasPriority) {
-    for (const id of state.zones.battlefield) {
-      const c = state.cards[id];
-      if (c && getManaSourceInfo(state, c, playerId, boardLayerMap)) {
-        canTapForManaIds.push(id);
-      }
-    }
-  }
+  // 2. Tap for mana sources (hoist High Tide & sorted mana sources ONCE for all auto-tap checks below!)
+  const highTideCount = hasPriority ? getActiveHighTideCount(state) : 0;
+  const manaCollection = hasPriority
+    ? collectPlayerManaSources(state, playerId, boardLayerMap, highTideCount)
+    : { sourceIds: [] as string[], sortedSources: [] };
+  const canTapForManaIds = manaCollection.sourceIds;
+  const sortedManaSources = manaCollection.sortedSources;
 
   // 3. Castable spells (from hand, command zone, playable exile, and top of library)
   const castableSpellIds: string[] = [];
@@ -1587,7 +1735,16 @@ export function getLegalActions(
       const { cost, additionalGeneric } = computeEffectiveSpellCost(state, player, c, boardLayerMap);
       const exilePerm = c.zone === 'exile' ? getExilePlayPermission(state, player, c) : null;
       const canPay =
-        computeAutoTapPlan(state, playerId, cost, additionalGeneric, 0, boardLayerMap) !== null ||
+        computeAutoTapPlan(
+          state,
+          playerId,
+          cost,
+          additionalGeneric,
+          0,
+          boardLayerMap,
+          highTideCount,
+          sortedManaSources
+        ) !== null ||
         (Boolean(exilePerm?.anyMana) &&
           computeAutoTapPlan(
             state,
@@ -1595,7 +1752,9 @@ export function getLegalActions(
             { ...parseManaCost(''), generic: getReducedTotalManaCost(cost) },
             additionalGeneric,
             0,
-            boardLayerMap
+            boardLayerMap,
+            highTideCount,
+            sortedManaSources
           ) !== null);
       if (canPay) {
         castableSpellIds.push(id);
@@ -1606,6 +1765,22 @@ export function getLegalActions(
   // 4. Activatable permanents (non-mana activated abilities + Planeswalker loyalty abilities)
   const activatablePermanentIds: string[] = [];
   if (hasPriority) {
+    let hasOwnCreatureChecked = false;
+    let hasOwnCreatureCached = false;
+    const checkHasOwnCreature = () => {
+      if (!hasOwnCreatureChecked) {
+        hasOwnCreatureChecked = true;
+        for (const bid of state.zones.battlefield) {
+          const b = state.cards[bid];
+          if (b && !isPhasedOut(b) && b.controllerId === playerId && isCreature(b.card)) {
+            hasOwnCreatureCached = true;
+            break;
+          }
+        }
+      }
+      return hasOwnCreatureCached;
+    };
+
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
       if (!c || c.controllerId !== playerId || isPhasedOut(c)) continue;
@@ -1633,11 +1808,7 @@ export function getLegalActions(
         const isEquip = eff.actions.some((a) => a.type === 'equip');
         if (isEquip) {
           if (!sorceryTiming) return false;
-          const hasOwnCreature = state.zones.battlefield.some((bid) => {
-            const b = state.cards[bid];
-            return b && !isPhasedOut(b) && b.controllerId === playerId && isCreature(b.card);
-          });
-          if (!hasOwnCreature) return false;
+          if (!checkHasOwnCreature()) return false;
         }
         // Squirrel Nest: requires attached untapped land on battlefield
         if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:squirrel_nest_token')) {
@@ -1672,7 +1843,20 @@ export function getLegalActions(
         }
         if (eff.activationCost?.mana) {
           const actCost = parseManaCost(eff.activationCost.mana);
-          if (computeAutoTapPlan(state, playerId, actCost, 0, 0, boardLayerMap) === null) return false;
+          if (
+            computeAutoTapPlan(
+              state,
+              playerId,
+              actCost,
+              0,
+              0,
+              boardLayerMap,
+              highTideCount,
+              sortedManaSources
+            ) === null
+          ) {
+            return false;
+          }
         }
         if (eff.activationCost?.life && eff.activationCost.life > 0) {
           if (player.life < eff.activationCost.life) return false;
@@ -1693,7 +1877,7 @@ export function getLegalActions(
     }
   }
 
-  const canAttackIds = hasPriority ? getEligibleAttackers(state, playerId) : [];
+  const canAttackIds = hasPriority ? getEligibleAttackers(state, playerId, boardLayerMap) : [];
   const canBlockIds = getEligibleBlockers(state, playerId, boardLayerMap);
 
   return {
@@ -1766,12 +1950,20 @@ function beginNewTurn(state: GameState, events: string[]): void {
     // CR 502.1: Phasing in happens at the very beginning of active player's untap step BEFORE untapping!
     phaseInPlayerBoard(state, active.id, events);
     // Expire "until your next turn" player protections (Teferi's Protection & The One Ring)
-    for (const inst of Object.values(state.cards)) {
+    for (const id in state.cards) {
+      const inst = state.cards[id];
+      if (!inst.notes) continue;
       if (inst.ownerId === active.id || inst.controllerId === active.id) {
-        removeInternalTag(inst, '__teferis_protection');
-        removeInternalTag(inst, 'teferis_protection');
+        if (inst.notes.includes('teferis_protection:')) {
+          removeInternalTag(inst, '__teferis_protection');
+          removeInternalTag(inst, 'teferis_protection');
+        }
       }
-      if (getInternalTagValue(inst, 'protection_from_everything_until_next_turn') === active.id) {
+      if (
+        inst.notes &&
+        inst.notes.includes('__protection_from_everything_until_next_turn:') &&
+        getInternalTagValue(inst, 'protection_from_everything_until_next_turn') === active.id
+      ) {
         removeInternalTag(inst, 'protection_from_everything_until_next_turn');
       }
     }
@@ -1810,12 +2002,8 @@ function beginNewTurn(state: GameState, events: string[]): void {
   const extraLands = fullManual ? 0 : getExtraLandDropsForPlayer(state, active.id);
   active.landPlaysPerTurn = 1 + extraLands;
   active.landPlaysRemaining = active.landPlaysPerTurn;
-  // CR 702.40 (Storm) & First-Spell-Each-Turn (Radagast): Reset per-turn cast & death trackers for ALL players!
-  state.creaturesDiedThisTurn = 0;
-  for (const p of state.players) {
-    p.cardsCastThisTurn = 0;
-    p.castSpellIdsThisTurn = [];
-  }
+  // CR 702.40 (Storm), First-Spell-Each-Turn (Radagast), & per-turn telemetry: Reset all turn counters cleanly!
+  resetTurnStats(state);
 
   // Immediately advance from Untap -> Upkeep
   setStep(state, 'upkeep');
@@ -1910,31 +2098,40 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
   }
 
   if (extraTurnPlayerIdx === -1 && !fullManual) {
-    const activePlayer = state.players[state.activePlayerIndex];
-    const candidatePlayers = activePlayer
-      ? [activePlayer, ...state.players.filter((p) => p.id !== activePlayer.id)]
-      : state.players;
-    for (const p of candidatePlayers) {
-      if (p.eliminated) continue;
-      const extraTurnCard = Object.values(state.cards).find(
-        (c) =>
-          c &&
-          c.ownerId === p.id &&
-          (parseInt(getInternalTagValue(c, 'player_extra_turns') ?? '0', 10) || 0) > 0
-      );
-      if (extraTurnCard) {
-        const remaining =
-          (parseInt(getInternalTagValue(extraTurnCard, 'player_extra_turns') ?? '0', 10) || 0) - 1;
-        if (remaining > 0) {
-          setInternalTag(extraTurnCard, 'player_extra_turns', String(remaining));
-        } else {
-          removeInternalTag(extraTurnCard, 'player_extra_turns');
+    // Scan `state.cards` ONCE for any `__player_extra_turns:` tag instead of O(P * N) Object.values()!
+    let extraTurnCardsByOwner: Map<string, CardInstance> | null = null;
+    for (const id in state.cards) {
+      const c = state.cards[id];
+      if (!c.notes || !c.notes.includes('__player_extra_turns:')) continue;
+      if ((parseInt(getInternalTagValue(c, 'player_extra_turns') ?? '0', 10) || 0) > 0) {
+        if (!extraTurnCardsByOwner) extraTurnCardsByOwner = new Map();
+        if (!extraTurnCardsByOwner.has(c.ownerId)) {
+          extraTurnCardsByOwner.set(c.ownerId, c);
         }
-        extraTurnPlayerIdx = state.players.findIndex((pl) => pl.id === p.id);
-        const msg = `${p.name} takes an extra turn!`;
-        events.push(msg);
-        appendLog(state, 'system', msg, { actorPlayerId: p.id });
-        break;
+      }
+    }
+    if (extraTurnCardsByOwner) {
+      const activePlayer = state.players[state.activePlayerIndex];
+      const candidatePlayers = activePlayer
+        ? [activePlayer, ...state.players.filter((p) => p.id !== activePlayer.id)]
+        : state.players;
+      for (const p of candidatePlayers) {
+        if (p.eliminated) continue;
+        const extraTurnCard = extraTurnCardsByOwner.get(p.id);
+        if (extraTurnCard) {
+          const remaining =
+            (parseInt(getInternalTagValue(extraTurnCard, 'player_extra_turns') ?? '0', 10) || 0) - 1;
+          if (remaining > 0) {
+            setInternalTag(extraTurnCard, 'player_extra_turns', String(remaining));
+          } else {
+            removeInternalTag(extraTurnCard, 'player_extra_turns');
+          }
+          extraTurnPlayerIdx = state.players.findIndex((pl) => pl.id === p.id);
+          const msg = `${p.name} takes an extra turn!`;
+          events.push(msg);
+          appendLog(state, 'system', msg, { actorPlayerId: p.id });
+          break;
+        }
       }
     }
   }
@@ -2102,12 +2299,24 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       if (hasFirstStrikeDamageStep(state)) {
         setStep(state, 'first_strike_damage');
         if (!fullManual) {
+          const pendingDmg = buildPendingDamageAssignment(state, true);
+          if (pendingDmg) {
+            state.pendingDamageAssignment = pendingDmg;
+            state.priorityPlayerIndex = state.activePlayerIndex;
+            break;
+          }
           resolveCombatDamage(state, true, events);
         }
         state.priorityPlayerIndex = state.activePlayerIndex;
       } else {
         setStep(state, 'combat_damage');
         if (!fullManual) {
+          const pendingDmg = buildPendingDamageAssignment(state, false);
+          if (pendingDmg) {
+            state.pendingDamageAssignment = pendingDmg;
+            state.priorityPlayerIndex = state.activePlayerIndex;
+            break;
+          }
           resolveCombatDamage(state, false, events);
         }
         state.priorityPlayerIndex = state.activePlayerIndex;
@@ -2118,6 +2327,12 @@ function advanceToNextStep(state: GameState, events: string[]): void {
     case 'first_strike_damage': {
       setStep(state, 'combat_damage');
       if (!fullManual) {
+        const pendingDmg = buildPendingDamageAssignment(state, false);
+        if (pendingDmg) {
+          state.pendingDamageAssignment = pendingDmg;
+          state.priorityPlayerIndex = state.activePlayerIndex;
+          break;
+        }
         resolveCombatDamage(state, false, events);
       }
       state.priorityPlayerIndex = state.activePlayerIndex;
@@ -2387,7 +2602,14 @@ function hasImmediatePriorityResponse(
  */
 export function shouldAutoSkipEmptyBeginningStep(state: GameState, playerId: string): boolean {
   if (isFullManualMode(state)) return false;
-  if (state.status !== 'playing' || state.pendingChoice !== null) return false;
+  if (
+    state.status !== 'playing' ||
+    state.pendingChoice !== null ||
+    Boolean(state.pendingTriggerOrder) ||
+    Boolean(state.pendingDamageAssignment)
+  ) {
+    return false;
+  }
   if (state.step !== 'upkeep' && state.step !== 'draw') return false;
   if (state.stack.length > 0) return false;
 
@@ -2424,7 +2646,14 @@ export function shouldAutoPassPriority(
   options?: { skipEmptyUpkeepDraw?: boolean }
 ): boolean {
   if (isFullManualMode(state)) return false;
-  if (state.status !== 'playing' || state.pendingChoice !== null) return false;
+  if (
+    state.status !== 'playing' ||
+    state.pendingChoice !== null ||
+    Boolean(state.pendingTriggerOrder) ||
+    Boolean(state.pendingDamageAssignment)
+  ) {
+    return false;
+  }
 
   const player = state.players.find((p) => p.id === playerId);
   if (!player || player.eliminated || !player.autoPass || player.holdFullControl) return false;
@@ -2633,6 +2862,7 @@ function executeAutoTap(
         const lifeRep = applyLifeChangeReplacements(state, player.id, -dmgRep.finalAmount);
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
           player.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, player.id, lifeRep.finalDelta);
           if (lifeRep.finalDelta < 0) {
             fireTriggers(
               state,
@@ -2658,12 +2888,196 @@ function executeAutoTap(
 }
 
 /**
+ * Inspect newly-added simultaneous triggered abilities at the top of `state.stack` after an action
+ * (CR 117.5 / CR 603.3b). If NO living non-bot player with `manualTriggerOrdering === true` controls
+ * 2+ triggers in the batch, leaves `state.stack` 100% untouched (zero regression for default/bot games).
+ *
+ * Strict mutual exclusion with `state.pendingChoice`: if a `PendingChoice` (e.g. cast-time modal/target
+ * or ETB target choice like Agent of Treachery + Panharmonicon) is active, defers trigger ordering via
+ * `state.pendingChoice.deferredTriggerOrderIds` until `RESOLVE_CHOICE` clears `pendingChoice` so stack
+ * items are NEVER spliced away from an active targeting choice!
+ */
+function finalizePendingTriggerOrder(
+  state: GameState,
+  preActionStackIds: Set<string>,
+  events: string[]
+): void {
+  if (state.status !== 'playing' || isFullManualMode(state) || state.pendingTriggerOrder) {
+    return;
+  }
+
+  let tailStart = state.stack.length;
+  while (tailStart > 0) {
+    const item = state.stack[tailStart - 1];
+    if (item.kind !== 'triggered_ability' || preActionStackIds.has(item.id)) {
+      break;
+    }
+    tailStart -= 1;
+  }
+
+  const newCount = state.stack.length - tailStart;
+  if (newCount < 2) return;
+
+  const newTriggers = state.stack.slice(tailStart);
+  const countByController = new Map<string, number>();
+  for (const item of newTriggers) {
+    countByController.set(item.controllerId, (countByController.get(item.controllerId) ?? 0) + 1);
+  }
+
+  const needsPrompt = Array.from(countByController.entries()).some(([ctrlId, count]) => {
+    if (count < 2) return false;
+    const player = state.players.find((p) => p.id === ctrlId);
+    return Boolean(player && !player.eliminated && !player.isBot && player.manualTriggerOrdering);
+  });
+  if (!needsPrompt) return;
+
+  // Mutual exclusion: keep items on `state.stack` while a PendingChoice is active (CR 601.2c -> 603.3)
+  if (state.pendingChoice !== null) {
+    const existing = state.pendingChoice.deferredTriggerOrderIds ?? [];
+    const merged = Array.from(new Set([...existing, ...newTriggers.map((t) => t.id)]));
+    state.pendingChoice.deferredTriggerOrderIds = merged;
+    return;
+  }
+
+  // Remove the newly-added trigger tail and re-flush in strict APNAP order
+  state.stack.splice(tailStart);
+  const apnapQueue: StackItem[] = [];
+  const seenControllers = new Set<string>();
+  const playerCount = state.players.length;
+  for (let offset = 0; offset < playerCount; offset++) {
+    const pIdx = (state.activePlayerIndex + offset) % playerCount;
+    const p = state.players[pIdx];
+    if (!p) continue;
+    seenControllers.add(p.id);
+    for (const item of newTriggers) {
+      if (item.controllerId === p.id) {
+        apnapQueue.push(item);
+      }
+    }
+  }
+  for (const item of newTriggers) {
+    if (!seenControllers.has(item.controllerId)) {
+      apnapQueue.push(item);
+    }
+  }
+
+  flushTriggerQueueAPNAP(state, apnapQueue, events);
+}
+
+/** Auto-flush `state.pendingTriggerOrder` immediately in default APNAP order (bot / preference fallback). */
+function autoFlushPendingTriggerOrder(state: GameState, events: string[]): void {
+  const pending = state.pendingTriggerOrder;
+  if (!pending) return;
+  state.pendingTriggerOrder = undefined;
+  const ctrl = state.players.find((p) => p.id === pending.controllerId);
+  if (ctrl && !ctrl.eliminated) {
+    for (const item of pending.items) {
+      state.stack.push(item);
+    }
+  }
+  if (pending.remainingQueue && pending.remainingQueue.length > 0) {
+    flushTriggerQueueAPNAP(state, pending.remainingQueue, events);
+  }
+}
+
+/** Drain ALL pending simultaneous triggers (including remainingQueue) onto the stack without prompting again. */
+function flushAllPendingTriggerOrders(state: GameState, events: string[]): void {
+  while (state.pendingTriggerOrder) {
+    const pending = state.pendingTriggerOrder;
+    state.pendingTriggerOrder = undefined;
+    const ctrl = state.players.find((p) => p.id === pending.controllerId);
+    if (ctrl && !ctrl.eliminated) {
+      for (const item of pending.items) {
+        state.stack.push(item);
+      }
+    }
+    if (pending.remainingQueue && pending.remainingQueue.length > 0) {
+      for (const item of pending.remainingQueue) {
+        const owner = state.players.find((p) => p.id === item.controllerId);
+        if (owner && !owner.eliminated) {
+          state.stack.push(item);
+        }
+      }
+    }
+  }
+  if (events.length < 0) return;
+}
+
+/** Auto-resolve `state.pendingDamageAssignment` using engine default assignments (bot / preference fallback). */
+function autoResolvePendingDamageAssignment(state: GameState, events: string[]): void {
+  const pending = state.pendingDamageAssignment;
+  if (!pending) return;
+  state.pendingDamageAssignment = undefined;
+  const map = new Map<string, CombatDamageAssignment>();
+  for (const atkInfo of pending.attackers) {
+    map.set(atkInfo.attackerId, atkInfo.defaultAssignment);
+  }
+  resolveCombatDamage(state, pending.isFirstStrikeStep, events, map);
+  if (state.status === 'playing') {
+    if (state.players[state.activePlayerIndex]?.eliminated) {
+      state.activePlayerIndex = getNextAlivePlayerIndex(state, state.activePlayerIndex);
+      beginNewTurn(state, events);
+    } else {
+      state.priorityPlayerIndex = state.activePlayerIndex;
+    }
+    state.passedPriorityPlayerIds = [];
+  }
+}
+
+/**
+ * Reconcile an active `pendingDamageAssignment` after a defender concedes or a manual/sandbox board mutation
+ * removes/changes blockers or attackers. Replaces with recomputed metadata if multi-blocked attackers remain,
+ * or clears and immediately resolves remaining combat damage if none remain!
+ */
+function reconcilePendingDamageAssignment(state: GameState, events: string[]): void {
+  if (state.status !== 'playing' || !state.pendingDamageAssignment) return;
+  const wasFS = state.pendingDamageAssignment.isFirstStrikeStep;
+  const recomputed = buildPendingDamageAssignment(state, wasFS);
+  if (recomputed) {
+    state.pendingDamageAssignment = recomputed;
+    return;
+  }
+  state.pendingDamageAssignment = undefined;
+  const inDamageStep = state.step === 'first_strike_damage' || state.step === 'combat_damage';
+  const damageAlreadyDoneForThisStep = wasFS && state.combat.damageAssigned;
+  if (
+    inDamageStep &&
+    state.combat.active &&
+    state.combat.attackers.length > 0 &&
+    !damageAlreadyDoneForThisStep
+  ) {
+    resolveCombatDamage(state, wasFS, events);
+    if (state.status === 'playing') {
+      if (state.players[state.activePlayerIndex]?.eliminated) {
+        state.activePlayerIndex = getNextAlivePlayerIndex(state, state.activePlayerIndex);
+        beginNewTurn(state, events);
+      } else {
+        state.priorityPlayerIndex = state.activePlayerIndex;
+      }
+      state.passedPriorityPlayerIds = [];
+    }
+  }
+}
+
+/**
  * Pure, deterministic state transition reducer.
  * Never mutates the input `state`; returns `{ state: nextState, ok, error?, events, manualAssistNeeded? }`.
  */
 export function applyAction(state: GameState, action: GameAction): EngineStepResult {
+  if (action.type === 'TABLE_ARROW') {
+    return { state, ok: true, events: [] };
+  }
+  const res = applyActionCore(state, action);
+  if (res.ok) {
+    syncStaticRevealState(res.state);
+  }
+  return res;
+}
+
+function applyActionCore(state: GameState, action: GameAction): EngineStepResult {
   const next = deepCloneState(state);
   const events: string[] = [];
+  const preActionStackIds = new Set(next.stack.map((s) => s.id));
 
   const fail = (error: string): EngineStepResult => ({
     state,
@@ -2671,6 +3085,16 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     error,
     events: [],
   });
+
+  const finish = (manualAssistNeeded?: EngineStepResult['manualAssistNeeded']): EngineStepResult => {
+    finalizePendingTriggerOrder(next, preActionStackIds, events);
+    return {
+      state: next,
+      ok: true,
+      events,
+      ...(manualAssistNeeded ? { manualAssistNeeded } : {}),
+    };
+  };
 
   // Always allow chat and undo response / toggle controls cleanly
   if (action.type === 'SEND_CHAT') {
@@ -2717,6 +3141,39 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       ok: true,
       events: [`${p.name} full control: ${p.holdFullControl ? 'ON' : 'OFF'}`],
     };
+  }
+
+  if (action.type === 'SET_PLAYER_PREFERENCES') {
+    const p = next.players.find((pl) => pl.id === action.playerId);
+    if (!p) return fail('Player not found.');
+    const changes: string[] = [];
+    if (action.manualTriggerOrdering !== undefined) {
+      p.manualTriggerOrdering = Boolean(action.manualTriggerOrdering);
+      changes.push(`manual trigger ordering: ${p.manualTriggerOrdering ? 'ON' : 'OFF'}`);
+    }
+    if (action.manualCombatDamageAssignment !== undefined) {
+      p.manualCombatDamageAssignment = Boolean(action.manualCombatDamageAssignment);
+      changes.push(`manual combat damage: ${p.manualCombatDamageAssignment ? 'ON' : 'OFF'}`);
+    }
+    next.actionSequence += 1;
+    // Prevent deadlocks if a player toggles manual prompts OFF while currently holding one
+    if (
+      action.manualTriggerOrdering === false &&
+      next.pendingTriggerOrder?.controllerId === p.id
+    ) {
+      autoFlushPendingTriggerOrder(next, events);
+    }
+    if (
+      action.manualCombatDamageAssignment === false &&
+      next.pendingDamageAssignment?.playerId === p.id
+    ) {
+      autoResolvePendingDamageAssignment(next, events);
+      finalizePendingTriggerOrder(next, preActionStackIds, events);
+    }
+    if (changes.length > 0) {
+      events.push(`${p.name} updated preferences (${changes.join(', ')}).`);
+    }
+    return { state: next, ok: true, events };
   }
 
   if (action.type === 'SET_CUSTOM_GROUP') {
@@ -2819,6 +3276,112 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     return fail('Game has already finished.');
   }
 
+  // Handle ORDER_TRIGGERS (MTG Arena APNAP simultaneous trigger ordering)
+  if (action.type === 'ORDER_TRIGGERS') {
+    if (next.pendingChoice !== null) {
+      return fail(`Pending choice (${next.pendingChoice.kind}) must be resolved before ordering triggers.`);
+    }
+    const pending = next.pendingTriggerOrder;
+    if (!pending) {
+      return fail('No pending simultaneous trigger ordering to resolve.');
+    }
+    if (action.playerId !== pending.controllerId) {
+      return fail('Only the controller of these simultaneous triggers may order them.');
+    }
+
+    let orderedItems: StackItem[] = [];
+    if (action.autoOrder) {
+      orderedItems = [...pending.items];
+    } else {
+      if (!Array.isArray(action.orderedItemIds) || action.orderedItemIds.length !== pending.items.length) {
+        return fail(
+          `Must specify an exact ordering of all ${pending.items.length} simultaneous triggers.`
+        );
+      }
+      const itemById = new Map<string, StackItem>(pending.items.map((item) => [item.id, item]));
+      const seen = new Set<string>();
+      for (const id of action.orderedItemIds) {
+        if (seen.has(id)) {
+          return fail(`Duplicate trigger ID in trigger order: ${id}.`);
+        }
+        const item = itemById.get(id);
+        if (!item) {
+          return fail(`Unknown trigger ID in trigger order: ${id}.`);
+        }
+        seen.add(id);
+        orderedItems.push(item);
+      }
+    }
+
+    const ctrl = next.players.find((p) => p.id === pending.controllerId);
+    recordUndoSnapshot(next, `${ctrl?.name ?? pending.controllerId} orders triggers`);
+    next.actionSequence += 1;
+    next.pendingTriggerOrder = undefined;
+
+    for (const item of orderedItems) {
+      next.stack.push(item);
+    }
+
+    const firstToResolve = orderedItems[orderedItems.length - 1]?.cardName ?? 'Trigger';
+    const lastToResolve = orderedItems[0]?.cardName ?? 'Trigger';
+    const msg = `${ctrl?.name ?? pending.controllerId} orders ${orderedItems.length} simultaneous triggers (resolves first: ${firstToResolve}; resolves last: ${lastToResolve}).`;
+    events.push(msg);
+    appendLog(next, 'ability', msg, { actorPlayerId: pending.controllerId });
+
+    if (pending.remainingQueue && pending.remainingQueue.length > 0) {
+      flushTriggerQueueAPNAP(next, pending.remainingQueue, events);
+    }
+
+    next.passedPriorityPlayerIds = [];
+    return { state: next, ok: true, events };
+  }
+
+  // Handle ASSIGN_COMBAT_DAMAGE (MTG Arena multi-blocker combat damage assignment stepper)
+  if (action.type === 'ASSIGN_COMBAT_DAMAGE') {
+    if (next.pendingChoice !== null) {
+      return fail(`Pending choice (${next.pendingChoice.kind}) must be resolved before assigning combat damage.`);
+    }
+    const pending = next.pendingDamageAssignment;
+    if (!pending) {
+      return fail('No pending combat damage assignment to resolve.');
+    }
+    if (action.playerId !== pending.playerId) {
+      return fail('Only the attacking player may assign combat damage.');
+    }
+
+    const submitted = action.useDefault
+      ? pending.attackers.map((a) => a.defaultAssignment)
+      : action.assignments;
+    const validation = validateCombatDamageAssignment(next, pending, submitted);
+    if (!validation.ok) {
+      return fail(validation.error ?? 'Invalid combat damage assignment.');
+    }
+
+    const attackerPlayer = next.players.find((p) => p.id === pending.playerId);
+    recordUndoSnapshot(next, `${attackerPlayer?.name ?? pending.playerId} assigns combat damage`);
+    next.actionSequence += 1;
+    next.pendingDamageAssignment = undefined;
+
+    const assignmentMap = new Map<string, CombatDamageAssignment>();
+    for (const asgn of submitted) {
+      assignmentMap.set(asgn.attackerId, asgn);
+    }
+
+    resolveCombatDamage(next, pending.isFirstStrikeStep, events, assignmentMap);
+
+    if (next.status === 'playing') {
+      if (next.players[next.activePlayerIndex]?.eliminated) {
+        next.activePlayerIndex = getNextAlivePlayerIndex(next, next.activePlayerIndex);
+        beginNewTurn(next, events);
+      } else {
+        next.priorityPlayerIndex = next.activePlayerIndex;
+      }
+      next.passedPriorityPlayerIds = [];
+    }
+
+    return finish();
+  }
+
   // Handle RESOLVE_CHOICE when a pendingChoice is active
   if (action.type === 'RESOLVE_CHOICE') {
     const choice = next.pendingChoice;
@@ -2846,6 +3409,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     recordUndoSnapshot(next, `Resolve choice: ${choice.kind}`);
     next.actionSequence += 1;
     const selected = action.selectedIds ?? [];
+    const deferredTriggerOrderIds = choice.deferredTriggerOrderIds ?? [];
 
     switch (choice.kind) {
       case 'targeting': {
@@ -2899,6 +3463,13 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         for (const id of candidates) {
           const idx = lib.indexOf(id);
           if (idx !== -1) lib.splice(idx, 1);
+          const c = next.cards[id];
+          if (c) {
+            c.revealedTo = undefined;
+            c.revealedToAll = false;
+            c.visibleToPlayerIds = undefined;
+            removeInternalTag(c, 'static_top_reveal');
+          }
         }
         for (let i = topIds.length - 1; i >= 0; i--) {
           lib.unshift(topIds[i]);
@@ -2938,6 +3509,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
             moveCardToZone(next, chosenId, 'library', {
               toOwnerId: choice.playerId,
               position: 'top',
+              revealTo: choice.revealTutoredCard ? ['all'] : undefined,
               events,
             });
           } else if (toBattlefield) {
@@ -2976,6 +3548,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           } else {
             moveCardToZone(next, chosenId, 'hand', {
               toOwnerId: choice.playerId,
+              revealTo: choice.revealTutoredCard ? ['all'] : undefined,
               events,
             });
             shufflePlayerLibrary(next, choice.playerId);
@@ -3158,6 +3731,9 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
               target: t,
               instanceId: t.type === 'card' ? t.instanceId : undefined,
             })),
+            ...(deferredTriggerOrderIds.length > 0
+              ? { deferredTriggerOrderIds }
+              : {}),
           };
         }
         break;
@@ -3173,7 +3749,13 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     runStateBasedActions(next, events, (deadId, deadCtrl) =>
       fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
     );
-    return { state: next, ok: true, events };
+    // If all chained PendingChoices have now cleared, release any deferred simultaneous triggers for APNAP ordering
+    if (next.pendingChoice === null && deferredTriggerOrderIds.length > 0) {
+      for (const id of deferredTriggerOrderIds) {
+        preActionStackIds.delete(id);
+      }
+    }
+    return finish();
   }
 
   // Always allow Concede and Tabletop Assist manual actions even when a choice is pending
@@ -3188,13 +3770,23 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
     checkWinCondition(next, events);
     if (next.status === 'playing') {
       if (next.players[next.activePlayerIndex]?.id === p.id) {
+        // Flush/clear stale prompts from the conceding active player's turn before starting the next turn
+        flushAllPendingTriggerOrders(next, events);
+        // Mark flushed old-turn stack items as pre-existing so `finish()` only captures new-turn upkeep triggers
+        for (const existing of next.stack) {
+          preActionStackIds.add(existing.id);
+        }
+        next.pendingDamageAssignment = undefined;
         next.activePlayerIndex = getNextAlivePlayerIndex(next, next.activePlayerIndex);
         beginNewTurn(next, events);
-      } else if (next.players[next.priorityPlayerIndex]?.id === p.id) {
-        next.priorityPlayerIndex = getNextAlivePlayerIndex(next, next.priorityPlayerIndex);
+      } else {
+        if (next.players[next.priorityPlayerIndex]?.id === p.id) {
+          next.priorityPlayerIndex = getNextAlivePlayerIndex(next, next.priorityPlayerIndex);
+        }
+        reconcilePendingDamageAssignment(next, events);
       }
     }
-    return { state: next, ok: true, events };
+    return finish();
   }
 
   // Tabletop Assist & Rules Sandbox Manual Actions (always available!)
@@ -3215,8 +3807,9 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         runStateBasedActions(next, events, (deadId, deadCtrl) =>
           fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
         );
+        reconcilePendingDamageAssignment(next, events);
       }
-      return { state: next, ok: true, events };
+      return finish();
     }
 
     switch (action.type) {
@@ -3330,6 +3923,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         for (const p of next.players) {
           p.hasKeptHand = true;
         }
+        const prevActiveIdx = next.activePlayerIndex;
         if (action.activePlayerId) {
           const idx = next.players.findIndex((p) => p.id === action.activePlayerId);
           if (idx >= 0) {
@@ -3341,8 +3935,20 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           const extra = getExtraLandDropsForPlayer(next, activeP.id);
           activeP.landPlaysPerTurn = 1 + extra;
           activeP.landPlaysRemaining = activeP.landPlaysPerTurn;
+          activeP.landsPlayedThisTurn = 0;
+          if (next.turnStats) {
+            next.turnStats.landsPlayedByPlayer[activeP.id] = 0;
+          }
         }
         setStep(next, action.step);
+        if (
+          next.pendingDamageAssignment &&
+          ((action.step !== 'first_strike_damage' && action.step !== 'combat_damage') ||
+            next.activePlayerIndex !== prevActiveIdx ||
+            (action.step === 'first_strike_damage') !== next.pendingDamageAssignment.isFirstStrikeStep)
+        ) {
+          next.pendingDamageAssignment = undefined;
+        }
         if (action.priorityPlayerId) {
           const pIdx = next.players.findIndex((p) => p.id === action.priorityPlayerId);
           next.priorityPlayerIndex = pIdx >= 0 ? pIdx : next.activePlayerIndex;
@@ -3408,6 +4014,8 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         next.zones.exile = [];
         next.stack = [];
         next.pendingChoice = null;
+        next.pendingTriggerOrder = undefined;
+        next.pendingDamageAssignment = undefined;
         next.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
         next.markers = undefined;
         next.monarchPlayerId = undefined;
@@ -3438,7 +4046,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           p.cardsCastThisTurn = 0;
           p.castSpellIdsThisTurn = [];
         }
-        next.creaturesDiedThisTurn = 0;
+        resetTurnStats(next);
         for (const rid of removedIds) {
           const inst = next.cards[rid];
           if (inst?.isCommander) {
@@ -3480,13 +4088,53 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
       );
+      reconcilePendingDamageAssignment(next, events);
     }
-    return { state: next, ok: true, events };
+    return finish();
   }
 
-  // Block regular gameplay actions while a pending choice must be resolved
+  // Full-Manual sync: auto-flush any lingering auto-mode prompts so full_manual never desyncs
+  if (isFullManualMode(next)) {
+    if (next.pendingTriggerOrder) {
+      flushAllPendingTriggerOrders(next, events);
+    }
+    if (next.pendingDamageAssignment) {
+      next.pendingDamageAssignment = undefined;
+    }
+  }
+
+  // Block regular gameplay actions while a pending choice must be resolved (top precedence)
   if (next.pendingChoice !== null) {
     return fail(`Pending choice (${next.pendingChoice.kind}) must be resolved first.`);
+  }
+
+  // Bot / eliminated safety fallback: never allow AI bots or eliminated seats to soft-lock on pending manual prompts
+  if (next.pendingTriggerOrder) {
+    let flushedAny = false;
+    while (next.pendingTriggerOrder) {
+      const trigCtrl = next.players.find((p) => p.id === next.pendingTriggerOrder!.controllerId);
+      if (!trigCtrl || trigCtrl.eliminated || trigCtrl.isBot) {
+        autoFlushPendingTriggerOrder(next, events);
+        flushedAny = true;
+      } else {
+        break;
+      }
+    }
+    if (flushedAny) {
+      next.actionSequence += 1;
+      return { state: next, ok: true, events };
+    }
+    return fail('Pending simultaneous trigger ordering must be resolved first.');
+  }
+
+  if (next.pendingDamageAssignment) {
+    const dmgCtrl = next.players.find((p) => p.id === next.pendingDamageAssignment!.playerId);
+    if (!dmgCtrl || dmgCtrl.eliminated || dmgCtrl.isBot) {
+      next.actionSequence += 1;
+      autoResolvePendingDamageAssignment(next, events);
+      return finish();
+    }
+    return fail('Pending combat damage assignment must be resolved first.');
   }
 
   // Mulligan phase handling
@@ -3572,7 +4220,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         beginNewTurn(next, events);
       }
 
-      return { state: next, ok: true, events };
+      return finish();
     }
 
     return fail('Only KEEP_HAND or TAKE_MULLIGAN is allowed during the mulligan phase.');
@@ -3680,6 +4328,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       recordUndoSnapshot(next, `${player.name} plays ${land.card.name}`);
       next.actionSequence += 1;
       player.landPlaysRemaining -= 1;
+      recordTurnLandPlayed(next, player.id);
       next.passedPriorityPlayerIds = [];
 
       if (fromExile) {
@@ -3736,7 +4385,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
       );
-      return { state: next, ok: true, events };
+      return finish();
     }
 
     case 'TAP_FOR_MANA': {
@@ -3822,6 +4471,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
             const lifeRep = applyLifeChangeReplacements(next, player.id, -dmgRep.finalAmount);
             if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
               player.life += lifeRep.finalDelta;
+              recordTurnLifeChange(next, player.id, lifeRep.finalDelta);
               if (lifeRep.finalDelta < 0) {
                 fireTriggers(
                   next,
@@ -3854,7 +4504,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
       );
-      return { state: next, ok: true, events };
+      return finish();
     }
 
     case 'CAST_SPELL': {
@@ -4033,7 +4683,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       // Track casts for pod stats & first-spell-each-turn rules (Radagast of Rhosgobel, etc.)
       player.cardsCastThisGame[cardInst.card.name] =
         (player.cardsCastThisGame[cardInst.card.name] ?? 0) + 1;
-      player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+      recordTurnSpellCast(next, player.id);
       player.castSpellIdsThisTurn = [...(player.castSpellIdsThisTurn ?? []), cardInst.instanceId];
 
       // Reset passed priority so everyone gets a chance to respond
@@ -4166,7 +4816,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
       );
 
-      return { state: next, ok: true, events };
+      return finish();
     }
 
     case 'ACTIVATE_ABILITY': {
@@ -4185,7 +4835,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         runStateBasedActions(next, events, (deadId, deadCtrl) =>
           fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
         );
-        return { state: next, ok: true, events };
+        return finish();
       }
 
       if (perm.zone !== 'battlefield' || perm.controllerId !== player.id || isPhasedOut(perm)) {
@@ -4227,7 +4877,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
           runStateBasedActions(next, events, (deadId, deadCtrl) =>
             fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
           );
-          return { state: next, ok: true, events };
+          return finish();
         }
       }
 
@@ -4346,6 +4996,26 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       recordUndoSnapshot(next, `${player.name} activates ${perm.card.name}`);
       next.actionSequence += 1;
 
+      // CR 602.2a / 603.3: Put the activated ability onto the stack BEFORE paying costs so triggers
+      // fired during cost payment (e.g. Sakura-Tribe Elder sacrifice + Blood Artist + Zulaport Cutthroat)
+      // go on top of the activated ability and are captured cleanly by simultaneous trigger ordering!
+      const stackItem: StackItem = {
+        id: `stk_${next.actionSequence}_${perm.instanceId}`,
+        kind: 'activated_ability',
+        sourceInstanceId: perm.instanceId,
+        controllerId: player.id,
+        cardName: perm.card.name,
+        card: perm.card,
+        abilityText: chosen.description,
+        targets: actTargets,
+        xValue: actXValue,
+        automationTier: chosen.tier,
+        compiledEffects: [chosen],
+        createdAtTurn: next.turnNumber,
+      };
+      next.stack.push(stackItem);
+      next.passedPriorityPlayerIds = [];
+
       if (manaCost && tapPlan) {
         executeAutoTap(next, player, tapPlan.taps, events);
         const rem = payManaCost(player.manaPool, manaCost, 0, actXValue ?? 0);
@@ -4357,6 +5027,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         const lifeRep = applyLifeChangeReplacements(next, player.id, -cost.life);
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
           player.life += lifeRep.finalDelta;
+          recordTurnLifeChange(next, player.id, lifeRep.finalDelta);
           if (lifeRep.finalDelta < 0) {
             fireTriggers(
               next,
@@ -4385,23 +5056,6 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
         });
         fireTriggers(next, 'sacrifice', { sourceInstanceId: perm.instanceId, actorPlayerId: player.id }, events);
       }
-
-      const stackItem: StackItem = {
-        id: `stk_${next.actionSequence}_${perm.instanceId}`,
-        kind: 'activated_ability',
-        sourceInstanceId: perm.instanceId,
-        controllerId: player.id,
-        cardName: perm.card.name,
-        card: perm.card,
-        abilityText: chosen.description,
-        targets: actTargets,
-        xValue: actXValue,
-        automationTier: chosen.tier,
-        compiledEffects: [chosen],
-        createdAtTurn: next.turnNumber,
-      };
-      next.stack.push(stackItem);
-      next.passedPriorityPlayerIds = [];
 
       for (const ref of actTargets) {
         if (ref.type === 'card' && next.cards[ref.instanceId]?.zone === 'battlefield') {
@@ -4446,7 +5100,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
       );
-      return { state: next, ok: true, events };
+      return finish();
     }
 
     case 'DECLARE_ATTACKERS': {
@@ -4485,7 +5139,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
       );
-      return { state: next, ok: true, events };
+      return finish();
     }
 
     case 'DECLARE_BLOCKERS': {
@@ -4518,7 +5172,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
       );
-      return { state: next, ok: true, events };
+      return finish();
     }
 
     case 'PASS_PRIORITY': {
@@ -4537,7 +5191,7 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       }
       next.actionSequence += 1;
       const { manualAssistNeeded } = processPassPriority(next, player.id, events);
-      return { state: next, ok: true, events, manualAssistNeeded };
+      return finish(manualAssistNeeded);
     }
 
     case 'ADVANCE_STEP': {
@@ -4557,10 +5211,10 @@ export function applyAction(state: GameState, action: GameAction): EngineStepRes
       // In Solo Goldfish (1 alive player) with empty stack, immediately advance step
       if (getAlivePlayers(next).length === 1 && next.stack.length === 0) {
         advanceToNextStep(next, events);
-        return { state: next, ok: true, events };
+        return finish();
       }
       const { manualAssistNeeded } = processPassPriority(next, player.id, events);
-      return { state: next, ok: true, events, manualAssistNeeded };
+      return finish(manualAssistNeeded);
     }
 
     default:
@@ -4696,7 +5350,7 @@ export interface CreateSandboxPlayerInput {
   uid: string;
   name: string;
   isBot?: boolean;
-  botDifficulty?: 'casual' | 'standard';
+  botDifficulty?: BotDifficulty;
   deck: Deck;
   life?: number;
   startingMana?: Partial<ManaPool>;
@@ -4794,8 +5448,10 @@ export function createSandboxGame(options: CreateSandboxGameOptions): GameState 
   }
 
   // Clear setup undo snapshots so Undo cleanly rolls back user's own test actions
+  syncStaticRevealState(state);
   return {
     ...state,
+    turnStats: createEmptyTurnStats(),
     undoHistory: [],
   };
 }

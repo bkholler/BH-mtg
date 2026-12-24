@@ -14,8 +14,135 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/whitelist/$(request.auth.token.email.lower())).data.get('enabled', true) != false;
     }
 
+    function roomExists(roomId) {
+      return exists(/databases/$(database)/documents/rooms/$(roomId));
+    }
+
+    function roomDoc(roomId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)).data;
+    }
+
     function isRoomHost(roomId) {
-      return get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == request.auth.uid;
+      return roomExists(roomId)
+        && roomDoc(roomId).hostUid == request.auth.uid;
+    }
+
+    function isSeatedInRoom(roomId) {
+      let data = roomDoc(roomId);
+      let seatUidsRaw = data.get('seatUids', []);
+      let seatUids = seatUidsRaw is list ? seatUidsRaw : [];
+      return roomExists(roomId) && request.auth.uid in seatUids;
+    }
+
+    function isSeatedOnResource() {
+      let seatUidsRaw = resource.data.get('seatUids', []);
+      let seatUids = seatUidsRaw is list ? seatUidsRaw : [];
+      return request.auth.uid in seatUids;
+    }
+
+    // Only non-seated whitelisted spectators may read a player's privateView,
+    // and ONLY when THAT player explicitly opted into allowSpectatorHandView[playerId] == true.
+    function isSpectatorHandAllowed(roomId, playerId) {
+      let existsFlag = roomExists(roomId);
+      let data = existsFlag ? roomDoc(roomId) : {};
+      let seatUidsRaw = data.get('seatUids', []);
+      let seatUids = seatUidsRaw is list ? seatUidsRaw : [];
+      let allowMapRaw = data.get('allowSpectatorHandView', {});
+      let allowMap = allowMapRaw is map ? allowMapRaw : {};
+      return existsFlag
+        && !(request.auth.uid in seatUids)
+        && allowMap.get(playerId, false) == true;
+    }
+
+    function isOwnSpectatorUpdate() {
+      let prevRaw = resource.data.get('spectators', []);
+      let prev = prevRaw is list ? prevRaw : [];
+      let nextRaw = request.resource.data.get('spectators', null);
+      let next = nextRaw is list ? nextRaw : [];
+      let added = next.removeAll(prev);
+      let removed = prev.removeAll(next);
+      return nextRaw is list
+        && !isSeatedOnResource()
+        && next.size() <= 24
+        && added.size() <= 1
+        && removed.size() <= 1
+        && next.size() == prev.size() + added.size() - removed.size()
+        && (added.size() == 0 || (
+          added[0] is map
+          && added[0].keys().hasOnly(['uid', 'displayName', 'joinedAt'])
+          && added[0].uid == request.auth.uid
+          && added[0].displayName is string && added[0].displayName.size() <= 60
+          && added[0].joinedAt is string && added[0].joinedAt.size() <= 40
+        ))
+        && (removed.size() == 0 || (removed[0] is map && removed[0].uid == request.auth.uid));
+    }
+
+    function isOwnSpectatorRemovalOnly() {
+      let prevRaw = resource.data.get('spectators', []);
+      let prev = prevRaw is list ? prevRaw : [];
+      let nextRaw = request.resource.data.get('spectators', null);
+      let next = nextRaw is list ? nextRaw : [];
+      let added = next.removeAll(prev);
+      let removed = prev.removeAll(next);
+      return nextRaw is list
+        && added.size() == 0
+        && removed.size() <= 1
+        && next.size() == prev.size() - removed.size()
+        && (removed.size() == 0 || (removed[0] is map && removed[0].uid == request.auth.uid));
+    }
+
+    function isValidLobbySeatUidsUpdate() {
+      let prevRaw = resource.data.get('seatUids', []);
+      let prev = prevRaw is list ? prevRaw : [];
+      let nextRaw = request.resource.data.get('seatUids', null);
+      let next = nextRaw is list ? nextRaw : [];
+      let added = next.removeAll(prev);
+      let removed = prev.removeAll(next);
+      return nextRaw is list
+        && next.size() <= 6
+        && added.size() <= 1
+        && removed.size() <= 1
+        && next.size() == prev.size() + added.size() - removed.size()
+        && (added.size() == 0 || added[0] == request.auth.uid)
+        && (removed.size() == 0 || removed[0] == request.auth.uid);
+    }
+
+    function isOwnSpectatorHandToggle() {
+      let prevRaw = resource.data.get('allowSpectatorHandView', {});
+      let prev = prevRaw is map ? prevRaw : {};
+      let nextRaw = request.resource.data.get('allowSpectatorHandView', null);
+      let next = nextRaw is map ? nextRaw : {};
+      return nextRaw is map
+        && isSeatedOnResource()
+        && next.diff(prev).affectedKeys().hasOnly([request.auth.uid])
+        && (!(request.auth.uid in next) || next[request.auth.uid] is bool);
+    }
+
+    function isOwnPingUpdate() {
+      let prevRaw = resource.data.get('recentPings', []);
+      let prev = prevRaw is list ? prevRaw : [];
+      let nextRaw = request.resource.data.get('recentPings', null);
+      let next = nextRaw is list ? nextRaw : [];
+      let added = next.removeAll(prev);
+      let removed = prev.removeAll(next);
+      return nextRaw is list
+        && isSeatedOnResource()
+        && next.size() <= 12
+        && added.size() == 1
+        && removed.size() <= 1
+        && (
+          (next.size() == prev.size() + 1 && removed.size() == 0)
+          || (prev.size() == 12 && next.size() == 12 && removed.size() == 1)
+        )
+        && added[0] is map
+        && added[0].keys().hasOnly(['id', 'senderUid', 'senderPlayerId', 'senderName', 'pingId', 'message', 'createdAt'])
+        && added[0].id is string && added[0].id.size() <= 64
+        && added[0].senderUid == request.auth.uid
+        && added[0].senderPlayerId == request.auth.uid
+        && added[0].senderName is string && added[0].senderName.size() <= 60
+        && added[0].pingId in ['thinking', 'in_response', 'nice', 'oops', 'pass_turn', 'good_game']
+        && added[0].message is string && added[0].message.size() <= 80
+        && added[0].createdAt is string && added[0].createdAt.size() <= 40;
     }
 
     // Email whitelist: authenticated users may check ONLY their own lowercase email doc.
@@ -62,16 +189,55 @@ service cloud.firestore {
           resource.data.hostUid == request.auth.uid
           || (
             request.resource.data.status == resource.data.status
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seats', 'updatedAt'])
+            && (
+              // Seated presence/deck updates: during lobby any whitelisted player may join/ready;
+              // once live ('playing'), only already-seated players may update connection state without adding seats.
+              (
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seats', 'updatedAt'])
+                && (
+                  resource.data.status == 'lobby'
+                  || (
+                    isSeatedOnResource()
+                    && request.resource.data.seats is list
+                    && resource.data.seats is list
+                    && request.resource.data.seats.size() == resource.data.seats.size()
+                  )
+                )
+              )
+              || (
+                resource.data.status == 'lobby'
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seats', 'seatUids', 'updatedAt'])
+                && isValidLobbySeatUidsUpdate()
+              )
+              || (
+                resource.data.status == 'lobby'
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seats', 'seatUids', 'spectators', 'updatedAt'])
+                && isValidLobbySeatUidsUpdate()
+                && isOwnSpectatorRemovalOnly()
+              )
+              || (
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly(['spectators', 'updatedAt'])
+                && isOwnSpectatorUpdate()
+              )
+              || (
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly(['allowSpectatorHandView', 'updatedAt'])
+                && isOwnSpectatorHandToggle()
+              )
+              || (
+                request.resource.data.diff(resource.data).affectedKeys().hasOnly(['recentPings', 'updatedAt'])
+                && isOwnPingUpdate()
+              )
+            )
           )
         );
       allow delete: if isWhitelisted()
         && resource.data.hostUid == request.auth.uid;
 
       // Per-player hidden information (hands, scry/tutor candidates)
+      // Whitelisted spectators (strictly non-seated) can read ONLY when THAT player explicitly enabled allowSpectatorHandView.
       match /privateViews/{playerId} {
         allow get: if isWhitelisted()
-          && (request.auth.uid == playerId || isRoomHost(roomId));
+          && (request.auth.uid == playerId || isRoomHost(roomId) || isSpectatorHandAllowed(roomId, playerId));
         allow list: if false;
         allow write: if isWhitelisted() && isRoomHost(roomId);
       }
@@ -86,10 +252,11 @@ service cloud.firestore {
           && (request.auth.uid == playerId || isRoomHost(roomId));
       }
 
-      // Player action intents submitted to the host rules engine
+      // Player action intents submitted to the host rules engine (strictly seated human players only)
       match /actions/{actionId} {
         allow read: if isWhitelisted();
         allow create: if isWhitelisted()
+          && isSeatedInRoom(roomId)
           && request.resource.data.roomId == roomId
           && request.resource.data.senderUid == request.auth.uid
           && request.resource.data.playerId == request.auth.uid
@@ -109,6 +276,18 @@ service cloud.firestore {
         && request.resource.data.recordedByUid == resource.data.recordedByUid;
       allow delete: if isWhitelisted()
         && resource.data.recordedByUid == request.auth.uid;
+    }
+
+    // Saved match replays & exportable game logs
+    match /replays/{replayId} {
+      allow read: if isWhitelisted();
+      allow create: if isWhitelisted()
+        && request.resource.data.savedByUid == request.auth.uid;
+      allow update: if isWhitelisted()
+        && resource.data.savedByUid == request.auth.uid
+        && request.resource.data.savedByUid == resource.data.savedByUid;
+      allow delete: if isWhitelisted()
+        && resource.data.savedByUid == request.auth.uid;
     }
 
     // Aggregated pod statistics snapshots

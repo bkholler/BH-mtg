@@ -48,6 +48,8 @@ export interface ComputedCardCharacteristics {
   abilitiesRemoved: boolean;
   colors: ManaColor[];
   producedMana: ManaColor[];
+  /** Subset of `producedMana` explicitly granted by CR 613 Layer 4/6 continuous effects (Urborg, Yavimaya, Dryad, Ashaya, Chromatic Lantern). */
+  layerGrantedMana?: ManaColor[];
   enteredTappedOverride: boolean;
   isCreature: boolean;
   isLand: boolean;
@@ -201,8 +203,11 @@ interface WorkingCardState {
   supertypes: string[];
   cardTypes: string[];
   subtypes: string[];
+  canonicalTypeLine: string | null;
   colors: ManaColor[];
   producedMana: ManaColor[];
+  layerGrantedMana: ManaColor[];
+  producedManaDirty: boolean;
   keywords: Map<string, string>; // lowercase -> canonical display casing
   cantHaveKeywords: Set<string>; // lowercase
   abilitiesRemoved: boolean;
@@ -227,20 +232,27 @@ interface LayerEffectDescriptor {
   timestamp: LayerTimestamp;
   /** Whether the effect originates from the source permanent's abilities (lost if abilitiesRemoved). */
   requiresSourceAbilities: boolean;
+  /** True iff applying this effect can remove another source's abilities or change another effect's affected set (CR 613.8a). */
+  canCauseDependency: boolean;
   /** Return sorted list of instanceIds currently affected by this effect. */
   getAffectedIds: (working: Map<string, WorkingCardState>) => string[];
   /** Apply this effect to `working` (mutates working entries). */
   apply: (working: Map<string, WorkingCardState>, recordLog: boolean) => void;
 }
 
+const LAYER_PHASED_OUT_RE = /phased_out/i;
+
 /** Check if a permanent is currently phased out (CR 702.26), compatible with `sba.ts` / `mechanics.ts` internal tags. */
 function checkPhasedOut(instance: CardInstance): boolean {
   const extended = instance as CardInstance & { phasedOut?: boolean };
   if (extended.phasedOut === true) return true;
-  if ((instance.counters?.['__phased_out'] ?? 0) > 0) return true;
-  if ((instance.counters?.['phased_out'] ?? 0) > 0) return true;
-  if (typeof instance.notes === 'string' && instance.notes.length > 0) {
-    const tokens = instance.notes
+  if (instance.counters) {
+    if ((instance.counters['__phased_out'] ?? 0) > 0) return true;
+    if ((instance.counters['phased_out'] ?? 0) > 0) return true;
+  }
+  const notes = instance.notes;
+  if (typeof notes === 'string' && notes.length > 0 && LAYER_PHASED_OUT_RE.test(notes)) {
+    const tokens = notes
       .split(/[|;,\s]+/)
       .map((t) => t.trim().toLowerCase())
       .filter(Boolean);
@@ -290,13 +302,17 @@ function getEffectiveFace(instance: CardInstance): {
       };
     }
   }
-  const typeParts = card.typeLine.split(/\s*\/\/\s*/);
-  const nameParts = card.name.split(/\s*\/\/\s*/);
   const faceIdx = !isSplitLayout ? (instance.activeFaceIndex ?? 0) : -1;
-  const effectiveTypeLine =
-    !isSplitLayout && typeParts[faceIdx] ? typeParts[faceIdx] : card.typeLine;
-  const effectiveName =
-    !isSplitLayout && nameParts[faceIdx] ? nameParts[faceIdx] : card.name;
+  let effectiveTypeLine = card.typeLine;
+  if (!isSplitLayout && card.typeLine.includes('//')) {
+    const typeParts = card.typeLine.split(/\s*\/\/\s*/);
+    if (typeParts[faceIdx]) effectiveTypeLine = typeParts[faceIdx];
+  }
+  let effectiveName = card.name;
+  if (!isSplitLayout && card.name.includes('//')) {
+    const nameParts = card.name.split(/\s*\/\/\s*/);
+    if (nameParts[faceIdx]) effectiveName = nameParts[faceIdx];
+  }
   return {
     name: effectiveName,
     typeLine: effectiveTypeLine,
@@ -308,9 +324,19 @@ function getEffectiveFace(instance: CardInstance): {
   };
 }
 
-function parseTypeLine(typeLine: string): ParsedTypeLine {
+interface CachedParsedTypeLine extends ParsedTypeLine {
+  canonicalTypeLine: string;
+}
+
+const parsedTypeLineCache = new Map<string, CachedParsedTypeLine>();
+
+function parseTypeLineCached(typeLine: string): CachedParsedTypeLine {
+  const hit = parsedTypeLineCache.get(typeLine);
+  if (hit) return hit;
+
   // Always parse a single face; strip any secondary DFC/MDFC/Split face after "//"
-  const primaryFace = (typeLine.split(/\s*\/\/\s*/)[0] ?? typeLine).trim();
+  const slashIdx = typeLine.indexOf('//');
+  const primaryFace = (slashIdx >= 0 ? typeLine.slice(0, slashIdx) : typeLine).trim();
   const parts = primaryFace.split(/\s+[—–-]\s+/);
   const left = (parts[0] ?? '').trim();
   const right = (parts[1] ?? '').trim();
@@ -319,8 +345,8 @@ function parseTypeLine(typeLine: string): ParsedTypeLine {
   const cardTypes: string[] = [];
   let isTokenPrefix = false;
 
-  for (const rawWord of left.split(/\s+/).filter(Boolean)) {
-    if (rawWord === '//') continue;
+  for (const rawWord of left.split(/\s+/)) {
+    if (!rawWord || rawWord === '//') continue;
     const normalized = rawWord.charAt(0).toUpperCase() + rawWord.slice(1).toLowerCase();
     if (normalized === 'Token') {
       isTokenPrefix = true;
@@ -337,14 +363,37 @@ function parseTypeLine(typeLine: string): ParsedTypeLine {
   const subtypes: string[] = [];
   if (right) {
     // Preserve "Time Lord" as a single subtype; all other MTG subtypes are single words
-    const replaced = right.replace(/\bTime\s+Lord\b/gi, 'Time_Lord');
-    for (const rawSub of replaced.split(/\s+/).filter(Boolean)) {
+    const replaced = right.includes('Time') || right.includes('time')
+      ? right.replace(/\bTime\s+Lord\b/gi, 'Time_Lord')
+      : right;
+    for (const rawSub of replaced.split(/\s+/)) {
+      if (!rawSub) continue;
       const sub = rawSub === 'Time_Lord' ? 'Time Lord' : rawSub;
       if (!subtypes.includes(sub)) subtypes.push(sub);
     }
   }
 
-  return { isTokenPrefix, supertypes, cardTypes, subtypes };
+  const canonicalTypeLine = buildTypeLine(isTokenPrefix, supertypes, cardTypes, subtypes);
+  const entry: CachedParsedTypeLine = {
+    isTokenPrefix,
+    supertypes,
+    cardTypes,
+    subtypes,
+    canonicalTypeLine,
+  };
+  if (parsedTypeLineCache.size > 4096) parsedTypeLineCache.clear();
+  parsedTypeLineCache.set(typeLine, entry);
+  return entry;
+}
+
+function parseTypeLine(typeLine: string): ParsedTypeLine {
+  const c = parseTypeLineCached(typeLine);
+  return {
+    isTokenPrefix: c.isTokenPrefix,
+    supertypes: c.supertypes.slice(),
+    cardTypes: c.cardTypes.slice(),
+    subtypes: c.subtypes.slice(),
+  };
 }
 
 function buildTypeLine(
@@ -362,37 +411,60 @@ function buildTypeLine(
   return `${left} — ${subtypes.join(' ')}`;
 }
 
+const EMPTY_STAR_STAT: StarStatSpec = { hasStar: false, offset: 0, fixedValue: null };
+const starStatCache = new Map<string, StarStatSpec>();
+
 function parseStarStat(raw: string | undefined): StarStatSpec {
-  if (raw === undefined || raw.trim() === '') {
-    return { hasStar: false, offset: 0, fixedValue: null };
+  if (raw === undefined || raw === '') {
+    return EMPTY_STAR_STAT;
   }
+  const cached = starStatCache.get(raw);
+  if (cached) return cached;
+
   const s = raw.trim();
-  if (s === '*') {
-    return { hasStar: true, offset: 0, fixedValue: null };
+  let spec: StarStatSpec;
+  if (s === '') {
+    spec = EMPTY_STAR_STAT;
+  } else if (s === '*') {
+    spec = { hasStar: true, offset: 0, fixedValue: null };
+  } else {
+    const plusStarLeft = s.match(/^([+-]?\d+)\s*\+\s*\*$/);
+    if (plusStarLeft) {
+      spec = { hasStar: true, offset: parseInt(plusStarLeft[1], 10), fixedValue: null };
+    } else {
+      const plusStarRight = s.match(/^\*\s*([+-])\s*(\d+)$/);
+      if (plusStarRight) {
+        const val = parseInt(plusStarRight[2], 10);
+        spec = {
+          hasStar: true,
+          offset: plusStarRight[1] === '-' ? -val : val,
+          fixedValue: null,
+        };
+      } else {
+        const num = parseInt(s, 10);
+        spec = !Number.isNaN(num)
+          ? { hasStar: false, offset: 0, fixedValue: num }
+          : { hasStar: false, offset: 0, fixedValue: 0 };
+      }
+    }
   }
-  const plusStarLeft = s.match(/^([+-]?\d+)\s*\+\s*\*$/);
-  if (plusStarLeft) {
-    return { hasStar: true, offset: parseInt(plusStarLeft[1], 10), fixedValue: null };
-  }
-  const plusStarRight = s.match(/^\*\s*([+-])\s*(\d+)$/);
-  if (plusStarRight) {
-    const val = parseInt(plusStarRight[2], 10);
-    return {
-      hasStar: true,
-      offset: plusStarRight[1] === '-' ? -val : val,
-      fixedValue: null,
-    };
-  }
-  const num = parseInt(s, 10);
-  if (!Number.isNaN(num)) {
-    return { hasStar: false, offset: 0, fixedValue: num };
-  }
-  return { hasStar: false, offset: 0, fixedValue: 0 };
+  if (starStatCache.size > 256) starStatCache.clear();
+  starStatCache.set(raw, spec);
+  return spec;
 }
+
+const noteTagRegexCache = new Map<string, RegExp>();
 
 function getNumericNoteTag(notes: string | undefined, tag: string): number | undefined {
   if (!notes) return undefined;
-  const regex = new RegExp(`(?:^|[|;,\\s])${tag}[:=](-?\\d+)(?:$|[|;,\\s])`, 'i');
+  const tagLower = tag.toLowerCase();
+  if (!notes.toLowerCase().includes(tagLower)) return undefined;
+  let regex = noteTagRegexCache.get(tag);
+  if (!regex) {
+    regex = new RegExp(`(?:^|[|;,\\s])${tag}[:=](-?\\d+)(?:$|[|;,\\s])`, 'i');
+    if (noteTagRegexCache.size > 256) noteTagRegexCache.clear();
+    noteTagRegexCache.set(tag, regex);
+  }
   const m = notes.match(regex);
   if (!m) return undefined;
   const parsed = parseInt(m[1], 10);
@@ -439,9 +511,22 @@ function addUnique<T>(arr: T[], item: T): void {
 }
 
 function sortManaColors(colors: ManaColor[], includeColorless: boolean): ManaColor[] {
+  const len = colors.length;
+  if (len === 0) return [];
+  if (len === 1) {
+    const c = colors[0];
+    if (includeColorless) {
+      return c === 'W' || c === 'U' || c === 'B' || c === 'R' || c === 'G' || c === 'C' ? [c] : [];
+    }
+    return c === 'W' || c === 'U' || c === 'B' || c === 'R' || c === 'G' ? [c] : [];
+  }
   const order = includeColorless ? MANA_ORDER : WUBRG_ORDER;
-  const set = new Set(colors);
-  return order.filter((c) => set.has(c));
+  const out: ManaColor[] = [];
+  for (let i = 0; i < order.length; i++) {
+    const c = order[i];
+    if (colors.includes(c)) out.push(c);
+  }
+  return out;
 }
 
 function isWorkingBasicLand(w: WorkingCardState): boolean {
@@ -500,6 +585,7 @@ function cloneWorkingForDependencyProbe(
       subtypes: [...w.subtypes],
       colors: [...w.colors],
       producedMana: [...w.producedMana],
+      layerGrantedMana: [...w.layerGrantedMana],
       keywords: new Map(w.keywords),
       cantHaveKeywords: new Set(w.cantHaveKeywords),
       appliedEffects: [], // probe doesn't need log entries
@@ -550,6 +636,27 @@ function resolveLayerEffectsWithDependencies(
       break;
     }
 
+    // Fast path: if NO remaining effect can remove abilities or alter affected sets (e.g. pure Layer 6 keyword/mana grants),
+    // zero CR 613.8 dependencies can exist between them — apply all in exact timestamp order with zero cloning!
+    let hasDepCapableEffect = false;
+    for (let i = 0; i < remaining.length; i++) {
+      if (remaining[i].canCauseDependency) {
+        hasDepCapableEffect = true;
+        break;
+      }
+    }
+    if (!hasDepCapableEffect) {
+      for (let i = 0; i < remaining.length; i++) {
+        const eff = remaining[i];
+        if (eff.requiresSourceAbilities) {
+          const src = working.get(eff.sourceInstanceId);
+          if (!src || src.abilitiesRemoved) continue;
+        }
+        eff.apply(working, true);
+      }
+      break;
+    }
+
     // Precompute baseline affected sets for each remaining effect
     const baseAffected = new Map<string, string[]>();
     for (const eff of remaining) {
@@ -563,6 +670,7 @@ function resolveLayerEffectsWithDependencies(
     }
 
     for (const b of remaining) {
+      if (!b.canCauseDependency) continue;
       const probe = cloneWorkingForDependencyProbe(working);
       b.apply(probe, false);
 
@@ -625,7 +733,7 @@ function collectLayer4Effects(
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved) continue;
+    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
 
@@ -639,6 +747,7 @@ function collectLayer4Effects(
         description: 'Nonbasic lands are Mountains (and lose rules text abilities, gaining {T}: Add {R}).',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -655,6 +764,7 @@ function collectLayer4Effects(
             w.abilitiesRemoved = true;
             w.keywords.clear();
             w.producedMana = ['R'];
+            w.layerGrantedMana = [];
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -680,6 +790,7 @@ function collectLayer4Effects(
         description: 'Nonbasic lands are Islands (and lose rules text abilities, gaining {T}: Add {U}).',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -694,6 +805,7 @@ function collectLayer4Effects(
             w.abilitiesRemoved = true;
             w.keywords.clear();
             w.producedMana = ['U'];
+            w.layerGrantedMana = [];
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -719,6 +831,7 @@ function collectLayer4Effects(
         description: 'Each land is a Swamp in addition to its other land types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -730,6 +843,8 @@ function collectLayer4Effects(
             if (!w || w.phasedOut || !isWorkingLand(w)) continue;
             addUnique(w.subtypes, 'Swamp');
             addUnique(w.producedMana, 'B');
+            addUnique(w.layerGrantedMana, 'B');
+            w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -755,6 +870,7 @@ function collectLayer4Effects(
         description: 'Each land is a Forest in addition to its other land types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -766,6 +882,8 @@ function collectLayer4Effects(
             if (!w || w.phasedOut || !isWorkingLand(w)) continue;
             addUnique(w.subtypes, 'Forest');
             addUnique(w.producedMana, 'G');
+            addUnique(w.layerGrantedMana, 'G');
+            w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -791,6 +909,7 @@ function collectLayer4Effects(
         description: 'Lands you control are every basic land type in addition to their other types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -815,7 +934,9 @@ function collectLayer4Effects(
             for (const basicSub of BASIC_LAND_SUBTYPES) {
               addUnique(w.subtypes, basicSub);
               addUnique(w.producedMana, BASIC_SUBTYPE_TO_MANA[basicSub]);
+              addUnique(w.layerGrantedMana, BASIC_SUBTYPE_TO_MANA[basicSub]);
             }
+            w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -841,6 +962,7 @@ function collectLayer4Effects(
         description: 'Nontoken creatures you control are Forest lands in addition to their other types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -867,6 +989,8 @@ function collectLayer4Effects(
             addUnique(w.cardTypes, 'Land');
             addUnique(w.subtypes, 'Forest');
             addUnique(w.producedMana, 'G');
+            addUnique(w.layerGrantedMana, 'G');
+            w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -892,6 +1016,7 @@ function collectLayer4Effects(
         description: 'All permanents are artifacts in addition to their other types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -927,6 +1052,7 @@ function collectLayer4Effects(
         description: 'All permanents are enchantments in addition to their other types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -963,6 +1089,7 @@ function collectLayer4Effects(
         description: 'Enchanted creature is a Treefolk.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) => {
           const h = wMap.get(hostId);
           return h && !h.phasedOut && h.instance.zone === 'battlefield' && isWorkingCreature(h) ? [hostId] : [];
@@ -998,6 +1125,7 @@ function collectLayer4Effects(
         description: 'Enchanted creature is an Elk creature.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) => {
           const h = wMap.get(hostId);
           return h && !h.phasedOut && h.instance.zone === 'battlefield' ? [hostId] : [];
@@ -1032,6 +1160,7 @@ function collectLayer4Effects(
         description: 'Enchanted permanent is a Forest land.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) => {
           const h = wMap.get(hostId);
           return h && !h.phasedOut && h.instance.zone === 'battlefield' ? [hostId] : [];
@@ -1044,6 +1173,12 @@ function collectLayer4Effects(
           h.abilitiesRemoved = true;
           h.keywords.clear();
           h.producedMana = ['G'];
+          h.producedManaDirty = true;
+          h.power = null;
+          h.toughness = null;
+          h.basePower = null;
+          h.baseToughness = null;
+          h.canonicalTypeLine = null;
           if (recordLog) {
             h.appliedEffects.push({
               layer: '4',
@@ -1073,6 +1208,7 @@ function collectLayer4Effects(
         description: "It's an enchantment (not a creature).",
         timestamp: w.timestamp,
         requiresSourceAbilities: false,
+        canCauseDependency: false,
         getAffectedIds: () => [bfId],
         apply: (wMap, recordLog) => {
           const t = wMap.get(bfId);
@@ -1081,6 +1217,9 @@ function collectLayer4Effects(
           t.subtypes = [];
           t.power = null;
           t.toughness = null;
+          t.basePower = null;
+          t.baseToughness = null;
+          t.canonicalTypeLine = null;
           if (recordLog) {
             t.appliedEffects.push({
               layer: '4',
@@ -1094,27 +1233,43 @@ function collectLayer4Effects(
       });
     }
 
-    if (notes.includes('__added_subtype_bear:1')) {
+    const bearTagMatch = notes.match(/__added_subtype_bear:([^|\s]+)/);
+    if (bearTagMatch) {
+      const rawBearVal = bearTagMatch[1];
+      let bearTs: LayerTimestamp = w.timestamp;
+      const tsParts = rawBearVal.split(':');
+      if (tsParts.length >= 2) {
+        const bTurn = parseInt(tsParts[0], 10);
+        const bOrder = parseInt(tsParts[1], 10);
+        if (!Number.isNaN(bTurn) && !Number.isNaN(bOrder)) {
+          bearTs = { turn: bTurn, order: bOrder };
+        }
+      } else {
+        // Fallback for legacy `__added_subtype_bear:1` tag: timestamp AFTER current battlefield permanents
+        bearTs = { turn: state.turnNumber, order: state.zones.battlefield.length + w.bfIndex + 1 };
+      }
       effects.push({
         id: `L4_beorn_bear_${bfId}`,
         layer: '4',
         sourceInstanceId: bfId,
         sourceName: 'Beorn the Fierce',
         description: 'Becomes a Bear in addition to its other types.',
-        timestamp: w.timestamp,
+        timestamp: bearTs,
         requiresSourceAbilities: false,
+        canCauseDependency: false,
         getAffectedIds: () => [bfId],
         apply: (wMap, recordLog) => {
           const t = wMap.get(bfId);
           if (!t) return;
           addUnique(t.subtypes, 'Bear');
+          t.canonicalTypeLine = null;
           if (recordLog) {
             t.appliedEffects.push({
               layer: '4',
               sourceInstanceId: bfId,
               sourceName: 'Beorn the Fierce',
               description: 'Gains Bear creature type.',
-              timestamp: t.timestamp,
+              timestamp: bearTs,
             });
           }
         },
@@ -1134,12 +1289,14 @@ function collectLayer4Effects(
         description: `Becomes a ${animSub} creature until end of turn (still a land).`,
         timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + w.bfIndex + 1 },
         requiresSourceAbilities: false,
+        canCauseDependency: false,
         getAffectedIds: () => [bfId],
         apply: (wMap, recordLog) => {
           const t = wMap.get(bfId);
           if (!t) return;
           addUnique(t.cardTypes, 'Creature');
           addUnique(t.subtypes, animSub);
+          t.canonicalTypeLine = null;
           if (recordLog) {
             t.appliedEffects.push({
               layer: '4',
@@ -1168,7 +1325,7 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved) continue;
+    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
     const low = src.activeName.trim().toLowerCase();
     if (low === 'mycosynth lattice') {
       colorChangers.push({ src, kind: 'mycosynth_lattice' });
@@ -1235,6 +1392,167 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
   }
 }
 
+interface Layer6CompiledAnthem {
+  eIdx: number;
+  aIdx: number;
+  scope: 'own_creatures' | 'other_own_creatures' | 'equipped_or_enchanted';
+  keywords: string[];
+}
+
+interface Layer7cCompiledAnthem {
+  scope: 'own_creatures' | 'other_own_creatures' | 'equipped_or_enchanted';
+  powerMod: number;
+  toughnessMod: number;
+}
+
+interface LayerCardStaticMeta {
+  l6Anthems: readonly Layer6CompiledAnthem[];
+  l7bBasePt: { scope: string; setP: number; setT: number } | null;
+  l7cAnthems: readonly Layer7cCompiledAnthem[];
+  l7cOppDebuff: { scope: string; pMod: number; tMod: number } | null;
+  isAttachmentPtSwitcher: boolean;
+}
+
+interface CachedLayerCardFaces {
+  name: string;
+  typeLine: string;
+  oracleText: string | undefined;
+  cardFaces: CardData['cardFaces'];
+  defaultFace: LayerCardStaticMeta | null;
+  extraFaces?: Map<number, LayerCardStaticMeta>;
+}
+
+const EMPTY_L6_ANTHEMS: readonly Layer6CompiledAnthem[] = [];
+const EMPTY_L7C_ANTHEMS: readonly Layer7cCompiledAnthem[] = [];
+const EMPTY_LAYER_CARD_STATIC_META: LayerCardStaticMeta = {
+  l6Anthems: EMPTY_L6_ANTHEMS,
+  l7bBasePt: null,
+  l7cAnthems: EMPTY_L7C_ANTHEMS,
+  l7cOppDebuff: null,
+  isAttachmentPtSwitcher: false,
+};
+const layerCardStaticMetaCache = new WeakMap<CardData, CachedLayerCardFaces>();
+
+function buildLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
+  const lowerName = w.activeName.trim().toLowerCase();
+  const oracle = w.activeOracleText;
+  let l6Anthems: Layer6CompiledAnthem[] | null = null;
+  let l7cAnthems: Layer7cCompiledAnthem[] | null = null;
+  let l7cOppDebuff: { scope: string; pMod: number; tMod: number } | null = null;
+
+  if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName)) {
+    const compiled = compileCard(w.instance.card);
+    let foundCompiledPt = false;
+    for (let eIdx = 0; eIdx < compiled.effects.length; eIdx++) {
+      const eff = compiled.effects[eIdx];
+      if (eff.timing !== 'static') continue;
+      for (let aIdx = 0; aIdx < eff.actions.length; aIdx++) {
+        const act = eff.actions[aIdx];
+        if (act.type !== 'static_anthem') continue;
+        if (act.keywords && act.keywords.length > 0) {
+          (l6Anthems ??= []).push({
+            eIdx,
+            aIdx,
+            scope: act.scope,
+            keywords: act.keywords.slice(),
+          });
+        }
+        if (act.powerMod !== 0 || act.toughnessMod !== 0) {
+          foundCompiledPt = true;
+          (l7cAnthems ??= []).push({
+            scope: act.scope,
+            powerMod: act.powerMod,
+            toughnessMod: act.toughnessMod,
+          });
+        }
+      }
+    }
+    if (!foundCompiledPt && oracle && oracle.toLowerCase().includes(' get ')) {
+      const oppMatch = oracle.match(
+        /(?:^|\n)(all creatures|creatures your opponents control)\s+get\s+([+-]\d+)\/([+-]\d+)(?!\s+until\s+end\s+of\s+turn)/i
+      );
+      if (oppMatch) {
+        l7cOppDebuff = {
+          scope: oppMatch[1].toLowerCase(),
+          pMod: parseInt(oppMatch[2], 10),
+          tMod: parseInt(oppMatch[3], 10),
+        };
+      }
+    }
+  }
+
+  let l7bBasePt: { scope: string; setP: number; setT: number } | null = null;
+  if (oracle && oracle.toLowerCase().includes('base power and toughness')) {
+    const basePtMatch = oracle.match(
+      /(all creatures|other creatures|creatures you control|creatures your opponents control|equipped creature|enchanted creature)\s+(?:have|has)\s+base power and toughness\s+(\d+)\/(\d+)/i
+    );
+    if (basePtMatch) {
+      l7bBasePt = {
+        scope: basePtMatch[1].toLowerCase(),
+        setP: parseInt(basePtMatch[2], 10),
+        setT: parseInt(basePtMatch[3], 10),
+      };
+    }
+  }
+
+  const isAttachmentPtSwitcher = Boolean(
+    oracle &&
+      oracle.toLowerCase().includes('switch') &&
+      /switch (?:enchanted|equipped) creature's power and toughness/i.test(oracle)
+  );
+
+  return {
+    l6Anthems: l6Anthems ?? EMPTY_L6_ANTHEMS,
+    l7bBasePt,
+    l7cAnthems: l7cAnthems ?? EMPTY_L7C_ANTHEMS,
+    l7cOppDebuff,
+    isAttachmentPtSwitcher,
+  };
+}
+
+function getLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
+  // CR 708.2: Face-down battlefield permanents have NO abilities and must never read or poison the card WeakMap!
+  if (w.instance.zone === 'battlefield' && w.instance.faceDown) {
+    return EMPTY_LAYER_CARD_STATIC_META;
+  }
+  const card = w.instance.card;
+  const faceIdx = w.instance.activeFaceIndex;
+  let cached = layerCardStaticMetaCache.get(card);
+  if (
+    !cached ||
+    cached.name !== card.name ||
+    cached.typeLine !== card.typeLine ||
+    cached.oracleText !== card.oracleText ||
+    cached.cardFaces !== card.cardFaces
+  ) {
+    cached = {
+      name: card.name,
+      typeLine: card.typeLine,
+      oracleText: card.oracleText,
+      cardFaces: card.cardFaces,
+      defaultFace: null,
+    };
+    layerCardStaticMetaCache.set(card, cached);
+  }
+  if (faceIdx === undefined) {
+    if (!cached.defaultFace) {
+      cached.defaultFace = buildLayerCardStaticMeta(w);
+    }
+    return cached.defaultFace;
+  }
+  let extra = cached.extraFaces;
+  if (!extra) {
+    extra = new Map<number, LayerCardStaticMeta>();
+    cached.extraFaces = extra;
+  }
+  let faceMeta = extra.get(faceIdx);
+  if (!faceMeta) {
+    faceMeta = buildLayerCardStaticMeta(w);
+    extra.set(faceIdx, faceMeta);
+  }
+  return faceMeta;
+}
+
 /**
  * Build Layer 6 (Ability-Adding & Ability-Removing) continuous effect descriptors.
  */
@@ -1246,7 +1564,7 @@ function collectLayer6Effects(
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved) continue;
+    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
 
@@ -1260,6 +1578,7 @@ function collectLayer6Effects(
         description: 'All creatures lose all abilities.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -1272,6 +1591,7 @@ function collectLayer6Effects(
             w.abilitiesRemoved = true;
             w.keywords.clear();
             w.producedMana = [];
+            w.layerGrantedMana = [];
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '6',
@@ -1298,6 +1618,7 @@ function collectLayer6Effects(
         description: 'Enchanted creature loses all abilities.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) => {
           const h = wMap.get(hostId);
           return h && !h.phasedOut && h.instance.zone === 'battlefield' ? [hostId] : [];
@@ -1333,6 +1654,7 @@ function collectLayer6Effects(
         description: "Enchanted player's creatures lose all abilities.",
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: true,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -1352,6 +1674,7 @@ function collectLayer6Effects(
             w.abilitiesRemoved = true;
             w.keywords.clear();
             w.producedMana = [];
+            w.layerGrantedMana = [];
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '6',
@@ -1379,6 +1702,7 @@ function collectLayer6Effects(
         description: `Creatures you control have ${kw}. Opponents' creatures lose ${kw} and can't have or gain ${kw}.`,
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: false,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -1429,6 +1753,7 @@ function collectLayer6Effects(
           'Creatures you control have flying, first strike, vigilance, trample, haste, protection from black, and protection from red.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: false,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -1478,6 +1803,7 @@ function collectLayer6Effects(
         description: 'Creatures you control have flying and indestructible.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: false,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -1526,6 +1852,7 @@ function collectLayer6Effects(
         description: 'Equipped creature has haste and shroud.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: false,
         getAffectedIds: (wMap) => {
           const hostId = src.instance.attachedTo;
           if (!hostId) return [];
@@ -1567,6 +1894,7 @@ function collectLayer6Effects(
         description: 'Equipped creature has hexproof and haste.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: false,
         getAffectedIds: (wMap) => {
           const hostId = src.instance.attachedTo;
           if (!hostId) return [];
@@ -1608,6 +1936,7 @@ function collectLayer6Effects(
         description: "Equipped creature can't be blocked and has shroud.",
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: false,
         getAffectedIds: (wMap) => {
           const hostId = src.instance.attachedTo;
           if (!hostId) return [];
@@ -1648,6 +1977,7 @@ function collectLayer6Effects(
         description: 'Lands you control have "{T}: Add one mana of any color."',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
+        canCauseDependency: false,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -1669,7 +1999,11 @@ function collectLayer6Effects(
             ) {
               continue;
             }
-            for (const c of WUBRG_ORDER) addUnique(w.producedMana, c);
+            for (const c of WUBRG_ORDER) {
+              addUnique(w.producedMana, c);
+              addUnique(w.layerGrantedMana, c);
+            }
+            w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '6',
@@ -1686,65 +2020,77 @@ function collectLayer6Effects(
     }
 
     // Generic compiled static_anthem keyword grants (e.g. Levitation, Fervor, custom Equipment/Auras/Lords)
-    if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName) && src.activeOracleText.length > 0) {
-      const compiled = compileCard(src.instance.card);
-      for (let eIdx = 0; eIdx < compiled.effects.length; eIdx++) {
-        const eff = compiled.effects[eIdx];
-        if (eff.timing !== 'static') continue;
-        for (let aIdx = 0; aIdx < eff.actions.length; aIdx++) {
-          const act = eff.actions[aIdx];
-          if (act.type !== 'static_anthem' || !act.keywords || act.keywords.length === 0) continue;
-          const kwsToGrant = [...act.keywords];
-          const scope = act.scope;
-          effects.push({
-            id: `L6_anthem_${bfId}_${eIdx}_${aIdx}`,
-            layer: '6',
-            sourceInstanceId: bfId,
-            sourceName: src.activeName,
-            description: `Grants ${kwsToGrant.join(', ')} (${scope}).`,
-            timestamp: src.timestamp,
-            requiresSourceAbilities: true,
-            getAffectedIds: (wMap) =>
-              state.zones.battlefield.filter((id) => {
-                const w = wMap.get(id);
-                if (!w || w.phasedOut || !isWorkingCreature(w)) return false;
-                if (scope === 'own_creatures') {
-                  return w.instance.controllerId === src.instance.controllerId;
-                }
-                if (scope === 'other_own_creatures') {
-                  return w.instance.controllerId === src.instance.controllerId && id !== bfId;
-                }
-                if (scope === 'equipped_or_enchanted') {
-                  return src.instance.attachedTo === id;
-                }
-                return false;
-              }),
-            apply: (wMap, recordLog) => {
-              for (const id of state.zones.battlefield) {
-                const w = wMap.get(id);
-                if (!w || w.phasedOut || !isWorkingCreature(w)) continue;
-                const applies =
-                  (scope === 'own_creatures' &&
-                    w.instance.controllerId === src.instance.controllerId) ||
-                  (scope === 'other_own_creatures' &&
-                    w.instance.controllerId === src.instance.controllerId &&
-                    id !== bfId) ||
-                  (scope === 'equipped_or_enchanted' && src.instance.attachedTo === id);
-                if (!applies) continue;
-                for (const kw of kwsToGrant) addKeywordToWorking(w, kw);
-                if (recordLog) {
-                  w.appliedEffects.push({
-                    layer: '6',
-                    sourceInstanceId: bfId,
-                    sourceName: src.activeName,
-                    description: `Grants ${kwsToGrant.join(', ')}.`,
-                    timestamp: src.timestamp,
-                  });
-                }
+    if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName)) {
+      const l6Anthems = getLayerCardStaticMeta(src).l6Anthems;
+      for (let i = 0; i < l6Anthems.length; i++) {
+        const anthem = l6Anthems[i];
+        const kwsToGrant = anthem.keywords;
+        const scope = anthem.scope;
+        effects.push({
+          id: `L6_anthem_${bfId}_${anthem.eIdx}_${anthem.aIdx}`,
+          layer: '6',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: `Grants ${kwsToGrant.join(', ')} (${scope}).`,
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: (wMap) =>
+            state.zones.battlefield.filter((id) => {
+              const w = wMap.get(id);
+              if (!w || w.phasedOut || !isWorkingCreature(w)) return false;
+              if (scope === 'own_creatures') {
+                return w.instance.controllerId === src.instance.controllerId;
               }
-            },
-          });
-        }
+              if (scope === 'other_own_creatures') {
+                return w.instance.controllerId === src.instance.controllerId && id !== bfId;
+              }
+              if (scope === 'equipped_or_enchanted') {
+                return src.instance.attachedTo === id;
+              }
+              return false;
+            }),
+          apply: (wMap, recordLog) => {
+            if (scope === 'equipped_or_enchanted') {
+              const hostId = src.instance.attachedTo;
+              if (!hostId) return;
+              const w = wMap.get(hostId);
+              if (!w || w.bfIndex < 0 || w.phasedOut || !isWorkingCreature(w)) return;
+              for (const kw of kwsToGrant) addKeywordToWorking(w, kw);
+              if (recordLog) {
+                w.appliedEffects.push({
+                  layer: '6',
+                  sourceInstanceId: bfId,
+                  sourceName: src.activeName,
+                  description: `Grants ${kwsToGrant.join(', ')}.`,
+                  timestamp: src.timestamp,
+                });
+              }
+              return;
+            }
+            for (const id of state.zones.battlefield) {
+              const w = wMap.get(id);
+              if (!w || w.phasedOut || !isWorkingCreature(w)) continue;
+              const applies =
+                (scope === 'own_creatures' &&
+                  w.instance.controllerId === src.instance.controllerId) ||
+                (scope === 'other_own_creatures' &&
+                  w.instance.controllerId === src.instance.controllerId &&
+                  id !== bfId);
+              if (!applies) continue;
+              for (const kw of kwsToGrant) addKeywordToWorking(w, kw);
+              if (recordLog) {
+                w.appliedEffects.push({
+                  layer: '6',
+                  sourceInstanceId: bfId,
+                  sourceName: src.activeName,
+                  description: `Grants ${kwsToGrant.join(', ')}.`,
+                  timestamp: src.timestamp,
+                });
+              }
+            }
+          },
+        });
       }
     }
   }
@@ -1768,6 +2114,7 @@ function collectLayer6Effects(
         description: `Granted keywords: ${granted.join(', ')}.`,
         timestamp: grantedTs,
         requiresSourceAbilities: false,
+        canCauseDependency: false,
         getAffectedIds: () => [bfId],
         apply: (wMap, recordLog) => {
           const target = wMap.get(bfId);
@@ -1803,6 +2150,7 @@ function collectLayer6Effects(
         description: `Temporary keywords until end of turn: ${tempKws.join(', ')}.`,
         timestamp: tempTs,
         requiresSourceAbilities: false,
+        canCauseDependency: false,
         getAffectedIds: () => [bfId],
         apply: (wMap, recordLog) => {
           const target = wMap.get(bfId);
@@ -2070,9 +2418,9 @@ function evaluateCdaStarValue(
 function applyLayer7aCdas(state: GameState, working: Map<string, WorkingCardState>): void {
   for (const [, w] of working) {
     if (!w.powerSpec.hasStar && !w.toughnessSpec.hasStar) continue;
-    // If on the battlefield and abilities were removed (e.g. Dress Down, Humility, Blood Moon + Ashaya),
+    // If on the battlefield and abilities were removed (e.g. Dress Down, Humility, Blood Moon + Ashaya) or face-down (CR 708.2),
     // the CDA no longer exists and CR 208.2a treats `*` as 0.
-    if (w.instance.zone === 'battlefield' && (w.abilitiesRemoved || w.phasedOut)) {
+    if (w.instance.zone === 'battlefield' && (w.abilitiesRemoved || w.phasedOut || w.instance.faceDown)) {
       continue;
     }
     const starVal = evaluateCdaStarValue(state, w, working);
@@ -2115,7 +2463,7 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut) continue;
+    if (!src || src.phasedOut || src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
 
@@ -2189,14 +2537,10 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
       continue;
     }
 
-    // Generic Oracle-text base P/T setting static abilities
-    const basePtMatch = src.activeOracleText.match(
-      /(all creatures|other creatures|creatures you control|creatures your opponents control|equipped creature|enchanted creature)\s+(?:have|has)\s+base power and toughness\s+(\d+)\/(\d+)/i
-    );
-    if (basePtMatch) {
-      const scope = basePtMatch[1].toLowerCase();
-      const setP = parseInt(basePtMatch[2], 10);
-      const setT = parseInt(basePtMatch[3], 10);
+    // Generic Oracle-text base P/T setting static abilities (WeakMap-cached per CardData!)
+    const basePtSpec = getLayerCardStaticMeta(src).l7bBasePt;
+    if (basePtSpec) {
+      const { scope, setP, setT } = basePtSpec;
       setters.push({
         sourceInstanceId: bfId,
         sourceName: src.activeName,
@@ -2311,7 +2655,7 @@ function applyLayer7cModifiersAndCounters(
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved) continue;
+    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
 
@@ -2378,63 +2722,51 @@ function applyLayer7cModifiersAndCounters(
       continue;
     }
 
-    if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName) && src.activeOracleText.length > 0) {
-      const compiled = compileCard(src.instance.card);
-      let foundCompiledPt = false;
-      for (const eff of compiled.effects) {
-        if (eff.timing !== 'static') continue;
-        for (const act of eff.actions) {
-          if (act.type !== 'static_anthem') continue;
-          if (act.powerMod === 0 && act.toughnessMod === 0) continue;
-          foundCompiledPt = true;
-          const scope = act.scope;
-          mods.push({
-            sourceInstanceId: bfId,
-            sourceName: src.activeName,
-            timestamp: src.timestamp,
-            powerDelta: act.powerMod,
-            toughnessDelta: act.toughnessMod,
-            matches: (t) => {
-              if (t.phasedOut || !isWorkingCreature(t)) return false;
-              if (scope === 'own_creatures') {
-                return t.instance.controllerId === src.instance.controllerId;
-              }
-              if (scope === 'other_own_creatures') {
-                return (
-                  t.instance.controllerId === src.instance.controllerId &&
-                  t.instance.instanceId !== bfId
-                );
-              }
-              if (scope === 'equipped_or_enchanted') {
-                return src.instance.attachedTo === t.instance.instanceId;
-              }
-              return false;
-            },
-          });
-        }
+    if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName)) {
+      const meta = getLayerCardStaticMeta(src);
+      const l7cAnthems = meta.l7cAnthems;
+      for (let i = 0; i < l7cAnthems.length; i++) {
+        const act = l7cAnthems[i];
+        const scope = act.scope;
+        mods.push({
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          timestamp: src.timestamp,
+          powerDelta: act.powerMod,
+          toughnessDelta: act.toughnessMod,
+          matches: (t) => {
+            if (t.phasedOut || !isWorkingCreature(t)) return false;
+            if (scope === 'own_creatures') {
+              return t.instance.controllerId === src.instance.controllerId;
+            }
+            if (scope === 'other_own_creatures') {
+              return (
+                t.instance.controllerId === src.instance.controllerId &&
+                t.instance.instanceId !== bfId
+              );
+            }
+            if (scope === 'equipped_or_enchanted') {
+              return src.instance.attachedTo === t.instance.instanceId;
+            }
+            return false;
+          },
+        });
       }
 
       // Also catch symmetric / opponent-scoped static anthems not yet parsed by compiler
-      if (!foundCompiledPt) {
-        const oppMatch = src.activeOracleText.match(
-          /(all creatures|creatures your opponents control)\s+get\s+([+-]\d+)\/([+-]\d+)/i
-        );
-        if (oppMatch) {
-          const scope = oppMatch[1].toLowerCase();
-          const pMod = parseInt(oppMatch[2], 10);
-          const tMod = parseInt(oppMatch[3], 10);
-          mods.push({
-            sourceInstanceId: bfId,
-            sourceName: src.activeName,
-            timestamp: src.timestamp,
-            powerDelta: pMod,
-            toughnessDelta: tMod,
-            matches: (t) =>
-              !t.phasedOut &&
-              isWorkingCreature(t) &&
-              (scope === 'all creatures' || t.instance.controllerId !== src.instance.controllerId),
-          });
-        }
+      if (meta.l7cOppDebuff) {
+        const { scope, pMod, tMod } = meta.l7cOppDebuff;
+        mods.push({
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          timestamp: src.timestamp,
+          powerDelta: pMod,
+          toughnessDelta: tMod,
+          matches: (t) =>
+            !t.phasedOut &&
+            isWorkingCreature(t) &&
+            (scope === 'all creatures' || t.instance.controllerId !== src.instance.controllerId),
+        });
       }
     }
   }
@@ -2499,13 +2831,27 @@ function applyLayer7cModifiersAndCounters(
     let totalCounterP = 0;
     let totalCounterT = 0;
     let hasPtCounters = false;
-    for (const [counterKey, count] of Object.entries(inst.counters ?? {})) {
-      if (!count) continue;
-      const ptMatch = counterKey.match(/^([+-]\d+)\/([+-]\d+)$/);
-      if (ptMatch) {
-        hasPtCounters = true;
-        totalCounterP += count * parseInt(ptMatch[1], 10);
-        totalCounterT += count * parseInt(ptMatch[2], 10);
+    const instCounters = inst.counters;
+    if (instCounters) {
+      for (const counterKey in instCounters) {
+        const count = instCounters[counterKey];
+        if (!count) continue;
+        if (counterKey === '+1/+1') {
+          hasPtCounters = true;
+          totalCounterP += count;
+          totalCounterT += count;
+        } else if (counterKey === '-1/-1') {
+          hasPtCounters = true;
+          totalCounterP -= count;
+          totalCounterT -= count;
+        } else {
+          const ptMatch = counterKey.match(/^([+-]\d+)\/([+-]\d+)$/);
+          if (ptMatch) {
+            hasPtCounters = true;
+            totalCounterP += count * parseInt(ptMatch[1], 10);
+            totalCounterT += count * parseInt(ptMatch[2], 10);
+          }
+        }
       }
     }
     if (hasPtCounters) {
@@ -2528,14 +2874,12 @@ function applyLayer7cModifiersAndCounters(
  */
 function applyLayer7dSwitches(state: GameState, working: Map<string, WorkingCardState>): void {
   // Count static attachment switchers per host
-  const attachmentSwitches = new Map<string, Array<{ id: string; name: string; ts: LayerTimestamp }>>();
+  let attachmentSwitches: Map<string, Array<{ id: string; name: string; ts: LayerTimestamp }>> | null = null;
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved) continue;
-    if (
-      src.instance.attachedTo &&
-      /switch (?:enchanted|equipped) creature's power and toughness/i.test(src.activeOracleText)
-    ) {
+    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
+    if (src.instance.attachedTo && getLayerCardStaticMeta(src).isAttachmentPtSwitcher) {
+      if (!attachmentSwitches) attachmentSwitches = new Map();
       const list = attachmentSwitches.get(src.instance.attachedTo) ?? [];
       list.push({ id: bfId, name: src.activeName, ts: src.timestamp });
       attachmentSwitches.set(src.instance.attachedTo, list);
@@ -2549,8 +2893,9 @@ function applyLayer7dSwitches(state: GameState, working: Map<string, WorkingCard
 
     const counterSwitches = Math.max(0, target.instance.counters?.['__switch_pt'] ?? 0);
     let noteSwitch = 0;
-    if (typeof target.instance.notes === 'string' && target.instance.notes.length > 0) {
-      const tokens = target.instance.notes
+    const notes = target.instance.notes;
+    if (typeof notes === 'string' && notes.length > 0 && notes.toLowerCase().includes('__switch_pt')) {
+      const tokens = notes
         .split(/[|;,\s]+/)
         .map((t) => t.trim().toLowerCase())
         .filter(Boolean);
@@ -2569,8 +2914,8 @@ function applyLayer7dSwitches(state: GameState, working: Map<string, WorkingCard
         }
       }
     }
-    const attached = attachmentSwitches.get(bfId) ?? [];
-    const totalSwitches = counterSwitches + noteSwitch + attached.length;
+    const attached = attachmentSwitches?.get(bfId);
+    const totalSwitches = counterSwitches + noteSwitch + (attached ? attached.length : 0);
 
     if (totalSwitches > 0) {
       if (totalSwitches % 2 === 1) {
@@ -2580,36 +2925,73 @@ function applyLayer7dSwitches(state: GameState, working: Map<string, WorkingCard
       }
       target.appliedEffects.push({
         layer: '7d',
-        sourceInstanceId: attached[0]?.id ?? bfId,
-        sourceName: attached[0]?.name ?? 'P/T Switch Effect',
+        sourceInstanceId: attached?.[0]?.id ?? bfId,
+        sourceName: attached?.[0]?.name ?? 'P/T Switch Effect',
         description: `Switched power and toughness (${totalSwitches}x -> ${target.power}/${target.toughness}).`,
-        timestamp: attached[0]?.ts ?? { turn: state.turnNumber, order: target.bfIndex },
+        timestamp: attached?.[0]?.ts ?? { turn: state.turnNumber, order: target.bfIndex },
       });
     }
   }
+}
+
+interface ActiveEnteredTappedStax {
+  instanceId: string;
+  controllerId: string;
+  kind: 'blind_obedience' | 'kismet' | 'authority' | 'thalia' | 'root_maze';
+}
+
+interface EnteredTappedStaxContext {
+  stax: ActiveEnteredTappedStax[];
+  hasMycosynth: boolean;
+  ashayaControllers: Set<string>;
+}
+
+function collectEnteredTappedStaxContext(
+  state: GameState,
+  working: Map<string, WorkingCardState>
+): EnteredTappedStaxContext | null {
+  let stax: ActiveEnteredTappedStax[] | null = null;
+  let hasMycosynth = false;
+  let ashayaControllers: Set<string> | null = null;
+
+  for (const bfId of state.zones.battlefield) {
+    const perm = working.get(bfId);
+    if (!perm || perm.phasedOut || perm.abilitiesRemoved) continue;
+    const lower = perm.activeName.trim().toLowerCase();
+    if (lower === 'mycosynth lattice') {
+      hasMycosynth = true;
+    } else if (lower === 'ashaya, soul of the wild') {
+      (ashayaControllers ??= new Set()).add(perm.instance.controllerId);
+    } else if (lower === 'blind obedience') {
+      (stax ??= []).push({ instanceId: bfId, controllerId: perm.instance.controllerId, kind: 'blind_obedience' });
+    } else if (lower === 'kismet' || lower === 'frozen aether' || lower === 'loxodon gatekeeper') {
+      (stax ??= []).push({ instanceId: bfId, controllerId: perm.instance.controllerId, kind: 'kismet' });
+    } else if (lower === 'authority of the consuls') {
+      (stax ??= []).push({ instanceId: bfId, controllerId: perm.instance.controllerId, kind: 'authority' });
+    } else if (lower === 'thalia, heretic cathar') {
+      (stax ??= []).push({ instanceId: bfId, controllerId: perm.instance.controllerId, kind: 'thalia' });
+    } else if (lower === 'root maze') {
+      (stax ??= []).push({ instanceId: bfId, controllerId: perm.instance.controllerId, kind: 'root_maze' });
+    }
+  }
+
+  if (!stax) return null;
+  return {
+    stax,
+    hasMycosynth,
+    ashayaControllers: ashayaControllers ?? new Set(),
+  };
 }
 
 /**
  * Determine whether `target` has an entered-tapped replacement override active from battlefield stax
  * (Blind Obedience, Kismet, Frozen Aether, Authority of the Consuls, Thalia, Root Maze).
  */
-const ENTERED_TAPPED_STAX_NAMES = new Set([
-  'blind obedience',
-  'kismet',
-  'frozen aether',
-  'loxodon gatekeeper',
-  'authority of the consuls',
-  'thalia, heretic cathar',
-  'root maze',
-]);
-
-function computeEnteredTappedOverride(
-  state: GameState,
+function computeEnteredTappedOverrideFast(
   target: WorkingCardState,
-  working: Map<string, WorkingCardState>,
-  staxIds?: readonly string[]
+  ctx: EnteredTappedStaxContext | null
 ): boolean {
-  if (staxIds && staxIds.length === 0) return false;
+  if (!ctx) return false;
   let isArt = isWorkingArtifact(target);
   const isCrea = isWorkingCreature(target);
   let isLnd = isWorkingLand(target);
@@ -2617,47 +2999,175 @@ function computeEnteredTappedOverride(
 
   // CR 614.12 lookahead when permanent is not yet on the battlefield
   if (target.instance.zone !== 'battlefield') {
-    for (const bfId of state.zones.battlefield) {
-      const perm = working.get(bfId);
-      if (!perm || perm.phasedOut || perm.abilitiesRemoved) continue;
-      const lower = perm.activeName.trim().toLowerCase();
-      if (lower === 'mycosynth lattice') isArt = true;
-      if (
-        lower === 'ashaya, soul of the wild' &&
-        !target.instance.isToken &&
-        isCrea &&
-        perm.instance.controllerId === target.instance.controllerId
-      ) {
-        isLnd = true;
-      }
+    if (ctx.hasMycosynth) isArt = true;
+    if (!target.instance.isToken && isCrea && ctx.ashayaControllers.has(target.instance.controllerId)) {
+      isLnd = true;
     }
   }
 
-  const scanIds = staxIds ?? state.zones.battlefield;
-  for (const bfId of scanIds) {
-    if (bfId === target.instance.instanceId) continue;
-    const stax = working.get(bfId);
-    if (!stax || stax.phasedOut || stax.abilitiesRemoved) continue;
-
-    const lower = stax.activeName.trim().toLowerCase();
-    const isOpponent = stax.instance.controllerId !== target.instance.controllerId;
-
-    if (lower === 'blind obedience' && isOpponent && (isArt || isCrea)) return true;
-    if (
-      (lower === 'kismet' || lower === 'frozen aether' || lower === 'loxodon gatekeeper') &&
-      isOpponent &&
-      (isArt || isCrea || isLnd)
-    ) {
-      return true;
-    }
-    if (lower === 'authority of the consuls' && isOpponent && isCrea) return true;
-    if (lower === 'thalia, heretic cathar' && isOpponent && (isCrea || (isLnd && !isBasic))) {
-      return true;
-    }
-    if (lower === 'root maze' && (isArt || isLnd)) return true;
+  for (let i = 0; i < ctx.stax.length; i++) {
+    const s = ctx.stax[i];
+    if (s.instanceId === target.instance.instanceId) continue;
+    const isOpponent = s.controllerId !== target.instance.controllerId;
+    if (s.kind === 'blind_obedience' && isOpponent && (isArt || isCrea)) return true;
+    if (s.kind === 'kismet' && isOpponent && (isArt || isCrea || isLnd)) return true;
+    if (s.kind === 'authority' && isOpponent && isCrea) return true;
+    if (s.kind === 'thalia' && isOpponent && (isCrea || (isLnd && !isBasic))) return true;
+    if (s.kind === 'root_maze' && (isArt || isLnd)) return true;
   }
 
   return false;
+}
+
+interface CachedBaseFaceTemplate {
+  activeName: string;
+  activeOracleText: string;
+  activeManaCost: string;
+  isTokenPrefix: boolean;
+  supertypes: readonly string[];
+  cardTypes: readonly string[];
+  subtypes: readonly string[];
+  canonicalTypeLine: string;
+  colors: readonly ManaColor[];
+  producedMana: readonly ManaColor[];
+  keywordEntries: ReadonlyArray<readonly [string, string]>;
+  powerSpec: StarStatSpec;
+  toughnessSpec: StarStatSpec;
+  initialPower: number | null;
+  initialToughness: number | null;
+}
+
+interface CachedBaseFaceRoot {
+  name: string;
+  typeLine: string;
+  oracleText: string | undefined;
+  manaCost: string | undefined;
+  power: string | undefined;
+  toughness: string | undefined;
+  keywords: readonly string[] | undefined;
+  producedMana: readonly ManaColor[] | undefined;
+  colors: readonly ManaColor[] | undefined;
+  cardFaces: CardInstance['card']['cardFaces'];
+  defaultFace: CachedBaseFaceTemplate | null;
+  extraFaces?: Map<number, CachedBaseFaceTemplate>;
+}
+
+const baseFaceTemplateCache = new WeakMap<CardInstance['card'], CachedBaseFaceRoot>();
+
+function buildBaseFaceTemplate(instance: CardInstance): CachedBaseFaceTemplate {
+  const face = getEffectiveFace(instance);
+  const parsedTypeCached = parseTypeLineCached(face.typeLine);
+  const powerSpec = parseStarStat(face.power);
+  const toughnessSpec = parseStarStat(face.toughness);
+
+  const hasCreatureType = parsedTypeCached.cardTypes.includes('Creature');
+  const initialPower = powerSpec.hasStar
+    ? powerSpec.offset // CR 208.2a: * defaults to 0 if CDA does not apply
+    : powerSpec.fixedValue !== null
+      ? powerSpec.fixedValue
+      : hasCreatureType
+        ? 0
+        : null;
+  const initialToughness = toughnessSpec.hasStar
+    ? toughnessSpec.offset
+    : toughnessSpec.fixedValue !== null
+      ? toughnessSpec.fixedValue
+      : hasCreatureType
+        ? 0
+        : null;
+
+  const kwMap = new Map<string, string>();
+  for (const kw of instance.card.keywords ?? []) {
+    const trimmed = kw.trim();
+    if (trimmed) kwMap.set(trimmed.toLowerCase(), trimmed);
+  }
+  const keywordEntries: Array<readonly [string, string]> = [];
+  for (const [k, v] of kwMap) {
+    keywordEntries.push([k, v]);
+  }
+
+  const rawProduced: ManaColor[] = [...(instance.card.producedMana ?? [])];
+  for (const sub of parsedTypeCached.subtypes) {
+    if (BASIC_SUBTYPE_TO_MANA[sub]) {
+      addUnique(rawProduced, BASIC_SUBTYPE_TO_MANA[sub]);
+    }
+  }
+  const producedMana = sortManaColors(rawProduced, true);
+
+  const rawColors: ManaColor[] = [];
+  for (const c of face.colors ?? []) {
+    if (c !== 'C') rawColors.push(c);
+  }
+  const colors = sortManaColors(rawColors, false);
+
+  return {
+    activeName: face.name,
+    activeOracleText: face.oracleText,
+    activeManaCost: face.manaCost,
+    isTokenPrefix: parsedTypeCached.isTokenPrefix,
+    supertypes: parsedTypeCached.supertypes,
+    cardTypes: parsedTypeCached.cardTypes,
+    subtypes: parsedTypeCached.subtypes,
+    canonicalTypeLine: parsedTypeCached.canonicalTypeLine,
+    colors,
+    producedMana,
+    keywordEntries,
+    powerSpec,
+    toughnessSpec,
+    initialPower,
+    initialToughness,
+  };
+}
+
+function getBaseFaceTemplate(instance: CardInstance): CachedBaseFaceTemplate {
+  const card = instance.card;
+  const faceIdx = instance.activeFaceIndex;
+  let root = baseFaceTemplateCache.get(card);
+  if (
+    !root ||
+    root.name !== card.name ||
+    root.typeLine !== card.typeLine ||
+    root.oracleText !== card.oracleText ||
+    root.manaCost !== card.manaCost ||
+    root.power !== card.power ||
+    root.toughness !== card.toughness ||
+    root.keywords !== card.keywords ||
+    root.producedMana !== card.producedMana ||
+    root.colors !== card.colors ||
+    root.cardFaces !== card.cardFaces
+  ) {
+    root = {
+      name: card.name,
+      typeLine: card.typeLine,
+      oracleText: card.oracleText,
+      manaCost: card.manaCost,
+      power: card.power,
+      toughness: card.toughness,
+      keywords: card.keywords,
+      producedMana: card.producedMana,
+      colors: card.colors,
+      cardFaces: card.cardFaces,
+      defaultFace: null,
+    };
+    baseFaceTemplateCache.set(card, root);
+  }
+  if (faceIdx === undefined) {
+    if (!root.defaultFace) {
+      root.defaultFace = buildBaseFaceTemplate(instance);
+    }
+    return root.defaultFace;
+  }
+  let extra = root.extraFaces;
+  if (!extra) {
+    extra = new Map<number, CachedBaseFaceTemplate>();
+    root.extraFaces = extra;
+  }
+  let tmpl = extra.get(faceIdx);
+  if (!tmpl) {
+    tmpl = buildBaseFaceTemplate(instance);
+    extra.set(faceIdx, tmpl);
+  }
+  return tmpl;
 }
 
 /**
@@ -2670,36 +3180,16 @@ export function evaluateContinuousEffects(
   state: GameState,
   options?: { battlefieldOnly?: boolean; includeInstanceIds?: string[] }
 ): Record<string, ComputedCardCharacteristics> {
-  const bfIndexMap = new Map<string, number>();
-  for (let i = 0; i < state.zones.battlefield.length; i++) {
-    bfIndexMap.set(state.zones.battlefield[i], i);
-  }
+  const bf = state.zones.battlefield;
+  const cards = state.cards;
+  const bfOnlyNoExtras = Boolean(
+    options?.battlefieldOnly && (!options.includeInstanceIds || options.includeInstanceIds.length === 0)
+  );
 
   // Layer 0 / Layer 1: Baseline copiable characteristics (including face-down & DFC active face)
   const working = new Map<string, WorkingCardState>();
 
-  const targetIds: string[] = [];
-  if (options?.battlefieldOnly) {
-    for (const bfId of state.zones.battlefield) {
-      if (state.cards[bfId]) targetIds.push(bfId);
-    }
-    if (options.includeInstanceIds) {
-      for (const extraId of options.includeInstanceIds) {
-        if (!bfIndexMap.has(extraId) && state.cards[extraId]) {
-          targetIds.push(extraId);
-        }
-      }
-    }
-  } else {
-    for (const id of Object.keys(state.cards)) {
-      targetIds.push(id);
-    }
-  }
-
-  for (const instanceId of targetIds) {
-    const instance = state.cards[instanceId];
-    if (!instance) continue;
-    const bfIndex = bfIndexMap.get(instanceId) ?? -1;
+  const initWorkingEntry = (instanceId: string, instance: CardInstance, bfIndex: number) => {
     const phasedOut = checkPhasedOut(instance);
 
     if (instance.zone === 'battlefield' && instance.faceDown) {
@@ -2713,8 +3203,11 @@ export function evaluateContinuousEffects(
         supertypes: [],
         cardTypes: ['Creature'],
         subtypes: [],
+        canonicalTypeLine: 'Creature',
         colors: [],
         producedMana: [],
+        layerGrantedMana: [],
+        producedManaDirty: false,
         keywords: new Map(),
         cantHaveKeywords: new Set(),
         abilitiesRemoved: false,
@@ -2729,77 +3222,81 @@ export function evaluateContinuousEffects(
         timestamp: getPermanentTimestamp(instance, bfIndex),
         appliedEffects: [],
       });
-      continue;
+      return;
     }
 
-    const face = getEffectiveFace(instance);
-    const parsedType = parseTypeLine(face.typeLine);
-    const powerSpec = parseStarStat(face.power);
-    const toughnessSpec = parseStarStat(face.toughness);
-
-    const hasCreatureType = parsedType.cardTypes.includes('Creature');
-    const initialPower = powerSpec.hasStar
-      ? powerSpec.offset // CR 208.2a: * defaults to 0 if CDA does not apply
-      : powerSpec.fixedValue !== null
-        ? powerSpec.fixedValue
-        : hasCreatureType
-          ? 0
-          : null;
-    const initialToughness = toughnessSpec.hasStar
-      ? toughnessSpec.offset
-      : toughnessSpec.fixedValue !== null
-        ? toughnessSpec.fixedValue
-        : hasCreatureType
-          ? 0
-          : null;
-
+    const base = getBaseFaceTemplate(instance);
     const keywords = new Map<string, string>();
-    for (const kw of instance.card.keywords ?? []) {
-      const trimmed = kw.trim();
-      if (trimmed) keywords.set(trimmed.toLowerCase(), trimmed);
+    const kwEntries = base.keywordEntries;
+    for (let k = 0; k < kwEntries.length; k++) {
+      keywords.set(kwEntries[k][0], kwEntries[k][1]);
     }
-
-    const producedMana: ManaColor[] = [...(instance.card.producedMana ?? [])];
-    for (const sub of parsedType.subtypes) {
-      if (BASIC_SUBTYPE_TO_MANA[sub]) {
-        addUnique(producedMana, BASIC_SUBTYPE_TO_MANA[sub]);
-      }
-    }
-
-    const colors = sortManaColors(
-      (face.colors ?? []).filter((c): c is ManaColor => c !== 'C'),
-      false
-    );
 
     working.set(instanceId, {
       instance,
-      activeName: face.name,
-      activeOracleText: face.oracleText,
-      activeManaCost: face.manaCost,
-      isTokenPrefix: parsedType.isTokenPrefix,
-      supertypes: parsedType.supertypes,
-      cardTypes: parsedType.cardTypes,
-      subtypes: parsedType.subtypes,
-      colors,
-      producedMana: sortManaColors(producedMana, true),
+      activeName: base.activeName,
+      activeOracleText: base.activeOracleText,
+      activeManaCost: base.activeManaCost,
+      isTokenPrefix: base.isTokenPrefix,
+      supertypes: base.supertypes.length === 0 ? [] : base.supertypes.slice(),
+      cardTypes: base.cardTypes.length === 0 ? [] : base.cardTypes.slice(),
+      subtypes: base.subtypes.length === 0 ? [] : base.subtypes.slice(),
+      canonicalTypeLine: base.canonicalTypeLine,
+      colors: base.colors.length === 0 ? [] : base.colors.slice(),
+      producedMana: base.producedMana.length === 0 ? [] : base.producedMana.slice(),
+      layerGrantedMana: [],
+      producedManaDirty: false,
       keywords,
       cantHaveKeywords: new Set(),
       abilitiesRemoved: false,
-      powerSpec,
-      toughnessSpec,
-      power: initialPower,
-      toughness: initialToughness,
-      basePower: initialPower,
-      baseToughness: initialToughness,
+      powerSpec: base.powerSpec,
+      toughnessSpec: base.toughnessSpec,
+      power: base.initialPower,
+      toughness: base.initialToughness,
+      basePower: base.initialPower,
+      baseToughness: base.initialToughness,
       phasedOut,
       bfIndex,
       timestamp: getPermanentTimestamp(instance, bfIndex),
       appliedEffects: [],
     });
+  };
+
+  if (bfOnlyNoExtras) {
+    for (let i = 0; i < bf.length; i++) {
+      const bfId = bf[i];
+      const instance = cards[bfId];
+      if (instance) initWorkingEntry(bfId, instance, i);
+    }
+  } else {
+    const bfIndexMap = new Map<string, number>();
+    for (let i = 0; i < bf.length; i++) {
+      bfIndexMap.set(bf[i], i);
+    }
+    if (options?.battlefieldOnly) {
+      for (let i = 0; i < bf.length; i++) {
+        const bfId = bf[i];
+        const instance = cards[bfId];
+        if (instance) initWorkingEntry(bfId, instance, i);
+      }
+      if (options.includeInstanceIds) {
+        for (const extraId of options.includeInstanceIds) {
+          if (!bfIndexMap.has(extraId)) {
+            const instance = cards[extraId];
+            if (instance) initWorkingEntry(extraId, instance, -1);
+          }
+        }
+      }
+    } else {
+      for (const id in cards) {
+        initWorkingEntry(id, cards[id], bfIndexMap.get(id) ?? -1);
+      }
+    }
   }
 
   // Layer 4: Type-changing effects (CR 613.8 dependency + CR 613.7 timestamp)
   const layer4Effects = collectLayer4Effects(state, working);
+  const hadLayer4Effects = layer4Effects.length > 0;
   resolveLayerEffectsWithDependencies(layer4Effects, working);
 
   // Manual Base P/T Overrides animate non-creature battlefield permanents (Vehicles, Manlands, Artifacts) in Layer 4
@@ -2812,6 +3309,7 @@ export function evaluateContinuousEffects(
       !w.cardTypes.includes('Creature')
     ) {
       w.cardTypes.push('Creature');
+      w.canonicalTypeLine = null;
       w.appliedEffects.push({
         layer: '4',
         sourceInstanceId: bfId,
@@ -2859,17 +3357,8 @@ export function evaluateContinuousEffects(
   // Layer 7d: P/T switching effects
   applyLayer7dSwitches(state, working);
 
-  // Pre-collect entered-tapped stax sources ONCE so finalize loop stays O(B) instead of O(B^2)!
-  const enteredTappedStaxIds: string[] = [];
-  for (const bfId of state.zones.battlefield) {
-    const stax = working.get(bfId);
-    if (!stax || stax.phasedOut || stax.abilitiesRemoved) continue;
-    if (ENTERED_TAPPED_STAX_NAMES.has(stax.activeName.trim().toLowerCase())) {
-      enteredTappedStaxIds.push(bfId);
-    }
-  }
-
-  // Finalize immutable ComputedCardCharacteristics records
+  // Finalize immutable ComputedCardCharacteristics records (hoist stax detection ONCE per call!)
+  const staxCtx = collectEnteredTappedStaxContext(state, working);
   const results: Record<string, ComputedCardCharacteristics> = {};
   for (const [instanceId, w] of working) {
     const isCrea = isWorkingCreature(w);
@@ -2879,37 +3368,39 @@ export function evaluateContinuousEffects(
     const isEnch = isWorkingEnchantment(w);
     const isPw = isWorkingPlaneswalker(w);
 
-    const finalPower =
-      isCrea ||
-      w.powerSpec.fixedValue !== null ||
-      w.powerSpec.hasStar ||
-      w.instance.basePowerOverride !== undefined
-        ? w.power
-        : null;
-    const finalToughness =
-      isCrea ||
-      w.toughnessSpec.fixedValue !== null ||
-      w.toughnessSpec.hasStar ||
-      w.instance.baseToughnessOverride !== undefined
-        ? w.toughness
-        : null;
+    // CR 208.3: Noncreature permanents on the battlefield have no power/toughness
+    // (printed P/T on cards outside the battlefield or Vehicles stays available when non-battlefield).
+    const isOnBattlefield = w.instance.zone === 'battlefield';
+    const hasPt = isOnBattlefield
+      ? isCrea
+      : isCrea ||
+        w.powerSpec.fixedValue !== null ||
+        w.powerSpec.hasStar ||
+        w.instance.basePowerOverride !== undefined;
+    const finalPower = hasPt ? w.power : null;
+    const finalToughness = hasPt ? w.toughness : null;
 
     results[instanceId] = {
       instanceId,
-      typeLine: buildTypeLine(w.isTokenPrefix, w.supertypes, w.cardTypes, w.subtypes),
-      supertypes: [...w.supertypes],
-      cardTypes: [...w.cardTypes],
-      subtypes: [...w.subtypes],
+      typeLine:
+        !hadLayer4Effects && w.canonicalTypeLine !== null
+          ? w.canonicalTypeLine
+          : buildTypeLine(w.isTokenPrefix, w.supertypes, w.cardTypes, w.subtypes),
+      supertypes: w.supertypes,
+      cardTypes: w.cardTypes,
+      subtypes: w.subtypes,
       power: finalPower,
       toughness: finalToughness,
       basePower: finalPower !== null ? w.basePower : null,
       baseToughness: finalToughness !== null ? w.baseToughness : null,
-      keywords: Array.from(w.keywords.values()),
-      cantHaveKeywords: Array.from(w.cantHaveKeywords.values()),
+      keywords: w.keywords.size === 0 ? [] : Array.from(w.keywords.values()),
+      cantHaveKeywords: w.cantHaveKeywords.size === 0 ? [] : Array.from(w.cantHaveKeywords.values()),
       abilitiesRemoved: w.abilitiesRemoved,
-      colors: sortManaColors(w.colors, false),
-      producedMana: sortManaColors(w.producedMana, true),
-      enteredTappedOverride: computeEnteredTappedOverride(state, w, working, enteredTappedStaxIds),
+      colors: w.colors,
+      producedMana: w.producedManaDirty ? sortManaColors(w.producedMana, true) : w.producedMana,
+      layerGrantedMana:
+        w.layerGrantedMana.length > 0 ? sortManaColors(w.layerGrantedMana, true) : undefined,
+      enteredTappedOverride: computeEnteredTappedOverrideFast(w, staxCtx),
       isCreature: isCrea,
       isLand: isLnd,
       isBasicLand: isBasic,
@@ -2917,7 +3408,7 @@ export function evaluateContinuousEffects(
       isEnchantment: isEnch,
       isPlaneswalker: isPw,
       phasedOut: w.phasedOut,
-      appliedEffects: [...w.appliedEffects],
+      appliedEffects: w.appliedEffects,
     };
   }
 

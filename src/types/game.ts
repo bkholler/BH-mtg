@@ -32,6 +32,7 @@ export type Step =
   | 'cleanup';
 
 export type RulesMode = 'auto' | 'full_manual';
+export type BotDifficulty = 'casual' | 'standard' | 'competitive';
 export type DayNightState = 'day' | 'night' | null;
 
 /** Runtime instance of a card (or token) inside an active game. */
@@ -77,6 +78,12 @@ export interface CardInstance {
   revealedToAll?: boolean;
   /** Privately visible to these specific playerIds (e.g. face-down exile, face-down battlefield, private reveal). */
   visibleToPlayerIds?: string[];
+  /**
+   * Known/revealed hand or library card memory (MTG Arena style):
+   * `['all']` when publicly known to the table, or specific viewer playerIds.
+   * Automatically cleared whenever the card leaves `hand` / `library` or the library is shuffled.
+   */
+  revealedTo?: string[];
 }
 
 export type TargetRef =
@@ -290,7 +297,7 @@ export interface PlayerState {
   uid: string;
   name: string;
   isBot: boolean;
-  botDifficulty?: 'casual' | 'standard';
+  botDifficulty?: BotDifficulty;
   seatIndex: number;
   deckId?: string;
   deckName?: string;
@@ -315,10 +322,24 @@ export interface PlayerState {
   commanders: string[];
   autoPass: boolean;
   holdFullControl: boolean;
+  /** Opt-in MTG Arena-style manual ordering when 2+ simultaneous triggered abilities enter the stack. */
+  manualTriggerOrdering?: boolean;
+  /** Opt-in MTG Arena-style manual combat damage assignment when an attacker is blocked by 2+ creatures. */
+  manualCombatDamageAssignment?: boolean;
   cardsCastThisGame: Record<string, number>;
   cardsCastThisTurn?: number;
   /** Instance IDs of spells cast by this player during the current turn (reset at the start of every turn). */
   castSpellIdsThisTurn?: string[];
+  /** Number of spells cast by this player this turn (synced with `cardsCastThisTurn`). */
+  spellsCastThisTurn?: number;
+  /** Number of creatures that died under this player's control this turn. */
+  creaturesDiedThisTurn?: number;
+  /** Total life gained by this player this turn. */
+  lifeGainedThisTurn?: number;
+  /** Total life lost by this player this turn (including combat damage, noncombat damage, and life payments). */
+  lifeLostThisTurn?: number;
+  /** Number of lands played by this player this turn. */
+  landsPlayedThisTurn?: number;
   deckCardNames?: string[];
 }
 
@@ -420,6 +441,85 @@ export interface PendingChoice {
     approvals: Record<string, boolean>;
   };
   oracleText?: string;
+  /** True when a tutor choice must reveal the chosen card to all players (e.g. Worldly Tutor, Cultivate). */
+  revealTutoredCard?: boolean;
+  /** Simultaneous trigger stack item IDs deferred until this PendingChoice resolves (CR 601.2c -> 603.3). */
+  deferredTriggerOrderIds?: string[];
+}
+
+/** Pending MTG Arena-style APNAP simultaneous trigger ordering prompt. */
+export interface PendingTriggerOrder {
+  id: string;
+  controllerId: string;
+  /** Simultaneous triggers controlled by `controllerId` in default APNAP order (index 0 = bottom / resolves last, last index = top / resolves first). */
+  items: StackItem[];
+  /** Remaining simultaneous triggers waiting in APNAP order behind this controller's batch. */
+  remainingQueue?: StackItem[];
+}
+
+/** Engine-computed blocker combat damage metadata for the multi-blocker assignment UI. */
+export interface CombatDamageBlockerInfo {
+  blockerId: string;
+  cardName: string;
+  power: number;
+  toughness: number;
+  damageMarked: number;
+  remainingToughness: number;
+  /** Minimum damage required for lethal damage (1 if attacker has Deathtouch and remainingToughness > 0, else max(0, remainingToughness)). */
+  lethalNeeded: number;
+  keywords: string[];
+}
+
+/** A single attacker's combat damage assignment payload submitted by `ASSIGN_COMBAT_DAMAGE`. */
+export interface CombatDamageAssignment {
+  attackerId: string;
+  blockerOrder: string[];
+  blockerDamage: Record<string, number>;
+  trampleOverflow?: number;
+}
+
+/** Engine-computed multi-blocked attacker info for the combat damage assignment UI. */
+export interface PendingAttackerDamageInfo {
+  attackerId: string;
+  cardName: string;
+  power: number;
+  toughness: number;
+  hasTrample: boolean;
+  hasDeathtouch: boolean;
+  hasFirstStrike: boolean;
+  hasDoubleStrike: boolean;
+  hasLifelink: boolean;
+  defendingPlayerId: string;
+  defendingPlayerName: string;
+  defendingPlaneswalkerId?: string;
+  defendingPlaneswalkerName?: string;
+  blockers: CombatDamageBlockerInfo[];
+  /** Engine-computed legal default assignment for this attacker. */
+  defaultAssignment: CombatDamageAssignment;
+}
+
+/** Pending MTG Arena-style multi-blocker combat damage assignment prompt. */
+export interface PendingDamageAssignment {
+  id: string;
+  playerId: string;
+  isFirstStrikeStep: boolean;
+  attackers: PendingAttackerDamageInfo[];
+}
+
+/** Deterministic per-turn telemetry counters (reset cleanly at the start of every turn). */
+export interface TurnStats {
+  /** Total spells cast by ALL players this turn (exact Storm count per CR 702.40). */
+  spellsCastThisTurn: number;
+  /** Total creatures that died across ALL players this turn (CR 700.4). */
+  creaturesDiedThisTurn: number;
+  /** Creatures that died under each player's control this turn. */
+  creaturesDiedByPlayer: Record<string, number>;
+  /** Total life gained by each player this turn. */
+  lifeGainedByPlayer: Record<string, number>;
+  /** Total life lost by each player this turn. */
+  lifeLostByPlayer: Record<string, number>;
+  /** Number of lands played by each player this turn. */
+  landsPlayedByPlayer: Record<string, number>;
 }
 
 export interface GameStateSnapshot {
@@ -463,6 +563,12 @@ export interface GameState {
   stack: StackItem[];
   combat: CombatState;
   pendingChoice: PendingChoice | null;
+  /** Pending opt-in APNAP ordering of 2+ simultaneous triggered abilities controlled by one player. */
+  pendingTriggerOrder?: PendingTriggerOrder;
+  /** Pending opt-in combat damage assignment for attacker(s) blocked by 2+ creatures. */
+  pendingDamageAssignment?: PendingDamageAssignment;
+  /** Deterministic per-turn telemetry counters (Storm count, creatures died, life gained/lost, lands played). */
+  turnStats?: TurnStats;
   log: GameLogEntry[];
   rngSeed: number;
   actionSequence: number;
@@ -521,7 +627,30 @@ export type GameAction =
   | { type: 'PASS_PRIORITY'; playerId: string }
   | { type: 'TOGGLE_AUTO_PASS'; playerId: string; enabled?: boolean }
   | { type: 'TOGGLE_FULL_CONTROL'; playerId: string; enabled?: boolean }
+  | {
+      type: 'SET_PLAYER_PREFERENCES';
+      playerId: string;
+      manualTriggerOrdering?: boolean;
+      manualCombatDamageAssignment?: boolean;
+    }
   | { type: 'ADVANCE_STEP'; playerId: string }
+
+  // Simultaneous Trigger Ordering & Multi-Blocker Combat Damage Assignment
+  | {
+      type: 'ORDER_TRIGGERS';
+      playerId: string;
+      /** Bottom-to-top stack order: index 0 resolves LAST (bottom), last index resolves FIRST (top). */
+      orderedItemIds: string[];
+      /** Optional fallback to immediately commit default APNAP order. */
+      autoOrder?: boolean;
+    }
+  | {
+      type: 'ASSIGN_COMBAT_DAMAGE';
+      playerId: string;
+      assignments: CombatDamageAssignment[];
+      /** Optional fallback to immediately commit engine default damage assignments. */
+      useDefault?: boolean;
+    }
 
   // Combat
   | {
@@ -886,6 +1015,22 @@ export type GameAction =
       playerId: string;
       clearHands?: boolean;
       resetLife?: number;
+    }
+
+  // Ephemeral Table Politics / Pointing Arrows (synced via room annotations; zero GameState mutation)
+  | {
+      type: 'TABLE_ARROW';
+      playerId: string;
+      op: 'add' | 'remove' | 'clear';
+      arrow?: {
+        id: string;
+        from: { kind: 'card' | 'player' | 'stack'; id: string };
+        to: { kind: 'card' | 'player' | 'stack'; id: string };
+        label?: string;
+        pinned?: boolean;
+        color?: string;
+      };
+      arrowId?: string;
     };
 
 /** Result of executing a single GameAction in the deterministic rules engine. */

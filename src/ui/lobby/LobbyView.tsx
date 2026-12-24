@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Copy,
   Crown,
+  Eye,
   Hand,
   KeyRound,
   LogOut,
@@ -19,7 +20,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import type { Deck, GameRoom, GameSettings, RulesMode, UserProfile } from '@/types';
+import type { BotDifficulty, Deck, GameRoom, GameSettings, RulesMode, UserProfile } from '@/types';
 import { DEFAULT_GAME_SETTINGS } from '@/engine';
 import { roomService } from '@/services';
 import { ColorIdentityPips } from '@/ui/shared/ManaPips';
@@ -41,7 +42,68 @@ export interface LobbyViewProps {
   onLeaveRoom: () => Promise<void>;
   onStartRoomGame: (room: GameRoom) => Promise<void>;
   onQuickSoloGoldfish: (deck: Deck, rulesMode?: RulesMode) => Promise<void>;
-  onQuickBotPod: (deck: Deck, rulesMode?: RulesMode) => Promise<void>;
+  onQuickBotPod: (deck: Deck, rulesMode?: RulesMode, botDifficulty?: BotDifficulty) => Promise<void>;
+}
+
+const BOT_DIFFICULTY_OPTIONS: Array<{
+  value: BotDifficulty;
+  label: string;
+  chipLabel: string;
+  description: string;
+}> = [
+  {
+    value: 'casual',
+    label: 'Casual',
+    chipLabel: 'Casual',
+    description: 'Relaxed sorcery-speed bots — forgiving attacks and simple blocking.',
+  },
+  {
+    value: 'standard',
+    label: 'Standard',
+    chipLabel: 'Standard',
+    description: 'Balanced Commander bots — solid ramp, threats, counterspells, and favorable blocks.',
+  },
+  {
+    value: 'competitive',
+    label: 'Competitive',
+    chipLabel: 'Sharp',
+    description: 'Sharp optimal bots — archenemy targeting, lethal/21-cmd math, instant removal, and ability engines.',
+  },
+];
+
+function getBotDifficultyChipMeta(difficulty?: BotDifficulty): {
+  chipLabel: string;
+  fullLabel: string;
+  color: string;
+  bg: string;
+  border: string;
+} {
+  const resolved: BotDifficulty = difficulty ?? 'standard';
+  if (resolved === 'casual') {
+    return {
+      chipLabel: 'Casual',
+      fullLabel: 'Casual',
+      color: 'var(--status-success)',
+      bg: 'rgba(52, 211, 153, 0.12)',
+      border: 'rgba(52, 211, 153, 0.35)',
+    };
+  }
+  if (resolved === 'competitive') {
+    return {
+      chipLabel: 'Sharp',
+      fullLabel: 'Competitive',
+      color: 'var(--status-damage)',
+      bg: 'rgba(248, 113, 113, 0.14)',
+      border: 'rgba(248, 113, 113, 0.42)',
+    };
+  }
+  return {
+    chipLabel: 'Standard',
+    fullLabel: 'Standard',
+    color: 'var(--accent-hover)',
+    bg: 'var(--bg-canvas)',
+    border: 'var(--border-subtle)',
+  };
 }
 
 export function LobbyView({
@@ -60,6 +122,8 @@ export function LobbyView({
   const allAvailableDecks = useMemo(() => [...decks, ...sharedDecks], [decks, sharedDecks]);
   const [quickDeckId, setQuickDeckId] = useState<string>(allAvailableDecks[0]?.id ?? '');
   const [quickRulesMode, setQuickRulesMode] = useState<RulesMode>('auto');
+  const [quickBotDifficulty, setQuickBotDifficulty] = useState<BotDifficulty>('standard');
+  const [quickBotDifficultyTouched, setQuickBotDifficultyTouched] = useState(false);
   const [quickLaunching, setQuickLaunching] = useState<'solo' | 'bots' | null>(null);
 
   // Create room form
@@ -81,6 +145,7 @@ export function LobbyView({
   const [botDeckId, setBotDeckId] = useState<string>(
     allAvailableDecks[1]?.id ?? allAvailableDecks[0]?.id ?? ''
   );
+  const [botDifficulty, setBotDifficulty] = useState<BotDifficulty>('standard');
   const [waitingRoomNotices, setWaitingRoomNotices] = useState<LobbyRoomNotice[]>([]);
   const prevLobbyRoomRef = useRef<{ roomId: string; seats: GameRoom['seats'] } | null>(null);
   const waitingNoticeCounterRef = useRef(0);
@@ -211,7 +276,11 @@ export function LobbyView({
     setLobbyError(null);
     setQuickLaunching('bots');
     try {
-      await onQuickBotPod(selectedQuickDeck, quickRulesMode);
+      if (quickBotDifficultyTouched || quickBotDifficulty !== 'standard') {
+        await onQuickBotPod(selectedQuickDeck, quickRulesMode, quickBotDifficulty);
+      } else {
+        await onQuickBotPod(selectedQuickDeck, quickRulesMode);
+      }
     } catch (err) {
       setLobbyError(err instanceof Error ? err.message : 'Failed to start Bot Pod.');
     } finally {
@@ -271,6 +340,19 @@ export function LobbyView({
     }
   };
 
+  const handleSpectateExisting = async (roomId: string) => {
+    setLobbyError(null);
+    setJoiningRoom(true);
+    try {
+      const room = await roomService.joinRoomAsSpectator(roomId, user);
+      onRoomEntered(room);
+    } catch (err) {
+      setLobbyError(err instanceof Error ? err.message : 'Could not spectate room.');
+    } finally {
+      setJoiningRoom(false);
+    }
+  };
+
   // ROOM WAITING AREA
   if (activeRoom && activeRoom.status === 'lobby') {
     const isHost = activeRoom.hostUid === user.uid;
@@ -304,7 +386,7 @@ export function LobbyView({
         allAvailableDecks.find((d) => d.id === botDeckId) ??
         allAvailableDecks[activeRoom.seats.length % Math.max(1, allAvailableDecks.length)];
       const botNumber = activeRoom.seats.filter((s) => s.isBot).length + 1;
-      await roomService.addBotToRoom(activeRoom.id, `AI Bot ${botNumber}`, chosenDeck);
+      await roomService.addBotToRoom(activeRoom.id, `AI Bot ${botNumber}`, chosenDeck, botDifficulty);
     };
 
     const handleStart = async () => {
@@ -506,7 +588,7 @@ export function LobbyView({
               }}
             >
               <LogOut className="w-3.5 h-3.5" />
-              {isHost ? 'Close Room' : 'Leave Room'}
+              {isHost ? 'Close Room' : mySeat ? 'Leave Room' : 'Leave Spectating'}
             </button>
           </div>
         </div>
@@ -542,6 +624,24 @@ export function LobbyView({
                     }}
                   >
                     {renderDeckOptions('Bot Deck: ')}
+                  </select>
+                  <select
+                    aria-label="Bot difficulty selection"
+                    value={botDifficulty}
+                    onChange={(e) => setBotDifficulty(e.target.value as BotDifficulty)}
+                    className="flex-1 sm:flex-none min-w-0 sm:w-auto px-2.5 sm:px-2 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs border outline-none"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    {BOT_DIFFICULTY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        Bot AI: {opt.label}
+                      </option>
+                    ))}
                   </select>
                   <button
                     type="button"
@@ -587,11 +687,11 @@ export function LobbyView({
                         {seat.isBot ? <Bot className="w-3.5 h-3.5" /> : seat.seatIndex + 1}
                       </span>
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="text-sm font-semibold truncate">{seat.displayName}</span>
                           {isSeatHost && (
                             <span
-                              className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 border"
+                              className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 border shrink-0 whitespace-nowrap"
                               style={{
                                 color: 'var(--status-warning)',
                                 borderColor: 'var(--border-strong)',
@@ -602,18 +702,36 @@ export function LobbyView({
                               Host
                             </span>
                           )}
-                          {seat.isBot && (
-                            <span
-                              className="text-[10px] px-1.5 py-0.5 border"
-                              style={{
-                                color: 'var(--accent-hover)',
-                                borderColor: 'var(--border-subtle)',
-                                borderRadius: 'var(--radius-sm)',
-                              }}
-                            >
-                              AI Bot
-                            </span>
-                          )}
+                          {seat.isBot && (() => {
+                            const chip = getBotDifficultyChipMeta(seat.botDifficulty);
+                            return (
+                              <>
+                                <span
+                                  className="text-[10px] px-1.5 py-0.5 border shrink-0 whitespace-nowrap"
+                                  style={{
+                                    color: 'var(--accent-hover)',
+                                    borderColor: 'var(--border-subtle)',
+                                    borderRadius: 'var(--radius-sm)',
+                                  }}
+                                >
+                                  AI Bot
+                                </span>
+                                <span
+                                  data-testid={`bot-difficulty-chip-${seat.playerId}`}
+                                  title={`Bot Difficulty: ${chip.fullLabel}`}
+                                  className="text-[10px] px-1.5 py-0.5 font-medium border shrink-0 whitespace-nowrap"
+                                  style={{
+                                    backgroundColor: chip.bg,
+                                    color: chip.color,
+                                    borderColor: chip.border,
+                                    borderRadius: 'var(--radius-sm)',
+                                  }}
+                                >
+                                  {chip.chipLabel}
+                                </span>
+                              </>
+                            );
+                          })()}
                         </div>
                         <div className="text-xs truncate" style={{ color: 'var(--text-secondary)' }}>
                           {seat.deckName
@@ -724,9 +842,22 @@ export function LobbyView({
                 </button>
               </div>
             ) : (
-              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-                Spectating this waiting room.
-              </p>
+              <div
+                className="p-3 border space-y-1.5 text-xs"
+                style={{
+                  backgroundColor: 'rgba(59, 130, 246, 0.08)',
+                  borderColor: 'rgba(59, 130, 246, 0.35)',
+                  borderRadius: 'var(--radius-md)',
+                }}
+              >
+                <div className="inline-flex items-center gap-1.5 font-semibold" style={{ color: 'var(--accent-hover)' }}>
+                  <Eye className="w-3.5 h-3.5" />
+                  Spectating Waiting Room ({activeRoom.spectators?.length ?? 1} viewer{(activeRoom.spectators?.length ?? 1) === 1 ? '' : 's'})
+                </div>
+                <p style={{ color: 'var(--text-secondary)' }}>
+                  You&apos;ll enter the live read-only tabletop automatically as soon as the host launches the match.
+                </p>
+              </div>
             )}
 
             {isHost && (
@@ -991,6 +1122,58 @@ export function LobbyView({
                 ? 'Zero mana/timing/trigger blocks — play and resolve every card effect manually by hand.'
                 : 'Hybrid rules engine with automated triggers, stack, mana, and Tabletop Assist fallback.'}
             </span>
+          </div>
+
+          <div className="flex items-center gap-2.5 flex-wrap w-full sm:w-auto">
+            <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Bot Difficulty:
+            </span>
+            <div
+              role="group"
+              aria-label="Quick launch bot difficulty"
+              className="grid grid-cols-3 sm:inline-flex w-full sm:w-auto p-0.5 border"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                borderColor: 'var(--border-strong)',
+                borderRadius: 'var(--radius-md)',
+              }}
+            >
+              {BOT_DIFFICULTY_OPTIONS.map((opt) => {
+                const active = quickBotDifficulty === opt.value;
+                const activeBg =
+                  opt.value === 'casual'
+                    ? 'rgba(52, 211, 153, 0.22)'
+                    : opt.value === 'competitive'
+                      ? 'rgba(248, 113, 113, 0.22)'
+                      : 'var(--accent-primary)';
+                const activeColor =
+                  opt.value === 'casual'
+                    ? 'var(--status-success)'
+                    : opt.value === 'competitive'
+                      ? 'var(--status-damage)'
+                      : '#ffffff';
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={active}
+                    title={opt.description}
+                    onClick={() => {
+                      setQuickBotDifficulty(opt.value);
+                      setQuickBotDifficultyTouched(true);
+                    }}
+                    className="inline-flex items-center justify-center gap-1 px-2.5 sm:px-3 py-2 sm:py-1 min-h-[40px] sm:min-h-0 text-xs font-semibold leading-tight cursor-pointer transition-colors"
+                    style={{
+                      backgroundColor: active ? activeBg : 'transparent',
+                      color: active ? activeColor : 'var(--text-secondary)',
+                      borderRadius: 'var(--radius-sm)',
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
 
@@ -1399,7 +1582,11 @@ export function LobbyView({
               </p>
             ) : (
               <div className="space-y-2">
-                {activeRooms.map((room) => (
+                {activeRooms.map((room) => {
+                  const isAlreadySeated = room.seats.some(
+                    (s) => !s.isBot && (s.uid === user.uid || s.playerId === user.uid)
+                  );
+                  return (
                   <div
                     key={room.id}
                     className="p-3 border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3"
@@ -1441,38 +1628,76 @@ export function LobbyView({
                       <div className="text-xs mt-0.5" style={{ color: 'var(--text-muted)' }}>
                         Host: {room.hostName} &middot; {room.seats.length}/{room.maxPlayers} seats
                         &middot; {room.status}
+                        {(room.spectators?.length ?? 0) > 0 && (
+                          <> &middot; {room.spectators!.length} watching</>
+                        )}
                       </div>
                     </div>
 
-                    {room.status === 'lobby' ? (
-                      <button
-                        type="button"
-                        disabled={joiningRoom}
-                        onClick={() => void handleJoinExisting(room.code)}
-                        className="w-full sm:w-auto min-h-[40px] sm:min-h-0 px-3 py-2 sm:py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
-                        style={{
-                          backgroundColor: 'var(--accent-primary)',
-                          color: '#ffffff',
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                      >
-                        Join
-                      </button>
-                    ) : (
-                      <span
-                        className="px-2.5 py-1 text-[11px] font-medium border shrink-0 self-start sm:self-auto select-none"
-                        style={{
-                          backgroundColor: 'var(--bg-canvas)',
-                          borderColor: 'var(--border-subtle)',
-                          color: 'var(--text-muted)',
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                      >
-                        In Progress
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1.5 shrink-0 w-full sm:w-auto">
+                      {room.status === 'lobby' ? (
+                        <button
+                          type="button"
+                          disabled={joiningRoom}
+                          onClick={() => void handleJoinExisting(room.code)}
+                          className="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-3 py-2 sm:py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                          style={{
+                            backgroundColor: 'var(--accent-primary)',
+                            color: '#ffffff',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          {isAlreadySeated ? 'Rejoin' : 'Join'}
+                        </button>
+                      ) : isAlreadySeated ? (
+                        <button
+                          type="button"
+                          disabled={joiningRoom}
+                          onClick={() => void handleJoinExisting(room.code)}
+                          className="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-3 py-2 sm:py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
+                          style={{
+                            backgroundColor: 'var(--accent-primary)',
+                            color: '#ffffff',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          Rejoin
+                        </button>
+                      ) : (
+                        <span
+                          className="px-2 py-1 text-[11px] font-medium border shrink-0 select-none"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-muted)',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          In Progress
+                        </span>
+                      )}
+                      {!isAlreadySeated && (
+                        <button
+                          type="button"
+                          disabled={joiningRoom}
+                          onClick={() => void handleSpectateExisting(room.id)}
+                          className="flex-1 sm:flex-none min-h-[40px] sm:min-h-0 px-2.5 py-2 sm:py-1.5 text-xs font-medium border inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 shrink-0 hover:brightness-110"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                          title={`Watch ${room.name} in read-only Spectator Mode`}
+                        >
+                          <Eye className="w-3.5 h-3.5" style={{ color: 'var(--accent-hover)' }} />
+                          Watch (Spectate)
+                        </button>
+                      )}
+                    </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

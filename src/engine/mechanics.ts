@@ -13,6 +13,7 @@ import {
   createTokenCardInstance,
   getEffectiveKeywords,
   getEffectivePowerToughness,
+  hasActiveLayerEffects,
   hasFlash,
   hasKeyword,
   isCreature,
@@ -22,6 +23,7 @@ import {
 } from './cardUtils';
 import { compileCard } from './compiler';
 import { drawCardsForPlayer, fireTriggers } from './effects';
+import { evaluateContinuousEffects } from './layers';
 import {
   computeAutoTapPlan,
   createEmptyManaPool,
@@ -35,6 +37,8 @@ import {
   getInternalTagValue,
   hasInternalTag,
   moveCardToZone,
+  recordTurnLifeChange,
+  recordTurnSpellCast,
   removeInternalTag,
   removePermanentFromCombat,
   runStateBasedActions,
@@ -159,6 +163,7 @@ function executeTapPlan(
     }
     if (tap.painDamage && tap.painDamage > 0) {
       player.life -= tap.painDamage;
+      recordTurnLifeChange(state, player.id, -tap.painDamage);
       events.push(`${src.card.name} deals ${tap.painDamage} damage to ${player.name}.`);
     }
   }
@@ -548,7 +553,7 @@ export function resolveCascade(
       state.passedPriorityPlayerIds = [];
 
       // Casting via Cascade counts as casting a spell (e.g. for Storm and cast triggers).
-      player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+      recordTurnSpellCast(state, player.id);
       player.castSpellIdsThisTurn = [...(player.castSpellIdsThisTurn ?? []), hitCard.instanceId];
       player.cardsCastThisGame[hitCard.card.name] =
         (player.cardsCastThisGame[hitCard.card.name] ?? 0) + 1;
@@ -1099,6 +1104,7 @@ export function castWithFlashback(
 
   if (fb.lifeCost) {
     player.life -= fb.lifeCost;
+    recordTurnLifeChange(state, player.id, -fb.lifeCost);
   }
 
   moveCardToZone(state, instanceId, 'stack', { events });
@@ -1122,7 +1128,7 @@ export function castWithFlashback(
 
   state.stack.push(stackItem);
   state.passedPriorityPlayerIds = [];
-  player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+  recordTurnSpellCast(state, player.id);
   player.castSpellIdsThisTurn = [...(player.castSpellIdsThisTurn ?? []), instanceId];
   player.cardsCastThisGame[card.card.name] =
     (player.cardsCastThisGame[card.card.name] ?? 0) + 1;
@@ -1378,6 +1384,7 @@ export function resolveFight(
         const ctrl = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
         if (ctrl) {
           ctrl.life += totalSelfDmg;
+          recordTurnLifeChange(state, ctrl.id, totalSelfDmg);
           fireTriggers(state, 'gain_life', { actorPlayerId: ctrl.id }, outEvents);
         }
       }
@@ -1405,6 +1412,7 @@ export function resolveFight(
       const ctrlA = state.players.find((p) => p.id === a.controllerId && !p.eliminated);
       if (ctrlA) {
         ctrlA.life += dmgA;
+        recordTurnLifeChange(state, ctrlA.id, dmgA);
         const llMsg = `${ctrlA.name} gains ${dmgA} life from ${a.card.name}'s Lifelink.`;
         outEvents.push(llMsg);
         appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlA.id, cardName: a.card.name });
@@ -1415,6 +1423,7 @@ export function resolveFight(
       const ctrlB = state.players.find((p) => p.id === b.controllerId && !p.eliminated);
       if (ctrlB) {
         ctrlB.life += dmgB;
+        recordTurnLifeChange(state, ctrlB.id, dmgB);
         const llMsg = `${ctrlB.name} gains ${dmgB} life from ${b.card.name}'s Lifelink.`;
         outEvents.push(llMsg);
         appendLog(state, 'damage', llMsg, { actorPlayerId: ctrlB.id, cardName: b.card.name });
@@ -1661,7 +1670,7 @@ export function resolvePopulate(
     tapped: false,
     turnNumber: state.turnNumber,
   });
-  tokenCopy.card.oracleText = sourceToken.card.oracleText;
+  tokenCopy.card = { ...tokenCopy.card, oracleText: sourceToken.card.oracleText };
 
   state.cards[newId] = tokenCopy;
   state.zones.battlefield.push(newId);
@@ -1849,12 +1858,23 @@ export function phaseInPlayerBoard(
   const toPhaseOut: string[] = [];
   const toPhaseInDirect: string[] = [];
 
+  // Lazily evaluate CR 613 battlefield layers AT MOST ONCE (prevents N full evaluations per untap step!)
+  let phaseLayerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
+  const getPhaseLayerMap = () => {
+    if (phaseLayerMap === undefined) {
+      phaseLayerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+    }
+    return phaseLayerMap;
+  };
+
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || inst.controllerId !== playerId) continue;
 
     if (!isPhasedOut(inst)) {
-      const kws = getEffectiveKeywords(state, id);
+      const kws = getEffectiveKeywords(state, id, getPhaseLayerMap());
       if (hasKeyword(kws, 'phasing')) {
         toPhaseOut.push(id);
       }
@@ -1870,33 +1890,35 @@ export function phaseInPlayerBoard(
   const phasedInIds: string[] = [];
   const phasedOutKeywordIds: string[] = [];
 
-  // Phase in directly phased-out permanents and their indirectly phased-out attachments
-  const phasedInHostSet = new Set(toPhaseInDirect);
-  for (const id of toPhaseInDirect) {
-    const inst = state.cards[id];
-    if (!inst) continue;
-    removeInternalTag(inst, PHASED_OUT_TAG);
-    delete inst.counters['__phased_out'];
-    delete inst.counters['phased_out'];
-    inst.phasedOut = undefined;
-    phasedInIds.push(id);
-  }
-
-  // CR 702.26g: Indirectly phased-out attachments phase in simultaneously with their host (transitively)
-  let foundAttached = true;
-  while (foundAttached) {
-    foundAttached = false;
-    for (const id of state.zones.battlefield) {
+  if (toPhaseInDirect.length > 0) {
+    // Phase in directly phased-out permanents and their indirectly phased-out attachments
+    const phasedInHostSet = new Set(toPhaseInDirect);
+    for (const id of toPhaseInDirect) {
       const inst = state.cards[id];
-      if (!inst || !isIndirectlyPhasedOut(inst)) continue;
-      if (inst.attachedTo && phasedInHostSet.has(inst.attachedTo)) {
-        removeInternalTag(inst, PHASED_OUT_TAG);
-        delete inst.counters['__phased_out'];
-        delete inst.counters['phased_out'];
-        inst.phasedOut = undefined;
-        phasedInHostSet.add(id);
-        phasedInIds.push(id);
-        foundAttached = true;
+      if (!inst) continue;
+      removeInternalTag(inst, PHASED_OUT_TAG);
+      delete inst.counters['__phased_out'];
+      delete inst.counters['phased_out'];
+      inst.phasedOut = undefined;
+      phasedInIds.push(id);
+    }
+
+    // CR 702.26g: Indirectly phased-out attachments phase in simultaneously with their host (transitively)
+    let foundAttached = true;
+    while (foundAttached) {
+      foundAttached = false;
+      for (const id of state.zones.battlefield) {
+        const inst = state.cards[id];
+        if (!inst || !isIndirectlyPhasedOut(inst)) continue;
+        if (inst.attachedTo && phasedInHostSet.has(inst.attachedTo)) {
+          removeInternalTag(inst, PHASED_OUT_TAG);
+          delete inst.counters['__phased_out'];
+          delete inst.counters['phased_out'];
+          inst.phasedOut = undefined;
+          phasedInHostSet.add(id);
+          phasedInIds.push(id);
+          foundAttached = true;
+        }
       }
     }
   }
@@ -2007,8 +2029,11 @@ export function createStandardArtifactToken(
     tapped: Boolean(options?.tapped),
     turnNumber: state.turnNumber,
   });
-  inst.card.oracleText = def.oracleText;
-  inst.card.producedMana = def.producedMana;
+  inst.card = {
+    ...inst.card,
+    oracleText: def.oracleText,
+    producedMana: def.producedMana ? [...def.producedMana] : undefined,
+  };
 
   state.cards[id] = inst;
   state.zones.battlefield.push(id);
@@ -2169,6 +2194,7 @@ export function activateStandardTokenAbility(
     sacrificeToken();
 
     player.life += 3;
+    recordTurnLifeChange(state, player.id, 3);
     const msg = `${player.name} pays {2} and sacrifices ${inst.card.name} to gain 3 life (life: ${player.life}).`;
     events.push(msg);
     appendLog(state, 'ability', msg, {

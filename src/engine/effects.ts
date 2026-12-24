@@ -11,6 +11,7 @@ import type {
   ZoneType,
 } from '@/types';
 import {
+  boardMayHaveAbilityRemoval,
   createTokenCardInstance,
   getActiveFaceTypeLine,
   getEffectiveKeywords,
@@ -42,7 +43,7 @@ import {
   getRequiredTargetForDynamicScriptId,
   isSpellUncounterable,
 } from './dynamicRuntime';
-import { evaluateContinuousEffects } from './layers';
+import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import { damagePlaneswalker } from './planeswalkers';
 import {
   applyCounterReplacements,
@@ -63,6 +64,7 @@ import {
   getInternalTagValue,
   isLegalAuraHost,
   moveCardToZone,
+  recordTurnLifeChange,
   registerZoneTriggerHooks,
   removeInternalTag,
   removePermanentFromCombat,
@@ -341,7 +343,25 @@ function spawnTokensWithEtb(
   };
 }
 
-function cardHasSubtypeOrChangeling(state: GameState, inst: CardInstance, rawTribe: string): boolean {
+type LazyLayerMapGetter = () => Record<string, ComputedCardCharacteristics> | null;
+
+const tribeWordRegexCache = new Map<string, RegExp>();
+function getTribeWordRegex(tribe: string): RegExp {
+  let re = tribeWordRegexCache.get(tribe);
+  if (!re) {
+    re = new RegExp(`\\b${escapeRegExp(tribe)}\\b`, 'i');
+    if (tribeWordRegexCache.size > 1024) tribeWordRegexCache.clear();
+    tribeWordRegexCache.set(tribe, re);
+  }
+  return re;
+}
+
+function cardHasSubtypeOrChangeling(
+  state: GameState,
+  inst: CardInstance,
+  rawTribe: string,
+  getLayerMap?: LazyLayerMapGetter
+): boolean {
   const parts = rawTribe
     .split(/\||\s+or\s+/i)
     .map((p) => p.trim().toLowerCase().replace(/_/g, ' '))
@@ -349,22 +369,21 @@ function cardHasSubtypeOrChangeling(state: GameState, inst: CardInstance, rawTri
   if (parts.length === 0) return false;
 
   const tl = getActiveFaceTypeLine(inst);
-  for (const tribe of parts) {
-    if (new RegExp(`\\b${escapeRegExp(tribe)}\\b`, 'i').test(tl)) {
+  for (let i = 0; i < parts.length; i++) {
+    if (getTribeWordRegex(parts[i]).test(tl)) {
       return true;
     }
   }
 
   // CR 702.73a: Changeling applies in ALL zones and on non-creature Kindred cards (e.g. Firdoch Core)!
-  const kws = getEffectiveKeywords(state, inst.instanceId);
   if (
-    hasKeyword(kws, 'changeling') ||
     hasKeyword(inst.card.keywords ?? [], 'changeling') ||
-    /\bchangeling\b/i.test(inst.card.oracleText ?? '')
+    (inst.card.oracleText ? /\bchangeling\b/i.test(inst.card.oracleText) : false)
   ) {
     return true;
   }
-  return false;
+  const kws = getEffectiveKeywords(state, inst.instanceId, getLayerMap ? getLayerMap() : undefined);
+  return hasKeyword(kws, 'changeling');
 }
 
 function isModifiedCreature(state: GameState, inst: CardInstance): boolean {
@@ -398,11 +417,40 @@ function getParsedTriggerHeader(card: CardData, description: string): ParsedTrig
   return hdr;
 }
 
+interface WeakTriggerEventSetEntry {
+  name: string;
+  typeLine: string;
+  oracleText: string | undefined;
+  producedMana: readonly string[] | undefined;
+  events: Set<ExtendedTriggerCondition>;
+}
+
+const weakCardTriggerEventSetCache = new WeakMap<CardData, WeakTriggerEventSetEntry>();
+
 function getCardTriggerEventSet(card: CardData): Set<ExtendedTriggerCondition> {
   if (!card.oracleText && card.typeLine.includes('Basic Land')) return EMPTY_EVENT_SET;
+  const weakHit = weakCardTriggerEventSetCache.get(card);
+  if (
+    weakHit &&
+    weakHit.name === card.name &&
+    weakHit.typeLine === card.typeLine &&
+    weakHit.oracleText === card.oracleText &&
+    weakHit.producedMana === card.producedMana
+  ) {
+    return weakHit.events;
+  }
   const key = `${card.id}::${card.name}::${card.oracleText ?? ''}`;
   const cached = cardTriggerEventSetCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    weakCardTriggerEventSetCache.set(card, {
+      name: card.name,
+      typeLine: card.typeLine,
+      oracleText: card.oracleText,
+      producedMana: card.producedMana,
+      events: cached,
+    });
+    return cached;
+  }
   const compiled = compileCard(card);
   let set: Set<ExtendedTriggerCondition> | null = null;
   for (const eff of compiled.effects) {
@@ -415,6 +463,13 @@ function getCardTriggerEventSet(card: CardData): Set<ExtendedTriggerCondition> {
   const result = set ?? EMPTY_EVENT_SET;
   if (cardTriggerEventSetCache.size > 4000) cardTriggerEventSetCache.clear();
   cardTriggerEventSetCache.set(key, result);
+  weakCardTriggerEventSetCache.set(card, {
+    name: card.name,
+    typeLine: card.typeLine,
+    oracleText: card.oracleText,
+    producedMana: card.producedMana,
+    events: result,
+  });
   return result;
 }
 
@@ -595,7 +650,8 @@ function matchesTriggerByKind(
   effDescription: string,
   effId: string,
   condition: ExtendedTriggerCondition,
-  context: TriggerContext
+  context: TriggerContext,
+  getLayerMap?: LazyLayerMapGetter
 ): boolean {
   if (kind === 'cast_self' || kind === 'v4_cast_self') return false; // Handled directly on CAST_SPELL
 
@@ -620,7 +676,7 @@ function matchesTriggerByKind(
         if (excludeSelf && isSelf) return false;
         if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
         if (scopeIsOpp && entered.controllerId === perm.controllerId) return false;
-        return cardHasSubtypeOrChangeling(state, entered, tribe);
+        return cardHasSubtypeOrChangeling(state, entered, tribe, getLayerMap);
       }
 
       switch (kind) {
@@ -666,21 +722,21 @@ function matchesTriggerByKind(
           if (filterStr.includes('creature') && !isCreature(entered.card)) return false;
           if (filterStr.includes('chosen_type') || /\bchosen\s+type\b/.test(rawHdrLower)) {
             const chosenType = getInternalTagValue(perm, 'chosen_type');
-            if (chosenType && !cardHasSubtypeOrChangeling(state, entered, chosenType)) return false;
+            if (chosenType && !cardHasSubtypeOrChangeling(state, entered, chosenType, getLayerMap)) return false;
           }
           const kwMatch = rawHdrLower.match(
             /\bwith\s+(flying|trample|haste|lifelink|deathtouch|vigilance|menace|first\s+strike|double\s+strike|reach|hexproof|indestructible|defender|flash)\b/
           );
           if (kwMatch) {
-            const kws = getEffectiveKeywords(state, entered.instanceId);
+            const kws = getEffectiveKeywords(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined);
             if (!hasKeyword(kws, kwMatch[1])) return false;
           }
           const powGte = rawHdrLower.match(/power\s+(\d+)\s+or\s+greater/);
-          if (powGte && (getEffectivePowerToughness(state, entered.instanceId)?.power ?? 0) < parseInt(powGte[1], 10)) {
+          if (powGte && (getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined)?.power ?? 0) < parseInt(powGte[1], 10)) {
             return false;
           }
           const powLte = rawHdrLower.match(/power\s+(\d+)\s+or\s+less/);
-          if (powLte && (getEffectivePowerToughness(state, entered.instanceId)?.power ?? 99) > parseInt(powLte[1], 10)) {
+          if (powLte && (getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined)?.power ?? 99) > parseInt(powLte[1], 10)) {
             return false;
           }
           const mvGte = rawHdrLower.match(/mana\s+value\s+(\d+)\s+or\s+greater/);
@@ -696,7 +752,7 @@ function matchesTriggerByKind(
         case 'creature_power_4_enters': {
           if (!isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
           if (excludeSelf && isSelf) return false;
-          const pt = getEffectivePowerToughness(state, entered.instanceId);
+          const pt = getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined);
           const powGte = rawHdrLower.match(/power\s+(\d+)\s+or\s+greater/);
           const powLte = rawHdrLower.match(/power\s+(\d+)\s+or\s+less/);
           if (powLte) return (pt?.power ?? 99) <= parseInt(powLte[1], 10);
@@ -1244,11 +1300,12 @@ function matchesExtendedTrigger(
   perm: CardInstance,
   eff: CompiledCardEffect,
   condition: ExtendedTriggerCondition,
-  context: TriggerContext
+  context: TriggerContext,
+  getLayerMap?: LazyLayerMapGetter
 ): boolean {
   const kind = eff.id.split(':')[1] ?? '';
   const hdr = getParsedTriggerHeader(perm.card, eff.description);
-  return matchesTriggerByKind(state, perm, kind, hdr, eff.description, eff.id, condition, context);
+  return matchesTriggerByKind(state, perm, kind, hdr, eff.description, eff.id, condition, context, getLayerMap);
 }
 
 /**
@@ -1262,7 +1319,8 @@ function matchesScriptedTrigger(
   perm: CardInstance,
   eff: CompiledCardEffect,
   condition: ExtendedTriggerCondition,
-  context: TriggerContext
+  context: TriggerContext,
+  getLayerMap?: LazyLayerMapGetter
 ): boolean {
   const nameLower = perm.card.name.toLowerCase();
   const desc = (eff.description ?? '').toLowerCase();
@@ -1303,7 +1361,7 @@ function matchesScriptedTrigger(
       if (eff.id.includes('_self_etb')) return isSelf;
       if (isSelf || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
       const minP = nameLower === 'elemental bond' ? 3 : 4;
-      return (getEffectivePowerToughness(state, entered.instanceId)?.power ?? 0) >= minP;
+      return (getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined)?.power ?? 0) >= minP;
     }
     if (nameLower === 'soul warden' || nameLower === "soul's attendant") {
       return !isSelf && isCreature(entered.card);
@@ -1322,7 +1380,7 @@ function matchesScriptedTrigger(
     }
     if (nameLower === 'welcoming vampire') {
       if (isSelf || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
-      return (getEffectivePowerToughness(state, entered.instanceId)?.power ?? 99) <= 2;
+      return (getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined)?.power ?? 99) <= 2;
     }
     if (nameLower === 'authority of the consuls') {
       return !isSelf && isCreature(entered.card) && entered.controllerId !== perm.controllerId;
@@ -1333,20 +1391,18 @@ function matchesScriptedTrigger(
     if (nameLower === 'kindred discovery') {
       if (isSelf || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
       const chosenType = getInternalTagValue(perm, 'chosen_type');
-      return chosenType ? cardHasSubtypeOrChangeling(state, entered, chosenType) : true;
+      return chosenType ? cardHasSubtypeOrChangeling(state, entered, chosenType, getLayerMap) : true;
     }
     if (nameLower === 'selvala, heart of the wilds') {
       if (isSelf || !isCreature(entered.card)) return false;
-      const selLayerMap = hasActiveLayerEffects(state)
-        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-        : null;
-      const enteredP = getEffectivePowerToughness(state, entered.instanceId, selLayerMap)?.power ?? 0;
+      const lMap = getLayerMap ? getLayerMap() : undefined;
+      const enteredP = getEffectivePowerToughness(state, entered.instanceId, lMap)?.power ?? 0;
       let maxOtherP = -999;
       for (const bid of state.zones.battlefield) {
         if (bid === entered.instanceId) continue;
         const other = state.cards[bid];
         if (!other || isPhasedOut(other) || !isCreature(other.card)) continue;
-        maxOtherP = Math.max(maxOtherP, getEffectivePowerToughness(state, bid, selLayerMap)?.power ?? 0);
+        maxOtherP = Math.max(maxOtherP, getEffectivePowerToughness(state, bid, lMap)?.power ?? 0);
       }
       return enteredP > maxOtherP;
     }
@@ -1591,8 +1647,8 @@ function matchesScriptedTrigger(
     }
     if (nameLower === 'wilhelt, the rotcleaver') {
       if (isSelf || !isCreature(dead.card) || context.actorPlayerId !== perm.controllerId) return false;
-      if (!cardHasSubtypeOrChangeling(state, dead, 'zombie')) return false;
-      if (hasKeyword(getEffectiveKeywords(state, dead.instanceId), 'decayed')) return false;
+      if (!cardHasSubtypeOrChangeling(state, dead, 'zombie', getLayerMap)) return false;
+      if (hasKeyword(getEffectiveKeywords(state, dead.instanceId, getLayerMap ? getLayerMap() : undefined), 'decayed')) return false;
       return true;
     }
     if (nameLower === 'midnight reaper' || nameLower === 'grim haruspex') {
@@ -1751,7 +1807,7 @@ function matchesScriptedTrigger(
   // --- 2. Standard header parser routing ---
   const hdr = getParsedTriggerHeader(perm.card, eff.description);
   if (hdr && (!hdr.baseTrigger || hdr.baseTrigger === condition)) {
-    return matchesTriggerByKind(state, perm, hdr.kind, hdr, eff.description, eff.id, condition, context);
+    return matchesTriggerByKind(state, perm, hdr.kind, hdr, eff.description, eff.id, condition, context, getLayerMap);
   }
 
   // --- 3. Strict fail-closed phrasing fallback (NO unrestricted default-true leaks!) ---
@@ -1789,8 +1845,8 @@ function matchesScriptedTrigger(
       if (/\bentering\b/.test(desc) && !isSelf) {
         if (/\bopponent/.test(desc) && entered.controllerId === perm.controllerId) return false;
         if (!/\bopponent/.test(desc) && entered.controllerId !== perm.controllerId) return false;
-        if (/\bdragons?\b/.test(desc) && cardHasSubtypeOrChangeling(state, entered, 'dragon')) return true;
-        if (/\bflying\b/.test(desc) && hasKeyword(getEffectiveKeywords(state, entered.instanceId), 'flying')) {
+        if (/\bdragons?\b/.test(desc) && cardHasSubtypeOrChangeling(state, entered, 'dragon', getLayerMap)) return true;
+        if (/\bflying\b/.test(desc) && hasKeyword(getEffectiveKeywords(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined), 'flying')) {
           return true;
         }
         if (/\bcreatures?\s+entering\b/.test(desc) && isCreature(entered.card)) return true;
@@ -2093,7 +2149,8 @@ function computeTriggerCopies(
   perm: CardInstance,
   condition: ExtendedTriggerCondition,
   context: TriggerContext,
-  isSelfDiesPath = false
+  isSelfDiesPath = false,
+  getLayerMap?: LazyLayerMapGetter
 ): number {
   const srcCard = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
   let copies = 1;
@@ -2157,7 +2214,8 @@ function computeTriggerCopies(
     } else if (
       bName === 'harmonic prodigy' &&
       b.instanceId !== perm.instanceId &&
-      (cardHasSubtypeOrChangeling(state, perm, 'shaman') || cardHasSubtypeOrChangeling(state, perm, 'wizard'))
+      (cardHasSubtypeOrChangeling(state, perm, 'shaman', getLayerMap) ||
+        cardHasSubtypeOrChangeling(state, perm, 'wizard', getLayerMap))
     ) {
       copies += 1;
     } else if (
@@ -2166,7 +2224,7 @@ function computeTriggerCopies(
       isCreature(perm.card)
     ) {
       const chosenType = getInternalTagValue(b, 'chosen_type');
-      if (chosenType && cardHasSubtypeOrChangeling(state, perm, chosenType)) {
+      if (chosenType && cardHasSubtypeOrChangeling(state, perm, chosenType, getLayerMap)) {
         copies += 1;
       }
     } else if (
@@ -2174,7 +2232,7 @@ function computeTriggerCopies(
       isCreature(perm.card) &&
       ((isSelfDiesPath
         ? parsePrintedPower(perm.card.power)
-        : getEffectivePowerToughness(state, perm.instanceId)?.power) ?? 99) <= 2
+        : getEffectivePowerToughness(state, perm.instanceId, getLayerMap ? getLayerMap() : undefined)?.power) ?? 99) <= 2
     ) {
       copies += 1;
     } else if (
@@ -2427,7 +2485,7 @@ export function fireTriggers(
     if (!perm || perm.faceDown || isPhasedOut(perm)) continue;
     if (getCardTriggerEventSet(perm.card).has(condition)) {
       bfCandidates.push(perm);
-    } else if (isNonCreatureCast && isCreature(perm.card)) {
+    } else if (isNonCreatureCast && perm.controllerId === context.actorPlayerId && isCreature(perm.card)) {
       bfCandidates.push(perm);
     }
   }
@@ -2436,11 +2494,19 @@ export function fireTriggers(
     condition === 'dies' && Boolean(context.extraObservers && context.extraObservers.length > 0);
 
   if (bfCandidates.length > 0 || hasExtraObservers) {
-    // Evaluate Layer 6 abilitiesRemoved AT MOST ONCE per fireTriggers call (battlefield-only for speed)
-    const layerMap =
-      bfCandidates.length > 0 && hasActiveLayerEffects(state)
-        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-        : null;
+    // Lazily evaluate CR 613 battlefield layers AT MOST ONCE per fireTriggers call,
+    // and skip upfront evaluation when no ability-removal source is on the battlefield!
+    let cachedLayerMap: Record<string, ComputedCardCharacteristics> | null | undefined;
+    const getTriggerLayerMap: LazyLayerMapGetter = () => {
+      if (cachedLayerMap === undefined) {
+        cachedLayerMap = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+      }
+      return cachedLayerMap;
+    };
+    const abilityRemovalLayerMap =
+      bfCandidates.length > 0 && boardMayHaveAbilityRemoval(state) ? getTriggerLayerMap() : null;
 
     const playerCount = state.players.length;
     for (let offset = 0; offset < playerCount; offset++) {
@@ -2453,7 +2519,7 @@ export function fireTriggers(
 
       for (const perm of bfCandidates) {
         if (perm.controllerId !== player.id) continue;
-        if (layerMap?.[perm.instanceId]?.abilitiesRemoved) continue;
+        if (abilityRemovalLayerMap?.[perm.instanceId]?.abilitiesRemoved) continue;
         seenIds.add(perm.instanceId);
         observerEntries.push({ perm, tagTarget: perm });
       }
@@ -2485,9 +2551,9 @@ export function fireTriggers(
           if (!listenedEvents.includes(condition)) continue;
 
           if (eff.id.startsWith('ext_trig:')) {
-            if (!matchesExtendedTrigger(state, perm, eff, condition, context)) continue;
+            if (!matchesExtendedTrigger(state, perm, eff, condition, context, getTriggerLayerMap)) continue;
           } else {
-            if (!matchesScriptedTrigger(state, perm, eff, condition, context)) continue;
+            if (!matchesScriptedTrigger(state, perm, eff, condition, context, getTriggerLayerMap)) continue;
           }
 
           if (/\bprowess\b/i.test(eff.description)) firedProwess = true;
@@ -2547,7 +2613,7 @@ export function fireTriggers(
           }
 
           // Check CR 603.2d trigger doublers & Elesh Norn suppression FIRST
-          const rawCopies = computeTriggerCopies(state, perm, condition, context, false);
+          const rawCopies = computeTriggerCopies(state, perm, condition, context, false, getTriggerLayerMap);
           if (rawCopies <= 0) continue;
 
           // Enforce "This ability triggers only once each turn." AFTER computeTriggerCopies on the live `tagTarget`!
@@ -2619,7 +2685,7 @@ export function fireTriggers(
             ) {
               triggerXValue = Math.max(
                 0,
-                getEffectivePowerToughness(state, context.sourceInstanceId)?.power ?? 0
+                getEffectivePowerToughness(state, context.sourceInstanceId, getTriggerLayerMap())?.power ?? 0
               );
             }
             if (
@@ -2718,7 +2784,7 @@ export function fireTriggers(
           !firedProwess &&
           context.actorPlayerId === perm.controllerId &&
           isCreature(perm.card) &&
-          hasKeyword(getEffectiveKeywords(state, perm.instanceId), 'prowess') &&
+          hasKeyword(getEffectiveKeywords(state, perm.instanceId, getTriggerLayerMap()), 'prowess') &&
           state.stack.length <= 40
         ) {
           const prowessEff: CompiledCardEffect = {
@@ -2729,7 +2795,7 @@ export function fireTriggers(
             description: 'Prowess (Whenever you cast a noncreature spell, this creature gets +1/+1 until end of turn.)',
             tier: 'compiled',
           };
-          const copies = computeTriggerCopies(state, perm, 'cast_spell', context, false);
+          const copies = computeTriggerCopies(state, perm, 'cast_spell', context, false, getTriggerLayerMap);
           for (let pc = 0; pc < copies; pc++) {
             if (state.stack.length > 40) break;
             state.stack.push({
@@ -2965,6 +3031,7 @@ function rampBasicLandForPlayer(
     moveCardToZone(state, foundId, toZone, {
       toOwnerId: playerId,
       tapped,
+      revealTo: toZone === 'hand' ? ['all'] : undefined,
       events,
       onEnteredBattlefield: (enteredId) => {
         fireTriggers(state, 'etb', { sourceInstanceId: enteredId }, events);
@@ -3022,6 +3089,7 @@ function executeScriptedHandler(
         const lifeRep = applyLifeChangeReplacements(state, targetController.id, gain);
         if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
           targetController.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, targetController.id, lifeRep.finalDelta);
           incrementPlayerTurnCounter(state, targetController.id, 'life_gained_t', lifeRep.finalDelta);
           const msg = `Swords to Plowshares exiles ${target.card.name}; ${targetController.name} gains ${lifeRep.finalDelta} life.`;
           events.push(msg);
@@ -3163,10 +3231,15 @@ function executeScriptedHandler(
         (c) => !isLand(c.card) && c.controllerId !== controllerId
       );
       if (explicitTarget) {
+        const wasFaceDown = Boolean(explicitTarget.faceDown);
         moveCardToZone(state, explicitTarget.instanceId, 'hand', { events });
-        const msg = `Cyclonic Rift returns ${explicitTarget.card.name} to its owner's hand.`;
+        const targetLabel = wasFaceDown ? 'a face-down permanent' : explicitTarget.card.name;
+        const msg = `Cyclonic Rift returns ${targetLabel} to its owner's hand.`;
         events.push(msg);
-        appendLog(state, 'zone', msg, { actorPlayerId: controllerId, cardName: explicitTarget.card.name });
+        appendLog(state, 'zone', msg, {
+          actorPlayerId: controllerId,
+          cardName: wasFaceDown ? undefined : explicitTarget.card.name,
+        });
       } else {
         const toBounce = state.zones.battlefield.filter((id) => {
           const c = state.cards[id];
@@ -3354,6 +3427,7 @@ function executeScriptedHandler(
             const lifeRep = applyLifeChangeReplacements(state, opp.id, -dmgRep.finalAmount);
             if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
               opp.life += lifeRep.finalDelta;
+              recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
               if (lifeRep.finalDelta < 0) {
                 fireTriggers(
                   state,
@@ -3716,6 +3790,7 @@ function executeAction(
         const rep = applyLifeChangeReplacements(state, p.id, act.amount);
         if (!rep.blocked && rep.finalDelta > 0) {
           p.life += rep.finalDelta;
+          recordTurnLifeChange(state, p.id, rep.finalDelta);
           incrementPlayerTurnCounter(state, p.id, 'life_gained_t', rep.finalDelta);
           events.push(`${p.name} gains ${rep.finalDelta} life (now ${p.life}).`);
           fireTriggers(state, 'gain_life', { actorPlayerId: p.id }, events);
@@ -3738,6 +3813,7 @@ function executeAction(
           const rep = applyLifeChangeReplacements(state, opp.id, -act.amount);
           if (!rep.blocked && rep.finalDelta !== 0) {
             opp.life += rep.finalDelta;
+            recordTurnLifeChange(state, opp.id, rep.finalDelta);
             events.push(`${opp.name} loses ${Math.abs(rep.finalDelta)} life (now ${opp.life}).`);
             if (rep.finalDelta < 0) {
               fireTriggers(
@@ -3783,6 +3859,7 @@ function executeAction(
         const rep = applyLifeChangeReplacements(state, p.id, -act.amount);
         if (!rep.blocked && rep.finalDelta !== 0) {
           p.life += rep.finalDelta;
+          recordTurnLifeChange(state, p.id, rep.finalDelta);
           events.push(`${p.name} loses ${Math.abs(rep.finalDelta)} life (now ${p.life}).`);
           if (rep.finalDelta < 0) {
             fireTriggers(
@@ -3865,6 +3942,7 @@ function executeAction(
         const lifeRep = applyLifeChangeReplacements(state, p.id, -rep.finalAmount);
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
           p.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, p.id, lifeRep.finalDelta);
           if (lifeRep.finalDelta < 0) {
             fireTriggers(
               state,
@@ -3971,6 +4049,7 @@ function executeAction(
         const lifeRep = applyLifeChangeReplacements(state, controller.id, totalDealt);
         if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
           controller.life += lifeRep.finalDelta;
+          recordTurnLifeChange(state, controller.id, lifeRep.finalDelta);
           incrementPlayerTurnCounter(state, controller.id, 'life_gained_t', lifeRep.finalDelta);
           events.push(`${controller.name} gains ${lifeRep.finalDelta} life from Lifelink.`);
           fireTriggers(state, 'gain_life', { actorPlayerId: controller.id }, events);
@@ -4013,7 +4092,7 @@ function executeAction(
 
         const actuallyDied: Array<{ instanceId: string; controllerId: string; abilitiesRemoved: boolean }> = [];
         for (const perm of dyingPerms) {
-          const kws = getEffectiveKeywords(state, perm.instanceId);
+          const kws = getEffectiveKeywords(state, perm.instanceId, layerMap);
           if (hasKeyword(kws, 'indestructible')) {
             events.push(`${perm.card.name} is indestructible and cannot be destroyed.`);
             continue;
@@ -4130,8 +4209,10 @@ function executeAction(
         };
         const target = getTargetPermanentFromRefs(state, stackItem.targets, controllerId, pred);
         if (target) {
+          const wasFaceDown = Boolean(target.faceDown);
           moveCardToZone(state, target.instanceId, 'hand', { events });
-          events.push(`${target.card.name} returned to owner's hand.`);
+          const targetLabel = wasFaceDown ? 'A face-down permanent' : target.card.name;
+          events.push(`${targetLabel} returned to owner's hand.`);
         }
       }
       return undefined;
@@ -4230,6 +4311,12 @@ function executeAction(
         };
       });
 
+      const sourceCard = state.cards[stackItem.sourceInstanceId]?.card ?? stackItem.card;
+      const oracleSaysReveal = Boolean(
+        sourceCard?.oracleText && /\breveal\b/i.test(sourceCard.oracleText)
+      );
+      const revealTutoredCard = Boolean(act.reveal || oracleSaysReveal || act.filter !== 'any');
+
       state.pendingChoice = {
         id: `choice_tutor_${state.actionSequence}_${state.log.length}`,
         kind: 'tutor',
@@ -4241,6 +4328,7 @@ function executeAction(
         maxSelections: 1,
         options,
         candidateInstanceIds: matches.slice(0, 60),
+        revealTutoredCard,
       };
       return undefined;
     }

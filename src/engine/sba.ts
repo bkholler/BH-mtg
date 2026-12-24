@@ -3,17 +3,20 @@ import type {
   GameLogCategory,
   GameState,
   PlayerState,
+  StackItem,
+  TurnStats,
   ZoneType,
 } from '@/types';
 import {
   createTokenCardInstance,
+  getActiveFaceTypeLine,
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasActiveLayerEffects,
   hasKeyword,
+  isActiveAura,
   isActiveCreature,
   isArtifact,
-  isAura,
   isCreature,
   isEnchantment,
   isLand,
@@ -43,6 +46,8 @@ export interface MoveCardOptions {
   activeFaceIndex?: number;
   /** Explicit private viewer list when entering a zone face-down. */
   visibleToPlayerIds?: string[];
+  /** Explicit known-card viewers when entering `hand` or `library` (e.g. `['all']` on revealed tutors). */
+  revealTo?: string[];
   events?: string[];
   onDied?: (instanceId: string, controllerId: string) => void;
   onEnteredBattlefield?: (instanceId: string) => void;
@@ -83,9 +88,11 @@ export function registerZoneTriggerHooks(hooks: ZoneTriggerHooks): void {
 const TAG_SEP = ' | ';
 
 export function getInternalTagValue(card: CardInstance, key: string): string | null {
-  if (!card.notes) return null;
+  const notes = card.notes;
+  if (!notes) return null;
   const prefix = `__${key}:`;
-  for (const part of card.notes.split(TAG_SEP)) {
+  if (!notes.includes(prefix)) return null;
+  for (const part of notes.split(TAG_SEP)) {
     const trimmed = part.trim();
     if (trimmed.startsWith(prefix)) {
       return trimmed.slice(prefix.length);
@@ -112,6 +119,149 @@ export function removeInternalTag(card: CardInstance, key: string): void {
     .map((p) => p.trim())
     .filter((p) => p.length > 0 && !p.startsWith(prefix));
   card.notes = kept.length > 0 ? kept.join(TAG_SEP) : undefined;
+}
+
+/** Create a fresh zeroed `TurnStats` snapshot. */
+export function createEmptyTurnStats(): TurnStats {
+  return {
+    spellsCastThisTurn: 0,
+    creaturesDiedThisTurn: 0,
+    creaturesDiedByPlayer: {},
+    lifeGainedByPlayer: {},
+    lifeLostByPlayer: {},
+    landsPlayedByPlayer: {},
+  };
+}
+
+/** Lazily initialize `state.turnStats` on states created without it (backwards-compatible with saved snapshots). */
+export function ensureTurnStats(state: GameState): TurnStats {
+  if (!state.turnStats) {
+    state.turnStats = {
+      spellsCastThisTurn: state.players.reduce((sum, p) => sum + Math.max(0, p.cardsCastThisTurn ?? 0), 0),
+      creaturesDiedThisTurn: 0,
+      creaturesDiedByPlayer: {},
+      lifeGainedByPlayer: {},
+      lifeLostByPlayer: {},
+      landsPlayedByPlayer: {},
+    };
+  }
+  return state.turnStats;
+}
+
+/** Reset all per-turn counters cleanly at the start of every turn. */
+export function resetTurnStats(state: GameState): void {
+  state.turnStats = createEmptyTurnStats();
+  state.creaturesDiedThisTurn = 0;
+  for (const p of state.players) {
+    p.cardsCastThisTurn = 0;
+    p.castSpellIdsThisTurn = [];
+    p.spellsCastThisTurn = 0;
+    p.creaturesDiedThisTurn = 0;
+    p.lifeGainedThisTurn = 0;
+    p.lifeLostThisTurn = 0;
+    p.landsPlayedThisTurn = 0;
+  }
+}
+
+/** Increment Storm count (total spells cast this turn across all players) and per-player spell counters cleanly. */
+export function recordTurnSpellCast(state: GameState, playerId: string): void {
+  // Always ensure turnStats BEFORE mutating `cardsCastThisTurn` so legacy snapshots never double-count!
+  const stats = ensureTurnStats(state);
+  stats.spellsCastThisTurn += 1;
+  const player = state.players.find((p) => p.id === playerId);
+  if (player) {
+    player.cardsCastThisTurn = (player.cardsCastThisTurn ?? 0) + 1;
+    player.spellsCastThisTurn = player.cardsCastThisTurn;
+  }
+}
+
+/**
+ * Flush a queue of simultaneous triggered abilities onto `state.stack` in APNAP order.
+ * Pauses with `state.pendingTriggerOrder` whenever a living, non-bot player who opted into
+ * `manualTriggerOrdering === true` controls 2+ consecutive triggers in the queue.
+ */
+export function flushTriggerQueueAPNAP(
+  state: GameState,
+  queue: StackItem[],
+  events: string[]
+): void {
+  if (queue.length === 0) return;
+
+  let cursor = 0;
+  while (cursor < queue.length) {
+    const controllerId = queue[cursor].controllerId;
+    let end = cursor + 1;
+    while (end < queue.length && queue[end].controllerId === controllerId) {
+      end += 1;
+    }
+
+    const batch = queue.slice(cursor, end);
+    const remaining = queue.slice(end);
+    const ctrl = state.players.find((p) => p.id === controllerId);
+
+    if (!ctrl || ctrl.eliminated) {
+      cursor = end;
+      continue;
+    }
+
+    if (batch.length >= 2 && ctrl.manualTriggerOrdering && !ctrl.isBot) {
+      state.pendingTriggerOrder = {
+        id: `trig_order_${state.actionSequence}_${state.stack.length}_${controllerId}`,
+        controllerId: ctrl.id,
+        items: batch,
+        remainingQueue: remaining.length > 0 ? remaining : undefined,
+      };
+      const msg = `${ctrl.name} has ${batch.length} simultaneous triggers to order on the stack.`;
+      events.push(msg);
+      return;
+    }
+
+    for (const item of batch) {
+      state.stack.push(item);
+    }
+    cursor = end;
+  }
+}
+
+/** Increment per-turn creatures-died counters (total + controller breakdown) per CR 700.4. */
+export function recordTurnCreatureDied(state: GameState, controllerId: string): void {
+  const stats = ensureTurnStats(state);
+  stats.creaturesDiedThisTurn += 1;
+  state.creaturesDiedThisTurn = stats.creaturesDiedThisTurn;
+  stats.creaturesDiedByPlayer[controllerId] = (stats.creaturesDiedByPlayer[controllerId] ?? 0) + 1;
+  const player = state.players.find((p) => p.id === controllerId);
+  if (player) {
+    player.creaturesDiedThisTurn = (player.creaturesDiedThisTurn ?? 0) + 1;
+  }
+}
+
+/** Track positive life gain and negative life loss (damage, drain, life payments) separately for the current turn. */
+export function recordTurnLifeChange(state: GameState, playerId: string, delta: number): void {
+  if (state.status !== 'playing' || !Number.isFinite(delta) || delta === 0) return;
+  const stats = ensureTurnStats(state);
+  const player = state.players.find((p) => p.id === playerId);
+  if (delta > 0) {
+    stats.lifeGainedByPlayer[playerId] = (stats.lifeGainedByPlayer[playerId] ?? 0) + delta;
+    if (player) {
+      player.lifeGainedThisTurn = (player.lifeGainedThisTurn ?? 0) + delta;
+    }
+  } else {
+    const lost = Math.abs(delta);
+    stats.lifeLostByPlayer[playerId] = (stats.lifeLostByPlayer[playerId] ?? 0) + lost;
+    if (player) {
+      player.lifeLostThisTurn = (player.lifeLostThisTurn ?? 0) + lost;
+    }
+  }
+}
+
+/** Increment per-turn lands-played counter for `playerId`. */
+export function recordTurnLandPlayed(state: GameState, playerId: string): void {
+  const stats = ensureTurnStats(state);
+  stats.landsPlayedByPlayer[playerId] = (stats.landsPlayedByPlayer[playerId] ?? 0) + 1;
+  const player = state.players.find((p) => p.id === playerId);
+  if (player) {
+    player.landsPlayedThisTurn = (player.landsPlayedThisTurn ?? 0) + 1;
+  }
 }
 
 /** Remove a permanent from active combat declarations (CR 506.4). */
@@ -276,6 +426,11 @@ export function moveCardToZone(
 
   const fromZone = card.zone;
   const previousControllerId = card.controllerId;
+  // Snapshot creature status BEFORE clearing battlefield overrides / activeFaceIndex (CR 700.4)
+  const wasActiveCreatureOnBf =
+    fromZone === 'battlefield' &&
+    !isPhasedOut(card) &&
+    isActiveCreature(card, state.turnNumber);
 
   // CR 614.4 & 614.10a: Evaluate zone-change replacements BEFORE removing card from battlefield or
   // stripping battlefield state (so Rest in Peace exiles itself on destruction, Humility suppresses
@@ -388,12 +543,19 @@ export function moveCardToZone(
     removeInternalTag(card, 'sakashima_copy_kws');
     removeInternalTag(card, 'sakashima_copy_name');
     removeInternalTag(card, 'sakashima_copy_source_id');
-    // Preserve whether Enduring Vitality died while already an enchantment-only (so its dies trigger won't loop!)
+    removeInternalTag(card, 'sakashima_copy_type');
+    removeInternalTag(card, 'sakashima_copy_legendary');
+    removeInternalTag(card, 'nonlegendary_clone');
+    removeInternalTag(card, 'kodama_placed');
+    // Preserve whether Enduring Vitality died while already an enchantment-only (ONLY when going to graveyard!)
     if (
+      replacedZone === 'graveyard' &&
       card.card.name.trim().toLowerCase() === 'enduring vitality' &&
       getInternalTagValue(card, 'enduring_enchantment_only') === '1'
     ) {
       setInternalTag(card, 'died_as_enchantment_only', '1');
+    } else if (replacedZone !== 'graveyard') {
+      removeInternalTag(card, 'died_as_enchantment_only');
     }
     removeInternalTag(card, 'enduring_enchantment_only');
     removeInternalTag(card, 'added_subtype_bear');
@@ -476,6 +638,11 @@ export function moveCardToZone(
     }
   }
 
+  // CR 700.4: Track creature death (battlefield -> graveyard, including tokens & commanders before CR 903.9a replacement)
+  if (state.status === 'playing' && wasActiveCreatureOnBf && replacedZone === 'graveyard') {
+    recordTurnCreatureDied(state, previousControllerId);
+  }
+
   // CR 111.7 & 603.10a: Tokens leaving battlefield briefly enter destination (firing `dies` & `leaves_battlefield`) BEFORE ceasing to exist
   if (card.isToken && replacedZone !== 'battlefield') {
     card.zone = replacedZone;
@@ -522,9 +689,13 @@ export function moveCardToZone(
     card.activeFaceIndex = options.activeFaceIndex;
   }
 
-  // TRAP 2.2: Cleanly manage faceDown / visibility flags on zone transitions so a face-down card
-  // leaving battlefield/exile NEVER stays stuck invisible in graveyard/hand/library!
+  // TRAP 2.2: Cleanly manage faceDown / visibility / revealedTo flags on zone transitions so a face-down card
+  // leaving battlefield/exile NEVER stays stuck invisible AND stale `revealedTo` NEVER leaks across zones!
+  const wasFaceDown = Boolean(card.faceDown);
   if (fromZone !== finalZone) {
+    removeInternalTag(card, 'static_top_reveal');
+    card.revealedTo = undefined;
+
     if (options.faceDown === true) {
       card.faceDown = true;
       card.revealedToAll = false;
@@ -536,6 +707,25 @@ export function moveCardToZone(
       card.revealedToAll = false;
       card.visibleToPlayerIds = undefined;
     }
+
+    // Known-card memory (MTG Arena):
+    // 1. Explicit revealTo (e.g. tutor effects with "reveal") applies when entering hand/library.
+    // 2. Any face-up card returned/bounced from a public zone (battlefield, stack, graveyard, exile, command)
+    //    into a player's hand is automatically known to the entire table (`revealedTo: ['all']`).
+    if (options.revealTo && options.revealTo.length > 0 && (finalZone === 'hand' || finalZone === 'library')) {
+      card.revealedTo = Array.from(new Set(options.revealTo));
+    } else if (
+      finalZone === 'hand' &&
+      !wasFaceDown &&
+      options.faceDown !== true &&
+      (fromZone === 'battlefield' ||
+        fromZone === 'stack' ||
+        fromZone === 'graveyard' ||
+        fromZone === 'exile' ||
+        fromZone === 'command')
+    ) {
+      card.revealedTo = ['all'];
+    }
   } else {
     if (options.faceDown !== undefined) {
       card.faceDown = options.faceDown;
@@ -544,6 +734,14 @@ export function moveCardToZone(
       } else if (options.visibleToPlayerIds) {
         card.visibleToPlayerIds = Array.from(new Set(options.visibleToPlayerIds));
       }
+    }
+    if (options.revealTo && options.revealTo.length > 0 && (finalZone === 'hand' || finalZone === 'library')) {
+      card.revealedTo = Array.from(new Set(options.revealTo));
+    } else if (fromZone === 'library' && finalZone === 'library') {
+      card.revealedTo = undefined;
+      card.revealedToAll = false;
+      card.visibleToPlayerIds = undefined;
+      removeInternalTag(card, 'static_top_reveal');
     }
   }
 
@@ -660,10 +858,31 @@ export function moveCardToZone(
   }
 }
 
-/** Deterministically shuffle `playerId`'s library using `state.rngSeed`. */
+/** Deterministically shuffle `playerId`'s library using `state.rngSeed` and clear all library known-card reveals and library peeks. */
 export function shufflePlayerLibrary(state: GameState, playerId: string): void {
+  // CRITICAL PRIVACY INVARIANT: Any library shuffle closes active library peeks over that player's library
+  // so automated shuffles (tutors, fetchlands, mulligans) never re-expose shuffled card positions!
+  if (state.activePeeks && state.activePeeks.length > 0) {
+    const keptPeeks = state.activePeeks.filter(
+      (pk) => !(pk.targetPlayerId === playerId && pk.zone === 'library')
+    );
+    state.activePeeks = keptPeeks.length > 0 ? keptPeeks : undefined;
+  }
+
   const lib = state.zones.libraries[playerId];
-  if (!lib || lib.length <= 1) return;
+  if (!lib || lib.length === 0) return;
+
+  // CRITICAL PRIVACY INVARIANT: Shuffling a library ALWAYS clears known/revealed memory for every card in it!
+  for (const cid of lib) {
+    const c = state.cards[cid];
+    if (!c) continue;
+    c.revealedTo = undefined;
+    c.revealedToAll = false;
+    c.visibleToPlayerIds = undefined;
+    removeInternalTag(c, 'static_top_reveal');
+  }
+
+  if (lib.length <= 1) return;
   const { value, nextSeed } = shuffleArray(lib, state.rngSeed);
   state.zones.libraries[playerId] = value;
   state.rngSeed = nextSeed;
@@ -711,6 +930,29 @@ export function eliminatePlayer(
     }
   }
   state.stack = keptStack;
+
+  // Clean up pending trigger ordering / combat damage assignment owned by the eliminated player (CR 800.4a)
+  if (state.pendingTriggerOrder) {
+    const filterLiving = (items: StackItem[]) =>
+      items.filter((item) => {
+        if (item.controllerId === player.id) return false;
+        const owner = state.players.find((pl) => pl.id === item.controllerId);
+        return Boolean(owner && !owner.eliminated);
+      });
+    if (state.pendingTriggerOrder.controllerId === player.id) {
+      const rem = filterLiving(state.pendingTriggerOrder.remainingQueue ?? []);
+      state.pendingTriggerOrder = undefined;
+      if (rem.length > 0) {
+        flushTriggerQueueAPNAP(state, rem, events);
+      }
+    } else if (state.pendingTriggerOrder.remainingQueue) {
+      const rem = filterLiving(state.pendingTriggerOrder.remainingQueue);
+      state.pendingTriggerOrder.remainingQueue = rem.length > 0 ? rem : undefined;
+    }
+  }
+  if (state.pendingDamageAssignment && state.pendingDamageAssignment.playerId === player.id) {
+    state.pendingDamageAssignment = undefined;
+  }
 
   // Remove any active combat attackers targeting the eliminated player (CR 800.4a)
   const removedAtkIds = new Set(
@@ -827,9 +1069,15 @@ export function runStateBasedActions(
         continue;
       }
 
-      const lethalCmdDmg = Object.values(player.commanderDamageTaken).some(
-        (dmg) => dmg >= state.settings.commanderDamageThreshold
-      );
+      let lethalCmdDmg = false;
+      const cmdDmg = player.commanderDamageTaken;
+      const cmdThresh = state.settings.commanderDamageThreshold;
+      for (const k in cmdDmg) {
+        if (cmdDmg[k] >= cmdThresh) {
+          lethalCmdDmg = true;
+          break;
+        }
+      }
       if (lethalCmdDmg) {
         eliminatePlayer(state, player, 'commander_damage', events);
         changed = true;
@@ -839,15 +1087,13 @@ export function runStateBasedActions(
 
     // 2. Creature lethal damage, <= 0 toughness, Planeswalker 0 loyalty, counter annihilation
     // Snapshot battlefield BEFORE simultaneous SBA deaths so Blood Artist / Zulaport see all dying creatures (CR 603.10a)!
-    const bfSnapshot = [...state.zones.battlefield];
+    const bfSnapshot = state.zones.battlefield.slice();
     const sbaDyingIds: Array<{ id: string; msg: string; cardName: string; prevCtrl: string }> = [];
-    let sbaLayerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined = undefined;
 
-    for (const id of bfSnapshot) {
-      const inst = state.cards[id];
+    // 2a. CR 704.5q: +1/+1 and -1/-1 counter annihilation first so layer evaluation sees final counters once
+    for (let i = 0; i < bfSnapshot.length; i++) {
+      const inst = state.cards[bfSnapshot[i]];
       if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) continue;
-
-      // CR 704.5q: +1/+1 and -1/-1 counter annihilation
       const plus = inst.counters['+1/+1'] ?? 0;
       const minus = inst.counters['-1/-1'] ?? 0;
       if (plus > 0 && minus > 0) {
@@ -858,6 +1104,23 @@ export function runStateBasedActions(
         if (inst.counters['-1/-1'] === 0) delete inst.counters['-1/-1'];
         changed = true;
       }
+    }
+
+    // Lazily evaluate CR 613 battlefield layers AT MOST ONCE per SBA pass (prevents O(B^3) on big boards!)
+    let sbaLayerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
+    const getSbaLayerMap = () => {
+      if (sbaLayerMap === undefined) {
+        sbaLayerMap = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+      }
+      return sbaLayerMap;
+    };
+
+    for (let i = 0; i < bfSnapshot.length; i++) {
+      const id = bfSnapshot[i];
+      const inst = state.cards[id];
+      if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) continue;
 
       // CR 704.5i: Planeswalker with 0 loyalty goes to owner's graveyard
       if (isPlaneswalker(inst.card) && (inst.counters['loyalty'] ?? 0) <= 0) {
@@ -870,20 +1133,16 @@ export function runStateBasedActions(
         continue;
       }
 
-      // CR 708.2 / 702.122: Check active creatures (face-down 2/2s, crewed Vehicles, active DFC creature faces)
-      if (!isActiveCreature(inst, state.turnNumber)) continue;
+      // CR 708.2 / 702.122 / 613 Layer 4: Check Layer-aware active creatures (so Song of the Dryads
+      // Forest-ified creatures are NOT creatures and animated lands ARE creatures!)
+      const layerMap = getSbaLayerMap();
+      const isCrea = layerMap?.[id] ? layerMap[id].isCreature : isActiveCreature(inst, state.turnNumber);
+      if (!isCrea) continue;
 
-      if (sbaLayerMap === undefined) {
-        sbaLayerMap = hasActiveLayerEffects(state)
-          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-          : null;
-      }
-      const pt = getEffectivePowerToughness(state, id, sbaLayerMap);
+      const pt = getEffectivePowerToughness(state, id, layerMap);
       if (!pt) continue;
 
-      const keywords = getEffectiveKeywords(state, id, sbaLayerMap);
-      const isIndestructible = hasKeyword(keywords, 'indestructible');
-      const tookDeathtouchDamage = hasInternalTag(inst, 'deathtouch_damaged');
+      const tookDeathtouchDamage = Boolean(inst.notes && hasInternalTag(inst, 'deathtouch_damaged'));
 
       // CR 704.5f: 0 or less toughness ALWAYS puts creature into graveyard (ignores Indestructible!)
       if (pt.toughness <= 0) {
@@ -904,24 +1163,22 @@ export function runStateBasedActions(
       if (tookDeathtouchDamage) {
         removeInternalTag(inst, 'deathtouch_damaged');
       }
-      if (hasLethalDamage && !isIndestructible) {
-        sbaDyingIds.push({
-          id,
-          msg: `${inst.card.name} dies from lethal damage.`,
-          cardName: inst.card.name,
-          prevCtrl: inst.controllerId,
-        });
+      if (hasLethalDamage) {
+        const keywords = getEffectiveKeywords(state, id, layerMap);
+        if (!hasKeyword(keywords, 'indestructible')) {
+          sbaDyingIds.push({
+            id,
+            msg: `${inst.card.name} dies from lethal damage.`,
+            cardName: inst.card.name,
+            prevCtrl: inst.controllerId,
+          });
+        }
       }
     }
 
     if (sbaDyingIds.length > 0) {
       changed = true;
-      const layerMap =
-        sbaLayerMap !== undefined
-          ? sbaLayerMap
-          : hasActiveLayerEffects(state)
-            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-            : null;
+      const layerMap = getSbaLayerMap();
       if (sbaDyingIds.length === 1) {
         const d = sbaDyingIds[0];
         const deadInst = state.cards[d.id];
@@ -1002,46 +1259,80 @@ export function runStateBasedActions(
       }
     }
 
-    // 3. Legend rule (CR 704.5j): keep newest duplicate legendary permanent
-    const legendsByControllerAndName = new Map<string, string[]>();
-    for (const id of state.zones.battlefield) {
+    // 3. Legend rule (CR 704.5j): keep newest duplicate legendary permanent (honoring Clone copied names & Spark Double nonlegendary!)
+    let legendsByControllerAndName: Map<string, string | string[]> | null = null;
+    let hasDuplicateLegend = false;
+    const bfForLegends = state.zones.battlefield;
+    for (let i = 0; i < bfForLegends.length; i++) {
+      const id = bfForLegends[i];
       const inst = state.cards[id];
-      if (!inst || isPhasedOut(inst) || !isLegendary(inst.card)) continue;
-      const key = `${inst.controllerId}::${inst.card.name.trim().toLowerCase()}`;
-      const list = legendsByControllerAndName.get(key) ?? [];
-      list.push(id);
-      legendsByControllerAndName.set(key, list);
+      if (!inst || isPhasedOut(inst) || inst.faceDown) continue;
+      if (getInternalTagValue(inst, 'nonlegendary_clone') === '1') continue;
+      const isCloneActive = (inst.counters?.['__sakashima_clone_active'] ?? 0) > 0;
+      const copyLegTag = isCloneActive ? getInternalTagValue(inst, 'sakashima_copy_legendary') : null;
+      const effLegendary =
+        copyLegTag !== null ? copyLegTag === '1' : isLegendary(inst.card);
+      if (!effLegendary) continue;
+      const copyName = isCloneActive ? getInternalTagValue(inst, 'sakashima_copy_name') : null;
+      const effName = (copyName && copyName.trim() ? copyName : inst.card.name).trim().toLowerCase();
+      const key = `${inst.controllerId}::${effName}`;
+      if (!legendsByControllerAndName) {
+        legendsByControllerAndName = new Map();
+        legendsByControllerAndName.set(key, id);
+      } else {
+        const existing = legendsByControllerAndName.get(key);
+        if (existing === undefined) {
+          legendsByControllerAndName.set(key, id);
+        } else if (typeof existing === 'string') {
+          legendsByControllerAndName.set(key, [existing, id]);
+          hasDuplicateLegend = true;
+        } else {
+          existing.push(id);
+          hasDuplicateLegend = true;
+        }
+      }
     }
 
-    for (const [, ids] of legendsByControllerAndName) {
-      if (ids.length <= 1) continue;
-      const toRemove = ids.slice(0, ids.length - 1);
-      for (const remId of toRemove) {
-        const inst = state.cards[remId];
-        if (!inst) continue;
-        const msg = `Legend rule: ${inst.card.name} is put into its owner's graveyard.`;
-        events.push(msg);
-        appendLog(state, 'zone', msg, {
-          actorPlayerId: inst.controllerId,
-          cardName: inst.card.name,
-          instanceId: remId,
-        });
-        moveCardToZone(state, remId, 'graveyard', { events, onDied: onCreatureDied });
-        changed = true;
+    if (hasDuplicateLegend && legendsByControllerAndName) {
+      for (const [, entry] of legendsByControllerAndName) {
+        if (typeof entry === 'string') continue;
+        for (let r = 0; r < entry.length - 1; r++) {
+          const remId = entry[r];
+          const inst = state.cards[remId];
+          if (!inst) continue;
+          const msg = `Legend rule: ${inst.card.name} is put into its owner's graveyard.`;
+          events.push(msg);
+          appendLog(state, 'zone', msg, {
+            actorPlayerId: inst.controllerId,
+            cardName: inst.card.name,
+            instanceId: remId,
+          });
+          moveCardToZone(state, remId, 'graveyard', { events, onDied: onCreatureDied });
+          changed = true;
+        }
       }
     }
 
     // 4. CR 704.5m / 704.5n: Unattached/illegally-attached Auras go to graveyard; Equipment detaches from non-creatures
-    let auraLayerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
-    for (const id of [...state.zones.battlefield]) {
+    // Reuse `sbaLayerMap` from step 2 if nothing changed in steps 2-3!
+    let auraLayerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined =
+      !changed && sbaLayerMap !== undefined ? sbaLayerMap : undefined;
+    const bfForAuras = changed ? state.zones.battlefield.slice() : bfSnapshot;
+    for (let i = 0; i < bfForAuras.length; i++) {
+      const id = bfForAuras[i];
       const inst = state.cards[id];
       if (!inst || isPhasedOut(inst)) continue;
-      if (isAura(inst.card)) {
+      if (isActiveAura(inst)) {
+        const activeAuraTypeLine = getActiveFaceTypeLine(inst).toLowerCase();
+        const activeAuraOracle =
+          inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]
+            ? inst.card.cardFaces[inst.activeFaceIndex].oracleText ?? ''
+            : inst.card.oracleText ?? '';
         const isAttachedToAlivePlayer = Boolean(
           inst.attachedTo &&
             state.players.some((p) => p.id === inst.attachedTo && !p.eliminated) &&
-            (/enchant\s+(?:target\s+)?(?:player|opponent)/i.test(inst.card.oracleText ?? '') ||
-              inst.card.typeLine.toLowerCase().includes('curse'))
+            (/enchant\s+(?:target\s+)?(?:player|opponent)/i.test(activeAuraOracle) ||
+              activeAuraTypeLine.includes('curse'))
         );
         if (isAttachedToAlivePlayer) {
           continue;
@@ -1074,7 +1365,17 @@ export function runStateBasedActions(
         }
       } else if (inst.attachedTo) {
         const host = state.cards[inst.attachedTo];
-        if (!host || host.zone !== 'battlefield' || !isActiveCreature(host, state.turnNumber)) {
+        if (host && auraLayerMap === undefined) {
+          auraLayerMap = hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
+        }
+        const hostIsCreature = host
+          ? auraLayerMap?.[host.instanceId]
+            ? auraLayerMap[host.instanceId].isCreature
+            : isActiveCreature(host, state.turnNumber)
+          : false;
+        if (!host || host.zone !== 'battlefield' || !hostIsCreature) {
           inst.attachedTo = undefined;
           changed = true;
         }
@@ -1083,19 +1384,23 @@ export function runStateBasedActions(
 
     // 5. CR 704.5d / CR 707.10f: Remove stray tokens outside battlefield, preserving ONLY
     //    permanent-spell copy tokens that are STILL actively referenced by a live StackItem!
-    const activeStackSourceIds = new Set(
-      state.stack.map((s) => s.sourceInstanceId).filter((sid) => Boolean(sid))
-    );
-    for (const [id, inst] of Object.entries(state.cards)) {
-      if (
-        inst.isToken &&
-        inst.zone !== 'battlefield' &&
-        !(inst.zone === 'stack' && activeStackSourceIds.has(id))
-      ) {
-        removeCardFromAllZones(state, id);
-        delete state.cards[id];
-        changed = true;
+    let activeStackSourceIds: Set<string> | null = null;
+    for (const id in state.cards) {
+      const inst = state.cards[id];
+      if (!inst.isToken || inst.zone === 'battlefield') continue;
+      if (inst.zone === 'stack') {
+        if (!activeStackSourceIds) {
+          activeStackSourceIds = new Set<string>();
+          for (let si = 0; si < state.stack.length; si++) {
+            const sid = state.stack[si].sourceInstanceId;
+            if (sid) activeStackSourceIds.add(sid);
+          }
+        }
+        if (activeStackSourceIds.has(id)) continue;
       }
+      removeCardFromAllZones(state, id);
+      delete state.cards[id];
+      changed = true;
     }
 
     // 6. Check win condition

@@ -1,4 +1,5 @@
-import type { CardInstance, GameState, ManaColor, PlayerState, ZoneType } from '@/types';
+import type { CardData, CardInstance, GameState, ManaColor, PlayerState, ZoneType } from '@/types';
+import { hasActiveLayerEffects } from './cardUtils';
 import {
   evaluateContinuousEffects,
   parseCardTypeLine,
@@ -67,22 +68,36 @@ export interface EnteredTappedEvaluation {
   amuletOfVigorCount: number;
 }
 
+const PHASED_OUT_RE = /phased_out/i;
+
 /**
  * Helper to check truthy note flag tokens separated by `|`, `;`, `,`, or whitespace,
  * strictly rejecting explicit falsy values (`:0`, `=0`, `:false`, `=false`, `:no`, `=no`).
  */
 function hasTruthyNoteFlag(notes: string | undefined, flagNames: readonly string[]): boolean {
   if (typeof notes !== 'string' || notes.length === 0) return false;
-  const tokens = notes
-    .split(/[|;,\s]+/)
-    .map((t) => t.trim().toLowerCase())
-    .filter(Boolean);
-  for (const token of tokens) {
-    for (const flag of flagNames) {
+  const lowerNotes = notes.toLowerCase();
+  let anyCandidate = false;
+  for (let i = 0; i < flagNames.length; i++) {
+    if (lowerNotes.includes(flagNames[i])) {
+      anyCandidate = true;
+      break;
+    }
+  }
+  if (!anyCandidate) return false;
+  const tokens = lowerNotes.split(/[|;,\s]+/);
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!token) continue;
+    for (let j = 0; j < flagNames.length; j++) {
+      const flag = flagNames[j];
       if (token === flag) return true;
-      if (token.startsWith(`${flag}:`) || token.startsWith(`${flag}=`)) {
-        const val = token.slice(flag.length + 1);
-        if (val !== '0' && val !== 'false' && val !== 'no') return true;
+      if (token.startsWith(flag)) {
+        const sep = token.charCodeAt(flag.length);
+        if (sep === 58 /* : */ || sep === 61 /* = */) {
+          const val = token.slice(flag.length + 1);
+          if (val !== '0' && val !== 'false' && val !== 'no') return true;
+        }
       }
     }
   }
@@ -91,20 +106,34 @@ function hasTruthyNoteFlag(notes: string | undefined, flagNames: readonly string
 
 function getNumericNoteFlag(notes: string | undefined, flagNames: readonly string[]): number | null {
   if (typeof notes !== 'string' || notes.length === 0) return null;
-  const tokens = notes
-    .split(/[|;,\s]+/)
-    .map((t) => t.trim().toLowerCase())
-    .filter(Boolean);
-  for (const token of tokens) {
-    for (const flag of flagNames) {
-      if (token.startsWith(`${flag}:`) || token.startsWith(`${flag}=`)) {
-        const parsed = parseInt(token.slice(flag.length + 1), 10);
-        if (!Number.isNaN(parsed)) return parsed;
+  const lowerNotes = notes.toLowerCase();
+  let anyCandidate = false;
+  for (let i = 0; i < flagNames.length; i++) {
+    if (lowerNotes.includes(flagNames[i])) {
+      anyCandidate = true;
+      break;
+    }
+  }
+  if (!anyCandidate) return null;
+  const tokens = lowerNotes.split(/[|;,\s]+/);
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!token) continue;
+    for (let j = 0; j < flagNames.length; j++) {
+      const flag = flagNames[j];
+      if (token.startsWith(flag)) {
+        const sep = token.charCodeAt(flag.length);
+        if (sep === 58 /* : */ || sep === 61 /* = */) {
+          const parsed = parseInt(token.slice(flag.length + 1), 10);
+          if (!Number.isNaN(parsed)) return parsed;
+        }
       }
     }
   }
   return null;
 }
+
+const PHASED_OUT_FLAGS = ['__phased_out', 'phased_out'] as const;
 
 /**
  * Helper supporting Teferi's Protection & Phasing (CR 702.26).
@@ -115,10 +144,24 @@ function getNumericNoteFlag(notes: string | undefined, flagNames: readonly strin
 export function isPhasedOut(instance: CardInstance): boolean {
   const extended = instance as CardInstance & { phasedOut?: boolean };
   if (extended.phasedOut === true) return true;
-  if ((instance.counters?.['__phased_out'] ?? 0) > 0) return true;
-  if ((instance.counters?.['phased_out'] ?? 0) > 0) return true;
-  return hasTruthyNoteFlag(instance.notes, ['__phased_out', 'phased_out']);
+  if (instance.counters) {
+    if ((instance.counters['__phased_out'] ?? 0) > 0) return true;
+    if ((instance.counters['phased_out'] ?? 0) > 0) return true;
+  }
+  const notes = instance.notes;
+  if (!notes || !PHASED_OUT_RE.test(notes)) return false;
+  return hasTruthyNoteFlag(notes, PHASED_OUT_FLAGS);
 }
+
+const TEFERIS_PROTECTION_FLAGS = [
+  '__teferis_protection',
+  '__teferis_protection_active',
+  '____teferis_protection',
+  'teferis_protection',
+] as const;
+
+const FOG_TURN_FLAGS = ['__fog_turn', '__prevent_combat_damage_turn'] as const;
+const FOG_BOOL_FLAGS = ['__fog', '__prevent_combat_damage'] as const;
 
 /**
  * Check whether `playerId` currently has Teferi's Protection active
@@ -145,25 +188,24 @@ export function hasTeferisProtection(state: GameState, playerId: string): boolea
   }
 
   // Also check exile / battlefield / command markers stamped by Teferi's Protection resolution
-  for (const inst of Object.values(state.cards)) {
+  const cards = state.cards;
+  for (const id in cards) {
+    const inst = cards[id];
     if (inst.ownerId !== playerId && inst.controllerId !== playerId) continue;
-    const isTpCard = inst.card.name.trim().toLowerCase() === "teferi's protection";
-    if (
-      (inst.counters?.['__teferis_protection'] ?? 0) > 0 ||
-      (inst.counters?.['__teferis_protection_active'] ?? 0) > 0 ||
-      (isTpCard && (inst.counters?.['__active'] ?? 0) > 0)
-    ) {
-      return true;
+    const ctrs = inst.counters;
+    if (ctrs) {
+      if ((ctrs['__teferis_protection'] ?? 0) > 0 || (ctrs['__teferis_protection_active'] ?? 0) > 0) {
+        return true;
+      }
+      if ((ctrs['__active'] ?? 0) > 0 && inst.card.name.trim().toLowerCase() === "teferi's protection") {
+        return true;
+      }
     }
-    if (
-      hasTruthyNoteFlag(inst.notes, [
-        '__teferis_protection',
-        '__teferis_protection_active',
-        '____teferis_protection',
-        'teferis_protection',
-      ])
-    ) {
-      return true;
+    const notes = inst.notes;
+    if (notes && notes.toLowerCase().includes('teferis_protection')) {
+      if (hasTruthyNoteFlag(notes, TEFERIS_PROTECTION_FLAGS)) {
+        return true;
+      }
     }
   }
 
@@ -185,23 +227,28 @@ export function hasProtectionFromEverything(
   }
 
   const targetLower = playerId.toLowerCase();
-  for (const inst of Object.values(state.cards)) {
-    if (!inst.notes) continue;
-    const tokens = inst.notes
-      .split(/[|;,\s]+/)
-      .map((t) => t.trim().toLowerCase())
-      .filter(Boolean);
-    for (const token of tokens) {
-      for (const prefix of [
-        '__protection_from_everything_until_next_turn:',
-        'protection_from_everything_until_next_turn:',
-      ]) {
-        if (token.startsWith(prefix)) {
-          const val = token.slice(prefix.length);
-          if (val === targetLower || (val === '1' && inst.controllerId.toLowerCase() === targetLower)) {
-            return { active: true, source: inst.card.name };
-          }
-        }
+  const cards = state.cards;
+  for (const id in cards) {
+    const inst = cards[id];
+    const notes = inst.notes;
+    if (!notes) continue;
+    const lowerNotes = notes.toLowerCase();
+    if (!lowerNotes.includes('protection_from_everything_until_next_turn:')) continue;
+    const tokens = lowerNotes.split(/[|;,\s]+/);
+    for (let ti = 0; ti < tokens.length; ti++) {
+      const token = tokens[ti];
+      if (!token) continue;
+      let val: string | null = null;
+      if (token.startsWith('__protection_from_everything_until_next_turn:')) {
+        val = token.slice('__protection_from_everything_until_next_turn:'.length);
+      } else if (token.startsWith('protection_from_everything_until_next_turn:')) {
+        val = token.slice('protection_from_everything_until_next_turn:'.length);
+      }
+      if (
+        val !== null &&
+        (val === targetLower || (val === '1' && inst.controllerId.toLowerCase() === targetLower))
+      ) {
+        return { active: true, source: inst.card.name };
       }
     }
   }
@@ -222,20 +269,26 @@ export function getActiveCombatFogSource(state: GameState): string | null {
     return extended.combatDamagePreventedSource ?? 'Fog';
   }
 
-  for (const inst of Object.values(state.cards)) {
-    const noteFogTurn = getNumericNoteFlag(inst.notes, [
-      '__fog_turn',
-      '__prevent_combat_damage_turn',
-    ]);
+  const cards = state.cards;
+  const turn = state.turnNumber;
+  for (const id in cards) {
+    const inst = cards[id];
+    const ctrs = inst.counters;
     if (
-      inst.counters?.['__fog_turn'] === state.turnNumber ||
-      inst.counters?.['__prevent_combat_damage_turn'] === state.turnNumber ||
-      noteFogTurn === state.turnNumber
+      ctrs &&
+      (ctrs['__fog_turn'] === turn || ctrs['__prevent_combat_damage_turn'] === turn)
     ) {
       return inst.card.name;
     }
-    if (hasTruthyNoteFlag(inst.notes, ['__fog', '__prevent_combat_damage'])) {
-      return inst.card.name;
+    const notes = inst.notes;
+    if (notes) {
+      const lowerNotes = notes.toLowerCase();
+      if (lowerNotes.includes('__fog') || lowerNotes.includes('__prevent_combat_damage')) {
+        const noteFogTurn = getNumericNoteFlag(notes, FOG_TURN_FLAGS);
+        if (noteFogTurn === turn || hasTruthyNoteFlag(notes, FOG_BOOL_FLAGS)) {
+          return inst.card.name;
+        }
+      }
     }
   }
 
@@ -256,7 +309,7 @@ function isDamageUnpreventable(
   for (const bfId of state.zones.battlefield) {
     const inst = state.cards[bfId];
     const c = computed[bfId];
-    if (!inst || !c || isPhasedOut(inst) || c.abilitiesRemoved) continue;
+    if (!inst || !c || isPhasedOut(inst) || inst.faceDown || c.abilitiesRemoved) continue;
     const lower = inst.card.name.trim().toLowerCase();
     if (lower === 'leyline of punishment') return true;
     if (isCombat && (lower === 'frenzied baloth' || lower === 'questing beast')) return true;
@@ -274,7 +327,7 @@ function getActiveBattlefieldPermanents(
   for (const bfId of state.zones.battlefield) {
     const inst = state.cards[bfId];
     const comp = computed[bfId];
-    if (!inst || !comp || isPhasedOut(inst) || comp.abilitiesRemoved) continue;
+    if (!inst || !comp || isPhasedOut(inst) || inst.faceDown || comp.abilitiesRemoved) continue;
     result.push({ inst, comp, lowerName: inst.card.name.trim().toLowerCase() });
   }
   return result;
@@ -292,6 +345,89 @@ function getActiveBattlefieldPermanents(
  *
  * Multipliers stack multiplicatively (two doublers = 4x, doubler + tripler = 6x).
  */
+const TOKEN_REPLACEMENT_NAMES = new Set([
+  'doubling season',
+  'parallel lives',
+  'anointed procession',
+  'mondrak, glory dominus',
+  'primal vigor',
+  'ojer taq, deepest foundation',
+  'chatterfang, squirrel general',
+]);
+
+const COUNTER_REPLACEMENT_NAMES = new Set([
+  'doubling season',
+  'vorinclex, monstrous raider',
+  'hardened scales',
+  'branching evolution',
+  'corpsejack menace',
+  'primal vigor',
+  'pir, imaginative rascal',
+  'winding constrictor',
+]);
+
+const ZONE_REPLACEMENT_BF_NAMES = new Set([
+  'rest in peace',
+  'leyline of the void',
+  'dauthi voidwalker',
+  'kalitas, traitor of ghet',
+  'wheel of sun and moon',
+]);
+
+const DAMAGE_REPLACEMENT_BF_NAMES = new Set([
+  'leyline of punishment',
+  'frenzied baloth',
+  'questing beast',
+  'glacial chasm',
+  'solitary confinement',
+  'fiery emancipation',
+  'city on fire',
+  'furnace of rath',
+  'dictate of the twin gods',
+  'gratuitous violence',
+  'solphim, mayhem dominus',
+  'torbran, thane of red fell',
+  'ancient adamantoise',
+  'vigor',
+]);
+
+const LIFE_REPLACEMENT_BF_NAMES = new Set([
+  'platinum emperion',
+  'erebos, god of the dead',
+  'sulfuric vortex',
+  'leyline of punishment',
+  'rhox faithmender',
+  'boon reflection',
+  "alhammarret's archive",
+]);
+
+const ENTERED_TAPPED_BF_NAMES = new Set([
+  'amulet of vigor',
+  'blood moon',
+  'magus of the moon',
+  'harbinger of the seas',
+  'blind obedience',
+  'kismet',
+  'frozen aether',
+  'loxodon gatekeeper',
+  'authority of the consuls',
+  'thalia, heretic cathar',
+  'root maze',
+  'mycosynth lattice',
+  'ashaya, soul of the wild',
+]);
+
+function battlefieldHasAnyNamed(state: GameState, names: ReadonlySet<string>): boolean {
+  const bf = state.zones.battlefield;
+  const cards = state.cards;
+  for (let i = 0; i < bf.length; i++) {
+    const inst = cards[bf[i]];
+    if (!inst || isPhasedOut(inst) || inst.faceDown) continue;
+    if (names.has(inst.card.name.trim().toLowerCase())) return true;
+  }
+  return false;
+}
+
 export function applyTokenReplacements(
   state: GameState,
   controllerId: string,
@@ -300,6 +436,9 @@ export function applyTokenReplacements(
 ): TokenReplacementResult {
   if (baseCount <= 0) {
     return { finalCount: 0, appliedSources: [] };
+  }
+  if (!battlefieldHasAnyNamed(state, TOKEN_REPLACEMENT_NAMES)) {
+    return { finalCount: baseCount, appliedSources: [] };
   }
 
   const isCreatureToken = options?.isCreatureToken ?? true;
@@ -422,6 +561,9 @@ export function applyCounterReplacements(
 
   const target = state.cards[targetInstanceId];
   if (!target) {
+    return { finalAmount: baseAmount, appliedSources: [] };
+  }
+  if (!battlefieldHasAnyNamed(state, COUNTER_REPLACEMENT_NAMES)) {
     return { finalAmount: baseAmount, appliedSources: [] };
   }
 
@@ -634,12 +776,18 @@ export function applyZoneChangeReplacements(
     return { finalZone: toZone };
   }
 
+  const cardLowerName = card.card.name.trim().toLowerCase();
+  const isSelfShuffler =
+    TRUE_SHUFFLE_REPLACEMENT_CARDS.has(cardLowerName) || ELDRAZI_GRAVEYARD_SHUFFLERS.has(cardLowerName);
+  if (!isSelfShuffler && !battlefieldHasAnyNamed(state, ZONE_REPLACEMENT_BF_NAMES)) {
+    return { finalZone: toZone };
+  }
+
   const computed = evaluateContinuousEffects(state, {
     battlefieldOnly: true,
     includeInstanceIds: [instanceId],
   });
   const cardComp = computed[instanceId];
-  const cardLowerName = card.card.name.trim().toLowerCase();
   const isDying = fromZone === 'battlefield';
   const cardIsCreature =
     cardComp?.isCreature ?? parseCardTypeLine(card.card).cardTypes.includes('Creature');
@@ -794,13 +942,6 @@ export function applyDamageReplacements(
     return { finalAmount: 0, prevented: false, appliedSources: [] };
   }
 
-  const computed = evaluateContinuousEffects(state, {
-    battlefieldOnly: true,
-    includeInstanceIds: sourceInstanceId ? [sourceInstanceId] : undefined,
-  });
-  const activePerms = getActiveBattlefieldPermanents(state, computed);
-  const unpreventable = isDamageUnpreventable(state, computed, isCombat);
-
   // 0. Phased-out creatures are treated as though they do not exist (CR 702.26b)
   if (target.kind === 'creature') {
     const targetCreature = state.cards[target.id];
@@ -813,29 +954,47 @@ export function applyDamageReplacements(
     }
   }
 
-  // 0b. Ancient Adamantoise: "All damage that would be dealt to you and other permanents you control is dealt to this creature instead."
-  let effectiveTarget = target;
-  let redirectToCreatureId: string | undefined;
-  const origAffectedPlayerId =
-    target.kind === 'player' ? target.id : state.cards[target.id]?.controllerId ?? null;
-  if (origAffectedPlayerId) {
-    const adamantoise = activePerms.find(
-      ({ inst, comp, lowerName }) =>
-        lowerName === 'ancient adamantoise' &&
-        inst.controllerId === origAffectedPlayerId &&
-        comp.isCreature &&
-        !(target.kind === 'creature' && target.id === inst.instanceId)
-    );
-    if (adamantoise) {
-      redirectToCreatureId = adamantoise.inst.instanceId;
-      effectiveTarget = { kind: 'creature', id: adamantoise.inst.instanceId };
+  // Fast-path when NO damage-replacement/prevention permanent is on the battlefield (99%+ of damage events!)
+  if (!battlefieldHasAnyNamed(state, DAMAGE_REPLACEMENT_BF_NAMES)) {
+    const extended = state as GameState & { damageCantBePreventedThisTurn?: boolean };
+    if (extended.damageCantBePreventedThisTurn !== true) {
+      if (target.kind === 'player') {
+        const prot = hasProtectionFromEverything(state, target.id);
+        if (prot.active) {
+          return {
+            finalAmount: 0,
+            prevented: true,
+            appliedSources: [prot.source ?? 'Protection from everything'],
+          };
+        }
+      }
+      if (isCombat) {
+        const fogSource = getActiveCombatFogSource(state);
+        if (fogSource) {
+          return {
+            finalAmount: 0,
+            prevented: true,
+            appliedSources: [fogSource],
+          };
+        }
+      }
     }
+    return { finalAmount: amount, prevented: false, appliedSources: [] };
   }
 
-  // 1. Prevention effects (CR 615) — skipped only if damage can't be prevented
+  const computed = evaluateContinuousEffects(state, {
+    battlefieldOnly: true,
+    includeInstanceIds: sourceInstanceId ? [sourceInstanceId] : undefined,
+  });
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
+  const unpreventable = isDamageUnpreventable(state, computed, isCombat);
+
+  // 1. Prevention effects on original target (CR 615 & CR 616.1: affected player chooses prevention
+  //    like Teferi's Protection / The One Ring / Glacial Chasm / Solitary Confinement / Fog BEFORE
+  //    redirecting damage onto Ancient Adamantoise!) — skipped only if damage can't be prevented.
   if (!unpreventable) {
-    if (effectiveTarget.kind === 'player') {
-      const prot = hasProtectionFromEverything(state, effectiveTarget.id);
+    if (target.kind === 'player') {
+      const prot = hasProtectionFromEverything(state, target.id);
       if (prot.active) {
         return {
           finalAmount: 0,
@@ -856,10 +1015,10 @@ export function applyDamageReplacements(
       }
     }
 
-    if (effectiveTarget.kind === 'player') {
+    if (target.kind === 'player') {
       for (const { inst, lowerName } of activePerms) {
         if (
-          inst.controllerId === effectiveTarget.id &&
+          inst.controllerId === target.id &&
           (lowerName === 'glacial chasm' || lowerName === 'solitary confinement')
         ) {
           return {
@@ -869,6 +1028,25 @@ export function applyDamageReplacements(
           };
         }
       }
+    }
+  }
+
+  // 1b. Ancient Adamantoise: "All damage that would be dealt to you and other permanents you control is dealt to this creature instead."
+  let effectiveTarget = target;
+  let redirectToCreatureId: string | undefined;
+  const origAffectedPlayerId =
+    target.kind === 'player' ? target.id : state.cards[target.id]?.controllerId ?? null;
+  if (origAffectedPlayerId) {
+    const adamantoise = activePerms.find(
+      ({ inst, comp, lowerName }) =>
+        lowerName === 'ancient adamantoise' &&
+        inst.controllerId === origAffectedPlayerId &&
+        comp.isCreature &&
+        !(target.kind === 'creature' && target.id === inst.instanceId)
+    );
+    if (adamantoise) {
+      redirectToCreatureId = adamantoise.inst.instanceId;
+      effectiveTarget = { kind: 'creature', id: adamantoise.inst.instanceId };
     }
   }
 
@@ -1002,9 +1180,6 @@ export function applyLifeChangeReplacements(
     return { finalDelta: 0, blocked: false, appliedSources: [] };
   }
 
-  const computed = evaluateContinuousEffects(state, { battlefieldOnly: true });
-  const activePerms = getActiveBattlefieldPermanents(state, computed);
-
   // 1. "Your life total can't change" (blocks BOTH life gain and life loss)
   if (hasTeferisProtection(state, playerId)) {
     return {
@@ -1013,6 +1188,13 @@ export function applyLifeChangeReplacements(
       appliedSources: ["Teferi's Protection"],
     };
   }
+
+  if (!battlefieldHasAnyNamed(state, LIFE_REPLACEMENT_BF_NAMES)) {
+    return { finalDelta: delta, blocked: false, appliedSources: [] };
+  }
+
+  const computed = evaluateContinuousEffects(state, { battlefieldOnly: true });
+  const activePerms = getActiveBattlefieldPermanents(state, computed);
 
   for (const { inst, lowerName } of activePerms) {
     if (lowerName === 'platinum emperion' && inst.controllerId === playerId) {
@@ -1066,6 +1248,150 @@ export function applyLifeChangeReplacements(
   return { finalDelta: delta, blocked: false, appliedSources: [] };
 }
 
+type SelfEntersTappedRule =
+  | { kind: 'shock' }
+  | { kind: 'checkland'; subA: string; subB: string }
+  | { kind: 'crowdland' }
+  | { kind: 'fastland' }
+  | { kind: 'dnd_fastland' }
+  | { kind: 'slowland' }
+  | { kind: 'tangoland' }
+  | { kind: 'revealland'; subA: string; subB: string }
+  | { kind: 'single_type'; wanted: string }
+  | { kind: 'unconditional' };
+
+interface CachedSelfEntersTapped {
+  name: string;
+  oracleText: string | undefined;
+  rule: SelfEntersTappedRule | null;
+}
+
+const selfEntersTappedCache = new WeakMap<CardData, CachedSelfEntersTapped>();
+
+function getSelfEntersTappedRule(card: CardData): SelfEntersTappedRule | null {
+  const hit = selfEntersTappedCache.get(card);
+  if (hit && hit.name === card.name && hit.oracleText === card.oracleText) {
+    return hit.rule;
+  }
+
+  const rawOracle = card.oracleText ?? '';
+  let rule: SelfEntersTappedRule | null = null;
+
+  if (rawOracle.length > 0 && rawOracle.toLowerCase().includes('tapped')) {
+    const oracle = rawOracle.replace(/\([^)]*\)/g, '');
+    if (oracle.trim().length > 0 && oracle.toLowerCase().includes('tapped')) {
+      const frontName = (card.name.split(/\s*\/\/\s*/)[0] ?? card.name).trim();
+      const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const nameAlts = [escapeRegex(frontName)];
+      const shortBeforeComma = frontName.split(',')[0]?.trim();
+      if (shortBeforeComma && shortBeforeComma !== frontName) {
+        nameAlts.push(escapeRegex(shortBeforeComma));
+      }
+      const selfSubject = `(?:~|this\\s+(?:land|permanent|creature|artifact|enchantment|planeswalker|card)|${nameAlts.join('|')})`;
+
+      const shockRegex = new RegExp(
+        `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+pay\\s+(?:2|3)\\s+life\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfSubject})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
+        'i'
+      );
+      const checklandRegex = new RegExp(
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+([a-z]+)\\s+or\\s+an?\\s+([a-z]+)`,
+        'i'
+      );
+      const crowdlandRegex = new RegExp(
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+have\\s+two\\s+or\\s+more\\s+opponents`,
+        'i'
+      );
+      const fastlandRegex = new RegExp(
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+fewer\\s+other\\s+lands`,
+        'i'
+      );
+      const dndFastlandRegex = new RegExp(
+        `^if\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands,\\s*${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
+        'i'
+      );
+      const slowlandRegex = new RegExp(
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands`,
+        'i'
+      );
+      const tangolandRegex = new RegExp(
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+more\\s+basic\\s+lands`,
+        'i'
+      );
+      const reveallandRegex = new RegExp(
+        `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+reveal\\s+an?\\s+([a-z]+)\\s+or\\s+([a-z]+)\\s+card\\s+from\\s+your\\s+hand\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfSubject})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
+        'i'
+      );
+      const singleTypeCheckRegex = new RegExp(
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+(plains|island|swamp|mountain|forest|gate|desert|artifact|enchantment|creature|legendary\\s+creature)`,
+        'i'
+      );
+      const unconditionalTapRegex = new RegExp(
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped(?:\\.|,|\\s+with\\b|\\s+and\\b|$)`,
+        'i'
+      );
+
+      const lines = oracle
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+
+      for (const line of lines) {
+        if (/^(?:when|whenever)\b/i.test(line)) continue;
+        if (shockRegex.test(line)) {
+          rule = { kind: 'shock' };
+          break;
+        }
+        const checkMatch = line.match(checklandRegex);
+        if (checkMatch) {
+          rule = { kind: 'checkland', subA: checkMatch[1].toLowerCase(), subB: checkMatch[2].toLowerCase() };
+          break;
+        }
+        if (crowdlandRegex.test(line)) {
+          rule = { kind: 'crowdland' };
+          break;
+        }
+        if (fastlandRegex.test(line)) {
+          rule = { kind: 'fastland' };
+          break;
+        }
+        if (dndFastlandRegex.test(line)) {
+          rule = { kind: 'dnd_fastland' };
+          break;
+        }
+        if (slowlandRegex.test(line)) {
+          rule = { kind: 'slowland' };
+          break;
+        }
+        if (tangolandRegex.test(line)) {
+          rule = { kind: 'tangoland' };
+          break;
+        }
+        const revealMatch = line.match(reveallandRegex);
+        if (revealMatch) {
+          rule = { kind: 'revealland', subA: revealMatch[1].toLowerCase(), subB: revealMatch[2].toLowerCase() };
+          break;
+        }
+        const singleCheckMatch = line.match(singleTypeCheckRegex);
+        if (singleCheckMatch) {
+          rule = { kind: 'single_type', wanted: singleCheckMatch[1].toLowerCase() };
+          break;
+        }
+        if (
+          unconditionalTapRegex.test(line) &&
+          !/\bunless\b/i.test(line) &&
+          !/if you don't/i.test(line)
+        ) {
+          rule = { kind: 'unconditional' };
+          break;
+        }
+      }
+    }
+  }
+
+  selfEntersTappedCache.set(card, { name: card.name, oracleText: card.oracleText, rule });
+  return rule;
+}
+
 /**
  * Evaluate whether a permanent enters the battlefield tapped (CR 614.12), returning detailed metadata
  * including whether `Amulet of Vigor`'s untap trigger will fire after it enters tapped.
@@ -1079,174 +1405,143 @@ export function evaluateEnteredTapped(
     return { entersTapped: false, appliedSources: [], hasAmuletOfVigor: false, amuletOfVigorCount: 0 };
   }
 
-  const computed = evaluateContinuousEffects(state, {
-    battlefieldOnly: true,
-    includeInstanceIds: [instanceId],
-  });
-  const targetComp = computed[instanceId];
-  const activePerms = getActiveBattlefieldPermanents(state, computed);
+  const selfRule = getSelfEntersTappedRule(inst.card);
+  const hasBfModifier = battlefieldHasAnyNamed(state, ENTERED_TAPPED_BF_NAMES);
 
-  let isArt = targetComp?.isArtifact ?? parseCardTypeLine(inst.card).cardTypes.includes('Artifact');
-  const isCrea = targetComp?.isCreature ?? parseCardTypeLine(inst.card).cardTypes.includes('Creature');
-  let isLnd = targetComp?.isLand ?? parseCardTypeLine(inst.card).cardTypes.includes('Land');
-  const isBasic =
-    targetComp?.isBasicLand ??
-    (isLnd && parseCardTypeLine(inst.card).supertypes.includes('Basic'));
-
-  // CR 614.12 lookahead when permanent is not yet on the battlefield
-  if (inst.zone !== 'battlefield') {
-    for (const { inst: perm, lowerName } of activePerms) {
-      if (lowerName === 'mycosynth lattice') isArt = true;
-      if (
-        lowerName === 'ashaya, soul of the wild' &&
-        !inst.isToken &&
-        isCrea &&
-        perm.controllerId === inst.controllerId
-      ) {
-        isLnd = true;
-      }
-    }
+  // Ultra-fast O(B) exit when neither the entering card nor any battlefield permanent modifies ETB-tapped!
+  if (!hasBfModifier && selfRule === null) {
+    return { entersTapped: false, appliedSources: [], hasAmuletOfVigor: false, amuletOfVigorCount: 0 };
   }
+
+  const needsLayersForSelfRule =
+    selfRule !== null &&
+    (selfRule.kind === 'checkland' ||
+      selfRule.kind === 'fastland' ||
+      selfRule.kind === 'dnd_fastland' ||
+      selfRule.kind === 'slowland' ||
+      selfRule.kind === 'tangoland' ||
+      selfRule.kind === 'single_type') &&
+    hasActiveLayerEffects(state);
+
+  const computed =
+    hasBfModifier || needsLayersForSelfRule
+      ? evaluateContinuousEffects(state, {
+          battlefieldOnly: true,
+          includeInstanceIds: [instanceId],
+        })
+      : null;
+  const targetComp = computed?.[instanceId] ?? null;
 
   const appliedSources: string[] = [];
   let amuletOfVigorCount = 0;
   let hasBloodMoonEffect = false;
+  let isLnd = false;
+  let isBasic = false;
 
-  for (const { inst: perm, lowerName } of activePerms) {
-    if (perm.instanceId === instanceId) continue;
+  if (hasBfModifier && computed) {
+    const activePerms = getActiveBattlefieldPermanents(state, computed);
+    let isArt = targetComp?.isArtifact ?? parseCardTypeLine(inst.card).cardTypes.includes('Artifact');
+    const isCrea = targetComp?.isCreature ?? parseCardTypeLine(inst.card).cardTypes.includes('Creature');
+    isLnd = targetComp?.isLand ?? parseCardTypeLine(inst.card).cardTypes.includes('Land');
+    isBasic =
+      targetComp?.isBasicLand ??
+      (isLnd && parseCardTypeLine(inst.card).supertypes.includes('Basic'));
 
-    if (lowerName === 'amulet of vigor' && perm.controllerId === inst.controllerId) {
-      amuletOfVigorCount += 1;
-      continue;
+    // CR 614.12 lookahead when permanent is not yet on the battlefield
+    if (inst.zone !== 'battlefield') {
+      for (const { inst: perm, lowerName } of activePerms) {
+        if (lowerName === 'mycosynth lattice') isArt = true;
+        if (
+          lowerName === 'ashaya, soul of the wild' &&
+          !inst.isToken &&
+          isCrea &&
+          perm.controllerId === inst.controllerId
+        ) {
+          isLnd = true;
+        }
+      }
     }
 
-    if (
-      lowerName === 'blood moon' ||
-      lowerName === 'magus of the moon' ||
-      lowerName === 'harbinger of the seas'
-    ) {
-      hasBloodMoonEffect = true;
-      continue;
-    }
+    for (const { inst: perm, lowerName } of activePerms) {
+      if (perm.instanceId === instanceId) continue;
 
-    const isOpponent = perm.controllerId !== inst.controllerId;
+      if (lowerName === 'amulet of vigor' && perm.controllerId === inst.controllerId) {
+        amuletOfVigorCount += 1;
+        continue;
+      }
 
-    if (lowerName === 'blind obedience' && isOpponent && (isArt || isCrea)) {
-      appliedSources.push(perm.card.name);
-      continue;
-    }
+      if (
+        lowerName === 'blood moon' ||
+        lowerName === 'magus of the moon' ||
+        lowerName === 'harbinger of the seas'
+      ) {
+        hasBloodMoonEffect = true;
+        continue;
+      }
 
-    if (
-      (lowerName === 'kismet' || lowerName === 'frozen aether' || lowerName === 'loxodon gatekeeper') &&
-      isOpponent &&
-      (isArt || isCrea || isLnd)
-    ) {
-      appliedSources.push(perm.card.name);
-      continue;
-    }
+      const isOpponent = perm.controllerId !== inst.controllerId;
 
-    if (lowerName === 'authority of the consuls' && isOpponent && isCrea) {
-      appliedSources.push(perm.card.name);
-      continue;
-    }
+      if (lowerName === 'blind obedience' && isOpponent && (isArt || isCrea)) {
+        appliedSources.push(perm.card.name);
+        continue;
+      }
 
-    if (lowerName === 'thalia, heretic cathar' && isOpponent && (isCrea || (isLnd && !isBasic))) {
-      appliedSources.push(perm.card.name);
-      continue;
-    }
+      if (
+        (lowerName === 'kismet' || lowerName === 'frozen aether' || lowerName === 'loxodon gatekeeper') &&
+        isOpponent &&
+        (isArt || isCrea || isLnd)
+      ) {
+        appliedSources.push(perm.card.name);
+        continue;
+      }
 
-    if (lowerName === 'root maze' && (isArt || isLnd)) {
-      appliedSources.push(perm.card.name);
+      if (lowerName === 'authority of the consuls' && isOpponent && isCrea) {
+        appliedSources.push(perm.card.name);
+        continue;
+      }
+
+      if (lowerName === 'thalia, heretic cathar' && isOpponent && (isCrea || (isLnd && !isBasic))) {
+        appliedSources.push(perm.card.name);
+        continue;
+      }
+
+      if (lowerName === 'root maze' && (isArt || isLnd)) {
+        appliedSources.push(perm.card.name);
+      }
     }
   }
 
   // Self-text enters-tapped check (CR 614.12: Blood Moon blanks nonbasic lands' own ETB-tapped text!)
-  // Strictly line-anchored to self-entry wording so triggered abilities like Amulet of Vigor
-  // ("Whenever a permanent enters the battlefield tapped...") NEVER falsely trigger self-entry!
   const selfTextBlanked = isLnd && !isBasic && hasBloodMoonEffect;
-  const oracle = (inst.card.oracleText ?? '').replace(/\([^)]*\)/g, '');
 
-  if (!selfTextBlanked && oracle.trim().length > 0) {
-    const frontName = (inst.card.name.split(/\s*\/\/\s*/)[0] ?? inst.card.name).trim();
-    const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const nameAlts = [escapeRegex(frontName)];
-    const shortBeforeComma = frontName.split(',')[0]?.trim();
-    if (shortBeforeComma && shortBeforeComma !== frontName) {
-      nameAlts.push(escapeRegex(shortBeforeComma));
-    }
-    const selfSubject = `(?:~|this\\s+(?:land|permanent|creature|artifact|enchantment|planeswalker|card)|${nameAlts.join('|')})`;
-
-    const shockRegex = new RegExp(
-      `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+pay\\s+(?:2|3)\\s+life\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfSubject})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
-      'i'
-    );
-    const checklandRegex = new RegExp(
-      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+([a-z]+)\\s+or\\s+an?\\s+([a-z]+)`,
-      'i'
-    );
-    const crowdlandRegex = new RegExp(
-      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+have\\s+two\\s+or\\s+more\\s+opponents`,
-      'i'
-    );
-    const fastlandRegex = new RegExp(
-      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+fewer\\s+other\\s+lands`,
-      'i'
-    );
-    const dndFastlandRegex = new RegExp(
-      `^if\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands,\\s*${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
-      'i'
-    );
-    const slowlandRegex = new RegExp(
-      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands`,
-      'i'
-    );
-    const tangolandRegex = new RegExp(
-      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+more\\s+basic\\s+lands`,
-      'i'
-    );
-    const reveallandRegex = new RegExp(
-      `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+reveal\\s+an?\\s+([a-z]+)\\s+or\\s+([a-z]+)\\s+card\\s+from\\s+your\\s+hand\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfSubject})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
-      'i'
-    );
-    const singleTypeCheckRegex = new RegExp(
-      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+(plains|island|swamp|mountain|forest|gate|desert|artifact|enchantment|creature|legendary\\s+creature)`,
-      'i'
-    );
-    const unconditionalTapRegex = new RegExp(
-      `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped(?:\\.|,|\\s+with\\b|\\s+and\\b|$)`,
-      'i'
-    );
-
-    const lines = oracle
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-
-    for (const line of lines) {
-      // Never treat triggered abilities ("When..." / "Whenever...") as self-enters-tapped replacements
-      if (/^(?:when|whenever)\b/i.test(line)) continue;
-
-      if (shockRegex.test(line)) {
+  if (!selfTextBlanked && selfRule !== null) {
+    switch (selfRule.kind) {
+      case 'shock': {
         const shockPaidByCounter = (inst.counters?.['__shock_paid'] ?? 0) > 0;
-        const shockPaidByNote = hasTruthyNoteFlag(inst.notes, ['__shock_paid']);
+        const shockPaidByNote = Boolean(
+          inst.notes && inst.notes.toLowerCase().includes('__shock_paid') && hasTruthyNoteFlag(inst.notes, ['__shock_paid'])
+        );
         if (!shockPaidByCounter && !shockPaidByNote) {
           appliedSources.push(inst.card.name);
         }
         break;
       }
-
-      const checkMatch = line.match(checklandRegex);
-      if (checkMatch) {
-        const subA = checkMatch[1].toLowerCase();
-        const subB = checkMatch[2].toLowerCase();
+      case 'checkland': {
+        const { subA, subB } = selfRule;
         const controlsMatchingLand = state.zones.battlefield.some((bfId) => {
           if (bfId === instanceId) return false;
           const other = state.cards[bfId];
-          const otherComp = computed[bfId];
-          if (!other || !otherComp || isPhasedOut(other) || other.controllerId !== inst.controllerId) {
-            return false;
+          if (!other || isPhasedOut(other) || other.controllerId !== inst.controllerId) return false;
+          if (computed) {
+            const otherComp = computed[bfId];
+            if (!otherComp) return false;
+            return otherComp.subtypes.some((s) => {
+              const sl = s.toLowerCase();
+              return sl === subA || sl === subB;
+            });
           }
-          return otherComp.subtypes.some((s) => {
+          const parsed = parseCardTypeLine(other.card);
+          return parsed.subtypes.some((s) => {
             const sl = s.toLowerCase();
             return sl === subA || sl === subB;
           });
@@ -1256,8 +1551,7 @@ export function evaluateEnteredTapped(
         }
         break;
       }
-
-      if (crowdlandRegex.test(line)) {
+      case 'crowdland': {
         const activeOpponents = state.players.filter(
           (p) => p.id !== inst.controllerId && !p.eliminated
         ).length;
@@ -1266,87 +1560,76 @@ export function evaluateEnteredTapped(
         }
         break;
       }
-
-      if (fastlandRegex.test(line)) {
-        const otherLands = state.zones.battlefield.filter((bfId) => {
-          if (bfId === instanceId) return false;
+      case 'fastland': {
+        let otherLands = 0;
+        for (const bfId of state.zones.battlefield) {
+          if (bfId === instanceId) continue;
           const other = state.cards[bfId];
-          const otherComp = computed[bfId];
-          return Boolean(
-            other &&
-              otherComp &&
-              !isPhasedOut(other) &&
-              other.controllerId === inst.controllerId &&
-              otherComp.isLand
-          );
-        }).length;
+          if (!other || isPhasedOut(other) || other.controllerId !== inst.controllerId) continue;
+          const otherIsLand = computed
+            ? Boolean(computed[bfId]?.isLand)
+            : parseCardTypeLine(other.card).cardTypes.includes('Land');
+          if (otherIsLand) otherLands += 1;
+        }
         if (otherLands > 2) {
           appliedSources.push(inst.card.name);
         }
         break;
       }
-
-      if (dndFastlandRegex.test(line)) {
-        const otherLands = state.zones.battlefield.filter((bfId) => {
-          if (bfId === instanceId) return false;
+      case 'dnd_fastland': {
+        let otherLands = 0;
+        for (const bfId of state.zones.battlefield) {
+          if (bfId === instanceId) continue;
           const other = state.cards[bfId];
-          const otherComp = computed[bfId];
-          return Boolean(
-            other &&
-              otherComp &&
-              !isPhasedOut(other) &&
-              other.controllerId === inst.controllerId &&
-              otherComp.isLand
-          );
-        }).length;
+          if (!other || isPhasedOut(other) || other.controllerId !== inst.controllerId) continue;
+          const otherIsLand = computed
+            ? Boolean(computed[bfId]?.isLand)
+            : parseCardTypeLine(other.card).cardTypes.includes('Land');
+          if (otherIsLand) otherLands += 1;
+        }
         if (otherLands >= 2) {
           appliedSources.push(inst.card.name);
         }
         break;
       }
-
-      if (slowlandRegex.test(line)) {
-        const otherLands = state.zones.battlefield.filter((bfId) => {
-          if (bfId === instanceId) return false;
+      case 'slowland': {
+        let otherLands = 0;
+        for (const bfId of state.zones.battlefield) {
+          if (bfId === instanceId) continue;
           const other = state.cards[bfId];
-          const otherComp = computed[bfId];
-          return Boolean(
-            other &&
-              otherComp &&
-              !isPhasedOut(other) &&
-              other.controllerId === inst.controllerId &&
-              otherComp.isLand
-          );
-        }).length;
+          if (!other || isPhasedOut(other) || other.controllerId !== inst.controllerId) continue;
+          const otherIsLand = computed
+            ? Boolean(computed[bfId]?.isLand)
+            : parseCardTypeLine(other.card).cardTypes.includes('Land');
+          if (otherIsLand) otherLands += 1;
+        }
         if (otherLands < 2) {
           appliedSources.push(inst.card.name);
         }
         break;
       }
-
-      if (tangolandRegex.test(line)) {
-        const basicLands = state.zones.battlefield.filter((bfId) => {
-          if (bfId === instanceId) return false;
+      case 'tangoland': {
+        let basicLands = 0;
+        for (const bfId of state.zones.battlefield) {
+          if (bfId === instanceId) continue;
           const other = state.cards[bfId];
-          const otherComp = computed[bfId];
-          return Boolean(
-            other &&
-              otherComp &&
-              !isPhasedOut(other) &&
-              other.controllerId === inst.controllerId &&
-              otherComp.isBasicLand
-          );
-        }).length;
+          if (!other || isPhasedOut(other) || other.controllerId !== inst.controllerId) continue;
+          let otherIsBasic = false;
+          if (computed) {
+            otherIsBasic = Boolean(computed[bfId]?.isBasicLand);
+          } else {
+            const p = parseCardTypeLine(other.card);
+            otherIsBasic = p.cardTypes.includes('Land') && p.supertypes.includes('Basic');
+          }
+          if (otherIsBasic) basicLands += 1;
+        }
         if (basicLands < 2) {
           appliedSources.push(inst.card.name);
         }
         break;
       }
-
-      const revealMatch = line.match(reveallandRegex);
-      if (revealMatch) {
-        const subA = revealMatch[1].toLowerCase();
-        const subB = revealMatch[2].toLowerCase();
+      case 'revealland': {
+        const { subA, subB } = selfRule;
         const hand = state.zones.hands[inst.controllerId] ?? [];
         const hasRevealable = hand.some((hid) => {
           if (hid === instanceId) return false;
@@ -1360,36 +1643,28 @@ export function evaluateEnteredTapped(
         }
         break;
       }
-
-      const singleCheckMatch = line.match(singleTypeCheckRegex);
-      if (singleCheckMatch) {
-        const wanted = singleCheckMatch[1].toLowerCase();
+      case 'single_type': {
+        const { wanted } = selfRule;
         const controlsWanted = state.zones.battlefield.some((bfId) => {
           if (bfId === instanceId) return false;
           const other = state.cards[bfId];
-          const otherComp = computed[bfId];
-          if (!other || !otherComp || isPhasedOut(other) || other.controllerId !== inst.controllerId) {
-            return false;
-          }
+          if (!other || isPhasedOut(other) || other.controllerId !== inst.controllerId) return false;
           if (wanted === 'legendary creature') {
-            return otherComp.isCreature && other.card.typeLine.toLowerCase().includes('legendary');
+            const isCreaOther = computed
+              ? Boolean(computed[bfId]?.isCreature)
+              : parseCardTypeLine(other.card).cardTypes.includes('Creature');
+            return isCreaOther && other.card.typeLine.toLowerCase().includes('legendary');
           }
-          return (
-            other.card.typeLine.toLowerCase().includes(wanted) ||
-            otherComp.subtypes.some((s) => s.toLowerCase() === wanted)
-          );
+          if (other.card.typeLine.toLowerCase().includes(wanted)) return true;
+          const subs = computed ? computed[bfId]?.subtypes ?? [] : parseCardTypeLine(other.card).subtypes;
+          return subs.some((s) => s.toLowerCase() === wanted);
         });
         if (!controlsWanted) {
           appliedSources.push(inst.card.name);
         }
         break;
       }
-
-      if (
-        unconditionalTapRegex.test(line) &&
-        !/\bunless\b/i.test(line) &&
-        !/if you don't/i.test(line)
-      ) {
+      case 'unconditional': {
         appliedSources.push(inst.card.name);
         break;
       }
