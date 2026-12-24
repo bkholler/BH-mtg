@@ -2916,6 +2916,13 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         for (const id of candidates) {
           const idx = lib.indexOf(id);
           if (idx !== -1) lib.splice(idx, 1);
+          const c = next.cards[id];
+          if (c) {
+            c.revealedTo = undefined;
+            c.revealedToAll = false;
+            c.visibleToPlayerIds = undefined;
+            removeInternalTag(c, 'static_top_reveal');
+          }
         }
         for (let i = topIds.length - 1; i >= 0; i--) {
           lib.unshift(topIds[i]);

@@ -1346,6 +1346,7 @@ export function OpponentsStrip({
                     <button
                       key={`focus-known-${card.instanceId}`}
                       type="button"
+                      data-card-id={card.instanceId}
                       onClick={() => onInspectPin(card.instanceId)}
                       onMouseEnter={() => onInspectHover(card.instanceId)}
                       onMouseLeave={() => onInspectHover(null)}
@@ -1363,9 +1364,11 @@ export function OpponentsStrip({
                   {focusKnownTopLib && (
                     <button
                       type="button"
+                      data-card-id={focusKnownTopLib.instanceId}
                       onClick={() => onInspectPin(focusKnownTopLib.instanceId)}
                       onMouseEnter={() => onInspectHover(focusKnownTopLib.instanceId)}
                       onMouseLeave={() => onInspectHover(null)}
+                      onContextMenu={(e) => onCardContextMenu?.(e, focusKnownTopLib)}
                       className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer hover:brightness-115"
                       style={{
                         backgroundColor: 'rgba(59, 130, 246, 0.16)',

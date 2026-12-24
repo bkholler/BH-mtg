@@ -1,5 +1,6 @@
 export { GameTableView } from './GameTableView';
 export type { GameTableViewProps } from './GameTableView';
+export { HandAndZonesDock } from './HandAndZonesDock';
 export { ManualTabletopToolbar } from './ManualTabletopToolbar';
 export type { ManualTabletopToolbarProps } from './ManualTabletopToolbar';
 export { PlayerMarkersBar } from './PlayerMarkersBar';
@@ -12,6 +13,8 @@ export {
   usePhaseReminders,
   evaluateTriggeredReminders,
   hasActivePhaseReminderForStep,
+  markPhaseReminderHold,
+  clearPhaseReminderHold,
   REMINDER_STEP_OPTIONS,
 } from './PhaseRemindersModal';
 export type {

@@ -2671,8 +2671,18 @@ export function executeManualTabletopAction(
         }
       }
 
-      // Remove all referenced IDs from the library
+      // Remove all referenced IDs from the library and clear stale library reveal memory
+      // (`syncStaticRevealState` at end of `applyAction` still re-exposes the new index-0 card if Courser/Future Sight/Lantern is active)
       next.zones.libraries[targetId] = lib.filter((id) => !uniqueIds.has(id));
+      for (const id of allIds) {
+        const c = next.cards[id];
+        if (c) {
+          c.revealedTo = undefined;
+          c.revealedToAll = false;
+          c.visibleToPlayerIds = undefined;
+          removeInternalTag(c, 'static_top_reveal');
+        }
+      }
 
       // Place topIds in exact order at index 0..topIds.length-1
       for (let i = topIds.length - 1; i >= 0; i--) {

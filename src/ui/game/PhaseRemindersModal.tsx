@@ -136,8 +136,35 @@ export function evaluateTriggeredReminders(
   return { triggered, remaining };
 }
 
-/** Check whether any enabled reminder is pinned to `(step, isMyTurn)` (used so auto-skip pauses for pinned upkeep/draw stops). */
-export function hasActivePhaseReminderForStep(step: Step, isMyTurn: boolean): boolean {
+let activeReminderHoldPhaseKey: string | null = null;
+
+/**
+ * Record a step-scoped auto-skip hold when a reminder (including a one-shot note that auto-clears
+ * synchronously) fires on `phaseKey` (`gameId:turnNumber:activePlayerIndex:step`).
+ */
+export function markPhaseReminderHold(phaseKey: string): void {
+  activeReminderHoldPhaseKey = phaseKey;
+}
+
+/** Clear the step-scoped auto-skip hold once the game leaves the held step (or during test cleanup). */
+export function clearPhaseReminderHold(keepIfMatchingPhaseKey?: string): void {
+  if (!keepIfMatchingPhaseKey || activeReminderHoldPhaseKey !== keepIfMatchingPhaseKey) {
+    activeReminderHoldPhaseKey = null;
+  }
+}
+
+/**
+ * Check whether any enabled reminder is pinned to `(step, isMyTurn)` OR whether a reminder
+ * (including a `one_shot` note that auto-cleared on entry) already triggered on `phaseKey`.
+ */
+export function hasActivePhaseReminderForStep(
+  step: Step,
+  isMyTurn: boolean,
+  phaseKey?: string
+): boolean {
+  if (phaseKey && activeReminderHoldPhaseKey === phaseKey) {
+    return true;
+  }
   const reminders = readStoredPhaseReminders();
   return reminders.some(
     (r) => r.enabled && r.step === step && (r.frequency !== 'only_my_turns' || isMyTurn)
@@ -336,12 +363,13 @@ export function PhaseRemindersModal({
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        e.stopPropagation();
+        e.preventDefault();
+        e.stopImmediatePropagation();
         onClose();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [open, onClose]);
 
   if (!open) return null;

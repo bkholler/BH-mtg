@@ -786,6 +786,12 @@ export function executeExtendedScriptedHandler(
       entersTapped = false;
     }
 
+    const sourceCard = state.cards[stackItem.sourceInstanceId]?.card ?? stackItem.card;
+    const oracleSaysReveal = Boolean(
+      sourceCard?.oracleText && /\breveal\b/i.test(sourceCard.oracleText)
+    );
+    const shouldReveal = oracleSaysReveal || filter !== 'any';
+
     if (toZone === 'library') {
       // CR 701.20: Shuffle library first, then put tutored card(s) on top!
       shufflePlayerLibrary(state, controllerId);
@@ -805,9 +811,16 @@ export function executeExtendedScriptedHandler(
           },
         });
       } else if (toZone === 'library') {
-        moveCardToZone(state, id, 'library', { position: 'top', events });
+        moveCardToZone(state, id, 'library', {
+          position: 'top',
+          revealTo: shouldReveal ? ['all'] : undefined,
+          events,
+        });
       } else {
-        moveCardToZone(state, id, 'hand', { events });
+        moveCardToZone(state, id, 'hand', {
+          revealTo: shouldReveal ? ['all'] : undefined,
+          events,
+        });
       }
     }
     if (toZone !== 'library') {

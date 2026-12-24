@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { CardData, Deck, DeckCardEntry, GameState } from '@/types';
+import type { CardData, Deck, DeckCardEntry, GameAction, GameState, TableArrow } from '@/types';
 import {
   applyAction,
   createSandboxGame,
@@ -9,6 +9,11 @@ import {
   mergePrivateView,
   redactGameStateForPublic,
 } from '@/engine';
+import {
+  applyTableArrowMutation,
+  getSeatArrowColor,
+  roomService,
+} from '@/services/roomService';
 import { CARDS, makeCard } from './testHelpers';
 
 function buildSmallDeck(id: string, commander: CardData, filler: CardData[]): Deck {
@@ -586,5 +591,570 @@ describe('Known / Revealed Hand & Library Card Privacy Invariants', () => {
     const { publicState: pubAfterRemoval } = redactGameStateForPublic(state);
     expect(pubAfterRemoval.cards[topId]).toBeUndefined();
     expect(JSON.stringify(pubAfterRemoval)).not.toContain('Courser Top Forest');
+  });
+
+  it('never leaks hidden Morph/Manifest names on face-down bounce via MANUAL_MOVE_CARD or Cyclonic Rift', () => {
+    const secretMorph = makeCard({
+      name: 'Secret Morph Assassin',
+      manaCost: '{3}{B}',
+      cmc: 4,
+      typeLine: 'Creature — Assassin',
+      colors: ['B'],
+      power: '3',
+      toughness: '3',
+    });
+    const cyclonicRift = makeCard({
+      name: 'Cyclonic Rift',
+      manaCost: '{1}{U}',
+      cmc: 2,
+      typeLine: 'Instant',
+      oracleText:
+        "Return target nonland permanent you don't control to its owner's hand.\nOverload {6}{U}",
+      colors: ['U'],
+      colorIdentity: ['U'],
+    });
+
+    // 1. Face-down bounce via MANUAL_MOVE_CARD
+    let state = createThreePlayerSandbox([
+      [],
+      [{ card: secretMorph, zone: 'hand' }],
+      [],
+    ]);
+    const morphId = state.zones.hands.p2.find((id) => state.cards[id]?.card.name === 'Secret Morph Assassin')!;
+    state = applyAction(state, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p2',
+      instanceId: morphId,
+      toZone: 'battlefield',
+      toOwnerId: 'p2',
+      faceDown: true,
+    }).state;
+    expect(state.cards[morphId].faceDown).toBe(true);
+
+    state = applyAction(state, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: morphId,
+      toZone: 'hand',
+    }).state;
+    expect(state.cards[morphId].zone).toBe('hand');
+    expect(state.cards[morphId].revealedTo).toBeUndefined();
+    const { publicState: pubManual } = redactGameStateForPublic(state);
+    expect(JSON.stringify(pubManual)).not.toContain('Secret Morph Assassin');
+
+    // 2. Face-down bounce via single-target Cyclonic Rift
+    let riftState = createThreePlayerSandbox([
+      [{ card: cyclonicRift, zone: 'hand' }],
+      [{ card: secretMorph, zone: 'hand' }],
+      [],
+    ]);
+    const morph2Id = riftState.zones.hands.p2.find((id) => riftState.cards[id]?.card.name === 'Secret Morph Assassin')!;
+    riftState = applyAction(riftState, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p2',
+      instanceId: morph2Id,
+      toZone: 'battlefield',
+      toOwnerId: 'p2',
+      faceDown: true,
+    }).state;
+    const riftId = riftState.zones.hands.p1.find((id) => riftState.cards[id]?.card.name === 'Cyclonic Rift')!;
+    const castRes = applyAction(riftState, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: riftId,
+      targets: [{ type: 'card', instanceId: morph2Id }],
+    });
+    expect(castRes.ok).toBe(true);
+    riftState = castRes.state;
+    for (let i = 0; i < 6 && riftState.stack.length > 0; i++) {
+      const prio = riftState.players[riftState.priorityPlayerIndex].id;
+      riftState = applyAction(riftState, { type: 'PASS_PRIORITY', playerId: prio }).state;
+    }
+
+    expect(riftState.cards[morph2Id].zone).toBe('hand');
+    expect(riftState.cards[morph2Id].revealedTo).toBeUndefined();
+    const { publicState: pubRift } = redactGameStateForPublic(riftState);
+    expect(pubRift.cards[morph2Id]).toBeUndefined();
+    expect(JSON.stringify(pubRift)).not.toContain('Secret Morph Assassin');
+    expect(pubRift.log.some((entry) => entry.message.includes('a face-down permanent'))).toBe(true);
+  });
+
+  it('distinguishes Vampiric Tutor (secret) vs Cultivate & Enlightened Tutor (revealed)', () => {
+    const vampiricTutor = makeCard({
+      name: 'Vampiric Tutor',
+      manaCost: '{B}',
+      cmc: 1,
+      typeLine: 'Instant',
+      oracleText: 'Search your library for a card, then shuffle and put that card on top. You lose 2 life.',
+      colors: ['B'],
+    });
+    const cultivate = makeCard({
+      name: 'Cultivate',
+      manaCost: '{2}{G}',
+      cmc: 3,
+      typeLine: 'Sorcery',
+      oracleText:
+        'Search your library for up to two basic land cards, reveal those cards, put one onto the battlefield tapped and the other into your hand, then shuffle.',
+      colors: ['G'],
+    });
+    const enlightenedTutor = makeCard({
+      name: 'Enlightened Tutor',
+      manaCost: '{W}',
+      cmc: 1,
+      typeLine: 'Instant',
+      oracleText:
+        'Search your library for an artifact or enchantment card, reveal it, then shuffle and put that card on top.',
+      colors: ['W'],
+    });
+
+    // 1. Vampiric Tutor -> secret top of library (NEVER revealed!)
+    let vampState = createThreePlayerSandbox([[{ card: vampiricTutor, zone: 'hand' }], [], []]);
+    const vampId = vampState.zones.hands.p1.find((id) => vampState.cards[id]?.card.name === 'Vampiric Tutor')!;
+    vampState = applyAction(vampState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: vampId }).state;
+    for (let i = 0; i < 6 && vampState.stack.length > 0; i++) {
+      vampState = applyAction(vampState, {
+        type: 'PASS_PRIORITY',
+        playerId: vampState.players[vampState.priorityPlayerIndex].id,
+      }).state;
+    }
+    if (vampState.pendingChoice?.kind === 'tutor') {
+      const chosenId = vampState.pendingChoice.options[0].instanceId!;
+      vampState = applyAction(vampState, {
+        type: 'RESOLVE_CHOICE',
+        playerId: 'p1',
+        choiceId: vampState.pendingChoice.id,
+        selectedIds: [chosenId],
+      }).state;
+    }
+    const vampTopId = vampState.zones.libraries.p1[0];
+    expect(vampState.cards[vampTopId].revealedTo).toBeUndefined();
+    const { publicState: pubVamp } = redactGameStateForPublic(vampState);
+    expect(pubVamp.cards[vampTopId]).toBeUndefined();
+
+    // 2. Cultivate -> basic land put into hand IS revealedTo: ['all']
+    let cultState = createThreePlayerSandbox([[{ card: cultivate, zone: 'hand' }], [], []]);
+    const cultId = cultState.zones.hands.p1.find((id) => cultState.cards[id]?.card.name === 'Cultivate')!;
+    cultState = applyAction(cultState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: cultId }).state;
+    for (let i = 0; i < 6 && cultState.stack.length > 0; i++) {
+      cultState = applyAction(cultState, {
+        type: 'PASS_PRIORITY',
+        playerId: cultState.players[cultState.priorityPlayerIndex].id,
+      }).state;
+    }
+    const cultHandKnown = cultState.zones.hands.p1
+      .map((id) => cultState.cards[id])
+      .filter((c) => c?.revealedTo?.includes('all'));
+    expect(cultHandKnown.length).toBeGreaterThanOrEqual(1);
+
+    // 3. Enlightened Tutor (typed_search reveal-tutor) -> top of library IS revealedTo: ['all']
+    let etState = createThreePlayerSandbox([[{ card: enlightenedTutor, zone: 'hand' }], [], []]);
+    const etId = etState.zones.hands.p1.find((id) => etState.cards[id]?.card.name === 'Enlightened Tutor')!;
+    etState = applyAction(etState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: etId }).state;
+    for (let i = 0; i < 6 && etState.stack.length > 0; i++) {
+      etState = applyAction(etState, {
+        type: 'PASS_PRIORITY',
+        playerId: etState.players[etState.priorityPlayerIndex].id,
+      }).state;
+    }
+    if (etState.pendingChoice?.kind === 'tutor') {
+      const chosenId = etState.pendingChoice.options[0].instanceId!;
+      etState = applyAction(etState, {
+        type: 'RESOLVE_CHOICE',
+        playerId: 'p1',
+        choiceId: etState.pendingChoice.id,
+        selectedIds: [chosenId],
+      }).state;
+    }
+    const etTopId = etState.zones.libraries.p1[0];
+    expect(etState.cards[etTopId].revealedTo).toEqual(['all']);
+    const { publicState: pubEt } = redactGameStateForPublic(etState);
+    expect(pubEt.cards[etTopId]?.card.name).toBe(etState.cards[etTopId].card.name);
+  });
+
+  it("keeps Bolas's Citadel private to controller while Future Sight is public, and Wandering Eye exposes ALL hands", () => {
+    const citadel = makeCard({
+      name: "Bolas's Citadel",
+      manaCost: '{3}{B}{B}{B}',
+      cmc: 6,
+      typeLine: 'Legendary Artifact',
+      oracleText: 'You may look at the top card of your library any time.\nYou may play lands and cast spells from the top of your library.',
+      colors: ['B'],
+    });
+    const futureSight = makeCard({
+      name: 'Future Sight',
+      manaCost: '{2}{U}{U}{U}',
+      cmc: 5,
+      typeLine: 'Enchantment',
+      oracleText: 'Play with the top card of your library revealed.',
+      colors: ['U'],
+    });
+    const wanderingEye = makeCard({
+      name: 'Wandering Eye',
+      manaCost: '{2}{U}',
+      cmc: 3,
+      typeLine: 'Creature — Illusion',
+      oracleText: 'Flying\nAll players play with their hands revealed.',
+      colors: ['U'],
+      power: '1',
+      toughness: '3',
+    });
+    const citadelTop = makeCard({ name: 'Citadel Secret Top', typeLine: 'Sorcery', manaCost: '{2}{B}', cmc: 3 });
+    const futureTop = makeCard({ name: 'Future Public Top', typeLine: 'Instant', manaCost: '{U}', cmc: 1 });
+    const aliceHand = makeCard({ name: 'Alice Exposed Eye Card', typeLine: 'Instant', manaCost: '{U}', cmc: 1 });
+    const bobHand = makeCard({ name: 'Bob Exposed Eye Card', typeLine: 'Instant', manaCost: '{R}', cmc: 1 });
+
+    // 1. Bolas's Citadel -> private top-look ONLY for controller (p1), NEVER in publicState or p2!
+    let citState = createThreePlayerSandbox([
+      [
+        { card: citadel, zone: 'battlefield' },
+        { card: citadelTop, zone: 'library' },
+      ],
+      [],
+      [],
+    ]);
+    const citTopId = citState.zones.libraries.p1.find((id) => citState.cards[id]?.card.name === 'Citadel Secret Top')!;
+    citState = applyAction(citState, {
+      type: 'MANUAL_REORDER_LIBRARY_TOP',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      topOrderIds: [citTopId],
+    }).state;
+
+    // Bolas's Citadel grants private top-of-library look ONLY to p1 (never publicly revealed or known to opponents!)
+    expect(citState.cards[citTopId].revealedTo).toBeUndefined();
+    expect(isCardKnownToOpponents(citState, citState.cards[citTopId])).toBe(false);
+    const { publicState: pubCit, privateViews: privCit } = redactGameStateForPublic(citState);
+    expect(JSON.stringify(pubCit)).not.toContain('Citadel Secret Top');
+    const p1CitView = mergePrivateView(pubCit, privCit.p1);
+    const p2CitView = mergePrivateView(pubCit, privCit.p2);
+    expect(getKnownTopLibraryCardForViewer(p1CitView, 'p1', 'p1')?.card.name).toBe('Citadel Secret Top');
+    expect(getKnownTopLibraryCardForViewer(p2CitView, 'p1', 'p2')).toBeNull();
+    expect(JSON.stringify(p2CitView)).not.toContain('Citadel Secret Top');
+
+    // 2. Future Sight -> public top-library reveal visible to everyone
+    let fsState = createThreePlayerSandbox([
+      [
+        { card: futureSight, zone: 'battlefield' },
+        { card: futureTop, zone: 'library' },
+      ],
+      [],
+      [],
+    ]);
+    const fsTopId = fsState.zones.libraries.p1.find((id) => fsState.cards[id]?.card.name === 'Future Public Top')!;
+    fsState = applyAction(fsState, {
+      type: 'MANUAL_REORDER_LIBRARY_TOP',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      topOrderIds: [fsTopId],
+    }).state;
+    expect(fsState.cards[fsTopId].revealedTo).toEqual(['all']);
+    const { publicState: pubFs } = redactGameStateForPublic(fsState);
+    expect(getKnownTopLibraryCardForViewer(pubFs, 'p1', 'p2')?.card.name).toBe('Future Public Top');
+
+    // 3. Wandering Eye -> exposes ALL players' hands including controller p1!
+    const eyeState = createThreePlayerSandbox([
+      [
+        { card: wanderingEye, zone: 'battlefield' },
+        { card: aliceHand, zone: 'hand' },
+      ],
+      [{ card: bobHand, zone: 'hand' }],
+      [],
+    ]);
+    const aliceHandId = eyeState.zones.hands.p1.find((id) => eyeState.cards[id]?.card.name === 'Alice Exposed Eye Card')!;
+    const bobHandId = eyeState.zones.hands.p2.find((id) => eyeState.cards[id]?.card.name === 'Bob Exposed Eye Card')!;
+    expect(eyeState.cards[aliceHandId].revealedTo).toEqual(['all']);
+    expect(eyeState.cards[bobHandId].revealedTo).toEqual(['all']);
+  });
+
+  it('clears revealedTo on same-zone library tuck, Scry 2, MANUAL_REORDER_LIBRARY_TOP, and closes activePeeks on shuffle', () => {
+    const topA = makeCard({ name: 'Revealed Top Alpha', typeLine: 'Artifact', manaCost: '{1}', cmc: 1 });
+    const topB = makeCard({ name: 'Revealed Top Beta', typeLine: 'Artifact', manaCost: '{2}', cmc: 2 });
+
+    let state = createThreePlayerSandbox([
+      [
+        { card: topA, zone: 'library' },
+        { card: topB, zone: 'library' },
+      ],
+      [],
+      [],
+    ]);
+
+    const idA = state.zones.libraries.p1.find((id) => state.cards[id]?.card.name === 'Revealed Top Alpha')!;
+    const idB = state.zones.libraries.p1.find((id) => state.cards[id]?.card.name === 'Revealed Top Beta')!;
+
+    // Order [idA, idB] on top, then explicitly reveal both
+    state = applyAction(state, {
+      type: 'MANUAL_REORDER_LIBRARY_TOP',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      topOrderIds: [idA, idB],
+    }).state;
+    state = applyAction(state, {
+      type: 'MANUAL_REVEAL_CARDS',
+      playerId: 'p1',
+      instanceIds: [idA, idB],
+      toPlayers: 'all',
+    }).state;
+    expect(state.cards[idA].revealedTo).toEqual(['all']);
+    expect(state.cards[idB].revealedTo).toEqual(['all']);
+
+    // 1. Same-zone library tuck (library -> library bottom) clears revealedTo on idA
+    state = applyAction(state, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: idA,
+      toZone: 'library',
+      position: 'bottom',
+    }).state;
+    expect(state.cards[idA].revealedTo).toBeUndefined();
+    expect(state.cards[idA].revealedToAll).toBe(false);
+
+    // 2. MANUAL_REORDER_LIBRARY_TOP clears revealedTo on idB
+    state = applyAction(state, {
+      type: 'MANUAL_REORDER_LIBRARY_TOP',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      topOrderIds: [idB],
+    }).state;
+    expect(state.cards[idB].revealedTo).toBeUndefined();
+    expect(state.cards[idB].revealedToAll).toBe(false);
+
+    // 3. Scry 2 clears revealedTo on all scried candidates
+    state = applyAction(state, {
+      type: 'MANUAL_REORDER_LIBRARY_TOP',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      topOrderIds: [idA, idB],
+    }).state;
+    state = applyAction(state, {
+      type: 'MANUAL_REVEAL_CARDS',
+      playerId: 'p1',
+      instanceIds: [idA, idB],
+      toPlayers: 'all',
+    }).state;
+    state = {
+      ...state,
+      pendingChoice: {
+        id: 'choice_scry_test_1',
+        kind: 'scry',
+        playerId: 'p1',
+        prompt: 'Scry 2',
+        minSelections: 0,
+        maxSelections: 2,
+        options: [
+          { id: idA, label: 'Revealed Top Alpha', instanceId: idA },
+          { id: idB, label: 'Revealed Top Beta', instanceId: idB },
+        ],
+        candidateInstanceIds: [idA, idB],
+      },
+    };
+    const scryRes = applyAction(state, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: 'choice_scry_test_1',
+      selectedIds: [idA],
+      scryTopOrderIds: [idB],
+      scryBottomIds: [idA],
+    });
+    expect(scryRes.ok).toBe(true);
+    state = scryRes.state;
+    expect(state.cards[idA].revealedTo).toBeUndefined();
+    expect(state.cards[idB].revealedTo).toBeUndefined();
+
+    // 4. Open a public library peek, then cast Demonic Tutor (automated shufflePlayerLibrary) -> activePeeks MUST close!
+    state = applyAction(state, {
+      type: 'MANUAL_PEEK_LIBRARY',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      zone: 'library',
+      count: 3,
+      from: 'top',
+      revealToAll: true,
+    }).state;
+    expect(state.activePeeks?.length).toBe(1);
+
+    // Spawn and resolve Demonic Tutor to trigger automated shufflePlayerLibrary
+    const dtSpawn = createThreePlayerSandbox([[{ card: DEMONIC_TUTOR_CARD, zone: 'hand' }], [], []]);
+    let peekShuffleState = applyAction(dtSpawn, {
+      type: 'MANUAL_PEEK_LIBRARY',
+      playerId: 'p1',
+      targetPlayerId: 'p1',
+      zone: 'library',
+      count: 3,
+      from: 'top',
+      revealToAll: true,
+    }).state;
+    expect(peekShuffleState.activePeeks?.length).toBe(1);
+    const dtId = peekShuffleState.zones.hands.p1.find((id) => peekShuffleState.cards[id]?.card.name === 'Demonic Tutor')!;
+    peekShuffleState = applyAction(peekShuffleState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: dtId }).state;
+    for (let i = 0; i < 6 && peekShuffleState.stack.length > 0; i++) {
+      peekShuffleState = applyAction(peekShuffleState, {
+        type: 'PASS_PRIORITY',
+        playerId: peekShuffleState.players[peekShuffleState.priorityPlayerIndex].id,
+      }).state;
+    }
+    if (peekShuffleState.pendingChoice?.kind === 'tutor') {
+      const pick = peekShuffleState.pendingChoice.options[0].instanceId!;
+      peekShuffleState = applyAction(peekShuffleState, {
+        type: 'RESOLVE_CHOICE',
+        playerId: 'p1',
+        choiceId: peekShuffleState.pendingChoice.id,
+        selectedIds: [pick],
+      }).state;
+    }
+    expect(peekShuffleState.activePeeks).toBeUndefined();
+    const { publicState: pubAfterShuffle } = redactGameStateForPublic(peekShuffleState);
+    expect(pubAfterShuffle.activePeeks).toBeUndefined();
+    expect(pubAfterShuffle.zones.libraries.p1.every((id) => id.startsWith('hidden_lib_p1_'))).toBe(true);
+  });
+
+  it('hardens TABLE_ARROW against non-string DoS payloads, 100KB labels, seat/color spoofing, and cross-author ID collisions', async () => {
+    // 1. Non-string id / label / playerId / authorName MUST NOT throw TypeError
+    const malformedAction = {
+      type: 'TABLE_ARROW',
+      playerId: { evil: true } as unknown as string,
+      op: 'add',
+      arrow: {
+        id: 12345 as unknown as string,
+        from: { kind: 'card', id: 'c1' },
+        to: { kind: 'player', id: 'p2' },
+        label: ['not', 'a', 'string'] as unknown as string,
+        color: '#ff00ff',
+        pinned: true,
+      },
+    } as Extract<GameAction, { type: 'TABLE_ARROW' }>;
+
+    expect(() =>
+      applyTableArrowMutation([], malformedAction, null as unknown as string, 2, 10_000)
+    ).not.toThrow();
+
+    const parsed = applyTableArrowMutation([], malformedAction, null as unknown as string, 2, 10_000);
+    expect(parsed.length).toBe(1);
+    expect(parsed[0].color).toBe(getSeatArrowColor(2)); // Untrusted #ff00ff overridden!
+    expect(parsed[0].label).toBeUndefined();
+
+    // 2. 100KB label truncated cleanly to <= 48 chars
+    const hugeLabel = 'A'.repeat(100_000);
+    const truncArrows = applyTableArrowMutation(
+      [],
+      {
+        type: 'TABLE_ARROW',
+        playerId: 'p1',
+        op: 'add',
+        arrow: {
+          id: 'arr-huge',
+          from: { kind: 'card', id: 'c1' },
+          to: { kind: 'player', id: 'p2' },
+          label: hugeLabel,
+          color: '#000000',
+          pinned: true,
+        },
+      },
+      'Alice',
+      0,
+      10_001
+    );
+    expect(truncArrows[0].label?.length).toBeLessThanOrEqual(48);
+    expect(truncArrows[0].color).toBe(getSeatArrowColor(0));
+
+    // 3. Cross-author arrow.id collision regenerates ID and NEVER overwrites another author's arrow!
+    const existingByAlice: TableArrow[] = [
+      {
+        id: 'shared-id-1',
+        authorPlayerId: 'p1',
+        authorName: 'Alice',
+        color: getSeatArrowColor(0),
+        from: { kind: 'card', id: 'c1' },
+        to: { kind: 'player', id: 'p2' },
+        label: 'Alice arrow',
+        pinned: true,
+        createdAt: 10_000,
+        expiresAt: null,
+      },
+    ];
+    const afterCollision = applyTableArrowMutation(
+      existingByAlice,
+      {
+        type: 'TABLE_ARROW',
+        playerId: 'p2',
+        op: 'add',
+        arrow: {
+          id: 'shared-id-1',
+          from: { kind: 'card', id: 'c2' },
+          to: { kind: 'player', id: 'p1' },
+          label: 'Bob spoof attempt',
+          pinned: true,
+        },
+      },
+      'Bob',
+      1,
+      10_005
+    );
+    expect(afterCollision.length).toBe(2);
+    expect(afterCollision.find((a) => a.authorPlayerId === 'p1')?.id).toBe('shared-id-1');
+    expect(afterCollision.find((a) => a.authorPlayerId === 'p2')?.id).not.toBe('shared-id-1');
+    expect(afterCollision.find((a) => a.authorPlayerId === 'p2')?.color).toBe(getSeatArrowColor(1));
+
+    // 4. applyHostTableArrowAction strictly rejects unseated / bot authors
+    const room = await roomService.createRoom({
+      host: {
+        uid: 'host-u1',
+        email: 'host@test.local',
+        displayName: 'Host Alice',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        lastSeenAt: '2026-01-01T00:00:00.000Z',
+      },
+      name: 'Arrow Security Room',
+      maxPlayers: 4,
+    });
+    await roomService.addBotToRoom(room.id, 'Bot Bob');
+    const updatedRooms = await roomService.listActiveRooms();
+    const freshRoom = updatedRooms.find((r) => r.id === room.id)!;
+    const botSeat = freshRoom.seats.find((s) => s.isBot)!;
+
+    // Unseated intruder rejected
+    const afterIntruder = await roomService.applyHostTableArrowAction(room.id, {
+      type: 'TABLE_ARROW',
+      playerId: 'unseated-hacker',
+      op: 'add',
+      arrow: {
+        id: 'hack-1',
+        from: { kind: 'card', id: 'c1' },
+        to: { kind: 'player', id: 'host-u1' },
+        pinned: true,
+      },
+    });
+    expect(afterIntruder).toEqual([]);
+
+    // Bot seat spoof rejected
+    const afterBotSpoof = await roomService.applyHostTableArrowAction(room.id, {
+      type: 'TABLE_ARROW',
+      playerId: botSeat.playerId,
+      op: 'add',
+      arrow: {
+        id: 'hack-bot',
+        from: { kind: 'card', id: 'c1' },
+        to: { kind: 'player', id: 'host-u1' },
+        pinned: true,
+      },
+    });
+    expect(afterBotSpoof).toEqual([]);
+
+    // Seated human succeeds and pins seat color
+    const afterHost = await roomService.applyHostTableArrowAction(room.id, {
+      type: 'TABLE_ARROW',
+      playerId: 'host-u1',
+      op: 'add',
+      arrow: {
+        id: 'legit-1',
+        from: { kind: 'card', id: 'c1' },
+        to: { kind: 'player', id: botSeat.playerId },
+        color: '#123456',
+        pinned: true,
+      },
+    });
+    expect(afterHost.length).toBe(1);
+    expect(afterHost[0].authorName).toBe('Host Alice');
+    expect(afterHost[0].color).toBe(getSeatArrowColor(0));
   });
 });

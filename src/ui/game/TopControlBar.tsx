@@ -91,11 +91,13 @@ export function TopControlBar({
     if (!mobileMoreOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         setMobileMoreOpen(false);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [mobileMoreOpen]);
 
   const activePlayer = gameState.players[gameState.activePlayerIndex];
@@ -722,7 +724,7 @@ export function TopControlBar({
         <div
           className={
             mobileMoreOpen
-              ? 'fixed right-2 top-[46px] z-50 w-52 rounded-[var(--radius-md)] border p-2 shadow-2xl flex flex-col gap-1.5 mtg-popover-panel lg:static lg:w-auto lg:p-0 lg:border-0 lg:shadow-none lg:bg-transparent lg:contents'
+              ? 'absolute right-2 top-full mt-1 z-50 w-52 rounded-[var(--radius-md)] border p-2 shadow-2xl flex flex-col gap-1.5 mtg-popover-panel lg:static lg:w-auto lg:p-0 lg:border-0 lg:shadow-none lg:bg-transparent lg:contents'
               : 'hidden lg:contents'
           }
         >

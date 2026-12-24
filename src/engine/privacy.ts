@@ -24,12 +24,12 @@ const HIDDEN_CARD_DATA: CardData = {
 const OPPONENTS_REVEAL_HAND_NAMES = new Set<string>([
   'telepathy',
   "seer's vision",
-  'wandering eye',
 ]);
 
 const ALL_PLAYERS_REVEAL_HAND_NAMES = new Set<string>([
   'revelation',
   "zur's weirding",
+  'wandering eye',
 ]);
 
 const OWN_TOP_LIB_REVEALED_NAMES = new Set<string>([

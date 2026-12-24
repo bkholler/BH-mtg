@@ -45,15 +45,17 @@ export function TableSettingsPopover({
     };
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
         setOpen(false);
       }
     };
 
     window.addEventListener('mousedown', handlePointerDown);
-    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.removeEventListener('mousedown', handlePointerDown);
-      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [open]);
 
@@ -467,8 +469,15 @@ export function TableSettingsPopover({
                   const vol = Number(e.target.value);
                   onUpdatePrefs({ audioVolume: vol });
                 }}
-                onMouseUp={() => {
+                onPointerUp={() => {
                   if (!prefs.audioMuted && prefs.audioVolume > 0) {
+                    soundService.unlock();
+                    soundService.play('turn_priority', getAudioSettingsFromPrefs(prefs));
+                  }
+                }}
+                onKeyUp={() => {
+                  if (!prefs.audioMuted && prefs.audioVolume > 0) {
+                    soundService.unlock();
                     soundService.play('turn_priority', getAudioSettingsFromPrefs(prefs));
                   }
                 }}

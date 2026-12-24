@@ -987,8 +987,13 @@ export function QuadTableLayout({
                   <button
                     key={cmdId}
                     type="button"
+                    data-card-id={cmdId}
                     draggable={isMe && inCmd}
                     onDragStart={(e) => {
+                      if (e.shiftKey) {
+                        e.preventDefault();
+                        return;
+                      }
                       if (!isMe || !inCmd) return;
                       const payload: CardDragPayload = {
                         source: 'command',

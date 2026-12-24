@@ -371,8 +371,13 @@ function AuthenticatedApp({
           if (intent.action.type === 'TABLE_ARROW') {
             void roomService
               .applyHostTableArrowAction(currentRoom.id, intent.action)
-              .finally(() => {
+              .then(() => {
                 void roomService.markActionProcessed(currentRoom.id, intent.id);
+              })
+              .catch((err: unknown) => {
+                const msg =
+                  err instanceof Error ? err.message : 'Failed to apply table arrow action';
+                void roomService.markActionProcessed(currentRoom.id, intent.id, msg);
               });
             continue;
           }
@@ -746,7 +751,8 @@ function AuthenticatedApp({
 
     const isMyActiveTurn =
       playableGameState.players[playableGameState.activePlayerIndex]?.id === myPlayerId;
-    if (hasActivePhaseReminderForStep(playableGameState.step, isMyActiveTurn)) {
+    const reminderPhaseKey = `${playableGameState.gameId}:${playableGameState.turnNumber}:${playableGameState.activePlayerIndex}:${playableGameState.step}`;
+    if (hasActivePhaseReminderForStep(playableGameState.step, isMyActiveTurn, reminderPhaseKey)) {
       return;
     }
 

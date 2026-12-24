@@ -450,23 +450,23 @@ export function HandAndZonesDock({
                       transform: `translateY(${dropY + liftY}px) rotate(${angle.toFixed(2)}deg)`,
                     }}
                   >
-                    {isKnownToOpps && (
-                      <span
-                        data-testid={`known-card-badge-${inst.instanceId}`}
-                        className="absolute top-1 left-1 z-20 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase shadow"
-                        style={{
-                          backgroundColor: 'rgba(11, 13, 17, 0.92)',
-                          color: 'var(--status-warning)',
-                          border: '1px solid rgba(251, 191, 36, 0.55)',
-                        }}
-                        title="Known to opponents"
-                      >
-                        <Eye className="w-2.5 h-2.5" aria-hidden="true" />
-                        Known
-                      </span>
-                    )}
                     {cardStyle === 'full' ? (
                       <>
+                        {isKnownToOpps && (
+                          <span
+                            data-testid={`known-card-badge-${inst.instanceId}`}
+                            className="absolute top-[22%] left-1 z-20 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase shadow"
+                            style={{
+                              backgroundColor: 'rgba(11, 13, 17, 0.92)',
+                              color: 'var(--status-warning)',
+                              border: '1px solid rgba(251, 191, 36, 0.55)',
+                            }}
+                            title="Known to opponents"
+                          >
+                            <Eye className="w-2.5 h-2.5" aria-hidden="true" />
+                            Known
+                          </span>
+                        )}
                         {fullImg ? (
                           <img
                             src={fullImg}
@@ -515,6 +515,21 @@ export function HandAndZonesDock({
                           <ManaPips manaCost={inst.card.manaCost} size="xs" nowrap />
                         </div>
                         <div className="relative h-[56px] sm:h-[68px] lg:h-[78px] w-full overflow-hidden bg-[#101319]">
+                          {isKnownToOpps && (
+                            <span
+                              data-testid={`known-card-badge-${inst.instanceId}`}
+                              className="absolute bottom-1 left-1 z-20 inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-bold uppercase shadow"
+                              style={{
+                                backgroundColor: 'rgba(11, 13, 17, 0.92)',
+                                color: 'var(--status-warning)',
+                                border: '1px solid rgba(251, 191, 36, 0.55)',
+                              }}
+                              title="Known to opponents"
+                            >
+                              <Eye className="w-2.5 h-2.5" aria-hidden="true" />
+                              Known
+                            </span>
+                          )}
                           {artCrop ? (
                             <img src={artCrop} alt={inst.card.name} draggable={false} loading="lazy" className="w-full h-full object-cover" />
                           ) : (

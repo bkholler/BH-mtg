@@ -44,7 +44,7 @@ function clampVolume(volume: number): number {
 }
 
 function isCueEnabled(cue: SoundCue, settings: AudioSettings): boolean {
-  if (settings.muted || settings.volume <= 0) return false;
+  if (settings.muted || !Number.isFinite(settings.volume) || settings.volume <= 0) return false;
   if (cue === 'turn_priority' || cue === 'phase_reminder') {
     return settings.turnPriorityChime;
   }
@@ -121,12 +121,16 @@ export class SoundService {
     const ctx = this.getOrCreateContext();
     if (!ctx) return false;
 
-    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-      try {
-        void ctx.resume().catch(() => {});
-      } catch {
-        // Ignore resume errors
+    if (ctx.state !== 'running') {
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        try {
+          void ctx.resume().catch(() => {});
+        } catch {
+          // Ignore resume errors
+        }
       }
+      // Do NOT schedule oscillators onto a frozen/suspended context (prevents stale sound bursts on first click)
+      return false;
     }
 
     const masterGain = clampVolume(settings.volume) * 0.24;
@@ -155,7 +159,8 @@ export class SoundService {
   }
 
   private getOrCreateContext(): AudioContext | null {
-    if (this.ctx) return this.ctx;
+    if (this.ctx && this.ctx.state !== 'closed') return this.ctx;
+    this.ctx = null;
     const Ctor = resolveAudioContextCtor();
     if (!Ctor) return null;
     try {
@@ -193,6 +198,15 @@ export class SoundService {
     gain.gain.setValueAtTime(0.0001, t0);
     gain.gain.linearRampToValueAtTime(Math.max(0.0002, opts.peakGain), t0 + attack);
     gain.gain.exponentialRampToValueAtTime(0.0001, tEnd);
+
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore disconnect errors on already-cleaned nodes
+      }
+    };
 
     osc.connect(gain);
     gain.connect(ctx.destination);
@@ -368,6 +382,20 @@ export function detectGameAudioCues(
     return [];
   }
 
+  // Suppress false SFX on undo rollback, sandbox reset, or undo approval resolution
+  if (
+    next.actionSequence < prev.actionSequence ||
+    next.turnNumber < prev.turnNumber ||
+    prev.pendingChoice?.kind === 'undo_approval'
+  ) {
+    return [];
+  }
+  const newestLog = next.log.length > 0 ? next.log[next.log.length - 1] : undefined;
+  const prevLastLog = prev.log.length > 0 ? prev.log[prev.log.length - 1] : undefined;
+  if (newestLog && newestLog.category === 'undo' && newestLog.id !== prevLastLog?.id) {
+    return [];
+  }
+
   const cues: SoundCue[] = [];
 
   // 1. Victory Fanfare (game transitioned to finished)
@@ -380,7 +408,7 @@ export function detectGameAudioCues(
     return cues;
   }
 
-  // 2. Priority or Active Turn transferred to the local human player
+  // 2. Priority or Active Turn transferred to the local human player (skip in 1-player Solo Goldfish)
   const prevPrioId = prev.players[prev.priorityPlayerIndex]?.id;
   const nextPrioId = next.players[next.priorityPlayerIndex]?.id;
   const prevActiveId = prev.players[prev.activePlayerIndex]?.id;
@@ -391,7 +419,7 @@ export function detectGameAudioCues(
     nextActiveId === myPlayerId &&
     (prevActiveId !== myPlayerId || prev.turnNumber !== next.turnNumber);
 
-  if (gainedPriority || startedMyNewTurn) {
+  if (next.players.length > 1 && (gainedPriority || startedMyNewTurn)) {
     cues.push('turn_priority');
   }
 

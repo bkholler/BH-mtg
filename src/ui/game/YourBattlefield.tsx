@@ -1806,8 +1806,13 @@ export function YourBattlefield({
                     return (
                       <div
                         key={cmdId}
+                        data-card-id={cmdId}
                         draggable={inCmdZone}
                         onDragStart={(e) => {
+                          if (e.shiftKey) {
+                            e.preventDefault();
+                            return;
+                          }
                           if (!inCmdZone) return;
                           const payload: CardDragPayload = {
                             source: 'command',

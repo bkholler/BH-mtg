@@ -72,7 +72,9 @@ import { OpponentBoardModal } from './OpponentBoardModal';
 import { OpponentsStrip } from './OpponentsStrip';
 import { PendingChoiceModal } from './PendingChoiceModal';
 import {
+  clearPhaseReminderHold,
   evaluateTriggeredReminders,
+  markPhaseReminderHold,
   PhaseReminderBanners,
   PhaseRemindersModal,
   usePhaseReminders,
@@ -167,11 +169,24 @@ export function GameTableView({
   const [pointingLabel, setPointingLabel] = useState('');
   const [shiftDragPreview, setShiftDragPreview] = useState<TableArrowPreview | null>(null);
   const shiftDragCleanupRef = useRef<(() => void) | null>(null);
+  const isShiftDraggingArrowRef = useRef(false);
+  const suppressNextClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | null>(null);
+  const initialDocTitleRef = useRef<string>(
+    typeof document !== 'undefined' && document.title && !document.title.startsWith('🔔 ')
+      ? document.title
+      : 'BH-MTG'
+  );
 
   useEffect(() => {
     return () => {
       shiftDragCleanupRef.current?.();
       shiftDragCleanupRef.current = null;
+      isShiftDraggingArrowRef.current = false;
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -188,6 +203,25 @@ export function GameTableView({
       setLocalArrows(pruneTableArrows(room.tableArrows));
     }
   }, [room.tableArrows]);
+
+  // Prune expired non-pinned local arrows promptly so localArrows.length and Escape checks stay accurate
+  useEffect(() => {
+    const now = Date.now();
+    let earliestExpiry = Infinity;
+    for (const arrow of localArrows) {
+      if (!arrow.pinned && typeof arrow.expiresAt === 'number') {
+        if (arrow.expiresAt < earliestExpiry) {
+          earliestExpiry = arrow.expiresAt;
+        }
+      }
+    }
+    if (!Number.isFinite(earliestExpiry)) return;
+    const delayMs = Math.max(0, earliestExpiry - now + 60);
+    const timer = window.setTimeout(() => {
+      setLocalArrows((prev) => pruneTableArrows(prev));
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [localArrows]);
 
   const emitArrowAction = useCallback(
     (
@@ -244,7 +278,7 @@ export function GameTableView({
 
   const resolveDomArrowAnchor = useCallback(
     (target: EventTarget | null, allowPlayers: boolean): TableArrowAnchor | null => {
-      if (!(target instanceof HTMLElement)) return null;
+      if (!(target instanceof Element)) return null;
       const stackEl = target.closest<HTMLElement>('[data-stack-id]');
       if (stackEl?.dataset.stackId) {
         return { kind: 'stack', id: stackEl.dataset.stackId };
@@ -271,6 +305,13 @@ export function GameTableView({
     [],
   );
 
+  const handleTableDragStartCapture = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+    if (isShiftDraggingArrowRef.current || e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, []);
+
   const handleTableMouseDownForShiftArrow = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (!e.shiftKey || e.button !== 0) return;
@@ -278,6 +319,7 @@ export function GameTableView({
       if (!sourceAnchor) return;
 
       e.preventDefault();
+      isShiftDraggingArrowRef.current = true;
       setShiftDragPreview({
         from: sourceAnchor,
         toPoint: { x: e.clientX, y: e.clientY },
@@ -295,12 +337,29 @@ export function GameTableView({
       const cleanup = () => {
         window.removeEventListener('mousemove', onMouseMove);
         window.removeEventListener('mouseup', onMouseUp);
+        window.removeEventListener('blur', onBlurCancel);
+        isShiftDraggingArrowRef.current = false;
         shiftDragCleanupRef.current = null;
+      };
+
+      const onBlurCancel = () => {
+        cleanup();
+        setShiftDragPreview(null);
       };
 
       const onMouseUp = (upEvent: MouseEvent) => {
         cleanup();
         setShiftDragPreview(null);
+
+        // Suppress trailing synthesized click so Shift+Drag release on the same card never plays/taps/casts it!
+        suppressNextClickRef.current = true;
+        if (suppressClickTimerRef.current !== null) {
+          window.clearTimeout(suppressClickTimerRef.current);
+        }
+        suppressClickTimerRef.current = window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+          suppressClickTimerRef.current = null;
+        }, 60);
 
         const hitEl =
           typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
@@ -316,14 +375,26 @@ export function GameTableView({
       shiftDragCleanupRef.current = cleanup;
       window.addEventListener('mousemove', onMouseMove);
       window.addEventListener('mouseup', onMouseUp);
+      window.addEventListener('blur', onBlurCancel);
     },
     [createTableArrow, myArrowColor, resolveDomArrowAnchor],
   );
 
   const handleTableClickCaptureForPointing = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
+      if (suppressNextClickRef.current) {
+        suppressNextClickRef.current = false;
+        if (suppressClickTimerRef.current !== null) {
+          window.clearTimeout(suppressClickTimerRef.current);
+          suppressClickTimerRef.current = null;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+
       if (!pointingSource) return;
-      const targetEl = e.target as HTMLElement | null;
+      const targetEl = e.target instanceof Element ? e.target : null;
       if (targetEl?.closest('[data-testid="pointing-arrow-banner"]')) return;
 
       const destAnchor = resolveDomArrowAnchor(targetEl, true);
@@ -360,10 +431,14 @@ export function GameTableView({
 
   // Phase Reminder triggering on every step transition
   useEffect(() => {
-    if (gameState.status !== 'playing') return;
+    if (gameState.status !== 'playing') {
+      clearPhaseReminderHold();
+      return;
+    }
     const phaseKey = `${gameState.gameId}:${gameState.turnNumber}:${gameState.activePlayerIndex}:${gameState.step}`;
     if (lastReminderPhaseKeyRef.current === phaseKey) return;
     lastReminderPhaseKeyRef.current = phaseKey;
+    clearPhaseReminderHold(phaseKey);
 
     const currentActive = gameState.players[gameState.activePlayerIndex];
     const isMyActiveTurn = currentActive?.id === myPlayerId;
@@ -373,6 +448,9 @@ export function GameTableView({
       isMyActiveTurn,
     );
     if (triggered.length === 0) return;
+
+    // Record step-scoped hold BEFORE removing `one_shot` reminders so App.tsx auto-skip stays paused on this step!
+    markPhaseReminderHold(phaseKey);
 
     const hasOneShot = triggered.some((r) => r.frequency === 'one_shot');
     if (hasOneShot) {
@@ -695,18 +773,19 @@ export function GameTableView({
 
   const activePlayer = gameState.players[gameState.activePlayerIndex];
 
-  // Subtle browser tab title pulse when `document.hidden` and it's your turn or priority
+  // Subtle browser tab title pulse when `document.hidden` and you hold priority in a multi-player game
   useEffect(() => {
     if (typeof document === 'undefined') return;
     const isPlayingNow = gameState.status === 'playing';
     const isMyTurnNow = activePlayer?.id === myPlayerId;
     const shouldAlertTitle =
       isPlayingNow &&
-      (isMyTurnNow || legalActions.hasPriority) &&
+      gameState.players.length > 1 &&
+      legalActions.hasPriority &&
       !prefs.audioMuted &&
       prefs.audioTurnChime;
 
-    const baseTitle = document.title.startsWith('🔔 ') ? 'BH-MTG' : document.title || 'BH-MTG';
+    const baseTitle = initialDocTitleRef.current || 'BH-MTG';
     if (!shouldAlertTitle) {
       if (document.title.startsWith('🔔 ')) {
         document.title = baseTitle;
@@ -748,12 +827,15 @@ export function GameTableView({
 
     syncVisibility();
     document.addEventListener('visibilitychange', syncVisibility);
+    window.addEventListener('focus', stopPulse);
     return () => {
       document.removeEventListener('visibilitychange', syncVisibility);
+      window.removeEventListener('focus', stopPulse);
       stopPulse();
     };
   }, [
     activePlayer?.id,
+    gameState.players.length,
     gameState.status,
     legalActions.hasPriority,
     myPlayerId,
@@ -817,6 +899,18 @@ export function GameTableView({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
+      // Allow Escape inside the pointing-arrow optional label input to cancel pointing mode cleanly
+      if (
+        e.key === 'Escape' &&
+        pointingSource &&
+        target?.closest('[data-testid="pointing-arrow-banner"]')
+      ) {
+        e.preventDefault();
+        setPointingSource(null);
+        setPointingLabel('');
+        return;
+      }
+
       const isFormControl =
         target &&
         (target.tagName === 'INPUT' ||
@@ -826,7 +920,10 @@ export function GameTableView({
       if (isFormControl || tutorial.isOpen) return;
 
       if (e.key === 'Escape') {
-        if (remindersOpen) {
+        if (shiftDragCleanupRef.current || shiftDragPreview) {
+          shiftDragCleanupRef.current?.();
+          setShiftDragPreview(null);
+        } else if (remindersOpen) {
           setRemindersOpen(false);
         } else if (pointingSource) {
           setPointingSource(null);
@@ -849,7 +946,7 @@ export function GameTableView({
           setAssistOpen(false);
         } else if (mobileSidebarTab !== null) {
           setMobileSidebarTab(null);
-        } else if (localArrows.length > 0) {
+        } else if (pruneTableArrows(localArrows).length > 0) {
           handleClearArrows();
         }
         return;
@@ -938,6 +1035,7 @@ export function GameTableView({
         e.key === ' ' &&
         gameState.status === 'playing' &&
         !gameState.pendingChoice &&
+        !remindersOpen &&
         !zoneViewer &&
         !fullBoardOpponentId &&
         !pendingCast &&
@@ -992,7 +1090,7 @@ export function GameTableView({
     isFullManual,
     legalActions.canPassPriority,
     libraryContextMenu,
-    localArrows.length,
+    localArrows,
     mobileSidebarTab,
     myPlayerId,
     onDispatchAction,
@@ -1000,6 +1098,7 @@ export function GameTableView({
     pointingSource,
     remindersOpen,
     selectedBlockerId,
+    shiftDragPreview,
     tutorial.isOpen,
     zoneViewer,
   ]);
@@ -1476,6 +1575,7 @@ export function GameTableView({
       }`}
       style={{ color: 'var(--text-primary)' }}
       onMouseDown={handleTableMouseDownForShiftArrow}
+      onDragStartCapture={handleTableDragStartCapture}
       onClickCapture={handleTableClickCaptureForPointing}
       data-table-theme={prefs.tableTheme}
       data-table-perspective={prefs.perspective}
@@ -2484,6 +2584,9 @@ export function GameTableView({
           onTargetStackItem={(item) => applyPendingTarget({ type: 'stack', stackItemId: item.id })}
           onStartPointArrowFromStack={(item) => {
             setMobileSidebarTab(null);
+            setFullBoardOpponentId(null);
+            setZoneViewer(null);
+            setExpandedOpponentId(null);
             setPointingSource({
               anchor: { kind: 'stack', id: item.id },
               sourceName: item.cardName,
@@ -2568,6 +2671,9 @@ export function GameTableView({
           onClose={() => setCardContextMenu(null)}
           onOpenCardMods={handleOpenCardMods}
           onStartPointArrow={(inst) => {
+            setFullBoardOpponentId(null);
+            setZoneViewer(null);
+            setExpandedOpponentId(null);
             setPointingSource({
               anchor: { kind: 'card', id: inst.instanceId },
               sourceName: inst.card.name,

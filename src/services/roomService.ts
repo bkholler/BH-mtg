@@ -66,13 +66,6 @@ function sanitizeArrowAnchor(raw: unknown): TableArrowAnchor | null {
   return { kind: rec.kind, id };
 }
 
-function sanitizeArrowColor(raw: unknown, fallbackSeatIndex: number): string {
-  if (typeof raw === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.trim())) {
-    return raw.trim();
-  }
-  return getSeatArrowColor(fallbackSeatIndex);
-}
-
 /** Drop expired non-pinned arrows and enforce the strict 12-arrow cap. */
 export function pruneTableArrows(arrows: TableArrow[] | undefined, now = Date.now()): TableArrow[] {
   if (!Array.isArray(arrows) || arrows.length === 0) return [];
@@ -93,6 +86,7 @@ export function applyTableArrowMutation(
   now = Date.now()
 ): TableArrow[] {
   const current = pruneTableArrows(existing, now);
+  if (!action || typeof action !== 'object') return current;
 
   if (action.op === 'clear') {
     return [];
@@ -104,21 +98,32 @@ export function applyTableArrowMutation(
     return current.filter((a) => a.id !== removeId);
   }
 
-  if (action.op === 'add' && action.arrow) {
+  if (action.op === 'add' && action.arrow && typeof action.arrow === 'object') {
     const from = sanitizeArrowAnchor(action.arrow.from);
     const to = sanitizeArrowAnchor(action.arrow.to);
     if (!from || !to) return current;
     if (from.kind === to.kind && from.id === to.id) return current;
 
-    const arrowId =
-      sanitizeImportText(action.arrow.id, 80) || generateId('arr');
-    const label = action.arrow.label ? sanitizeImportText(action.arrow.label, 48) : undefined;
+    const rawPlayerId = typeof action.playerId === 'string' ? action.playerId : '';
+    const rawAuthorName = typeof authorName === 'string' ? authorName : '';
+    const rawId = typeof action.arrow.id === 'string' ? action.arrow.id : '';
+    const rawLabel = typeof action.arrow.label === 'string' ? action.arrow.label : '';
+
+    const authorPlayerId = sanitizeImportText(rawPlayerId, 80) || 'player';
+    let arrowId = sanitizeImportText(rawId, 80) || generateId('arr');
+    // Never allow a client-supplied arrow ID to collide with and overwrite another author's arrow
+    if (current.some((a) => a.id === arrowId && a.authorPlayerId !== authorPlayerId)) {
+      arrowId = generateId('arr');
+    }
+
+    const label = rawLabel ? sanitizeImportText(rawLabel, 48) : undefined;
     const pinned = Boolean(action.arrow.pinned);
     const arrow: TableArrow = {
       id: arrowId,
-      authorPlayerId: sanitizeImportText(action.playerId, 80) || 'player',
-      authorName: sanitizeImportText(authorName, 40) || 'Player',
-      color: sanitizeArrowColor(action.arrow.color, seatIndex),
+      authorPlayerId,
+      authorName: sanitizeImportText(rawAuthorName, 40) || 'Player',
+      // Always pin color strictly to the author's seat palette (ignore untrusted client color)
+      color: getSeatArrowColor(seatIndex),
       from,
       to,
       label: label || undefined,
@@ -127,10 +132,10 @@ export function applyTableArrowMutation(
       expiresAt: pinned ? null : now + DEFAULT_TABLE_ARROW_TTL_MS,
     };
 
-    // Deduplicate identical from->to by the same author (refreshing timestamp/pin cleanly)
+    // Deduplicate identical from->to (or same-author matching ID) cleanly without touching other authors' arrows
     const deduped = current.filter(
       (a) =>
-        a.id !== arrow.id &&
+        !(a.id === arrow.id && a.authorPlayerId === arrow.authorPlayerId) &&
         !(
           a.authorPlayerId === arrow.authorPlayerId &&
           a.from.kind === arrow.from.kind &&
@@ -153,6 +158,19 @@ type LocalSyncMessage =
 const roomSubscribers = new Map<string, Set<(room: GameRoom | null) => void>>();
 const privateViewSubscribers = new Map<string, Set<(view: PlayerPrivateView | null) => void>>();
 const actionsSubscribers = new Map<string, Set<(intents: RoomActionIntent[]) => void>>();
+const arrowWriteQueueByRoom = new Map<string, Promise<unknown>>();
+
+function enqueueRoomArrowWrite<T>(roomId: string, task: () => Promise<T>): Promise<T> {
+  const prev = arrowWriteQueueByRoom.get(roomId) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(task);
+  const cleanup = next.finally(() => {
+    if (arrowWriteQueueByRoom.get(roomId) === cleanup) {
+      arrowWriteQueueByRoom.delete(roomId);
+    }
+  });
+  arrowWriteQueueByRoom.set(roomId, cleanup);
+  return next;
+}
 
 let broadcastChannel: BroadcastChannel | null = null;
 let storageListenerAttached = false;
@@ -746,15 +764,16 @@ export const roomService = {
       const db = getFirebaseDb();
       if (!db) throw new Error('Firestore is not initialized.');
 
-      const updatedRoom: GameRoom = {
-        ...room,
-        status: nextStatus,
-        publicState,
-        tableArrows: pruneTableArrows(room.tableArrows),
-        actionSequence: fullState.actionSequence,
-        updatedAt: now,
-      };
-      await setDoc(doc(db, 'rooms', roomId), stripUndefinedDeep(updatedRoom));
+      // Use `updateDoc` (partial update) so concurrent `tableArrows` updates are NEVER clobbered!
+      await updateDoc(
+        doc(db, 'rooms', roomId),
+        stripUndefinedDeep({
+          status: nextStatus,
+          publicState,
+          actionSequence: fullState.actionSequence,
+          updatedAt: now,
+        })
+      );
 
       await Promise.all(
         Object.entries(privateViews).map(([playerId, view]) =>
@@ -767,15 +786,16 @@ export const roomService = {
       return;
     }
 
+    const rooms = readLocalRooms();
+    const latestRoom = rooms[roomId] ?? room;
     const updatedRoom: GameRoom = {
-      ...room,
+      ...latestRoom,
       status: nextStatus,
       publicState,
-      tableArrows: pruneTableArrows(room.tableArrows),
+      tableArrows: pruneTableArrows(latestRoom.tableArrows),
       actionSequence: fullState.actionSequence,
       updatedAt: now,
     };
-    const rooms = readLocalRooms();
     rooms[roomId] = updatedRoom;
     writeLocalRooms(rooms);
 
@@ -853,38 +873,52 @@ export const roomService = {
 
   /**
    * Host-side update of ephemeral Cockatrice-style table arrows on `rooms/{roomId}`.
-   * Enforces strict sanitization, TTL pruning, and the max-12 active arrows cap without touching `firestore.rules`.
+   * Enforces strict seat verification, serialization, sanitization, TTL pruning, and the max-12 active arrows cap
+   * without touching `firestore.rules`.
    */
   async applyHostTableArrowAction(
     roomId: string,
     action: Extract<GameAction, { type: 'TABLE_ARROW' }>
   ): Promise<TableArrow[]> {
-    const room = await getRoomInternal(roomId);
-    if (!room) return [];
+    return enqueueRoomArrowWrite(roomId, async () => {
+      const room = await getRoomInternal(roomId);
+      if (!room) return [];
 
-    const seat = room.seats.find((s) => s.playerId === action.playerId);
-    const authorName = seat?.displayName ?? 'Player';
-    const seatIndex = seat?.seatIndex ?? 0;
-    const nextArrows = applyTableArrowMutation(room.tableArrows, action, authorName, seatIndex);
-    const nowIso = new Date().toISOString();
+      // Reject unseated or bot-spoofed authors strictly — never fall back to 'Player' / seatIndex 0!
+      if (!action || typeof action.playerId !== 'string') {
+        return pruneTableArrows(room.tableArrows);
+      }
+      const seat = room.seats.find((s) => s.playerId === action.playerId && !s.isBot);
+      if (!seat) {
+        return pruneTableArrows(room.tableArrows);
+      }
 
-    if (isFirebaseConfigured()) {
-      const db = getFirebaseDb();
-      if (!db) return nextArrows;
-      await updateDoc(
-        doc(db, 'rooms', roomId),
-        stripUndefinedDeep({ tableArrows: nextArrows, updatedAt: nowIso })
+      const nextArrows = applyTableArrowMutation(
+        room.tableArrows,
+        action,
+        seat.displayName,
+        seat.seatIndex
       );
-      return nextArrows;
-    }
+      const nowIso = new Date().toISOString();
 
-    const rooms = readLocalRooms();
-    const latest = rooms[roomId];
-    if (!latest) return nextArrows;
-    rooms[roomId] = { ...latest, tableArrows: nextArrows, updatedAt: nowIso };
-    writeLocalRooms(rooms);
-    broadcastLocalUpdate({ kind: 'room', roomId });
-    return nextArrows;
+      if (isFirebaseConfigured()) {
+        const db = getFirebaseDb();
+        if (!db) return nextArrows;
+        await updateDoc(
+          doc(db, 'rooms', roomId),
+          stripUndefinedDeep({ tableArrows: nextArrows, updatedAt: nowIso })
+        );
+        return nextArrows;
+      }
+
+      const rooms = readLocalRooms();
+      const latest = rooms[roomId];
+      if (!latest) return nextArrows;
+      rooms[roomId] = { ...latest, tableArrows: nextArrows, updatedAt: nowIso };
+      writeLocalRooms(rooms);
+      broadcastLocalUpdate({ kind: 'room', roomId });
+      return nextArrows;
+    });
   },
 
   /**
@@ -899,11 +933,15 @@ export const roomService = {
     playerId: string,
     action: Extract<GameAction, { type: 'TABLE_ARROW' }>
   ): Promise<void> {
+    const pinnedAction: Extract<GameAction, { type: 'TABLE_ARROW' }> = {
+      ...action,
+      playerId,
+    };
     if (!isFirebaseConfigured() || room.hostUid === senderUid) {
-      await this.applyHostTableArrowAction(room.id, action);
+      await this.applyHostTableArrowAction(room.id, pinnedAction);
       return;
     }
-    await this.submitPlayerAction(room.id, senderUid, playerId, action);
+    await this.submitPlayerAction(room.id, senderUid, playerId, pinnedAction);
   },
 
   /** Leave a room, or close/delete it if the host leaves an unstarted/empty room. */

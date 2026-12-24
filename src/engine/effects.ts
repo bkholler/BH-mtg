@@ -2991,10 +2991,15 @@ function executeScriptedHandler(
         (c) => !isLand(c.card) && c.controllerId !== controllerId
       );
       if (explicitTarget) {
+        const wasFaceDown = Boolean(explicitTarget.faceDown);
         moveCardToZone(state, explicitTarget.instanceId, 'hand', { events });
-        const msg = `Cyclonic Rift returns ${explicitTarget.card.name} to its owner's hand.`;
+        const targetLabel = wasFaceDown ? 'a face-down permanent' : explicitTarget.card.name;
+        const msg = `Cyclonic Rift returns ${targetLabel} to its owner's hand.`;
         events.push(msg);
-        appendLog(state, 'zone', msg, { actorPlayerId: controllerId, cardName: explicitTarget.card.name });
+        appendLog(state, 'zone', msg, {
+          actorPlayerId: controllerId,
+          cardName: wasFaceDown ? undefined : explicitTarget.card.name,
+        });
       } else {
         const toBounce = state.zones.battlefield.filter((id) => {
           const c = state.cards[id];
@@ -3925,8 +3930,10 @@ function executeAction(
         };
         const target = getTargetPermanentFromRefs(state, stackItem.targets, controllerId, pred);
         if (target) {
+          const wasFaceDown = Boolean(target.faceDown);
           moveCardToZone(state, target.instanceId, 'hand', { events });
-          events.push(`${target.card.name} returned to owner's hand.`);
+          const targetLabel = wasFaceDown ? 'A face-down permanent' : target.card.name;
+          events.push(`${targetLabel} returned to owner's hand.`);
         }
       }
       return undefined;

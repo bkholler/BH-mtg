@@ -155,15 +155,17 @@ export function TableArrowsOverlay({
     (a) => Boolean(a.pinned) || typeof a.expiresAt !== 'number' || a.expiresAt > nowMs
   );
 
-  // Tick periodically while non-pinned arrows exist so fade-out & auto-expiry stay smooth
+  // Tick periodically ONLY while non-pinned arrows have not yet expired so the interval stops cleanly after expiry
+  const hasActiveExpiring = arrows.some(
+    (a) => !a.pinned && typeof a.expiresAt === 'number' && a.expiresAt > nowMs
+  );
   useEffect(() => {
-    const hasExpiring = arrows.some((a) => !a.pinned && typeof a.expiresAt === 'number');
-    if (!hasExpiring) return;
+    if (!hasActiveExpiring) return;
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 350);
     return () => window.clearInterval(timer);
-  }, [arrows]);
+  }, [hasActiveExpiring]);
 
   const recomputeGeometry = useCallback(() => {
     const layerEl = layerRef.current;
@@ -245,15 +247,27 @@ export function TableArrowsOverlay({
     if (typeof ResizeObserver !== 'undefined' && layerRef.current) {
       ro = new ResizeObserver(schedule);
       ro.observe(layerRef.current);
-      if (layerRef.current.parentElement) {
-        ro.observe(layerRef.current.parentElement);
+      const parentEl = layerRef.current.parentElement;
+      if (parentEl) {
+        ro.observe(parentEl);
+        const mainEl = parentEl.querySelector('main');
+        if (mainEl) ro.observe(mainEl);
+        const sidebarEl = parentEl.querySelector('aside');
+        if (sidebarEl) ro.observe(sidebarEl);
       }
+    }
+
+    let mo: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined' && layerRef.current?.parentElement) {
+      mo = new MutationObserver(schedule);
+      mo.observe(layerRef.current.parentElement, { childList: true });
     }
 
     return () => {
       window.removeEventListener('resize', schedule);
       window.removeEventListener('scroll', schedule, true);
       ro?.disconnect();
+      mo?.disconnect();
       if (rafId !== null && typeof window.cancelAnimationFrame === 'function') {
         window.cancelAnimationFrame(rafId);
       }
@@ -269,7 +283,7 @@ export function TableArrowsOverlay({
     <div
       ref={layerRef}
       data-testid="table-arrows-overlay"
-      className="pointer-events-none fixed inset-0 z-[35] overflow-visible"
+      className="pointer-events-none fixed inset-0 z-[25] overflow-visible"
       aria-label="Table pointing arrows"
     >
       <svg
@@ -418,7 +432,7 @@ export function TableArrowsOverlay({
       {hasVisibleArrows && (
         <div
           data-testid="table-arrows-controls"
-          className="pointer-events-auto fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] left-3 z-40 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold shadow-xl backdrop-blur-md"
+          className="pointer-events-auto fixed bottom-[168px] lg:bottom-[max(0.75rem,env(safe-area-inset-bottom))] left-2.5 lg:left-3 z-[26] inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold shadow-xl backdrop-blur-md"
           style={{
             backgroundColor: 'rgba(15, 19, 27, 0.94)',
             borderColor: 'var(--border-strong)',

@@ -537,6 +537,11 @@ export function moveCardToZone(
     }
     if (options.revealTo && options.revealTo.length > 0 && (finalZone === 'hand' || finalZone === 'library')) {
       card.revealedTo = Array.from(new Set(options.revealTo));
+    } else if (fromZone === 'library' && finalZone === 'library') {
+      card.revealedTo = undefined;
+      card.revealedToAll = false;
+      card.visibleToPlayerIds = undefined;
+      removeInternalTag(card, 'static_top_reveal');
     }
   }
 
@@ -653,8 +658,17 @@ export function moveCardToZone(
   }
 }
 
-/** Deterministically shuffle `playerId`'s library using `state.rngSeed` and clear all library known-card reveals. */
+/** Deterministically shuffle `playerId`'s library using `state.rngSeed` and clear all library known-card reveals and library peeks. */
 export function shufflePlayerLibrary(state: GameState, playerId: string): void {
+  // CRITICAL PRIVACY INVARIANT: Any library shuffle closes active library peeks over that player's library
+  // so automated shuffles (tutors, fetchlands, mulligans) never re-expose shuffled card positions!
+  if (state.activePeeks && state.activePeeks.length > 0) {
+    const keptPeeks = state.activePeeks.filter(
+      (pk) => !(pk.targetPlayerId === playerId && pk.zone === 'library')
+    );
+    state.activePeeks = keptPeeks.length > 0 ? keptPeeks : undefined;
+  }
+
   const lib = state.zones.libraries[playerId];
   if (!lib || lib.length === 0) return;
 
