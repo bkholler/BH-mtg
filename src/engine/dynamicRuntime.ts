@@ -1874,6 +1874,607 @@ function phraseToMetric(rawPhrase: string): string | null {
   return null;
 }
 
+const EXT_HANDLED_COST_NAMES = new Set<string>([
+  'helm of awakening',
+  'goblin electromancer',
+  'baral, chief of compliance',
+  'primal amulet',
+  'nightscape familiar',
+  'foundry inspector',
+  'etherium sculptor',
+  "jhoira's familiar",
+  'enthusiastic mechanaut',
+  'emerald medallion',
+  'jet medallion',
+  'pearl medallion',
+  'ruby medallion',
+  'sapphire medallion',
+  "herald's horn",
+  "urza's incubator",
+  'goreclaw, terror of qal sisma',
+  'pearl-ear, imperial advisor',
+  'momo, friendly flier',
+]);
+
+const EXT_HANDLED_STD_COST_FILTERS = new Set<string>([
+  'instant_sorcery',
+  'artifact',
+  'enchantment',
+  'creature',
+  'historic',
+  'W',
+  'U',
+  'B',
+  'R',
+  'G',
+]);
+
+type PreparsedPtRule =
+  | { kind: 'blackblade_lands' }
+  | { kind: 'artifact_power_bonus' }
+  | { kind: 'faeburrow_pt' }
+  | { kind: 'life_30_buff' }
+  | { kind: 'creature_count_power' }
+  | { kind: 'hand_size_pt' }
+  | { kind: 'tribal_pt'; tribe: string; scope: string; power: number; toughness: number }
+  | { kind: 'anthem_pt'; scope: string; power: number; toughness: number; skipIfLayerDebuff: boolean }
+  | { kind: 'anthem_param'; scope: string; power: number; toughness: number }
+  | { kind: 'debuff'; scope: string; power: number; toughness: number }
+  | { kind: 'scale_pt'; scope: string; metric: string; multP: number; multT: number }
+  | {
+      kind: 'oracle_scale';
+      subjKind: 'attached' | 'self' | 'own_creatures' | 'other_own_creatures' | 'own_legendary';
+      metric: string;
+      multP: number;
+      multT: number;
+    }
+  | { kind: 'oracle_special_anthem'; scope: string; power: number; toughness: number };
+
+type PreparsedKwRule =
+  | { kind: 'equipped_unblockable' }
+  | { kind: 'teysa_tokens' }
+  | { kind: 'life_30_buff' }
+  | { kind: 'scoped_kw'; scope: string; allowNonCreature: boolean; requireCreatureCheck: boolean; keywords: string[] }
+  | { kind: 'tribal_kw'; tribe: string; scope: string; allowNonCreature: boolean; requireCreatureCheck: boolean; keywords: string[] }
+  | { kind: 'oracle_noncrea'; scope: string; requiresLand: boolean; keywords: string[] }
+  | { kind: 'oracle_counter_kw'; keywords: string[] }
+  | { kind: 'oracle_scoped_kw'; scope: string; keywords: string[] }
+  | { kind: 'oracle_tribal_kw'; tribe: string; scope: 'own' | 'other_own'; requiresCreature: boolean; keywords: string[] };
+
+type PreparsedCostRule =
+  | { kind: 'v4_helm' }
+  | { kind: 'v4_cost'; filter: string; reqLevel: number; amountSpec: string }
+  | { kind: 'oracle_global'; amount: number; isHelm: boolean }
+  | {
+      kind: 'oracle_scaled';
+      filterKey: string;
+      step: number;
+      scaleKind: 'plus_counter' | 'experience' | 'own_creatures_with_counters' | 'metric';
+      metric?: string;
+    }
+  | { kind: 'oracle_power'; filterKey: string }
+  | {
+      kind: 'oracle_std';
+      filterKey: string;
+      expectedZone: 'exile' | 'graveyard' | 'library' | null;
+      amount: number;
+      skipIfExtOnBf: boolean;
+    };
+
+interface DynamicStaticSourceMeta {
+  ptRules: readonly PreparsedPtRule[];
+  kwRules: readonly PreparsedKwRule[];
+  costRules: readonly PreparsedCostRule[];
+  isExtHandledCostName: boolean;
+  isEminenceCard: boolean;
+}
+
+interface CachedDynamicStaticFaces {
+  name: string;
+  typeLine: string;
+  oracleText: string | undefined;
+  cardFaces: CardData['cardFaces'];
+  defaultFace: DynamicStaticSourceMeta | null;
+  extraFaces?: Map<number, DynamicStaticSourceMeta>;
+}
+
+const EMPTY_PT_RULES: readonly PreparsedPtRule[] = [];
+const EMPTY_KW_RULES: readonly PreparsedKwRule[] = [];
+const EMPTY_COST_RULES: readonly PreparsedCostRule[] = [];
+const dynamicStaticMetaCache = new WeakMap<CardData, CachedDynamicStaticFaces>();
+
+function isNonCreatureAllowedStaticScope(scope: string): boolean {
+  const sc = scope.toLowerCase();
+  return (
+    sc === 'own_artifacts' ||
+    sc === 'other_own_artifacts' ||
+    sc === 'all_artifacts' ||
+    sc === 'own_enchantments' ||
+    sc === 'own_permanents' ||
+    sc === 'other_own_permanents' ||
+    sc === 'all_permanents' ||
+    sc === 'equipped' ||
+    sc === 'enchanted' ||
+    sc === 'equipped_or_enchanted' ||
+    sc === 'own' ||
+    sc === 'other_own'
+  );
+}
+
+function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMeta {
+  const card = src.card;
+  const compiled = compileCard(card);
+  const srcOracle = getEffectiveFaceData(src).oracleText;
+  const srcNameLower = card.name.trim().toLowerCase();
+  const srcNameShort = card.name.toLowerCase().split(',')[0];
+  const srcNameLowerExact = card.name.toLowerCase();
+
+  let ptRules: PreparsedPtRule[] | null = null;
+  let kwRules: PreparsedKwRule[] | null = null;
+  let costRules: PreparsedCostRule[] | null = null;
+
+  let handledByStructuredStatic = false;
+  let hasStandardStaticAnthem = false;
+  let matchedStructuredCost = false;
+
+  for (let ei = 0; ei < compiled.effects.length; ei++) {
+    const eff = compiled.effects[ei];
+    if (eff.timing !== 'static') continue;
+    for (let ai = 0; ai < eff.actions.length; ai++) {
+      const act = eff.actions[ai];
+      if (act.type === 'static_anthem') {
+        hasStandardStaticAnthem = true;
+        continue;
+      }
+      if (act.type !== 'scripted_handler') continue;
+      const sid = act.scriptId;
+
+      // --- P/T rules ---
+      if (sid === 'static_engine:blackblade_lands') {
+        (ptRules ??= []).push({ kind: 'blackblade_lands' });
+        handledByStructuredStatic = true;
+      } else if (sid === 'static_engine:artifact_power_bonus') {
+        (ptRules ??= []).push({ kind: 'artifact_power_bonus' });
+        handledByStructuredStatic = true;
+      } else if (sid === 'static_engine:faeburrow_pt') {
+        (ptRules ??= []).push({ kind: 'faeburrow_pt' });
+        handledByStructuredStatic = true;
+      } else if (sid === 'static_engine:life_30_buff') {
+        (ptRules ??= []).push({ kind: 'life_30_buff' });
+        (kwRules ??= []).push({ kind: 'life_30_buff' });
+        handledByStructuredStatic = true;
+      } else if (sid === 'static_engine:creature_count_power') {
+        (ptRules ??= []).push({ kind: 'creature_count_power' });
+        handledByStructuredStatic = true;
+      } else if (sid === 'static_engine:hand_size_pt') {
+        (ptRules ??= []).push({ kind: 'hand_size_pt' });
+        handledByStructuredStatic = true;
+      } else if (sid === 'static_engine:equipped_unblockable') {
+        (kwRules ??= []).push({ kind: 'equipped_unblockable' });
+      } else if (sid === 'static_engine:teysa_tokens') {
+        (kwRules ??= []).push({ kind: 'teysa_tokens' });
+      } else if (sid.startsWith('v4:static:tribal_pt:')) {
+        const parts = sid.split(':');
+        const tribe = parts[3] ?? '';
+        const scope = parts[4] ?? 'own';
+        const pt = parseSignedPT(parts[5] ?? '+0/+0');
+        (ptRules ??= []).push({ kind: 'tribal_pt', tribe, scope, power: pt.power, toughness: pt.toughness });
+        const kwStr = parts[6];
+        if (kwStr) {
+          const kws = parseKeywordList(kwStr);
+          if (kws.length > 0) {
+            (kwRules ??= []).push({
+              kind: 'tribal_kw',
+              tribe,
+              scope,
+              allowNonCreature: isNonCreatureAllowedStaticScope(scope),
+              requireCreatureCheck: true,
+              keywords: kws,
+            });
+          }
+        }
+        handledByStructuredStatic = true;
+      } else if (sid.startsWith('static_tribal_anthem:')) {
+        const parts = sid.split(':');
+        const tribe = parts[1] ?? '';
+        const scope = parts[2] ?? 'own';
+        const pt = parseSignedPT(parts[3] ?? '+0/+0');
+        (ptRules ??= []).push({ kind: 'tribal_pt', tribe, scope, power: pt.power, toughness: pt.toughness });
+        const kwStr = parts[4];
+        if (kwStr) {
+          const kws = parseKeywordList(kwStr);
+          if (kws.length > 0) {
+            (kwRules ??= []).push({
+              kind: 'tribal_kw',
+              tribe,
+              scope,
+              allowNonCreature: true,
+              requireCreatureCheck: false,
+              keywords: kws,
+            });
+          }
+        }
+        handledByStructuredStatic = true;
+      } else if (sid.startsWith('v4:static:anthem_pt:')) {
+        const parts = sid.split(':');
+        const scope = parts[3] ?? 'own_creatures';
+        const pt = parseSignedPT(parts[4] ?? '+0/+0');
+        const skipIfLayerDebuff =
+          (scope === 'opp_creatures' || scope === 'opponent_creatures' || scope === 'all_creatures') &&
+          !srcNameLowerExact.includes('v4') &&
+          /(all creatures|creatures your opponents control)\s+get\s+([+-]\d+)\/([+-]\d+)/i.test(
+            card.oracleText ?? ''
+          );
+        (ptRules ??= []).push({
+          kind: 'anthem_pt',
+          scope,
+          power: pt.power,
+          toughness: pt.toughness,
+          skipIfLayerDebuff,
+        });
+        const kwStr = parts[5];
+        if (kwStr) {
+          const kws = parseKeywordList(kwStr);
+          if (kws.length > 0) {
+            (kwRules ??= []).push({
+              kind: 'scoped_kw',
+              scope,
+              allowNonCreature: isNonCreatureAllowedStaticScope(scope),
+              requireCreatureCheck: true,
+              keywords: kws,
+            });
+          }
+        }
+        handledByStructuredStatic = true;
+      } else if (sid.startsWith('v4:static:anthem_kw:')) {
+        const [, , , scope = 'own_creatures', kwStr = ''] = sid.split(':');
+        const kws = parseKeywordList(kwStr);
+        if (kws.length > 0) {
+          (kwRules ??= []).push({
+            kind: 'scoped_kw',
+            scope,
+            allowNonCreature: isNonCreatureAllowedStaticScope(scope),
+            requireCreatureCheck: true,
+            keywords: kws,
+          });
+        }
+      } else if (sid.startsWith('static_anthem_param:')) {
+        const parts = sid.split(':');
+        const scope = parts[1] ?? 'own_creatures';
+        const pt = parseSignedPT(parts[2] ?? '+0/+0');
+        (ptRules ??= []).push({ kind: 'anthem_param', scope, power: pt.power, toughness: pt.toughness });
+        const kwStr = parts[3];
+        if (kwStr) {
+          const kws = parseKeywordList(kwStr);
+          if (kws.length > 0) {
+            (kwRules ??= []).push({
+              kind: 'scoped_kw',
+              scope,
+              allowNonCreature: true,
+              requireCreatureCheck: false,
+              keywords: kws,
+            });
+          }
+        }
+        handledByStructuredStatic = true;
+      } else if (sid.startsWith('static_debuff:')) {
+        const [, scope = 'opponent_creatures', ptStr = '-1/-1'] = sid.split(':');
+        const pt = parseSignedPT(ptStr);
+        (ptRules ??= []).push({ kind: 'debuff', scope, power: pt.power, toughness: pt.toughness });
+        handledByStructuredStatic = true;
+      } else if (sid.startsWith('v4:static:scale_pt:')) {
+        const [, , , scope = 'self', metric = 'own_artifacts', multPt = '+1/+1'] = sid.split(':');
+        const mult = parseSignedPT(multPt);
+        (ptRules ??= []).push({
+          kind: 'scale_pt',
+          scope,
+          metric,
+          multP: mult.power,
+          multT: mult.toughness,
+        });
+        handledByStructuredStatic = true;
+      } else if (sid.startsWith('v4:static:cost_reduce:')) {
+        const [, , , filter = 'any', amountSpec = '1'] = sid.split(':');
+        matchedStructuredCost = true;
+        if (filter === 'self') continue;
+        const effDescLower = (eff.description ?? '').toLowerCase();
+        if (
+          /\b(?:this spell costs|affinity for)\b/.test(effDescLower) &&
+          !/\bspells you cast\b/.test(effDescLower)
+        ) {
+          continue;
+        }
+        if (srcNameLower === 'helm of awakening') {
+          (costRules ??= []).push({ kind: 'v4_helm' });
+          continue;
+        }
+        const lvlGate = filter.match(/^(.*)_if_level([23])$/);
+        const reqLevel = lvlGate ? parseInt(lvlGate[2], 10) : 0;
+        const effectiveFilter = lvlGate ? lvlGate[1] || 'any' : filter;
+        (costRules ??= []).push({
+          kind: 'v4_cost',
+          filter: effectiveFilter,
+          reqLevel,
+          amountSpec,
+        });
+      }
+    }
+  }
+
+  // Oracle text fallbacks for P/T (only when !handledByStructuredStatic && !hasStandardStaticAnthem)
+  if (!handledByStructuredStatic && !hasStandardStaticAnthem && srcOracle) {
+    const oracleLower = srcOracle.toLowerCase();
+    if (oracleLower.includes('get')) {
+      if (oracleLower.includes('for each')) {
+        const scaleRegex =
+          /(equipped creature|enchanted creature|this creature|creatures you control|other creatures you control|legendary creatures you control|[A-Z][a-z]+(?:,\s+[^,\n]+)?)\s+gets?\s+([+-]\d+)\/([+-]\d+)\s+for\s+each\s+([^.\n]+)/gi;
+        let sm: RegExpExecArray | null;
+        while ((sm = scaleRegex.exec(srcOracle)) !== null) {
+          const subj = sm[1].trim().toLowerCase();
+          const metric = phraseToMetric(sm[4]);
+          if (!metric) continue;
+          let subjKind: 'attached' | 'self' | 'own_creatures' | 'other_own_creatures' | 'own_legendary' | null =
+            null;
+          if (subj === 'equipped creature' || subj === 'enchanted creature') {
+            subjKind = 'attached';
+          } else if (subj === 'this creature' || subj === srcNameLowerExact || subj === srcNameShort) {
+            subjKind = 'self';
+          } else if (subj === 'creatures you control') {
+            subjKind = 'own_creatures';
+          } else if (subj === 'other creatures you control') {
+            subjKind = 'other_own_creatures';
+          } else if (subj === 'legendary creatures you control') {
+            subjKind = 'own_legendary';
+          }
+          if (subjKind) {
+            (ptRules ??= []).push({
+              kind: 'oracle_scale',
+              subjKind,
+              metric,
+              multP: parseInt(sm[2], 10),
+              multT: parseInt(sm[3], 10),
+            });
+          }
+        }
+      }
+
+      const specialAnthemRegex =
+        /(creature tokens you control|tokens you control|attacking creatures you control|legendary creatures you control|artifact creatures you control|commander creatures you own)\s+get\s+([+-]\d+)\/([+-]\d+)/gi;
+      let sam: RegExpExecArray | null;
+      while ((sam = specialAnthemRegex.exec(srcOracle)) !== null) {
+        const scopeRaw = sam[1].toLowerCase();
+        const scope = scopeRaw.includes('token')
+          ? 'own_tokens'
+          : scopeRaw.includes('attacking')
+            ? 'own_attacking'
+            : scopeRaw.includes('legendary')
+              ? 'own_legendary'
+              : scopeRaw.includes('artifact')
+                ? 'own_artifact_creatures'
+                : 'own_commanders';
+        (ptRules ??= []).push({
+          kind: 'oracle_special_anthem',
+          scope,
+          power: parseInt(sam[2], 10),
+          toughness: parseInt(sam[3], 10),
+        });
+      }
+    }
+  }
+
+  // Oracle text fallbacks for Keywords (runs regardless of compiled static handlers, matching original!)
+  if (srcOracle) {
+    const oracleLower = srcOracle.toLowerCase();
+    if (oracleLower.includes('have ')) {
+      const nonCreaKwMatch = srcOracle.match(
+        /(?:^|\n)(other\s+)?(artifacts|enchantments|permanents|lands)\s+you\s+control\s+have\s+([a-z\s,]+?)(?:\.|$)/im
+      );
+      if (nonCreaKwMatch) {
+        const isOther = Boolean(nonCreaKwMatch[1]);
+        const kind = nonCreaKwMatch[2].toLowerCase();
+        const scope =
+          kind === 'artifacts'
+            ? isOther
+              ? 'other_own_artifacts'
+              : 'own_artifacts'
+            : kind === 'enchantments'
+              ? 'own_enchantments'
+              : kind === 'lands'
+                ? 'own_permanents'
+                : isOther
+                  ? 'other_own_permanents'
+                  : 'own_permanents';
+        const kws = extractKnownKeywords(nonCreaKwMatch[3]);
+        if (kws.length > 0) {
+          (kwRules ??= []).push({
+            kind: 'oracle_noncrea',
+            scope,
+            requiresLand: kind === 'lands',
+            keywords: kws,
+          });
+        }
+      }
+
+      const counterKwMatch = srcOracle.match(
+        /creatures\s+you\s+control\s+with\s+(?:a\s+)?\+1\/\+1\s+counters?\s+on\s+them\s+have\s+([a-z\s,]+?)(?:\.|$)/i
+      );
+      if (counterKwMatch) {
+        const kws = extractKnownKeywords(counterKwMatch[1]);
+        if (kws.length > 0) {
+          (kwRules ??= []).push({ kind: 'oracle_counter_kw', keywords: kws });
+        }
+      }
+
+      const scopedKwMatch = srcOracle.match(
+        /(creature\s+tokens\s+you\s+control|tokens\s+you\s+control|attacking\s+creatures\s+you\s+control|legendary\s+creatures\s+you\s+control|commander\s+creatures\s+you\s+own|artifact\s+creatures\s+you\s+control|modified\s+creatures\s+you\s+control)\s+have\s+([a-z\s,]+?)(?:\.|$)/i
+      );
+      if (scopedKwMatch) {
+        const sRaw = scopedKwMatch[1].toLowerCase();
+        const scope = sRaw.includes('token')
+          ? 'own_tokens'
+          : sRaw.includes('attacking')
+            ? 'own_attacking'
+            : sRaw.includes('legendary')
+              ? 'own_legendary'
+              : sRaw.includes('commander')
+                ? 'own_commanders'
+                : sRaw.includes('artifact')
+                  ? 'own_artifact_creatures'
+                  : 'own_modified';
+        const kws = extractKnownKeywords(scopedKwMatch[2]);
+        if (kws.length > 0) {
+          (kwRules ??= []).push({ kind: 'oracle_scoped_kw', scope, keywords: kws });
+        }
+      }
+
+      const tribalKwMatch = srcOracle.match(
+        /(?:^|\n)(Other\s+)?([A-Z][a-z]+)(\s+creatures)?\s+you\s+control\s+have\s+([a-z\s,]+?)(?:\.|$)/m
+      );
+      if (
+        tribalKwMatch &&
+        tribalKwMatch[2].toLowerCase() !== 'creatures' &&
+        tribalKwMatch[2].toLowerCase() !== 'permanents' &&
+        tribalKwMatch[2].toLowerCase() !== 'artifacts' &&
+        tribalKwMatch[2].toLowerCase() !== 'enchantments'
+      ) {
+        const kws = extractKnownKeywords(tribalKwMatch[4]);
+        if (kws.length > 0) {
+          (kwRules ??= []).push({
+            kind: 'oracle_tribal_kw',
+            tribe: tribalKwMatch[2],
+            scope: tribalKwMatch[1] ? 'other_own' : 'own',
+            requiresCreature: Boolean(tribalKwMatch[3]),
+            keywords: kws,
+          });
+        }
+      }
+    }
+  }
+
+  // Oracle text fallbacks for Cost Reduction (only when !matchedStructuredCost && srcOracle)
+  if (!matchedStructuredCost && srcOracle && srcOracle.toLowerCase().includes('less to cast')) {
+    const globalMatch = srcOracle.match(/^(?:all\s+)?spells\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast/im);
+    if (globalMatch) {
+      (costRules ??= []).push({
+        kind: 'oracle_global',
+        amount: parseInt(globalMatch[1], 10) || 1,
+        isHelm: srcNameLowerExact === 'helm of awakening',
+      });
+    } else {
+      const scaledReducer = srcOracle.match(
+        /(?:^|\n)(?:eminence\s*—\s*)?(?:if\s+[^,]+,\s*)?(other\s+)?([a-z\s]+?)\s*spells\s+you\s+cast\s+cost\s+\{(\d+|x)\}\s+less\s+to\s+cast\s+for\s+each\s+([^.\n]+)/i
+      );
+      if (scaledReducer) {
+        const filterRaw = scaledReducer[2].trim().toLowerCase();
+        const step = scaledReducer[3].toLowerCase() === 'x' ? 1 : parseInt(scaledReducer[3], 10) || 1;
+        const scaleDesc = scaledReducer[4].trim().toLowerCase();
+        const filterKey = mapOracleSpellFilterToKey(filterRaw);
+        if (filterKey) {
+          if (/\+1\/\+1\s+counter\s+on\s+/i.test(scaleDesc)) {
+            (costRules ??= []).push({ kind: 'oracle_scaled', filterKey, step, scaleKind: 'plus_counter' });
+          } else if (/experience\s+counter/i.test(scaleDesc)) {
+            (costRules ??= []).push({ kind: 'oracle_scaled', filterKey, step, scaleKind: 'experience' });
+          } else if (/creature\s+you\s+control\s+with\s+a\s+\+1\/\+1\s+counter/i.test(scaleDesc)) {
+            (costRules ??= []).push({
+              kind: 'oracle_scaled',
+              filterKey,
+              step,
+              scaleKind: 'own_creatures_with_counters',
+            });
+          } else {
+            const metric = phraseToMetric(scaleDesc);
+            if (metric) {
+              (costRules ??= []).push({ kind: 'oracle_scaled', filterKey, step, scaleKind: 'metric', metric });
+            }
+          }
+        }
+      } else {
+        const powerReducer = srcOracle.match(
+          /([a-z\s]+?)\s*spells\s+you\s+cast\s+cost\s+\{x\}\s+less\s+to\s+cast,\s*where\s+x\s+is\s+[^.\n]*power/i
+        );
+        if (powerReducer) {
+          const filterKey = mapOracleSpellFilterToKey(powerReducer[1].trim().toLowerCase());
+          if (filterKey) {
+            (costRules ??= []).push({ kind: 'oracle_power', filterKey });
+          }
+        } else {
+          const stdRegex =
+            /(?:^|\n)(?:(?:eminence\s*—\s*)?(?:as\s+long\s+as\s+[^,]+,\s*)?(?:other\s+)?)?([a-z\s]*?)spells\s+you\s+cast(?:\s+from\s+(exile|your\s+graveyard|the\s+top\s+of\s+your\s+library))?\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast/gim;
+          let rm: RegExpExecArray | null;
+          while ((rm = stdRegex.exec(srcOracle)) !== null) {
+            const filterRaw = rm[1].trim().toLowerCase();
+            const fromZone = rm[2]?.trim().toLowerCase();
+            const amount = parseInt(rm[3], 10) || 1;
+            const expectedZone = fromZone
+              ? fromZone === 'exile'
+                ? 'exile'
+                : fromZone.includes('graveyard')
+                  ? 'graveyard'
+                  : 'library'
+              : null;
+            const filterKey = filterRaw ? mapOracleSpellFilterToKey(filterRaw) : 'any';
+            if (!filterKey) continue;
+            (costRules ??= []).push({
+              kind: 'oracle_std',
+              filterKey,
+              expectedZone,
+              amount,
+              skipIfExtOnBf: !expectedZone && EXT_HANDLED_STD_COST_FILTERS.has(filterKey),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    ptRules: ptRules ?? EMPTY_PT_RULES,
+    kwRules: kwRules ?? EMPTY_KW_RULES,
+    costRules: costRules ?? EMPTY_COST_RULES,
+    isExtHandledCostName: EXT_HANDLED_COST_NAMES.has(srcNameLower),
+    isEminenceCard: Boolean(card.oracleText && /\beminence\b/i.test(card.oracleText)),
+  };
+}
+
+function getDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMeta {
+  const card = src.card;
+  const faceIdx = src.activeFaceIndex;
+  let cached = dynamicStaticMetaCache.get(card);
+  if (
+    !cached ||
+    cached.name !== card.name ||
+    cached.typeLine !== card.typeLine ||
+    cached.oracleText !== card.oracleText ||
+    cached.cardFaces !== card.cardFaces
+  ) {
+    cached = {
+      name: card.name,
+      typeLine: card.typeLine,
+      oracleText: card.oracleText,
+      cardFaces: card.cardFaces,
+      defaultFace: null,
+    };
+    dynamicStaticMetaCache.set(card, cached);
+  }
+  if (faceIdx === undefined) {
+    if (!cached.defaultFace) {
+      cached.defaultFace = buildDynamicStaticSourceMeta(src);
+    }
+    return cached.defaultFace;
+  }
+  let extra = cached.extraFaces;
+  if (!extra) {
+    extra = new Map<number, DynamicStaticSourceMeta>();
+    cached.extraFaces = extra;
+  }
+  let faceMeta = extra.get(faceIdx);
+  if (!faceMeta) {
+    faceMeta = buildDynamicStaticSourceMeta(src);
+    extra.set(faceIdx, faceMeta);
+  }
+  return faceMeta;
+}
+
 /**
  * Evaluate dynamic static P/T bonuses for `instanceId`:
  * - Tribal lords (`static_tribal_anthem:*`, `v4:static:tribal_pt:*`, Oracle text)
@@ -1954,53 +2555,42 @@ export function evaluateDynamicStaticPTBonus(
     const copyPowRaw = getInternalTagValue(target, 'sakashima_copy_pow');
     const copyTghRaw = getInternalTagValue(target, 'sakashima_copy_tgh');
     if (copyPowRaw !== null && copyTghRaw !== null) {
-      const tFace = getEffectiveFaceData(target);
       const copiedPow = parseInt(copyPowRaw, 10);
       const copiedTgh = parseInt(copyTghRaw, 10);
-      if (!Number.isNaN(copiedPow)) power += copiedPow - parseStatNumber(tFace.power);
-      if (!Number.isNaN(copiedTgh)) toughness += copiedTgh - parseStatNumber(tFace.toughness);
+      if (!Number.isNaN(copiedPow)) power += copiedPow - parseStatNumber(targetFace.power);
+      if (!Number.isNaN(copiedTgh)) toughness += copiedTgh - parseStatNumber(targetFace.toughness);
     }
   }
 
-  // 2. Battlefield sources (scripted static IDs + Oracle scaling & tribal fallbacks)
-  for (const bfId of state.zones.battlefield) {
-    const src = state.cards[bfId];
+  // 2. Battlefield sources (WeakMap pre-parsed static P/T rules — O(1) skip for ~95% of cards!)
+  const bf = state.zones.battlefield;
+  const cards = state.cards;
+  for (let bi = 0; bi < bf.length; bi++) {
+    const src = cards[bf[bi]];
     if (!src || isPhasedOutFast(src) || src.faceDown) continue;
+    const ptRules = getDynamicStaticSourceMeta(src).ptRules;
+    if (ptRules.length === 0) continue;
 
-    const compiled = compileCard(src.card);
-    let handledByStructuredStatic = false;
-    const hasStandardStaticAnthem = compiled.effects.some(
-      (e) => e.timing === 'static' && e.actions.some((a) => a.type === 'static_anthem')
-    );
-
-    for (const eff of compiled.effects) {
-      if (eff.timing !== 'static') continue;
-      for (const act of eff.actions) {
-        if (act.type !== 'scripted_handler') continue;
-        const sid = act.scriptId;
-
-        // Named `static_engine:` P/T modifiers from staplesExtra / staplesTop500
-        if (sid === 'static_engine:blackblade_lands') {
+    for (let ri = 0; ri < ptRules.length; ri++) {
+      const rule = ptRules[ri];
+      switch (rule.kind) {
+        case 'blackblade_lands':
           if (src.attachedTo === target.instanceId) {
             const lands = evaluateDynamicMetric(state, src.controllerId, 'own_lands', undefined, true);
             power += lands;
             toughness += lands;
           }
-          handledByStructuredStatic = true;
-          continue;
-        }
-        if (sid === 'static_engine:artifact_power_bonus') {
+          break;
+        case 'artifact_power_bonus':
           if (src.instanceId === target.instanceId) {
             power += evaluateDynamicMetric(state, src.controllerId, 'own_artifacts', undefined, true);
           }
-          handledByStructuredStatic = true;
-          continue;
-        }
-        if (sid === 'static_engine:faeburrow_pt') {
+          break;
+        case 'faeburrow_pt':
           if (src.instanceId === target.instanceId) {
             const colors = new Set<ManaColor>();
-            for (const pid of state.zones.battlefield) {
-              const p = state.cards[pid];
+            for (let pi = 0; pi < bf.length; pi++) {
+              const p = cards[bf[pi]];
               if (!p || isPhasedOutFast(p) || p.controllerId !== src.controllerId) continue;
               for (const col of p.card.colors) {
                 if (col !== 'C') colors.add(col);
@@ -2009,10 +2599,8 @@ export function evaluateDynamicStaticPTBonus(
             power += colors.size;
             toughness += colors.size;
           }
-          handledByStructuredStatic = true;
-          continue;
-        }
-        if (sid === 'static_engine:life_30_buff') {
+          break;
+        case 'life_30_buff':
           if (src.instanceId === target.instanceId) {
             const ctrl = state.players.find((p) => p.id === src.controllerId);
             if (ctrl && ctrl.life >= 30) {
@@ -2020,120 +2608,58 @@ export function evaluateDynamicStaticPTBonus(
               toughness += 5;
             }
           }
-          handledByStructuredStatic = true;
-          continue;
-        }
-        if (sid === 'static_engine:creature_count_power') {
+          break;
+        case 'creature_count_power':
           if (src.instanceId === target.instanceId && !selfStarCdaHandled && !options?.skipLayerHandledCdas) {
             power += evaluateDynamicMetric(state, src.controllerId, 'own_creatures', undefined, true);
           }
-          handledByStructuredStatic = true;
-          continue;
-        }
-        if (sid === 'static_engine:hand_size_pt') {
+          break;
+        case 'hand_size_pt':
           if (src.instanceId === target.instanceId && !selfStarCdaHandled && !options?.skipLayerHandledCdas) {
             const handSize = (state.zones.hands[src.controllerId] ?? []).length;
             power += handSize;
             toughness += handSize;
           }
-          handledByStructuredStatic = true;
-          continue;
-        }
-
-        // `v4:static:tribal_pt:<tribe>:<scope>:<+P/+T>[:kws]`
-        if (sid.startsWith('v4:static:tribal_pt:')) {
-          const [, , , tribe = '', scope = 'own', ptStr = '+0/+0'] = sid.split(':');
+          break;
+        case 'tribal_pt':
           if (
-            matchesStaticScope(state, src, target, scope) &&
-            hasSubtype(target.card, tribe, state, target.controllerId)
+            matchesStaticScope(state, src, target, rule.scope) &&
+            hasSubtype(target.card, rule.tribe, state, target.controllerId)
           ) {
-            const pt = parseSignedPT(ptStr);
-            power += pt.power;
-            toughness += pt.toughness;
+            power += rule.power;
+            toughness += rule.toughness;
           }
-          handledByStructuredStatic = true;
-          continue;
-        }
-
-        // `static_tribal_anthem:<tribe>:<scope>:<+P/+T>[:kws]` (from compilerPatterns.ts)
-        if (sid.startsWith('static_tribal_anthem:')) {
-          const [, tribe = '', scope = 'own', ptStr = '+0/+0'] = sid.split(':');
+          break;
+        case 'anthem_pt':
+          if (options?.skipLayerHandledGlobalDebuffs && rule.skipIfLayerDebuff) break;
+          if (matchesStaticScope(state, src, target, rule.scope)) {
+            power += rule.power;
+            toughness += rule.toughness;
+          }
+          break;
+        case 'anthem_param':
+          if (matchesStaticScope(state, src, target, rule.scope)) {
+            power += rule.power;
+            toughness += rule.toughness;
+          }
+          break;
+        case 'debuff':
+          if (options?.skipLayerHandledGlobalDebuffs) break;
+          if (matchesStaticScope(state, src, target, rule.scope)) {
+            power += rule.power;
+            toughness += rule.toughness;
+          }
+          break;
+        case 'scale_pt':
           if (
-            matchesStaticScope(state, src, target, scope) &&
-            hasSubtype(target.card, tribe, state, target.controllerId)
-          ) {
-            const pt = parseSignedPT(ptStr);
-            power += pt.power;
-            toughness += pt.toughness;
-          }
-          handledByStructuredStatic = true;
-          continue;
-        }
-
-        // `v4:static:anthem_pt:<scope>:<+P/+T>[:kws]`
-        if (sid.startsWith('v4:static:anthem_pt:')) {
-          const [, , , scope = 'own_creatures', ptStr = '+0/+0'] = sid.split(':');
-          if (
-            options?.skipLayerHandledGlobalDebuffs &&
-            (scope === 'opp_creatures' || scope === 'opponent_creatures' || scope === 'all_creatures') &&
-            !src.card.name.toLowerCase().includes('v4')
-          ) {
-            // Only skip if layers.ts already parsed the identical global debuff via regex
-            if (/(all creatures|creatures your opponents control)\s+get\s+([+-]\d+)\/([+-]\d+)/i.test(src.card.oracleText ?? '')) {
-              handledByStructuredStatic = true;
-              continue;
-            }
-          }
-          if (matchesStaticScope(state, src, target, scope)) {
-            const pt = parseSignedPT(ptStr);
-            power += pt.power;
-            toughness += pt.toughness;
-          }
-          handledByStructuredStatic = true;
-          continue;
-        }
-
-        // `static_anthem_param:<scope>:<+P/+T>:<kws>` (from compilerPatterns.ts)
-        if (sid.startsWith('static_anthem_param:')) {
-          const [, scope = 'own_creatures', ptStr = '+0/+0'] = sid.split(':');
-          if (matchesStaticScope(state, src, target, scope)) {
-            const pt = parseSignedPT(ptStr);
-            power += pt.power;
-            toughness += pt.toughness;
-          }
-          handledByStructuredStatic = true;
-          continue;
-        }
-
-        // `static_debuff:opponent_creatures:<+P/+T>` (from compilerPatterns.ts)
-        if (sid.startsWith('static_debuff:')) {
-          const [, scope = 'opponent_creatures', ptStr = '-1/-1'] = sid.split(':');
-          if (options?.skipLayerHandledGlobalDebuffs) {
-            handledByStructuredStatic = true;
-            continue;
-          }
-          if (matchesStaticScope(state, src, target, scope)) {
-            const pt = parseSignedPT(ptStr);
-            power += pt.power;
-            toughness += pt.toughness;
-          }
-          handledByStructuredStatic = true;
-          continue;
-        }
-
-        // `v4:static:scale_pt:<targetScope>:<metric>[:+P/+T]`
-        if (sid.startsWith('v4:static:scale_pt:')) {
-          const [, , , scope = 'self', metric = 'own_artifacts', multPt = '+1/+1'] = sid.split(':');
-          if (
-            scope === 'self' &&
+            rule.scope === 'self' &&
             src.instanceId === target.instanceId &&
             (hasStarPower || hasStarTough) &&
             selfStarCdaHandled
           ) {
-            handledByStructuredStatic = true;
-            continue;
+            break;
           }
-          if (matchesStaticScope(state, src, target, scope)) {
+          if (matchesStaticScope(state, src, target, rule.scope)) {
             const metricCtx = {
               id: '',
               kind: 'triggered_ability' as const,
@@ -2144,78 +2670,42 @@ export function evaluateDynamicStaticPTBonus(
               automationTier: 'scripted' as const,
               createdAtTurn: state.turnNumber,
             };
-            const count = evaluateDynamicMetric(state, src.controllerId, metric, metricCtx, true);
-            const mult = parseSignedPT(multPt);
-            power += count * mult.power;
-            toughness += count * mult.toughness;
+            const count = evaluateDynamicMetric(state, src.controllerId, rule.metric, metricCtx, true);
+            power += count * rule.multP;
+            toughness += count * rule.multT;
           }
-          handledByStructuredStatic = true;
-          continue;
+          break;
+        case 'oracle_scale': {
+          let applies = false;
+          if (rule.subjKind === 'attached') applies = src.attachedTo === target.instanceId;
+          else if (rule.subjKind === 'self') applies = src.instanceId === target.instanceId;
+          else if (rule.subjKind === 'own_creatures') applies = src.controllerId === target.controllerId;
+          else if (rule.subjKind === 'other_own_creatures') {
+            applies = src.controllerId === target.controllerId && src.instanceId !== target.instanceId;
+          } else if (rule.subjKind === 'own_legendary') {
+            applies = src.controllerId === target.controllerId && isLegendary(target.card);
+          }
+          if (applies) {
+            const count = evaluateDynamicMetric(state, src.controllerId, rule.metric, undefined, true);
+            power += count * rule.multP;
+            toughness += count * rule.multT;
+          }
+          break;
         }
-      }
-    }
-
-    if (handledByStructuredStatic || hasStandardStaticAnthem) continue;
-
-    // 3. Generic Oracle text fallback for scaling P/T & specialized anthems not yet tagged
-    const srcOracle = getEffectiveFaceData(src).oracleText;
-    if (!srcOracle) continue;
-
-    // Scaling P/T: "Equipped/Enchanted/This creature/Creatures you control get(s) +1/+1 for each ..."
-    const scaleRegex =
-      /(equipped creature|enchanted creature|this creature|creatures you control|other creatures you control|legendary creatures you control|[A-Z][a-z]+(?:,\s+[^,\n]+)?)\s+gets?\s+([+-]\d+)\/([+-]\d+)\s+for\s+each\s+([^.\n]+)/gi;
-    let sm: RegExpExecArray | null;
-    while ((sm = scaleRegex.exec(srcOracle)) !== null) {
-      const subj = sm[1].trim().toLowerCase();
-      const multP = parseInt(sm[2], 10);
-      const multT = parseInt(sm[3], 10);
-      const metric = phraseToMetric(sm[4]);
-      if (!metric) continue;
-
-      let applies = false;
-      if (subj === 'equipped creature' || subj === 'enchanted creature') {
-        applies = src.attachedTo === target.instanceId;
-      } else if (subj === 'this creature' || subj === src.card.name.toLowerCase() || subj === src.card.name.toLowerCase().split(',')[0]) {
-        applies = src.instanceId === target.instanceId;
-      } else if (subj === 'creatures you control') {
-        applies = src.controllerId === target.controllerId;
-      } else if (subj === 'other creatures you control') {
-        applies = src.controllerId === target.controllerId && src.instanceId !== target.instanceId;
-      } else if (subj === 'legendary creatures you control') {
-        applies = src.controllerId === target.controllerId && isLegendary(target.card);
-      }
-
-      if (applies) {
-        const count = evaluateDynamicMetric(state, src.controllerId, metric, undefined, true);
-        power += count * multP;
-        toughness += count * multT;
-      }
-    }
-
-    // Specialized non-basic anthems (tokens / attacking / legendary / artifact / commander)
-    const specialAnthemRegex =
-      /(creature tokens you control|tokens you control|attacking creatures you control|legendary creatures you control|artifact creatures you control|commander creatures you own)\s+get\s+([+-]\d+)\/([+-]\d+)/gi;
-    let sam: RegExpExecArray | null;
-    while ((sam = specialAnthemRegex.exec(srcOracle)) !== null) {
-      const scopeRaw = sam[1].toLowerCase();
-      const scope = scopeRaw.includes('token')
-        ? 'own_tokens'
-        : scopeRaw.includes('attacking')
-          ? 'own_attacking'
-          : scopeRaw.includes('legendary')
-            ? 'own_legendary'
-            : scopeRaw.includes('artifact')
-              ? 'own_artifact_creatures'
-              : 'own_commanders';
-      if (matchesStaticScope(state, src, target, scope)) {
-        power += parseInt(sam[2], 10);
-        toughness += parseInt(sam[3], 10);
+        case 'oracle_special_anthem':
+          if (matchesStaticScope(state, src, target, rule.scope)) {
+            power += rule.power;
+            toughness += rule.toughness;
+          }
+          break;
       }
     }
   }
 
   // 4. Player Emblems (e.g. `anthem_+2_+2` / `elspeth_anthem`)
-  for (const emblem of getPlayerEmblems(state, target.controllerId)) {
+  const emblems = getPlayerEmblems(state, target.controllerId);
+  for (let ei = 0; ei < emblems.length; ei++) {
+    const emblem = emblems[ei];
     const embPt = emblem.match(/anthem_([+-]?\d+)_([+-]?\d+)/i);
     if (embPt) {
       power += parseInt(embPt[1], 10);
@@ -2243,227 +2733,112 @@ export function evaluateDynamicStaticKeywords(state: GameState, instanceId: stri
     return [];
   }
 
-  const seen = new Map<string, string>();
+  let seen: Map<string, string> | null = null;
   const addKw = (kw: string) => {
     const formatted = formatKeywordDisplay(kw);
     if (!formatted) return;
     const key = formatted.toLowerCase();
+    if (!seen) seen = new Map<string, string>();
     if (!seen.has(key)) seen.set(key, formatted);
   };
 
   // 1. CR 122.1b Keyword counters directly on the permanent
-  for (const [counterKey, count] of Object.entries(target.counters ?? {})) {
-    if (count > 0 && KEYWORD_COUNTERS.has(counterKey.toLowerCase())) {
-      addKw(counterKey);
+  const targetCounters = target.counters;
+  if (targetCounters) {
+    for (const counterKey in targetCounters) {
+      if (targetCounters[counterKey] > 0 && KEYWORD_COUNTERS.has(counterKey.toLowerCase())) {
+        addKw(counterKey);
+      }
     }
-  }
-
-  // 1b. Non-destructive Sakashima clone keywords (gated by internal sentinel counter auto-cleared by moveCardToZone per CR 400.7)
-  if ((target.counters?.['__sakashima_clone_active'] ?? 0) > 0) {
-    const copyKwsRaw = getInternalTagValue(target, 'sakashima_copy_kws');
-    if (copyKwsRaw) {
-      for (const kw of copyKwsRaw.split('|')) {
-        if (kw.trim()) addKw(kw);
+    // 1b. Non-destructive Sakashima clone keywords (gated by internal sentinel counter auto-cleared by moveCardToZone per CR 400.7)
+    if ((targetCounters['__sakashima_clone_active'] ?? 0) > 0) {
+      const copyKwsRaw = getInternalTagValue(target, 'sakashima_copy_kws');
+      if (copyKwsRaw) {
+        for (const kw of copyKwsRaw.split('|')) {
+          if (kw.trim()) addKw(kw);
+        }
       }
     }
   }
 
   const targetFace = getEffectiveFaceData(target);
   const targetIsCreature = target.faceDown || targetFace.typeLine.toLowerCase().includes('creature');
-  const shadowspearStripped = getInternalTagValue(target, 'shadowspear_stripped_turn') === String(state.turnNumber);
-  const arcaneLighthouseStripped = getInternalTagValue(target, 'arcane_lighthouse_stripped_turn') === String(state.turnNumber);
 
-  const isNonCreatureAllowedScope = (scope: string): boolean => {
-    const sc = scope.toLowerCase();
-    return (
-      sc === 'own_artifacts' ||
-      sc === 'other_own_artifacts' ||
-      sc === 'all_artifacts' ||
-      sc === 'own_enchantments' ||
-      sc === 'own_permanents' ||
-      sc === 'other_own_permanents' ||
-      sc === 'all_permanents' ||
-      sc === 'equipped' ||
-      sc === 'enchanted' ||
-      sc === 'equipped_or_enchanted' ||
-      sc === 'own' ||
-      sc === 'other_own'
-    );
-  };
-
-  // 2. Battlefield static sources
-  for (const bfId of state.zones.battlefield) {
-    const src = state.cards[bfId];
+  // 2. Battlefield static sources (WeakMap pre-parsed static keyword rules — O(1) skip for ~95% of cards!)
+  const bf = state.zones.battlefield;
+  const cards = state.cards;
+  for (let bi = 0; bi < bf.length; bi++) {
+    const src = cards[bf[bi]];
     if (!src || isPhasedOutFast(src) || src.faceDown) continue;
+    const kwRules = getDynamicStaticSourceMeta(src).kwRules;
+    if (kwRules.length === 0) continue;
 
-    const compiled = compileCard(src.card);
-    for (const eff of compiled.effects) {
-      if (eff.timing !== 'static') continue;
-      for (const act of eff.actions) {
-        if (act.type !== 'scripted_handler') continue;
-        const sid = act.scriptId;
-
-        if (sid === 'static_engine:equipped_unblockable') {
+    for (let ri = 0; ri < kwRules.length; ri++) {
+      const rule = kwRules[ri];
+      switch (rule.kind) {
+        case 'equipped_unblockable':
           if (targetIsCreature && src.attachedTo === target.instanceId) addKw('Unblockable');
-          continue;
-        }
-        if (sid === 'static_engine:teysa_tokens') {
+          break;
+        case 'teysa_tokens':
           if (targetIsCreature && src.controllerId === target.controllerId && target.isToken) {
             addKw('Vigilance');
             addKw('Lifelink');
           }
-          continue;
-        }
-        if (sid === 'static_engine:life_30_buff') {
+          break;
+        case 'life_30_buff':
           if (targetIsCreature && src.instanceId === target.instanceId) {
             const ctrl = state.players.find((p) => p.id === src.controllerId);
             if (ctrl && ctrl.life >= 30) addKw('Flying');
           }
-          continue;
-        }
-        if (sid.startsWith('v4:static:anthem_kw:')) {
-          const [, , , scope = 'own_creatures', kwStr = ''] = sid.split(':');
-          if ((targetIsCreature || isNonCreatureAllowedScope(scope)) && matchesStaticScope(state, src, target, scope)) {
-            for (const kw of parseKeywordList(kwStr)) addKw(kw);
-          }
-          continue;
-        }
-        if (sid.startsWith('v4:static:anthem_pt:')) {
-          const parts = sid.split(':');
-          const scope = parts[3] ?? 'own_creatures';
-          const kwStr = parts[5];
-          if (kwStr && (targetIsCreature || isNonCreatureAllowedScope(scope)) && matchesStaticScope(state, src, target, scope)) {
-            for (const kw of parseKeywordList(kwStr)) addKw(kw);
-          }
-          continue;
-        }
-        if (sid.startsWith('v4:static:tribal_pt:')) {
-          const parts = sid.split(':');
-          const tribe = parts[3] ?? '';
-          const scope = parts[4] ?? 'own';
-          const kwStr = parts[6];
+          break;
+        case 'scoped_kw':
           if (
-            kwStr &&
-            (targetIsCreature || isNonCreatureAllowedScope(scope)) &&
-            matchesStaticScope(state, src, target, scope) &&
-            hasSubtype(target.card, tribe, state, target.controllerId)
+            (!rule.requireCreatureCheck || targetIsCreature || rule.allowNonCreature) &&
+            matchesStaticScope(state, src, target, rule.scope)
           ) {
-            for (const kw of parseKeywordList(kwStr)) addKw(kw);
+            for (let ki = 0; ki < rule.keywords.length; ki++) addKw(rule.keywords[ki]);
           }
-          continue;
-        }
-        if (sid.startsWith('static_tribal_anthem:')) {
-          const parts = sid.split(':');
-          const tribe = parts[1] ?? '';
-          const scope = parts[2] ?? 'own';
-          const kwStr = parts[4];
+          break;
+        case 'tribal_kw':
           if (
-            kwStr &&
-            matchesStaticScope(state, src, target, scope) &&
-            hasSubtype(target.card, tribe, state, target.controllerId)
+            (!rule.requireCreatureCheck || targetIsCreature || rule.allowNonCreature) &&
+            matchesStaticScope(state, src, target, rule.scope) &&
+            hasSubtype(target.card, rule.tribe, state, target.controllerId)
           ) {
-            for (const kw of parseKeywordList(kwStr)) addKw(kw);
+            for (let ki = 0; ki < rule.keywords.length; ki++) addKw(rule.keywords[ki]);
           }
-          continue;
-        }
-        if (sid.startsWith('static_anthem_param:')) {
-          const parts = sid.split(':');
-          const scope = parts[1] ?? 'own_creatures';
-          const kwStr = parts[3];
-          if (kwStr && matchesStaticScope(state, src, target, scope)) {
-            for (const kw of parseKeywordList(kwStr)) addKw(kw);
+          break;
+        case 'oracle_noncrea':
+          if (
+            (!rule.requiresLand || isLand(target.card)) &&
+            matchesStaticScope(state, src, target, rule.scope)
+          ) {
+            for (let ki = 0; ki < rule.keywords.length; ki++) addKw(rule.keywords[ki]);
           }
-          continue;
-        }
-      }
-    }
-
-    // 3. Oracle text fallback for tribal / token / attacking / legendary / counter-bearing / artifact keyword anthems
-    const srcOracle = getEffectiveFaceData(src).oracleText;
-    if (!srcOracle) continue;
-
-    // Noncreature/permanent keyword anthems: "Artifacts you control have indestructible." / "Enchantments you control have shroud." / "Permanents you control have hexproof."
-    const nonCreaKwMatch = srcOracle.match(
-      /(?:^|\n)(other\s+)?(artifacts|enchantments|permanents|lands)\s+you\s+control\s+have\s+([a-z\s,]+?)(?:\.|$)/im
-    );
-    if (nonCreaKwMatch) {
-      const isOther = Boolean(nonCreaKwMatch[1]);
-      const kind = nonCreaKwMatch[2].toLowerCase();
-      const scope =
-        kind === 'artifacts'
-          ? isOther
-            ? 'other_own_artifacts'
-            : 'own_artifacts'
-          : kind === 'enchantments'
-            ? 'own_enchantments'
-            : kind === 'lands'
-              ? 'own_permanents'
-              : isOther
-                ? 'other_own_permanents'
-                : 'own_permanents';
-      const matchesKind = kind === 'lands' ? isLand(target.card) : true;
-      if (matchesKind && matchesStaticScope(state, src, target, scope)) {
-        for (const kw of extractKnownKeywords(nonCreaKwMatch[3])) addKw(kw);
-      }
-    }
-
-    if (targetIsCreature) {
-      // e.g. "Creatures you control with a +1/+1 counter on them have trample."
-      const counterKwMatch = srcOracle.match(
-        /creatures\s+you\s+control\s+with\s+(?:a\s+)?\+1\/\+1\s+counters?\s+on\s+them\s+have\s+([a-z\s,]+?)(?:\.|$)/i
-      );
-      if (
-        counterKwMatch &&
-        src.controllerId === target.controllerId &&
-        (target.counters['+1/+1'] ?? 0) > 0
-      ) {
-        for (const kw of extractKnownKeywords(counterKwMatch[1])) addKw(kw);
-      }
-
-      // e.g. "Attacking creatures you control have first strike." / "Creature tokens you control have vigilance." / "Legendary creatures you control have ..."
-      const scopedKwMatch = srcOracle.match(
-        /(creature\s+tokens\s+you\s+control|tokens\s+you\s+control|attacking\s+creatures\s+you\s+control|legendary\s+creatures\s+you\s+control|commander\s+creatures\s+you\s+own|artifact\s+creatures\s+you\s+control|modified\s+creatures\s+you\s+control)\s+have\s+([a-z\s,]+?)(?:\.|$)/i
-      );
-      if (scopedKwMatch) {
-        const sRaw = scopedKwMatch[1].toLowerCase();
-        const scope = sRaw.includes('token')
-          ? 'own_tokens'
-          : sRaw.includes('attacking')
-            ? 'own_attacking'
-            : sRaw.includes('legendary')
-              ? 'own_legendary'
-              : sRaw.includes('commander')
-                ? 'own_commanders'
-                : sRaw.includes('artifact')
-                  ? 'own_artifact_creatures'
-                  : 'own_modified';
-        if (matchesStaticScope(state, src, target, scope)) {
-          for (const kw of extractKnownKeywords(scopedKwMatch[2])) addKw(kw);
-        }
-      }
-    }
-
-    // Tribal keyword grant: "Other Elves you control have forestwalk." / "Other Faeries you control have shroud."
-    const tribalKwMatch = srcOracle.match(
-      /(?:^|\n)(Other\s+)?([A-Z][a-z]+)(\s+creatures)?\s+you\s+control\s+have\s+([a-z\s,]+?)(?:\.|$)/m
-    );
-    if (
-      tribalKwMatch &&
-      tribalKwMatch[2].toLowerCase() !== 'creatures' &&
-      tribalKwMatch[2].toLowerCase() !== 'permanents' &&
-      tribalKwMatch[2].toLowerCase() !== 'artifacts' &&
-      tribalKwMatch[2].toLowerCase() !== 'enchantments'
-    ) {
-      const requiresCreature = Boolean(tribalKwMatch[3]);
-      if (!requiresCreature || targetIsCreature) {
-        const isOther = Boolean(tribalKwMatch[1]);
-        const tribe = tribalKwMatch[2];
-        if (
-          matchesStaticScope(state, src, target, isOther ? 'other_own' : 'own') &&
-          hasSubtype(target.card, tribe, state, target.controllerId)
-        ) {
-          for (const kw of extractKnownKeywords(tribalKwMatch[4])) addKw(kw);
-        }
+          break;
+        case 'oracle_counter_kw':
+          if (
+            targetIsCreature &&
+            src.controllerId === target.controllerId &&
+            (target.counters['+1/+1'] ?? 0) > 0
+          ) {
+            for (let ki = 0; ki < rule.keywords.length; ki++) addKw(rule.keywords[ki]);
+          }
+          break;
+        case 'oracle_scoped_kw':
+          if (targetIsCreature && matchesStaticScope(state, src, target, rule.scope)) {
+            for (let ki = 0; ki < rule.keywords.length; ki++) addKw(rule.keywords[ki]);
+          }
+          break;
+        case 'oracle_tribal_kw':
+          if (
+            (!rule.requiresCreature || targetIsCreature) &&
+            matchesStaticScope(state, src, target, rule.scope) &&
+            hasSubtype(target.card, rule.tribe, state, target.controllerId)
+          ) {
+            for (let ki = 0; ki < rule.keywords.length; ki++) addKw(rule.keywords[ki]);
+          }
+          break;
       }
     }
   }
@@ -2471,22 +2846,33 @@ export function evaluateDynamicStaticKeywords(state: GameState, instanceId: stri
   if (targetIsCreature) {
     // 3b. Graveyard static keyword grants (e.g. Anger in graveyard + Mountain -> Haste!)
     const ownGy = state.zones.graveyards[target.controllerId] ?? [];
-    const hasAngerInGy = ownGy.some((id) => state.cards[id]?.card.name.toLowerCase() === 'anger');
+    let hasAngerInGy = false;
+    for (let gi = 0; gi < ownGy.length; gi++) {
+      const gyCard = cards[ownGy[gi]];
+      if (gyCard && gyCard.card.name.toLowerCase() === 'anger') {
+        hasAngerInGy = true;
+        break;
+      }
+    }
     if (hasAngerInGy) {
-      const hasMountain = state.zones.battlefield.some((id) => {
-        const p = state.cards[id];
-        return Boolean(
+      for (let bi = 0; bi < bf.length; bi++) {
+        const p = cards[bf[bi]];
+        if (
           p &&
-            !isPhasedOutFast(p) &&
-            p.controllerId === target.controllerId &&
-            p.card.typeLine.toLowerCase().includes('mountain')
-        );
-      });
-      if (hasMountain) addKw('Haste');
+          !isPhasedOutFast(p) &&
+          p.controllerId === target.controllerId &&
+          p.card.typeLine.toLowerCase().includes('mountain')
+        ) {
+          addKw('Haste');
+          break;
+        }
+      }
     }
 
     // 4. Player Emblems granting keywords
-    for (const emblem of getPlayerEmblems(state, target.controllerId)) {
+    const emblems = getPlayerEmblems(state, target.controllerId);
+    for (let ei = 0; ei < emblems.length; ei++) {
+      const emblem = emblems[ei];
       if (emblem.includes('indestructible') || emblem === 'elspeth_knight_errant') addKw('Indestructible');
       if (emblem.includes('flying')) addKw('Flying');
       if (emblem.includes('trample')) addKw('Trample');
@@ -2497,19 +2883,30 @@ export function evaluateDynamicStaticKeywords(state: GameState, instanceId: stri
     }
   }
 
-  if (shadowspearStripped) {
-    seen.delete('hexproof');
-    seen.delete('indestructible');
-  }
-  if (arcaneLighthouseStripped) {
-    seen.delete('hexproof');
-    seen.delete('shroud');
+  if (!seen) return [];
+  const finalSeen: Map<string, string> = seen;
+  if (target.notes) {
+    const turnStr = String(state.turnNumber);
+    if (
+      target.notes.includes('shadowspear_stripped_turn') &&
+      getInternalTagValue(target, 'shadowspear_stripped_turn') === turnStr
+    ) {
+      finalSeen.delete('hexproof');
+      finalSeen.delete('indestructible');
+    }
+    if (
+      target.notes.includes('arcane_lighthouse_stripped_turn') &&
+      getInternalTagValue(target, 'arcane_lighthouse_stripped_turn') === turnStr
+    ) {
+      finalSeen.delete('hexproof');
+      finalSeen.delete('shroud');
+    }
   }
 
-  return Array.from(seen.values());
+  return Array.from(finalSeen.values());
 }
 
-const KNOWN_COMBAT_AND_STATIC_KEYWORDS = [
+const KNOWN_COMBAT_AND_STATIC_KEYWORDS_COMPILED: ReadonlyArray<{ display: string; re: RegExp }> = [
   'double strike',
   'first strike',
   'flying',
@@ -2535,14 +2932,18 @@ const KNOWN_COMBAT_AND_STATIC_KEYWORDS = [
   'swampwalk',
   'mountainwalk',
   'plainswalk',
-];
+].map((kw) => ({
+  display: formatKeywordDisplay(kw),
+  re: new RegExp(`\\b${kw}\\b`, 'i'),
+}));
 
 function extractKnownKeywords(text: string): string[] {
   const lower = text.toLowerCase();
   const out: string[] = [];
-  for (const kw of KNOWN_COMBAT_AND_STATIC_KEYWORDS) {
-    if (new RegExp(`\\b${kw}\\b`, 'i').test(lower)) {
-      out.push(formatKeywordDisplay(kw));
+  for (let i = 0; i < KNOWN_COMBAT_AND_STATIC_KEYWORDS_COMPILED.length; i++) {
+    const entry = KNOWN_COMBAT_AND_STATIC_KEYWORDS_COMPILED[i];
+    if (entry.re.test(lower)) {
+      out.push(entry.display);
     }
   }
   return out;
@@ -2603,255 +3004,149 @@ export function evaluateDynamicCostReduction(
   const skipExt = Boolean(options?.skipExtendedHandled);
   const selfOracle = (cardInst.card.oracleText ?? '').toLowerCase();
 
-  // 1. Self cost reductions
-  if (/\bundaunted\b/i.test(selfOracle) || hasKeyword(cardInst.card.keywords, 'undaunted')) {
+  // 1. Self cost reductions (guarded by fast substring checks)
+  if (
+    (selfOracle.includes('undaunted') && /\bundaunted\b/i.test(selfOracle)) ||
+    hasKeyword(cardInst.card.keywords, 'undaunted')
+  ) {
     reduction += state.players.filter((p) => p.id !== player.id && !p.eliminated).length;
   }
 
-  // Affinity for <type> (skip `affinity for artifacts` if skipExt since runtimeHandlers handles it)
-  const affMatch = selfOracle.match(/\baffinity\s+for\s+([a-z\s]+?)(?:\s*\(|$|\n|\.)/i);
-  if (affMatch) {
-    const affTarget = affMatch[1].trim().toLowerCase();
-    if (!(skipExt && affTarget === 'artifacts')) {
-      const metric =
-        affTarget === 'artifacts'
-          ? 'own_artifacts'
-          : affTarget === 'enchantments'
-            ? 'own_enchantments'
-            : affTarget === 'equipment'
-              ? 'own_equipment'
-              : affTarget === 'creatures'
-                ? 'own_creatures'
-                : affTarget === 'historic' || affTarget === 'historic permanents'
-                  ? 'own_historic'
-                  : affTarget === 'outlaws'
-                    ? 'tribe_outlaw'
-                    : BASIC_SUBTYPE_NAMES.some((b) => affTarget.startsWith(b))
-                      ? `${affTarget.replace(/s$/, '')}_you_control`
-                      : `tribe_${normalizeTribe(affTarget)}`;
-      reduction += evaluateDynamicMetric(state, player.id, metric, undefined, true);
-    }
-  }
-
-  // Generic self cost reduction: "This spell costs {N} less to cast for each <metric>"
-  const selfForEach = selfOracle.match(
-    /this\s+spell\s+costs\s+\{(\d+)\}\s+less\s+to\s+cast\s+for\s+each\s+([^.\n]+)/i
-  );
-  if (selfForEach) {
-    const step = parseInt(selfForEach[1], 10) || 1;
-    const rawPhrase = selfForEach[2].trim();
-    const alreadyInExt =
-      skipExt &&
-      (/creature\s+on\s+the\s+battlefield/i.test(rawPhrase) ||
-        /(?:instant\s+and\s+sorcery|card)\s+in\s+your\s+graveyard/i.test(rawPhrase));
-    if (!alreadyInExt) {
-      const metric = phraseToMetric(rawPhrase);
-      if (metric) {
-        reduction += step * evaluateDynamicMetric(state, player.id, metric, undefined, true);
-      } else if (/opponent/i.test(rawPhrase)) {
-        reduction += step * state.players.filter((p) => p.id !== player.id && !p.eliminated).length;
-      } else if (/spell\s+(?:you've\s+|you\s+)?cast\s+this\s+turn/i.test(rawPhrase)) {
-        reduction += step * (player.cardsCastThisTurn ?? 0);
+  if (selfOracle.includes('affinity')) {
+    const affMatch = selfOracle.match(/\baffinity\s+for\s+([a-z\s]+?)(?:\s*\(|$|\n|\.)/i);
+    if (affMatch) {
+      const affTarget = affMatch[1].trim().toLowerCase();
+      if (!(skipExt && affTarget === 'artifacts')) {
+        const metric =
+          affTarget === 'artifacts'
+            ? 'own_artifacts'
+            : affTarget === 'enchantments'
+              ? 'own_enchantments'
+              : affTarget === 'equipment'
+                ? 'own_equipment'
+                : affTarget === 'creatures'
+                  ? 'own_creatures'
+                  : affTarget === 'historic' || affTarget === 'historic permanents'
+                    ? 'own_historic'
+                    : affTarget === 'outlaws'
+                      ? 'tribe_outlaw'
+                      : BASIC_SUBTYPE_NAMES.some((b) => affTarget.startsWith(b))
+                        ? `${affTarget.replace(/s$/, '')}_you_control`
+                        : `tribe_${normalizeTribe(affTarget)}`;
+        reduction += evaluateDynamicMetric(state, player.id, metric, undefined, true);
       }
     }
   }
 
-  // 2. Inspect battlefield permanents + Eminence commanders in Command Zone!
-  const candidateSources: CardInstance[] = [];
-  for (const id of state.zones.battlefield) {
-    const perm = state.cards[id];
-    if (perm && !isPhasedOutFast(perm) && !perm.faceDown) candidateSources.push(perm);
-  }
-  for (const cmdId of state.zones.command[player.id] ?? []) {
-    const cmd = state.cards[cmdId];
-    if (cmd && /\beminence\b/i.test(cmd.card.oracleText ?? '')) {
-      candidateSources.push(cmd);
-    }
-  }
-
-  for (const src of candidateSources) {
-    const isOwn = src.controllerId === player.id || (src.zone === 'command' && src.ownerId === player.id);
-    const srcNameLower = src.card.name.trim().toLowerCase();
-    // Deduplicate cards already summed by `getExtendedSpellCostReduction` in runtimeHandlers.ts!
-    if (
-      skipExt &&
-      (srcNameLower === 'helm of awakening' ||
-        srcNameLower === 'goblin electromancer' ||
-        srcNameLower === 'baral, chief of compliance' ||
-        srcNameLower === 'primal amulet' ||
-        srcNameLower === 'nightscape familiar' ||
-        srcNameLower === 'foundry inspector' ||
-        srcNameLower === 'etherium sculptor' ||
-        srcNameLower === "jhoira's familiar" ||
-        srcNameLower === 'enthusiastic mechanaut' ||
-        srcNameLower === 'emerald medallion' ||
-        srcNameLower === 'jet medallion' ||
-        srcNameLower === 'pearl medallion' ||
-        srcNameLower === 'ruby medallion' ||
-        srcNameLower === 'sapphire medallion' ||
-        srcNameLower === "herald's horn" ||
-        srcNameLower === "urza's incubator" ||
-        srcNameLower === 'goreclaw, terror of qal sisma' ||
-        srcNameLower === 'pearl-ear, imperial advisor' ||
-        srcNameLower === 'momo, friendly flier')
-    ) {
-      continue;
-    }
-
-    const compiled = compileCard(src.card);
-    let matchedStructured = false;
-
-    for (const eff of compiled.effects) {
-      if (eff.timing !== 'static') continue;
-      for (const act of eff.actions) {
-        if (act.type !== 'scripted_handler') continue;
-        if (!act.scriptId.startsWith('v4:static:cost_reduce:')) continue;
-        const [, , , filter = 'any', amountSpec = '1'] = act.scriptId.split(':');
-        // CRITICAL: Self-only cost reductions (`filter === 'self'` or self-affinity cards on BF) MUST NEVER reduce OTHER spells!
-        if (filter === 'self') {
-          matchedStructured = true;
-          continue;
-        }
-        const effDescLower = (eff.description ?? '').toLowerCase();
-        if (
-          /\b(?:this spell costs|affinity for)\b/.test(effDescLower) &&
-          !/\bspells you cast\b/.test(effDescLower)
-        ) {
-          matchedStructured = true;
-          continue;
-        }
-        if (srcNameLower === 'helm of awakening') {
-          reduction += 1;
-          matchedStructured = true;
-          continue;
-        }
-        if (!isOwn) continue;
-        // Support Class level-gated cost reducers (`noncreature_if_level2`, `any_if_level3`, etc.)
-        let effectiveFilter = filter;
-        const lvlGate = filter.match(/^(.*)_if_level([23])$/);
-        if (lvlGate) {
-          const reqLvl = parseInt(lvlGate[2], 10);
-          const curLvl = parseInt(getInternalTagValue(src, 'class_level') ?? '1', 10) || 1;
-          if (curLvl < reqLvl) {
-            matchedStructured = true;
-            continue;
-          }
-          effectiveFilter = lvlGate[1] || 'any';
-        }
-        if (matchesSpellCostFilter(cardInst, effectiveFilter)) {
-          const fakeItem: StackItem = {
-            id: 'cost_probe',
-            kind: 'ability' as unknown as 'activated_ability',
-            sourceInstanceId: src.instanceId,
-            controllerId: player.id,
-            cardName: src.card.name,
-            targets: [],
-            automationTier: 'scripted',
-            createdAtTurn: state.turnNumber,
-          };
-          reduction += Math.max(0, evaluateDynamicMetric(state, player.id, amountSpec, fakeItem, true));
-        }
-        matchedStructured = true;
-      }
-    }
-
-    if (matchedStructured) continue;
-
-    // Oracle text generic cost reduction parser
-    const pOracle = getEffectiveFaceData(src).oracleText;
-    if (!pOracle) continue;
-
-    // Global "Spells cost {1} less to cast" (skip Helm of Awakening if skipExt)
-    if (
-      /^(?:all\s+)?spells\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast/im.test(pOracle) &&
-      !(skipExt && src.card.name.toLowerCase() === 'helm of awakening')
-    ) {
-      const m = pOracle.match(/^(?:all\s+)?spells\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast/im);
-      if (m) reduction += parseInt(m[1], 10) || 1;
-      continue;
-    }
-
-    if (!isOwn) continue;
-
-    // Dynamic scaling battlefield cost reducers:
-    // e.g. "Creature spells you cast cost {1} less to cast for each +1/+1 counter on ~" (Animar)
-    // e.g. "Instant and sorcery spells you cast cost {1} less to cast for each experience counter you have" (Mizzix)
-    // e.g. "Creature spells you cast cost {1} less to cast for each creature you control with a +1/+1 counter on it" (Hamza)
-    const scaledReducer = pOracle.match(
-      /(?:^|\n)(?:eminence\s*—\s*)?(?:if\s+[^,]+,\s*)?(other\s+)?([a-z\s]+?)\s*spells\s+you\s+cast\s+cost\s+\{(\d+|x)\}\s+less\s+to\s+cast\s+for\s+each\s+([^.\n]+)/i
+  if (selfOracle.includes('less to cast for each')) {
+    const selfForEach = selfOracle.match(
+      /this\s+spell\s+costs\s+\{(\d+)\}\s+less\s+to\s+cast\s+for\s+each\s+([^.\n]+)/i
     );
-    if (scaledReducer) {
-      const filterRaw = scaledReducer[2].trim().toLowerCase();
-      const step = scaledReducer[3].toLowerCase() === 'x' ? 1 : parseInt(scaledReducer[3], 10) || 1;
-      const scaleDesc = scaledReducer[4].trim().toLowerCase();
-      const filterKey = mapOracleSpellFilterToKey(filterRaw);
-      if (filterKey && matchesSpellCostFilter(cardInst, filterKey)) {
-        if (/\+1\/\+1\s+counter\s+on\s+/i.test(scaleDesc)) {
-          reduction += step * (src.counters['+1/+1'] ?? 0);
-        } else if (/experience\s+counter/i.test(scaleDesc)) {
-          reduction += step * getPlayerExperience(state, player.id);
-        } else if (/creature\s+you\s+control\s+with\s+a\s+\+1\/\+1\s+counter/i.test(scaleDesc)) {
-          reduction += step * evaluateDynamicMetric(state, player.id, 'own_creatures_with_counters', undefined, true);
-        } else {
-          const metric = phraseToMetric(scaleDesc);
-          if (metric) reduction += step * evaluateDynamicMetric(state, player.id, metric, undefined, true);
-        }
-      }
-      continue;
-    }
-
-    // Vadrik-style: "Instant and sorcery spells you cast cost {X} less to cast, where X is ~'s power."
-    const powerReducer = pOracle.match(
-      /([a-z\s]+?)\s*spells\s+you\s+cast\s+cost\s+\{x\}\s+less\s+to\s+cast,\s*where\s+x\s+is\s+[^.\n]*power/i
-    );
-    if (powerReducer) {
-      const filterKey = mapOracleSpellFilterToKey(powerReducer[1].trim().toLowerCase());
-      if (filterKey && matchesSpellCostFilter(cardInst, filterKey)) {
-        reduction += Math.max(0, getFastInstancePower(src));
-      }
-      continue;
-    }
-
-    // Standard static cost reducers:
-    // "<Filter> spells you cast cost {N} less to cast." / "Spells you cast from exile cost {N} less to cast."
-    const stdRegex =
-      /(?:^|\n)(?:(?:eminence\s*—\s*)?(?:as\s+long\s+as\s+[^,]+,\s*)?(?:other\s+)?)?([a-z\s]*?)spells\s+you\s+cast(?:\s+from\s+(exile|your\s+graveyard|the\s+top\s+of\s+your\s+library))?\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast/gim;
-    let rm: RegExpExecArray | null;
-    while ((rm = stdRegex.exec(pOracle)) !== null) {
-      const filterRaw = rm[1].trim().toLowerCase();
-      const fromZone = rm[2]?.trim().toLowerCase();
-      const amount = parseInt(rm[3], 10) || 1;
-
-      if (fromZone) {
-        const expectedZone =
-          fromZone === 'exile' ? 'exile' : fromZone.includes('graveyard') ? 'graveyard' : 'library';
-        if (cardInst.zone !== expectedZone) continue;
-      }
-
-      const filterKey = filterRaw ? mapOracleSpellFilterToKey(filterRaw) : 'any';
-      if (!filterKey) continue;
-
-      // Skip exact categories already handled by `getExtendedSpellCostReduction` when `skipExt` is true
-      if (
+    if (selfForEach) {
+      const step = parseInt(selfForEach[1], 10) || 1;
+      const rawPhrase = selfForEach[2].trim();
+      const alreadyInExt =
         skipExt &&
-        !fromZone &&
-        src.zone === 'battlefield' &&
-        (filterKey === 'instant_sorcery' ||
-          filterKey === 'artifact' ||
-          filterKey === 'enchantment' ||
-          filterKey === 'creature' ||
-          filterKey === 'historic' ||
-          filterKey === 'W' ||
-          filterKey === 'U' ||
-          filterKey === 'B' ||
-          filterKey === 'R' ||
-          filterKey === 'G')
-      ) {
-        continue;
+        (/creature\s+on\s+the\s+battlefield/i.test(rawPhrase) ||
+          /(?:instant\s+and\s+sorcery|card)\s+in\s+your\s+graveyard/i.test(rawPhrase));
+      if (!alreadyInExt) {
+        const metric = phraseToMetric(rawPhrase);
+        if (metric) {
+          reduction += step * evaluateDynamicMetric(state, player.id, metric, undefined, true);
+        } else if (/opponent/i.test(rawPhrase)) {
+          reduction += step * state.players.filter((p) => p.id !== player.id && !p.eliminated).length;
+        } else if (/spell\s+(?:you've\s+|you\s+)?cast\s+this\s+turn/i.test(rawPhrase)) {
+          reduction += step * (player.cardsCastThisTurn ?? 0);
+        }
       }
+    }
+  }
 
-      if (matchesSpellCostFilter(cardInst, filterKey)) {
-        reduction += amount;
+  // 2. Inspect battlefield permanents + Eminence commanders in Command Zone (WeakMap pre-parsed!)
+  const applyCostRulesForSource = (src: CardInstance) => {
+    const meta = getDynamicStaticSourceMeta(src);
+    if (meta.costRules.length === 0) return;
+    if (skipExt && meta.isExtHandledCostName) return;
+
+    const isOwn = src.controllerId === player.id || (src.zone === 'command' && src.ownerId === player.id);
+    const rules = meta.costRules;
+    for (let ri = 0; ri < rules.length; ri++) {
+      const rule = rules[ri];
+      switch (rule.kind) {
+        case 'v4_helm':
+          reduction += 1;
+          break;
+        case 'v4_cost':
+          if (!isOwn) break;
+          if (rule.reqLevel > 0) {
+            const curLvl = parseInt(getInternalTagValue(src, 'class_level') ?? '1', 10) || 1;
+            if (curLvl < rule.reqLevel) break;
+          }
+          if (matchesSpellCostFilter(cardInst, rule.filter)) {
+            const fakeItem: StackItem = {
+              id: 'cost_probe',
+              kind: 'ability' as unknown as 'activated_ability',
+              sourceInstanceId: src.instanceId,
+              controllerId: player.id,
+              cardName: src.card.name,
+              targets: [],
+              automationTier: 'scripted',
+              createdAtTurn: state.turnNumber,
+            };
+            reduction += Math.max(0, evaluateDynamicMetric(state, player.id, rule.amountSpec, fakeItem, true));
+          }
+          break;
+        case 'oracle_global':
+          if (!(skipExt && rule.isHelm)) {
+            reduction += rule.amount;
+          }
+          break;
+        case 'oracle_scaled':
+          if (!isOwn) break;
+          if (matchesSpellCostFilter(cardInst, rule.filterKey)) {
+            if (rule.scaleKind === 'plus_counter') {
+              reduction += rule.step * (src.counters['+1/+1'] ?? 0);
+            } else if (rule.scaleKind === 'experience') {
+              reduction += rule.step * getPlayerExperience(state, player.id);
+            } else if (rule.scaleKind === 'own_creatures_with_counters') {
+              reduction += rule.step * evaluateDynamicMetric(state, player.id, 'own_creatures_with_counters', undefined, true);
+            } else if (rule.metric) {
+              reduction += rule.step * evaluateDynamicMetric(state, player.id, rule.metric, undefined, true);
+            }
+          }
+          break;
+        case 'oracle_power':
+          if (!isOwn) break;
+          if (matchesSpellCostFilter(cardInst, rule.filterKey)) {
+            reduction += Math.max(0, getFastInstancePower(src));
+          }
+          break;
+        case 'oracle_std':
+          if (!isOwn) break;
+          if (rule.expectedZone && cardInst.zone !== rule.expectedZone) break;
+          if (skipExt && rule.skipIfExtOnBf && src.zone === 'battlefield') break;
+          if (matchesSpellCostFilter(cardInst, rule.filterKey)) {
+            reduction += rule.amount;
+          }
+          break;
+      }
+    }
+  };
+
+  const bf = state.zones.battlefield;
+  const cards = state.cards;
+  for (let i = 0; i < bf.length; i++) {
+    const perm = cards[bf[i]];
+    if (perm && !isPhasedOutFast(perm) && !perm.faceDown) {
+      applyCostRulesForSource(perm);
+    }
+  }
+  const cmds = state.zones.command[player.id];
+  if (cmds) {
+    for (let i = 0; i < cmds.length; i++) {
+      const cmd = cards[cmds[i]];
+      if (cmd && getDynamicStaticSourceMeta(cmd).isEminenceCard) {
+        applyCostRulesForSource(cmd);
       }
     }
   }

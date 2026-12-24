@@ -32,6 +32,7 @@ export type Step =
   | 'cleanup';
 
 export type RulesMode = 'auto' | 'full_manual';
+export type BotDifficulty = 'casual' | 'standard' | 'competitive';
 export type DayNightState = 'day' | 'night' | null;
 
 /** Runtime instance of a card (or token) inside an active game. */
@@ -290,7 +291,7 @@ export interface PlayerState {
   uid: string;
   name: string;
   isBot: boolean;
-  botDifficulty?: 'casual' | 'standard';
+  botDifficulty?: BotDifficulty;
   seatIndex: number;
   deckId?: string;
   deckName?: string;

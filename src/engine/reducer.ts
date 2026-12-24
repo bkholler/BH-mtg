@@ -1,4 +1,5 @@
 import type {
+  BotDifficulty,
   CardData,
   CardInstance,
   CombatDamageAssignment,
@@ -116,8 +117,10 @@ import {
   isPhasedOut,
 } from './replacements';
 import {
+  collectPlayerManaSources,
   computeAutoTapPlan,
   createEmptyManaPool,
+  getActiveHighTideCount,
   getManaSourceInfo,
   parseManaCost,
   payManaCost,
@@ -210,61 +213,131 @@ function cloneStackItem(item: StackItem): StackItem {
   return {
     ...item,
     targets: item.targets.map((t) => ({ ...t })),
-    chosenModes: item.chosenModes ? [...item.chosenModes] : undefined,
+    chosenModes: item.chosenModes ? item.chosenModes.slice() : undefined,
     manaPaid: item.manaPaid ? { ...item.manaPaid } : undefined,
   };
 }
 
-function deepCloneState(state: GameState): GameState {
-  const clonedCards: GameState['cards'] = {};
-  for (const [id, c] of Object.entries(state.cards)) {
-    clonedCards[id] = {
-      ...c,
-      counters: { ...c.counters },
-      grantedKeywords: [...c.grantedKeywords],
-      tempGrantedKeywords: c.tempGrantedKeywords ? [...c.tempGrantedKeywords] : undefined,
-      removedKeywords: c.removedKeywords ? [...c.removedKeywords] : undefined,
-      visibleToPlayerIds: c.visibleToPlayerIds ? [...c.visibleToPlayerIds] : undefined,
-    };
+function cloneFlatRecord<V>(rec: Record<string, V>): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const k in rec) {
+    out[k] = rec[k];
   }
+  return out;
+}
 
-  const cloneZoneRecord = (rec: Record<string, string[]>): Record<string, string[]> => {
-    const out: Record<string, string[]> = {};
-    for (const [k, arr] of Object.entries(rec)) {
-      out[k] = [...arr];
-    }
-    return out;
+function cloneZoneRecord(rec: Record<string, string[]>): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const k in rec) {
+    out[k] = rec[k].slice();
+  }
+  return out;
+}
+
+function cloneCounters(rec: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const k in rec) {
+    out[k] = rec[k];
+  }
+  return out;
+}
+
+function cloneCardInstance(c: CardInstance): CardInstance {
+  // Explicit monomorphic copy (avoids megamorphic `{ ...c }` spread across 400+ cards per action!)
+  // Shares immutable `CardData` (`c.card`) while isolating EVERY mutable field & container!
+  return {
+    instanceId: c.instanceId,
+    card: c.card,
+    ownerId: c.ownerId,
+    controllerId: c.controllerId,
+    zone: c.zone,
+    tapped: c.tapped,
+    summoningSick: c.summoningSick,
+    damageMarked: c.damageMarked,
+    counters: cloneCounters(c.counters),
+    powerMod: c.powerMod,
+    toughnessMod: c.toughnessMod,
+    tempPowerMod: c.tempPowerMod,
+    tempToughnessMod: c.tempToughnessMod,
+    attachedTo: c.attachedTo,
+    isCommander: c.isCommander,
+    isToken: c.isToken,
+    customGroup: c.customGroup,
+    automationTier: c.automationTier,
+    grantedKeywords: c.grantedKeywords.length === 0 ? [] : c.grantedKeywords.slice(),
+    tempGrantedKeywords: c.tempGrantedKeywords
+      ? c.tempGrantedKeywords.length === 0
+        ? []
+        : c.tempGrantedKeywords.slice()
+      : undefined,
+    removedKeywords: c.removedKeywords
+      ? c.removedKeywords.length === 0
+        ? []
+        : c.removedKeywords.slice()
+      : undefined,
+    faceDown: c.faceDown,
+    activeFaceIndex: c.activeFaceIndex,
+    enteredBattlefieldTurn: c.enteredBattlefieldTurn,
+    cantUntapNextUntap: c.cantUntapNextUntap,
+    notes: c.notes,
+    note: c.note,
+    basePowerOverride: c.basePowerOverride,
+    baseToughnessOverride: c.baseToughnessOverride,
+    phasedOut: c.phasedOut,
+    revealedToAll: c.revealedToAll,
+    visibleToPlayerIds: c.visibleToPlayerIds
+      ? c.visibleToPlayerIds.length === 0
+        ? []
+        : c.visibleToPlayerIds.slice()
+      : undefined,
   };
+}
+
+function deepCloneState(state: GameState): GameState {
+  // Share immutable `CardData` references (`card: orig.card`) and immutable `GameLogEntry` objects
+  // (`log: state.log.slice()`) while cleanly cloning every mutable `CardInstance` and state field!
+  const clonedCards: GameState['cards'] = {};
+  const srcCards = state.cards;
+  for (const id in srcCards) {
+    clonedCards[id] = cloneCardInstance(srcCards[id]);
+  }
 
   return {
     ...state,
     settings: { ...state.settings },
-    passedPriorityPlayerIds: [...state.passedPriorityPlayerIds],
+    passedPriorityPlayerIds: state.passedPriorityPlayerIds.slice(),
     players: state.players.map((p) => ({
       ...p,
-      playerCounters: p.playerCounters ? { ...p.playerCounters } : undefined,
+      playerCounters: p.playerCounters ? cloneFlatRecord(p.playerCounters) : undefined,
       emblems: p.emblems ? p.emblems.map((e) => ({ ...e })) : undefined,
-      commanderDamageTaken: { ...p.commanderDamageTaken },
-      commanderTax: { ...p.commanderTax },
-      manaPool: { ...p.manaPool },
-      commanders: [...p.commanders],
-      cardsCastThisGame: { ...p.cardsCastThisGame },
-      deckCardNames: p.deckCardNames ? [...p.deckCardNames] : undefined,
+      commanderDamageTaken: cloneFlatRecord(p.commanderDamageTaken),
+      commanderTax: cloneFlatRecord(p.commanderTax),
+      manaPool: {
+        W: p.manaPool.W,
+        U: p.manaPool.U,
+        B: p.manaPool.B,
+        R: p.manaPool.R,
+        G: p.manaPool.G,
+        C: p.manaPool.C,
+      },
+      commanders: p.commanders.slice(),
+      cardsCastThisGame: cloneFlatRecord(p.cardsCastThisGame),
+      deckCardNames: p.deckCardNames ? p.deckCardNames.slice() : undefined,
     })),
     cards: clonedCards,
     zones: {
       libraries: cloneZoneRecord(state.zones.libraries),
       hands: cloneZoneRecord(state.zones.hands),
-      battlefield: [...state.zones.battlefield],
+      battlefield: state.zones.battlefield.slice(),
       graveyards: cloneZoneRecord(state.zones.graveyards),
-      exile: [...state.zones.exile],
+      exile: state.zones.exile.slice(),
       command: cloneZoneRecord(state.zones.command),
     },
     stack: state.stack.map(cloneStackItem),
     combat: {
       active: state.combat.active,
       damageAssigned: state.combat.damageAssigned,
-      attackers: state.combat.attackers.map((a) => ({ ...a, blockerIds: [...a.blockerIds] })),
+      attackers: state.combat.attackers.map((a) => ({ ...a, blockerIds: a.blockerIds.slice() })),
       blockers: state.combat.blockers.map((b) => ({ ...b })),
     },
     pendingChoice: state.pendingChoice
@@ -275,7 +348,7 @@ function deepCloneState(state: GameState): GameState {
             target: o.target ? { ...o.target } : undefined,
           })),
           candidateInstanceIds: state.pendingChoice.candidateInstanceIds
-            ? [...state.pendingChoice.candidateInstanceIds]
+            ? state.pendingChoice.candidateInstanceIds.slice()
             : undefined,
           undoRequest: state.pendingChoice.undoRequest
             ? {
@@ -299,11 +372,11 @@ function deepCloneState(state: GameState): GameState {
           ...state.pendingDamageAssignment,
           attackers: state.pendingDamageAssignment.attackers.map((a) => ({
             ...a,
-            blockers: a.blockers.map((b) => ({ ...b, keywords: [...b.keywords] })),
+            blockers: a.blockers.map((b) => ({ ...b, keywords: b.keywords.slice() })),
             defaultAssignment: {
               ...a.defaultAssignment,
-              blockerOrder: [...a.defaultAssignment.blockerOrder],
-              blockerDamage: { ...a.defaultAssignment.blockerDamage },
+              blockerOrder: a.defaultAssignment.blockerOrder.slice(),
+              blockerDamage: cloneFlatRecord(a.defaultAssignment.blockerDamage),
             },
           })),
         }
@@ -312,37 +385,37 @@ function deepCloneState(state: GameState): GameState {
       ? {
           spellsCastThisTurn: state.turnStats.spellsCastThisTurn,
           creaturesDiedThisTurn: state.turnStats.creaturesDiedThisTurn,
-          creaturesDiedByPlayer: { ...state.turnStats.creaturesDiedByPlayer },
-          lifeGainedByPlayer: { ...state.turnStats.lifeGainedByPlayer },
-          lifeLostByPlayer: { ...state.turnStats.lifeLostByPlayer },
-          landsPlayedByPlayer: { ...state.turnStats.landsPlayedByPlayer },
+          creaturesDiedByPlayer: cloneFlatRecord(state.turnStats.creaturesDiedByPlayer),
+          lifeGainedByPlayer: cloneFlatRecord(state.turnStats.lifeGainedByPlayer),
+          lifeLostByPlayer: cloneFlatRecord(state.turnStats.lifeLostByPlayer),
+          landsPlayedByPlayer: cloneFlatRecord(state.turnStats.landsPlayedByPlayer),
         }
       : undefined,
-    log: [...state.log],
-    winnerIds: state.winnerIds ? [...state.winnerIds] : undefined,
+    log: state.log.slice(),
+    winnerIds: state.winnerIds ? state.winnerIds.slice() : undefined,
     markers: state.markers
       ? {
           ...state.markers,
           ringLevelByPlayer: state.markers.ringLevelByPlayer
-            ? { ...state.markers.ringLevelByPlayer }
+            ? cloneFlatRecord(state.markers.ringLevelByPlayer)
             : undefined,
           citysBlessingByPlayer: state.markers.citysBlessingByPlayer
             ? { ...state.markers.citysBlessingByPlayer }
             : undefined,
           dungeonRoomByPlayer: state.markers.dungeonRoomByPlayer
-            ? { ...state.markers.dungeonRoomByPlayer }
+            ? cloneFlatRecord(state.markers.dungeonRoomByPlayer)
             : undefined,
         }
       : undefined,
     activePeeks: state.activePeeks
       ? state.activePeeks.map((pk) => ({
           ...pk,
-          cardInstanceIds: [...pk.cardInstanceIds],
+          cardInstanceIds: pk.cardInstanceIds.slice(),
         }))
       : undefined,
-    extraTurnQueue: state.extraTurnQueue ? [...state.extraTurnQueue] : undefined,
+    extraTurnQueue: state.extraTurnQueue ? state.extraTurnQueue.slice() : undefined,
     // Undo snapshots are immutable once created — shallow-copy array only (avoids O(N^2) JSON cloning!)
-    undoHistory: state.undoHistory ? [...state.undoHistory] : undefined,
+    undoHistory: state.undoHistory ? state.undoHistory.slice() : undefined,
   };
 }
 
@@ -985,18 +1058,19 @@ export function getLegalTargetsForKind(
 
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || !canTargetPermanent(state, id, controllerId, precomputedLayerMap)) continue;
+    if (!inst) continue;
+    // Check O(1) type/controller filters BEFORE `canTargetPermanent` (avoids keyword/layer checks on mismatched types!)
     if (kind === 'creature' && !isCreature(inst.card)) continue;
     if (kind === 'artifact' && !isArtifact(inst.card)) continue;
     if (kind === 'enchantment' && !isEnchantment(inst.card)) continue;
     if (kind === 'artifact_or_enchantment' && !isArtifact(inst.card) && !isEnchantment(inst.card))
       continue;
-    if (kind === 'own_creature' && (!isCreature(inst.card) || inst.controllerId !== controllerId))
+    if (kind === 'own_creature' && (inst.controllerId !== controllerId || !isCreature(inst.card)))
       continue;
-    if (kind === 'opponent_creature' && (!isCreature(inst.card) || inst.controllerId === controllerId))
+    if (kind === 'opponent_creature' && (inst.controllerId === controllerId || !isCreature(inst.card)))
       continue;
     if (kind === 'land' && !isLand(inst.card)) continue;
-    if (kind === 'own_land' && (!isLand(inst.card) || inst.controllerId !== controllerId)) continue;
+    if (kind === 'own_land' && (inst.controllerId !== controllerId || !isLand(inst.card))) continue;
     if (kind === 'forest') {
       const chars = resolvedLayerMap?.[id];
       const isForest = chars
@@ -1017,6 +1091,7 @@ export function getLegalTargetsForKind(
       continue;
     }
     if (kind === 'any' && !isCreature(inst.card) && !isPlaneswalker(inst.card)) continue;
+    if (!canTargetPermanent(state, id, controllerId, precomputedLayerMap)) continue;
     refs.push({ type: 'card', instanceId: id });
   }
 
@@ -1195,7 +1270,7 @@ export function createGame(options: {
     uid: string;
     name: string;
     isBot?: boolean;
-    botDifficulty?: 'casual' | 'standard';
+    botDifficulty?: BotDifficulty;
     deck: Deck;
   }>;
   settings?: Partial<GameSettings>;
@@ -1402,7 +1477,8 @@ export function createGame(options: {
  */
 export function getLegalActions(
   state: GameState,
-  playerId: string
+  playerId: string,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
 ): {
   canPlayLand: boolean;
   playableLandIds: string[];
@@ -1448,10 +1524,15 @@ export function getLegalActions(
   const stackEmpty = state.stack.length === 0;
   const sorceryTiming = hasPriority && isActive && isMainPhase && stackEmpty;
 
+  // Defending players during `declare_blockers` do NOT hold priority yet, so evaluate CR 613 layers
+  // whenever either `hasPriority` OR `state.step === 'declare_blockers'` (ensuring `canBlockIds` honors
+  // Archetype of Imagination / Humility / Levitation / Skulk / face-down isolation!).
   const boardLayerMap =
-    hasPriority && hasActiveLayerEffects(state)
-      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-      : null;
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : (hasPriority || state.step === 'declare_blockers') && hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
 
   // 1. Playable lands (hand, MDFC back-face lands, impulse-playable exile, top of library, graveyard with Crucible)
   const playableLandIds: string[] = [];
@@ -1492,16 +1573,13 @@ export function getLegalActions(
     }
   }
 
-  // 2. Tap for mana sources
-  const canTapForManaIds: string[] = [];
-  if (hasPriority) {
-    for (const id of state.zones.battlefield) {
-      const c = state.cards[id];
-      if (c && getManaSourceInfo(state, c, playerId, boardLayerMap)) {
-        canTapForManaIds.push(id);
-      }
-    }
-  }
+  // 2. Tap for mana sources (hoist High Tide & sorted mana sources ONCE for all auto-tap checks below!)
+  const highTideCount = hasPriority ? getActiveHighTideCount(state) : 0;
+  const manaCollection = hasPriority
+    ? collectPlayerManaSources(state, playerId, boardLayerMap, highTideCount)
+    : { sourceIds: [] as string[], sortedSources: [] };
+  const canTapForManaIds = manaCollection.sourceIds;
+  const sortedManaSources = manaCollection.sortedSources;
 
   // 3. Castable spells (from hand, command zone, playable exile, and top of library)
   const castableSpellIds: string[] = [];
@@ -1565,7 +1643,16 @@ export function getLegalActions(
       const { cost, additionalGeneric } = computeEffectiveSpellCost(state, player, c, boardLayerMap);
       const exilePerm = c.zone === 'exile' ? getExilePlayPermission(state, player, c) : null;
       const canPay =
-        computeAutoTapPlan(state, playerId, cost, additionalGeneric, 0, boardLayerMap) !== null ||
+        computeAutoTapPlan(
+          state,
+          playerId,
+          cost,
+          additionalGeneric,
+          0,
+          boardLayerMap,
+          highTideCount,
+          sortedManaSources
+        ) !== null ||
         (Boolean(exilePerm?.anyMana) &&
           computeAutoTapPlan(
             state,
@@ -1573,7 +1660,9 @@ export function getLegalActions(
             { ...parseManaCost(''), generic: getReducedTotalManaCost(cost) },
             additionalGeneric,
             0,
-            boardLayerMap
+            boardLayerMap,
+            highTideCount,
+            sortedManaSources
           ) !== null);
       if (canPay) {
         castableSpellIds.push(id);
@@ -1584,6 +1673,22 @@ export function getLegalActions(
   // 4. Activatable permanents (non-mana activated abilities + Planeswalker loyalty abilities)
   const activatablePermanentIds: string[] = [];
   if (hasPriority) {
+    let hasOwnCreatureChecked = false;
+    let hasOwnCreatureCached = false;
+    const checkHasOwnCreature = () => {
+      if (!hasOwnCreatureChecked) {
+        hasOwnCreatureChecked = true;
+        for (const bid of state.zones.battlefield) {
+          const b = state.cards[bid];
+          if (b && !isPhasedOut(b) && b.controllerId === playerId && isCreature(b.card)) {
+            hasOwnCreatureCached = true;
+            break;
+          }
+        }
+      }
+      return hasOwnCreatureCached;
+    };
+
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
       if (!c || c.controllerId !== playerId || isPhasedOut(c)) continue;
@@ -1611,11 +1716,7 @@ export function getLegalActions(
         const isEquip = eff.actions.some((a) => a.type === 'equip');
         if (isEquip) {
           if (!sorceryTiming) return false;
-          const hasOwnCreature = state.zones.battlefield.some((bid) => {
-            const b = state.cards[bid];
-            return b && !isPhasedOut(b) && b.controllerId === playerId && isCreature(b.card);
-          });
-          if (!hasOwnCreature) return false;
+          if (!checkHasOwnCreature()) return false;
         }
         if (eff.activationCost?.tap) {
           if (c.tapped) return false;
@@ -1629,7 +1730,20 @@ export function getLegalActions(
         }
         if (eff.activationCost?.mana) {
           const actCost = parseManaCost(eff.activationCost.mana);
-          if (computeAutoTapPlan(state, playerId, actCost, 0, 0, boardLayerMap) === null) return false;
+          if (
+            computeAutoTapPlan(
+              state,
+              playerId,
+              actCost,
+              0,
+              0,
+              boardLayerMap,
+              highTideCount,
+              sortedManaSources
+            ) === null
+          ) {
+            return false;
+          }
         }
         if (eff.activationCost?.life && eff.activationCost.life > 0) {
           if (player.life < eff.activationCost.life) return false;
@@ -1650,8 +1764,8 @@ export function getLegalActions(
     }
   }
 
-  const canAttackIds = hasPriority ? getEligibleAttackers(state, playerId) : [];
-  const canBlockIds = getEligibleBlockers(state, playerId);
+  const canAttackIds = hasPriority ? getEligibleAttackers(state, playerId, boardLayerMap) : [];
+  const canBlockIds = getEligibleBlockers(state, playerId, boardLayerMap);
 
   return {
     canPlayLand: playableLandIds.length > 0,
@@ -1723,12 +1837,20 @@ function beginNewTurn(state: GameState, events: string[]): void {
     // CR 502.1: Phasing in happens at the very beginning of active player's untap step BEFORE untapping!
     phaseInPlayerBoard(state, active.id, events);
     // Expire "until your next turn" player protections (Teferi's Protection & The One Ring)
-    for (const inst of Object.values(state.cards)) {
+    for (const id in state.cards) {
+      const inst = state.cards[id];
+      if (!inst.notes) continue;
       if (inst.ownerId === active.id || inst.controllerId === active.id) {
-        removeInternalTag(inst, '__teferis_protection');
-        removeInternalTag(inst, 'teferis_protection');
+        if (inst.notes.includes('teferis_protection:')) {
+          removeInternalTag(inst, '__teferis_protection');
+          removeInternalTag(inst, 'teferis_protection');
+        }
       }
-      if (getInternalTagValue(inst, 'protection_from_everything_until_next_turn') === active.id) {
+      if (
+        inst.notes &&
+        inst.notes.includes('__protection_from_everything_until_next_turn:') &&
+        getInternalTagValue(inst, 'protection_from_everything_until_next_turn') === active.id
+      ) {
         removeInternalTag(inst, 'protection_from_everything_until_next_turn');
       }
     }
@@ -1836,31 +1958,40 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
   }
 
   if (extraTurnPlayerIdx === -1 && !fullManual) {
-    const activePlayer = state.players[state.activePlayerIndex];
-    const candidatePlayers = activePlayer
-      ? [activePlayer, ...state.players.filter((p) => p.id !== activePlayer.id)]
-      : state.players;
-    for (const p of candidatePlayers) {
-      if (p.eliminated) continue;
-      const extraTurnCard = Object.values(state.cards).find(
-        (c) =>
-          c &&
-          c.ownerId === p.id &&
-          (parseInt(getInternalTagValue(c, 'player_extra_turns') ?? '0', 10) || 0) > 0
-      );
-      if (extraTurnCard) {
-        const remaining =
-          (parseInt(getInternalTagValue(extraTurnCard, 'player_extra_turns') ?? '0', 10) || 0) - 1;
-        if (remaining > 0) {
-          setInternalTag(extraTurnCard, 'player_extra_turns', String(remaining));
-        } else {
-          removeInternalTag(extraTurnCard, 'player_extra_turns');
+    // Scan `state.cards` ONCE for any `__player_extra_turns:` tag instead of O(P * N) Object.values()!
+    let extraTurnCardsByOwner: Map<string, CardInstance> | null = null;
+    for (const id in state.cards) {
+      const c = state.cards[id];
+      if (!c.notes || !c.notes.includes('__player_extra_turns:')) continue;
+      if ((parseInt(getInternalTagValue(c, 'player_extra_turns') ?? '0', 10) || 0) > 0) {
+        if (!extraTurnCardsByOwner) extraTurnCardsByOwner = new Map();
+        if (!extraTurnCardsByOwner.has(c.ownerId)) {
+          extraTurnCardsByOwner.set(c.ownerId, c);
         }
-        extraTurnPlayerIdx = state.players.findIndex((pl) => pl.id === p.id);
-        const msg = `${p.name} takes an extra turn!`;
-        events.push(msg);
-        appendLog(state, 'system', msg, { actorPlayerId: p.id });
-        break;
+      }
+    }
+    if (extraTurnCardsByOwner) {
+      const activePlayer = state.players[state.activePlayerIndex];
+      const candidatePlayers = activePlayer
+        ? [activePlayer, ...state.players.filter((p) => p.id !== activePlayer.id)]
+        : state.players;
+      for (const p of candidatePlayers) {
+        if (p.eliminated) continue;
+        const extraTurnCard = extraTurnCardsByOwner.get(p.id);
+        if (extraTurnCard) {
+          const remaining =
+            (parseInt(getInternalTagValue(extraTurnCard, 'player_extra_turns') ?? '0', 10) || 0) - 1;
+          if (remaining > 0) {
+            setInternalTag(extraTurnCard, 'player_extra_turns', String(remaining));
+          } else {
+            removeInternalTag(extraTurnCard, 'player_extra_turns');
+          }
+          extraTurnPlayerIdx = state.players.findIndex((pl) => pl.id === p.id);
+          const msg = `${p.name} takes an extra turn!`;
+          events.push(msg);
+          appendLog(state, 'system', msg, { actorPlayerId: p.id });
+          break;
+        }
       }
     }
   }
@@ -4963,7 +5094,7 @@ export interface CreateSandboxPlayerInput {
   uid: string;
   name: string;
   isBot?: boolean;
-  botDifficulty?: 'casual' | 'standard';
+  botDifficulty?: BotDifficulty;
   deck: Deck;
   life?: number;
   startingMana?: Partial<ManaPool>;

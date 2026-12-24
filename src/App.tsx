@@ -1,30 +1,45 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  BotDifficulty,
   Deck,
   GameAction,
   GameRoom,
   GameState,
   PlayerPrivateView,
+  PuzzleDefinition,
+  PuzzleOutcome,
   RoomActionIntent,
   RulesMode,
   UserProfile,
 } from '@/types';
 import {
   DEFAULT_GAME_SETTINGS,
+  advanceOpponentPriority,
   applyAction,
   buildMatchRecordFromGame,
+  checkPuzzleOutcome,
   createGame,
+  createPuzzleGame,
   createSandboxGame,
   mergePrivateView,
   runBotLoop,
   shouldAutoPassPriority,
   shouldAutoSkipEmptyBeginningStep,
 } from '@/engine';
+import { ALL_PUZZLES, getDailyPuzzles, getPuzzleCardLookup } from '@/data';
 import { deckService, roomService, statsService } from '@/services';
 import { AuthGate } from '@/ui/auth/AuthGate';
 import { AppShell, type AppTab } from '@/ui/layout/AppShell';
 import { DeckbuilderView } from '@/ui/deckbuilder/DeckbuilderView';
 import { LobbyView, type LobbyRoomNotice } from '@/ui/lobby/LobbyView';
+import {
+  PuzzlesView,
+  isPuzzleSolved,
+  loadPuzzleProgress,
+  pickNextPuzzle,
+  recordPuzzleSolved,
+  type PuzzleProgress,
+} from '@/ui/puzzles';
 import { SandboxView, type SandboxLaunchConfig } from '@/ui/sandbox/SandboxView';
 import { StatsView } from '@/ui/stats/StatsView';
 import { GameTableView } from '@/ui/game';
@@ -125,6 +140,17 @@ function AuthenticatedApp({
     controlledPlayerId: string;
   } | null>(null);
 
+  // Local-only Daily Puzzles session + persisted completion/streak progress
+  const [puzzleProgress, setPuzzleProgress] = useState<PuzzleProgress>(() => loadPuzzleProgress());
+  const [puzzleSession, setPuzzleSession] = useState<{
+    puzzle: PuzzleDefinition;
+    room: GameRoom;
+    state: GameState;
+    initialState: GameState;
+    outcome: PuzzleOutcome;
+  } | null>(null);
+  const puzzleCardLookup = useMemo(() => getPuzzleCardLookup(), []);
+
   // Authoritative host state + non-host private view
   const [hostFullState, setHostFullState] = useState<GameState | null>(null);
   const [privateView, setPrivateView] = useState<PlayerPrivateView | null>(null);
@@ -134,6 +160,8 @@ function AuthenticatedApp({
 
   const hostStateRef = useRef<GameState | null>(null);
   const activeRoomRef = useRef<GameRoom | null>(null);
+  const puzzleSessionRef = useRef<typeof puzzleSession>(null);
+  const puzzleProgressRef = useRef<PuzzleProgress>(puzzleProgress);
   const processedIntentIdsRef = useRef<Set<string>>(new Set());
   const recordedGameIdsRef = useRef<Set<string>>(new Set());
   const voluntaryLeaveRoomIdRef = useRef<string | null>(null);
@@ -147,6 +175,14 @@ function AuthenticatedApp({
   useEffect(() => {
     activeRoomRef.current = activeRoom;
   }, [activeRoom]);
+
+  useEffect(() => {
+    puzzleSessionRef.current = puzzleSession;
+  }, [puzzleSession]);
+
+  useEffect(() => {
+    puzzleProgressRef.current = puzzleProgress;
+  }, [puzzleProgress]);
 
   // Seed & load user decks + pod members' public shared decks upon sign-in
   const refreshSharedDecks = useCallback(async () => {
@@ -528,7 +564,11 @@ function AuthenticatedApp({
 
   // Quick 4-Player Pod vs. 3 AI Bots launch
   const handleQuickBotPod = useCallback(
-    async (playerDeck: Deck, rulesMode: RulesMode = 'auto') => {
+    async (
+      playerDeck: Deck,
+      rulesMode: RulesMode = 'auto',
+      botDifficulty: BotDifficulty = 'standard'
+    ) => {
       const otherDecks = decks.filter((d) => d.id !== playerDeck.id);
       const botDecks: Deck[] = [];
       for (let i = 0; i < 3; i += 1) {
@@ -556,7 +596,7 @@ function AuthenticatedApp({
         uid: string;
         name: string;
         isBot: boolean;
-        botDifficulty: 'standard';
+        botDifficulty: BotDifficulty;
         deck: Deck;
       }> = [];
 
@@ -564,13 +604,13 @@ function AuthenticatedApp({
         const bDeck = botDecks[i];
         const cmdShort = bDeck.commanders[0]?.cardName.split(',')[0];
         const botName = cmdShort ? `${cmdShort} (Bot)` : BOT_NAMES[i];
-        await roomService.addBotToRoom(room.id, botName, bDeck);
+        await roomService.addBotToRoom(room.id, botName, bDeck, botDifficulty);
         botPlayers.push({
           id: `bot-${i + 1}`,
           uid: `bot-${i + 1}`,
           name: botName,
           isBot: true,
-          botDifficulty: 'standard',
+          botDifficulty,
           deck: bDeck,
         });
       }
@@ -593,6 +633,7 @@ function AuthenticatedApp({
           id: seatedBots[idx]?.playerId ?? bp.id,
           uid: seatedBots[idx]?.uid ?? seatedBots[idx]?.playerId ?? bp.uid,
           name: seatedBots[idx]?.displayName ?? bp.name,
+          botDifficulty: seatedBots[idx]?.botDifficulty ?? bp.botDifficulty,
         })),
       ];
 
@@ -683,7 +724,11 @@ function AuthenticatedApp({
   //   floating mana, cycling, manual stack items, and blocking windows.
   // - When Auto-Pass is OFF: optionally skips empty Upkeep & Draw ONLY when the Table Settings toggle
   //   `autoSkipEmptyUpkeepDraw` is ON and `shouldAutoSkipEmptyBeginningStep` confirms zero responses/triggers.
+  const hasPuzzleSession = Boolean(puzzleSession);
+  const hasSandboxSession = Boolean(sandboxSession);
+
   useEffect(() => {
+    if (hasPuzzleSession || hasSandboxSession) return;
     if (!inTableView || !playableGameState) return;
     if (playableGameState.settings.rulesMode === 'full_manual') return;
     if (
@@ -722,6 +767,8 @@ function AuthenticatedApp({
     }, delayMs);
     return () => window.clearTimeout(timer);
   }, [
+    hasPuzzleSession,
+    hasSandboxSession,
     inTableView,
     playableGameState,
     isHost,
@@ -755,7 +802,7 @@ function AuthenticatedApp({
           uid: pid,
           name,
           isBot,
-          botDifficulty: isBot ? ('standard' as const) : undefined,
+          botDifficulty: isBot ? (config.botDifficulty ?? 'standard') : undefined,
           deck: config.seatDecks[idx],
           life: config.startingLife,
           startingMana: config.startingMana,
@@ -873,6 +920,163 @@ function AuthenticatedApp({
     return () => window.clearTimeout(timer);
   }, [sandboxSession]);
 
+  // Launch a Daily or Archive Commander Puzzle into GameTableView (100% local, auto rules mode)
+  const handleLaunchPuzzle = useCallback(
+    (puzzle: PuzzleDefinition) => {
+      const now = new Date().toISOString();
+      const created = createPuzzleGame(puzzle, puzzleCardLookup, user.displayName);
+      const initialState = advanceOpponentPriority(created, puzzle.player.id).state;
+      const outcome = checkPuzzleOutcome(initialState, puzzle);
+
+      const puzzleRoom: GameRoom = {
+        id: `puzzle-room-${puzzle.id}`,
+        code: 'PUZL',
+        name: `Puzzle: ${puzzle.title}`,
+        hostUid: user.uid,
+        hostName: user.displayName,
+        status: 'playing',
+        maxPlayers: initialState.players.length,
+        isSoloGoldfish: false,
+        settings: { ...initialState.settings, rulesMode: 'auto' },
+        seats: initialState.players.map((p, idx) => ({
+          seatIndex: idx,
+          playerId: p.id,
+          uid: p.uid,
+          displayName: p.name,
+          isBot: p.isBot,
+          botDifficulty: p.botDifficulty,
+          deckId: p.deckId,
+          deckName: p.deckName,
+          commanderNames: p.commanders
+            .map((cid) => initialState.cards[cid]?.card.name)
+            .filter((name): name is string => Boolean(name)),
+          ready: true,
+          connected: true,
+        })),
+        actionSequence: initialState.actionSequence,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const nextSession = {
+        puzzle,
+        room: puzzleRoom,
+        state: initialState,
+        initialState,
+        outcome,
+      };
+      puzzleSessionRef.current = nextSession;
+      setActionError(null);
+      setPuzzleSession(nextSession);
+    },
+    [puzzleCardLookup, user.displayName, user.uid]
+  );
+
+  const handleDispatchPuzzleAction = useCallback((action: GameAction) => {
+    const prev = puzzleSessionRef.current;
+    if (!prev) return;
+
+    const result = applyAction(prev.state, action);
+    if (!result.ok) {
+      if (result.error) setActionError(result.error);
+      return;
+    }
+
+    setActionError(null);
+    let nextState = result.state;
+
+    // In local Puzzle Mode, auto-approve Undo requests immediately for smooth 1-click rollback
+    if (
+      action.type === 'REQUEST_UNDO' &&
+      nextState.pendingChoice?.kind === 'undo_approval'
+    ) {
+      const approved = applyAction(nextState, {
+        type: 'RESPOND_UNDO',
+        playerId: prev.puzzle.player.id,
+        choiceId: nextState.pendingChoice.id,
+        approved: true,
+      });
+      if (approved.ok) {
+        nextState = approved.state;
+      }
+    }
+
+    // Automatically resolve opponent priority passes & optimal puzzle blocking
+    nextState = advanceOpponentPriority(nextState, prev.puzzle.player.id).state;
+    const outcome = checkPuzzleOutcome(nextState, prev.puzzle);
+    const nextSession = { ...prev, state: nextState, outcome };
+    puzzleSessionRef.current = nextSession;
+    setPuzzleSession(nextSession);
+  }, []);
+
+  const handleResetPuzzle = useCallback(() => {
+    setActionError(null);
+    const prev = puzzleSessionRef.current;
+    if (!prev) return;
+    const nextSession = {
+      ...prev,
+      state: prev.initialState,
+      outcome: checkPuzzleOutcome(prev.initialState, prev.puzzle),
+    };
+    puzzleSessionRef.current = nextSession;
+    setPuzzleSession(nextSession);
+  }, []);
+
+  // Persist solved puzzle completion & daily streak as soon as engine reports `'solved'`
+  const solvedPuzzle = puzzleSession?.outcome === 'solved' ? puzzleSession.puzzle : null;
+  useEffect(() => {
+    if (!solvedPuzzle) return;
+    const updated = recordPuzzleSolved(
+      solvedPuzzle,
+      getDailyPuzzles(),
+      puzzleProgressRef.current
+    );
+    puzzleProgressRef.current = updated;
+    setPuzzleProgress(updated);
+  }, [solvedPuzzle]);
+
+  const activePuzzle = puzzleSession?.puzzle ?? null;
+  const nextPuzzleCandidate = useMemo(() => {
+    if (!activePuzzle) return null;
+    return pickNextPuzzle(activePuzzle, ALL_PUZZLES, getDailyPuzzles(), puzzleProgress);
+  }, [activePuzzle, puzzleProgress]);
+
+  // Render active Daily / Archive Puzzle inside GameTableView
+  if (puzzleSession) {
+    return (
+      <GameTableView
+        room={puzzleSession.room}
+        gameState={puzzleSession.state}
+        myPlayerId={puzzleSession.puzzle.player.id}
+        isHost
+        puzzleSession={{
+          puzzle: puzzleSession.puzzle,
+          outcome: puzzleSession.outcome,
+          alreadySolved: isPuzzleSolved(puzzleProgress, puzzleSession.puzzle.id),
+          hasNextPuzzle: Boolean(nextPuzzleCandidate),
+          onResetPuzzle: handleResetPuzzle,
+          onNextPuzzle: nextPuzzleCandidate
+            ? () => handleLaunchPuzzle(nextPuzzleCandidate)
+            : undefined,
+          onExitToPuzzles: () => {
+            setActionError(null);
+            puzzleSessionRef.current = null;
+            setPuzzleSession(null);
+            setActiveTab('puzzles');
+          },
+        }}
+        actionFeedback={actionError}
+        onDispatchAction={handleDispatchPuzzleAction}
+        onExitGame={() => {
+          setActionError(null);
+          puzzleSessionRef.current = null;
+          setPuzzleSession(null);
+          setActiveTab('puzzles');
+        }}
+      />
+    );
+  }
+
   // Render local Rules Sandbox / Test Lab table when active
   if (sandboxSession) {
     return (
@@ -976,6 +1180,10 @@ function AuthenticatedApp({
           onQuickSoloGoldfish={handleQuickSoloGoldfish}
           onQuickBotPod={handleQuickBotPod}
         />
+      )}
+
+      {activeTab === 'puzzles' && (
+        <PuzzlesView progress={puzzleProgress} onLaunchPuzzle={handleLaunchPuzzle} />
       )}
 
       {activeTab === 'sandbox' && (

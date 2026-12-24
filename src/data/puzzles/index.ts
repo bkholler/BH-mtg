@@ -1,0 +1,77 @@
+import type { DailyPuzzleSet, PuzzleDefinition } from '@/types';
+import { EASY_PUZZLES } from './easyPuzzles';
+import { MEDIUM_PUZZLES } from './mediumPuzzles';
+import { HARD_PUZZLES } from './hardPuzzles';
+
+export { PUZZLE_CARD_CATALOG, getPuzzleCardLookup, getPuzzleCardByName } from './puzzleCards';
+export { EASY_PUZZLES } from './easyPuzzles';
+export { MEDIUM_PUZZLES } from './mediumPuzzles';
+export { HARD_PUZZLES } from './hardPuzzles';
+
+/** Complete library of all Commander puzzles across Easy, Medium, and Hard tiers. */
+export const ALL_PUZZLES: PuzzleDefinition[] = [
+  ...EASY_PUZZLES,
+  ...MEDIUM_PUZZLES,
+  ...HARD_PUZZLES,
+];
+
+const PUZZLES_BY_ID: Record<string, PuzzleDefinition> = {};
+for (const puzzle of ALL_PUZZLES) {
+  PUZZLES_BY_ID[puzzle.id] = puzzle;
+}
+
+/** Look up a puzzle definition by its canonical ID (e.g. `'easy-01'`). */
+export function getPuzzleById(id: string): PuzzleDefinition | undefined {
+  return PUZZLES_BY_ID[id];
+}
+
+function getTodayUtcDateIso(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/**
+ * Deterministically map a UTC `YYYY-MM-DD` date string to a non-negative monotonic day index
+ * so consecutive calendar days cleanly cycle through every puzzle without back-to-back repeats.
+ */
+function dateIsoToIndex(dateIso: string): number {
+  const m = dateIso.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (m) {
+    const year = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    const day = parseInt(m[3], 10);
+    const epochDays = Math.floor(Date.UTC(year, month - 1, day) / 86_400_000);
+    return Math.abs(epochDays);
+  }
+  // FNV-1a fallback for arbitrary string keys
+  let hash = 2166136261;
+  for (let i = 0; i < dateIso.length; i++) {
+    hash ^= dateIso.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Deterministically select the daily Easy, Medium, and Hard Commander puzzles for a UTC date (`YYYY-MM-DD`).
+ */
+export function getDailyPuzzles(dateIso?: string): DailyPuzzleSet {
+  const resolvedDate = (dateIso && dateIso.trim().length > 0 ? dateIso.trim() : getTodayUtcDateIso());
+  const dayIndex = dateIsoToIndex(resolvedDate);
+
+  const easy = EASY_PUZZLES[dayIndex % EASY_PUZZLES.length];
+  const medium =
+    MEDIUM_PUZZLES.length > 0
+      ? MEDIUM_PUZZLES[(dayIndex + 7) % MEDIUM_PUZZLES.length]
+      : null;
+  const hard =
+    HARD_PUZZLES.length > 0
+      ? HARD_PUZZLES[(dayIndex + 17) % HARD_PUZZLES.length]
+      : null;
+
+  return {
+    dateIso: resolvedDate,
+    easy,
+    medium,
+    hard,
+  };
+}
