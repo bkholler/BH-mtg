@@ -1277,7 +1277,7 @@ export function executeManualTabletopAction(
           turnNumber: next.turnNumber,
         });
         if (action.oracleText !== undefined) {
-          inst.card.oracleText = action.oracleText;
+          inst.card = { ...inst.card, oracleText: action.oracleText };
         }
         if (action.counters) {
           for (const [k, v] of Object.entries(action.counters)) {
@@ -1672,7 +1672,7 @@ export function executeManualTabletopAction(
             tapped: action.tapped,
             turnNumber: next.turnNumber,
           });
-          inst.card.oracleText = '';
+          inst.card = { ...inst.card, oracleText: '' };
           inst.basePowerOverride = action.basePowerOverride;
           inst.baseToughnessOverride = action.baseToughnessOverride;
           next.cards[tokId] = inst;

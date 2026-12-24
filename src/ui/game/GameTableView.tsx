@@ -1,5 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Flag, FlaskConical, LogOut, RotateCcw, Trophy, UserCheck, Users, WifiOff, X, Zap } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  BookOpen,
+  CheckCircle2,
+  Flag,
+  FlaskConical,
+  Lightbulb,
+  LogOut,
+  Puzzle,
+  RotateCcw,
+  Trophy,
+  UserCheck,
+  Users,
+  WifiOff,
+  X,
+  Zap,
+} from 'lucide-react';
 import {
   addYieldedTriggerName,
   arePriorityFlowStatesEqual,
@@ -21,11 +39,14 @@ import {
 } from '@/engine';
 import { TableVfxLayer, useGameVfx } from '@/ui/vfx';
 import { TutorialOverlay, useTutorial } from '@/ui/tutorial';
+import { DIFFICULTY_STYLES, formatPuzzleSolutionSteps } from '@/ui/puzzles';
 import type {
   CardInstance,
   GameAction,
   GameRoom,
   GameState,
+  PuzzleDefinition,
+  PuzzleOutcome,
   RoomSeat,
   StackItem,
   Step,
@@ -67,6 +88,16 @@ interface TablePresenceNotice {
   detail?: string;
 }
 
+export interface GameTablePuzzleSession {
+  puzzle: PuzzleDefinition;
+  outcome: PuzzleOutcome;
+  alreadySolved: boolean;
+  hasNextPuzzle: boolean;
+  onResetPuzzle: () => void;
+  onNextPuzzle?: () => void;
+  onExitToPuzzles: () => void;
+}
+
 export interface GameTableViewProps {
   room: GameRoom;
   gameState: GameState;
@@ -75,6 +106,7 @@ export interface GameTableViewProps {
   sandboxMode?: boolean;
   onSwitchSandboxSeat?: (playerId: string) => void;
   onResetSandbox?: () => void;
+  puzzleSession?: GameTablePuzzleSession | null;
   actionFeedback?: string | null;
   onDispatchAction: (action: GameAction) => void;
   onExitGame: () => void;
@@ -88,6 +120,7 @@ export function GameTableView({
   sandboxMode = false,
   onSwitchSandboxSeat,
   onResetSandbox,
+  puzzleSession = null,
   actionFeedback,
   onDispatchAction,
   onExitGame,
@@ -189,6 +222,25 @@ export function GameTableView({
   const [libraryContextMenu, setLibraryContextMenu] = useState<LibraryContextMenuState | null>(null);
   const [dismissedPeekIds, setDismissedPeekIds] = useState<string[]>([]);
   const [minimizedManualChoice, setMinimizedManualChoice] = useState(false);
+  const [puzzleHintOpen, setPuzzleHintOpen] = useState(false);
+  const [puzzleSolutionOpen, setPuzzleSolutionOpen] = useState(false);
+
+  useEffect(() => {
+    setPuzzleHintOpen(false);
+    setPuzzleSolutionOpen(false);
+  }, [puzzleSession?.puzzle.id]);
+
+  useEffect(() => {
+    if (puzzleSession?.outcome === 'solved') {
+      setPuzzleHintOpen(false);
+    }
+  }, [puzzleSession?.outcome]);
+
+  const puzzleForSolutionSteps = puzzleSession?.puzzle;
+  const puzzleSolutionSteps = useMemo(
+    () => (puzzleForSolutionSteps ? formatPuzzleSolutionSteps(puzzleForSolutionSteps) : []),
+    [puzzleForSolutionSteps],
+  );
 
   useEffect(() => {
     const compactPhone =
@@ -1378,6 +1430,372 @@ export function GameTableView({
         </div>
       )}
 
+      {/* 1.4 Daily Puzzle Mode HUD Banner, Hint/Solution Drawers & Outcome Banner */}
+      {puzzleSession && (() => {
+        const { puzzle, outcome, alreadySolved, hasNextPuzzle, onResetPuzzle, onNextPuzzle, onExitToPuzzles } =
+          puzzleSession;
+        const diffStyle = DIFFICULTY_STYLES[puzzle.difficulty];
+        const isSolved = outcome === 'solved';
+        const isFailed = outcome === 'failed_turn_ended' || outcome === 'failed_lost';
+
+        return (
+          <div className="shrink-0 z-30 flex flex-col">
+            {/* Compact Top Puzzle HUD Strip */}
+            <div
+              data-testid="puzzle-hud-banner"
+              aria-label="Puzzle Mode HUD"
+              className="flex flex-wrap items-center justify-between gap-2 px-2.5 md:px-3 py-1.5 border-b text-xs"
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: diffStyle.border,
+              }}
+            >
+              <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-wrap">
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider shrink-0 border"
+                  style={{
+                    backgroundColor: diffStyle.softBg,
+                    borderColor: diffStyle.border,
+                    color: diffStyle.color,
+                  }}
+                >
+                  <Puzzle className="w-3 h-3" aria-hidden="true" />
+                  {diffStyle.label}
+                </span>
+                <span
+                  className="font-semibold text-xs truncate max-w-[180px] sm:max-w-[260px]"
+                  style={{ color: 'var(--text-primary)' }}
+                  title={puzzle.title}
+                >
+                  {puzzle.title}
+                </span>
+                <span
+                  className="hidden lg:inline-block px-1.5 py-0.5 rounded text-[10px] border truncate max-w-[180px]"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  {puzzle.theme}
+                </span>
+                <span
+                  className="text-[11px] truncate max-w-[240px] sm:max-w-none"
+                  style={{ color: 'var(--text-secondary)' }}
+                  title={puzzle.objective}
+                >
+                  <strong style={{ color: 'var(--text-primary)' }}>Objective:</strong>{' '}
+                  {puzzle.objective}
+                </span>
+                {alreadySolved && outcome === 'in_progress' && (
+                  <span
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border shrink-0"
+                    style={{
+                      backgroundColor: 'rgba(34, 197, 94, 0.14)',
+                      borderColor: 'rgba(34, 197, 94, 0.4)',
+                      color: 'var(--status-success)',
+                    }}
+                  >
+                    <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+                    Solved
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                {!isSolved && (
+                  <button
+                    type="button"
+                    aria-expanded={puzzleHintOpen && !isSolved}
+                    onClick={() => setPuzzleHintOpen((prev) => !prev)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer"
+                    style={
+                      puzzleHintOpen
+                        ? {
+                            backgroundColor: 'rgba(251, 191, 36, 0.2)',
+                            borderColor: 'rgba(251, 191, 36, 0.5)',
+                            color: 'var(--status-warning)',
+                          }
+                        : {
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                          }
+                    }
+                  >
+                    <Lightbulb className="w-3 h-3" aria-hidden="true" />
+                    Hint
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onResetPuzzle}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    borderColor: 'var(--border-strong)',
+                    color: 'var(--text-primary)',
+                  }}
+                  title="Reset puzzle to its initial board state"
+                >
+                  <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                  Reset
+                </button>
+
+                <button
+                  type="button"
+                  aria-expanded={puzzleSolutionOpen}
+                  onClick={() => setPuzzleSolutionOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer"
+                  style={
+                    puzzleSolutionOpen
+                      ? {
+                          backgroundColor: 'rgba(59, 130, 246, 0.2)',
+                          borderColor: 'var(--accent-primary)',
+                          color: 'var(--accent-hover)',
+                        }
+                      : {
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                        }
+                  }
+                >
+                  <BookOpen className="w-3 h-3" aria-hidden="true" />
+                  Solution
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onExitToPuzzles}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-medium border transition-colors cursor-pointer"
+                  style={{
+                    backgroundColor: 'var(--bg-canvas)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <ArrowLeft className="w-3 h-3" aria-hidden="true" />
+                  <span className="hidden sm:inline">Exit Puzzle</span>
+                  <span className="sm:hidden">Exit</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Collapsible Hint Drawer */}
+            {puzzleHintOpen && !isSolved && (
+              <div
+                data-testid="puzzle-hint-panel"
+                className="flex items-start justify-between gap-2 px-3 py-2 border-b text-xs"
+                style={{
+                  backgroundColor: 'rgba(251, 191, 36, 0.1)',
+                  borderColor: 'rgba(251, 191, 36, 0.35)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <Lightbulb
+                    className="w-3.5 h-3.5 mt-0.5 shrink-0"
+                    style={{ color: 'var(--status-warning)' }}
+                    aria-hidden="true"
+                  />
+                  <p className="leading-relaxed">
+                    <strong style={{ color: 'var(--status-warning)' }}>Hint:</strong> {puzzle.hint}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPuzzleHintOpen(false)}
+                  aria-label="Hide hint"
+                  className="p-0.5 rounded hover:bg-white/10 cursor-pointer shrink-0"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Collapsible Solution Walkthrough Drawer */}
+            {puzzleSolutionOpen && (
+              <div
+                data-testid="puzzle-solution-panel"
+                className="px-3 py-2.5 border-b text-xs space-y-2 max-h-[34vh] overflow-y-auto"
+                style={{
+                  backgroundColor: 'var(--bg-elevated)',
+                  borderColor: 'var(--border-strong)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className="inline-flex items-center gap-1.5 font-semibold"
+                    style={{ color: 'var(--accent-hover)' }}
+                  >
+                    <BookOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                    Solution Walkthrough
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPuzzleSolutionOpen(false)}
+                    aria-label="Hide solution"
+                    className="p-0.5 rounded hover:bg-white/10 cursor-pointer shrink-0"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <p className="leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+                  {puzzle.explanation}
+                </p>
+                {puzzleSolutionSteps.length > 0 && (
+                  <ol className="list-decimal list-inside space-y-1 text-[11px] font-mono">
+                    {puzzleSolutionSteps.map((stepText, idx) => (
+                      <li key={`${puzzle.id}-sol-${idx}`} style={{ color: 'var(--text-primary)' }}>
+                        {stepText}
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </div>
+            )}
+
+            {/* Celebratory Solved Banner */}
+            {isSolved && (
+              <div
+                data-testid="puzzle-solved-banner"
+                role="status"
+                aria-live="polite"
+                className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 px-3 py-2.5 border-b text-xs max-h-[38vh] overflow-y-auto"
+                style={{
+                  backgroundColor: 'rgba(34, 197, 94, 0.14)',
+                  borderColor: 'rgba(34, 197, 94, 0.45)',
+                }}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Trophy
+                    className="w-4 h-4 mt-0.5 shrink-0"
+                    style={{ color: 'var(--status-success)' }}
+                    aria-hidden="true"
+                  />
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-bold text-sm" style={{ color: 'var(--status-success)' }}>
+                      Puzzle Solved!
+                    </div>
+                    <p className="leading-relaxed" style={{ color: 'var(--text-primary)' }}>
+                      {puzzle.explanation}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap shrink-0 sm:self-center">
+                  {hasNextPuzzle && onNextPuzzle && (
+                    <button
+                      type="button"
+                      onClick={onNextPuzzle}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: 'var(--status-success)',
+                        color: '#08120c',
+                      }}
+                    >
+                      Next Puzzle
+                      <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onResetPuzzle}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                    Replay
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onExitToPuzzles}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium border cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border-strong)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                    Back to Puzzles
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Turn Ended / Lost Failure Banner */}
+            {isFailed && (
+              <div
+                data-testid="puzzle-failed-banner"
+                role="status"
+                aria-live="polite"
+                className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 px-3 py-2.5 border-b text-xs max-h-[38vh] overflow-y-auto"
+                style={{
+                  backgroundColor: 'rgba(248, 113, 113, 0.14)',
+                  borderColor: 'rgba(248, 113, 113, 0.45)',
+                }}
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle
+                    className="w-4 h-4 mt-0.5 shrink-0"
+                    style={{ color: 'var(--status-damage)' }}
+                    aria-hidden="true"
+                  />
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-bold text-xs sm:text-sm" style={{ color: 'var(--status-damage)' }}>
+                      {outcome === 'failed_lost'
+                        ? 'You were eliminated — try another line!'
+                        : 'Turn ended without lethal — try another line!'}
+                    </div>
+                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      Turn Ended — Try Again. Win on Turn {puzzle.turnNumber ?? 5} to solve this puzzle.
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap shrink-0 sm:self-center">
+                  <button
+                    type="button"
+                    onClick={onResetPuzzle}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--accent-primary)',
+                      color: '#ffffff',
+                    }}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                    Reset Puzzle
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPuzzleHintOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-semibold border cursor-pointer"
+                    style={{
+                      backgroundColor: 'rgba(251, 191, 36, 0.16)',
+                      borderColor: 'rgba(251, 191, 36, 0.45)',
+                      color: 'var(--status-warning)',
+                    }}
+                  >
+                    <Lightbulb className="w-3.5 h-3.5" aria-hidden="true" />
+                    Show Hint
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* 1.5 Sandbox Seat Switcher & Quick Controls Strip (Test Lab mode only) */}
       {sandboxMode && (
         <div
@@ -1527,7 +1945,7 @@ export function GameTableView({
       )}
 
       {/* Reopen Victory Summary bar if user is reviewing final board */}
-      {gameState.status === 'finished' && dismissedVictoryOverlay && (
+      {!puzzleSession && gameState.status === 'finished' && dismissedVictoryOverlay && (
         <div
           className="flex items-center justify-between px-4 py-1.5 border-b text-xs shrink-0"
           style={{
@@ -1947,7 +2365,7 @@ export function GameTableView({
         onDispatchAction={onDispatchAction}
       />
 
-      {gameState.status === 'finished' && !dismissedVictoryOverlay && (
+      {!puzzleSession && gameState.status === 'finished' && !dismissedVictoryOverlay && (
         <VictoryOverlay
           room={room}
           gameState={gameState}
@@ -1959,7 +2377,7 @@ export function GameTableView({
 
       <TutorialOverlay
         controller={tutorial}
-        suppressPrompt={gameState.status !== 'playing' || Boolean(gameState.pendingChoice)}
+        suppressPrompt={Boolean(puzzleSession) || gameState.status !== 'playing' || Boolean(gameState.pendingChoice)}
       />
     </div>
   );

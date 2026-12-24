@@ -414,10 +414,16 @@ export function getExtendedSpellCostReduction(
   } else if (nameLower === 'the great henge') {
     reduction += countMetric(state, player.id, 'greatest_power');
   } else if (nameLower === 'ghalta, primal hunger') {
+    const ghaltaMap =
+      precomputedLayerMap !== undefined
+        ? precomputedLayerMap
+        : hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
       if (!c || isPhasedOut(c) || c.controllerId !== player.id || !isCreature(c.card)) continue;
-      const pt = getEffectivePowerToughness(state, id);
+      const pt = getEffectivePowerToughness(state, id, ghaltaMap);
       if (pt) reduction += Math.max(0, pt.power);
     }
   }
@@ -434,7 +440,6 @@ export function getExtendedSpellCostReduction(
     if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
     if (evalMap?.[id]?.abilitiesRemoved) continue;
     const pName = perm.card.name.toLowerCase();
-    const pOracle = (perm.card.oracleText ?? '').toLowerCase();
     const isOwn = perm.controllerId === player.id;
 
     if (pName === 'helm of awakening') {
@@ -482,6 +487,32 @@ export function getExtendedSpellCostReduction(
           reduction += 1;
         }
       }
+      continue;
+    }
+
+    const rawOracle = perm.card.oracleText ?? '';
+    const pOracle = rawOracle.toLowerCase();
+    // Fast skip for ~97% of permanents: neither a named reducer nor containing "less" in oracle text
+    if (
+      !pOracle.includes('less') &&
+      pName !== 'goblin electromancer' &&
+      pName !== 'baral, chief of compliance' &&
+      pName !== 'primal amulet' &&
+      pName !== 'wadler' &&
+      pName !== 'foundry inspector' &&
+      pName !== 'etherium sculptor' &&
+      pName !== "jhoira's familiar" &&
+      pName !== 'enthusiastic mechanaut' &&
+      pName !== 'emerald medallion' &&
+      pName !== 'jet medallion' &&
+      pName !== 'pearl medallion' &&
+      pName !== 'ruby medallion' &&
+      pName !== 'sapphire medallion' &&
+      pName !== "herald's horn" &&
+      pName !== "urza's incubator" &&
+      pName !== 'goreclaw, terror of qal sisma' &&
+      pName !== 'historic'
+    ) {
       continue;
     }
 
@@ -1845,12 +1876,17 @@ export function executeExtendedScriptedHandler(
   // 28. Draw based on highest power / creature count / ferocious (Return of the Wildspeaker, Rishkar's Expertise, Shamanic Revelation, Garruk's Uprising)
   if (scriptId.startsWith('draw_power_or_count:')) {
     const mode = scriptId.slice('draw_power_or_count:'.length);
+    const drawLayerMap =
+      (mode === 'highest_power' || mode === 'shamanic_revelation' || mode === 'garruks_uprising_etb') &&
+      hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
     if (mode === 'highest_power') {
       let maxP = 0;
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card)) {
-          maxP = Math.max(maxP, getEffectivePowerToughness(state, id)?.power ?? 0);
+          maxP = Math.max(maxP, getEffectivePowerToughness(state, id, drawLayerMap)?.power ?? 0);
         }
       }
       if (maxP > 0) cb.drawCards(state, controllerId, maxP, events);
@@ -1861,7 +1897,7 @@ export function executeExtendedScriptedHandler(
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card)) {
           count++;
-          if ((getEffectivePowerToughness(state, id)?.power ?? 0) >= 4) ferocious++;
+          if ((getEffectivePowerToughness(state, id, drawLayerMap)?.power ?? 0) >= 4) ferocious++;
         }
       }
       if (count > 0) cb.drawCards(state, controllerId, count, events);
@@ -1872,7 +1908,7 @@ export function executeExtendedScriptedHandler(
     } else if (mode === 'garruks_uprising_etb') {
       const hasFour = state.zones.battlefield.some((id) => {
         const c = state.cards[id];
-        return c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card) && (getEffectivePowerToughness(state, id)?.power ?? 0) >= 4;
+        return c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card) && (getEffectivePowerToughness(state, id, drawLayerMap)?.power ?? 0) >= 4;
       });
       if (hasFour) cb.drawCards(state, controllerId, 1, events);
     } else if (mode === 'inspiring_call') {
