@@ -9,7 +9,7 @@ import {
   getLegalActions,
 } from '../index';
 import { computeAutoTapPlan, getManaSourceInfo, parseManaCost } from '../mana';
-import { setInternalTag } from '../sba';
+import { getInternalTagValue, setInternalTag } from '../sba';
 
 function makeCard(partial: Partial<CardData> & { name: string }): CardData {
   const slug = partial.name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
@@ -2585,5 +2585,579 @@ describe('10. Mana (Oxford Comma, Chromatic Lantern, Per-Line Sac, Cabal Coffers
       abilityIndex: 0,
     });
     expect(state.cards[bobJace].counters['loyalty']).toBe(4); // 3 + floor(2 / 2) = 4!
+  });
+});
+
+// ============================================================================
+// 10. AUDITOR REVIEW & CROSS-BRANCH SYNC REGRESSION TESTS (#182/#183/#184/#186/#190)
+// ============================================================================
+
+describe('10. Auditor Review Fixes & Cross-Branch Runtime Hooks', () => {
+  it('blocks land plays from maralen_exiled/free_cast_exile, allows impulse_playable lands, excludes faceDown Elves from Maralen MV cap, and applies cost reductions to any_mana_exile (#182 #2, #184 #4)', () => {
+    const llanowarElves = makeCard({
+      name: 'Llanowar Elves',
+      manaCost: '{G}',
+      cmc: 1,
+      typeLine: 'Creature — Elf Druid',
+      oracleText: '{T}: Add {G}.',
+      colors: ['G'],
+      power: '1',
+      toughness: '1',
+    });
+    const bigElf = makeCard({
+      name: 'Imperious Perfect',
+      manaCost: '{2}{G}',
+      cmc: 3,
+      typeLine: 'Creature — Elf Warrior',
+      oracleText: 'Other Elves you control get +1/+1.',
+      colors: ['G'],
+      power: '2',
+      toughness: '2',
+    });
+    const baral = makeCard({
+      name: 'Baral, Chief of Compliance',
+      manaCost: '{1}{U}',
+      cmc: 2,
+      typeLine: 'Legendary Creature — Human Wizard',
+      oracleText: 'Instant and sorcery spells you cast cost {1} less to cast.',
+      colors: ['U'],
+      power: '1',
+      toughness: '3',
+    });
+    const divination = makeCard({
+      name: 'Divination',
+      manaCost: '{2}{U}',
+      cmc: 3,
+      typeLine: 'Sorcery',
+      oracleText: 'Draw two cards.',
+      colors: ['U'],
+    });
+    const maralenSpell = makeCard({
+      name: 'Test 3MV Sorcery',
+      manaCost: '{2}{G}',
+      cmc: 3,
+      typeLine: 'Sorcery',
+      oracleText: 'Draw a card.',
+      colors: ['G'],
+    });
+
+    let state = setupGame([
+      FOREST,
+      FOREST,
+      FOREST,
+      llanowarElves,
+      bigElf,
+      baral,
+      divination,
+      maralenSpell,
+    ]);
+    const f1 = findCard(state, 'p1', 'Forest');
+    const f2 = findCard(state, 'p1', 'Forest', [f1]);
+    const f3 = findCard(state, 'p1', 'Forest', [f1, f2]);
+
+    // 1. Land exiled via maralen_exiled or free_cast_exile CANNOT be played; impulse_playable CAN!
+    state = moveTo(state, 'p1', f1, 'exile');
+    state = moveTo(state, 'p1', f2, 'exile');
+    state = moveTo(state, 'p1', f3, 'exile');
+    setInternalTag(state.cards[f1], 'maralen_exiled', 'p1');
+    setInternalTag(state.cards[f2], 'free_cast_exile', 'p1');
+    setInternalTag(state.cards[f3], 'impulse_playable', 'p1');
+
+    const legalLands = getLegalActions(state, 'p1').playableLandIds;
+    expect(legalLands).not.toContain(f1);
+    expect(legalLands).not.toContain(f2);
+    expect(legalLands).toContain(f3);
+    expect(applyAction(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: f1 }).ok).toBe(false);
+    expect(applyAction(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: f2 }).ok).toBe(false);
+    state = mustApply(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: f3 });
+    expect(state.cards[f3].zone).toBe('battlefield');
+
+    // 2. Face-down Elf is excluded from Maralen's Elf/Faerie count!
+    const elf1 = findCard(state, 'p1', 'Llanowar Elves');
+    const elf2 = findCard(state, 'p1', 'Imperious Perfect');
+    const spell3 = findCard(state, 'p1', 'Test 3MV Sorcery');
+    state = moveTo(state, 'p1', elf1, 'battlefield');
+    state = moveTo(state, 'p1', elf2, 'battlefield');
+    state.cards[elf2].faceDown = true; // CR 708.2a: face-down creature has NO subtypes!
+    state = moveTo(state, 'p1', spell3, 'exile');
+    setInternalTag(state.cards[spell3], 'maralen_exiled', 'p1');
+    // Only 1 face-up Elf on board (plus 0 mana in pool): 3-MV spell exceeds Maralen's MV<=1 free-cast limit!
+    expect(getLegalActions(state, 'p1').castableSpellIds).not.toContain(spell3);
+    expect(applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: spell3 }).ok).toBe(false);
+
+    // 3. Cost reduction (Baral -{1}) reduces total mana needed for any_mana_exile ({2}{U} -> 2 total paid with {G}{G})!
+    const baralId = findCard(state, 'p1', 'Baral, Chief of Compliance');
+    const divId = findCard(state, 'p1', 'Divination');
+    state = moveTo(state, 'p1', baralId, 'battlefield');
+    state = moveTo(state, 'p1', divId, 'exile');
+    setInternalTag(state.cards[divId], 'impulse_playable', 'p1');
+    setInternalTag(state.cards[divId], 'any_mana_exile', '1');
+    state = giveMana(state, 'p1', { G: 2 }); // Only 2 off-color mana (normally {2}{U} needs 3!)
+    expect(getLegalActions(state, 'p1').castableSpellIds).toContain(divId);
+    const handBefore = state.zones.hands.p1.length;
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: divId });
+    state = resolveAllStack(state);
+    expect(state.players[0].manaPool.G).toBe(0);
+    expect(state.zones.hands.p1.length).toBe(handBefore + 2);
+  });
+
+  it('prevents Court of Ire self-damage, keeps untargeted Rhystic Study triggers fizzle-proof, and preserves opponent-triggered creature +1/+1 counter fallback (#182 #3, #184 #3)', () => {
+    const courtOfIre = makeCard({
+      name: 'Court of Ire',
+      manaCost: '{3}{R}{R}',
+      cmc: 5,
+      typeLine: 'Enchantment',
+      oracleText: 'When Court of Ire enters the battlefield, you become the monarch.\nAt the beginning of your upkeep, Court of Ire deals 2 damage to any target. If you\'re the monarch, it deals 7 damage to that permanent or player instead.',
+      colors: ['R'],
+    });
+    const rhysticStudy = makeCard({
+      name: 'Rhystic Study',
+      manaCost: '{2}{U}',
+      cmc: 3,
+      typeLine: 'Enchantment',
+      oracleText: 'Whenever an opponent casts a spell, you may draw a card unless that player pays {1}.',
+      colors: ['U'],
+    });
+    const oppCounterWatcher = makeCard({
+      name: 'Test Opp Counter Watcher',
+      manaCost: '{2}{G}',
+      cmc: 3,
+      typeLine: 'Enchantment',
+      oracleText: 'Whenever an opponent casts a spell, put a +1/+1 counter on target creature you control.',
+      colors: ['G'],
+    });
+
+    // 1. Court of Ire upkeep trigger targets opponent p2, NEVER controller p1!
+    let state = setupGame([courtOfIre]);
+    const courtId = findCard(state, 'p1', 'Court of Ire');
+    state = moveTo(state, 'p1', courtId, 'battlefield');
+    state = advanceToStep(state, 'upkeep', 'p2');
+    state = advanceToStep(state, 'draw', 'p1'); // advances cleanly through p1's upkeep & resolves Court of Ire!
+    expect(state.players[0].life).toBe(40); // Controller p1 untouched!
+    expect(state.players[1].life).toBeLessThan(40); // Opponent p2 damaged!
+
+    // 2. Untargeted Rhystic Study trigger has targets: [] and resolves even if opponent is eliminated!
+    let rState = setupGame([rhysticStudy, oppCounterWatcher, GRIZZLY_BEARS], [OPT], { p3Cards: [FOREST] });
+    const rsId = findCard(rState, 'p1', 'Rhystic Study');
+    const watchId = findCard(rState, 'p1', 'Test Opp Counter Watcher');
+    const bearId = findCard(rState, 'p1', 'Grizzly Bears');
+    rState = moveTo(rState, 'p1', rsId, 'battlefield');
+    rState = moveTo(rState, 'p1', watchId, 'battlefield');
+    rState = moveTo(rState, 'p1', bearId, 'battlefield');
+
+    // Pass priority to Bob so Bob casts Opt!
+    rState = mustApply(rState, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    const bobOpt = findCard(rState, 'p2', 'Opt');
+    rState = moveTo(rState, 'p2', bobOpt, 'hand');
+    rState = giveMana(rState, 'p2', { U: 1 });
+    rState = mustApply(rState, { type: 'CAST_SPELL', playerId: 'p2', instanceId: bobOpt });
+
+    const rsTrigger = rState.stack.find((s) => s.cardName === 'Rhystic Study');
+    expect(rsTrigger).toBeDefined();
+    expect(rsTrigger!.targets).toHaveLength(0); // Untargeted trigger does NOT attach p2 as target!
+
+    // Pass priority back to Alice, then eliminate Bob via lethal life loss while Rhystic Study & Watcher triggers are on stack!
+    rState = mustApply(rState, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    rState = mustApply(rState, { type: 'MANUAL_ADJUST_LIFE', playerId: 'p1', targetPlayerId: 'p2', delta: -40 });
+    expect(rState.players[1].eliminated).toBe(true);
+    const p1HandBefore = rState.zones.hands.p1.length;
+    rState = resolveAllStack(rState);
+    expect(rState.zones.hands.p1.length).toBeGreaterThan(p1HandBefore);
+    // Opponent-triggered "+1/+1 counter on target creature you control" still buffed p1's Bear!
+    expect(rState.cards[bearId].counters['+1/+1']).toBe(1);
+  });
+
+  it('places dynamic token keywords before :tapped in compilerPatterns so X tapped tokens with keywords keep their keywords (#183 #2)', () => {
+    const tappedTokenSpell = makeCard({
+      name: 'Test Tapped Soldier X',
+      manaCost: '{X}{W}{W}',
+      cmc: 2,
+      typeLine: 'Sorcery',
+      oracleText: 'Create X 1/1 white Soldier creature tokens with lifelink tapped.',
+      colors: ['W'],
+    });
+    const compiled = compileCard(tappedTokenSpell);
+    const scriptIds = compiled.effects.flatMap((e) =>
+      e.actions.filter((a) => a.type === 'scripted_handler').map((a) => (a.type === 'scripted_handler' ? a.scriptId : ''))
+    );
+    const tokenScript = scriptIds.find((s) => s.startsWith('dynamic:create_token:'));
+    expect(tokenScript).toBeDefined();
+    expect(tokenScript!).toMatch(/:lifelink:tapped$/);
+
+    let state = setupGame([tappedTokenSpell]);
+    const spellId = findCard(state, 'p1', 'Test Tapped Soldier X');
+    state = moveTo(state, 'p1', spellId, 'hand');
+    state = giveMana(state, 'p1', { W: 4 });
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: spellId, xValue: 2 });
+    state = resolveAllStack(state);
+    const tokens = state.zones.battlefield
+      .map((id) => state.cards[id])
+      .filter((c) => c.isToken && c.controllerId === 'p1');
+    expect(tokens).toHaveLength(2);
+    for (const tok of tokens) {
+      expect(tok.tapped).toBe(true);
+      expect(getEffectiveKeywords(state, tok.instanceId).map((k) => k.toLowerCase())).toContain('lifelink');
+    }
+  });
+
+  it('caps Morbid Opportunist to 1 trigger on simultaneous Wrath of God and suppresses Blood Artist & self-dies under Humility (#183 #3, #184 #5)', () => {
+    const morbidOpportunist = makeCard({
+      name: 'Morbid Opportunist',
+      manaCost: '{2}{B}',
+      cmc: 3,
+      typeLine: 'Creature — Human Rogue',
+      oracleText: 'Whenever one or more other creatures die, draw a card. This ability triggers only once each turn.',
+      colors: ['B'],
+      power: '1',
+      toughness: '3',
+    });
+    const bloodArtist = makeCard({
+      name: 'Blood Artist',
+      manaCost: '{1}{B}',
+      cmc: 2,
+      typeLine: 'Creature — Vampire',
+      oracleText: 'Whenever Blood Artist or another creature dies, target player loses 1 life and you gain 1 life.',
+      colors: ['B'],
+      power: '0',
+      toughness: '1',
+    });
+    const humility = makeCard({
+      name: 'Humility',
+      manaCost: '{2}{W}{W}',
+      cmc: 4,
+      typeLine: 'Enchantment',
+      oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.',
+      colors: ['W'],
+    });
+    const wrath = makeCard({
+      name: 'Wrath of God',
+      manaCost: '{2}{W}{W}',
+      cmc: 4,
+      typeLine: 'Sorcery',
+      oracleText: 'Destroy all creatures. They can\'t be regenerated.',
+      colors: ['W'],
+    });
+
+    // 1. Morbid Opportunist dying alongside 2 Bears in Wrath of God triggers ONLY ONCE!
+    let mState = setupGame([morbidOpportunist, GRIZZLY_BEARS, GRIZZLY_BEARS, wrath]);
+    const moId = findCard(mState, 'p1', 'Morbid Opportunist');
+    const b1 = findCard(mState, 'p1', 'Grizzly Bears');
+    const b2 = findCard(mState, 'p1', 'Grizzly Bears', [b1]);
+    const wId = findCard(mState, 'p1', 'Wrath of God');
+    mState = moveTo(mState, 'p1', moId, 'battlefield');
+    mState = moveTo(mState, 'p1', b1, 'battlefield');
+    mState = moveTo(mState, 'p1', b2, 'battlefield');
+    mState = moveTo(mState, 'p1', wId, 'hand');
+    mState = giveMana(mState, 'p1', { W: 4 });
+
+    mState = mustApply(mState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: wId });
+    mState = mustApply(mState, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    mState = mustApply(mState, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    expect(mState.stack.filter((s) => s.cardName === 'Morbid Opportunist')).toHaveLength(1);
+
+    // 2. Humility + Blood Artist + 2 Bears + Wrath of God -> ZERO Blood Artist triggers!
+    let hState = setupGame([humility, bloodArtist, GRIZZLY_BEARS, GRIZZLY_BEARS, wrath]);
+    const humId = findCard(hState, 'p1', 'Humility');
+    const baId = findCard(hState, 'p1', 'Blood Artist');
+    const hb1 = findCard(hState, 'p1', 'Grizzly Bears');
+    const hb2 = findCard(hState, 'p1', 'Grizzly Bears', [hb1]);
+    const hwId = findCard(hState, 'p1', 'Wrath of God');
+    hState = moveTo(hState, 'p1', humId, 'battlefield');
+    hState = moveTo(hState, 'p1', baId, 'battlefield');
+    hState = moveTo(hState, 'p1', hb1, 'battlefield');
+    hState = moveTo(hState, 'p1', hb2, 'battlefield');
+    hState = moveTo(hState, 'p1', hwId, 'hand');
+    hState = giveMana(hState, 'p1', { W: 4 });
+
+    hState = mustApply(hState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: hwId });
+    hState = mustApply(hState, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    hState = mustApply(hState, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    expect(hState.stack.filter((s) => s.cardName === 'Blood Artist')).toHaveLength(0);
+    expect(hState.players[1].life).toBe(40);
+  });
+
+  it('narrows "they lose" / "that player loses" triggers to ONLY the triggering opponent in 3-player pods (#183 #4)', () => {
+    const sheoldred = makeCard({
+      name: 'Sheoldred, the Apocalypse',
+      manaCost: '{2}{B}{B}',
+      cmc: 4,
+      typeLine: 'Legendary Creature — Phyrexian Praetor',
+      oracleText: 'Deathtouch\nWhenever you draw a card, you gain 2 life.\nWhenever an opponent draws a card, they lose 2 life.',
+      colors: ['B'],
+      keywords: ['Deathtouch'],
+      power: '4',
+      toughness: '5',
+    });
+    const massacreWurm = makeCard({
+      name: 'Massacre Wurm',
+      manaCost: '{3}{B}{B}{B}',
+      cmc: 6,
+      typeLine: 'Creature — Phyrexian Wurm',
+      oracleText: 'When Massacre Wurm enters the battlefield, creatures your opponents control get -2/-2 until end of turn.\nWhenever a creature an opponent controls dies, that player loses 2 life.',
+      colors: ['B'],
+      power: '6',
+      toughness: '5',
+    });
+
+    let state = setupGame([sheoldred, massacreWurm, LIGHTNING_BOLT], [OPT, GRIZZLY_BEARS], { p3Cards: [FOREST] });
+    const shId = findCard(state, 'p1', 'Sheoldred, the Apocalypse');
+    const mwId = findCard(state, 'p1', 'Massacre Wurm');
+    const bobBear = findCard(state, 'p2', 'Grizzly Bears');
+    state = moveTo(state, 'p1', shId, 'battlefield');
+    state = moveTo(state, 'p1', mwId, 'battlefield');
+    state = moveTo(state, 'p2', bobBear, 'battlefield');
+
+    // Bob casts Opt -> draws 1 card -> ONLY Bob loses 2 life from Sheoldred; Carol (p3) stays at 40!
+    state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    const bobOpt = findCard(state, 'p2', 'Opt');
+    state = moveTo(state, 'p2', bobOpt, 'hand');
+    state = giveMana(state, 'p2', { U: 1 });
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p2', instanceId: bobOpt });
+    state = resolveAllStack(state);
+    expect(state.players[1].life).toBe(38);
+    expect(state.players[2].life).toBe(40);
+
+    // Alice kills Bob's Bear with Lightning Bolt -> ONLY Bob loses 2 life from Massacre Wurm; Carol (p3) stays at 40!
+    const boltId = findCard(state, 'p1', 'Lightning Bolt');
+    state = moveTo(state, 'p1', boltId, 'hand');
+    state = giveMana(state, 'p1', { R: 1 });
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: boltId,
+      targets: [{ type: 'card', instanceId: bobBear }],
+    });
+    state = resolveAllStack(state);
+    expect(state.players[1].life).toBe(36);
+    expect(state.players[2].life).toBe(40);
+  });
+
+  it('scopes Wild Growth strictly to its enchanted land, City of Brass strictly to self-taps, and Suture Priest cleanly by controller (#184 #1, #184 #2)', () => {
+    const wildGrowth = makeCard({
+      name: 'Wild Growth',
+      manaCost: '{G}',
+      cmc: 1,
+      typeLine: 'Enchantment — Aura',
+      oracleText: 'Enchant land\nWhenever enchanted land is tapped for mana, its controller adds an additional {G}.',
+      colors: ['G'],
+    });
+    const overgrowth = makeCard({
+      name: 'Overgrowth',
+      manaCost: '{2}{G}',
+      cmc: 3,
+      typeLine: 'Enchantment — Aura',
+      oracleText: 'Enchant land\nWhenever enchanted land is tapped for mana, its controller adds an additional {G}{G}.',
+      colors: ['G'],
+    });
+    const cityOfBrass = makeCard({
+      name: 'City of Brass',
+      manaCost: '',
+      cmc: 0,
+      typeLine: 'Land',
+      oracleText: 'Whenever City of Brass becomes tapped, it deals 1 damage to you.\n{T}: Add one mana of any color.',
+    });
+    const suturePriest = makeCard({
+      name: 'Suture Priest',
+      manaCost: '{1}{W}',
+      cmc: 2,
+      typeLine: 'Creature — Phyrexian Cleric',
+      oracleText: 'Whenever another creature you control enters, you may gain 1 life.\nWhenever a creature an opponent controls enters, you may have that player lose 1 life.',
+      colors: ['W'],
+      power: '1',
+      toughness: '1',
+    });
+
+    // 1. Wild Growth (static_engine) on Forest A + Overgrowth (compiled tap_for_mana trigger) on Forest C vs unenchanted Forest B, plus City of Brass!
+    let state = setupGame([wildGrowth, overgrowth, cityOfBrass, FOREST, FOREST, FOREST]);
+    const wgId = findCard(state, 'p1', 'Wild Growth');
+    const ogId = findCard(state, 'p1', 'Overgrowth');
+    const cobId = findCard(state, 'p1', 'City of Brass');
+    const forestA = findCard(state, 'p1', 'Forest');
+    const forestB = findCard(state, 'p1', 'Forest', [forestA]);
+    const forestC = findCard(state, 'p1', 'Forest', [forestA, forestB]);
+    state = moveTo(state, 'p1', cobId, 'battlefield');
+    state = moveTo(state, 'p1', forestA, 'battlefield');
+    state = moveTo(state, 'p1', forestB, 'battlefield');
+    state = moveTo(state, 'p1', forestC, 'battlefield');
+    // Cast Wild Growth onto Forest A and Overgrowth onto Forest C so Auras attach cleanly via stack resolution!
+    state = moveTo(state, 'p1', wgId, 'hand');
+    state = moveTo(state, 'p1', ogId, 'hand');
+    state = giveMana(state, 'p1', { G: 4 });
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: wgId,
+      targets: [{ type: 'card', instanceId: forestA }],
+    });
+    state = resolveAllStack(state);
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: ogId,
+      targets: [{ type: 'card', instanceId: forestC }],
+    });
+    state = resolveAllStack(state);
+    expect(state.cards[wgId].attachedTo).toBe(forestA);
+    expect(state.cards[ogId].attachedTo).toBe(forestC);
+
+    // Tap Wild-Growth-enchanted Forest A -> 2 {G} (Overgrowth on Forest C does NOT fire, City of Brass does NOT damage p1!)
+    state = mustApply(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: forestA, color: 'G' });
+    state = resolveAllStack(state);
+    expect(state.players[0].manaPool.G).toBe(2);
+    expect(state.players[0].life).toBe(40);
+
+    // Tap unenchanted Forest B -> ONLY +1 {G} (total 3), neither Wild Growth nor Overgrowth fires!
+    state = mustApply(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: forestB, color: 'G' });
+    state = resolveAllStack(state);
+    expect(state.players[0].manaPool.G).toBe(3);
+    expect(state.players[0].life).toBe(40);
+
+    // Tap Overgrowth-enchanted Forest C -> +3 {G} (1 native + 2 Overgrowth, total 6)!
+    state = mustApply(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: forestC, color: 'G' });
+    state = resolveAllStack(state);
+    expect(state.players[0].manaPool.G).toBe(6);
+    expect(state.players[0].life).toBe(40);
+
+    // Tap City of Brass itself -> deals 1 damage to p1!
+    state = mustApply(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: cobId, color: 'U' });
+    state = resolveAllStack(state);
+    expect(state.players[0].manaPool.U).toBe(1);
+    expect(state.players[0].life).toBe(39);
+
+    // 2. Suture Priest gains 1 life on own creature ETB and drains ONLY opponent on opponent creature ETB!
+    let spState = setupGame([suturePriest, GRIZZLY_BEARS], [GRIZZLY_BEARS]);
+    const spId = findCard(spState, 'p1', 'Suture Priest');
+    const p1Bear = findCard(spState, 'p1', 'Grizzly Bears');
+    spState = moveTo(spState, 'p1', spId, 'battlefield');
+    spState = moveTo(spState, 'p1', p1Bear, 'hand');
+    spState = giveMana(spState, 'p1', { G: 2 });
+    spState = mustApply(spState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: p1Bear });
+    spState = resolveAllStack(spState);
+    expect(spState.players[0].life).toBe(41);
+    expect(spState.players[1].life).toBe(40);
+
+    spState = advanceToStep(spState, 'precombat_main', 'p2');
+    const p2Bear = findCard(spState, 'p2', 'Grizzly Bears');
+    spState = moveTo(spState, 'p2', p2Bear, 'hand');
+    spState = giveMana(spState, 'p2', { G: 2 });
+    spState = mustApply(spState, { type: 'CAST_SPELL', playerId: 'p2', instanceId: p2Bear });
+    spState = resolveAllStack(spState);
+    expect(spState.players[0].life).toBe(41);
+    expect(spState.players[1].life).toBe(39);
+  });
+
+  it('wires cross-branch runtime hooks: EOT keyword stripping, per-turn draw/life counters, self-or-another ETB, exile_at_end_of_combat, and high_tide_turn (#186, #190)', () => {
+    const hexIndest = makeCard({
+      name: 'Test Hexproof Indestructible',
+      manaCost: '{3}{G}',
+      cmc: 4,
+      typeLine: 'Creature — Troll',
+      oracleText: 'Hexproof, indestructible, shroud',
+      colors: ['G'],
+      keywords: ['Hexproof', 'Indestructible', 'Shroud'],
+      power: '4',
+      toughness: '4',
+    });
+    const selfOrAnotherElf = makeCard({
+      name: 'Maralen, Test Seer',
+      manaCost: '{1}{G}',
+      cmc: 2,
+      typeLine: 'Legendary Creature — Elf Wizard',
+      oracleText: 'Whenever Maralen, Test Seer or another Elf or Faerie you control enters, draw a card.',
+      colors: ['G'],
+      power: '2',
+      toughness: '2',
+    });
+    const healingSalve = makeCard({
+      name: 'Test Life Spell',
+      manaCost: '{W}',
+      cmc: 1,
+      typeLine: 'Sorcery',
+      oracleText: 'You gain 3 life.',
+      colors: ['W'],
+    });
+    const island = makeCard({
+      name: 'Island',
+      typeLine: 'Basic Land — Island',
+      oracleText: '({T}: Add {U}.)',
+      colorIdentity: ['U'],
+    });
+    const steamVents = makeCard({
+      name: 'Steam Vents',
+      typeLine: 'Land — Island Mountain',
+      oracleText: '({T}: Add {U} or {R}.)',
+      colorIdentity: ['U', 'R'],
+    });
+
+    let state = setupGame([hexIndest, selfOrAnotherElf, healingSalve, island, steamVents, FOREST, OPT]);
+
+    // 1. EOT keyword stripping via shadowspear_stripped_turn & arcane_lighthouse_stripped_turn (without mutating card.keywords!)
+    const trollId = findCard(state, 'p1', 'Test Hexproof Indestructible');
+    state = moveTo(state, 'p1', trollId, 'battlefield');
+    setInternalTag(state.cards[trollId], 'shadowspear_stripped_turn', String(state.turnNumber));
+    const afterShadowspear = getEffectiveKeywords(state, trollId).map((k) => k.toLowerCase());
+    expect(afterShadowspear).not.toContain('hexproof');
+    expect(afterShadowspear).not.toContain('indestructible');
+    expect(afterShadowspear).toContain('shroud');
+    expect(state.cards[trollId].card.keywords).toEqual(['Hexproof', 'Indestructible', 'Shroud']); // Printed CardData unmutated!
+
+    setInternalTag(state.cards[trollId], 'arcane_lighthouse_stripped_turn', String(state.turnNumber));
+    expect(getEffectiveKeywords(state, trollId).map((k) => k.toLowerCase())).not.toContain('shroud');
+
+    // On turn N+1, keywords return cleanly!
+    const nextTurnState: GameState = { ...state, turnNumber: state.turnNumber + 1 };
+    const nextTurnKws = getEffectiveKeywords(nextTurnState, trollId).map((k) => k.toLowerCase());
+    expect(nextTurnKws).toContain('hexproof');
+    expect(nextTurnKws).toContain('indestructible');
+    expect(nextTurnKws).toContain('shroud');
+
+    // 2. allowsSelfViaOrAnother + draws_t${turn} + life_gained_t${turn}
+    const anchorId = state.players[0].commanders[0];
+    const seerId = findCard(state, 'p1', 'Maralen, Test Seer');
+    state = moveTo(state, 'p1', seerId, 'hand');
+    state = giveMana(state, 'p1', { G: 2, W: 1 });
+    const handBeforeSeer = state.zones.hands.p1.length;
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: seerId });
+    state = resolveAllStack(state);
+    // Seer triggered its own "Whenever ~ or another Elf or Faerie enters, draw a card" ETB!
+    expect(state.zones.hands.p1.length).toBe(handBeforeSeer); // -1 cast + 1 drawn = net 0!
+    const drawsTag = parseInt(getInternalTagValue(state.cards[anchorId], `draws_t${state.turnNumber}`) ?? '0', 10);
+    expect(drawsTag).toBeGreaterThanOrEqual(1);
+
+    const healId = findCard(state, 'p1', 'Test Life Spell');
+    state = moveTo(state, 'p1', healId, 'hand');
+    state = giveMana(state, 'p1', { W: 1 });
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: healId });
+    state = resolveAllStack(state);
+    const lifeTag = parseInt(getInternalTagValue(state.cards[anchorId], `life_gained_t${state.turnNumber}`) ?? '0', 10);
+    expect(lifeTag).toBe(3);
+
+    // 3. high_tide_turn adds +1 {U} to basic Island & multi-color Island (Steam Vents), NOT Forest!
+    const islandId = findCard(state, 'p1', 'Island');
+    const ventsId = findCard(state, 'p1', 'Steam Vents');
+    const forestId = findCard(state, 'p1', 'Forest');
+    state = moveTo(state, 'p1', islandId, 'battlefield');
+    state = moveTo(state, 'p1', ventsId, 'battlefield');
+    state = moveTo(state, 'p1', forestId, 'battlefield');
+    setInternalTag(state.cards[anchorId], 'high_tide_turn', String(state.turnNumber));
+
+    // Auto-tap recognizes 2 Islands can pay {2}{U}{U} (4 mana total)!
+    const htPlan = computeAutoTapPlan(state, 'p1', parseManaCost('{1}{U}{U}{R}'), 0, 0);
+    expect(htPlan).not.toBeNull();
+
+    state = mustApply(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: islandId, color: 'U' });
+    expect(state.players[0].manaPool.U).toBe(2);
+    state = mustApply(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: ventsId, color: 'R' });
+    expect(state.players[0].manaPool.R).toBe(1);
+    expect(state.players[0].manaPool.U).toBe(3); // +1 {U} bonus from High Tide!
+    const gBeforeForest = state.players[0].manaPool.G;
+    state = mustApply(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: forestId, color: 'G' });
+    expect(state.players[0].manaPool.G).toBe(gBeforeForest + 1);
+    expect(state.players[0].manaPool.U).toBe(3); // Unchanged for Forest!
+
+    // 4. exile_at_end_of_combat exiles tagged permanent during end_of_combat cleanup (Delina copies)!
+    setInternalTag(state.cards[trollId], 'exile_at_end_of_combat', String(state.turnNumber));
+    state = advanceToStep(state, 'postcombat_main', 'p1');
+    expect(state.cards[trollId].zone).toBe('exile');
   });
 });

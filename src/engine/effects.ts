@@ -29,6 +29,7 @@ import {
   isPlaneswalker,
   isSorcery,
   registerDynamicStaticResolvers,
+  registerLayerBatchResolver,
 } from './cardUtils';
 import { compileCard } from './compiler';
 import { parseTriggerHeader } from './compilerPatterns';
@@ -40,7 +41,7 @@ import {
   getPlayerExperience,
   getRequiredTargetForDynamicScriptId,
 } from './dynamicRuntime';
-import { evaluateCardCharacteristics } from './layers';
+import { evaluateContinuousEffects } from './layers';
 import { damagePlaneswalker } from './planeswalkers';
 import {
   applyCounterReplacements,
@@ -67,10 +68,7 @@ import {
   shufflePlayerLibrary,
 } from './sba';
 
-export type ExtendedTriggerCondition =
-  | TriggerCondition
-  | 'precombat_main'
-  | 'postcombat_main';
+export type ExtendedTriggerCondition = TriggerCondition;
 
 export interface TriggerContext {
   sourceInstanceId?: string;
@@ -81,6 +79,7 @@ export interface TriggerContext {
   castFromZone?: ZoneType;
   xValue?: number;
   extraObservers?: Array<{ instanceId: string; controllerId: string }>;
+  selfAbilitiesRemoved?: boolean;
 }
 
 /** Hooks registered by `reducer.ts` to avoid ESM cycle between `effects.ts` <-> `mechanics.ts`. */
@@ -99,6 +98,7 @@ registerDynamicStaticResolvers({
   evaluatePTBonus: evaluateDynamicStaticPTBonus,
   evaluateKeywords: evaluateDynamicStaticKeywords,
 });
+registerLayerBatchResolver(evaluateContinuousEffects);
 
 registerZoneTriggerHooks({
   onTokenCreated: (state, tokenInstanceId, controllerId, events) => {
@@ -126,6 +126,7 @@ registerZoneTriggerHooks({
           sourceInstanceId: dead.instanceId,
           actorPlayerId: dead.controllerId,
           extraObservers: preDeathObservers,
+          selfAbilitiesRemoved: dead.abilitiesRemoved,
         },
         events
       );
@@ -154,6 +155,32 @@ function nextDeterministicTokenId(state: GameState, salt = 0): string {
   return candidate;
 }
 
+function getPlayerAnchorCard(state: GameState, playerId: string): CardInstance | null {
+  const player = state.players.find((p) => p.id === playerId);
+  if (player && player.commanders.length > 0) {
+    const cmd = state.cards[player.commanders[0]];
+    if (cmd) return cmd;
+  }
+  for (const inst of Object.values(state.cards)) {
+    if (inst.ownerId === playerId && !inst.isToken) return inst;
+  }
+  return null;
+}
+
+function incrementPlayerTurnCounter(
+  state: GameState,
+  playerId: string,
+  prefix: 'draws_t' | 'life_gained_t',
+  delta: number
+): void {
+  if (delta <= 0) return;
+  const anchor = getPlayerAnchorCard(state, playerId);
+  if (!anchor) return;
+  const key = `${prefix}${state.turnNumber}`;
+  const prev = parseInt(getInternalTagValue(anchor, key) ?? '0', 10) || 0;
+  setInternalTag(anchor, key, String(prev + delta));
+}
+
 /**
  * Draw `count` cards for `playerId`.
  * CR 704.5b: Attempting to draw from an empty library flags `deck_out` for the next SBA check
@@ -177,6 +204,9 @@ export function drawCardsForPlayer(
     }
     const topId = lib[0];
     moveCardToZone(state, topId, 'hand', { events });
+    if (state.status === 'playing') {
+      incrementPlayerTurnCounter(state, playerId, 'draws_t', 1);
+    }
     if (!skipTriggers && state.status === 'playing') {
       fireTriggers(state, 'draw_card', { actorPlayerId: playerId }, events);
     }
@@ -343,6 +373,45 @@ function isModifiedCreature(state: GameState, inst: CardInstance): boolean {
   return false;
 }
 
+type ParsedTriggerHeader = ReturnType<typeof parseTriggerHeader> | ReturnType<typeof parseV4TriggerHeader>;
+
+const parsedTriggerHeaderCache = new Map<string, ParsedTriggerHeader>();
+const effectiveTriggerEventsCache = new Map<string, ExtendedTriggerCondition[]>();
+const cardTriggerEventSetCache = new Map<string, Set<ExtendedTriggerCondition>>();
+const EMPTY_EVENT_SET = new Set<ExtendedTriggerCondition>();
+
+function getParsedTriggerHeader(card: CardData, description: string): ParsedTriggerHeader {
+  const key = `${card.name}::${description}`;
+  if (parsedTriggerHeaderCache.has(key)) {
+    return parsedTriggerHeaderCache.get(key) ?? null;
+  }
+  const headerPart = extractTriggerHeaderPart(description, card.name);
+  const hdr = parseTriggerHeader(headerPart, card) ?? parseV4TriggerHeader(headerPart, card);
+  if (parsedTriggerHeaderCache.size > 4000) parsedTriggerHeaderCache.clear();
+  parsedTriggerHeaderCache.set(key, hdr);
+  return hdr;
+}
+
+function getCardTriggerEventSet(card: CardData): Set<ExtendedTriggerCondition> {
+  if (!card.oracleText && card.typeLine.includes('Basic Land')) return EMPTY_EVENT_SET;
+  const key = `${card.id}::${card.name}::${card.oracleText ?? ''}`;
+  const cached = cardTriggerEventSetCache.get(key);
+  if (cached) return cached;
+  const compiled = compileCard(card);
+  let set: Set<ExtendedTriggerCondition> | null = null;
+  for (const eff of compiled.effects) {
+    if (eff.timing !== 'triggered') continue;
+    for (const ev of resolveEffectiveTriggerEvents(eff, card, compiled.effects)) {
+      if (!set) set = new Set<ExtendedTriggerCondition>();
+      set.add(ev);
+    }
+  }
+  const result = set ?? EMPTY_EVENT_SET;
+  if (cardTriggerEventSetCache.size > 4000) cardTriggerEventSetCache.clear();
+  cardTriggerEventSetCache.set(key, result);
+  return result;
+}
+
 /**
  * Determine which runtime trigger lifecycle events an effect actually listens to,
  * reconciling legacy staple `trigger` tags (`upkeep` on draw-step/main-phase triggers,
@@ -355,97 +424,108 @@ function resolveEffectiveTriggerEvents(
   allEffects?: CompiledCardEffect[]
 ): ExtendedTriggerCondition[] {
   if (eff.timing !== 'triggered') return [];
-  const descLower = (eff.description ?? '').toLowerCase();
-  const idLower = eff.id.toLowerCase();
+  const hasSiblingEtb = Boolean(allEffects?.some((e) => e !== eff && e.timing === 'triggered' && e.trigger === 'etb'));
+  const hasSiblingAtk = Boolean(allEffects?.some((e) => e !== eff && e.timing === 'triggered' && e.trigger === 'attacks'));
+  const cacheKey = `${card.name}::${eff.id}::${eff.trigger ?? ''}::${hasSiblingEtb ? 1 : 0}${hasSiblingAtk ? 1 : 0}::${eff.description}`;
+  const cached = effectiveTriggerEventsCache.get(cacheKey);
+  if (cached) return cached;
 
-  // Dual ETB + Attacks triggers (single compiled effect like `ext_trig:self_etb_or_attacks:` or `t5_kindred_discovery_etb`);
-  // if the card ALREADY declares separate sibling `etb` and `attacks` effects (e.g. Nadaar), keep each on its own trigger!
-  if (
-    idLower.includes('self_etb_or_attacks') ||
-    /\benters(?:\s+the\s+battlefield)?\s+or\s+attacks\b/.test(descLower)
-  ) {
-    const hasSiblingEtb = allEffects?.some((e) => e !== eff && e.timing === 'triggered' && e.trigger === 'etb');
-    const hasSiblingAtk = allEffects?.some((e) => e !== eff && e.timing === 'triggered' && e.trigger === 'attacks');
-    if (eff.trigger === 'etb' && hasSiblingAtk) return ['etb'];
-    if (eff.trigger === 'attacks' && hasSiblingEtb) return ['attacks'];
-    return ['etb', 'attacks'];
-  }
+  const compute = (): ExtendedTriggerCondition[] => {
+    const descLower = (eff.description ?? '').toLowerCase();
+    const idLower = eff.id.toLowerCase();
 
-  // Baral triggers on countering a spell, NEVER on casting any spell
-  if (idLower === 't5_baral_loot' || /\bcounters?\s+a\s+spell\b/.test(descLower)) {
+    // Dual ETB + Attacks triggers (single compiled effect like `ext_trig:self_etb_or_attacks:` or `t5_kindred_discovery_etb`);
+    // if the card ALREADY declares separate sibling `etb` and `attacks` effects (e.g. Nadaar), keep each on its own trigger!
+    if (
+      idLower.includes('self_etb_or_attacks') ||
+      /\benters(?:\s+the\s+battlefield)?\s+or\s+attacks\b/.test(descLower)
+    ) {
+      if (eff.trigger === 'etb' && hasSiblingAtk) return ['etb'];
+      if (eff.trigger === 'attacks' && hasSiblingEtb) return ['attacks'];
+      return ['etb', 'attacks'];
+    }
+
+    // Baral triggers on countering a spell, NEVER on casting any spell
+    if (idLower === 't5_baral_loot' || /\bcounters?\s+a\s+spell\b/.test(descLower)) {
+      return [];
+    }
+
+    // Guardian Project triggers when a nontoken creature ENTERS, not on cast
+    if (idLower === 'guardian_project_trigger') {
+      return ['etb'];
+    }
+
+    // Waste Not triggers on opponent discard, NEVER on draw_card
+    if (
+      idLower === 't2k_waste_not_trig' ||
+      /^whenever\s+(?:an\s+opponent|a\s+player|you)\s+discards?\b/.test(descLower)
+    ) {
+      return ['discard'];
+    }
+
+    // Main phase triggers (e.g. Black Market, v4_your_first_main / v4_your_postcombat_main)
+    if (
+      idLower.includes('v4_your_first_main') ||
+      /\bat\s+(?:the\s+beginning\s+of\s+)?your\s+(?:first|precombat)\s+main\s+phase\b/.test(descLower)
+    ) {
+      return ['precombat_main'];
+    }
+    if (
+      idLower.includes('v4_your_postcombat_main') ||
+      /\bat\s+(?:the\s+beginning\s+of\s+)?your\s+postcombat\s+main\s+phase\b/.test(descLower)
+    ) {
+      return ['postcombat_main'];
+    }
+
+    // Draw step triggers (Kami of the Crescent Moon, Howling Mine, Font of Mythos, Nekusar, Sylvan Library)
+    if (
+      idLower.includes('draw_step') ||
+      /\bat\s+the\s+beginning\s+of\s+(?:your|each\s+player's|each\s+opponent's)\s+draw\s+step\b/.test(descLower)
+    ) {
+      return ['draw_step'];
+    }
+
+    // Beginning of combat triggers (Helm of the Host, Unnatural Growth, Luminarch Aspirant, Eshki)
+    if (
+      idLower === 't5_helm_of_the_host_combat' ||
+      idLower === 't5_unnatural_growth_combat' ||
+      /\bat\s+the\s+beginning\s+of\s+(?:each\s+|your\s+)?combat\b/.test(descLower)
+    ) {
+      return ['beginning_of_combat'];
+    }
+
+    // Mangara triggers on BOTH opponent attacking with 2+ creatures AND casting their 2nd spell
+    if (idLower === 't5_mangara_draw') {
+      return ['attacks', 'cast_spell'];
+    }
+
+    if (eff.trigger) {
+      return [eff.trigger];
+    }
+
+    // Fallback for compiled triggers whose `trigger` field was omitted
+    const hdr = getParsedTriggerHeader(card, eff.description);
+    if (hdr?.baseTrigger) return [hdr.baseTrigger];
+    if (hdr?.kind === 'v4_your_first_main') return ['precombat_main'];
+    if (hdr?.kind === 'v4_your_postcombat_main') return ['postcombat_main'];
     return [];
-  }
+  };
 
-  // Guardian Project triggers when a nontoken creature ENTERS, not on cast
-  if (idLower === 'guardian_project_trigger') {
-    return ['etb'];
-  }
-
-  // Waste Not triggers on opponent discard, NEVER on draw_card
-  if (
-    idLower === 't2k_waste_not_trig' ||
-    /^whenever\s+(?:an\s+opponent|a\s+player|you)\s+discards?\b/.test(descLower)
-  ) {
-    return ['discard'];
-  }
-
-  // Main phase triggers (e.g. Black Market, v4_your_first_main / v4_your_postcombat_main)
-  if (
-    idLower.includes('v4_your_first_main') ||
-    /\bat\s+(?:the\s+beginning\s+of\s+)?your\s+(?:first|precombat)\s+main\s+phase\b/.test(descLower)
-  ) {
-    return ['precombat_main'];
-  }
-  if (
-    idLower.includes('v4_your_postcombat_main') ||
-    /\bat\s+(?:the\s+beginning\s+of\s+)?your\s+postcombat\s+main\s+phase\b/.test(descLower)
-  ) {
-    return ['postcombat_main'];
-  }
-
-  // Draw step triggers (Kami of the Crescent Moon, Howling Mine, Font of Mythos, Nekusar, Sylvan Library)
-  if (
-    idLower.includes('draw_step') ||
-    /\bat\s+the\s+beginning\s+of\s+(?:your|each\s+player's|each\s+opponent's)\s+draw\s+step\b/.test(descLower)
-  ) {
-    return ['draw_step'];
-  }
-
-  // Beginning of combat triggers (Helm of the Host, Unnatural Growth, Luminarch Aspirant, Eshki)
-  if (
-    idLower === 't5_helm_of_the_host_combat' ||
-    idLower === 't5_unnatural_growth_combat' ||
-    /\bat\s+the\s+beginning\s+of\s+(?:each\s+|your\s+)?combat\b/.test(descLower)
-  ) {
-    return ['beginning_of_combat'];
-  }
-
-  // Mangara triggers on BOTH opponent attacking with 2+ creatures AND casting their 2nd spell
-  if (idLower === 't5_mangara_draw') {
-    return ['attacks', 'cast_spell'];
-  }
-
-  if (eff.trigger) {
-    return [eff.trigger];
-  }
-
-  // Fallback for compiled triggers whose `trigger` field was omitted
-  const headerPart = extractTriggerHeaderPart(eff.description, card.name);
-  const hdr = parseTriggerHeader(headerPart, card) ?? parseV4TriggerHeader(headerPart, card);
-  if (hdr?.baseTrigger) return [hdr.baseTrigger];
-  if (hdr?.kind === 'v4_your_first_main') return ['precombat_main'];
-  if (hdr?.kind === 'v4_your_postcombat_main') return ['postcombat_main'];
-  return [];
+  const out = compute();
+  if (effectiveTriggerEventsCache.size > 4000) effectiveTriggerEventsCache.clear();
+  effectiveTriggerEventsCache.set(cacheKey, out);
+  return out;
 }
 
 /** Track once-per-attack-declaration batching for "Whenever you attack" / "Whenever one or more ... attack". */
 function claimAttackBatchOnce(state: GameState, perm: CardInstance, effId: string): boolean {
+  const live = state.cards[perm.instanceId] ?? perm;
   const key = `atk_batch_${effId.replace(/[^a-z0-9_]/gi, '').slice(0, 20)}`;
   const stamp = `${state.turnNumber}@${state.actionSequence}`;
-  if (getInternalTagValue(perm, key) === stamp) {
+  if (getInternalTagValue(live, key) === stamp) {
     return false;
   }
-  setInternalTag(perm, key, stamp);
+  setInternalTag(live, key, stamp);
   return true;
 }
 
@@ -462,9 +542,10 @@ function checkPerTurnDrawTrigger(
   const isActorsTurn = activePlayer?.id === actorPlayerId;
   if (onlyDuringActorsTurn && !isActorsTurn) return false;
 
+  const live = state.cards[perm.instanceId] ?? perm;
   const drawKey = `seen_draws_${actorPlayerId}_t${state.turnNumber}`;
-  const nextCount = (parseInt(getInternalTagValue(perm, drawKey) ?? '0', 10) || 0) + 1;
-  setInternalTag(perm, drawKey, String(nextCount));
+  const nextCount = (parseInt(getInternalTagValue(live, drawKey) ?? '0', 10) || 0) + 1;
+  setInternalTag(live, drawKey, String(nextCount));
 
   if (mode === 'extra') {
     // CR: "except the first one they draw in each of their draw steps"
@@ -528,7 +609,7 @@ function matchesTriggerByKind(
 
       if (kind.startsWith('v4_tribe_etb_')) {
         const tribe = kind.slice('v4_tribe_etb_'.length);
-        const allowsSelfViaOrAnother = /^(?:~|this\s+\w+)\s+or\s+another\b/i.test(rawHdrLower);
+        const allowsSelfViaOrAnother = /^when(?:ever)?\s+(?:~|this\s+\w+)\s+or\s+another\b/i.test(rawHdrLower);
         if (isSelf && allowsSelfViaOrAnother) return true;
         if (excludeSelf && isSelf) return false;
         if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
@@ -1097,6 +1178,18 @@ function matchesTriggerByKind(
     case 'tap_for_mana': {
       const tappedSrc = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!tappedSrc) return false;
+      // Enchanted land aura triggers (Wild Growth, Utopia Sprawl, Overgrowth, Fertile Ground)
+      if (/\benchanted\b/.test(rawHdrLower)) {
+        return perm.attachedTo === tappedSrc.instanceId;
+      }
+      // Self-tap triggers (City of Brass, "Whenever ~ becomes tapped" / "Whenever this land is tapped")
+      const permNameLow = perm.card.name.toLowerCase();
+      if (
+        /\b(?:~|this\s+(?:land|permanent|artifact|creature))\s+(?:is\s+tapped|becomes\s+tapped)\b/.test(rawHdrLower) ||
+        (permNameLow.length >= 3 && rawHdrLower.includes(permNameLow) && /\b(?:becomes\s+tapped|is\s+tapped)\b/.test(rawHdrLower))
+      ) {
+        return tappedSrc.instanceId === perm.instanceId;
+      }
       if (scopeIsOwn && context.actorPlayerId !== perm.controllerId) return false;
       if (scopeIsOpp && context.actorPlayerId === perm.controllerId) return false;
       if (/\bforest\b/.test(rawHdrLower) && !tappedSrc.card.typeLine.toLowerCase().includes('forest')) return false;
@@ -1136,8 +1229,7 @@ function matchesExtendedTrigger(
   context: TriggerContext
 ): boolean {
   const kind = eff.id.split(':')[1] ?? '';
-  const headerPart = extractTriggerHeaderPart(eff.description, perm.card.name);
-  const hdr = parseTriggerHeader(headerPart, perm.card) ?? parseV4TriggerHeader(headerPart, perm.card);
+  const hdr = getParsedTriggerHeader(perm.card, eff.description);
   return matchesTriggerByKind(state, perm, kind, hdr, eff.description, eff.id, condition, context);
 }
 
@@ -1195,8 +1287,20 @@ function matchesScriptedTrigger(
       const minP = nameLower === 'elemental bond' ? 3 : 4;
       return (getEffectivePowerToughness(state, entered.instanceId)?.power ?? 0) >= minP;
     }
-    if (nameLower === 'soul warden' || nameLower === "soul's attendant" || nameLower === 'suture priest') {
+    if (nameLower === 'soul warden' || nameLower === "soul's attendant") {
       return !isSelf && isCreature(entered.card);
+    }
+    if (nameLower === 'suture priest') {
+      if (isSelf || !isCreature(entered.card)) return false;
+      // Legacy combined single effect handles both; split own/opp triggers (e.g. t2k_suture_priest_own_etb / _opp_etb) filter strictly!
+      if (eff.id === 't2k_suture_priest_etb') return true;
+      if (eff.id.includes('_opp_') || /\bopponent\b|\bopposing\b/.test(desc)) {
+        return entered.controllerId !== perm.controllerId;
+      }
+      if (eff.id.includes('_own_') || /\byou\s+control\b|\bunder\s+your\s+control\b|\byour\s+creature\b/.test(desc)) {
+        return entered.controllerId === perm.controllerId;
+      }
+      return true;
     }
     if (nameLower === 'welcoming vampire') {
       if (isSelf || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
@@ -1480,8 +1584,7 @@ function matchesScriptedTrigger(
   }
 
   // --- 2. Standard header parser routing ---
-  const headerPart = extractTriggerHeaderPart(eff.description, perm.card.name);
-  const hdr = parseTriggerHeader(headerPart, perm.card) ?? parseV4TriggerHeader(headerPart, perm.card);
+  const hdr = getParsedTriggerHeader(perm.card, eff.description);
   if (hdr && (!hdr.baseTrigger || hdr.baseTrigger === condition)) {
     return matchesTriggerByKind(state, perm, hdr.kind, hdr, eff.description, eff.id, condition, context);
   }
@@ -1713,8 +1816,34 @@ function matchesScriptedTrigger(
     case 'becomes_target':
       return isSelf;
 
-    case 'tap_for_mana':
-      return context.actorPlayerId === perm.controllerId;
+    case 'tap_for_mana': {
+      const tappedSrc = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
+      if (!tappedSrc) return false;
+      if (/\benchanted\b/.test(desc)) {
+        return perm.attachedTo === tappedSrc.instanceId;
+      }
+      const permNameLow = perm.card.name.toLowerCase();
+      if (
+        /\b(?:~|this\s+(?:land|permanent|artifact|creature))\s+(?:is\s+tapped|becomes\s+tapped)\b/.test(desc) ||
+        (permNameLow.length >= 3 && desc.includes(permNameLow) && /\b(?:becomes\s+tapped|is\s+tapped)\b/.test(desc))
+      ) {
+        return tappedSrc.instanceId === perm.instanceId;
+      }
+      if (!/\ba\s+player\b/.test(desc) && !/\ban\s+opponent\b/.test(desc)) {
+        if (context.actorPlayerId !== perm.controllerId) return false;
+      } else if (/\ban\s+opponent\b/.test(desc) && context.actorPlayerId === perm.controllerId) {
+        return false;
+      }
+      if (/\bforest\b/.test(desc) && !tappedSrc.card.typeLine.toLowerCase().includes('forest')) return false;
+      if (/\bisland\b/.test(desc) && !tappedSrc.card.typeLine.toLowerCase().includes('island')) return false;
+      if (/\bswamp\b/.test(desc) && !tappedSrc.card.typeLine.toLowerCase().includes('swamp')) return false;
+      if (/\bmountain\b/.test(desc) && !tappedSrc.card.typeLine.toLowerCase().includes('mountain')) return false;
+      if (/\bplains\b/.test(desc) && !tappedSrc.card.typeLine.toLowerCase().includes('plains')) return false;
+      if (/\bsnow\s+land\b/.test(desc) && !tappedSrc.card.typeLine.toLowerCase().includes('snow')) return false;
+      if (/\bland\b/.test(desc) && !isLand(tappedSrc.card)) return false;
+      if (/\bcreature\b/.test(desc) && !/\bland\b/.test(desc) && !isCreature(tappedSrc.card)) return false;
+      return true;
+    }
 
     case 'counters_put':
       return context.sourceInstanceId === perm.instanceId || context.actorPlayerId === perm.controllerId;
@@ -1723,6 +1852,22 @@ function matchesScriptedTrigger(
       return false;
   }
 }
+
+const TRIGGER_DOUBLER_NAMES = new Set<string>([
+  'elesh norn, mother of machines',
+  'panharmonicon',
+  'yarok, the desecrated',
+  'isshin, two heavens as one',
+  'wulfgar of icewind dale',
+  'teysa karlov',
+  'drivnod, carnage dominus',
+  'veyran, voice of duality',
+  'harmonic prodigy',
+  'roaming throne',
+  'delney, streetwise lookout',
+  'annie joins up',
+  'gandalf the white',
+]);
 
 /**
  * Compute CR 603.2d trigger multiplier and suppression across all iconic Commander trigger doublers:
@@ -1741,8 +1886,10 @@ function computeTriggerCopies(
 
   for (const bid of state.zones.battlefield) {
     const b = state.cards[bid];
-    if (!b || isPhasedOut(b) || b.faceDown) continue;
+    if (!b || b.faceDown) continue;
     const bName = b.card.name.toLowerCase();
+    if (!TRIGGER_DOUBLER_NAMES.has(bName)) continue;
+    if (isPhasedOut(b)) continue;
 
     // Elesh Norn, Mother of Machines: suppresses opponents' ETB/landfall triggers!
     if (
@@ -1835,6 +1982,54 @@ function computeTriggerCopies(
   return Math.min(copies, 6);
 }
 
+/**
+ * Return true ONLY when a triggered ability genuinely references the triggering/active/attacking/damaged
+ * player (`that player`, `they lose/draw/discard/sacrifice`, `to them`, `its controller`, `its owner`,
+ * or known scripted single-player context triggers).
+ * Prevents (a) attaching an opponent ref to UNTARGETED triggers (`Rhystic Study`, `Smothering Tithe`, `Soul Warden`),
+ * and (b) attaching `p1` as target on own-turn upkeep/end-step targeting triggers (`Court of Ire`).
+ */
+function triggerReferencesContextPlayer(eff: CompiledCardEffect): boolean {
+  const idLower = eff.id.toLowerCase();
+  if (
+    idLower === 'nekusar_draw_step_extra' ||
+    idLower === 'nekusar_opponent_draw_damage' ||
+    idLower === 't2k_howling_mine_draw' ||
+    idLower === 't2k_suture_priest_etb' ||
+    idLower === 't2k_suture_priest_opp_etb' ||
+    idLower === 't2k_underworld_dreams_draw' ||
+    idLower === 't2k_fate_unraveler_draw' ||
+    idLower === 't2k_razorkin_needlehead_draw' ||
+    idLower === 't5_massacre_wurm_dies'
+  ) {
+    return true;
+  }
+  const descLower = (eff.description ?? '').toLowerCase();
+  if (
+    /\b(?:that\s+player|to\s+them|its\s+controller|its\s+owner|they\s+lose|they\s+draw|they\s+discard|they\s+sacrifice|they\s+mill)\b/.test(
+      descLower
+    )
+  ) {
+    return true;
+  }
+  for (const act of eff.actions) {
+    if (act.type === 'scripted_handler') {
+      const sid = act.scriptId.toLowerCase();
+      if (
+        sid.includes(':that_player') ||
+        sid.includes(':its_controller') ||
+        sid.includes(':its_owner') ||
+        sid.includes(':active_player') ||
+        sid.includes(':attacking_player') ||
+        sid.includes(':defending_player')
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Build context-propagated `TargetRef[]` for a triggered ability pushed onto the stack. */
 function buildTriggeredTargets(
   state: GameState,
@@ -1849,46 +2044,50 @@ function buildTriggeredTargets(
 
   const targets: TargetRef[] = [];
   const descLower = (eff.description ?? '').toLowerCase();
+  const refsContextPlayer = triggerReferencesContextPlayer(eff);
 
-  if (condition === 'deals_combat_damage_to_player') {
-    const dmgControllerId =
-      context.actorPlayerId ??
-      (context.sourceInstanceId ? state.cards[context.sourceInstanceId]?.controllerId : undefined);
-    if (/\bits\s+controller\b/.test(descLower) && dmgControllerId) {
-      targets.push({ type: 'player', playerId: dmgControllerId });
-    } else if (context.targetPlayerId && context.targetPlayerId !== perm.controllerId) {
-      targets.push({ type: 'player', playerId: context.targetPlayerId });
-    }
-  } else if (
-    condition === 'draw_step' ||
-    condition === 'upkeep' ||
-    condition === 'end_step' ||
-    condition === 'precombat_main' ||
-    condition === 'postcombat_main'
-  ) {
-    if (context.actorPlayerId) {
-      targets.push({ type: 'player', playerId: context.actorPlayerId });
-    }
-  } else if (
-    condition === 'draw_card' ||
-    condition === 'discard' ||
-    condition === 'cast_spell' ||
-    condition === 'lose_life' ||
-    condition === 'dies' ||
-    condition === 'sacrifice' ||
-    condition === 'etb' ||
-    condition === 'landfall'
-  ) {
-    const actor =
-      context.actorPlayerId ??
-      (context.sourceInstanceId ? state.cards[context.sourceInstanceId]?.controllerId : undefined);
-    if (actor && actor !== perm.controllerId) {
-      targets.push({ type: 'player', playerId: actor });
+  if (refsContextPlayer) {
+    if (condition === 'deals_combat_damage_to_player') {
+      const dmgControllerId =
+        context.actorPlayerId ??
+        (context.sourceInstanceId ? state.cards[context.sourceInstanceId]?.controllerId : undefined);
+      if (/\bits\s+controller\b/.test(descLower) && dmgControllerId) {
+        targets.push({ type: 'player', playerId: dmgControllerId });
+      } else if (context.targetPlayerId && context.targetPlayerId !== perm.controllerId) {
+        targets.push({ type: 'player', playerId: context.targetPlayerId });
+      }
     } else if (
-      actor === perm.controllerId &&
-      (/\bthat\s+player\s+draws\b/.test(descLower) || /\bits\s+controller\s+draws\b/.test(descLower))
+      condition === 'draw_step' ||
+      condition === 'upkeep' ||
+      condition === 'end_step' ||
+      condition === 'precombat_main' ||
+      condition === 'postcombat_main'
     ) {
-      targets.push({ type: 'player', playerId: actor });
+      // ONLY attach active player when trigger genuinely references "that player" / "they" (e.g. Kami, Howling Mine, Nekusar draw step)
+      if (context.actorPlayerId) {
+        targets.push({ type: 'player', playerId: context.actorPlayerId });
+      }
+    } else if (
+      condition === 'draw_card' ||
+      condition === 'discard' ||
+      condition === 'cast_spell' ||
+      condition === 'lose_life' ||
+      condition === 'dies' ||
+      condition === 'sacrifice' ||
+      condition === 'etb' ||
+      condition === 'landfall'
+    ) {
+      const actor =
+        context.actorPlayerId ??
+        (context.sourceInstanceId ? state.cards[context.sourceInstanceId]?.controllerId : undefined);
+      if (actor && actor !== perm.controllerId) {
+        targets.push({ type: 'player', playerId: actor });
+      } else if (
+        actor === perm.controllerId &&
+        (/\bthat\s+player\s+draws\b/.test(descLower) || /\bits\s+controller\s+draws\b/.test(descLower))
+      ) {
+        targets.push({ type: 'player', playerId: actor });
+      }
     }
   }
 
@@ -1926,249 +2125,268 @@ export function fireTriggers(
 ): void {
   if (state.status !== 'playing') return;
 
-  const playerCount = state.players.length;
-  for (let offset = 0; offset < playerCount; offset++) {
-    const pIdx = (state.activePlayerIndex + offset) % playerCount;
-    const player = state.players[pIdx];
-    if (!player || player.eliminated) continue;
-
-    const boardHasLayers = hasActiveLayerEffects(state);
-    const observerEntries: Array<{ perm: CardInstance; onBattlefield: boolean }> = [];
-    const seenIds = new Set<string>();
-
-    for (const bfId of [...state.zones.battlefield]) {
-      const perm = state.cards[bfId];
-      if (!perm || perm.controllerId !== player.id || isPhasedOut(perm)) continue;
-      if (boardHasLayers) {
-        const permChars = evaluateCardCharacteristics(state, bfId);
-        if (permChars?.abilitiesRemoved) continue;
-      }
-      seenIds.add(bfId);
-      observerEntries.push({ perm, onBattlefield: true });
+  // Fast-path: check if ANY battlefield permanent actually listens to `condition` (or has Prowess on cast_spell)
+  const isNonCreatureCast =
+    condition === 'cast_spell' && Boolean(context.spellCard && !isCreature(context.spellCard.card));
+  const bfCandidates: CardInstance[] = [];
+  for (const bfId of state.zones.battlefield) {
+    const perm = state.cards[bfId];
+    if (!perm || perm.faceDown || isPhasedOut(perm)) continue;
+    if (getCardTriggerEventSet(perm.card).has(condition)) {
+      bfCandidates.push(perm);
+    } else if (isNonCreatureCast && isCreature(perm.card)) {
+      bfCandidates.push(perm);
     }
+  }
 
-    // Simultaneous death snapshot observers (e.g. Wrath of God killing Blood Artist + 2 Bears)
-    if (condition === 'dies' && context.extraObservers) {
-      for (const obs of context.extraObservers) {
-        if (obs.controllerId !== player.id) continue;
-        if (seenIds.has(obs.instanceId)) continue;
-        if (obs.instanceId === context.sourceInstanceId) continue; // Self-dies path handles this permanent itself
-        const rawPerm = state.cards[obs.instanceId];
-        if (!rawPerm) continue;
-        seenIds.add(obs.instanceId);
-        observerEntries.push({
-          perm: { ...rawPerm, controllerId: obs.controllerId },
-          onBattlefield: false,
-        });
+  const hasExtraObservers =
+    condition === 'dies' && Boolean(context.extraObservers && context.extraObservers.length > 0);
+
+  if (bfCandidates.length > 0 || hasExtraObservers) {
+    // Evaluate Layer 6 abilitiesRemoved AT MOST ONCE per fireTriggers call (O(N), never O(N^2)!)
+    const layerMap =
+      bfCandidates.length > 0 && hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state)
+        : null;
+
+    const playerCount = state.players.length;
+    for (let offset = 0; offset < playerCount; offset++) {
+      const pIdx = (state.activePlayerIndex + offset) % playerCount;
+      const player = state.players[pIdx];
+      if (!player || player.eliminated) continue;
+
+      const observerEntries: Array<{ perm: CardInstance; tagTarget: CardInstance }> = [];
+      const seenIds = new Set<string>();
+
+      for (const perm of bfCandidates) {
+        if (perm.controllerId !== player.id) continue;
+        if (layerMap?.[perm.instanceId]?.abilitiesRemoved) continue;
+        seenIds.add(perm.instanceId);
+        observerEntries.push({ perm, tagTarget: perm });
       }
-    }
 
-    for (const { perm } of observerEntries) {
-      const compiled = compileCard(perm.card);
-      let firedProwess = false;
-
-      for (const eff of compiled.effects) {
-        if (eff.timing !== 'triggered') continue;
-        const listenedEvents = resolveEffectiveTriggerEvents(eff, perm.card, compiled.effects);
-        if (!listenedEvents.includes(condition)) continue;
-
-        if (eff.id.startsWith('ext_trig:')) {
-          if (!matchesExtendedTrigger(state, perm, eff, condition, context)) continue;
-        } else {
-          if (!matchesScriptedTrigger(state, perm, eff, condition, context)) continue;
+      // Simultaneous death snapshot observers (e.g. Wrath of God killing Blood Artist / Morbid Opportunist + 2 Bears)
+      if (hasExtraObservers && context.extraObservers) {
+        for (const obs of context.extraObservers) {
+          if (obs.controllerId !== player.id) continue;
+          if (seenIds.has(obs.instanceId)) continue;
+          if (obs.instanceId === context.sourceInstanceId) continue; // Self-dies path handles this permanent itself
+          const rawPerm = state.cards[obs.instanceId];
+          if (!rawPerm || rawPerm.faceDown) continue;
+          if (!getCardTriggerEventSet(rawPerm.card).has('dies')) continue;
+          seenIds.add(obs.instanceId);
+          observerEntries.push({
+            perm: { ...rawPerm, controllerId: obs.controllerId },
+            tagTarget: rawPerm,
+          });
         }
+      }
 
-        if (/\bprowess\b/i.test(eff.description)) firedProwess = true;
-        if (state.stack.length > 40) continue;
+      for (const { perm, tagTarget } of observerEntries) {
+        const compiled = compileCard(perm.card);
+        let firedProwess = false;
 
-        // Check CR 603.2d trigger doublers & Elesh Norn suppression FIRST
-        const rawCopies = computeTriggerCopies(state, perm, condition, context, false);
-        if (rawCopies <= 0) continue;
+        for (const eff of compiled.effects) {
+          if (eff.timing !== 'triggered') continue;
+          const listenedEvents = resolveEffectiveTriggerEvents(eff, perm.card, compiled.effects);
+          if (!listenedEvents.includes(condition)) continue;
 
-        // Enforce "This ability triggers only once each turn." AFTER computeTriggerCopies (CR 603.2d + once-per-turn cap!)
-        let triggerCopies = rawCopies;
-        if (/triggers?\s+only\s+once\s+each\s+turn/i.test(eff.description)) {
-          const onceKey = `trig_once_${eff.id.replace(/[^a-z0-9_]/gi, '').slice(0, 24)}`;
-          if (getInternalTagValue(perm, onceKey) === String(state.turnNumber)) {
+          if (eff.id.startsWith('ext_trig:')) {
+            if (!matchesExtendedTrigger(state, perm, eff, condition, context)) continue;
+          } else {
+            if (!matchesScriptedTrigger(state, perm, eff, condition, context)) continue;
+          }
+
+          if (/\bprowess\b/i.test(eff.description)) firedProwess = true;
+          if (state.stack.length > 40) continue;
+
+          // Check CR 603.2d trigger doublers & Elesh Norn suppression FIRST
+          const rawCopies = computeTriggerCopies(state, perm, condition, context, false);
+          if (rawCopies <= 0) continue;
+
+          // Enforce "This ability triggers only once each turn." AFTER computeTriggerCopies on the live `tagTarget`!
+          let triggerCopies = rawCopies;
+          if (/triggers?\s+only\s+once\s+each\s+turn/i.test(eff.description)) {
+            const onceKey = `trig_once_${eff.id.replace(/[^a-z0-9_]/gi, '').slice(0, 24)}`;
+            if (getInternalTagValue(tagTarget, onceKey) === String(state.turnNumber)) {
+              continue;
+            }
+            setInternalTag(tagTarget, onceKey, String(state.turnNumber));
+            triggerCopies = Math.min(1, rawCopies);
+          }
+
+          // CR 605.4a: Triggered mana abilities (e.g. Mirari's Wake / Zendikar Resurgent / Vernal Bloom / Wild Growth) resolve immediately!
+          if (condition === 'tap_for_mana' && isTriggeredManaAbility(eff)) {
+            const manaRecipientId =
+              /\b(?:its\s+controller|that\s+player)\b/i.test(eff.description ?? '') && context.actorPlayerId
+                ? context.actorPlayerId
+                : perm.controllerId;
+            for (let tc = 0; tc < triggerCopies; tc++) {
+              const tempItem: StackItem = {
+                id: `stk_mana_${state.actionSequence}_${perm.instanceId}_${tc}`,
+                kind: 'triggered_ability',
+                sourceInstanceId: perm.instanceId,
+                controllerId: manaRecipientId,
+                cardName: perm.card.name,
+                card: perm.card,
+                abilityText: eff.description,
+                targets: [],
+                automationTier: eff.tier,
+                compiledEffects: [eff],
+                createdAtTurn: state.turnNumber,
+              };
+              for (const act of eff.actions) {
+                executeAction(state, act, tempItem, events);
+              }
+            }
             continue;
           }
-          setInternalTag(perm, onceKey, String(state.turnNumber));
-          triggerCopies = Math.min(1, rawCopies);
-        }
 
-        // CR 605.4a: Triggered mana abilities (e.g. Mirari's Wake / Zendikar Resurgent / Vernal Bloom) resolve immediately!
-        if (condition === 'tap_for_mana' && isTriggeredManaAbility(eff)) {
-          const manaRecipientId =
-            /\b(?:its\s+controller|that\s+player)\b/i.test(eff.description ?? '') && context.actorPlayerId
-              ? context.actorPlayerId
-              : perm.controllerId;
           for (let tc = 0; tc < triggerCopies; tc++) {
-            const tempItem: StackItem = {
-              id: `stk_mana_${state.actionSequence}_${perm.instanceId}_${tc}`,
+            if (state.stack.length > 40) break;
+
+            const inheritedTargets = buildTriggeredTargets(state, perm, eff, condition, context);
+
+            // For Terror of the Peaks, capture the entering creature's power right on trigger creation via xValue
+            let triggerXValue = context.xValue;
+            if (
+              eff.id === 't5_terror_of_the_peaks' &&
+              condition === 'etb' &&
+              context.sourceInstanceId
+            ) {
+              triggerXValue = Math.max(
+                0,
+                getEffectivePowerToughness(state, context.sourceInstanceId)?.power ?? 0
+              );
+            }
+
+            const stackItem: StackItem = {
+              id: `stk_${state.actionSequence}_${state.stack.length + 1}_${perm.instanceId}${tc > 0 ? `_d${tc}` : ''}`,
               kind: 'triggered_ability',
               sourceInstanceId: perm.instanceId,
-              controllerId: manaRecipientId,
+              controllerId: perm.controllerId,
               cardName: perm.card.name,
               card: perm.card,
               abilityText: eff.description,
-              targets: [],
+              targets: inheritedTargets,
+              xValue: triggerXValue,
               automationTier: eff.tier,
               compiledEffects: [eff],
               createdAtTurn: state.turnNumber,
             };
-            for (const act of eff.actions) {
-              executeAction(state, act, tempItem, events);
-            }
-          }
-          continue;
-        }
-
-        for (let tc = 0; tc < triggerCopies; tc++) {
-          if (state.stack.length > 40) break;
-
-          const inheritedTargets = buildTriggeredTargets(state, perm, eff, condition, context);
-
-          // For Terror of the Peaks, capture the entering creature's power right on trigger creation via xValue
-          let triggerXValue = context.xValue;
-          if (
-            eff.id === 't5_terror_of_the_peaks' &&
-            condition === 'etb' &&
-            context.sourceInstanceId
-          ) {
-            triggerXValue = Math.max(
-              0,
-              getEffectivePowerToughness(state, context.sourceInstanceId)?.power ?? 0
-            );
-          }
-
-          const stackItem: StackItem = {
-            id: `stk_${state.actionSequence}_${state.stack.length + 1}_${perm.instanceId}${tc > 0 ? `_d${tc}` : ''}`,
-            kind: 'triggered_ability',
-            sourceInstanceId: perm.instanceId,
-            controllerId: perm.controllerId,
-            cardName: perm.card.name,
-            card: perm.card,
-            abilityText: eff.description,
-            targets: inheritedTargets,
-            xValue: triggerXValue,
-            automationTier: eff.tier,
-            compiledEffects: [eff],
-            createdAtTurn: state.turnNumber,
-          };
-          state.stack.push(stackItem);
-          const msg = `${perm.card.name}'s triggered ability goes on the stack.`;
-          events.push(msg);
-          appendLog(state, 'ability', msg, {
-            actorPlayerId: perm.controllerId,
-            cardName: perm.card.name,
-            instanceId: perm.instanceId,
-          });
-
-          // If an ETB steal trigger (e.g. Agent of Treachery) was cast without explicit targets,
-          // open a targeting PendingChoice so the player selects which permanent to steal.
-          if (
-            tc === 0 &&
-            condition === 'etb' &&
-            inheritedTargets.length === 0 &&
-            !state.pendingChoice &&
-            eff.actions.some(
-              (a) =>
-                a.type === 'scripted_handler' &&
-                (a.scriptId === 'agent_of_treachery' ||
-                  a.scriptId === 'gain_control_permanent' ||
-                  a.scriptId === 'gain_control_creature' ||
-                  a.scriptId === 'gain_control_nonland_permanent')
-            )
-          ) {
-            const isCreatureOnly = eff.actions.some(
-              (a) => a.type === 'scripted_handler' && a.scriptId === 'gain_control_creature'
-            );
-            const isNonland = eff.actions.some(
-              (a) => a.type === 'scripted_handler' && a.scriptId === 'gain_control_nonland_permanent'
-            );
-            const legalIds = state.zones.battlefield.filter((id) => {
-              const c = state.cards[id];
-              if (!c || id === perm.instanceId || !canTargetPermanent(state, id, perm.controllerId)) {
-                return false;
-              }
-              if (isCreatureOnly && !isCreature(c.card)) return false;
-              if (isNonland && isLand(c.card)) return false;
-              return true;
+            state.stack.push(stackItem);
+            const msg = `${perm.card.name}'s triggered ability goes on the stack.`;
+            events.push(msg);
+            appendLog(state, 'ability', msg, {
+              actorPlayerId: perm.controllerId,
+              cardName: perm.card.name,
+              instanceId: perm.instanceId,
             });
-            if (legalIds.length > 0) {
-              state.pendingChoice = {
-                id: `choice_target_${state.actionSequence}_${state.stack.length}`,
-                kind: 'targeting',
-                playerId: perm.controllerId,
-                prompt: `Choose target ${isCreatureOnly ? 'creature' : 'permanent'} to gain control of (${perm.card.name})`,
-                sourceInstanceId: perm.instanceId,
-                stackItemId: stackItem.id,
-                cardName: perm.card.name,
-                minSelections: 1,
-                maxSelections: 1,
-                options: legalIds.map((id, idx) => ({
-                  id: `tgt_${idx}`,
-                  label: state.cards[id]?.card.name ?? id,
-                  description: state.cards[id]?.card.typeLine,
-                  target: { type: 'card', instanceId: id },
-                  instanceId: id,
-                })),
-              };
+
+            // If an ETB steal trigger (e.g. Agent of Treachery) was cast without explicit targets,
+            // open a targeting PendingChoice so the player selects which permanent to steal.
+            if (
+              tc === 0 &&
+              condition === 'etb' &&
+              inheritedTargets.length === 0 &&
+              !state.pendingChoice &&
+              eff.actions.some(
+                (a) =>
+                  a.type === 'scripted_handler' &&
+                  (a.scriptId === 'agent_of_treachery' ||
+                    a.scriptId === 'gain_control_permanent' ||
+                    a.scriptId === 'gain_control_creature' ||
+                    a.scriptId === 'gain_control_nonland_permanent')
+              )
+            ) {
+              const isCreatureOnly = eff.actions.some(
+                (a) => a.type === 'scripted_handler' && a.scriptId === 'gain_control_creature'
+              );
+              const isNonland = eff.actions.some(
+                (a) => a.type === 'scripted_handler' && a.scriptId === 'gain_control_nonland_permanent'
+              );
+              const legalIds = state.zones.battlefield.filter((id) => {
+                const c = state.cards[id];
+                if (!c || id === perm.instanceId || !canTargetPermanent(state, id, perm.controllerId)) {
+                  return false;
+                }
+                if (isCreatureOnly && !isCreature(c.card)) return false;
+                if (isNonland && isLand(c.card)) return false;
+                return true;
+              });
+              if (legalIds.length > 0) {
+                state.pendingChoice = {
+                  id: `choice_target_${state.actionSequence}_${state.stack.length}`,
+                  kind: 'targeting',
+                  playerId: perm.controllerId,
+                  prompt: `Choose target ${isCreatureOnly ? 'creature' : 'permanent'} to gain control of (${perm.card.name})`,
+                  sourceInstanceId: perm.instanceId,
+                  stackItemId: stackItem.id,
+                  cardName: perm.card.name,
+                  minSelections: 1,
+                  maxSelections: 1,
+                  options: legalIds.map((id, idx) => ({
+                    id: `tgt_${idx}`,
+                    label: state.cards[id]?.card.name ?? id,
+                    description: state.cards[id]?.card.typeLine,
+                    target: { type: 'card', instanceId: id },
+                    instanceId: id,
+                  })),
+                };
+              }
             }
           }
         }
-      }
 
-      // Static-granted Prowess (e.g. Sokka granting Prowess to Allies)
-      if (
-        condition === 'cast_spell' &&
-        !firedProwess &&
-        context.actorPlayerId === perm.controllerId &&
-        context.spellCard &&
-        !isCreature(context.spellCard.card) &&
-        isCreature(perm.card) &&
-        hasKeyword(getEffectiveKeywords(state, perm.instanceId), 'prowess') &&
-        state.stack.length <= 40
-      ) {
-        const prowessEff: CompiledCardEffect = {
-          id: `granted_prowess_${perm.instanceId}`,
-          timing: 'triggered',
-          trigger: 'cast_spell',
-          actions: [{ type: 'pump_until_eot', power: 1, toughness: 1, target: 'self' }],
-          description: 'Prowess (Whenever you cast a noncreature spell, this creature gets +1/+1 until end of turn.)',
-          tier: 'compiled',
-        };
-        const copies = computeTriggerCopies(state, perm, 'cast_spell', context, false);
-        for (let pc = 0; pc < copies; pc++) {
-          if (state.stack.length > 40) break;
-          state.stack.push({
-            id: `stk_${state.actionSequence}_${state.stack.length + 1}_${perm.instanceId}_prowess${pc > 0 ? `_d${pc}` : ''}`,
-            kind: 'triggered_ability',
-            sourceInstanceId: perm.instanceId,
-            controllerId: perm.controllerId,
-            cardName: perm.card.name,
-            card: perm.card,
-            abilityText: prowessEff.description,
-            targets: [],
-            automationTier: 'compiled',
-            compiledEffects: [prowessEff],
-            createdAtTurn: state.turnNumber,
-          });
+        // Static-granted Prowess (e.g. Sokka granting Prowess to Allies)
+        if (
+          isNonCreatureCast &&
+          !firedProwess &&
+          context.actorPlayerId === perm.controllerId &&
+          isCreature(perm.card) &&
+          hasKeyword(getEffectiveKeywords(state, perm.instanceId), 'prowess') &&
+          state.stack.length <= 40
+        ) {
+          const prowessEff: CompiledCardEffect = {
+            id: `granted_prowess_${perm.instanceId}`,
+            timing: 'triggered',
+            trigger: 'cast_spell',
+            actions: [{ type: 'pump_until_eot', power: 1, toughness: 1, target: 'self' }],
+            description: 'Prowess (Whenever you cast a noncreature spell, this creature gets +1/+1 until end of turn.)',
+            tier: 'compiled',
+          };
+          const copies = computeTriggerCopies(state, perm, 'cast_spell', context, false);
+          for (let pc = 0; pc < copies; pc++) {
+            if (state.stack.length > 40) break;
+            state.stack.push({
+              id: `stk_${state.actionSequence}_${state.stack.length + 1}_${perm.instanceId}_prowess${pc > 0 ? `_d${pc}` : ''}`,
+              kind: 'triggered_ability',
+              sourceInstanceId: perm.instanceId,
+              controllerId: perm.controllerId,
+              cardName: perm.card.name,
+              card: perm.card,
+              abilityText: prowessEff.description,
+              targets: [],
+              automationTier: 'compiled',
+              compiledEffects: [prowessEff],
+              createdAtTurn: state.turnNumber,
+            });
+          }
         }
       }
     }
   }
 
-  // Self-dies trigger for the permanent (including tokens!) that just died — strictly exclude non-self and creature-only dies triggers on non-creatures!
-  if (condition === 'dies' && context.sourceInstanceId) {
+  // Self-dies trigger for the permanent (including tokens!) that just died — strictly exclude non-self, faceDown, and Layer 6 abilitiesRemoved!
+  if (condition === 'dies' && context.sourceInstanceId && !context.selfAbilitiesRemoved) {
     const deadCard = state.cards[context.sourceInstanceId];
-    if (deadCard && deadCard.zone !== 'battlefield') {
+    if (deadCard && deadCard.zone !== 'battlefield' && !deadCard.faceDown && getCardTriggerEventSet(deadCard.card).has('dies')) {
       const compiled = compileCard(deadCard.card);
       const controllerId = context.actorPlayerId ?? deadCard.ownerId;
       const deadIsCreature = isCreature(deadCard.card);
       for (const eff of compiled.effects) {
         if (eff.timing !== 'triggered') continue;
-        const listened = resolveEffectiveTriggerEvents(eff, deadCard.card);
+        const listened = resolveEffectiveTriggerEvents(eff, deadCard.card, compiled.effects);
         if (!listened.includes('dies')) continue;
 
         const deadNameLower = deadCard.card.name.toLowerCase();
@@ -2278,14 +2496,14 @@ export function fireTriggers(
   }
 
   // Self leaves-the-battlefield trigger for the permanent that just left the battlefield!
-  if (condition === 'leaves_battlefield' && context.sourceInstanceId) {
+  if (condition === 'leaves_battlefield' && context.sourceInstanceId && !context.selfAbilitiesRemoved) {
     const leftCard = state.cards[context.sourceInstanceId];
-    if (leftCard && leftCard.zone !== 'battlefield') {
+    if (leftCard && leftCard.zone !== 'battlefield' && !leftCard.faceDown && getCardTriggerEventSet(leftCard.card).has('leaves_battlefield')) {
       const compiled = compileCard(leftCard.card);
       const controllerId = context.actorPlayerId ?? leftCard.ownerId;
       for (const eff of compiled.effects) {
         if (eff.timing !== 'triggered') continue;
-        const listened = resolveEffectiveTriggerEvents(eff, leftCard.card);
+        const listened = resolveEffectiveTriggerEvents(eff, leftCard.card, compiled.effects);
         if (!listened.includes('leaves_battlefield')) continue;
         const dLow = (eff.description ?? '').toLowerCase();
         if (/\bwhenever\s+another\b|\bopponent\b/.test(dLow)) continue;
@@ -2430,6 +2648,7 @@ function executeScriptedHandler(
         const lifeRep = applyLifeChangeReplacements(state, targetController.id, gain);
         if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
           targetController.life += lifeRep.finalDelta;
+          incrementPlayerTurnCounter(state, targetController.id, 'life_gained_t', lifeRep.finalDelta);
           const msg = `Swords to Plowshares exiles ${target.card.name}; ${targetController.name} gains ${lifeRep.finalDelta} life.`;
           events.push(msg);
           appendLog(state, 'zone', msg, { actorPlayerId: controllerId, cardName: target.card.name });
@@ -3118,6 +3337,7 @@ function executeAction(
         const rep = applyLifeChangeReplacements(state, p.id, act.amount);
         if (!rep.blocked && rep.finalDelta > 0) {
           p.life += rep.finalDelta;
+          incrementPlayerTurnCounter(state, p.id, 'life_gained_t', rep.finalDelta);
           events.push(`${p.name} gains ${rep.finalDelta} life (now ${p.life}).`);
           fireTriggers(state, 'gain_life', { actorPlayerId: p.id }, events);
         }
@@ -3172,7 +3392,7 @@ function executeAction(
           ? stackItem.kind === 'triggered_ability' &&
             explicitTargetPlayer &&
             explicitTargetPlayer !== controllerId &&
-            /\bthat\s+player\s+loses\b/i.test(stackItem.abilityText ?? '')
+            /\b(?:that\s+player\s+loses|they\s+lose)\b/i.test(stackItem.abilityText ?? '')
             ? state.players.filter((p) => p.id === explicitTargetPlayer && !p.eliminated)
             : state.players.filter((p) => p.id !== controllerId && !p.eliminated)
           : act.target === 'each_player'
@@ -3307,7 +3527,11 @@ function executeAction(
         } else if (explicitPlayerId && act.target !== 'creature') {
           const p = state.players.find((pl) => pl.id === explicitPlayerId);
           if (p) applyNonCombatPlayerDmg(p);
-        } else if (stackItem.targets.length === 0) {
+        } else if (
+          act.target === 'creature'
+            ? !stackItem.targets.some((t) => t.type === 'card')
+            : stackItem.targets.length === 0
+        ) {
           // Fallback for untargeted triggers (Underworld Dreams, Fate Unraveler, Razorkin Needlehead, Terror of the Peaks, Mayhem Devil)
           if (act.target === 'creature') {
             const oppCreature = state.zones.battlefield
@@ -3335,6 +3559,7 @@ function executeAction(
         const lifeRep = applyLifeChangeReplacements(state, controller.id, totalDealt);
         if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
           controller.life += lifeRep.finalDelta;
+          incrementPlayerTurnCounter(state, controller.id, 'life_gained_t', lifeRep.finalDelta);
           events.push(`${controller.name} gains ${lifeRep.finalDelta} life from Lifelink.`);
           fireTriggers(state, 'gain_life', { actorPlayerId: controller.id }, events);
         }
@@ -3358,11 +3583,13 @@ function executeAction(
       };
 
       const destroyBatchSimultaneously = (predicate: (c: CardInstance) => boolean) => {
-        // Snapshot all pre-wipe observers BEFORE moving anything to graveyard (CR 603.10a!)
+        // Snapshot all pre-wipe observers BEFORE moving anything to graveyard (CR 603.10a),
+        // filtering out phased-out, face-down, and Layer 6 abilitiesRemoved permanents!
+        const layerMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
         const preWipeObservers: Array<{ instanceId: string; controllerId: string }> = [];
         for (const id of state.zones.battlefield) {
           const c = state.cards[id];
-          if (c && !isPhasedOut(c)) {
+          if (c && !isPhasedOut(c) && !c.faceDown && !layerMap?.[id]?.abilitiesRemoved) {
             preWipeObservers.push({ instanceId: id, controllerId: c.controllerId });
           }
         }
@@ -3370,7 +3597,7 @@ function executeAction(
           .map((id) => state.cards[id])
           .filter((c): c is CardInstance => Boolean(c && !isPhasedOut(c) && predicate(c)));
 
-        const actuallyDied: Array<{ instanceId: string; controllerId: string }> = [];
+        const actuallyDied: Array<{ instanceId: string; controllerId: string; abilitiesRemoved: boolean }> = [];
         for (const perm of dyingPerms) {
           const kws = getEffectiveKeywords(state, perm.instanceId);
           if (hasKeyword(kws, 'indestructible')) {
@@ -3378,6 +3605,7 @@ function executeAction(
             continue;
           }
           const isTok = perm.isToken;
+          const selfAbilitiesRemoved = Boolean(perm.faceDown || layerMap?.[perm.instanceId]?.abilitiesRemoved);
           moveCardToZone(state, perm.instanceId, 'graveyard', {
             events,
             onDied: (deadId, deadCtrl) => {
@@ -3386,11 +3614,20 @@ function executeAction(
                 fireTriggers(
                   state,
                   'dies',
-                  { sourceInstanceId: deadId, actorPlayerId: deadCtrl, extraObservers: preWipeObservers },
+                  {
+                    sourceInstanceId: deadId,
+                    actorPlayerId: deadCtrl,
+                    extraObservers: preWipeObservers,
+                    selfAbilitiesRemoved,
+                  },
                   events
                 );
               } else {
-                actuallyDied.push({ instanceId: deadId, controllerId: deadCtrl });
+                actuallyDied.push({
+                  instanceId: deadId,
+                  controllerId: deadCtrl,
+                  abilitiesRemoved: selfAbilitiesRemoved,
+                });
               }
             },
           });
@@ -3401,7 +3638,12 @@ function executeAction(
           fireTriggers(
             state,
             'dies',
-            { sourceInstanceId: dead.instanceId, actorPlayerId: dead.controllerId, extraObservers: preWipeObservers },
+            {
+              sourceInstanceId: dead.instanceId,
+              actorPlayerId: dead.controllerId,
+              extraObservers: preWipeObservers,
+              selfAbilitiesRemoved: dead.abilitiesRemoved,
+            },
             events
           );
         }
@@ -3634,7 +3876,7 @@ function executeAction(
         let target = getTargetPermanentFromRefs(state, stackItem.targets, controllerId, (c) =>
           isCreature(c.card)
         );
-        if (!target && stackItem.targets.length === 0 && stackItem.kind === 'triggered_ability') {
+        if (!target && !stackItem.targets.some((t) => t.type === 'card') && stackItem.kind === 'triggered_ability') {
           const self = state.cards[stackItem.sourceInstanceId];
           if (
             self &&
@@ -3687,7 +3929,7 @@ function executeAction(
         let target = getTargetPermanentFromRefs(state, stackItem.targets, controllerId, (c) =>
           isCreature(c.card)
         );
-        if (!target && stackItem.targets.length === 0 && stackItem.kind === 'triggered_ability') {
+        if (!target && !stackItem.targets.some((t) => t.type === 'card') && stackItem.kind === 'triggered_ability') {
           target =
             state.zones.battlefield
               .map((id) => state.cards[id])
@@ -3948,6 +4190,11 @@ function hasAnyLegalTargetOnResolution(
     stackItem.kind === 'triggered_ability',
     stackItem.kind === 'activated_ability'
   );
+  // Non-targeting spells/abilities (e.g. untargeted triggered abilities) NEVER fizzle under CR 608.2b!
+  if (reqKind === null && stackItem.kind === 'triggered_ability') {
+    const explicitlyTargets = effects.some((e) => /\btarget\b/i.test(e.description ?? ''));
+    if (!explicitlyTargets) return true;
+  }
   for (const ref of stackItem.targets) {
     if (ref.type === 'player') {
       if (state.players.some((p) => p.id === ref.playerId && !p.eliminated)) return true;

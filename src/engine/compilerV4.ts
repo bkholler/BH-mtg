@@ -1888,7 +1888,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     return { kind: /untapped/i.test(lower) ? 'v4_self_untapped' : 'v4_self_tapped', actorScope: 'self', conditionSlug, abilityWord, rawHeader: working };
   }
   if (/^whenever\s+(?:(?:you|a\s+player)\s+taps?\s+(?:a|an|this)\s+(?:basic\s+|snow\s+)?(?:land|permanent|creature|artifact|swamp|island|plains|mountain|forest)|(?:enchanted|a|an|this)\s+(?:basic\s+|snow\s+)?(?:land|permanent|creature|artifact|plains|island|swamp|mountain|forest)\s+(?:you\s+control\s+)?is\s+tapped)\s+for\s+(?:mana|\{[WUBRGC]\})$/i.test(lower)) {
-    const scope = /\b(?:a\s+player|a\s+(?:basic\s+|snow\s+)?(?:land|plains|island|swamp|mountain|forest)\s+is\s+tapped)\b/i.test(lower) && !/\byou\s+control\b/i.test(lower)
+    const scope = /\b(?:enchanted|a\s+player|a\s+(?:basic\s+|snow\s+)?(?:land|plains|island|swamp|mountain|forest)\s+is\s+tapped)\b/i.test(lower) && !/\byou\s+control\b/i.test(lower)
       ? 'any'
       : 'you';
     return { kind: 'v4_tap_for_mana', baseTrigger: 'tap_for_mana', actorScope: scope, conditionSlug, abilityWord, rawHeader: working };
@@ -3053,9 +3053,21 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   if (/^(?:(?:you|that\s+player|its\s+controller)\s+)?adds?\s+(?:one\s+mana\s+of\s+(?:the\s+chosen\s+color|any\s+(?:color|type)\s+(?:that\s+a\s+land\s+(?:you\s+control|an\s+opponent\s+controls)\s+could\s+produce|that\s+land\s+produced|that\s+that\s+land\s+produced))|an\s+additional\s+(?:one\s+)?mana\s+of\s+any\s+type\s+that\s+land\s+produced)$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:mana_add:any:1' }];
   }
-  const addAdditionalColor = text.match(/^(?:(?:you|that\s+player|its\s+controller)\s+)?adds?\s+an\s+additional\s+\{([WUBRGC])\}$/i);
-  if (addAdditionalColor) {
-    return [{ type: 'scripted_handler', scriptId: `v4:mana_add:${addAdditionalColor[1].toUpperCase()}:1` }];
+  const addAdditionalMana = text.match(
+    /^(?:(?:you|that\s+player|its\s+controller)\s+)?adds?\s+an\s+additional\s+((?:\{[WUBRGC]\})+)$/i
+  );
+  if (addAdditionalMana) {
+    const syms = Array.from(addAdditionalMana[1].matchAll(/\{([WUBRGC])\}/gi)).map((m) =>
+      m[1].toUpperCase()
+    );
+    if (syms.length > 0) {
+      const counts = new Map<string, number>();
+      for (const c of syms) counts.set(c, (counts.get(c) ?? 0) + 1);
+      return Array.from(counts.entries()).map(([c, amt]) => ({
+        type: 'scripted_handler' as const,
+        scriptId: `v4:mana_add:${c}:${amt}`,
+      }));
+    }
   }
   if (/^add\s+an\s+amount\s+of\s+mana\s+of\s+that\s+color\s+equal\s+to\s+your\s+devotion\s+to\s+that\s+color$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:mana_scaled:any:devotion_G' }];

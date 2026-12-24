@@ -1,7 +1,8 @@
 import type { CardInstance, GameState, ManaColor, ManaCost, ManaPool } from '@/types';
 import { getActiveFaceTypeLine, getEffectiveKeywords, hasActiveLayerEffects, hasKeyword, isActiveLand } from './cardUtils';
-import { evaluateCardCharacteristics } from './layers';
+import { evaluateCardCharacteristics, evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import { isPhasedOut } from './replacements';
+import { getInternalTagValue } from './sba';
 
 export const MANA_COLORS: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G', 'C'] as const;
 export const WUBRG_COLORS: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G'] as const;
@@ -286,7 +287,53 @@ export interface ManaSourceInfo {
   painDamage?: number;
   /** If set, painDamage applies only when tapping for one of these colors (e.g. colored modes of Talismans / Painlands). */
   painColors?: ManaColor[];
+  /** Extra {U} added on top of the tapped mana (e.g. High Tide on a multi-color Island). */
+  highTideBonusBlue?: number;
+  /** Extra mana added on top of the tapped mana by attached land Auras (e.g. Wild Growth / Utopia Sprawl). */
+  bonusMana?: ManaColor[];
   priority: number; // Lower = tap first (basic lands before multi-lands before rocks before pain sources)
+}
+
+function getAttachedLandAuraBonusMana(
+  state: GameState,
+  landInstanceId: string,
+  layerMap?: Record<string, ComputedCardCharacteristics> | null
+): ManaColor[] {
+  const out: ManaColor[] = [];
+  for (const id of state.zones.battlefield) {
+    const aura = state.cards[id];
+    if (!aura || aura.attachedTo !== landInstanceId || isPhasedOut(aura) || aura.faceDown) continue;
+    if (layerMap?.[id]?.abilitiesRemoved) continue;
+    const n = aura.card.name.toLowerCase();
+    if (n === 'wild growth') {
+      out.push('G');
+    } else if (n === 'utopia sprawl') {
+      const chosen = (getInternalTagValue(aura, 'chosen_color') ?? 'G').toUpperCase();
+      const color: ManaColor =
+        chosen === 'W' || chosen === 'U' || chosen === 'B' || chosen === 'R' || chosen === 'G'
+          ? chosen
+          : 'G';
+      out.push(color);
+    }
+  }
+  return out;
+}
+
+/** Count active High Tide effects on the current turn (`__high_tide_turn:<turnNumber>`). */
+export function getActiveHighTideCount(state: GameState): number {
+  const turnStr = String(state.turnNumber);
+  let count = 0;
+  for (const inst of Object.values(state.cards)) {
+    if (!inst.notes || !inst.notes.includes('__high_tide_turn:')) continue;
+    const val = getInternalTagValue(inst, 'high_tide_turn');
+    if (val === turnStr) {
+      count += 1;
+    } else if (val && val.startsWith(`${turnStr}:`)) {
+      const n = parseInt(val.slice(turnStr.length + 1), 10);
+      if (!Number.isNaN(n) && n > 0) count += n;
+    }
+  }
+  return count;
 }
 
 /**
@@ -296,12 +343,71 @@ export interface ManaSourceInfo {
 export function getManaSourceInfo(
   state: GameState,
   instance: CardInstance,
-  playerId: string
+  playerId: string,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
+  precomputedHighTideCount?: number
 ): ManaSourceInfo | null {
   if (instance.zone !== 'battlefield') return null;
   if (instance.controllerId !== playerId) return null;
   if (instance.tapped) return null;
   if (isPhasedOut(instance)) return null;
+
+  // Evaluate CR 613 Layer 4/6 effects only when global/local layer effects are present
+  const layerChars =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap?.[instance.instanceId] ?? null
+      : hasActiveLayerEffects(state, instance.instanceId)
+        ? evaluateCardCharacteristics(state, instance.instanceId)
+        : null;
+
+  const isLandCard = layerChars ? layerChars.isLand : isActiveLand(instance);
+  const effectiveTypeLineLower = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
+  const isIslandLand =
+    isLandCard &&
+    ((layerChars?.subtypes ?? []).some((s) => s.toLowerCase() === 'island') ||
+      /\bisland\b/i.test(effectiveTypeLineLower));
+
+  const applyHighTideIfIsland = (info: ManaSourceInfo | null): ManaSourceInfo | null => {
+    if (!info) return null;
+    let res = info;
+    if (isIslandLand) {
+      const htCount =
+        precomputedHighTideCount !== undefined ? precomputedHighTideCount : getActiveHighTideCount(state);
+      if (htCount > 0) {
+        if (res.colors.length === 1 && res.colors[0] === 'U' && !res.producesMultiBundle) {
+          res = { ...res, amount: res.amount + htCount };
+        } else {
+          res = {
+            ...res,
+            highTideBonusBlue: (res.highTideBonusBlue ?? 0) + htCount,
+          };
+        }
+      }
+    }
+    if (isLandCard) {
+      const auraBonus = getAttachedLandAuraBonusMana(state, instance.instanceId, precomputedLayerMap);
+      if (auraBonus.length > 0) {
+        const remainingBonus: ManaColor[] = [];
+        let extraSameColor = 0;
+        for (const c of auraBonus) {
+          if (res.colors.length === 1 && res.colors[0] === c && !res.producesMultiBundle) {
+            extraSameColor += 1;
+          } else {
+            remainingBonus.push(c);
+          }
+        }
+        if (extraSameColor > 0 || remainingBonus.length > 0) {
+          res = {
+            ...res,
+            amount: res.amount + extraSameColor,
+            bonusMana:
+              remainingBonus.length > 0 ? [...(res.bonusMana ?? []), ...remainingBonus] : res.bonusMana,
+          };
+        }
+      }
+    }
+    return res;
+  };
 
   // Helper: union CR 613 Layer 4/6 granted mana (Urborg -> B, Yavimaya -> G, Dryad -> WUBRG, Chromatic Lantern, Ashaya -> G)
   const withLayerMana = (info: ManaSourceInfo | null): ManaSourceInfo | null => {
@@ -331,10 +437,6 @@ export function getManaSourceInfo(
     };
   };
 
-  // Evaluate CR 613 Layer 4/6 effects only when global/local layer effects are present
-  const layerChars = hasActiveLayerEffects(state, instance.instanceId)
-    ? evaluateCardCharacteristics(state, instance.instanceId)
-    : null;
   const isCreatureCard = layerChars
     ? layerChars.isCreature
     : instance.card.typeLine.toLowerCase().includes('creature');
@@ -350,23 +452,22 @@ export function getManaSourceInfo(
   if (layerChars?.abilitiesRemoved) {
     if (layerChars.producedMana.length > 0) {
       const unique = Array.from(new Set(layerChars.producedMana));
-      return {
+      return applyHighTideIfIsland({
         instanceId: instance.instanceId,
         colors: unique,
         amount: 1,
         anyColor: unique.filter((c) => c !== 'C').length >= 5,
         requiresGenericInput: 0,
         priority: 12,
-      };
+      });
     }
     return null;
   }
 
-  const baseInfo = getPrintedManaSourceInfo(state, instance, playerId, layerChars);
+  const baseInfo = getPrintedManaSourceInfo(state, instance, playerId, layerChars, precomputedLayerMap);
   const afterLayer = withLayerMana(baseInfo);
 
   // Chromatic Lantern grants lands "{T}: Add one mana of any color" WITHOUT overriding native multi-mana (Ancient Tomb / Gaea's Cradle / Cabal Coffers)!
-  const isLandCard = layerChars ? layerChars.isLand : isActiveLand(instance);
   if (isLandCard) {
     const hasChromaticLantern = state.zones.battlefield.some((id) => {
       const c = state.cards[id];
@@ -379,14 +480,14 @@ export function getManaSourceInfo(
     });
     if (hasChromaticLantern) {
       if (!afterLayer) {
-        return {
+        return applyHighTideIfIsland({
           instanceId: instance.instanceId,
           colors: ['W', 'U', 'B', 'R', 'G'],
           amount: 1,
           anyColor: true,
           requiresGenericInput: 0,
           priority: 25,
-        };
+        });
       }
       const mergedColors = Array.from(new Set([...afterLayer.colors, ...WUBRG_COLORS]));
       const preserveBase =
@@ -394,12 +495,12 @@ export function getManaSourceInfo(
         (afterLayer.amount > 1 || afterLayer.producesMultiBundle || afterLayer.painDamage
           ? [...afterLayer.colors]
           : undefined);
-      return {
+      return applyHighTideIfIsland({
         ...afterLayer,
         colors: mergedColors,
         baseColors: preserveBase,
         anyColor: true,
-      };
+      });
     }
   }
 
@@ -421,29 +522,29 @@ export function getManaSourceInfo(
     }
     if (grantsAnyColorToCreature) {
       if (!afterLayer) {
-        return {
+        return applyHighTideIfIsland({
           instanceId: instance.instanceId,
           colors: ['W', 'U', 'B', 'R', 'G'],
           amount: 1,
           anyColor: true,
           requiresGenericInput: 0,
           priority: 36,
-        };
+        });
       }
       const mergedColors = Array.from(new Set([...afterLayer.colors, ...WUBRG_COLORS]));
       const preserveBase =
         afterLayer.baseColors ??
         (afterLayer.amount > 1 || afterLayer.producesMultiBundle ? [...afterLayer.colors] : undefined);
-      return {
+      return applyHighTideIfIsland({
         ...afterLayer,
         colors: mergedColors,
         baseColors: preserveBase,
         anyColor: true,
-      };
+      });
     }
   }
 
-  return afterLayer;
+  return applyHighTideIfIsland(afterLayer);
 }
 
 function lineCostHasSacrifice(line: string): boolean {
@@ -456,7 +557,8 @@ function getPrintedManaSourceInfo(
   state: GameState,
   instance: CardInstance,
   playerId: string,
-  layerChars: ReturnType<typeof evaluateCardCharacteristics> | null
+  layerChars: ReturnType<typeof evaluateCardCharacteristics> | null,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): ManaSourceInfo | null {
   const typeLine = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
   const nameLower = instance.card.name.toLowerCase();
@@ -762,11 +864,17 @@ function getPrintedManaSourceInfo(
   }
 
   if (nameLower === 'cabal coffers') {
+    const coffersLayerMap =
+      precomputedLayerMap !== undefined
+        ? precomputedLayerMap
+        : hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state)
+          : null;
     let swamps = 0;
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
       if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
-      const chars = hasActiveLayerEffects(state, id) ? evaluateCardCharacteristics(state, id) : null;
+      const chars = coffersLayerMap?.[id] ?? null;
       const tl = (chars?.typeLine ?? c.card.typeLine).toLowerCase();
       if (tl.includes('swamp')) swamps++;
     }
@@ -982,6 +1090,8 @@ export interface AutoTapPlan {
     bundle?: ManaColor[];
     consumedColors?: ManaColor[];
     painDamage?: number;
+    bonusBlue?: number;
+    bonusMana?: ManaColor[];
   }>;
   resultingPool: ManaPool;
 }
@@ -1014,12 +1124,14 @@ export function computeAutoTapPlan(
     return { taps: [], resultingPool: workingPool };
   }
 
-  // Gather all currently available mana sources
+  // Gather all currently available mana sources (evaluate layers & High Tide ONCE!)
+  const boardLayerMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
+  const highTideCount = getActiveHighTideCount(state);
   const sources: ManaSourceInfo[] = [];
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst) continue;
-    const info = getManaSourceInfo(state, inst, playerId);
+    const info = getManaSourceInfo(state, inst, playerId, boardLayerMap, highTideCount);
     if (info) sources.push(info);
   }
 
@@ -1030,6 +1142,7 @@ export function computeAutoTapPlan(
   const taps: AutoTapPlan['taps'] = [];
 
   // Step 1a: Satisfy strict colored/colorless/phyrexian pip needs first
+  const strictRequired: ManaPool = { W: cost.W, U: cost.U, B: cost.B, R: cost.R, G: cost.G, C: cost.C };
   const strictNeeded: ManaColor[] = [];
   for (const c of MANA_COLORS) {
     const deficit = Math.max(0, cost[c] - workingPool[c]);
@@ -1039,6 +1152,7 @@ export function computeAutoTapPlan(
   }
   if (cost.phyrexian) {
     for (const c of cost.phyrexian) {
+      strictRequired[c] += 1;
       strictNeeded.push(c);
     }
   }
@@ -1046,9 +1160,15 @@ export function computeAutoTapPlan(
   const tapSourceForColor = (chosen: ManaSourceInfo, color: ManaColor) => {
     used.add(chosen.instanceId);
     const usesGrantedMode = Boolean(chosen.baseColors && !chosen.baseColors.includes(color));
+    const bonusBlue = chosen.highTideBonusBlue && chosen.highTideBonusBlue > 0 ? chosen.highTideBonusBlue : 0;
+    const bonusMana = chosen.bonusMana && chosen.bonusMana.length > 0 ? chosen.bonusMana : undefined;
     if (chosen.producesMultiBundle && !usesGrantedMode) {
       for (const c of chosen.producesMultiBundle) {
         workingPool[c] += 1;
+      }
+      if (bonusBlue > 0) workingPool.U += bonusBlue;
+      if (bonusMana) {
+        for (const bc of bonusMana) workingPool[bc] += 1;
       }
       taps.push({
         instanceId: chosen.instanceId,
@@ -1056,21 +1176,32 @@ export function computeAutoTapPlan(
         amount: chosen.amount,
         bundle: chosen.producesMultiBundle,
         painDamage: getPainForTap(chosen, color),
+        bonusBlue: bonusBlue > 0 ? bonusBlue : undefined,
+        bonusMana,
       });
     } else {
       const amt = getAmountForTap(chosen, color);
       workingPool[color] += amt;
+      if (bonusBlue > 0) workingPool.U += bonusBlue;
+      if (bonusMana) {
+        for (const bc of bonusMana) workingPool[bc] += 1;
+      }
       taps.push({
         instanceId: chosen.instanceId,
         color,
         amount: amt,
         painDamage: getPainForTap(chosen, color),
+        bonusBlue: bonusBlue > 0 ? bonusBlue : undefined,
+        bonusMana,
       });
     }
   };
 
   for (const needed of strictNeeded) {
     if (canPayManaCost(workingPool, cost, additionalGeneric, xValue)) break;
+    // Multi-mana / bonus-mana sources (High Tide Island, Wild Growth Forest, Sol Ring, multi-bundles)
+    // can satisfy multiple pips of `needed` in one tap — don't waste dual lands re-satisfying it!
+    if (workingPool[needed] >= strictRequired[needed]) continue;
 
     const candidates = sources
       .filter(

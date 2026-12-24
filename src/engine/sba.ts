@@ -9,6 +9,7 @@ import {
   createTokenCardInstance,
   getEffectiveKeywords,
   getEffectivePowerToughness,
+  hasActiveLayerEffects,
   hasKeyword,
   isActiveCreature,
   isArtifact,
@@ -19,6 +20,7 @@ import {
   isLegendary,
   isPlaneswalker,
 } from './cardUtils';
+import { evaluateContinuousEffects } from './layers';
 import {
   applyCounterReplacements,
   applyTokenReplacements,
@@ -56,7 +58,7 @@ export interface ZoneTriggerHooks {
   ) => void;
   onSimultaneousBatchDied?: (
     state: GameState,
-    diedBatch: Array<{ instanceId: string; controllerId: string }>,
+    diedBatch: Array<{ instanceId: string; controllerId: string; abilitiesRemoved?: boolean }>,
     preDeathObservers: Array<{ instanceId: string; controllerId: string }>,
     events: string[]
   ) => void;
@@ -671,10 +673,6 @@ export function runStateBasedActions(
     // 2. Creature lethal damage, <= 0 toughness, Planeswalker 0 loyalty, counter annihilation
     // Snapshot battlefield BEFORE simultaneous SBA deaths so Blood Artist / Zulaport see all dying creatures (CR 603.10a)!
     const bfSnapshot = [...state.zones.battlefield];
-    const preDeathObservers = bfSnapshot
-      .map((id) => state.cards[id])
-      .filter((c): c is CardInstance => Boolean(c && c.zone === 'battlefield' && !isPhasedOut(c)))
-      .map((c) => ({ instanceId: c.instanceId, controllerId: c.controllerId }));
     const sbaDyingIds: Array<{ id: string; msg: string; cardName: string; prevCtrl: string }> = [];
 
     for (const id of bfSnapshot) {
@@ -745,33 +743,71 @@ export function runStateBasedActions(
 
     if (sbaDyingIds.length > 0) {
       changed = true;
+      const layerMap = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state) : null;
       if (sbaDyingIds.length === 1) {
         const d = sbaDyingIds[0];
+        const deadInst = state.cards[d.id];
+        const deadBlocked = Boolean(deadInst?.faceDown || layerMap?.[d.id]?.abilitiesRemoved);
         events.push(d.msg);
         appendLog(state, 'zone', d.msg, { cardName: d.cardName, instanceId: d.id });
-        moveCardToZone(state, d.id, 'graveyard', { events, onDied: onCreatureDied });
+        moveCardToZone(state, d.id, 'graveyard', {
+          events,
+          onDied: onCreatureDied
+            ? (deadId, deadCtrl) => {
+                if (deadBlocked && zoneTriggerHooks?.onSimultaneousBatchDied) {
+                  zoneTriggerHooks.onSimultaneousBatchDied(
+                    state,
+                    [{ instanceId: deadId, controllerId: deadCtrl, abilitiesRemoved: true }],
+                    [],
+                    events
+                  );
+                } else {
+                  onCreatureDied(deadId, deadCtrl);
+                }
+              }
+            : undefined,
+        });
       } else {
-        const actuallyDied: Array<{ instanceId: string; controllerId: string }> = [];
-        const tokenDied: Array<{ instanceId: string; controllerId: string }> = [];
+        // Compute pre-death observers ONCE filtering out phased-out, face-down, and Layer 6 abilitiesRemoved permanents!
+        const preDeathObservers = bfSnapshot
+          .map((id) => state.cards[id])
+          .filter(
+            (c): c is CardInstance =>
+              Boolean(
+                c &&
+                  c.zone === 'battlefield' &&
+                  !isPhasedOut(c) &&
+                  !c.faceDown &&
+                  !layerMap?.[c.instanceId]?.abilitiesRemoved
+              )
+          )
+          .map((c) => ({ instanceId: c.instanceId, controllerId: c.controllerId }));
+        const actuallyDied: Array<{ instanceId: string; controllerId: string; abilitiesRemoved?: boolean }> = [];
         for (const d of sbaDyingIds) {
           events.push(d.msg);
           appendLog(state, 'zone', d.msg, { cardName: d.cardName, instanceId: d.id });
-          const isTok = Boolean(state.cards[d.id]?.isToken);
+          const dyingInst = state.cards[d.id];
+          const isTok = Boolean(dyingInst?.isToken);
+          const abilitiesRemoved = Boolean(dyingInst?.faceDown || layerMap?.[d.id]?.abilitiesRemoved);
           moveCardToZone(state, d.id, 'graveyard', {
             events,
             onDied: (deadId, deadCtrl) => {
               if (isTok) {
                 // Tokens cease to exist right after moveCardToZone returns; fire immediately for token
-                tokenDied.push({ instanceId: deadId, controllerId: deadCtrl });
                 if (onCreatureDied) {
                   if (zoneTriggerHooks?.onSimultaneousBatchDied) {
-                    zoneTriggerHooks.onSimultaneousBatchDied(state, [{ instanceId: deadId, controllerId: deadCtrl }], preDeathObservers, events);
+                    zoneTriggerHooks.onSimultaneousBatchDied(
+                      state,
+                      [{ instanceId: deadId, controllerId: deadCtrl, abilitiesRemoved }],
+                      preDeathObservers,
+                      events
+                    );
                   } else {
                     onCreatureDied(deadId, deadCtrl);
                   }
                 }
               } else {
-                actuallyDied.push({ instanceId: deadId, controllerId: deadCtrl });
+                actuallyDied.push({ instanceId: deadId, controllerId: deadCtrl, abilitiesRemoved });
               }
             },
           });

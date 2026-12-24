@@ -2049,7 +2049,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
       return [
         {
           type: 'scripted_handler',
-          scriptId: `dynamic:create_token:${subject}:${countPart}:${rawPower}/${rawToughness}_${colors.join('') || 'C'}_${slugify(subtypeName)}${isTapped ? ':tapped' : ''}${kwSuffix}`,
+          scriptId: `dynamic:create_token:${subject}:${countPart}:${rawPower}/${rawToughness}_${colors.join('') || 'C'}_${slugify(subtypeName)}${kwSuffix}${isTapped ? ':tapped' : ''}`,
         },
       ];
     }

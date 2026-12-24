@@ -182,6 +182,10 @@ type LayerCharacteristicsResolver = (
   instanceId: string
 ) => LayerCharacteristicsView | null;
 
+type LayerBatchResolver = (
+  state: GameState
+) => Record<string, LayerCharacteristicsView>;
+
 type DynamicStaticPTResolver = (
   state: GameState,
   instanceId: string,
@@ -192,6 +196,7 @@ type DynamicStaticKeywordsResolver = (state: GameState, instanceId: string) => s
 
 let staticEffectsResolver: StaticEffectsResolver | null = null;
 let layerCharacteristicsResolver: LayerCharacteristicsResolver | null = null;
+let layerBatchResolver: LayerBatchResolver | null = null;
 let dynamicStaticPTResolver: DynamicStaticPTResolver | null = null;
 let dynamicStaticKeywordsResolver: DynamicStaticKeywordsResolver | null = null;
 
@@ -203,6 +208,10 @@ export function registerLayerCharacteristicsResolver(
   resolver: LayerCharacteristicsResolver
 ): void {
   layerCharacteristicsResolver = resolver;
+}
+
+export function registerLayerBatchResolver(resolver: LayerBatchResolver): void {
+  layerBatchResolver = resolver;
 }
 
 export function registerDynamicStaticResolvers(resolvers: {
@@ -285,9 +294,62 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
   return false;
 }
 
+const staticEffectsCache = new Map<string, CompiledCardEffect[]>();
+
 function getStaticEffectsForCard(card: CardData): CompiledCardEffect[] {
   if (!staticEffectsResolver) return [];
-  return staticEffectsResolver(card).effects;
+  const key = `${card.id}::${card.name}::${card.oracleText ?? ''}`;
+  const cached = staticEffectsCache.get(key);
+  if (cached) return cached;
+  const effects = staticEffectsResolver(card).effects;
+  if (staticEffectsCache.size > 4000) staticEffectsCache.clear();
+  staticEffectsCache.set(key, effects);
+  return effects;
+}
+
+const ABILITY_REMOVAL_SOURCE_NAMES = new Set([
+  'humility',
+  'dress down',
+  "kenrith's transformation",
+  'darksteel mutation',
+  'imprisoned in the moon',
+  'song of the dryads',
+  'overwhelming splendor',
+  'sudden spoiling',
+  'oko, thief of crowns',
+  'lignify',
+  'frogify',
+  "kasmina's transmutation",
+  'witness protection',
+  'unable to scream',
+  'eaten by piranhas',
+  'deep freeze',
+  'ichorid',
+  'merfolk trickster',
+  'yixlid jailer',
+  'polymorphist\'s jest',
+  'turn to frog',
+  'humble',
+]);
+
+function boardMayHaveAbilityRemoval(state: GameState): boolean {
+  for (const bfId of state.zones.battlefield) {
+    const bf = state.cards[bfId];
+    if (!bf) continue;
+    if (bf.notes && (bf.notes.includes('abilities_removed') || bf.notes.includes('dress_down') || bf.notes.includes('elk'))) {
+      return true;
+    }
+    const nameLower = bf.card.name.trim().toLowerCase();
+    if (ABILITY_REMOVAL_SOURCE_NAMES.has(nameLower)) return true;
+    const oracle = bf.card.oracleText;
+    if (oracle && oracle.length > 0) {
+      const oLow = oracle.toLowerCase();
+      if (oLow.includes('loses all abilities') || oLow.includes('lose all abilities')) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -297,13 +359,17 @@ function getStaticEffectsForCard(card: CardData): CompiledCardEffect[] {
  * ability-less creatures (like Kaheera under Humility) while preserving types/subtypes.
  */
 function buildAbilitiesFilteredState(state: GameState): GameState {
-  if (!layerCharacteristicsResolver) return state;
+  if ((!layerBatchResolver && !layerCharacteristicsResolver) || !boardMayHaveAbilityRemoval(state)) {
+    return state;
+  }
+  const batchMap = layerBatchResolver ? layerBatchResolver(state) : null;
   let mutated = false;
   let nextCards: Record<string, CardInstance> | null = null;
   for (const bfId of state.zones.battlefield) {
     const bf = state.cards[bfId];
     if (!bf) continue;
-    const chars = layerCharacteristicsResolver(state, bfId);
+    if (!bf.card.oracleText && bf.card.keywords.length === 0) continue;
+    const chars = batchMap ? batchMap[bfId] : layerCharacteristicsResolver?.(state, bfId);
     if (chars?.abilitiesRemoved) {
       if (!nextCards) nextCards = { ...state.cards };
       nextCards[bfId] = {
@@ -346,43 +412,31 @@ function cardMatchesSubtypeOrChangelingBasic(inst: CardInstance, tribe: string):
   return false;
 }
 
-function collectNonCreatureAndTribalStaticKeywords(
-  state: GameState,
-  instance: CardInstance,
-  skipAbilityRemovedSources: boolean
-): string[] {
-  if (instance.zone !== 'battlefield') return [];
-  const results: string[] = [];
-  const targetIsArtifact = isArtifact(instance.card);
-  const targetIsEnchantment = isEnchantment(instance.card);
-  const targetIsLand = isActiveLand(instance);
-  const targetIsCreature = isActiveCreature(instance, state.turnNumber);
+interface NonCreatureKeywordRule {
+  kind: 'anthem' | 'tribal';
+  scope: string;
+  tribe?: string;
+  keywords: string[];
+}
 
-  for (const bfId of state.zones.battlefield) {
-    const src = state.cards[bfId];
-    if (!src || src.faceDown) continue;
-    if (
-      (src.notes && src.notes.includes('__phased_out:')) ||
-      (src.counters['__phased_out'] ?? 0) > 0 ||
-      (src.counters['phased_out'] ?? 0) > 0
-    ) {
-      continue;
-    }
-    if (skipAbilityRemovedSources && layerCharacteristicsResolver) {
-      if (layerCharacteristicsResolver(state, bfId)?.abilitiesRemoved) continue;
-    }
-    const sameCtrl = src.controllerId === instance.controllerId;
-    const isOther = src.instanceId !== instance.instanceId;
-    const srcNameLower = src.card.name.trim().toLowerCase();
+const EMPTY_NC_KW_RULES: NonCreatureKeywordRule[] = [];
+const nonCreatureKeywordRulesCache = new Map<string, NonCreatureKeywordRule[]>();
 
-    // Known noncreature-affecting permanents (Avacyn, Darksteel Forge)
-    if (srcNameLower === 'avacyn, angel of hope' && sameCtrl && isOther) {
-      results.push('Indestructible');
-    } else if (srcNameLower === 'darksteel forge' && sameCtrl && targetIsArtifact) {
-      results.push('Indestructible');
-    }
+function getNonCreatureKeywordRules(card: CardData): NonCreatureKeywordRule[] {
+  const key = `${card.id}::${card.name}::${card.oracleText ?? ''}`;
+  const cached = nonCreatureKeywordRulesCache.get(key);
+  if (cached) return cached;
 
-    const effects = getStaticEffectsForCard(src.card);
+  const rules: NonCreatureKeywordRule[] = [];
+  const nameLower = card.name.trim().toLowerCase();
+  if (nameLower === 'avacyn, angel of hope') {
+    rules.push({ kind: 'anthem', scope: 'other_own_permanents', keywords: ['Indestructible'] });
+  } else if (nameLower === 'darksteel forge') {
+    rules.push({ kind: 'anthem', scope: 'own_artifacts', keywords: ['Indestructible'] });
+  }
+
+  if (card.oracleText && card.oracleText.length > 0 && !card.typeLine.includes('Basic Land')) {
+    const effects = getStaticEffectsForCard(card);
     for (const eff of effects) {
       if (eff.timing !== 'static') continue;
       for (const act of eff.actions) {
@@ -390,37 +444,110 @@ function collectNonCreatureAndTribalStaticKeywords(
         const sid = act.scriptId;
         if (sid.startsWith('v4:static:anthem_kw:')) {
           const [, , , scope = '', kwStr = ''] = sid.split(':');
-          let applies = false;
-          if (scope === 'own_artifacts') applies = sameCtrl && targetIsArtifact;
-          else if (scope === 'other_own_artifacts') applies = sameCtrl && isOther && targetIsArtifact;
-          else if (scope === 'own_permanents') applies = sameCtrl;
-          else if (scope === 'other_own_permanents') applies = sameCtrl && isOther;
-          else if (scope === 'own_lands') applies = sameCtrl && targetIsLand;
-          else if (scope === 'other_own_lands') applies = sameCtrl && isOther && targetIsLand;
-          else if (scope === 'own_enchantments') applies = sameCtrl && targetIsEnchantment;
-          else if (scope === 'other_own_enchantments') applies = sameCtrl && isOther && targetIsEnchantment;
-          if (applies) {
-            for (const kw of kwStr.split('+')) {
-              const fmt = formatStaticKeywordName(kw);
-              if (fmt) results.push(fmt);
-            }
+          if (
+            scope === 'own_artifacts' ||
+            scope === 'other_own_artifacts' ||
+            scope === 'own_permanents' ||
+            scope === 'other_own_permanents' ||
+            scope === 'own_lands' ||
+            scope === 'other_own_lands' ||
+            scope === 'own_enchantments' ||
+            scope === 'other_own_enchantments'
+          ) {
+            const kws = kwStr.split('+').map(formatStaticKeywordName).filter(Boolean);
+            if (kws.length > 0) rules.push({ kind: 'anthem', scope, keywords: kws });
           }
-        } else if (!targetIsCreature && (sid.startsWith('v4:static:tribal_pt:') || sid.startsWith('static_tribal_anthem:'))) {
-          // Allow tribal keyword grants (e.g. Scion of Oona granting Shroud to Kindred/Changeling non-creature Faeries!)
+        } else if (sid.startsWith('v4:static:tribal_pt:') || sid.startsWith('static_tribal_anthem:')) {
           const parts = sid.split(':');
           const isV4 = sid.startsWith('v4:static:tribal_pt:');
           const tribe = isV4 ? (parts[3] ?? '') : (parts[1] ?? '');
           const scope = isV4 ? (parts[4] ?? 'own') : (parts[2] ?? 'own');
           const kwStr = isV4 ? (parts[6] ?? '') : (parts[4] ?? '');
           if (kwStr && !/\bcreatures\b/i.test(eff.description)) {
-            const scopeMatch = scope === 'other_own' ? sameCtrl && isOther : sameCtrl;
-            if (scopeMatch && cardMatchesSubtypeOrChangelingBasic(instance, tribe)) {
-              for (const kw of kwStr.split('+')) {
-                const fmt = formatStaticKeywordName(kw);
-                if (fmt) results.push(fmt);
-              }
-            }
+            const kws = kwStr.split('+').map(formatStaticKeywordName).filter(Boolean);
+            if (kws.length > 0) rules.push({ kind: 'tribal', scope, tribe, keywords: kws });
           }
+        }
+      }
+    }
+  }
+
+  const out = rules.length > 0 ? rules : EMPTY_NC_KW_RULES;
+  if (nonCreatureKeywordRulesCache.size > 4000) nonCreatureKeywordRulesCache.clear();
+  nonCreatureKeywordRulesCache.set(key, out);
+  return out;
+}
+
+function collectNonCreatureAndTribalStaticKeywords(
+  state: GameState,
+  instance: CardInstance,
+  skipAbilityRemovedSources: boolean
+): string[] {
+  if (instance.zone !== 'battlefield') return [];
+  const results: string[] = [];
+  let targetFlagsComputed = false;
+  let targetIsArtifact = false;
+  let targetIsEnchantment = false;
+  let targetIsLand = false;
+  let targetIsCreature = false;
+  let abilityRemovalChecked = false;
+  let hasAbilityRemoval = false;
+  let batchLayerMap: Record<string, LayerCharacteristicsView> | null = null;
+
+  for (const bfId of state.zones.battlefield) {
+    const src = state.cards[bfId];
+    if (!src || src.faceDown) continue;
+    const rules = getNonCreatureKeywordRules(src.card);
+    if (rules.length === 0) continue;
+
+    if (
+      (src.notes && src.notes.includes('__phased_out:')) ||
+      (src.counters['__phased_out'] ?? 0) > 0 ||
+      (src.counters['phased_out'] ?? 0) > 0
+    ) {
+      continue;
+    }
+    if (skipAbilityRemovedSources && (layerBatchResolver || layerCharacteristicsResolver)) {
+      if (!abilityRemovalChecked) {
+        abilityRemovalChecked = true;
+        hasAbilityRemoval = boardMayHaveAbilityRemoval(state);
+        if (hasAbilityRemoval && layerBatchResolver) {
+          batchLayerMap = layerBatchResolver(state);
+        }
+      }
+      const chars = batchLayerMap ? batchLayerMap[bfId] : hasAbilityRemoval ? layerCharacteristicsResolver?.(state, bfId) : null;
+      if (chars?.abilitiesRemoved) continue;
+    }
+
+    if (!targetFlagsComputed) {
+      targetFlagsComputed = true;
+      targetIsArtifact = isArtifact(instance.card);
+      targetIsEnchantment = isEnchantment(instance.card);
+      targetIsLand = isActiveLand(instance);
+      targetIsCreature = isActiveCreature(instance, state.turnNumber);
+    }
+
+    const sameCtrl = src.controllerId === instance.controllerId;
+    const isOther = src.instanceId !== instance.instanceId;
+
+    for (const rule of rules) {
+      if (rule.kind === 'anthem') {
+        let applies = false;
+        if (rule.scope === 'own_artifacts') applies = sameCtrl && targetIsArtifact;
+        else if (rule.scope === 'other_own_artifacts') applies = sameCtrl && isOther && targetIsArtifact;
+        else if (rule.scope === 'own_permanents') applies = sameCtrl;
+        else if (rule.scope === 'other_own_permanents') applies = sameCtrl && isOther;
+        else if (rule.scope === 'own_lands') applies = sameCtrl && targetIsLand;
+        else if (rule.scope === 'other_own_lands') applies = sameCtrl && isOther && targetIsLand;
+        else if (rule.scope === 'own_enchantments') applies = sameCtrl && targetIsEnchantment;
+        else if (rule.scope === 'other_own_enchantments') applies = sameCtrl && isOther && targetIsEnchantment;
+        if (applies) {
+          for (const kw of rule.keywords) results.push(kw);
+        }
+      } else if (!targetIsCreature && rule.tribe) {
+        const scopeMatch = rule.scope === 'other_own' ? sameCtrl && isOther : sameCtrl;
+        if (scopeMatch && cardMatchesSubtypeOrChangelingBasic(instance, rule.tribe)) {
+          for (const kw of rule.keywords) results.push(kw);
         }
       }
     }
@@ -621,6 +748,32 @@ function extractActiveFaceKeywords(instance: CardInstance): string[] {
   return found;
 }
 
+function hasTurnScopedNoteTag(notes: string | undefined, key: string, turnNumber: number): boolean {
+  if (!notes) return false;
+  const expected = `__${key}:${turnNumber}`;
+  for (const part of notes.split(' | ')) {
+    if (part.trim() === expected) return true;
+  }
+  return false;
+}
+
+function applyEotKeywordStrips(
+  state: GameState,
+  instance: CardInstance,
+  keywords: string[]
+): string[] {
+  if (!instance.notes || keywords.length === 0) return keywords;
+  const stripShadowspear = hasTurnScopedNoteTag(instance.notes, 'shadowspear_stripped_turn', state.turnNumber);
+  const stripLighthouse = hasTurnScopedNoteTag(instance.notes, 'arcane_lighthouse_stripped_turn', state.turnNumber);
+  if (!stripShadowspear && !stripLighthouse) return keywords;
+  return keywords.filter((kw) => {
+    const low = kw.trim().toLowerCase();
+    if (stripShadowspear && (low === 'hexproof' || low === 'indestructible')) return false;
+    if (stripLighthouse && (low === 'hexproof' || low === 'shroud')) return false;
+    return true;
+  });
+}
+
 /**
  * Compute all effective keywords currently active on `instanceId`, including
  * intrinsic card keywords, permanent/temp granted keywords, and battlefield
@@ -668,7 +821,7 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
           }
         }
       }
-      return Array.from(merged.values());
+      return applyEotKeywordStrips(state, instance, Array.from(merged.values()));
     }
   }
 
@@ -723,7 +876,7 @@ export function getEffectiveKeywords(state: GameState, instanceId: string): stri
     }
   }
 
-  return Array.from(seen.values());
+  return applyEotKeywordStrips(state, instance, Array.from(seen.values()));
 }
 
 /** Sum the effective power of all non-phased creatures currently on the battlefield controlled by `playerId`. */
