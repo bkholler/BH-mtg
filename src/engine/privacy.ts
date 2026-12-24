@@ -613,7 +613,7 @@ export function redactGameStateForPublic(state: GameState): {
     ) {
       continue;
     }
-    if (inst.zone === 'hand' || inst.zone === 'library') {
+    if (!inst.isToken && (inst.zone === 'hand' || inst.zone === 'library')) {
       publicState.cards[cid] = makeRedactedInstance(cid, inst.ownerId, inst.zone);
     } else if (inst.faceDown) {
       publicState.cards[cid] = {

@@ -4161,14 +4161,26 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
     card.typeLine.toLowerCase().includes('aura') &&
     /enchant\s+creature\s+card\s+in\s+(?:a|any)\s+graveyard/i.test(strippedOracle);
 
+  const hasDfcSep = lines.includes('//');
+  let currentFaceIndex: 0 | 1 | undefined = hasDfcSep ? 0 : undefined;
+  const tagNewEffectsFace = (prevLen: number) => {
+    if (currentFaceIndex === undefined) return;
+    for (let ei = prevLen; ei < effects.length; ei++) {
+      (effects[ei] as CompiledCardEffect & { faceIndex?: 0 | 1 }).faceIndex = currentFaceIndex;
+    }
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const effectsLenBeforeLine = effects.length;
 
     // 0. MDFC / Split card face separator (`//`) — recognized delimiter, not an unrecognized clause!
     if (line === '//') {
+      currentFaceIndex = 1;
       continue;
     }
 
+    try {
     // 0a. Graveyard-reanimation Auras (Dance of the Dead / Necromancy)
     if (
       isGyReanimateAuraCard &&
@@ -4681,6 +4693,9 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
     // 10. Any remaining permanent line (replacement effect, prohibition, exotic static rule)
     totalSentences++;
     unrecognizedClauses.push(line);
+    } finally {
+      tagNewEffectsFace(effectsLenBeforeLine);
+    }
   }
 
   return { effects, recognizedSentences, totalSentences, unrecognizedClauses };

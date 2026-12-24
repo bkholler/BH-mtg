@@ -36,6 +36,7 @@ export interface AppliedLayerEffect {
 
 export interface ComputedCardCharacteristics {
   instanceId: string;
+  activeName?: string;
   typeLine: string;
   supertypes: string[];
   cardTypes: string[];
@@ -209,6 +210,7 @@ interface WorkingCardState {
   keywords: Map<string, string>; // lowercase -> canonical display casing
   cantHaveKeywords: Set<string>; // lowercase
   abilitiesRemoved: boolean;
+  layer4StrippedCreature?: boolean;
   powerSpec: StarStatSpec;
   toughnessSpec: StarStatSpec;
   power: number | null;
@@ -1209,6 +1211,54 @@ function collectLayer4Effects(
           }
         },
       });
+      continue;
+    }
+
+    // Song of the Dryads / Imprisoned in the Moon (Layer 4 + CR 305.7):
+    // Enchanted permanent becomes a colorless Land (Forest for Song of the Dryads) and loses all other card types & abilities.
+    if ((lowerName === 'song of the dryads' || lowerName === 'imprisoned in the moon') && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      const isSong = lowerName === 'song of the dryads';
+      effects.push({
+        id: `L4_${isSong ? 'song_dryads' : 'imprisoned_moon'}_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: isSong
+          ? 'Enchanted permanent is a colorless Forest land and loses all other card types and abilities.'
+          : 'Enchanted permanent is a colorless land with "{T}: Add {C}" and loses all other card types and abilities.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: true,
+        getAffectedIds: (wMap) => {
+          const host = wMap.get(hostId);
+          return host && !host.phasedOut ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(hostId);
+          if (!w || w.phasedOut) return;
+          w.cardTypes = ['Land'];
+          w.subtypes = isSong ? ['Forest'] : [];
+          w.colors = [];
+          w.abilitiesRemoved = true;
+          w.layer4StrippedCreature = true;
+          w.keywords.clear();
+          w.producedMana = isSong ? ['G'] : ['C'];
+          w.layerGrantedMana = isSong ? ['G'] : ['C'];
+          w.producedManaDirty = true;
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: isSong
+                ? 'Becomes a colorless Forest land (loses creature type and abilities).'
+                : 'Becomes a colorless land (loses creature type and abilities).',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
     }
   }
 
@@ -1298,12 +1348,28 @@ function buildLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
   let l7cOppDebuff: { scope: string; pMod: number; tMod: number } | null = null;
 
   if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName)) {
-    const compiled = compileCard(w.instance.card);
+    const faceIdx = w.instance.activeFaceIndex;
+    const activeFace = faceIdx !== undefined ? w.instance.card.cardFaces?.[faceIdx] : undefined;
+    const topCompiled = compileCard(w.instance.card);
+    const topStaticEffects = topCompiled.effects.filter(
+      (eff) => eff.timing === 'static' && effectBelongsToActiveFace(w.instance, eff, topCompiled.effects)
+    );
+    const activeStaticEffects =
+      activeFace && activeFace.oracleText && topStaticEffects.length === 0
+        ? compileCard({
+            ...w.instance.card,
+            name: activeFace.name,
+            typeLine: activeFace.typeLine,
+            oracleText: activeFace.oracleText,
+            manaCost: activeFace.manaCost ?? w.instance.card.manaCost,
+            power: activeFace.power,
+            toughness: activeFace.toughness,
+            colors: activeFace.colors ?? w.instance.card.colors,
+          }).effects.filter((eff) => eff.timing === 'static')
+        : topStaticEffects;
     let foundCompiledPt = false;
-    for (let eIdx = 0; eIdx < compiled.effects.length; eIdx++) {
-      const eff = compiled.effects[eIdx];
-      if (eff.timing !== 'static') continue;
-      if (!effectBelongsToActiveFace(w.instance, eff, compiled.effects)) continue;
+    for (let eIdx = 0; eIdx < activeStaticEffects.length; eIdx++) {
+      const eff = activeStaticEffects[eIdx];
       for (let aIdx = 0; aIdx < eff.actions.length; aIdx++) {
         const act = eff.actions[aIdx];
         if (act.type !== 'static_anthem') continue;
@@ -3369,6 +3435,19 @@ export function evaluateContinuousEffects(
       keywords.set(kwEntries[k][0], kwEntries[k][1]);
     }
 
+    const cardTypes = base.cardTypes.length === 0 ? [] : base.cardTypes.slice();
+    // CR 702.122: Crewed Vehicles & base-P/T-animated permanents are Creatures prior to Layer 4 overrides (e.g. Song of the Dryads).
+    if (
+      instance.zone === 'battlefield' &&
+      !cardTypes.includes('Creature') &&
+      ((instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined) ||
+        (instance.notes &&
+          (instance.notes.includes(`__crewed_until_eot:${state.turnNumber}`) ||
+            instance.notes.includes(`__crewed_turn:${state.turnNumber}`))))
+    ) {
+      cardTypes.push('Creature');
+    }
+
     working.set(instanceId, {
       instance,
       activeName: base.activeName,
@@ -3376,7 +3455,7 @@ export function evaluateContinuousEffects(
       activeManaCost: base.activeManaCost,
       isTokenPrefix: base.isTokenPrefix,
       supertypes: base.supertypes.length === 0 ? [] : base.supertypes.slice(),
-      cardTypes: base.cardTypes.length === 0 ? [] : base.cardTypes.slice(),
+      cardTypes,
       subtypes: base.subtypes.length === 0 ? [] : base.subtypes.slice(),
       canonicalTypeLine: base.canonicalTypeLine,
       colors: base.colors.length === 0 ? [] : base.colors.slice(),
@@ -3436,11 +3515,15 @@ export function evaluateContinuousEffects(
   const hadLayer4Effects = layer4Effects.length > 0;
   resolveLayerEffectsWithDependencies(layer4Effects, working);
 
-  // CR 702.122: Crewed Vehicles & Manual Base P/T Overrides animate non-creature battlefield permanents in Layer 4
+  // CR 702.122: Crewed Vehicles, Manual Base P/T Overrides, and per-instance granted subtypes (e.g. Excava Spirit reanimation) in Layer 4
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
     if (!w || w.phasedOut) continue;
-    if (isCrewedVehicle(w.instance, state.turnNumber) && !w.cardTypes.includes('Creature')) {
+    if (
+      isCrewedVehicle(w.instance, state.turnNumber) &&
+      !w.cardTypes.includes('Creature') &&
+      !w.layer4StrippedCreature
+    ) {
       w.cardTypes.push('Creature');
       w.canonicalTypeLine = null;
       w.appliedEffects.push({
@@ -3453,7 +3536,8 @@ export function evaluateContinuousEffects(
     } else if (
       w.instance.basePowerOverride !== undefined &&
       w.instance.baseToughnessOverride !== undefined &&
-      !w.cardTypes.includes('Creature')
+      !w.cardTypes.includes('Creature') &&
+      !w.layer4StrippedCreature
     ) {
       w.cardTypes.push('Creature');
       w.canonicalTypeLine = null;
@@ -3464,6 +3548,28 @@ export function evaluateContinuousEffects(
         description: 'Animated as a Creature via manual base P/T override.',
         timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
       });
+    }
+    const notes = w.instance.notes;
+    if (notes && notes.includes('__granted_subtypes:')) {
+      for (const part of notes.split(' | ')) {
+        const trimmed = part.trim();
+        if (!trimmed.startsWith('__granted_subtypes:')) continue;
+        const rawSubs = trimmed.slice('__granted_subtypes:'.length).split(',');
+        for (const rawSub of rawSubs) {
+          const sub = rawSub.trim();
+          if (sub && !w.subtypes.some((s) => s.toLowerCase() === sub.toLowerCase())) {
+            w.subtypes.push(sub);
+            w.canonicalTypeLine = null;
+            w.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: w.activeName,
+              description: `Gains ${sub} subtype in addition to its other types.`,
+              timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
+            });
+          }
+        }
+      }
     }
   }
 
@@ -3532,6 +3638,7 @@ export function evaluateContinuousEffects(
 
     results[instanceId] = {
       instanceId,
+      activeName: w.activeName,
       typeLine:
         !hadLayer4Effects && w.canonicalTypeLine !== null
           ? w.canonicalTypeLine

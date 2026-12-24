@@ -694,7 +694,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Thousand-Year Storm',
     () => [
-      trigEff('t5_thousand_year_storm', 'cast_spell', [sh('copy_target_spell')], 'Whenever you cast an instant or sorcery spell, copy it for each other instant and sorcery spell you cast before it this turn.'),
+      trigEff('t5_thousand_year_storm', 'cast_spell', [sh('v4:thousand_year_storm')], 'Whenever you cast an instant or sorcery spell, copy it for each other instant and sorcery spell you cast before it this turn.'),
     ],
   ],
   [
@@ -823,7 +823,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Deflecting Palm',
-    () => [spellEff('t5_deflecting_palm', [sh('generic_utility_resolve')], 'Prevent the next damage a source would deal to you this turn and deal that much damage to its controller.')],
+    () => [spellEff('t5_deflecting_palm', [sh('deflecting_palm')], 'The next time a source of your choice would deal damage to you this turn, prevent that damage. If damage is prevented this way, Deflecting Palm deals that much damage to that source\'s controller.')],
   ],
   [
     'Secret Rendezvous',

@@ -451,7 +451,13 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
   ) {
     return true;
   }
-  return getActiveFaceTypeLine(instance).toLowerCase().includes('creature') || isCrewedVehicle(instance, turnNumber);
+  if (instance.activeFaceIndex !== undefined) {
+    return (
+      getActiveFaceTypeLine(instance).toLowerCase().includes('creature') ||
+      isCrewedVehicle(instance, turnNumber)
+    );
+  }
+  return isCreature(instance.card) || isCrewedVehicle(instance, turnNumber);
 }
 
 export function isInstant(card: CardData): boolean {
@@ -545,10 +551,18 @@ type LayerBatchResolver = (
 type DynamicStaticPTResolver = (
   state: GameState,
   instanceId: string,
-  options?: { skipLayerHandledCdas?: boolean; skipLayerHandledGlobalDebuffs?: boolean }
+  options?: {
+    skipLayerHandledCdas?: boolean;
+    skipLayerHandledGlobalDebuffs?: boolean;
+    batchCacheKey?: object | null;
+  }
 ) => { power: number; toughness: number };
 
-type DynamicStaticKeywordsResolver = (state: GameState, instanceId: string) => string[];
+type DynamicStaticKeywordsResolver = (
+  state: GameState,
+  instanceId: string,
+  batchCacheKey?: object | null
+) => string[];
 
 let staticEffectsResolver: StaticEffectsResolver | null = null;
 let layerCharacteristicsResolver: LayerCharacteristicsResolver | null = null;
@@ -588,6 +602,8 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   'dryad of the ilysian grove',
   'mycosynth lattice',
   'enchanted evening',
+  'song of the dryads',
+  'imprisoned in the moon',
   'humility',
   'dress down',
   'overwhelming splendor',
@@ -742,7 +758,8 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             inst.notes.includes('phased_out') ||
             inst.notes.includes('__not_a_creature') ||
             inst.notes.includes('__corrupted_shape') ||
-            inst.notes.includes('__whacker_p')))
+            inst.notes.includes('__whacker_p') ||
+            inst.notes.includes('__granted_subtypes:')))
       ) {
         return true;
       }
@@ -765,7 +782,8 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
           (perm.notes.includes('__switch_pt') ||
             perm.notes.includes('__not_a_creature') ||
             perm.notes.includes('__corrupted_shape') ||
-            perm.notes.includes('__whacker_p'))
+            perm.notes.includes('__whacker_p') ||
+            perm.notes.includes('__granted_subtypes:'))
       )
     ) {
       return true;
@@ -833,16 +851,102 @@ export function boardMayHaveAbilityRemoval(state: GameState): boolean {
   return false;
 }
 
+interface LayerMapAuxCache {
+  bfLen: number;
+  cardsRef: Record<string, CardInstance>;
+  filteredCards?: Record<string, CardInstance> | null;
+  anthemSources?: CardInstance[];
+  ncKwSources?: CardInstance[];
+}
+
+const layerMapAuxCache = new WeakMap<object, LayerMapAuxCache>();
+
+function getLayerMapAuxCache(
+  state: GameState,
+  batchKey: object
+): LayerMapAuxCache {
+  let entry = layerMapAuxCache.get(batchKey);
+  if (
+    !entry ||
+    entry.bfLen !== state.zones.battlefield.length ||
+    entry.cardsRef !== state.cards
+  ) {
+    entry = {
+      bfLen: state.zones.battlefield.length,
+      cardsRef: state.cards,
+    };
+    layerMapAuxCache.set(batchKey, entry);
+  }
+  return entry;
+}
+
+function getBatchAnthemSources(state: GameState, batchKey?: object | null): CardInstance[] | null {
+  if (!batchKey) return null;
+  const aux = getLayerMapAuxCache(state, batchKey);
+  if (!aux.anthemSources) {
+    const list: CardInstance[] = [];
+    const bf = state.zones.battlefield;
+    const cards = state.cards;
+    for (let i = 0; i < bf.length; i++) {
+      const perm = cards[bf[i]];
+      if (perm && getCardStaticFlags(perm.card).staticAnthems.length > 0) list.push(perm);
+    }
+    aux.anthemSources = list;
+  }
+  return aux.anthemSources;
+}
+
 /**
  * Build a shallow view of `state` where any battlefield permanent whose abilities were
  * removed in Layer 6 (e.g. Humility / Dress Down) has its ability text blanked so
  * `dynamicStaticPTResolver` / `dynamicStaticKeywordsResolver` never apply buffs from
- * ability-less creatures (like Kaheera under Humility) while preserving types/subtypes.
+ * ability-less creatures (like Kaheera or a transformed DFC anthem under Humility) while preserving types/subtypes.
  */
 function buildAbilitiesFilteredState(
   state: GameState,
   precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
 ): GameState {
+  // Fast O(1) memoized path when a read-only batch `precomputedLayerMap` is active.
+  // Cache ONLY `filteredCards` (never `GameState`), so live `state.combat`, `state.players`, `state.zones`, etc. are never stale!
+  if (precomputedLayerMap) {
+    const aux = getLayerMapAuxCache(state, precomputedLayerMap);
+    if (aux.filteredCards !== undefined) {
+      return aux.filteredCards ? { ...state, cards: aux.filteredCards } : state;
+    }
+    let mutated = false;
+    let nextCards: Record<string, CardInstance> | null = null;
+    const bf = state.zones.battlefield;
+    const cards = state.cards;
+    for (let i = 0; i < bf.length; i++) {
+      const bfId = bf[i];
+      const chars = precomputedLayerMap[bfId];
+      if (!chars?.abilitiesRemoved) continue;
+      const perm = cards[bfId];
+      if (
+        !perm ||
+        (!perm.card.oracleText &&
+          perm.card.keywords.length === 0 &&
+          !(perm.card.cardFaces && perm.card.cardFaces.length > 0))
+      ) {
+        continue;
+      }
+      if (!nextCards) nextCards = { ...cards };
+      nextCards[bfId] = {
+        ...perm,
+        card: {
+          ...perm.card,
+          name: '__abilities_removed__',
+          oracleText: '',
+          keywords: [],
+          cardFaces: undefined,
+        },
+      };
+      mutated = true;
+    }
+    aux.filteredCards = mutated && nextCards ? nextCards : null;
+    return aux.filteredCards ? { ...state, cards: aux.filteredCards } : state;
+  }
+
   if ((!layerBatchResolver && !layerCharacteristicsResolver) || !boardMayHaveAbilityRemoval(state)) {
     return state;
   }
@@ -857,7 +961,13 @@ function buildAbilitiesFilteredState(
   for (const bfId of state.zones.battlefield) {
     const bf = state.cards[bfId];
     if (!bf) continue;
-    if (!bf.card.oracleText && bf.card.keywords.length === 0) continue;
+    if (
+      !bf.card.oracleText &&
+      bf.card.keywords.length === 0 &&
+      !(bf.card.cardFaces && bf.card.cardFaces.length > 0)
+    ) {
+      continue;
+    }
     const chars = batchMap ? batchMap[bfId] : layerCharacteristicsResolver?.(state, bfId);
     if (chars?.abilitiesRemoved) {
       if (!nextCards) nextCards = { ...state.cards };
@@ -868,6 +978,7 @@ function buildAbilitiesFilteredState(
           name: '__abilities_removed__',
           oracleText: '',
           keywords: [],
+          cardFaces: undefined,
         },
       };
       mutated = true;
@@ -971,7 +1082,8 @@ function collectNonCreatureAndTribalStaticKeywords(
   state: GameState,
   instance: CardInstance,
   skipAbilityRemovedSources: boolean,
-  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
+  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null,
+  readOnlyBatchKey?: object | null
 ): string[] {
   if (instance.zone !== 'battlefield') return [];
   const results: string[] = [];
@@ -985,9 +1097,32 @@ function collectNonCreatureAndTribalStaticKeywords(
   let batchLayerMap: Record<string, LayerCharacteristicsView> | null =
     precomputedLayerMap !== undefined ? precomputedLayerMap : null;
 
-  for (const bfId of state.zones.battlefield) {
-    const src = state.cards[bfId];
+  // Use read-only batch-scoped non-creature keyword source list ONLY when an explicit read-only batch key is active
+  const activeBatchKey = readOnlyBatchKey ?? precomputedLayerMap ?? null;
+  let sourceList: CardInstance[] | null = null;
+  if (activeBatchKey) {
+    const aux = getLayerMapAuxCache(state, activeBatchKey);
+    if (!aux.ncKwSources) {
+      const list: CardInstance[] = [];
+      const bf = state.zones.battlefield;
+      const cards = state.cards;
+      for (let i = 0; i < bf.length; i++) {
+        const perm = cards[bf[i]];
+        if (perm && getNonCreatureKeywordRules(perm.card).length > 0) list.push(perm);
+      }
+      aux.ncKwSources = list;
+    }
+    sourceList = aux.ncKwSources;
+  }
+
+  if (sourceList && sourceList.length === 0) return results;
+
+  const bf = state.zones.battlefield;
+  const loopLen = sourceList ? sourceList.length : bf.length;
+  for (let i = 0; i < loopLen; i++) {
+    const src = sourceList ? sourceList[i] : state.cards[bf[i]];
     if (!src || src.faceDown) continue;
+    const bfId = src.instanceId;
     const rules = getNonCreatureKeywordRules(src.card);
     if (rules.length === 0) continue;
 
@@ -1068,12 +1203,14 @@ export interface EffectivePT {
 export function getEffectivePowerToughness(
   state: GameState,
   instanceId: string,
-  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
+  precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null,
+  readOnlyBatchKey?: object | null
 ): EffectivePT | null {
   const instance = state.cards[instanceId];
   if (!instance) return null;
 
   const isFullManual = state.settings.rulesMode === 'full_manual';
+  const activeBatchKey = readOnlyBatchKey ?? precomputedLayerMap ?? undefined;
 
   // Delegate to the full CR 613 Layer 1–7 continuous-effect pipeline in auto mode when any layer effect applies
   const computedFromPre =
@@ -1106,6 +1243,7 @@ export function getEffectivePowerToughness(
             ? dynamicStaticPTResolver(filteredState, instanceId, {
                 skipLayerHandledCdas: true,
                 skipLayerHandledGlobalDebuffs: true,
+                batchCacheKey: activeBatchKey,
               })
             : { power: 0, toughness: 0 };
         const power = computed.power + dynBonus.power;
@@ -1188,10 +1326,12 @@ export function getEffectivePowerToughness(
   let toughness = baseToughness + counterT + instance.toughnessMod + instance.tempToughnessMod;
 
   if (!isFullManual && instance.zone === 'battlefield') {
+    const anthemList = getBatchAnthemSources(state, activeBatchKey);
     const bf = state.zones.battlefield;
     const cards = state.cards;
-    for (let i = 0; i < bf.length; i++) {
-      const other = cards[bf[i]];
+    const loopLen = anthemList ? anthemList.length : bf.length;
+    for (let i = 0; i < loopLen; i++) {
+      const other = anthemList ? anthemList[i] : cards[bf[i]];
       if (!other) continue;
       const anthems = getCardStaticFlags(other.card).staticAnthems;
       if (anthems.length === 0) continue;
@@ -1219,7 +1359,11 @@ export function getEffectivePowerToughness(
   }
 
   if (!isFullManual && dynamicStaticPTResolver) {
-    const dynBonus = dynamicStaticPTResolver(state, instanceId);
+    const dynBonus = dynamicStaticPTResolver(
+      state,
+      instanceId,
+      activeBatchKey ? { batchCacheKey: activeBatchKey } : undefined
+    );
     power += dynBonus.power;
     toughness += dynBonus.toughness;
   }
@@ -1332,12 +1476,14 @@ function applyEotKeywordStrips(
 export function getEffectiveKeywords(
   state: GameState,
   instanceId: string,
-  precomputedLayerMap?: Record<string, Pick<LayerCharacteristicsView, 'keywords' | 'abilitiesRemoved'>> | null
+  precomputedLayerMap?: Record<string, Pick<LayerCharacteristicsView, 'keywords' | 'abilitiesRemoved'>> | null,
+  readOnlyBatchKey?: object | null
 ): string[] {
   const instance = state.cards[instanceId];
   if (!instance) return [];
 
   const isFullManual = state.settings.rulesMode === 'full_manual';
+  const activeBatchKey = readOnlyBatchKey ?? precomputedLayerMap ?? undefined;
   const isFaceDownOnBf = instance.zone === 'battlefield' && Boolean(instance.faceDown);
   const removedSet = new Set(
     (instance.removedKeywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean)
@@ -1380,7 +1526,7 @@ export function getEffectiveKeywords(
             state,
             precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined
           );
-          for (const kw of dynamicStaticKeywordsResolver(filteredState, instanceId)) {
+          for (const kw of dynamicStaticKeywordsResolver(filteredState, instanceId, activeBatchKey)) {
             const trimmed = kw.trim();
             const key = trimmed.toLowerCase();
             if (trimmed && !removedSet.has(key) && !merged.has(key)) {
@@ -1392,7 +1538,8 @@ export function getEffectiveKeywords(
           state,
           instance,
           true,
-          precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined
+          precomputedLayerMap as Record<string, LayerCharacteristicsView> | null | undefined,
+          activeBatchKey
         )) {
           const trimmed = kw.trim();
           const key = trimmed.toLowerCase();
@@ -1424,10 +1571,12 @@ export function getEffectiveKeywords(
   for (const kw of instance.tempGrantedKeywords ?? []) addKw(kw);
 
   if (!isFullManual && instance.zone === 'battlefield' && isCreature(instance.card)) {
+    const anthemList = getBatchAnthemSources(state, activeBatchKey);
     const bf = state.zones.battlefield;
     const cards = state.cards;
-    for (let i = 0; i < bf.length; i++) {
-      const other = cards[bf[i]];
+    const loopLen = anthemList ? anthemList.length : bf.length;
+    for (let i = 0; i < loopLen; i++) {
+      const other = anthemList ? anthemList[i] : cards[bf[i]];
       if (!other) continue;
       const anthems = getCardStaticFlags(other.card).staticAnthems;
       if (anthems.length === 0) continue;
@@ -1448,13 +1597,19 @@ export function getEffectiveKeywords(
   }
 
   if (!isFullManual && dynamicStaticKeywordsResolver && instance.zone === 'battlefield') {
-    for (const kw of dynamicStaticKeywordsResolver(state, instanceId)) {
+    for (const kw of dynamicStaticKeywordsResolver(state, instanceId, activeBatchKey)) {
       addKw(kw);
     }
   }
 
   if (!isFullManual && instance.zone === 'battlefield') {
-    for (const kw of collectNonCreatureAndTribalStaticKeywords(state, instance, false)) {
+    for (const kw of collectNonCreatureAndTribalStaticKeywords(
+      state,
+      instance,
+      false,
+      undefined,
+      activeBatchKey
+    )) {
       addKw(kw);
     }
   }
@@ -1466,6 +1621,7 @@ export function getEffectiveKeywords(
 export function getPlayerBoardPower(state: GameState, playerId: string): number {
   let total = 0;
   let boardLayerMap: Record<string, LayerCharacteristicsView> | null | undefined;
+  const boardReadBatch = {};
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || inst.controllerId !== playerId || !isCreature(inst.card)) continue;
@@ -1480,7 +1636,7 @@ export function getPlayerBoardPower(state: GameState, playerId: string): number 
       boardLayerMap =
         layerBatchResolver && hasActiveLayerEffects(state) ? layerBatchResolver(state) : null;
     }
-    const pt = getEffectivePowerToughness(state, id, boardLayerMap);
+    const pt = getEffectivePowerToughness(state, id, boardLayerMap, boardReadBatch);
     if (pt) {
       total += Math.max(0, pt.power);
     }
@@ -1600,4 +1756,142 @@ export function createTokenCardInstance(params: {
     tempGrantedKeywords: [],
     enteredBattlefieldTurn: params.turnNumber,
   };
+}
+
+// ============================================================================
+// Pure Modal Spell Parsing Helpers (CR 700.2 — shared cleanly across engine)
+// ============================================================================
+
+export interface ModalMode {
+  index: number;
+  text: string;
+}
+
+export interface ModalSpellSpec {
+  header: string;
+  minSelections: number;
+  maxSelections: number;
+  allowDuplicates: boolean;
+  modes: ModalMode[];
+}
+
+const MODAL_WORD_NUMBERS: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+};
+
+function parseModalWordOrInt(raw: string): number {
+  const clean = raw.trim().toLowerCase();
+  if (MODAL_WORD_NUMBERS[clean] !== undefined) return MODAL_WORD_NUMBERS[clean];
+  const n = parseInt(clean, 10);
+  return Number.isFinite(n) && n >= 0 ? n : 1;
+}
+
+/**
+ * Parse modal spell instructions ("Choose one —", "Choose two —", "Choose one or more —",
+ * "Choose up to two —", "Choose one or both —", etc.) and bullet mode lines (`• ...`).
+ */
+export function parseModalChoices(oracleText: string, cardTypeLine?: string): ModalSpellSpec | null {
+  if (!oracleText || !oracleText.trim()) return null;
+
+  if (cardTypeLine !== undefined) {
+    const frontTypeLine = cardTypeLine.split(' // ')[0].toLowerCase();
+    if (!/\binstant\b|\bsorcery\b/.test(frontTypeLine)) {
+      return null;
+    }
+  }
+
+  const lines = oracleText.split(/\r?\n/);
+  const allowDuplicates = /you may choose the same mode more than once/i.test(oracleText);
+
+  const headerRegex =
+    /choose\s+(one or more|one or both|one or two|up to\s+(?:one|two|three|four|five|\d+)|one|two|three|four|five|\d+)(?:\s+that hasn't been chosen)?(?:\.\s*you may choose the same mode more than once\.?(?:\s*(?:—|\u2014|\u2013|--|-))?|\s*(?:—|\u2014|\u2013|--|-))/i;
+
+  let headerLineIndex = -1;
+  let headerMatch: RegExpMatchArray | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const m = line.match(headerRegex);
+    if (m) {
+      if (cardTypeLine !== undefined) {
+        const beforeChoose = line.slice(0, m.index ?? 0).trim();
+        if (beforeChoose.includes(':') || /^(?:when|whenever|at\s+the\s+beginning)\b/i.test(beforeChoose)) {
+          continue;
+        }
+      }
+      headerLineIndex = i;
+      headerMatch = m;
+      break;
+    }
+  }
+
+  if (headerLineIndex === -1 || !headerMatch) return null;
+
+  const modes: ModalMode[] = [];
+  for (let i = headerLineIndex + 1; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      if (modes.length > 0) break;
+      continue;
+    }
+    const bulletMatch = trimmed.match(/^(?:\u2022|•|\*|-)\s+(.+)$/);
+    if (bulletMatch) {
+      modes.push({ index: modes.length, text: bulletMatch[1].trim() });
+    } else if (modes.length > 0) {
+      break;
+    }
+  }
+
+  if (modes.length < 2) return null;
+
+  const phrase = headerMatch[1].trim().toLowerCase();
+  let minSelections = 1;
+  let maxSelections = 1;
+
+  if (phrase === 'one or more') {
+    minSelections = 1;
+    maxSelections = modes.length;
+  } else if (phrase === 'one or both' || phrase === 'one or two') {
+    minSelections = 1;
+    maxSelections = Math.min(2, modes.length);
+  } else if (phrase.startsWith('up to')) {
+    const n = parseModalWordOrInt(phrase.replace(/^up to\s+/, ''));
+    minSelections = 0;
+    maxSelections = Math.min(Math.max(1, n), modes.length);
+  } else {
+    const n = parseModalWordOrInt(phrase);
+    minSelections = Math.min(Math.max(1, n), modes.length);
+    maxSelections = allowDuplicates ? Math.max(1, n) : minSelections;
+  }
+
+  return {
+    header: headerMatch[0].trim(),
+    minSelections,
+    maxSelections,
+    allowDuplicates,
+    modes,
+  };
+}
+
+/**
+ * Return the selected mode clauses for `chosenModes` in printed card order (CR 700.2 / 608.2c).
+ * Deduplicates repeated indices unless the card explicitly allows choosing the same mode more than once.
+ */
+export function getSelectedModeClauses(oracleText: string, chosenModes: number[]): string[] {
+  const spec = parseModalChoices(oracleText);
+  if (!spec || chosenModes.length === 0) return [];
+
+  const valid = chosenModes.filter(
+    (idx) => Number.isInteger(idx) && idx >= 0 && idx < spec.modes.length
+  );
+
+  const normalized = spec.allowDuplicates ? [...valid] : Array.from(new Set(valid));
+  normalized.sort((a, b) => a - b);
+
+  const capped = normalized.slice(0, spec.maxSelections);
+  return capped.map((idx) => spec.modes[idx].text);
 }

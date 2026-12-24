@@ -30,17 +30,84 @@ export interface V4TriggerSpec {
 }
 
 /**
- * Serialize a compiled `CompiledEffectAction` for embedded `optional_do:`, `modal:`,
- * and `if_kicked:` expressions so `scripted_handler` IDs and detailed token/mana/scry/pump
- * specs are preserved instead of collapsing to bare `'scripted_handler'` or `'create_token'`.
- * Keeps bare `'draw'` for backward-compatible compiler snapshots (runtime reads count from text).
+ * Losslessly serialize a structured `CompiledEffectAction` for embedded string combinators (`optional_do:`, `if_kicked:`, `modal:`)
+ * so target scopes, amounts, card types, multi-color mana specs, and flags are NEVER silently stripped down to bare `a.type`.
+ * Preserves bare `'draw'` ONLY for the exact default 1-card self draw for full backwards compatibility.
  */
 export function serializeActionForEmbeddedExpr(a: CompiledEffectAction): string {
   switch (a.type) {
     case 'scripted_handler':
       return a.scriptId;
     case 'draw':
-      return 'draw';
+      if (a.amount === 1 && (!a.target || a.target === 'self')) return 'draw';
+      return `v4:draw:${a.target ?? 'self'}:${a.amount}`;
+    case 'gain_life':
+      return `v4:life:${a.target ?? 'self'}:+${a.amount}`;
+    case 'lose_life':
+      return `v4:life:${a.target}:-${a.amount}`;
+    case 'deal_damage': {
+      const dmgScope =
+        a.target === 'any'
+          ? 'target_any'
+          : a.target === 'creature'
+            ? 'target_creature'
+            : a.target === 'player'
+              ? 'target_player'
+              : a.target;
+      return `v4:damage:${dmgScope}:${a.amount}`;
+    }
+    case 'destroy':
+      return `v4:destroy:${a.target}`;
+    case 'exile':
+      return `v4:exile:${a.target}`;
+    case 'bounce':
+      return `v4:bounce:${a.target === 'all_nonland_permanents_opponents' ? 'opp_nonland' : a.target}`;
+    case 'counter_spell':
+      return `v4:counter:${a.target === 'target_noncreature_spell' ? 'noncreature_spell' : 'spell'}`;
+    case 'ramp_basic_land':
+      return `v4:tutor:basic_land:${a.toZone}:${a.tapped ? 'tapped' : 'untapped'}:${a.count}`;
+    case 'search_library':
+      return `v4:tutor:${a.filter}:${a.toZone === 'top_of_library' ? 'top' : a.toZone}:${a.tapped ? 'tapped' : 'untapped'}:1`;
+    case 'create_token': {
+      const nameSlug = a.name.trim().replace(/\s+/g, '_') || 'Token';
+      const colors = a.colors.length > 0 ? a.colors.join('') : 'C';
+      const kwPart =
+        a.keywords && a.keywords.length > 0
+          ? `:${a.keywords.map((k) => k.trim().replace(/\s+/g, '_')).join('+')}`
+          : '';
+      const tapPart = a.tapped ? ':tapped' : '';
+      return `v4:tokens:${nameSlug}:${a.power}/${a.toughness}:${colors}:${a.count}${kwPart}${tapPart}`;
+    }
+    case 'add_counters': {
+      const scope = a.target === 'all_own_creatures' ? 'own_creatures' : a.target;
+      return `v4:counters:${scope}:${a.counterType.replace(/\s+/g, '_')}:${a.amount}`;
+    }
+    case 'pump_until_eot': {
+      const scope = a.target === 'all_own_creatures' ? 'own_creatures' : a.target;
+      const kws =
+        a.keywords && a.keywords.length > 0
+          ? a.keywords.map((k) => k.trim().replace(/\s+/g, '_')).join('+')
+          : 'none';
+      const p = a.power >= 0 ? `+${a.power}` : String(a.power);
+      const t = a.toughness >= 0 ? `+${a.toughness}` : String(a.toughness);
+      return `v4:grant_eot:${scope}:${kws}:${p}/${t}`;
+    }
+    case 'scry':
+      return `v4:scry:${a.amount}`;
+    case 'surveil':
+      return `v4:surveil:${a.amount}`;
+    case 'mill':
+      return `v4:mill:${a.target}:${a.amount}`;
+    case 'discard':
+      return `v4:discard:${a.target}:${a.amount}`;
+    case 'reanimate': {
+      const filter = a.target === 'own_graveyard_creature' ? 'own_creature' : 'any_creature';
+      return `v4:reanimate:${filter}:any:${a.tapped ? 'tapped' : 'untapped'}:battlefield`;
+    }
+    case 'tap_or_untap':
+      return `v4:${a.mode}:${a.target}`;
+    case 'sacrifice':
+      return `v4:sac:${a.target}:${a.cardType}:${a.count}`;
     case 'add_mana': {
       if (!a.anyColor && a.colors.length > 1 && a.amount === a.colors.length) {
         return `v4:mana_add:${a.colors.join('')}`;
@@ -48,29 +115,12 @@ export function serializeActionForEmbeddedExpr(a: CompiledEffectAction): string 
       const col = a.anyColor ? 'any' : a.colors.join('') || 'C';
       return `v4:mana_add:${col}:${a.amount}`;
     }
-    case 'scry':
-      return `v4:scry:${a.amount}`;
-    case 'surveil':
-      return `v4:surveil:${a.amount}`;
-    case 'add_counters':
-      return `v4:counters:${a.target}:${a.counterType}:${a.amount}`;
-    case 'pump_until_eot': {
-      const kws = a.keywords && a.keywords.length > 0 ? a.keywords.join('+') : 'none';
-      const pStr = `${a.power >= 0 ? '+' : ''}${a.power}`;
-      const tStr = `${a.toughness >= 0 ? '+' : ''}${a.toughness}`;
-      return `v4:grant_eot:${a.target}:${kws}:${pStr}/${tStr}`;
-    }
-    case 'create_token': {
-      const slugName = a.name.trim().replace(/\s+/g, '_');
-      const cols = a.colors.length > 0 ? a.colors.join('') : 'C';
-      const kwSeg = a.keywords && a.keywords.length > 0 ? `:${a.keywords.join('+')}` : '';
-      const tapSeg = a.tapped ? ':tapped' : '';
-      return `v4:tokens:${slugName}:${a.power}/${a.toughness}:${cols}:${a.count}${kwSeg}${tapSeg}`;
-    }
     default:
       return a.type;
   }
 }
+
+export const serializeActionForCombinator = serializeActionForEmbeddedExpr;
 
 // ============================================================================
 // Shared Normalization, Word-Number, Metric, Condition & Guardrail Helpers

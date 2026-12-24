@@ -451,7 +451,7 @@ export function activateLoyaltyAbility(
   options?: {
     targets?: TargetRef[];
     events?: string[];
-    onDied?: (instanceId: string, controllerId: string) => void;
+    onDied?: (instanceId: string, controllerId: string, previousActiveFaceIndex?: number) => void;
   }
 ): LoyaltyActivationResult {
   const events: string[] = options?.events ?? [];
@@ -554,7 +554,7 @@ export function activateLoyaltyAbility(
 export function checkPlaneswalkerSBA(
   state: GameState,
   events?: string[],
-  onDied?: (instanceId: string, controllerId: string) => void
+  onDied?: (instanceId: string, controllerId: string, previousActiveFaceIndex?: number) => void
 ): string[] {
   const removedIds: string[] = [];
   const bfSnapshot = [...state.zones.battlefield];
@@ -590,7 +590,7 @@ export function damagePlaneswalker(
   instanceId: string,
   amount: number,
   events?: string[],
-  onDied?: (instanceId: string, controllerId: string) => void
+  onDied?: (instanceId: string, controllerId: string, previousActiveFaceIndex?: number) => void
 ): DamagePlaneswalkerResult {
   const outEvents = events ?? [];
   const inst = state.cards[instanceId];

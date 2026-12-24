@@ -2194,11 +2194,11 @@ describe('Oracle Compiler v2 — Adversarial Audit Regression Suite (#59)', () =
     expect(parseExtendedEffectClause('As long as you control an artifact, draw a card.', DUMMY_CARD)).toEqual([]);
     expect(parseExtendedEffectClause('Unless you pay {2}, discard a card.', DUMMY_CARD)).toEqual([]);
 
-    // Multi-sentence optional cost: NEVER leaks unconditional discard or lose_life!
+    // Multi-sentence optional cost: NEVER leaks unconditional discard or lose_life, and preserves draw count!
     const multiOpt = parseExtendedEffectClause('Draw a card. You may discard a card. If you do, draw two cards.', DUMMY_CARD);
     expect(multiOpt).toEqual([
       { type: 'draw', amount: 1, target: 'self' },
-      { type: 'scripted_handler', scriptId: 'optional_do:discard_a_card->draw' },
+      { type: 'scripted_handler', scriptId: 'optional_do:discard_a_card->v4:draw:self:2' },
     ]);
     expect(multiOpt.some((a) => a.type === 'discard')).toBe(false);
 
