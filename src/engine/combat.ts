@@ -34,6 +34,7 @@ import {
 import {
   appendLog,
   hasInternalTag,
+  recordPlayerAttackedThisTurn,
   recordTurnLifeChange,
   runStateBasedActions,
   setInternalTag,
@@ -777,6 +778,9 @@ export function executeDeclareAttackers(
     blockers: [],
     damageAssigned: false,
   };
+  if (combatAttackers.length > 0) {
+    recordPlayerAttackedThisTurn(state, playerId);
+  }
 
   // Tap attackers (unless Vigilance) and fire attack triggers
   const attackBatchKeys = new Set<string>();
@@ -1352,6 +1356,12 @@ export function resolveCombatDamage(
     isCommander: boolean;
     sourceName: string;
   }> = [];
+  const reflectedDamages: Array<{
+    amount: number;
+    targetPlayerId: string;
+    controllerId: string;
+    sourceName: string;
+  }> = [];
   const lifeGainedByPlayer = new Map<string, number>();
 
   const addCreatureDamage = (
@@ -1444,6 +1454,9 @@ export function resolveCombatDamage(
           amount,
           true
         );
+        if (rep.reflectedDamage) {
+          reflectedDamages.push(rep.reflectedDamage);
+        }
         if (rep.prevented || rep.finalAmount <= 0) return 0;
         damageToPlayers.push({
           playerId: atk.defendingPlayerId,
@@ -1575,6 +1588,7 @@ export function resolveCombatDamage(
   }
 
   const actuallyDamagedPlayers: typeof damageToPlayers = [];
+  const lifeLostByPlayer = new Map<string, number>();
   for (const pd of damageToPlayers) {
     const player = state.players.find((p) => p.id === pd.playerId);
     if (!player || player.eliminated) continue;
@@ -1582,6 +1596,12 @@ export function resolveCombatDamage(
     if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
       player.life += lifeRep.finalDelta;
       recordTurnLifeChange(state, player.id, lifeRep.finalDelta);
+      if (lifeRep.finalDelta < 0) {
+        lifeLostByPlayer.set(
+          player.id,
+          (lifeLostByPlayer.get(player.id) ?? 0) + Math.abs(lifeRep.finalDelta)
+        );
+      }
     }
 
     if (pd.isCommander) {
@@ -1607,7 +1627,27 @@ export function resolveCombatDamage(
     actuallyDamagedPlayers.push(pd);
   }
 
-  const actuallyGainedLifePlayers: string[] = [];
+  // Apply Deflecting Palm reflected damage (noncombat damage from Deflecting Palm to the prevented source's controller)
+  for (const refl of reflectedDamages) {
+    const targetP = state.players.find((p) => p.id === refl.targetPlayerId && !p.eliminated);
+    if (!targetP || refl.amount <= 0) continue;
+    const lifeRep = applyLifeChangeReplacements(state, targetP.id, -refl.amount);
+    if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+      targetP.life += lifeRep.finalDelta;
+      recordTurnLifeChange(state, targetP.id, lifeRep.finalDelta);
+      if (lifeRep.finalDelta < 0) {
+        lifeLostByPlayer.set(
+          targetP.id,
+          (lifeLostByPlayer.get(targetP.id) ?? 0) + Math.abs(lifeRep.finalDelta)
+        );
+      }
+    }
+    const msg = `${refl.sourceName} prevents ${refl.amount} damage and deals ${refl.amount} damage to ${targetP.name} (life: ${targetP.life}).`;
+    events.push(msg);
+    appendLog(state, 'damage', msg, { actorPlayerId: refl.controllerId, cardName: refl.sourceName });
+  }
+
+  const actuallyGainedLifePlayers: Array<{ playerId: string; amount: number }> = [];
   for (const [controllerId, gain] of lifeGainedByPlayer) {
     const player = state.players.find((p) => p.id === controllerId);
     if (!player || player.eliminated) continue;
@@ -1615,7 +1655,7 @@ export function resolveCombatDamage(
     if (!lifeRep.blocked && lifeRep.finalDelta > 0) {
       player.life += lifeRep.finalDelta;
       recordTurnLifeChange(state, controllerId, lifeRep.finalDelta);
-      actuallyGainedLifePlayers.push(controllerId);
+      actuallyGainedLifePlayers.push({ playerId: controllerId, amount: lifeRep.finalDelta });
       const msg = `${player.name} gains ${lifeRep.finalDelta} life from Lifelink (life: ${player.life}).`;
       events.push(msg);
       appendLog(state, 'damage', msg, { actorPlayerId: controllerId });
@@ -1624,7 +1664,7 @@ export function resolveCombatDamage(
 
   state.combat.damageAssigned = true;
 
-  // 2. Capture & fire combat-damage / lifelink triggers and Monarch transfer BEFORE lethal combat SBAs
+  // 2. Capture & fire combat-damage / lose_life / lifelink triggers and Monarch transfer BEFORE lethal combat SBAs
   // remove dying creatures from the battlefield (CR 510.3a / CR 603.2 / CR 722.2).
   // Use a per-step `batchedTriggerKeys` set so "one or more creatures..." triggers fire once per
   // damaged player while per-creature triggers (e.g. Toski, Edric, Coastal Piracy) still fire per hit.
@@ -1643,8 +1683,13 @@ export function resolveCombatDamage(
       events
     );
   }
-  for (const controllerId of actuallyGainedLifePlayers) {
-    fireTriggers(state, 'gain_life', { actorPlayerId: controllerId }, events);
+  for (const [lostPlayerId, lostAmt] of lifeLostByPlayer) {
+    if (lostAmt > 0) {
+      fireTriggers(state, 'lose_life', { actorPlayerId: lostPlayerId, xValue: lostAmt }, events);
+    }
+  }
+  for (const { playerId: controllerId, amount: gainedAmt } of actuallyGainedLifePlayers) {
+    fireTriggers(state, 'gain_life', { actorPlayerId: controllerId, xValue: gainedAmt }, events);
   }
 
   // 3. Run State-Based Actions IMMEDIATELY after combat damage & trigger capture (CR 704.3):

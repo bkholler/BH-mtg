@@ -22,6 +22,7 @@ import type {
   ZoneType,
 } from '@/types';
 import {
+  boardMayHaveAbilityRemoval,
   createFallbackCardData,
   createTokenCardInstance,
   getActiveFaceTypeLine,
@@ -141,6 +142,7 @@ import {
   getInternalTagValue,
   isLegalAuraHost,
   moveCardToZone,
+  recordInstantSorceryCastThisTurn,
   recordTurnLandPlayed,
   recordTurnLifeChange,
   recordTurnSpellCast,
@@ -1869,15 +1871,89 @@ function beginNewTurn(state: GameState, events: string[]): void {
   }
 
   // Untap step (no priority in MTG): untap non-phased permanents, clear summoning sickness, reset land plays
+  const doesNotUntapNormally = (inst: CardInstance): boolean => {
+    const lowName = inst.card.name.trim().toLowerCase();
+    if (lowName === 'mana vault' || lowName === 'basalt monolith' || lowName === 'grim monolith') {
+      return true;
+    }
+    const oracle = (inst.card.oracleText ?? '').toLowerCase();
+    return /\b(?:doesn't|does not)\s+untap\s+during\s+(?:your|its\s+controller's)\s+untap\s+step\b/.test(oracle);
+  };
+
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || inst.controllerId !== active.id || isPhasedOut(inst)) continue;
     if (inst.cantUntapNextUntap) {
       inst.cantUntapNextUntap = false;
-    } else {
+    } else if (fullManual || !doesNotUntapNormally(inst)) {
       inst.tapped = false;
     }
     inst.summoningSick = false;
+  }
+
+  // Static untap-on-other-players'-untap-step effects (Drumbellower, Seedborn Muse, Quest for Renewal, Prophet of Kruphix, Murkfiend Liege, Awakening)
+  if (!fullManual) {
+    const untapAllForPlayers = new Set<string>();
+    const untapCreaturesForPlayers = new Set<string>();
+    const untapLayerMap = boardMayHaveAbilityRemoval(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
+
+    for (const id of state.zones.battlefield) {
+      const perm = state.cards[id];
+      if (!perm || perm.faceDown || isPhasedOut(perm)) continue;
+      if (untapLayerMap?.[id]?.abilitiesRemoved) continue;
+      const lowName = perm.card.name.trim().toLowerCase();
+      if (lowName === 'awakening') {
+        for (const p of state.players) {
+          if (!p.eliminated && p.id !== active.id) untapCreaturesForPlayers.add(p.id);
+        }
+        continue;
+      }
+      if (perm.controllerId === active.id) continue;
+      if (lowName === 'seedborn muse') {
+        untapAllForPlayers.add(perm.controllerId);
+      } else if (
+        lowName === 'drumbellower' ||
+        lowName === 'quest for renewal' ||
+        lowName === 'prophet of kruphix' ||
+        lowName === 'murkfiend liege' ||
+        /\buntap\s+all\s+creatures\s+you\s+control\s+during\s+each\s+other\s+player's\s+untap\s+step\b/i.test(
+          perm.card.oracleText ?? ''
+        )
+      ) {
+        untapCreaturesForPlayers.add(perm.controllerId);
+      } else if (
+        /\buntap\s+all\s+permanents\s+you\s+control\s+during\s+each\s+other\s+player's\s+untap\s+step\b/i.test(
+          perm.card.oracleText ?? ''
+        )
+      ) {
+        untapAllForPlayers.add(perm.controllerId);
+      }
+    }
+
+    if (untapAllForPlayers.size > 0 || untapCreaturesForPlayers.size > 0) {
+      for (const otherPlayer of state.players) {
+        if (otherPlayer.eliminated || otherPlayer.id === active.id) continue;
+        const allPerm = untapAllForPlayers.has(otherPlayer.id);
+        const allCrea = untapCreaturesForPlayers.has(otherPlayer.id);
+        if (!allPerm && !allCrea) continue;
+        let untappedCount = 0;
+        for (const id of state.zones.battlefield) {
+          const inst = state.cards[id];
+          if (!inst || inst.controllerId !== otherPlayer.id || isPhasedOut(inst) || !inst.tapped) continue;
+          if (!allPerm && !isCreature(inst.card) && !isActiveCreature(inst, state.turnNumber)) continue;
+          if (inst.cantUntapNextUntap || doesNotUntapNormally(inst)) continue;
+          inst.tapped = false;
+          untappedCount++;
+        }
+        if (untappedCount > 0) {
+          const msg = `${otherPlayer.name} untaps ${untappedCount} ${allPerm ? 'permanent(s)' : 'creature(s)'} during ${active.name}'s untap step.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, { actorPlayerId: otherPlayer.id });
+        }
+      }
+    }
   }
 
   const extraLands = fullManual ? 0 : getExtraLandDropsForPlayer(state, active.id);
@@ -2311,6 +2387,18 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       setStep(state, 'end_step');
       state.priorityPlayerIndex = state.activePlayerIndex;
       if (!fullManual && active) {
+        // Exile any tokens/permanents tagged `exile_at_end_step` (e.g. Valduk, Keeper of the Flame Elementals!)
+        for (const bfId of [...state.zones.battlefield]) {
+          const perm = state.cards[bfId];
+          if (!perm || isPhasedOut(perm)) continue;
+          const eotTag = getInternalTagValue(perm, 'exile_at_end_step');
+          if (eotTag !== null && (eotTag === String(state.turnNumber) || eotTag === '1' || eotTag === 'true')) {
+            moveCardToZone(state, bfId, 'exile', { events });
+            const exMsg = `${perm.card.name} is exiled at the beginning of the end step.`;
+            events.push(exMsg);
+            appendLog(state, 'zone', exMsg, { actorPlayerId: perm.controllerId, cardName: perm.card.name });
+          }
+        }
         handleMonarchEndStepDraw(state, active.id, events);
         fireTriggers(state, 'end_step', { actorPlayerId: active.id }, events);
       }
@@ -2748,7 +2836,7 @@ function executeAutoTap(
     fireTriggers(
       state,
       'tap_for_mana',
-      { sourceInstanceId: src.instanceId, actorPlayerId: player.id },
+      { sourceInstanceId: src.instanceId, actorPlayerId: player.id, producedColor: tap.color },
       events
     );
   }
@@ -3388,7 +3476,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
             if (foundCard) {
               foundCard.controllerId = choice.playerId;
               const tappedEval = evaluateEnteredTapped(next, chosenId);
-              if (tappedEval.entersTapped && !tappedEval.hasAmuletOfVigor) {
+              if (tappedEval.entersTapped) {
                 entersTapped = true;
               }
             }
@@ -4209,7 +4297,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       land.controllerId = player.id;
       const tappedEval = evaluateEnteredTapped(next, land.instanceId);
-      const entersTapped = tappedEval.entersTapped && !tappedEval.hasAmuletOfVigor;
+      const entersTapped = tappedEval.entersTapped;
       moveCardToZone(next, land.instanceId, 'battlefield', {
         toOwnerId: player.id,
         tapped: entersTapped,
@@ -4284,7 +4372,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       player.manaPool = poolAfterSignetInput;
       perm.tapped = true;
 
+      let tappedProducedColor: ManaColor | undefined;
       if (info.producesMultiBundle) {
+        tappedProducedColor = info.producesMultiBundle[0];
         for (const c of info.producesMultiBundle) {
           player.manaPool[c] += 1;
         }
@@ -4308,6 +4398,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         if (action.color && (info.anyColor || info.colors.includes(action.color))) {
           chosenColor = action.color;
         }
+        tappedProducedColor = chosenColor;
         // When tapping for a color granted solely by Chromatic Lantern / Urborg / Yavimaya (outside native baseColors),
         // produce 1 painless mana instead of native multi-mana/pain (e.g. Ancient Tomb tapped for {U} adds 1 {U}, 0 pain)!
         const usingGrantedColor = Boolean(info.baseColors && !info.baseColors.includes(chosenColor));
@@ -4366,7 +4457,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       fireTriggers(
         next,
         'tap_for_mana',
-        { sourceInstanceId: perm.instanceId, actorPlayerId: player.id },
+        { sourceInstanceId: perm.instanceId, actorPlayerId: player.id, producedColor: tappedProducedColor },
         events
       );
 
@@ -4553,6 +4644,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       player.cardsCastThisGame[cardInst.card.name] =
         (player.cardsCastThisGame[cardInst.card.name] ?? 0) + 1;
       recordTurnSpellCast(next, player.id);
+      if (isInstant(cardInst.card) || isSorcery(cardInst.card)) {
+        recordInstantSorceryCastThisTurn(next, player.id);
+      }
 
       // Reset passed priority so everyone gets a chance to respond
       next.passedPriorityPlayerIds = [];
@@ -4665,13 +4759,14 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         });
       }
 
-      // Fire `cast_spell` triggers (e.g. Rhystic Study, Niv-Mizzet, Parun, Prosper, Ivy)
+      // Fire `cast_spell` triggers (e.g. Rhystic Study, Niv-Mizzet, Parun, Prosper, Ivy, Thousand-Year Storm)
       fireTriggers(
         next,
         'cast_spell',
         {
           actorPlayerId: player.id,
           spellCard: cardInst,
+          spellStackItemId: stackItem.id,
           spellTargets: targets,
           castFromZone: originalZone,
           xValue: stackItem.xValue,

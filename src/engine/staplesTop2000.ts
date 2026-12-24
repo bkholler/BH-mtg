@@ -2144,7 +2144,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Amulet of Vigor',
-    () => [trigEff('t2k_amulet_of_vigor_etb', 'etb', [sh('v4:untap:own_all:1')], 'Whenever a permanent you control enters tapped, untap it.')],
+    () => [trigEff('t2k_amulet_of_vigor_etb', 'etb', [sh('v4:untap:target_permanent')], 'Whenever a permanent you control enters tapped, untap it.')],
   ],
   [
     'Coveted Jewel',
@@ -2346,7 +2346,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Sting, the Glinting Dagger',
     () => [
       staticEff('t2k_sting_dagger_static', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 1, keywords: ['Haste'], scope: 'equipped_or_enchanted' }], 'Equipped creature gets +1/+1 and haste.'),
-      trigEff('t2k_sting_dagger_combat', 'upkeep', [sh('v4:untap:own_creatures:1')], 'At the beginning of each combat, untap equipped creature.'),
+      trigEff('t2k_sting_dagger_combat', 'beginning_of_combat', [sh('v4:untap:equipped_creature')], 'At the beginning of each combat, untap equipped creature.'),
       actEff('t2k_sting_dagger_equip', { mana: '{2}' }, [{ type: 'equip', cost: '{2}', powerMod: 1, toughnessMod: 1, keywords: ['Haste'] }], 'Equip {2}'),
     ],
   ],
@@ -4428,7 +4428,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Drumbellower',
-    () => [trigEff('t2k_drumbellower_untap', 'upkeep', [sh('v4:untap:own_creatures')], "Flying. Untap all creatures you control during each other player's untap step.")],
+    () => [staticEff('t2k_drumbellower_untap', [sh('v4:static:ability:untap_own_creatures_each_untap')], "Flying. Untap all creatures you control during each other player's untap step.")],
   ],
   [
     'Claim Jumper',

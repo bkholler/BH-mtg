@@ -1339,7 +1339,7 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
         return [
           {
             type: 'scripted_handler',
-            scriptId: `optional_do:${costSlug}->${effActions.map((a) => a.type).join('+')}`,
+            scriptId: `optional_do:${costSlug}->${effActions.map((a) => (a.type === 'scripted_handler' ? a.scriptId : a.type)).join('+')}`,
           },
         ];
       }

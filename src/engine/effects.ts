@@ -60,8 +60,11 @@ import {
   appendLog,
   canTargetPermanent,
   getInternalTagValue,
+  getLastLifeGained,
+  hasPlayerAttackedThisTurn,
   isLegalAuraHost,
   moveCardToZone,
+  recordTokensCreatedThisTurn,
   recordTurnLifeChange,
   registerZoneTriggerHooks,
   removeInternalTag,
@@ -81,8 +84,10 @@ export interface TriggerContext {
   attackingPlaneswalker?: boolean;
   batchedTriggerKeys?: Set<string>;
   spellCard?: CardInstance;
+  spellStackItemId?: string;
   spellTargets?: TargetRef[];
   castFromZone?: ZoneType;
+  producedColor?: ManaColor;
   xValue?: number;
   extraObservers?: Array<{ instanceId: string; controllerId: string }>;
   selfAbilitiesRemoved?: boolean;
@@ -303,6 +308,9 @@ function spawnTokensWithEtb(
     }
     createdEntries.push({ id: tokenId, controllerId: spec.controllerId });
   }
+  if (tokRep.finalCount > 0) {
+    recordTokensCreatedThisTurn(state, spec.controllerId, tokRep.finalCount);
+  }
 
   if (tokRep.extraTokens && tokRep.extraTokens.length > 0) {
     let extraSalt = tokRep.finalCount + 1;
@@ -321,6 +329,9 @@ function spawnTokensWithEtb(
         });
         state.zones.battlefield.push(extraId);
         createdEntries.push({ id: extraId, controllerId: extra.controllerId });
+      }
+      if (extra.count > 0) {
+        recordTokensCreatedThisTurn(state, extra.controllerId, extra.count);
       }
     }
   }
@@ -1682,6 +1693,10 @@ function matchesScriptedTrigger(
     case 'etb': {
       const entered = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!entered) return false;
+      // Amulet of Vigor ("Whenever a permanent you control enters tapped, untap it.")
+      if (eff.id === 't2k_amulet_of_vigor_etb' || /\benters\s+tapped\b/.test(desc)) {
+        return !isSelf && entered.controllerId === perm.controllerId && entered.tapped === true;
+      }
       if (/\bnontoken\b/.test(desc) && entered.isToken) return false;
       if (/\bwhenever\s+another\b/.test(desc)) {
         if (isSelf) return false;
@@ -2158,13 +2173,54 @@ function buildTriggeredTargets(
   condition: ExtendedTriggerCondition,
   context: TriggerContext
 ): TargetRef[] {
-  if (condition === 'etb' && context.spellTargets && context.spellTargets.length > 0) {
+  // ONLY inherit cast-time `spellTargets` onto the entering permanent's OWN ETB triggers — NEVER onto
+  // bystander ETB watchers like Aura Shards or Warstorm Surge!
+  if (
+    condition === 'etb' &&
+    context.sourceInstanceId === perm.instanceId &&
+    context.spellTargets &&
+    context.spellTargets.length > 0
+  ) {
     return context.spellTargets.map((t) => ({ ...t }));
   }
 
   const targets: TargetRef[] = [];
   const descLower = (eff.description ?? '').toLowerCase();
   const refsContextPlayer = triggerReferencesContextPlayer(eff);
+
+  // Propagate entering permanent for "untap it" (Amulet of Vigor) or "copy of that creature" (Riku of Two Reflections)
+  if (
+    condition === 'etb' &&
+    context.sourceInstanceId &&
+    context.sourceInstanceId !== perm.instanceId &&
+    state.cards[context.sourceInstanceId]?.zone === 'battlefield' &&
+    (eff.id === 't2k_amulet_of_vigor_etb' ||
+      /\buntap\s+it\b/.test(descLower) ||
+      /\bcopy\s+of\s+that\s+(?:creature|artifact|permanent)\b/.test(descLower))
+  ) {
+    targets.push({ type: 'card', instanceId: context.sourceInstanceId });
+  }
+
+  // Propagate tapped land for Vorinclex / tap_for_mana triggers referencing "that land" / "doesn't untap"
+  if (
+    condition === 'tap_for_mana' &&
+    context.sourceInstanceId &&
+    state.cards[context.sourceInstanceId]?.zone === 'battlefield' &&
+    (/\bthat\s+(?:land|permanent|artifact|creature)\b/.test(descLower) ||
+      /\bdoesn't\s+untap\b/.test(descLower) ||
+      /\bthat\s+land\s+produced\b/.test(descLower))
+  ) {
+    targets.push({ type: 'card', instanceId: context.sourceInstanceId });
+  }
+
+  // Propagate the cast spell's StackItem for spell-copy triggers (Thousand-Year Storm, Riku, Aziza, etc.)
+  if (
+    condition === 'cast_spell' &&
+    context.spellStackItemId &&
+    /\bcopy\s+(?:it|that\s+spell)\b/.test(descLower)
+  ) {
+    targets.push({ type: 'stack', stackItemId: context.spellStackItemId });
+  }
 
   if (refsContextPlayer) {
     if (condition === 'deals_combat_damage_to_player') {
@@ -2319,6 +2375,55 @@ export function fireTriggers(
           const listenedEvents = resolveEffectiveTriggerEvents(eff, perm.card, compiled.effects);
           if (!listenedEvents.includes(condition)) continue;
 
+          // CR 113.6m: Graveyard-only self-return triggers (e.g. Nether Traitor) MUST NOT fire from the battlefield!
+          const effDescLow = (eff.description ?? '').toLowerCase();
+          if (
+            eff.actions.some(
+              (a) =>
+                a.type === 'scripted_handler' &&
+                (a.scriptId.includes('return_self_from_gy:') || a.scriptId.startsWith('return_self_from_gy:'))
+            ) ||
+            /\breturn\s+(?:this\s+card|it|~)\s+from\s+your\s+graveyard\s+to\s+the\s+battlefield\b/.test(effDescLow)
+          ) {
+            continue;
+          }
+
+          // DFC face gating (e.g. Trystan front vs back, Eddie Brock vs Venom): skip triggers exclusive to the inactive face
+          const dfcOracles =
+            perm.card.cardFaces && perm.card.cardFaces.length >= 2
+              ? [perm.card.cardFaces[0]?.oracleText ?? '', perm.card.cardFaces[1]?.oracleText ?? '']
+              : perm.card.oracleText?.includes('\n//\n')
+                ? perm.card.oracleText.split(/\n\/\/\n/)
+                : null;
+          if (dfcOracles && dfcOracles.length >= 2) {
+            const activeIdx = perm.activeFaceIndex === 1 ? 1 : 0;
+            const inactiveIdx = activeIdx === 1 ? 0 : 1;
+            const activeOracle = (dfcOracles[activeIdx] ?? '').toLowerCase();
+            const inactiveOracle = (dfcOracles[inactiveIdx] ?? '').toLowerCase();
+            const probe = effDescLow.slice(0, Math.min(120, effDescLow.length)).trim();
+            if (probe.length >= 16 && inactiveOracle.includes(probe) && !activeOracle.includes(probe)) {
+              continue;
+            }
+          }
+
+          // CR 603.4 intervening-if checks for Mana Vault draw step & Raid end step
+          if (
+            condition === 'draw_step' &&
+            (eff.id === 'mana_vault_draw_step_dmg' ||
+              /\bif\s+(?:mana\s+vault|this\s+artifact)\s+is\s+tapped\b/.test(effDescLow)) &&
+            !perm.tapped
+          ) {
+            continue;
+          }
+          if (
+            condition === 'end_step' &&
+            /\braid\b/.test(effDescLow) &&
+            /\bif\s+you\s+attacked\s+this\s+turn\b/.test(effDescLow) &&
+            !hasPlayerAttackedThisTurn(state, perm.controllerId)
+          ) {
+            continue;
+          }
+
           if (eff.id.startsWith('ext_trig:')) {
             if (!matchesExtendedTrigger(state, perm, eff, condition, context, getTriggerLayerMap)) continue;
           } else {
@@ -2396,12 +2501,17 @@ export function fireTriggers(
             triggerCopies = Math.min(1, rawCopies);
           }
 
-          // CR 605.4a: Triggered mana abilities (e.g. Mirari's Wake / Zendikar Resurgent / Vernal Bloom / Wild Growth) resolve immediately!
+          // CR 605.4a: Triggered mana abilities (e.g. Mirari's Wake / Vorinclex / Zendikar Resurgent / Vernal Bloom / Wild Growth) resolve immediately!
           if (condition === 'tap_for_mana' && isTriggeredManaAbility(eff)) {
             const manaRecipientId =
               /\b(?:its\s+controller|that\s+player)\b/i.test(eff.description ?? '') && context.actorPlayerId
                 ? context.actorPlayerId
                 : perm.controllerId;
+            const colorTag = context.producedColor ? ` [produced:${context.producedColor}]` : '';
+            const manaTargets: TargetRef[] =
+              context.sourceInstanceId && state.cards[context.sourceInstanceId]
+                ? [{ type: 'card', instanceId: context.sourceInstanceId }]
+                : [];
             for (let tc = 0; tc < triggerCopies; tc++) {
               const tempItem: StackItem = {
                 id: `stk_mana_${state.actionSequence}_${perm.instanceId}_${tc}`,
@@ -2410,8 +2520,8 @@ export function fireTriggers(
                 controllerId: manaRecipientId,
                 cardName: perm.card.name,
                 card: perm.card,
-                abilityText: eff.description,
-                targets: [],
+                abilityText: `${eff.description}${colorTag}`,
+                targets: manaTargets,
                 automationTier: eff.tier,
                 compiledEffects: [eff],
                 createdAtTurn: state.turnNumber,
@@ -2441,16 +2551,31 @@ export function fireTriggers(
               inheritedTargets.push({ type: 'player', playerId: edricDrawerId });
             }
 
-            // Capture combat damage amount (e.g. Lathril) or Terror of the Peaks entering power via xValue
+            // Capture combat damage amount (e.g. Lathril, Barrowgoyf) or entering creature's power via xValue (CR 608.2h: Terror of the Peaks, Warstorm Surge!)
             let triggerXValue =
               context.xValue ??
               (condition === 'deals_combat_damage_to_player' && context.damageAmount !== undefined
                 ? context.damageAmount
                 : undefined);
             if (
-              eff.id === 't5_terror_of_the_peaks' &&
+              condition === 'gain_life' &&
+              triggerXValue === undefined &&
+              eff.actions.some(
+                (a) => a.type === 'scripted_handler' && a.scriptId.startsWith('optional_do:pay_x')
+              )
+            ) {
+              triggerXValue = getLastLifeGained(state, perm.controllerId);
+            }
+            if (
               condition === 'etb' &&
-              context.sourceInstanceId
+              context.sourceInstanceId &&
+              (eff.id === 't5_terror_of_the_peaks' ||
+                /\b(?:its\s+power|that\s+creature's\s+power)\b/i.test(eff.description ?? '') ||
+                eff.actions.some(
+                  (a) =>
+                    a.type === 'scripted_handler' &&
+                    (a.scriptId.includes('eq_its_power') || a.scriptId.includes('target_power'))
+                ))
             ) {
               triggerXValue = Math.max(
                 0,
@@ -2697,6 +2822,55 @@ export function fireTriggers(
     }
   }
 
+  // CR 113.6m: Graveyard-resident creature-death triggers (e.g. Nether Traitor: "Whenever another creature is put into your graveyard from the battlefield, you may pay {B}. If you do, return this card from your graveyard to the battlefield.")
+  if (condition === 'dies' && context.sourceInstanceId) {
+    const deadCard = state.cards[context.sourceInstanceId];
+    if (deadCard && isCreature(deadCard.card)) {
+      const deadOwnerId = deadCard.ownerId;
+      const gyIds = state.zones.graveyards[deadOwnerId] ?? [];
+      for (const gyId of gyIds) {
+        if (gyId === deadCard.instanceId) continue;
+        const gyCard = state.cards[gyId];
+        if (!gyCard || gyCard.zone !== 'graveyard') continue;
+        if (!getCardTriggerEventSet(gyCard.card).has('dies')) continue;
+        const gyCompiled = compileCard(gyCard.card);
+        for (const eff of gyCompiled.effects) {
+          if (eff.timing !== 'triggered') continue;
+          const descLow = (eff.description ?? '').toLowerCase();
+          const isGySelfReturn =
+            eff.actions.some(
+              (a) =>
+                a.type === 'scripted_handler' &&
+                (a.scriptId.includes('return_self_from_gy:') || a.scriptId.startsWith('return_self_from_gy:'))
+            ) || /\breturn\s+(?:this\s+card|it|~)\s+from\s+your\s+graveyard\s+to\s+the\s+battlefield\b/.test(descLow);
+          if (!isGySelfReturn) continue;
+          if (!/\banother\s+creature\b/.test(descLow)) continue;
+          if (state.stack.length > 40) break;
+          state.stack.push({
+            id: `stk_gy_${state.actionSequence}_${state.stack.length + 1}_${gyCard.instanceId}`,
+            kind: 'triggered_ability',
+            sourceInstanceId: gyCard.instanceId,
+            controllerId: gyCard.ownerId,
+            cardName: gyCard.card.name,
+            card: gyCard.card,
+            abilityText: eff.description,
+            targets: [],
+            automationTier: eff.tier,
+            compiledEffects: [eff],
+            createdAtTurn: state.turnNumber,
+          });
+          const msg = `${gyCard.card.name}'s graveyard triggered ability goes on the stack.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, {
+            actorPlayerId: gyCard.ownerId,
+            cardName: gyCard.card.name,
+            instanceId: gyCard.instanceId,
+          });
+        }
+      }
+    }
+  }
+
   // Self leaves-the-battlefield trigger for the permanent that just left the battlefield!
   if (condition === 'leaves_battlefield' && context.sourceInstanceId && !context.selfAbilitiesRemoved) {
     const leftCard = state.cards[context.sourceInstanceId];
@@ -2856,7 +3030,7 @@ function executeScriptedHandler(
           const msg = `Swords to Plowshares exiles ${target.card.name}; ${targetController.name} gains ${lifeRep.finalDelta} life.`;
           events.push(msg);
           appendLog(state, 'zone', msg, { actorPlayerId: controllerId, cardName: target.card.name });
-          fireTriggers(state, 'gain_life', { actorPlayerId: targetController.id }, events);
+          fireTriggers(state, 'gain_life', { actorPlayerId: targetController.id, xValue: lifeRep.finalDelta }, events);
         }
       }
       break;
@@ -3470,7 +3644,7 @@ function executeScriptedHandler(
         fireTrigger: (
           st: GameState,
           cond: 'etb' | 'dies' | 'landfall' | 'gain_life',
-          ctx: { sourceInstanceId?: string; actorPlayerId?: string },
+          ctx: { sourceInstanceId?: string; actorPlayerId?: string; xValue?: number },
           evs: string[]
         ) => fireTriggers(st, cond, ctx, evs),
       };
@@ -3555,7 +3729,7 @@ function executeAction(
           recordTurnLifeChange(state, p.id, rep.finalDelta);
           incrementPlayerTurnCounter(state, p.id, 'life_gained_t', rep.finalDelta);
           events.push(`${p.name} gains ${rep.finalDelta} life (now ${p.life}).`);
-          fireTriggers(state, 'gain_life', { actorPlayerId: p.id }, events);
+          fireTriggers(state, 'gain_life', { actorPlayerId: p.id, xValue: rep.finalDelta }, events);
         }
       }
       return undefined;
@@ -3667,6 +3841,28 @@ function executeAction(
           dmgAmount,
           false
         );
+        if (rep.reflectedDamage) {
+          const refl = rep.reflectedDamage;
+          const reflTarget = state.players.find((pl) => pl.id === refl.targetPlayerId && !pl.eliminated);
+          if (reflTarget && refl.amount > 0) {
+            const reflLife = applyLifeChangeReplacements(state, reflTarget.id, -refl.amount);
+            if (!reflLife.blocked && reflLife.finalDelta !== 0) {
+              reflTarget.life += reflLife.finalDelta;
+              recordTurnLifeChange(state, reflTarget.id, reflLife.finalDelta);
+              if (reflLife.finalDelta < 0) {
+                fireTriggers(
+                  state,
+                  'lose_life',
+                  { actorPlayerId: reflTarget.id, xValue: Math.abs(reflLife.finalDelta) },
+                  events
+                );
+              }
+            }
+            const rMsg = `${refl.sourceName} prevents ${refl.amount} damage and deals ${refl.amount} damage to ${reflTarget.name} (life: ${reflTarget.life}).`;
+            events.push(rMsg);
+            appendLog(state, 'damage', rMsg, { actorPlayerId: refl.controllerId, cardName: refl.sourceName });
+          }
+        }
         if (rep.prevented || rep.finalAmount <= 0) return;
         const lifeRep = applyLifeChangeReplacements(state, p.id, -rep.finalAmount);
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
@@ -3781,7 +3977,7 @@ function executeAction(
           recordTurnLifeChange(state, controller.id, lifeRep.finalDelta);
           incrementPlayerTurnCounter(state, controller.id, 'life_gained_t', lifeRep.finalDelta);
           events.push(`${controller.name} gains ${lifeRep.finalDelta} life from Lifelink.`);
-          fireTriggers(state, 'gain_life', { actorPlayerId: controller.id }, events);
+          fireTriggers(state, 'gain_life', { actorPlayerId: controller.id, xValue: lifeRep.finalDelta }, events);
         }
       }
       return undefined;
@@ -4337,7 +4533,14 @@ function executeAction(
               act.target === 'target_creature' ? isCreature(c.card) : true
             );
       if (target && target.zone === 'battlefield') {
-        target.tapped = act.mode === 'tap';
+        const wantTapped = act.mode === 'tap';
+        const changed = target.tapped !== wantTapped;
+        target.tapped = wantTapped;
+        const msg = changed
+          ? `${stackItem.cardName} ${wantTapped ? 'taps' : 'untaps'} ${target.card.name}.`
+          : `${target.card.name} is already ${wantTapped ? 'tapped' : 'untapped'}.`;
+        events.push(msg);
+        appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: target.card.name });
       }
       return undefined;
     }
@@ -4598,9 +4801,11 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
 
       const oracleText = cardInst.card.oracleText ?? '';
       // Set controller BEFORE evaluating CR 614.12 enters-tapped replacements (Blind Obedience, Kismet, Blood Moon)
+      // CR 603.2: Amulet of Vigor is a triggered ability (not a replacement), so the permanent STILL enters tapped
+      // and Amulet of Vigor's ETB trigger puts an untap trigger on the stack!
       cardInst.controllerId = item.controllerId;
       const tappedEval = evaluateEnteredTapped(state, cardInst.instanceId);
-      const entersTapped = tappedEval.entersTapped && !tappedEval.hasAmuletOfVigor;
+      const entersTapped = tappedEval.entersTapped;
 
       // Apply Control Magic / "You control enchanted creature/permanent" as Aura enters
       if (auraTarget) {

@@ -48,6 +48,13 @@ export interface DamageReplacementResult {
   finalAmount: number;
   prevented: boolean;
   appliedSources: string[];
+  /** Populated when Deflecting Palm prevents damage and reflects that much damage to the source's controller. */
+  reflectedDamage?: {
+    amount: number;
+    targetPlayerId: string;
+    controllerId: string;
+    sourceName: string;
+  };
 }
 
 export interface LifeChangeReplacementResult {
@@ -249,6 +256,64 @@ export function hasProtectionFromEverything(
   }
 
   return { active: false, source: null };
+}
+
+/**
+ * CR 615: Check and consume an active Deflecting Palm one-shot prevention shield for `targetPlayerId`
+ * on `state.turnNumber` matching `sourceInstanceId` (or wildcard `any`).
+ * Returns reflection payload if prevented, else `null`.
+ */
+function consumeDeflectingPalmShield(
+  state: GameState,
+  sourceInstanceId: string | null,
+  targetPlayerId: string,
+  amount: number
+): DamageReplacementResult | null {
+  if (amount <= 0) return null;
+  const turnStr = String(state.turnNumber);
+  const cards = state.cards;
+  for (const id in cards) {
+    const inst = cards[id];
+    const notes = inst.notes;
+    if (!notes || !notes.includes('__deflecting_palm:')) continue;
+    // Tag format: `__deflecting_palm:<turn>@<protectedPlayerId>@<chosenSourceIdOrAny>`
+    const parts = notes.split(/\s*\|\s*/);
+    let matchedIdx = -1;
+    for (let i = 0; i < parts.length; i++) {
+      const tok = parts[i].trim();
+      if (!tok.startsWith('__deflecting_palm:')) continue;
+      const payload = tok.slice('__deflecting_palm:'.length);
+      const [tStr, protPlayerId, chosenSrcId] = payload.split('@');
+      if (tStr !== turnStr || protPlayerId !== targetPlayerId) continue;
+      if (chosenSrcId && chosenSrcId !== 'any' && sourceInstanceId && chosenSrcId !== sourceInstanceId) {
+        continue;
+      }
+      matchedIdx = i;
+      break;
+    }
+    if (matchedIdx !== -1) {
+      // Consume one-shot shield immediately so only "The next time" is prevented
+      parts.splice(matchedIdx, 1);
+      inst.notes = parts.filter(Boolean).join(' | ') || undefined;
+      const srcInst = sourceInstanceId ? state.cards[sourceInstanceId] : undefined;
+      const reflectTargetId =
+        srcInst?.controllerId ??
+        state.players.find((p) => p.id !== targetPlayerId && !p.eliminated)?.id ??
+        targetPlayerId;
+      return {
+        finalAmount: 0,
+        prevented: true,
+        appliedSources: [inst.card.name || 'Deflecting Palm'],
+        reflectedDamage: {
+          amount,
+          targetPlayerId: reflectTargetId,
+          controllerId: targetPlayerId,
+          sourceName: inst.card.name || 'Deflecting Palm',
+        },
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -955,6 +1020,8 @@ export function applyDamageReplacements(
             appliedSources: [prot.source ?? 'Protection from everything'],
           };
         }
+        const palmRes = consumeDeflectingPalmShield(state, sourceInstanceId, target.id, amount);
+        if (palmRes) return palmRes;
       }
       if (isCombat) {
         const fogSource = getActiveCombatFogSource(state);
@@ -988,6 +1055,8 @@ export function applyDamageReplacements(
           appliedSources: [prot.source ?? 'Protection from everything'],
         };
       }
+      const palmRes = consumeDeflectingPalmShield(state, sourceInstanceId, target.id, amount);
+      if (palmRes) return palmRes;
     }
 
     if (isCombat) {

@@ -20,6 +20,7 @@ import {
   isEnchantment,
   isLand,
   isLegendary,
+  isPermanentCard,
   isPlaneswalker,
 } from './cardUtils';
 import { evaluateContinuousEffects } from './layers';
@@ -241,6 +242,10 @@ export function recordTurnLifeChange(state: GameState, playerId: string, delta: 
     if (player) {
       player.lifeGainedThisTurn = (player.lifeGainedThisTurn ?? 0) + delta;
     }
+    const anchor = getTurnCounterAnchor(state, playerId);
+    if (anchor) {
+      setInternalTag(anchor, 'last_life_gained', String(delta));
+    }
   } else {
     const lost = Math.abs(delta);
     stats.lifeLostByPlayer[playerId] = (stats.lifeLostByPlayer[playerId] ?? 0) + lost;
@@ -258,6 +263,88 @@ export function recordTurnLandPlayed(state: GameState, playerId: string): void {
   if (player) {
     player.landsPlayedThisTurn = (player.landsPlayedThisTurn ?? 0) + 1;
   }
+}
+
+function getTurnCounterAnchor(state: GameState, playerId: string): CardInstance | null {
+  const player = state.players.find((p) => p.id === playerId);
+  if (player && player.commanders.length > 0) {
+    const cmd = state.cards[player.commanders[0]];
+    if (cmd) return cmd;
+  }
+  for (const id in state.cards) {
+    const inst = state.cards[id];
+    if (inst && inst.ownerId === playerId && !inst.isToken) return inst;
+  }
+  return null;
+}
+
+function incrementAnchoredTurnMetric(
+  state: GameState,
+  playerId: string,
+  prefix: string,
+  delta: number
+): void {
+  if (state.status !== 'playing' || delta <= 0) return;
+  const anchor = getTurnCounterAnchor(state, playerId);
+  if (!anchor) return;
+  const key = `${prefix}${state.turnNumber}`;
+  const prev = parseInt(getInternalTagValue(anchor, key) ?? '0', 10) || 0;
+  setInternalTag(anchor, key, String(prev + delta));
+}
+
+function readAnchoredTurnMetric(state: GameState, playerId: string, prefix: string): number {
+  const anchor = getTurnCounterAnchor(state, playerId);
+  if (!anchor) return 0;
+  const key = `${prefix}${state.turnNumber}`;
+  return Math.max(0, parseInt(getInternalTagValue(anchor, key) ?? '0', 10) || 0);
+}
+
+/** Track number of tokens created by `playerId` during the current turn (for Thalisse, Bennie Bracks, etc.). */
+export function recordTokensCreatedThisTurn(state: GameState, playerId: string, count: number): void {
+  incrementAnchoredTurnMetric(state, playerId, 'tokens_created_t', count);
+}
+
+export function getTokensCreatedThisTurn(state: GameState, playerId: string): number {
+  return readAnchoredTurnMetric(state, playerId, 'tokens_created_t');
+}
+
+/** CR 700.11: Track each time a permanent card is put into `playerId`'s graveyard from anywhere this turn (The Mycotyrant). */
+export function recordDescendedThisTurn(state: GameState, playerId: string, count = 1): void {
+  incrementAnchoredTurnMetric(state, playerId, 'descended_t', count);
+}
+
+export function getDescendedThisTurn(state: GameState, playerId: string): number {
+  return readAnchoredTurnMetric(state, playerId, 'descended_t');
+}
+
+/** Track instant & sorcery spells cast by `playerId` this turn (for Thousand-Year Storm, Rionya, etc.). */
+export function recordInstantSorceryCastThisTurn(state: GameState, playerId: string): void {
+  incrementAnchoredTurnMetric(state, playerId, 'inst_sorc_cast_t', 1);
+}
+
+export function getInstantSorceriesCastThisTurn(state: GameState, playerId: string): number {
+  return readAnchoredTurnMetric(state, playerId, 'inst_sorc_cast_t');
+}
+
+/** Track whether `playerId` declared at least one attacker this turn (CR Raid check for Midnight Snack, etc.). */
+export function recordPlayerAttackedThisTurn(state: GameState, playerId: string): void {
+  incrementAnchoredTurnMetric(state, playerId, 'attacked_t', 1);
+}
+
+export function hasPlayerAttackedThisTurn(state: GameState, playerId: string): boolean {
+  return readAnchoredTurnMetric(state, playerId, 'attacked_t') > 0;
+}
+
+/** Read how many cards `playerId` has drawn during the current turn (populated by `drawCardsForPlayer`). */
+export function getCardsDrawnThisTurn(state: GameState, playerId: string): number {
+  return readAnchoredTurnMetric(state, playerId, 'draws_t');
+}
+
+/** Read the exact amount of life gained in `playerId`'s most recent life-gain event (for Well of Lost Dreams). */
+export function getLastLifeGained(state: GameState, playerId: string): number {
+  const anchor = getTurnCounterAnchor(state, playerId);
+  if (!anchor) return 0;
+  return Math.max(0, parseInt(getInternalTagValue(anchor, 'last_life_gained') ?? '0', 10) || 0);
 }
 
 /** Remove a permanent from active combat declarations (CR 506.4). */
@@ -562,6 +649,9 @@ export function moveCardToZone(
         state.zones.battlefield.push(tokId);
         createdReplacementTokens.push({ id: tokId, controllerId: spec.controllerId });
       }
+      if (tokRep.finalCount > 0) {
+        recordTokensCreatedThisTurn(state, spec.controllerId, tokRep.finalCount);
+      }
       if (tokRep.extraTokens && tokRep.extraTokens.length > 0) {
         for (const extra of tokRep.extraTokens) {
           for (let ei = 0; ei < extra.count; ei++) {
@@ -578,6 +668,9 @@ export function moveCardToZone(
             });
             state.zones.battlefield.push(extraId);
             createdReplacementTokens.push({ id: extraId, controllerId: extra.controllerId });
+          }
+          if (extra.count > 0) {
+            recordTokensCreatedThisTurn(state, extra.controllerId, extra.count);
           }
         }
       }
@@ -778,6 +871,10 @@ export function moveCardToZone(
       const gy = state.zones.graveyards[ownerZoneId] ?? (state.zones.graveyards[ownerZoneId] = []);
       gy.push(instanceId);
       card.controllerId = card.ownerId;
+      // CR 700.11: Descend — whenever a permanent card (non-token) is put into your graveyard from anywhere
+      if (state.status === 'playing' && !card.isToken && fromZone !== 'graveyard' && isPermanentCard(card.card)) {
+        recordDescendedThisTurn(state, ownerZoneId, 1);
+      }
       break;
     }
     case 'exile': {
