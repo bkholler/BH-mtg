@@ -1,4 +1,5 @@
 import type {
+  BotDifficulty,
   CardData,
   CardInstance,
   CompiledCardEffect,
@@ -1224,7 +1225,7 @@ export function createGame(options: {
     uid: string;
     name: string;
     isBot?: boolean;
-    botDifficulty?: 'casual' | 'standard';
+    botDifficulty?: BotDifficulty;
     deck: Deck;
   }>;
   settings?: Partial<GameSettings>;
@@ -4671,7 +4672,7 @@ export interface CreateSandboxPlayerInput {
   uid: string;
   name: string;
   isBot?: boolean;
-  botDifficulty?: 'casual' | 'standard';
+  botDifficulty?: BotDifficulty;
   deck: Deck;
   life?: number;
   startingMana?: Partial<ManaPool>;
