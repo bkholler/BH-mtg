@@ -31,7 +31,7 @@ import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './l
 import {
   computeAutoTapPlan,
   parseManaCost,
-  payManaCost,
+  payManaFromPoolForContext,
 } from './mana';
 import {
   getGoadConstraints,
@@ -1354,7 +1354,7 @@ export function executeDeclareAttackers(
         events
       );
     }
-    const rem = payManaCost(activePlayer.manaPool, taxCost, 0, 0);
+    const rem = payManaFromPoolForContext(state, activePlayer, taxCost, 0, 0, null, null, null);
     if (!rem) {
       for (const a of preTappedAttackers) a.tapped = false;
       state.combat = prevCombat;
@@ -2706,7 +2706,7 @@ export function resolveCombatDamage(
   // Use a per-step `batchedTriggerKeys` set so "one or more creatures..." triggers fire once per
   // damaged player while per-creature triggers (e.g. Toski, Edric, Coastal Piracy) still fire per hit.
   const combatDamageBatchKeys = new Set<string>();
-  const combatDamageBatchedItems = new Map<string, GameState['stack'][number]>();
+  const combatDamageBatchedItems = new Map<string, GameState['stack'][number][]>();
   for (const pd of actuallyDamagedPlayers) {
     handleMonarchCombatTransfer(state, pd.sourceControllerId, pd.playerId, events);
     fireTriggers(

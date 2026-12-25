@@ -10,6 +10,7 @@ import { compileCard } from '../compiler';
 import { fireTriggers } from '../effects';
 import { evaluateContinuousEffects } from '../layers';
 import { computeAutoTapPlan, getManaSourceInfo, manaSourceMatchesSpell, parseManaCost } from '../mana';
+import { activateCycling, activateStandardTokenAbility, castWithFlashback } from '../mechanics';
 import { createDefaultPriorityFlowState, evaluatePriorityAutoYield } from '../priorityFlow';
 import { redactGameStateForPublic } from '../privacy';
 import { applyAction, computeEffectiveSpellCost, createGame, getLegalActions } from '../reducer';
@@ -2938,5 +2939,109 @@ describe('Wave 2D Round 1 Adversarial Review Fixes (Items 1–19)', () => {
     const f8Flow = { ...createDefaultPriorityFlowState(), autoYieldWhenTappedOut: true };
     const f8Result = evaluatePriorityAutoYield(sF8, 'p1', f8Flow);
     expect(f8Result.shouldPass).toBe(false);
+  });
+
+  it('Round 2 Fixes (Items 1–7): Bot Leyline parity, self-LTB GY-leave filter, Explore sync, CR 106.6 anti-laundering & Cycling/Token ability parity, Quartzwood+Roaming Throne, Baral Storm copies, Rivaz supply counts & Luxior basePower', () => {
+    // 1. Bot with Mind Rake facing Leyline of Sanctity opponent (cannot pay Overload) skips casting Mind Rake!
+    const sBot = makeWave2dGame(2);
+    sBot.players[0].isBot = true;
+    sBot.players[0].manaPool = { W: 0, U: 0, B: 1, R: 0, G: 0, C: 1 }; // {1}{B} only (cannot pay Overload {2}{B})
+    sBot.zones.hands.p1 = [];
+    placeCard(sBot, 'p2', makeCard({ name: 'Leyline of Sanctity', manaCost: '{2}{W}{W}', cmc: 4, typeLine: 'Enchantment', colors: ['W'], oracleText: 'You have hexproof.' }), 'battlefield');
+    const rakeId = placeCard(sBot, 'p1', makeCard({ name: 'Mind Rake', manaCost: '{1}{B}', cmc: 2, typeLine: 'Sorcery', colors: ['B'], oracleText: 'Target player discards two cards.\nOverload {2}{B}' }), 'hand');
+    const rakeBotAct = computeBotAction(sBot, 'p1');
+    expect(rakeBotAct?.type === 'CAST_SPELL' && rakeBotAct.instanceId === rakeId).toBe(false);
+
+    // 2. Self-LTB filter: destroying/exiling Teval's Judgment or Insidious Roots from battlefield MUST NOT queue their graveyard-leave trigger!
+    const sLtb = makeWave2dGame(2);
+    const tevalId = placeCard(sLtb, 'p1', makeCard({ name: "Teval's Judgment", manaCost: '{3}{B}', cmc: 4, typeLine: 'Enchantment', colors: ['B'], oracleText: 'Whenever one or more cards leave your graveyard, choose one that hasn\'t been chosen this turn —\n• Draw a card.\n• Create a Treasure token.\n• Create a 2/2 black Zombie Druid creature token.' }), 'battlefield');
+    const rootsId = placeCard(sLtb, 'p1', makeCard({ name: 'Insidious Roots', manaCost: '{B}{G}', cmc: 2, typeLine: 'Enchantment', colors: ['B', 'G'], oracleText: 'Creature tokens you control have "{T}: Add one mana of any color."\nWhenever one or more creature cards leave your graveyard, create a 0/1 green Plant creature token, then put a +1/+1 counter on each Plant you control.' }), 'battlefield');
+    moveCardToZone(sLtb, tevalId, 'exile');
+    moveCardToZone(sLtb, rootsId, 'graveyard');
+    expect(sLtb.stack.some((s) => s.cardName === "Teval's Judgment" || s.cardName === 'Insidious Roots')).toBe(false);
+
+    // 3. Explore (`additional_land_drop:1`) persists through syncActivePlayerLandPlays so 2nd land drop succeeds!
+    let sExp = makeWave2dGame(2);
+    const expId = placeCard(sExp, 'p1', makeCard({ name: 'Explore', manaCost: '{1}{G}', cmc: 2, typeLine: 'Sorcery', colors: ['G'], oracleText: 'You may play an additional land this turn.\nDraw a card.' }), 'hand');
+    const f1 = placeCard(sExp, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'hand');
+    const f2 = placeCard(sExp, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'hand');
+    const castExp = applyAction(sExp, { type: 'CAST_SPELL', playerId: 'p1', instanceId: expId });
+    expect(castExp.ok, castExp.error).toBe(true);
+    sExp = resolveAllStack(castExp.state);
+    expect(sExp.players[0].landPlaysRemaining).toBe(2);
+    const pL1 = applyAction(sExp, { type: 'PLAY_LAND', playerId: 'p1', instanceId: f1 });
+    expect(pL1.ok, pL1.error).toBe(true);
+    const pL2 = applyAction(pL1.state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: f2 });
+    expect(pL2.ok, pL2.error).toBe(true);
+
+    // 4. CR 106.6 anti-laundering across combat attack tax, Flashback, and Cycling/Clue/Blood ability context parity!
+    const sTax = makeWave2dGame(2);
+    sTax.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    placeCard(sTax, 'p2', makeCard({ name: 'Propaganda', manaCost: '{2}{U}', cmc: 3, typeLine: 'Enchantment', colors: ['U'], oracleText: "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you." }), 'battlefield');
+    const redId = placeCard(sTax, 'p1', makeCard({ name: 'Redshift, Rocketeer Chief', manaCost: '{R}{G}', cmc: 2, typeLine: 'Legendary Creature — Goblin Pilot', colors: ['R', 'G'], power: '2', toughness: '3' }), 'battlefield');
+    const atkId = placeCard(sTax, 'p1', makeCard({ name: 'Bear', manaCost: '{1}{G}', cmc: 2, typeLine: 'Creature — Bear', colors: ['G'], power: '2', toughness: '2' }), 'battlefield');
+    const tapRed = applyAction(sTax, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: redId, color: 'R' });
+    expect(tapRed.ok, tapRed.error).toBe(true);
+    const sAtk = tapRed.state;
+    sAtk.phase = 'combat';
+    sAtk.step = 'declare_attackers';
+    sAtk.combat.active = true;
+    // Redshift's ability-only {R}{R} MUST NOT pay Propaganda attack tax!
+    expect(applyAction(sAtk, { type: 'DECLARE_ATTACKERS', playerId: 'p1', attackers: [{ attackerId: atkId, defendingPlayerId: 'p2' }] }).ok).toBe(false);
+    // Redshift's ability-only {R}{R} MUST NOT pay Flashback!
+    const fbCardId = placeCard(sAtk, 'p1', makeCard({ name: 'Faithless Looting', manaCost: '{R}', cmc: 1, typeLine: 'Sorcery', colors: ['R'], oracleText: 'Draw two cards, then discard two cards.\nFlashback {1}{R}' }), 'graveyard');
+    expect(castWithFlashback(sAtk, 'p1', fbCardId).ok).toBe(false);
+    // Redshift's ability-only {R}{R} CAN pay Cycling {2}!
+    const cycId = placeCard(sAtk, 'p1', makeCard({ name: 'Cycler', manaCost: '{3}{R}', cmc: 4, typeLine: 'Creature — Beast', colors: ['R'], oracleText: 'Cycling {2}' }), 'hand');
+    expect(activateCycling(sAtk, 'p1', cycId).ok).toBe(true);
+
+    // Dalakos ({C}{C} artifact-only) CAN pay {1} for Blood token, and leftover {C} stays restricted (cannot cast Bear!)
+    const sTok = makeWave2dGame(2);
+    sTok.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    placeCard(sTok, 'p1', makeCard({ name: 'Dalakos, Crafter of Wonders', manaCost: '{1}{U}{R}', cmc: 3, typeLine: 'Legendary Creature — Merfolk Artificer', colors: ['U', 'R'], power: '2', toughness: '4' }), 'battlefield');
+    const bloodId = placeCard(sTok, 'p1', makeCard({ name: 'Blood', typeLine: 'Token Artifact — Blood', oracleText: '{1}, {T}, Discard a card, Sacrifice this artifact: Draw a card.' }), 'battlefield', { isToken: true });
+    const discId = placeCard(sTok, 'p1', makeCard({ name: 'Junk', manaCost: '{1}', cmc: 1, typeLine: 'Sorcery' }), 'hand');
+    const bloodRes = activateStandardTokenAbility(sTok, 'p1', bloodId, { discardInstanceId: discId });
+    expect(bloodRes.ok, bloodRes.error).toBe(true);
+    expect(sTok.players[0].manaPool.C).toBe(1);
+    const oneManaCrea = placeCard(sTok, 'p1', makeCard({ name: 'Memnite-like NonArtifact', manaCost: '{1}', cmc: 1, typeLine: 'Creature — Spirit', power: '1', toughness: '1' }), 'hand');
+    expect(applyAction(sTok, { type: 'CAST_SPELL', playerId: 'p1', instanceId: oneManaCrea }).ok).toBe(false);
+
+    // 5. Quartzwood Crasher + Roaming Throne (Dinosaur): BOTH copies sum 4 + 6 = 10 -> two 10/10 Dinosaur Beasts!
+    let sQ = makeWave2dGame(2);
+    placeCard(sQ, 'p1', makeCard({ name: 'Quartzwood Crasher', manaCost: '{2}{R}{G}{G}', cmc: 5, typeLine: 'Creature — Dinosaur Beast', colors: ['R', 'G'], keywords: ['Trample'], power: '6', toughness: '6', oracleText: 'Trample\nWhenever one or more creatures you control with trample deal combat damage to a player, create an X/X green Dinosaur Beast creature token with trample, where X is the amount of damage those creatures dealt to that player.' }), 'battlefield');
+    const rtId = placeCard(sQ, 'p1', makeCard({ name: 'Roaming Throne', manaCost: '{4}', cmc: 4, typeLine: 'Artifact Creature — Golem', power: '4', toughness: '4', oracleText: 'If a triggered ability of another creature you control of the chosen type triggers, it triggers an additional time.' }), 'battlefield');
+    setInternalTag(sQ.cards[rtId], 'chosen_type', 'Dinosaur');
+    const tr1 = placeCard(sQ, 'p1', makeCard({ name: 'Trampler 1', manaCost: '{3}{G}', cmc: 4, typeLine: 'Creature — Beast', colors: ['G'], keywords: ['Trample'], power: '4', toughness: '4', oracleText: 'Trample' }), 'battlefield');
+    const tr2 = placeCard(sQ, 'p1', makeCard({ name: 'Trampler 2', manaCost: '{4}{G}', cmc: 5, typeLine: 'Creature — Beast', colors: ['G'], keywords: ['Trample'], power: '6', toughness: '6', oracleText: 'Trample' }), 'battlefield');
+    sQ = runUnblockedCombat(sQ, 0, [tr1, tr2], 'p2');
+    const qTokens = sQ.zones.battlefield.map((id) => sQ.cards[id]).filter((c) => c.isToken && c.card.name === 'Dinosaur Beast');
+    expect(qTokens.length).toBe(2);
+    expect(qTokens.map((t) => `${t.card.power}/${t.card.toughness}`)).toEqual(['10/10', '10/10']);
+
+    // 6. Baral triggers on countering a synthetic Storm copy (`spellCard === undefined`)!
+    const sBaral = makeWave2dGame(2);
+    placeCard(sBaral, 'p1', makeCard({ name: 'Baral, Chief of Compliance', manaCost: '{1}{U}', cmc: 2, typeLine: 'Legendary Creature — Human Wizard', colors: ['U'], power: '1', toughness: '3', oracleText: 'Instant and sorcery spells you cast cost {1} less to cast.\nWhenever a spell or ability you control counters a spell, you may draw a card. If you do, discard a card.' }), 'battlefield');
+    const evs: string[] = [];
+    fireTriggers(sBaral, 'cast_spell', { actorPlayerId: 'p1', counteredSpell: true, spellCard: undefined }, evs);
+    expect(sBaral.stack.filter((s) => s.cardName === 'Baral, Chief of Compliance').length).toBe(1);
+
+    // 7a. Rivaz per-color supply counts: Mountain + Forest + Rivaz -> {U}{R}{G}{G} Dragon succeeds!
+    const sRiv = makeWave2dGame(2);
+    sRiv.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    placeCard(sRiv, 'p1', makeCard({ name: 'Mountain', typeLine: 'Basic Land — Mountain', producedMana: ['R'] }), 'battlefield');
+    placeCard(sRiv, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest', producedMana: ['G'] }), 'battlefield');
+    const rivId = placeCard(sRiv, 'p1', makeCard({ name: 'Rivaz of the Claw', manaCost: '{1}{B}{R}', cmc: 3, typeLine: 'Legendary Creature — Viashino Warlock', colors: ['B', 'R'], power: '3', toughness: '3' }), 'battlefield');
+    const urggDragon = makeCard({ name: 'Temur Double-G Dragon', manaCost: '{U}{R}{G}{G}', cmc: 4, typeLine: 'Creature — Dragon', colors: ['U', 'R', 'G'], power: '5', toughness: '5' });
+    const planUrgg = computeAutoTapPlan(sRiv, 'p1', parseManaCost('{U}{R}{G}{G}'), 0, 0, undefined, undefined, undefined, urggDragon, 'hand');
+    expect(planUrgg).not.toBeNull();
+    expect(planUrgg!.taps.find((t) => t.instanceId === rivId)?.bundle?.slice().sort()).toEqual(['G', 'U']);
+
+    // 7b. Luxior-equipped Planeswalker directly exposes basePower: 0, baseToughness: 0 in evaluateContinuousEffects!
+    const sLux = makeWave2dGame(2);
+    const jaceId = placeCard(sLux, 'p1', makeCard({ name: 'Jace, the Mind Sculptor', manaCost: '{2}{U}{U}', cmc: 4, typeLine: 'Legendary Planeswalker — Jace', colors: ['U'], loyalty: '3' }), 'battlefield', { counters: { loyalty: 3 } });
+    placeCard(sLux, 'p1', makeCard({ name: "Luxior, Giada's Gift", manaCost: '{1}', cmc: 1, typeLine: 'Legendary Artifact — Equipment', oracleText: "Equipped permanent gets +1/+1 for each counter on it.\nEquipped planeswalker isn't a planeswalker and is a creature in addition to its other types.\nEquip planeswalker {1}\nEquip {3}" }), 'battlefield', { attachedTo: jaceId });
+    const lmDirect = evaluateContinuousEffects(sLux, { battlefieldOnly: true });
+    expect(lmDirect[jaceId]).toMatchObject({ isPlaneswalker: false, isCreature: true, basePower: 0, baseToughness: 0, power: 3, toughness: 3 });
   });
 });

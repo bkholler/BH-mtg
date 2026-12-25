@@ -4138,8 +4138,14 @@ function applyLayer7cModifiersAndCounters(
     for (const bfId of state.zones.battlefield) {
       const target = working.get(bfId);
       if (!target || !mod.matches(target)) continue;
-      if (target.power === null) target.power = 0;
-      if (target.toughness === null) target.toughness = 0;
+      if (target.power === null) {
+        target.power = 0;
+        if (target.basePower === null) target.basePower = 0;
+      }
+      if (target.toughness === null) {
+        target.toughness = 0;
+        if (target.baseToughness === null) target.baseToughness = 0;
+      }
       target.power += mod.powerDelta;
       target.toughness += mod.toughnessDelta;
       const signP = mod.powerDelta >= 0 ? `+${mod.powerDelta}` : `${mod.powerDelta}`;

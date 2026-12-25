@@ -68,10 +68,9 @@ import {
   getLegalTargetsForCardSpell,
   getLegalTargetsForKind,
   getOverloadCostString,
-  playerHasShroud,
 } from './reducer';
 import { applyLifeChangeReplacements, getActiveCombatFogSource, isPhasedOut } from './replacements';
-import { canTargetPermanent, getInternalTagValue, hasInternalTag } from './sba';
+import { canTargetPermanent, canTargetPlayer, getInternalTagValue, hasInternalTag } from './sba';
 
 function getDifficulty(bot: PlayerState): BotDifficulty {
   return bot.botDifficulty ?? 'standard';
@@ -1289,7 +1288,7 @@ function chooseTargetForBotSpell(
       if (opponents.length >= 2 && canPayOverload()) {
         return [];
       }
-      const targetableOpps = opponents.filter((p) => !playerHasShroud(state, p.id, boardLayerMap));
+      const targetableOpps = opponents.filter((p) => canTargetPlayer(state, p.id, botId, boardLayerMap));
       if (targetableOpps.length === 0) {
         return canPayOverload() ? [] : null;
       }

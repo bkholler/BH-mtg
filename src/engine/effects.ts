@@ -106,8 +106,8 @@ export interface TriggerContext {
   damageAmount?: number;
   attackingPlaneswalker?: boolean;
   batchedTriggerKeys?: Set<string>;
-  /** Map from batchKey -> already-queued StackItem (used to sum multi-trampler combat damage for Quartzwood Crasher). */
-  batchedStackItemByKey?: Map<string, StackItem>;
+  /** Map from batchKey -> all already-queued StackItems (used to sum multi-trampler combat damage across Quartzwood Crasher + trigger doubler copies). */
+  batchedStackItemByKey?: Map<string, StackItem[]>;
   spellCard?: CardInstance;
   spellStackItemId?: string;
   spellTargets?: TargetRef[];
@@ -3196,15 +3196,14 @@ export function matchesScriptedTrigger(
   }
 
   if (condition === 'cast_spell') {
-    const spell = context.spellCard;
-    if (!spell) return false;
-    if (!matchesCastManaSpentGate(spell, context, desc)) return false;
     const isOwnCast = context.actorPlayerId === perm.controllerId;
-
     if (nameLower === 'baral, chief of compliance') {
       return Boolean(context.counteredSpell && isOwnCast);
     }
     if (context.counteredSpell) return false;
+    const spell = context.spellCard;
+    if (!spell) return false;
+    if (!matchesCastManaSpentGate(spell, context, desc)) return false;
     if (nameLower === 'sram, senior edificer') {
       if (!isOwnCast) return false;
       const tl = spell.card.typeLine.toLowerCase();
@@ -5399,9 +5398,11 @@ export function fireTriggers(
                   eff.id === 't2k_quartzwood_crasher_dmg' ||
                   eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:quartzwood_crasher_token');
                 if (isQuartzwoodSum && context.damageAmount && context.damageAmount > 0) {
-                  const existingItem = context.batchedStackItemByKey?.get(batchKey);
-                  if (existingItem) {
-                    existingItem.xValue = (existingItem.xValue ?? 0) + context.damageAmount;
+                  const existingItems = context.batchedStackItemByKey?.get(batchKey);
+                  if (existingItems) {
+                    for (const existingItem of existingItems) {
+                      existingItem.xValue = (existingItem.xValue ?? 0) + context.damageAmount;
+                    }
                   }
                 }
                 continue;
@@ -5801,8 +5802,10 @@ export function fireTriggers(
               }
             }
             state.stack.push(stackItem);
-            if (activeBatchKey && tc === 0 && context.batchedStackItemByKey) {
-              context.batchedStackItemByKey.set(activeBatchKey, stackItem);
+            if (activeBatchKey && context.batchedStackItemByKey) {
+              const batchedList = context.batchedStackItemByKey.get(activeBatchKey) ?? [];
+              batchedList.push(stackItem);
+              context.batchedStackItemByKey.set(activeBatchKey, batchedList);
             }
             const msg = `${perm.card.name}'s triggered ability goes on the stack.`;
             events.push(msg);
@@ -6412,6 +6415,7 @@ export function fireTriggers(
         }
         const dLow = (eff.description ?? '').toLowerCase();
         if (/\bwhenever\s+another\b|\bopponent\b/.test(dLow)) continue;
+        if (/\bleaves?\s+(?:your|a|an\s+opponent's)\s+graveyard\b/.test(dLow)) continue;
         if (/\bput\s+into\s+exile\b|\bexiled\b/.test(dLow) && leftCard.zone !== 'exile') continue;
         const copies = computeTriggerCopies(
           state,

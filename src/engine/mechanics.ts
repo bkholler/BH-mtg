@@ -17,6 +17,7 @@ import {
   hasActiveLayerEffects,
   hasFlash,
   hasKeyword,
+  isActiveArtifact,
   isActiveCreature,
   isCreature,
   isInstant,
@@ -31,10 +32,12 @@ import { compileCard } from './compiler';
 import { drawCardsForPlayer, fireTriggers } from './effects';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import {
+  addPlayerRestrictedMana,
   computeAutoTapPlan,
   createEmptyManaPool,
   parseManaCost,
-  payManaCost,
+  payManaFromPoolForContext,
+  type ManaAbilitySpendContext,
 } from './mana';
 import { initPlaneswalkerCounters, LOYALTY_ACTIVATED_TURN_KEY } from './planeswalkers';
 import {
@@ -131,7 +134,8 @@ function computeAutoTapPlanSafe(
   cost: ManaCost,
   excludeInstanceIds: string[] = [],
   forSpellCard?: CardData | null,
-  forSpellZone?: string | null
+  forSpellZone?: string | null,
+  forAbilityContext?: ManaAbilitySpendContext | null
 ): ReturnType<typeof computeAutoTapPlan> {
   const excluded = new Set(excludeInstanceIds);
   const saved: Array<{ inst: CardInstance; prevTapped: boolean }> = [];
@@ -146,7 +150,19 @@ function computeAutoTapPlanSafe(
   }
 
   try {
-    return computeAutoTapPlan(state, playerId, cost, 0, 0, undefined, undefined, undefined, forSpellCard, forSpellZone);
+    return computeAutoTapPlan(
+      state,
+      playerId,
+      cost,
+      0,
+      0,
+      undefined,
+      undefined,
+      undefined,
+      forSpellCard,
+      forSpellZone,
+      forAbilityContext
+    );
   } finally {
     for (const entry of saved) {
       entry.inst.tapped = entry.prevTapped;
@@ -172,11 +188,27 @@ function executeTapPlan(
       }
     }
     if (tap.bundle) {
+      const restrictedDelta: Partial<Record<ManaColor, number>> = {};
       for (const c of tap.bundle) {
         player.manaPool[c] += 1;
+        restrictedDelta[c] = (restrictedDelta[c] ?? 0) + 1;
+      }
+      if (tap.spendRestriction) {
+        addPlayerRestrictedMana(state, player.id, tap.spendRestriction, restrictedDelta);
       }
     } else {
       player.manaPool[tap.color] += tap.amount;
+      if (tap.spendRestriction) {
+        addPlayerRestrictedMana(state, player.id, tap.spendRestriction, { [tap.color]: tap.amount });
+      }
+    }
+    if (tap.bonusBlue && tap.bonusBlue > 0) {
+      player.manaPool.U += tap.bonusBlue;
+    }
+    if (tap.bonusMana && tap.bonusMana.length > 0) {
+      for (const bc of tap.bonusMana) {
+        player.manaPool[bc] += 1;
+      }
     }
     if (tap.painDamage && tap.painDamage > 0) {
       player.life -= tap.painDamage;
@@ -614,7 +646,8 @@ export function validateCyclingActivation(
   }
 
   const parsedCost = parseManaCost(cost);
-  const plan = computeAutoTapPlanSafe(state, playerId, parsedCost);
+  const cyclingCtx: ManaAbilitySpendContext = { sourceCard: card.card, isEquip: false, isArtifactSource: false };
+  const plan = computeAutoTapPlanSafe(state, playerId, parsedCost, [], null, null, cyclingCtx);
   if (!plan) {
     return { ok: false, error: `Not enough mana to pay Cycling ${cost} for ${card.card.name}.` };
   }
@@ -654,12 +687,13 @@ export function activateCycling(
   const card = state.cards[instanceId]!;
 
   // Pay cycling mana cost
-  const plan = computeAutoTapPlanSafe(state, playerId, check.parsedCost);
+  const cyclingCtx: ManaAbilitySpendContext = { sourceCard: card.card, isEquip: false, isArtifactSource: false };
+  const plan = computeAutoTapPlanSafe(state, playerId, check.parsedCost, [], null, null, cyclingCtx);
   if (!plan) {
     return { ok: false, error: `Not enough mana to pay Cycling ${check.cost}.`, events };
   }
   executeTapPlan(state, player, plan.taps, events);
-  const remainingPool = payManaCost(player.manaPool, check.parsedCost, 0, 0);
+  const remainingPool = payManaFromPoolForContext(state, player, check.parsedCost, 0, 0, null, null, cyclingCtx);
   if (!remainingPool) {
     return { ok: false, error: 'Failed to deduct cycling mana cost.', events };
   }
@@ -1026,7 +1060,8 @@ export function validateTransmuteActivation(
     return { ok: false, error: `${card.card.name} does not have Transmute.` };
   }
   const parsedCost = parseManaCost(alt.transmute.cost);
-  const plan = computeAutoTapPlanSafe(state, playerId, parsedCost);
+  const transmuteCtx: ManaAbilitySpendContext = { sourceCard: card.card, isEquip: false, isArtifactSource: false };
+  const plan = computeAutoTapPlanSafe(state, playerId, parsedCost, [], null, null, transmuteCtx);
   if (!plan) {
     return { ok: false, error: `Not enough mana to pay Transmute ${alt.transmute.cost} for ${card.card.name}.` };
   }
@@ -1061,12 +1096,13 @@ export function activateTransmute(
   const card = state.cards[instanceId]!;
   const targetMv = card.card.cmc ?? 0;
 
-  const plan = computeAutoTapPlanSafe(state, playerId, check.parsedCost);
+  const transmuteCtx: ManaAbilitySpendContext = { sourceCard: card.card, isEquip: false, isArtifactSource: false };
+  const plan = computeAutoTapPlanSafe(state, playerId, check.parsedCost, [], null, null, transmuteCtx);
   if (!plan) {
     return { ok: false, error: `Not enough mana to pay Transmute ${check.cost}.`, events };
   }
   executeTapPlan(state, player, plan.taps, events);
-  const remainingPool = payManaCost(player.manaPool, check.parsedCost, 0, 0);
+  const remainingPool = payManaFromPoolForContext(state, player, check.parsedCost, 0, 0, null, null, transmuteCtx);
   if (!remainingPool) {
     return { ok: false, error: 'Failed to deduct Transmute mana cost.', events };
   }
@@ -1446,7 +1482,7 @@ export function castWithFlashback(
   const fbBeforeR = player.manaPool.R;
   const fbBeforeG = player.manaPool.G;
   const fbBeforeTotal = fbBeforeW + fbBeforeU + fbBeforeB + fbBeforeR + fbBeforeG + player.manaPool.C;
-  const rem = payManaCost(player.manaPool, cost, 0, 0);
+  const rem = payManaFromPoolForContext(state, player, cost, 0, 0, card.card, 'graveyard', null);
   if (!rem) {
     return { ok: false, error: 'Failed to pay Flashback mana cost.', events };
   }
@@ -2551,12 +2587,13 @@ export function activateStandardTokenAbility(
   // --- CLUE: {2}, Sacrifice: Draw 1 card (CR 111.10f — NO tap required!) ---
   if (kind === 'clue') {
     const cost = parseManaCost('{2}');
-    const plan = computeAutoTapPlanSafe(state, playerId, cost, [instanceId]);
+    const clueCtx: ManaAbilitySpendContext = { sourceCard: inst.card, isEquip: false, isArtifactSource: isActiveArtifact(inst) };
+    const plan = computeAutoTapPlanSafe(state, playerId, cost, [instanceId], null, null, clueCtx);
     if (!plan) {
       return { ok: false, error: 'Not enough mana to pay {2} for Clue.', events };
     }
     executeTapPlan(state, player, plan.taps, events);
-    const rem = payManaCost(player.manaPool, cost, 0, 0);
+    const rem = payManaFromPoolForContext(state, player, cost, 0, 0, null, null, clueCtx);
     if (!rem) {
       return { ok: false, error: 'Failed to pay {2} for Clue.', events };
     }
@@ -2579,12 +2616,13 @@ export function activateStandardTokenAbility(
   // --- FOOD: {2}, {T}, Sacrifice: Gain 3 life (CR 111.10b) ---
   if (kind === 'food') {
     const cost = parseManaCost('{2}');
-    const plan = computeAutoTapPlanSafe(state, playerId, cost, [instanceId]);
+    const foodCtx: ManaAbilitySpendContext = { sourceCard: inst.card, isEquip: false, isArtifactSource: isActiveArtifact(inst) };
+    const plan = computeAutoTapPlanSafe(state, playerId, cost, [instanceId], null, null, foodCtx);
     if (!plan) {
       return { ok: false, error: 'Not enough mana to pay {2} for Food.', events };
     }
     executeTapPlan(state, player, plan.taps, events);
-    const rem = payManaCost(player.manaPool, cost, 0, 0);
+    const rem = payManaFromPoolForContext(state, player, cost, 0, 0, null, null, foodCtx);
     if (!rem) {
       return { ok: false, error: 'Failed to pay {2} for Food.', events };
     }
@@ -2627,13 +2665,14 @@ export function activateStandardTokenAbility(
   }
 
   const cost = parseManaCost('{1}');
-  const plan = computeAutoTapPlanSafe(state, playerId, cost, [instanceId]);
+  const bloodCtx: ManaAbilitySpendContext = { sourceCard: inst.card, isEquip: false, isArtifactSource: isActiveArtifact(inst) };
+  const plan = computeAutoTapPlanSafe(state, playerId, cost, [instanceId], null, null, bloodCtx);
   if (!plan) {
     return { ok: false, error: 'Not enough mana to pay {1} for Blood.', events };
   }
 
   executeTapPlan(state, player, plan.taps, events);
-  const rem = payManaCost(player.manaPool, cost, 0, 0);
+  const rem = payManaFromPoolForContext(state, player, cost, 0, 0, null, null, bloodCtx);
   if (!rem) {
     return { ok: false, error: 'Failed to pay {1} for Blood.', events };
   }

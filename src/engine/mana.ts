@@ -3149,17 +3149,18 @@ export function computeAutoTapPlan(
         if (WUBRG_COLORS.includes(pc)) requiredWithPhyrexian[pc] += 1;
       }
     }
-    // Colors coverable by unused non-anyCombination zero-input sources (e.g. Mountain / Island)
-    const otherCoverable = new Set<ManaColor>();
+    // Per-color supply counts from unused non-anyCombination zero-input sources (e.g. Mountain + Forest -> R:1, G:1)
+    const otherSupply: Record<ManaColor, number> = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
     for (const src of sources) {
       if (used.has(src.instanceId) || src.instanceId === s.instanceId) continue;
       if (src.anyCombination) continue;
       if (src.requiresGenericInput > 0 || (src.requiresColoredInput?.length ?? 0) > 0) continue;
+      const supplyAmt = Math.max(1, src.amount);
       if (src.anyColor) {
-        for (const wc of WUBRG_COLORS) otherCoverable.add(wc);
+        for (const wc of WUBRG_COLORS) otherSupply[wc] += supplyAmt;
       } else {
         for (const sc of src.colors) {
-          if (WUBRG_COLORS.includes(sc)) otherCoverable.add(sc);
+          if (WUBRG_COLORS.includes(sc)) otherSupply[sc] += supplyAmt;
         }
       }
     }
@@ -3181,12 +3182,12 @@ export function computeAutoTapPlan(
     ) {
       takeColor(requestedColor, 1);
     }
-    // 2. Strict colored deficits NOT coverable by other unused sources (e.g. Mountain + Rivaz -> {U}{R}{G} picks U & G!)
+    // 2. Strict colored deficits exceeding per-color supply of other unused sources (e.g. Mountain+Forest+Rivaz -> {U}{R}{G}{G} picks U & G!)
     for (const c of WUBRG_COLORS) {
       if (remAmt <= 0) break;
-      if (otherCoverable.has(c)) continue;
       const deficit = Math.max(0, strictOnlyRequired[c] - workingPool[c]);
-      if (deficit > 0) takeColor(c, deficit);
+      const uncovered = Math.max(0, deficit - otherSupply[c]);
+      if (uncovered > 0) takeColor(c, uncovered);
     }
     // 3. Remaining strict colored deficits (strict colored pips ALWAYS precede optional Phyrexian pips!)
     for (const c of WUBRG_COLORS) {
@@ -3194,7 +3195,7 @@ export function computeAutoTapPlan(
       const deficit = Math.max(0, strictOnlyRequired[c] - workingPool[c]);
       if (deficit > 0) takeColor(c, deficit);
     }
-    // 4. Phyrexian deficits (prioritize requestedColor, then uncoverable, then remaining)
+    // 4. Phyrexian deficits (prioritize requestedColor, then supply-exceeding uncovered deficits, then remaining)
     if (remAmt > 0 && cost.phyrexian && cost.phyrexian.length > 0) {
       if (
         requestedColor &&
@@ -3205,9 +3206,9 @@ export function computeAutoTapPlan(
       }
       for (const c of WUBRG_COLORS) {
         if (remAmt <= 0) break;
-        if (otherCoverable.has(c)) continue;
         const deficit = Math.max(0, requiredWithPhyrexian[c] - workingPool[c]);
-        if (deficit > 0) takeColor(c, deficit);
+        const uncovered = Math.max(0, deficit - otherSupply[c]);
+        if (uncovered > 0) takeColor(c, uncovered);
       }
       for (const c of WUBRG_COLORS) {
         if (remAmt <= 0) break;
@@ -3236,7 +3237,7 @@ export function computeAutoTapPlan(
         if (coveredCol) {
           surplus[coveredCol] -= 1;
         } else {
-          const pick = hCols.find((hc) => !otherCoverable.has(hc)) ?? hCols[0];
+          const pick = hCols.find((hc) => otherSupply[hc] === 0) ?? hCols[0];
           takeColor(pick, 1);
         }
       }

@@ -43,7 +43,15 @@ import {
   evaluateContinuousEffects,
   type ComputedCardCharacteristics,
 } from './layers';
-import { computeAutoTapPlan, createEmptyManaPool, parseManaCost, payManaCost } from './mana';
+import {
+  addPlayerRestrictedMana,
+  computeAutoTapPlan,
+  createEmptyManaPool,
+  getSpendableManaPoolForContext,
+  parseManaCost,
+  payManaCost,
+  payManaFromPoolForContext,
+} from './mana';
 import { damagePlaneswalker, getStartingLoyalty, initPlaneswalkerCounters } from './planeswalkers';
 import {
   applyCounterReplacements,
@@ -13413,12 +13421,12 @@ function executeDynamicInternal(
           return true;
         }
         const cost = parseManaCost('{1}{G}');
-        const remaining = payManaCost(controller.manaPool, cost);
+        const remaining = payManaFromPoolForContext(state, controller, cost, 0, 0, null, null, null);
         if (!remaining) {
           const plan = computeAutoTapPlan(state, controllerId, cost);
           if (!plan) return true;
           applyDynamicAutoTapPlan(state, controller, plan.taps, events, cb);
-          const after = payManaCost(controller.manaPool, cost);
+          const after = payManaFromPoolForContext(state, controller, cost, 0, 0, null, null, null);
           if (!after) return true;
           controller.manaPool = after;
         } else {
@@ -15046,7 +15054,7 @@ function executeDynamicInternal(
         removeInternalTag(sourceInst, 'echo_pending');
         const echoCostStr = parts[2] ?? '{3}{G}{G}';
         const cost = parseManaCost(echoCostStr);
-        const paidDirect = payManaCost(controller.manaPool, cost);
+        const paidDirect = payManaFromPoolForContext(state, controller, cost, 0, 0, null, null, null);
         if (paidDirect) {
           controller.manaPool = paidDirect;
           events.push(`${controller.name} pays ${echoCostStr} for ${sourceInst.card.name}'s Echo.`);
@@ -15055,7 +15063,7 @@ function executeDynamicInternal(
         const plan = computeAutoTapPlan(state, controllerId, cost);
         if (plan) {
           applyDynamicAutoTapPlan(state, controller, plan.taps, events, cb);
-          const after = payManaCost(controller.manaPool, cost);
+          const after = payManaFromPoolForContext(state, controller, cost, 0, 0, null, null, null);
           if (after) {
             controller.manaPool = after;
             events.push(`${controller.name} pays ${echoCostStr} for ${sourceInst.card.name}'s Echo.`);
@@ -19618,9 +19626,19 @@ function applyDynamicAutoTapPlan(
       }
     }
     if (tap.bundle) {
-      for (const c of tap.bundle) player.manaPool[c] += 1;
+      const restrictedDelta: Partial<Record<ManaColor, number>> = {};
+      for (const c of tap.bundle) {
+        player.manaPool[c] += 1;
+        restrictedDelta[c] = (restrictedDelta[c] ?? 0) + 1;
+      }
+      if (tap.spendRestriction) {
+        addPlayerRestrictedMana(state, player.id, tap.spendRestriction, restrictedDelta);
+      }
     } else {
       player.manaPool[tap.color] += tap.amount;
+      if (tap.spendRestriction) {
+        addPlayerRestrictedMana(state, player.id, tap.spendRestriction, { [tap.color]: tap.amount });
+      }
     }
     if (tap.bonusBlue && tap.bonusBlue > 0) {
       player.manaPool.U += tap.bonusBlue;
@@ -19693,7 +19711,7 @@ function executeCounterStackItem(
     if (taxGeneric > 0) {
       const spellOwner = state.players.find((p) => p.id === countered.controllerId && !p.eliminated);
       if (spellOwner) {
-        const remaining = payManaCost(spellOwner.manaPool, parseManaCost(`{${taxGeneric}}`), 0, 0);
+        const remaining = payManaFromPoolForContext(state, spellOwner, parseManaCost(`{${taxGeneric}}`), 0, 0, null, null, null);
         if (remaining) {
           spellOwner.manaPool = remaining;
           const payMsg = `${spellOwner.name} pays {${taxGeneric}} to prevent ${stackItem.cardName} from countering ${countered.cardName}.`;
@@ -19944,7 +19962,7 @@ function tryPayManaWithAutoTap(
   events: string[],
   cb?: DynamicRuntimeCallbacks
 ): boolean {
-  const direct = payManaCost(controller.manaPool, cost, additionalGeneric, xValue);
+  const direct = payManaFromPoolForContext(state, controller, cost, additionalGeneric, xValue, null, null, null);
   if (direct) {
     controller.manaPool = direct;
     return true;
@@ -19953,7 +19971,7 @@ function tryPayManaWithAutoTap(
   if (!plan || !plan.resultingPool) return false;
 
   // Atomic pre-validation BEFORE mutating any card or pool!
-  const simPool = { ...controller.manaPool };
+  const simPool = getSpendableManaPoolForContext(state, controller, null, null, null);
   const verifiedTaps: typeof plan.taps = [];
   for (const tap of plan.taps) {
     const src = state.cards[tap.instanceId];
@@ -19988,9 +20006,19 @@ function tryPayManaWithAutoTap(
       }
     }
     if (tap.bundle && tap.bundle.length > 0) {
-      for (const bc of tap.bundle) controller.manaPool[bc] += 1;
+      const restrictedDelta: Partial<Record<ManaColor, number>> = {};
+      for (const bc of tap.bundle) {
+        controller.manaPool[bc] += 1;
+        restrictedDelta[bc] = (restrictedDelta[bc] ?? 0) + 1;
+      }
+      if (tap.spendRestriction) {
+        addPlayerRestrictedMana(state, controller.id, tap.spendRestriction, restrictedDelta);
+      }
     } else {
       controller.manaPool[tap.color] += tap.amount;
+      if (tap.spendRestriction) {
+        addPlayerRestrictedMana(state, controller.id, tap.spendRestriction, { [tap.color]: tap.amount });
+      }
     }
     if (tap.bonusBlue && tap.bonusBlue > 0) controller.manaPool.U += tap.bonusBlue;
     if (tap.bonusMana && tap.bonusMana.length > 0) {
@@ -20026,7 +20054,7 @@ function tryPayManaWithAutoTap(
       );
     }
   }
-  const rem = payManaCost(controller.manaPool, cost, additionalGeneric, xValue);
+  const rem = payManaFromPoolForContext(state, controller, cost, additionalGeneric, xValue, null, null, null);
   if (!rem) return false;
   controller.manaPool = rem;
   return true;
@@ -20240,7 +20268,8 @@ function tryPayOptionalCost(
   let manaPlan: ReturnType<typeof computeAutoTapPlan> = null;
   if (parsedMana) {
     if (parsedMana.xCount > 0) return false;
-    const canPayDirect = payManaCost(controller.manaPool, parsedMana, 0, 0) !== null;
+    const canPayDirect =
+      payManaCost(getSpendableManaPoolForContext(state, controller, null, null, null), parsedMana, 0, 0) !== null;
     if (!canPayDirect) {
       manaPlan = computeAutoTapPlan(state, controller.id, parsedMana, 0, 0);
       if (manaPlan === null) return false;

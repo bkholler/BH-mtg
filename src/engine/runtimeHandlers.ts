@@ -1721,9 +1721,15 @@ export function executeExtendedScriptedHandler(
     return executeExtendedScriptedHandler(state, 'untap_lands:2', stackItem, events, cb);
   }
 
-  // 10. Additional land drop this turn: `additional_land_drop:<count>`
+  // 10. Additional land drop this turn: `additional_land_drop:<count>` (e.g. Explore)
   if (scriptId.startsWith('additional_land_drop:')) {
     const n = Math.max(1, parseInt(scriptId.split(':')[1] ?? '1', 10) || 1);
+    const anchor = getStablePlayerTagAnchor(state, controller.id);
+    if (anchor) {
+      const key = `extra_land_drops_t${state.turnNumber}`;
+      const prev = parseInt(getInternalTagValue(anchor, key) ?? '0', 10) || 0;
+      setInternalTag(anchor, key, String(prev + n));
+    }
     controller.landPlaysRemaining += n;
     events.push(`${controller.name} may play ${n} additional land(s) this turn.`);
     return true;
