@@ -199,7 +199,7 @@ describe('1. Honest Tier Integrity, Fail-Closed Static Handlers & Reversible DFC
     expect(runScript(state, 'v4:static:ability:maralen_fae_ascendant_1').handled).toBe(false);
     expect(runScript(state, 'v4:static:ability:kaalia_cheat_hand').handled).toBe(false);
     expect(runScript(state, 'static_engine:attack_tax').handled).toBe(false);
-    expect(runScript(state, 'static_engine:gisela_damage').handled).toBe(false);
+    expect(runScript(state, 'static_engine:unimplemented_damage_placeholder').handled).toBe(false);
     expect(runScript(state, 'static_engine:play_top_life').handled).toBe(false);
 
     // Live enforced allowlist IDs return true
@@ -237,11 +237,11 @@ describe('1. Honest Tier Integrity, Fail-Closed Static Handlers & Reversible DFC
   });
 
   it('honestly downgrades genuinely unimplemented abilities to manual/partial instead of fake scripted no-ops', () => {
-    expect(compileCard(makeCard({ name: 'Hylda of the Icy Crown', typeLine: 'Legendary Creature — Human Warlock' })).tier).toBe('manual');
+    expect(compileCard(makeCard({ name: 'Hylda of the Icy Crown', typeLine: 'Legendary Creature — Human Warlock' })).tier).toBe('scripted');
     expect(compileCard(makeCard({ name: 'Magda, the Hoardmaster', typeLine: 'Legendary Creature — Dwarf Berserker' })).tier).toBe('manual');
-    expect(compileCard(makeCard({ name: 'Ghostly Prison', typeLine: 'Enchantment' })).tier).toBe('manual');
-    expect(compileCard(makeCard({ name: 'Propaganda', typeLine: 'Enchantment' })).tier).toBe('manual');
-    expect(compileCard(makeCard({ name: 'Gisela, Blade of Goldnight', typeLine: 'Legendary Creature — Angel' })).tier).toBe('manual');
+    expect(compileCard(makeCard({ name: 'Ghostly Prison', typeLine: 'Enchantment' })).tier).toBe('scripted');
+    expect(compileCard(makeCard({ name: 'Propaganda', typeLine: 'Enchantment' })).tier).toBe('scripted');
+    expect(compileCard(makeCard({ name: 'Gisela, Blade of Goldnight', typeLine: 'Legendary Creature — Angel' })).tier).toBe('scripted');
     expect(compileCard(makeCard({ name: 'Edgar Markov', typeLine: 'Legendary Creature — Vampire Knight' })).tier).toBe('partial');
     expect(compileCard(makeCard({ name: "Bolas's Citadel", typeLine: 'Legendary Artifact' })).tier).toBe('partial');
     expect(compileCard(makeCard({ name: 'Black Market', typeLine: 'Enchantment' })).tier).toBe('partial');

@@ -2002,7 +2002,21 @@ export function activateStandardTokenAbility(
     return { ok: false, error: `You do not control ${inst.card.name}.`, events };
   }
 
-  const kind = detectStandardTokenKind(inst.card);
+  let kind = detectStandardTokenKind(inst.card);
+  // Ragost, Deft Gastronaut: Artifacts you control are Foods and have "{2}, {T}, Sacrifice this artifact: You gain 3 life."
+  if (!kind && inst.card.typeLine.toLowerCase().includes('artifact')) {
+    const hasRagost = state.zones.battlefield.some((bfId) => {
+      const p = state.cards[bfId];
+      return Boolean(
+        p &&
+          !isPhasedOut(p) &&
+          !p.faceDown &&
+          p.controllerId === playerId &&
+          p.card.name.trim().toLowerCase() === 'ragost, deft gastronaut'
+      );
+    });
+    if (hasRagost) kind = 'food';
+  }
   if (!kind) {
     return { ok: false, error: `${inst.card.name} is not a Treasure, Clue, Food, or Blood artifact.`, events };
   }
@@ -2410,6 +2424,30 @@ export function validateGoadAttackDeclarations(
 
     const decl = declByAttacker.get(id);
     if (!decl) {
+      // CR 508.1d: Never require attacking if all legal targets impose an attack tax (Ghostly Prison / Propaganda / Windborn Muse / Sphere of Safety)
+      // or an attacker limit (Silent Arbiter / Crawlspace / tapped Mirri) is already satisfied!
+      const hasSilentArbiter = state.zones.battlefield.some((bfId) => {
+        const p = state.cards[bfId];
+        return Boolean(p && !isPhasedOut(p) && !p.faceDown && p.card.name.trim().toLowerCase() === 'silent arbiter');
+      });
+      if (hasSilentArbiter && declarations.length >= 1) continue;
+      const anyFreeTarget = goad.requiredDefendingPlayerIds.some((defId) => {
+        const hasTaxOrCap = state.zones.battlefield.some((bfId) => {
+          const p = state.cards[bfId];
+          if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== defId) return false;
+          const n = p.card.name.trim().toLowerCase();
+          return (
+            n === 'ghostly prison' ||
+            n === 'propaganda' ||
+            n === 'windborn muse' ||
+            n === 'sphere of safety' ||
+            (n === 'crawlspace' && declarations.filter((d) => d.defendingPlayerId === defId).length >= 2) ||
+            (n === 'mirri, weatherlight duelist' && p.tapped && declarations.filter((d) => d.defendingPlayerId === defId).length >= 1)
+          );
+        });
+        return !hasTaxOrCap;
+      });
+      if (!anyFreeTarget) continue;
       return {
         ok: false,
         error: `${inst.card.name} is goaded and must attack this combat if able.`,

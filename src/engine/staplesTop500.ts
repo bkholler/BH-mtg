@@ -229,7 +229,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Eiganjo, Seat of the Empire',
     () => [
       manaEff('t5_eiganjo_w', [{ type: 'add_mana', colors: ['W'], amount: 1 }], '{T}: Add {W}.'),
-      staticEff('t5_eiganjo_channel', [sh('generic_utility_resolve')], 'Channel — {2}{W}, Discard Eiganjo: Deal 4 damage to target attacking or blocking creature.'),
+      staticEff('t5_eiganjo_channel', [sh('channel_eiganjo')], 'Channel — {2}{W}, Discard Eiganjo: Deal 4 damage to target attacking or blocking creature.'),
     ],
   ],
   [
@@ -485,7 +485,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     "Bender's Waterskin",
     () => [
-      staticEff('t5_benders_waterskin_untap', [sh('v4:static:ability:benders_waterskin_untap')], "Untap this artifact during each other player's untap step."),
+      staticEff('t5_benders_waterskin_untap', [sh('static_engine:benders_waterskin_untap')], "Untap this artifact during each other player's untap step."),
       manaEff('t5_benders_waterskin_mana', [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }], '{T}: Add one mana of any color.'),
     ],
   ],
@@ -506,7 +506,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Liquimetal Torque',
     () => [
       manaEff('t5_liquimetal_torque_c', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
-      actEff('t5_liquimetal_torque_art', { tap: true }, [sh('generic_utility_resolve')], '{T}: Target nonland permanent becomes an artifact in addition to its other types until end of turn.'),
+      actEff('t5_liquimetal_torque_art', { tap: true }, [sh('v4:liquimetal_make_artifact')], '{T}: Target nonland permanent becomes an artifact in addition to its other types until end of turn.'),
     ],
   ],
   [
@@ -586,13 +586,13 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Wild Growth',
     () => [
-      manualStaticEff('t5_wild_growth', 'Enchant land. Whenever enchanted land is tapped for mana, its controller adds an additional {G}.'),
+      staticEff('t5_wild_growth', [sh('static_engine:wild_growth_mana')], 'Enchant land. Whenever enchanted land is tapped for mana, its controller adds an additional {G}.'),
     ],
   ],
   [
     'Utopia Sprawl',
     () => [
-      staticEff('t5_utopia_sprawl', [sh('v4:static:ability:utopia_sprawl_mana')], 'Enchant Forest. Whenever enchanted Forest is tapped for mana, its controller adds an additional mana of the chosen color.'),
+      staticEff('t5_utopia_sprawl', [sh('static_engine:utopia_sprawl_mana')], 'Enchant Forest. Whenever enchanted Forest is tapped for mana, its controller adds an additional mana of the chosen color.'),
     ],
   ],
   [
@@ -800,7 +800,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Pyroblast',
-    () => [spellEff('t5_pyroblast', [sh('modal_default:pyroblast')], 'Choose one — Counter target blue spell; or destroy target blue permanent.')],
+    () => [spellEff('t5_pyroblast', [sh('v4:pyroblast_resolve')], 'Choose one — Counter target spell if it\'s blue; or destroy target permanent if it\'s blue.')],
   ],
   [
     'Bolt Bend',
@@ -919,11 +919,11 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Grand Abolisher',
-    () => [manualStaticEff('t5_grand_abolisher', "During your turn, your opponents can't cast spells or activate abilities of artifacts, creatures, or enchantments.")],
+    () => [staticEff('t5_grand_abolisher', [sh('static_engine:grand_abolisher')], "During your turn, your opponents can't cast spells or activate abilities of artifacts, creatures, or enchantments.")],
   ],
   [
     'Academy Manufactor',
-    () => [manualStaticEff('t5_academy_manufactor', 'If you would create a Clue, Food, or Treasure token, instead create one of each.')],
+    () => [staticEff('t5_academy_manufactor', [sh('static_engine:academy_manufactor')], 'If you would create a Clue, Food, or Treasure token, instead create one of each.')],
   ],
   [
     'Orcish Bowmasters',
@@ -961,7 +961,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Phyrexian Metamorph',
-    () => [staticEff('t5_phyrexian_metamorph', [sh('v4:static:ability:clone_enter_as_copy')], 'You may have Phyrexian Metamorph enter as a copy of any artifact or creature on the battlefield, except it is an artifact in addition to its other types.')],
+    () => [staticEff('t5_phyrexian_metamorph', [sh('static_engine:clone_on_etb')], 'You may have Phyrexian Metamorph enter as a copy of any artifact or creature on the battlefield, except it is an artifact in addition to its other types.')],
   ],
   [
     'Lotus Cobra',
@@ -980,7 +980,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Spark Double',
-    () => [staticEff('t5_spark_double', [sh('v4:static:ability:clone_enter_as_copy')], 'Enter as a nonlegendary copy of a creature or planeswalker you control with an extra +1/+1 or loyalty counter.')],
+    () => [staticEff('t5_spark_double', [sh('static_engine:clone_on_etb')], 'Enter as a nonlegendary copy of a creature or planeswalker you control with an extra +1/+1 or loyalty counter.')],
   ],
   [
     'Goldspan Dragon',
@@ -1015,7 +1015,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Kutzil, Malamet Exemplar',
     () => [
-      manualStaticEff('t5_kutzil_stax', "Your opponents can't cast spells during your turn."),
+      staticEff('t5_kutzil_stax', [sh('static_engine:kutzil_stax')], "Your opponents can't cast spells during your turn."),
       trigEff('t5_kutzil_draw', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever modified creatures you control deal combat damage to a player, draw a card.'),
     ],
   ],
@@ -1059,8 +1059,8 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Enduring Vitality',
     () => [
-      staticEff('t5_enduring_vitality_mana', [sh('v4:static:ability:enduring_vitality_mana')], 'Vigilance. Creatures you control have "{T}: Add one mana of any color."'),
-      trigEff('t5_enduring_vitality_dies', 'dies', [sh('v4:enduring_vitality_dies')], 'When Enduring Vitality dies, if it was a creature, return it to the battlefield under its owners control. It is an enchantment (not a creature).'),
+      staticEff('t5_enduring_vitality_mana', [sh('static_engine:enduring_vitality_mana')], 'Vigilance. Creatures you control have "{T}: Add one mana of any color."'),
+      trigEff('t5_enduring_vitality_dies', 'dies', [sh('v4:enduring_return_enchantment')], "When Enduring Vitality dies, if it was a creature, return it to the battlefield under its owner's control. It's an enchantment."),
     ],
   ],
   [
@@ -1092,7 +1092,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Voice of Victory',
     () => [
-      manualStaticEff('t5_voice_victory_stax', "Your opponents can't cast spells during your turn."),
+      staticEff('t5_voice_victory_stax', [sh('static_engine:voice_victory_stax')], "Your opponents can't cast spells during your turn."),
       trigEff('t5_voice_victory_mob', 'attacks', [{ type: 'create_token', count: 2, name: 'Warrior', power: 1, toughness: 1, colors: ['R'], typeLine: 'Token Creature — Warrior' }], 'Mobilize 2 — Create two 1/1 red Warrior tokens when attacking.'),
     ],
   ],
@@ -1146,7 +1146,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Gisela, Blade of Goldnight',
-    () => [manualStaticEff('t5_gisela_damage', 'Flying, first strike. Double damage dealt to opponents and halve damage dealt to you.')],
+    () => [staticEff('t5_gisela_damage', [sh('static_engine:gisela_damage')], 'Flying, first strike. Double damage dealt to opponents and halve damage dealt to you.')],
   ],
   [
     "Sephara, Sky's Blade",
@@ -1194,7 +1194,10 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Mangara, the Diplomat',
-    () => [trigEff('t5_mangara_draw', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent casts their second spell each turn, draw a card. This ability triggers only once each turn.')],
+    () => [
+      trigEff('t5_mangara_attacked', 'attacks', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent attacks with creatures, if two or more of those creatures are attacking you and/or planeswalkers you control, draw a card.'),
+      trigEff('t5_mangara_draw', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent casts their second spell each turn, draw a card.'),
+    ],
   ],
   [
     'Coiling Oracle',

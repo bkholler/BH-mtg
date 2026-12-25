@@ -192,9 +192,21 @@ export function getActiveFaceLoyalty(instance: CardInstance): string | undefined
   return card.loyalty;
 }
 
-/** True when `instance` is currently a Planeswalker on its active face (respecting DFC `activeFaceIndex` & face-down). */
+/** True when `instance` is currently a Planeswalker on its active face (respecting clones, DFC `activeFaceIndex` & face-down). */
 export function isActivePlaneswalker(instance: CardInstance): boolean {
   if (instance.faceDown) return false;
+  if (
+    instance.zone === 'battlefield' &&
+    (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 &&
+    instance.notes?.includes('__clone_card_types:')
+  ) {
+    for (const part of instance.notes.split(' | ')) {
+      const t = part.trim();
+      if (t.startsWith('__clone_card_types:')) {
+        return t.slice('__clone_card_types:'.length).toLowerCase().includes('planeswalker');
+      }
+    }
+  }
   return getActiveFaceTypeLine(instance).toLowerCase().includes('planeswalker');
 }
 
@@ -493,16 +505,33 @@ export function isCrewedVehicle(instance: CardInstance, turnNumber: number): boo
   return false;
 }
 
-/** Return true when `instance` is currently a creature on the battlefield (including crewed Vehicles, face-down creatures, base P/T animated permanents & transformed back faces). */
+/** Return true when `instance` is currently a creature on the battlefield (including clones, crewed Vehicles, face-down creatures, base P/T animated permanents & transformed back faces). */
 export function isActiveCreature(instance: CardInstance, turnNumber: number): boolean {
   if (instance.zone === 'battlefield' && instance.faceDown) return true;
   if (
     instance.zone === 'battlefield' &&
     instance.notes &&
-    (instance.notes.includes('__enduring_enchantment_only:1') ||
-      instance.notes.includes('__not_a_creature:1'))
+    (instance.notes.includes('__not_a_creature:1') ||
+      instance.notes.includes('__enduring_noncreature_enchantment:1') ||
+      instance.notes.includes('__enduring_enchantment_only:1'))
   ) {
     return false;
+  }
+  if (
+    instance.zone === 'battlefield' &&
+    (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 &&
+    instance.notes?.includes('__clone_card_types:')
+  ) {
+    for (const part of instance.notes.split(' | ')) {
+      const t = part.trim();
+      if (t.startsWith('__clone_card_types:')) {
+        const hasCrea = t.slice('__clone_card_types:'.length).toLowerCase().includes('creature');
+        return (
+          hasCrea ||
+          (instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined)
+        );
+      }
+    }
   }
   if (
     instance.zone === 'battlefield' &&
@@ -704,6 +733,19 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   "night of souls' betrayal",
   'chromatic lantern',
   'levitation',
+  'darksteel mutation',
+  'imprisoned in the moon',
+  'honest work',
+  'bad moon',
+  'favorable winds',
+  "sokka's charge",
+  'angel of vitality',
+  'righteous valkyrie',
+  'the warring triad',
+  'vadmir, new blood',
+  'abomination of llanowar',
+  'malignus',
+  'ragost, deft gastronaut',
   'rimefeather owl',
   'swampbenders',
 ]);
@@ -836,8 +878,8 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
         inst.card.power?.includes('*') ||
         inst.card.toughness?.includes('*') ||
         (inst.counters['__switch_pt'] ?? 0) > 0 ||
-        (inst.counters['__phased_out'] ?? 0) > 0 ||
         (inst.counters['__sakashima_clone_active'] ?? 0) > 0 ||
+        (inst.counters['__phased_out'] ?? 0) > 0 ||
         (inst.notes &&
           (inst.notes.includes('__switch_pt') ||
             inst.notes.includes('phased_out') ||
@@ -845,6 +887,14 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             inst.notes.includes('__added_subtype_bear') ||
             inst.notes.includes('__animated_land_eot') ||
             inst.notes.includes('__not_a_creature') ||
+            inst.notes.includes('polymorphists_jest_turn:') ||
+            inst.notes.includes('liquimetal_artifact_turn:') ||
+            inst.notes.includes('color_override_eot:') ||
+            inst.notes.includes('clone_card_types:') ||
+            inst.notes.includes('clone_is_') ||
+            inst.notes.includes('enduring_noncreature_enchantment') ||
+            inst.notes.includes('grave_betrayal_zombie') ||
+            inst.notes.includes('storm_of_souls_spirit') ||
             inst.notes.includes('__corrupted_shape') ||
             inst.notes.includes('__whacker_p') ||
             inst.notes.includes('__granted_subtypes:')))
@@ -869,9 +919,17 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
       Boolean(
         perm.notes &&
           (perm.notes.includes('__switch_pt') ||
+            perm.notes.includes('polymorphists_jest_turn:') ||
+            perm.notes.includes('liquimetal_artifact_turn:') ||
+            perm.notes.includes('color_override_eot:') ||
+            perm.notes.includes('clone_card_types:') ||
+            perm.notes.includes('clone_is_') ||
+            perm.notes.includes('enduring_noncreature_enchantment') ||
             perm.notes.includes('__enduring_enchantment_only') ||
             perm.notes.includes('__added_subtype_bear') ||
             perm.notes.includes('__animated_land_eot') ||
+            perm.notes.includes('grave_betrayal_zombie') ||
+            perm.notes.includes('storm_of_souls_spirit') ||
             perm.notes.includes('__not_a_creature') ||
             perm.notes.includes('__corrupted_shape') ||
             perm.notes.includes('__whacker_p') ||
@@ -929,9 +987,17 @@ export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
       Boolean(
         perm.notes &&
           (perm.notes.includes('__switch_pt') ||
+            perm.notes.includes('polymorphists_jest_turn:') ||
+            perm.notes.includes('liquimetal_artifact_turn:') ||
+            perm.notes.includes('color_override_eot:') ||
+            perm.notes.includes('clone_card_types:') ||
+            perm.notes.includes('clone_is_') ||
+            perm.notes.includes('enduring_noncreature_enchantment') ||
             perm.notes.includes('__enduring_enchantment_only') ||
             perm.notes.includes('__added_subtype_bear') ||
             perm.notes.includes('__animated_land_eot') ||
+            perm.notes.includes('grave_betrayal_zombie') ||
+            perm.notes.includes('storm_of_souls_spirit') ||
             perm.notes.includes('__not_a_creature') ||
             perm.notes.includes('__corrupted_shape') ||
             perm.notes.includes('__whacker_p') ||
@@ -1045,6 +1111,7 @@ const ABILITY_REMOVAL_SOURCE_NAMES = new Set([
   'polymorphist\'s jest',
   'turn to frog',
   'humble',
+  'honest work',
 ]);
 
 export function boardMayHaveAbilityRemoval(state: GameState): boolean {
@@ -1057,6 +1124,7 @@ export function boardMayHaveAbilityRemoval(state: GameState): boolean {
       perm.notes &&
       (perm.notes.includes('abilities_removed') ||
         perm.notes.includes('dress_down') ||
+        perm.notes.includes('polymorphists_jest_turn:') ||
         perm.notes.includes('elk'))
     ) {
       return true;
@@ -1917,6 +1985,7 @@ export function createTokenCardInstance(params: {
   toughness: number;
   colors: ManaColor[];
   typeLine?: string;
+  oracleText?: string;
   keywords?: string[];
   tapped?: boolean;
   turnNumber: number;
@@ -1924,11 +1993,16 @@ export function createTokenCardInstance(params: {
   const typeLine = params.typeLine ?? 'Token Creature';
   const isCreatureToken = typeLine.toLowerCase().includes('creature');
   const kwList = params.keywords ?? [];
-  const cacheKey = `${params.name}|${typeLine}|${isCreatureToken ? `${params.power}/${params.toughness}` : 'nc'}|${params.colors.join(',')}|${kwList.join(',')}`;
+  const isTreasure = params.name.toLowerCase() === 'treasure';
+  const resolvedOracleText =
+    params.oracleText ??
+    (isTreasure
+      ? '{T}, Sacrifice this artifact: Add one mana of any color.'
+      : kwList.join(', '));
+  const cacheKey = `${params.name}|${typeLine}|${isCreatureToken ? `${params.power}/${params.toughness}` : 'nc'}|${params.colors.join(',')}|${kwList.join(',')}|${resolvedOracleText}`;
   let card = tokenCardDataCache.get(cacheKey);
   if (!card) {
     const slug = params.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    const isTreasure = params.name.toLowerCase() === 'treasure';
     const frozenColors = Object.freeze([...params.colors]) as ManaColor[];
     const frozenKeywords = Object.freeze([...kwList]) as string[];
     const frozenProduced = isTreasure
@@ -1941,9 +2015,7 @@ export function createTokenCardInstance(params: {
       manaCost: '',
       cmc: 0,
       typeLine,
-      oracleText: isTreasure
-        ? '{T}, Sacrifice this artifact: Add one mana of any color.'
-        : kwList.join(', '),
+      oracleText: resolvedOracleText,
       colors: frozenColors,
       colorIdentity: frozenColors,
       keywords: frozenKeywords,

@@ -24,6 +24,10 @@ function isCardPhasedOut(card: CardInstance): boolean {
   return hasInternalTag(card, 'phased_out');
 }
 
+export function isActiveFacePlaneswalker(inst: CardInstance): boolean {
+  return isActivePlaneswalker(inst);
+}
+
 function getLoyaltyActivatedTurn(card: CardInstance): number | null {
   const tagVal = getInternalTagValue(card, LOYALTY_ACTIVATED_TURN_KEY);
   if (tagVal !== null) {

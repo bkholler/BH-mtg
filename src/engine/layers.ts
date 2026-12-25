@@ -255,7 +255,12 @@ function checkPhasedOut(instance: CardInstance): boolean {
     if ((instance.counters['phased_out'] ?? 0) > 0) return true;
   }
   const notes = instance.notes;
-  if (typeof notes === 'string' && notes.length > 0 && LAYER_PHASED_OUT_RE.test(notes)) {
+  if (
+    typeof notes === 'string' &&
+    notes.length > 0 &&
+    (notes.indexOf('p') !== -1 || notes.indexOf('P') !== -1) &&
+    LAYER_PHASED_OUT_RE.test(notes)
+  ) {
     const tokens = notes
       .split(/[|;,\s]+/)
       .map((t) => t.trim().toLowerCase())
@@ -765,7 +770,10 @@ function collectLayer4Effects(
     if (!src || src.phasedOut) continue;
 
     // Enduring Glimmer cycle: returned to battlefield as an enchantment (not a creature) — Layer 4 type removal
-    if (getStringNoteTag(src.instance.notes, '__not_a_creature') === '1') {
+    if (
+      getStringNoteTag(src.instance.notes, '__not_a_creature') === '1' ||
+      getStringNoteTag(src.instance.notes, '__enduring_noncreature_enchantment') === '1'
+    ) {
       effects.push({
         id: `L4_not_a_creature_${bfId}`,
         layer: '4',
@@ -784,6 +792,7 @@ function collectLayer4Effects(
           const enchSubtypes = new Set(['Aura', 'Saga', 'Shrine', 'Class', 'Case', 'Room', 'Background', 'Curse', 'Role']);
           w.subtypes = w.subtypes.filter((s) => enchSubtypes.has(s));
           w.canonicalTypeLine = null;
+          w.layer4StrippedCreature = true;
           w.power = null;
           w.toughness = null;
           w.basePower = null;
@@ -797,6 +806,105 @@ function collectLayer4Effects(
               timestamp: src.timestamp,
             });
           }
+        },
+      });
+    }
+
+    // Per-permanent spell/effect Layer 4 overrides MUST run BEFORE `abilitiesRemoved`/`faceDown` early `continue`
+    // so Polymorphist's Jest / Liquimetal Coating / Grave Betrayal / Storm of Souls apply even on face-down or ability-less permanents!
+    const srcNotes = src.instance.notes ?? '';
+    if (srcNotes.includes(`polymorphists_jest_turn:${state.turnNumber}`)) {
+      effects.push({
+        id: `L4_poly_jest_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: "Polymorphist's Jest",
+        description: 'Becomes a blue Frog until end of turn.',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+        requiresSourceAbilities: false,
+        canCauseDependency: true,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          w.subtypes = ['Frog'];
+          addUnique(w.cardTypes, 'Creature');
+          w.canonicalTypeLine = null;
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: "Polymorphist's Jest",
+              description: 'Becomes a Frog until end of turn.',
+              timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+            });
+          }
+        },
+      });
+    }
+    if (srcNotes.includes(`liquimetal_artifact_turn:${state.turnNumber}`)) {
+      effects.push({
+        id: `L4_liquimetal_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: 'Liquimetal Coating',
+        description: 'Becomes an artifact in addition to its other types until end of turn.',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+        requiresSourceAbilities: false,
+        canCauseDependency: true,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          addUnique(w.cardTypes, 'Artifact');
+          w.canonicalTypeLine = null;
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: 'Liquimetal Coating',
+              description: 'Becomes an Artifact until end of turn.',
+              timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+            });
+          }
+        },
+      });
+    }
+    if (srcNotes.includes('__grave_betrayal_zombie:1') || srcNotes.includes('grave_betrayal_zombie:1')) {
+      effects.push({
+        id: `L4_grave_betrayal_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: 'Grave Betrayal',
+        description: 'Is a black Zombie in addition to its other colors and types.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: false,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          addUnique(w.subtypes, 'Zombie');
+          w.canonicalTypeLine = null;
+        },
+      });
+    }
+    if (srcNotes.includes('__storm_of_souls_spirit:1') || srcNotes.includes('storm_of_souls_spirit:1')) {
+      effects.push({
+        id: `L4_storm_of_souls_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: 'Storm of Souls',
+        description: 'Is a Spirit in addition to its other types.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: false,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          addUnique(w.subtypes, 'Spirit');
+          w.canonicalTypeLine = null;
         },
       });
     }
@@ -1207,6 +1315,36 @@ function collectLayer4Effects(
       continue;
     }
 
+    // Ragost, Deft Gastronaut (Layer 4): Artifacts you control are Foods in addition to their other types
+    if (lowerName === 'ragost, deft gastronaut') {
+      effects.push({
+        id: `L4_ragost_foods_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Artifacts you control are Foods in addition to their other types.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) =>
+          state.zones.battlefield.filter((id) => {
+            const w = wMap.get(id);
+            return Boolean(
+              w && !w.phasedOut && w.instance.controllerId === src.instance.controllerId && w.cardTypes.includes('Artifact')
+            );
+          }),
+        apply: (wMap) => {
+          for (const id of state.zones.battlefield) {
+            const w = wMap.get(id);
+            if (!w || w.phasedOut || w.instance.controllerId !== src.instance.controllerId) continue;
+            if (!w.cardTypes.includes('Artifact')) continue;
+            addUnique(w.subtypes, 'Food');
+            w.canonicalTypeLine = null;
+          }
+        },
+      });
+    }
+
     // Enchanted Evening (Layer 4): All permanents are enchantments in addition to their other types
     if (lowerName === 'enchanted evening') {
       effects.push({
@@ -1238,6 +1376,39 @@ function collectLayer4Effects(
                 timestamp: src.timestamp,
               });
             }
+          }
+        },
+      });
+      continue;
+    }
+
+    // Darksteel Mutation (Layer 4): Enchanted creature is an Insect artifact creature (loses other card types & creature types)
+    if (lowerName === 'darksteel mutation' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L4_darksteel_mutation_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted creature is an Insect artifact creature.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: true,
+        getAffectedIds: (wMap) => (wMap.has(hostId) ? [hostId] : []),
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(hostId);
+          if (!w || w.phasedOut) return;
+          w.cardTypes = ['Artifact', 'Creature'];
+          w.subtypes = ['Insect'];
+          w.canonicalTypeLine = null;
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Becomes an Insect Artifact Creature.',
+              timestamp: src.timestamp,
+            });
           }
         },
       });
@@ -1354,7 +1525,6 @@ function collectLayer4Effects(
           w.toughness = null;
           w.basePower = null;
           w.baseToughness = null;
-          w.canonicalTypeLine = null;
           if (recordLog) {
             w.appliedEffects.push({
               layer: '4',
@@ -1370,9 +1540,76 @@ function collectLayer4Effects(
       });
       continue;
     }
+    // Honest Work (Layer 4): Enchanted creature is a Citizen (loses all other creature types)
+    if (lowerName === 'honest work' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L4_honest_work_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted creature is a Citizen.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) => (wMap.has(hostId) ? [hostId] : []),
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(hostId);
+          if (!w || w.phasedOut) return;
+          w.subtypes = ['Citizen'];
+          w.canonicalTypeLine = null;
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Becomes a Citizen.',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
+    // The Warring Triad: "As long as there are fewer than eight cards in your graveyard, The Warring Triad isn't a creature."
+    if (lowerName === 'the warring triad') {
+      const gyLen = (state.zones.graveyards[src.instance.controllerId] ?? []).length;
+      if (gyLen < 8) {
+        effects.push({
+          id: `L4_warring_triad_${bfId}`,
+          layer: '4',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: 'Not a creature while fewer than 8 cards in graveyard.',
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: () => [bfId],
+          apply: (wMap, recordLog) => {
+            const w = wMap.get(bfId);
+            if (!w || w.phasedOut) return;
+            w.cardTypes = w.cardTypes.filter((t) => t !== 'Creature');
+            w.canonicalTypeLine = null;
+            w.layer4StrippedCreature = true;
+            if (recordLog) {
+              w.appliedEffects.push({
+                layer: '4',
+                sourceInstanceId: bfId,
+                sourceName: src.activeName,
+                description: 'Not a creature (< 8 cards in graveyard).',
+                timestamp: src.timestamp,
+              });
+            }
+          },
+        });
+      }
+      continue;
+    }
   }
 
   // Instance-local Layer 4 effects: Enduring Vitality returned as Enchantment-only, Beorn's Bear subtype grant, animated creature lands
+  let animLandL4Re: RegExp | null = null;
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
     if (!w || w.phasedOut || !w.instance.notes) continue;
@@ -1394,6 +1631,7 @@ function collectLayer4Effects(
           if (!t) return;
           t.cardTypes = ['Enchantment'];
           t.subtypes = [];
+          t.layer4StrippedCreature = true;
           t.power = null;
           t.toughness = null;
           t.basePower = null;
@@ -1457,9 +1695,13 @@ function collectLayer4Effects(
       });
     }
 
-    const animMatch = notes.match(
-      new RegExp(`__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`)
-    );
+    const animMatch = notes.includes('__animated_land_eot:')
+      ? notes.match(
+          (animLandL4Re ??= new RegExp(
+            `__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`
+          ))
+        )
+      : null;
     if (animMatch) {
       const animSub = animMatch[4];
       effects.push({
@@ -1563,15 +1805,50 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
     }
   }
 
-  // Animated creature lands color (Layer 5)
+  // Animated creature lands color, Imprisoned in the Moon (colorless), Polymorphist's Jest (blue),
+  // Grave Betrayal (black), and Distorting Lens / Touch of Darkness (EOT color override) — single O(B) pass!
+  const polyJestTag = `polymorphists_jest_turn:${state.turnNumber}`;
+  let animLandL5Re: RegExp | null = null;
+  let colorOverrideL5Re: RegExp | null = null;
   for (const bfId of state.zones.battlefield) {
-    const w = working.get(bfId);
-    if (!w || w.phasedOut || !w.instance.notes) continue;
-    const animMatch = w.instance.notes.match(
-      new RegExp(`__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`)
-    );
-    if (animMatch && animMatch[3] !== 'C') {
-      w.colors = [animMatch[3] as ManaColor];
+    const src = working.get(bfId);
+    if (!src || src.phasedOut) continue;
+    if (
+      !src.abilitiesRemoved &&
+      !src.instance.faceDown &&
+      src.instance.attachedTo &&
+      src.activeName.trim().toLowerCase() === 'imprisoned in the moon'
+    ) {
+      const host = working.get(src.instance.attachedTo);
+      if (host && !host.phasedOut) {
+        host.colors = [];
+      }
+    }
+    const notes = src.instance.notes;
+    if (!notes) continue;
+    if (notes.includes('__animated_land_eot:')) {
+      const animMatch = notes.match(
+        (animLandL5Re ??= new RegExp(
+          `__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`
+        ))
+      );
+      if (animMatch && animMatch[3] !== 'C') {
+        src.colors = [animMatch[3] as ManaColor];
+      }
+    }
+    if (notes.includes(polyJestTag)) {
+      src.colors = ['U'];
+    }
+    if (notes.includes('grave_betrayal_zombie:1')) {
+      addUnique(src.colors, 'B');
+    }
+    if (notes.includes('color_override_eot:')) {
+      const colorMatch = notes.match(
+        (colorOverrideL5Re ??= new RegExp(`color_override_eot:([WUBRG])[@:]${state.turnNumber}\\b`))
+      );
+      if (colorMatch) {
+        src.colors = [colorMatch[1] as ManaColor];
+      }
     }
   }
 }
@@ -1765,7 +2042,32 @@ function collectLayer6Effects(
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
+    if (!src || src.phasedOut) continue;
+
+    // Polymorphist's Jest (Layer 6): spell-created effect MUST run BEFORE `abilitiesRemoved`/`faceDown` early `continue`!
+    if ((src.instance.notes ?? '').includes(`polymorphists_jest_turn:${state.turnNumber}`)) {
+      effects.push({
+        id: `L6_poly_jest_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: "Polymorphist's Jest",
+        description: 'Loses all abilities until end of turn.',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+        requiresSourceAbilities: false,
+        canCauseDependency: true,
+        getAffectedIds: () => [bfId],
+        apply: (wMap) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          w.abilitiesRemoved = true;
+          w.keywords.clear();
+          w.producedMana = [];
+          w.layerGrantedMana = [];
+        },
+      });
+    }
+
+    if (src.abilitiesRemoved || src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
 
@@ -1808,6 +2110,41 @@ function collectLayer6Effects(
       continue;
     }
 
+    // Darksteel Mutation (Layer 6): Enchanted creature loses all abilities and has indestructible
+    if (lowerName === 'darksteel mutation' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L6_darksteel_mutation_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted creature loses all abilities and has indestructible.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: true,
+        getAffectedIds: (wMap) => (wMap.has(hostId) ? [hostId] : []),
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(hostId);
+          if (!w || w.phasedOut) return;
+          w.abilitiesRemoved = true;
+          w.keywords.clear();
+          w.producedMana = [];
+          w.layerGrantedMana = [];
+          addKeywordToWorking(w, 'Indestructible');
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Loses all abilities and gains Indestructible.',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
     // Lignify & Kenrith's Transformation (Layer 6): Enchanted creature loses all abilities
     if ((lowerName === 'lignify' || lowerName === "kenrith's transformation") && src.instance.attachedTo) {
       const hostId = src.instance.attachedTo;
@@ -1844,6 +2181,99 @@ function collectLayer6Effects(
       continue;
     }
 
+    // Imprisoned in the Moon / Honest Work (Layer 6): loses all abilities and gains "{T}: Add {C}."
+    if ((lowerName === 'imprisoned in the moon' || lowerName === 'honest work') && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L6_strip_add_c_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Loses all abilities and gains "{T}: Add {C}."',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: true,
+        getAffectedIds: (wMap) => (wMap.has(hostId) ? [hostId] : []),
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(hostId);
+          if (!w || w.phasedOut) return;
+          w.abilitiesRemoved = true;
+          w.keywords.clear();
+          w.producedMana = ['C'];
+          w.layerGrantedMana = ['C'];
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Loses all abilities and gains {T}: Add {C}.',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
+    // Sokka's Charge: "During your turn, Allies you control have double strike and lifelink."
+    if (lowerName === "sokka's charge") {
+      const activeP = state.players[state.activePlayerIndex];
+      if (activeP && activeP.id === src.instance.controllerId) {
+        effects.push({
+          id: `L6_sokkas_charge_${bfId}`,
+          layer: '6',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: 'Allies you control have double strike and lifelink during your turn.',
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: (wMap) =>
+            state.zones.battlefield.filter((id) => {
+              const w = wMap.get(id);
+              return Boolean(
+                w &&
+                  !w.phasedOut &&
+                  w.instance.controllerId === src.instance.controllerId &&
+                  (w.subtypes.some((s) => s.toLowerCase() === 'ally') || w.keywords.has('changeling'))
+              );
+            }),
+          apply: (wMap) => {
+            for (const id of state.zones.battlefield) {
+              const w = wMap.get(id);
+              if (!w || w.phasedOut || w.instance.controllerId !== src.instance.controllerId) continue;
+              if (w.subtypes.some((s) => s.toLowerCase() === 'ally') || w.keywords.has('changeling')) {
+                addKeywordToWorking(w, 'Double strike');
+                addKeywordToWorking(w, 'Lifelink');
+              }
+            }
+          },
+        });
+      }
+      continue;
+    }
+
+    // Vadmir, New Blood: "As long as Vadmir has four or more +1/+1 counters on it, it has menace and lifelink."
+    if (lowerName === 'vadmir, new blood' && (src.instance.counters['+1/+1'] ?? 0) >= 4) {
+      effects.push({
+        id: `L6_vadmir_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Has menace and lifelink (4+ +1/+1 counters).',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          addKeywordToWorking(w, 'Menace');
+          addKeywordToWorking(w, 'Lifelink');
+        },
+      });
+      continue;
+    }
     // Overwhelming Splendor: Enchanted player's creatures lose all abilities
     if (lowerName === 'overwhelming splendor') {
       const cursedPlayerId = resolveCursePlayerId(state, src.instance);
@@ -2634,6 +3064,44 @@ function evaluateCdaStarValue(
     }).length;
   }
 
+  // Malignus: half the highest life total among your opponents, rounded up
+  if (lowerName === 'malignus' || /half the highest life total among your opponents/i.test(oracle)) {
+    let maxOppLife = 0;
+    for (const p of state.players) {
+      if (p.id !== controllerId && !p.eliminated && p.life > maxOppLife) {
+        maxOppLife = p.life;
+      }
+    }
+    return Math.ceil(maxOppLife / 2);
+  }
+
+  // Abomination of Llanowar: number of Elves you control plus number of Elf cards in your graveyard
+  if (
+    lowerName === 'abomination of llanowar' ||
+    /number of elves you control plus the number of elf cards in your graveyard/i.test(oracle)
+  ) {
+    let count = 0;
+    for (const bfId of state.zones.battlefield) {
+      const perm = working.get(bfId);
+      if (
+        perm &&
+        !perm.phasedOut &&
+        perm.instance.controllerId === controllerId &&
+        (perm.subtypes.some((s) => s.toLowerCase() === 'elf') || perm.keywords.has('changeling'))
+      ) {
+        count++;
+      }
+    }
+    const gy = state.zones.graveyards[controllerId] ?? [];
+    for (const id of gy) {
+      const c = state.cards[id];
+      if (c && (/\belf\b/i.test(c.card.typeLine) || c.card.keywords.some((k) => k.toLowerCase() === 'changeling'))) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   // Number of lands on the battlefield
   if (/equal to the number of lands on the battlefield/i.test(oracle)) {
     let count = 0;
@@ -3002,7 +3470,22 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.instance.faceDown) continue;
+    if (!src || src.phasedOut) continue;
+
+    // Polymorphist's Jest (Layer 7b): spell-created continuous effect (applies even to face-down creatures and after Layer 6 removes abilities!)
+    if ((src.instance.notes ?? '').includes(`polymorphists_jest_turn:${state.turnNumber}`)) {
+      setters.push({
+        sourceInstanceId: bfId,
+        sourceName: "Polymorphist's Jest",
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+        setPower: 1,
+        setToughness: 1,
+        matches: (t) => !t.phasedOut && t.instance.instanceId === bfId,
+        description: 'Sets base power and toughness to 1/1 until end of turn.',
+      });
+    }
+
+    if (src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
 
@@ -3060,6 +3543,36 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
 
     // All other Layer 7b sources only apply if their abilities were NOT removed in earlier layers
     if (src.abilitiesRemoved) continue;
+
+    // Darksteel Mutation (Layer 7b): base P/T 0/1
+    if (lowerName === 'darksteel mutation' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      setters.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        setPower: 0,
+        setToughness: 1,
+        matches: (t) => !t.phasedOut && t.instance.instanceId === hostId,
+        description: 'Sets base power and toughness to 0/1 (Darksteel Mutation).',
+      });
+      continue;
+    }
+
+    // Honest Work (Layer 7b): base P/T 1/1
+    if (lowerName === 'honest work' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      setters.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        setPower: 1,
+        setToughness: 1,
+        matches: (t) => !t.phasedOut && t.instance.instanceId === hostId,
+        description: 'Sets base power and toughness to 1/1 (Honest Work).',
+      });
+      continue;
+    }
 
     // Godhead of Awe: Other creatures have base power and toughness 1/1
     if (lowerName === 'godhead of awe') {
@@ -3143,11 +3656,14 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
   }
 
   // Animated creature lands Layer 7b base P/T
+  let animLandL7bRe: RegExp | null = null;
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
-    if (!w || w.phasedOut || !w.instance.notes) continue;
+    if (!w || w.phasedOut || !w.instance.notes || !w.instance.notes.includes('__animated_land_eot:')) continue;
     const animMatch = w.instance.notes.match(
-      new RegExp(`__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`)
+      (animLandL7bRe ??= new RegExp(
+        `__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`
+      ))
     );
     if (animMatch) {
       const pVal = parseInt(animMatch[1], 10);
@@ -3297,6 +3813,69 @@ function applyLayer7cModifiersAndCounters(
         toughnessDelta: -1,
         matches: (t) => !t.phasedOut && isWorkingCreature(t),
       });
+      continue;
+    }
+
+    // Bad Moon: "Black creatures get +1/+1." (symmetric!)
+    if (lowerName === 'bad moon') {
+      mods.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        powerDelta: 1,
+        toughnessDelta: 1,
+        matches: (t) => !t.phasedOut && isWorkingCreature(t) && t.colors.includes('B'),
+      });
+      continue;
+    }
+
+    // Favorable Winds: "Creatures you control with flying get +1/+1."
+    if (lowerName === 'favorable winds') {
+      mods.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        powerDelta: 1,
+        toughnessDelta: 1,
+        matches: (t) =>
+          !t.phasedOut &&
+          isWorkingCreature(t) &&
+          t.instance.controllerId === src.instance.controllerId &&
+          t.keywords.has('flying'),
+      });
+      continue;
+    }
+
+    // Angel of Vitality: "This creature gets +2/+2 as long as you have 25 or more life."
+    if (lowerName === 'angel of vitality') {
+      const ctrl = state.players.find((p) => p.id === src.instance.controllerId);
+      if (ctrl && ctrl.life >= 25) {
+        mods.push({
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          timestamp: src.timestamp,
+          powerDelta: 2,
+          toughnessDelta: 2,
+          matches: (t) => t.instance.instanceId === bfId,
+        });
+      }
+      continue;
+    }
+
+    // Righteous Valkyrie: "As long as you have at least 7 life more than your starting life total, creatures you control get +2/+2."
+    if (lowerName === 'righteous valkyrie') {
+      const ctrl = state.players.find((p) => p.id === src.instance.controllerId);
+      const threshold = (state.settings?.startingLife ?? 40) + 7;
+      if (ctrl && ctrl.life >= threshold) {
+        mods.push({
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          timestamp: src.timestamp,
+          powerDelta: 2,
+          toughnessDelta: 2,
+          matches: (t) => !t.phasedOut && isWorkingCreature(t) && t.instance.controllerId === src.instance.controllerId,
+        });
+      }
       continue;
     }
 
@@ -3810,55 +4389,115 @@ export function evaluateContinuousEffects(
       keywords.set(kwEntries[k][0], kwEntries[k][1]);
     }
 
-    // Layer 1 (CR 707.2): Copiable values for active Clones (Phyrexian Metamorph, Mirrorhall Mimic, Spark Double, etc.)
-    let activeName = base.activeName;
-    let supertypes = base.supertypes.length === 0 ? [] : base.supertypes.slice();
     let cardTypes = base.cardTypes.length === 0 ? [] : base.cardTypes.slice();
+    let supertypes = base.supertypes.length === 0 ? [] : base.supertypes.slice();
     let subtypes = base.subtypes.length === 0 ? [] : base.subtypes.slice();
+    let activeName = base.activeName;
+    let colors = base.colors.length === 0 ? [] : base.colors.slice();
     let canonicalTypeLine: string | null = base.canonicalTypeLine;
-    let initPower = base.initialPower;
-    let initToughness = base.initialToughness;
-    if (
-      instance.zone === 'battlefield' &&
-      (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 &&
-      instance.notes
-    ) {
-      const readTag = (k: string): string | null => {
-        const prefix = `__${k}:`;
-        for (const part of instance.notes!.split(' | ')) {
-          const trimmed = part.trim();
-          if (trimmed.startsWith(prefix)) return trimmed.slice(prefix.length);
+    let powerSpec = base.powerSpec;
+    let toughnessSpec = base.toughnessSpec;
+    let initialPower = base.initialPower;
+    let initialToughness = base.initialToughness;
+    const appliedEffects: AppliedLayerEffect[] = [];
+
+    // CR 613.2a / 707.5 Layer 1 Copy Effect: non-destructive Clone values applied in Layer 1 BEFORE Layer 4/6/7b!
+    // Supports BOTH structured `clone_card_types`/`clone_subtypes` tags AND `sakashima_copy_type` type-line tags!
+    if (instance.zone === 'battlefield' && (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0) {
+      const readCloneTag = (key: string): string | undefined => {
+        const notes = instance.notes;
+        if (!notes) return undefined;
+        const prefix = `__${key}:`;
+        if (!notes.includes(prefix)) return undefined;
+        for (const part of notes.split(' | ')) {
+          const t = part.trim();
+          if (t.startsWith(prefix)) return t.slice(prefix.length);
         }
-        return null;
+        return undefined;
       };
-      const copyName = readTag('sakashima_copy_name');
-      if (copyName) activeName = copyName;
-      const copyType = readTag('sakashima_copy_type');
-      if (copyType) {
-        const parsedCopy = parseTypeLineCached(copyType);
+      const copyName = readCloneTag('sakashima_copy_name');
+      if (copyName !== undefined) {
+        activeName = copyName;
+      }
+      const copyTypeLineRaw = readCloneTag('sakashima_copy_type');
+      if (copyTypeLineRaw) {
+        const parsedCopy = parseTypeLineCached(copyTypeLineRaw);
         supertypes = parsedCopy.supertypes.slice();
         cardTypes = parsedCopy.cardTypes.slice();
         subtypes = parsedCopy.subtypes.slice();
         canonicalTypeLine = parsedCopy.canonicalTypeLine;
       }
-      const copyIsCrea = cardTypes.includes('Creature');
-      if (copyIsCrea) {
-        const cp = parseInt(readTag('sakashima_copy_pow') ?? '', 10);
-        const ct = parseInt(readTag('sakashima_copy_tgh') ?? '', 10);
-        if (!Number.isNaN(cp)) initPower = cp;
-        if (!Number.isNaN(ct)) initToughness = ct;
-      } else {
-        initPower = null;
-        initToughness = null;
+      const copyCardTypesRaw = readCloneTag('clone_card_types');
+      if (copyCardTypesRaw !== undefined) {
+        cardTypes = [];
+        for (const ct of copyCardTypesRaw.split(',')) {
+          const trimmed = ct.trim();
+          if (trimmed) addUnique(cardTypes, trimmed);
+        }
+      }
+      if (readCloneTag('clone_is_artifact') === '1') {
+        addUnique(cardTypes, 'Artifact');
+      }
+      const copySubtypesRaw = readCloneTag('clone_subtypes');
+      if (copySubtypesRaw !== undefined) {
+        subtypes = copySubtypesRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+      }
+      if (readCloneTag('clone_is_illusion') === '1') {
+        addUnique(subtypes, 'Illusion');
+      }
+      if (readCloneTag('clone_is_bird') === '1') {
+        addUnique(subtypes, 'Bird');
+      }
+      const copyLegRaw = readCloneTag('clone_is_legendary') ?? readCloneTag('sakashima_copy_legendary');
+      if (readCloneTag('nonlegendary_copy') === '1' || readCloneTag('nonlegendary_clone') === '1' || copyLegRaw === '0') {
+        const legIdx = supertypes.indexOf('Legendary');
+        if (legIdx !== -1) supertypes.splice(legIdx, 1);
+      } else if (copyLegRaw === '1') {
+        addUnique(supertypes, 'Legendary');
+      }
+      const copyColorsRaw = readCloneTag('sakashima_copy_colors');
+      if (copyColorsRaw !== undefined) {
+        colors = copyColorsRaw
+          .split(',')
+          .map((c) => c.trim())
+          .filter((c): c is ManaColor => c === 'W' || c === 'U' || c === 'B' || c === 'R' || c === 'G');
       }
       keywords.clear();
-      const copyKws = readTag('sakashima_copy_kws');
-      if (copyKws) {
-        for (const rawKw of copyKws.split('|')) {
-          const trimmed = rawKw.trim();
+      const copyKwsRaw = readCloneTag('sakashima_copy_kws');
+      if (copyKwsRaw) {
+        for (const kw of copyKwsRaw.split('|')) {
+          const trimmed = kw.trim();
           if (trimmed) keywords.set(trimmed.toLowerCase(), trimmed);
         }
       }
+      const copyPowRaw = readCloneTag('sakashima_copy_pow');
+      const copyTghRaw = readCloneTag('sakashima_copy_tgh');
+      if (cardTypes.includes('Creature') && copyPowRaw !== undefined && copyTghRaw !== undefined) {
+        const cp = parseInt(copyPowRaw, 10);
+        const ct = parseInt(copyTghRaw, 10);
+        if (!Number.isNaN(cp) && !Number.isNaN(ct)) {
+          powerSpec = { hasStar: false, offset: 0, fixedValue: cp };
+          toughnessSpec = { hasStar: false, offset: 0, fixedValue: ct };
+          initialPower = cp;
+          initialToughness = ct;
+        }
+      } else if (!cardTypes.includes('Creature')) {
+        powerSpec = { hasStar: false, offset: 0, fixedValue: null };
+        toughnessSpec = { hasStar: false, offset: 0, fixedValue: null };
+        initialPower = null;
+        initialToughness = null;
+      }
+      canonicalTypeLine = null;
+      appliedEffects.push({
+        layer: '1',
+        sourceInstanceId: instanceId,
+        sourceName: instance.card.name,
+        description: activeName ? `Copy of ${activeName}.` : 'Copy of face-down creature (2/2).',
+        timestamp: getPermanentTimestamp(instance, bfIndex),
+      });
     }
     // CR 702.122: Crewed Vehicles & base-P/T-animated permanents are Creatures prior to Layer 4 overrides (e.g. Song of the Dryads).
     if (
@@ -3881,23 +4520,23 @@ export function evaluateContinuousEffects(
       cardTypes,
       subtypes,
       canonicalTypeLine,
-      colors: base.colors.length === 0 ? [] : base.colors.slice(),
+      colors,
       producedMana: base.producedMana.length === 0 ? [] : base.producedMana.slice(),
       layerGrantedMana: [],
       producedManaDirty: false,
       keywords,
       cantHaveKeywords: new Set(),
       abilitiesRemoved: false,
-      powerSpec: base.powerSpec,
-      toughnessSpec: base.toughnessSpec,
-      power: initPower,
-      toughness: initToughness,
-      basePower: initPower,
-      baseToughness: initToughness,
+      powerSpec,
+      toughnessSpec,
+      power: initialPower,
+      toughness: initialToughness,
+      basePower: initialPower,
+      baseToughness: initialToughness,
       phasedOut,
       bfIndex,
       timestamp: getPermanentTimestamp(instance, bfIndex),
-      appliedEffects: [],
+      appliedEffects,
     });
   };
 
