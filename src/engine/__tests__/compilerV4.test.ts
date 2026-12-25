@@ -91,6 +91,8 @@ const ALLOWED_SCRIPT_PREFIXES = [
   'v4:modular_move_counters',
   'v4:evolve_resolve',
   'v4:it_that_betrays_steal',
+  'v4:saddle_mount:',
+  'v4:cumulative_upkeep:',
   'optional_do:',
   'additional_land_drop:',
   'bounce_own_land_etb',

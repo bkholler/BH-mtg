@@ -4204,11 +4204,31 @@ export function executeExtendedScriptedHandler(
         }
       }
     } else if (slug === 'odric_share' || slug === 'akroma_buff' || slug === 'angelic_skirmisher') {
+      // CR / Odric, Lunarch Marshal exact 13 shareable combat keywords (NEVER shares Defender, Decayed, Ward, Prowess, etc.!)
+      const ODRIC_SHAREABLE_KEYWORDS = new Set<string>([
+        'first strike',
+        'flying',
+        'deathtouch',
+        'double strike',
+        'haste',
+        'hexproof',
+        'indestructible',
+        'lifelink',
+        'menace',
+        'reach',
+        'skulk',
+        'trample',
+        'vigilance',
+      ]);
       const shared = new Set<string>();
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card)) {
-          for (const kw of getEffectiveKeywords(state, id)) shared.add(kw);
+          for (const kw of getEffectiveKeywords(state, id)) {
+            if (slug !== 'odric_share' || ODRIC_SHAREABLE_KEYWORDS.has(kw.trim().toLowerCase())) {
+              shared.add(kw);
+            }
+          }
         }
       }
       for (const id of state.zones.battlefield) {

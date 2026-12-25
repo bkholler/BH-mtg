@@ -56,6 +56,7 @@ import {
   removePermanentFromCombat,
   runStateBasedActions,
   setInternalTag,
+  shufflePlayerLibrary,
 } from './sba';
 
 // ============================================================================
@@ -731,6 +732,49 @@ export interface ParsedAlternateCosts {
     exileCount: number;
     raw: string;
   };
+  entwine?: {
+    cost: string;
+    raw: string;
+  };
+  dash?: {
+    cost: string;
+    raw: string;
+  };
+  blitz?: {
+    cost: string;
+    lifeCost?: number;
+    raw: string;
+  };
+  offspring?: {
+    cost: string;
+    raw: string;
+  };
+  squad?: {
+    cost: string;
+    raw: string;
+  };
+  miracle?: {
+    cost: string;
+    raw: string;
+  };
+  transmute?: {
+    cost: string;
+    raw: string;
+  };
+  madness?: {
+    cost: string;
+    lifeCost?: number;
+    raw: string;
+  };
+  gift?: {
+    kind: string;
+    raw: string;
+  };
+  vanishing?: number;
+  cumulativeUpkeep?: {
+    cost: string;
+    raw: string;
+  };
 }
 
 /**
@@ -823,9 +867,345 @@ export function parseAlternateCosts(oracleText: string): ParsedAlternateCosts {
       };
       continue;
     }
+
+    // Entwine (CR 702.42)
+    const entwineMatch = line.match(/^entwine(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+)\.?$/i);
+    if (entwineMatch && !result.entwine) {
+      result.entwine = { cost: entwineMatch[1].trim(), raw: line };
+      continue;
+    }
+
+    // Dash (CR 702.109)
+    const dashMatch = line.match(/^dash(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+)\.?$/i);
+    if (dashMatch && !result.dash) {
+      result.dash = { cost: dashMatch[1].trim(), raw: line };
+      continue;
+    }
+
+    // Blitz (CR 702.152 — supports "Blitz {2}{R}" and "Blitz—{2}{B}{B}, Pay 2 life.")
+    const blitzMatch = line.match(
+      /^blitz(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+)(?:,\s*pay\s+(\d+)\s+life)?\.?$/i
+    );
+    if (blitzMatch && !result.blitz) {
+      const lifeCost = blitzMatch[2] ? parseInt(blitzMatch[2], 10) : undefined;
+      result.blitz = {
+        cost: blitzMatch[1].trim(),
+        raw: line,
+        ...(lifeCost !== undefined ? { lifeCost } : {}),
+      };
+      continue;
+    }
+
+    // Offspring (CR 702.175)
+    const offspringMatch = line.match(/^offspring(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+)\.?$/i);
+    if (offspringMatch && !result.offspring) {
+      result.offspring = { cost: offspringMatch[1].trim(), raw: line };
+      continue;
+    }
+
+    // Squad (CR 702.157)
+    const squadMatch = line.match(/^squad(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+)\.?$/i);
+    if (squadMatch && !result.squad) {
+      result.squad = { cost: squadMatch[1].trim(), raw: line };
+      continue;
+    }
+
+    // Miracle (CR 702.94)
+    const miracleMatch = line.match(/^miracle(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+)\.?$/i);
+    if (miracleMatch && !result.miracle) {
+      result.miracle = { cost: miracleMatch[1].trim(), raw: line };
+      continue;
+    }
+
+    // Transmute (CR 702.53)
+    const transmuteMatch = line.match(/^transmute(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+)\.?$/i);
+    if (transmuteMatch && !result.transmute) {
+      result.transmute = { cost: transmuteMatch[1].trim(), raw: line };
+      continue;
+    }
+
+    // Madness (CR 702.35 — supports "Madness {1}{R}", "Madness {0}", "Madness—{2}{B}, Pay 8 life.")
+    const madnessMatch = line.match(
+      /^madness(?:\s*(?:—|\u2014|-)\s*|\s+)((?:\{[^}\s]+\})+)(?:,\s*pay\s+(\d+)\s+life)?\.?$/i
+    );
+    if (madnessMatch && !result.madness) {
+      const lifeCost = madnessMatch[2] ? parseInt(madnessMatch[2], 10) : undefined;
+      result.madness = {
+        cost: madnessMatch[1].trim(),
+        raw: line,
+        ...(lifeCost !== undefined ? { lifeCost } : {}),
+      };
+      continue;
+    }
+
+    // Gift (CR 702.174 — "Gift a card", "Gift a Treasure", "Gift a Food", "Gift a tapped Fish", "Gift an Octopus", "Gift an extra turn")
+    const giftMatch = line.match(/^gift\s+(?:a|an)\s+([^.\n(]+?)\.?$/i);
+    if (giftMatch && !result.gift) {
+      result.gift = { kind: giftMatch[1].trim().toLowerCase(), raw: line };
+      continue;
+    }
+
+    // Vanishing N (CR 702.63)
+    const vanishingMatch = line.match(/^vanishing\s+(\d+)\.?$/i);
+    if (vanishingMatch && result.vanishing === undefined) {
+      result.vanishing = parseInt(vanishingMatch[1], 10);
+      continue;
+    }
+
+    // Cumulative upkeep (CR 702.24)
+    const cumUpkeepMatch = line.match(/^cumulative\s+upkeep(?:\s*(?:—|\u2014|-)\s*|\s+)(.+?)\.?$/i);
+    if (cumUpkeepMatch && !result.cumulativeUpkeep) {
+      result.cumulativeUpkeep = { cost: cumUpkeepMatch[1].trim(), raw: line };
+      continue;
+    }
   }
 
   return result;
+}
+
+/**
+ * Combine a spell's base mana cost with any additional mana cost (Entwine, Offspring, Squad × N).
+ */
+export function computeAdditionalManaCost(
+  baseManaCost: string,
+  additionalCost: string,
+  times = 1
+): ManaCost {
+  return computeKickedManaCost(baseManaCost, additionalCost, times);
+}
+
+export interface TransmuteActivationResult {
+  ok: boolean;
+  error?: string;
+  costPaid?: string;
+  tutoredInstanceId?: string;
+  events: string[];
+}
+
+/**
+ * Validate Transmute activation (CR 702.53a — sorcery speed from hand, pays mana cost).
+ */
+export function validateTransmuteActivation(
+  state: GameState,
+  playerId: string,
+  instanceId: string
+): { ok: boolean; error?: string; cost?: string; parsedCost?: ManaCost } {
+  if (state.status !== 'playing') {
+    return { ok: false, error: 'Transmute can only be activated during active gameplay.' };
+  }
+  const player = state.players.find((p) => p.id === playerId);
+  if (!player || player.eliminated) {
+    return { ok: false, error: 'Player is not active in the game.' };
+  }
+  if (state.pendingChoice !== null) {
+    return { ok: false, error: 'Cannot activate Transmute while a pending choice is open.' };
+  }
+  const priorityPlayer = state.players[state.priorityPlayerIndex];
+  const activePlayer = state.players[state.activePlayerIndex];
+  if (!priorityPlayer || priorityPlayer.id !== playerId) {
+    return { ok: false, error: 'You do not have priority to activate Transmute.' };
+  }
+  const isMainPhase = state.phase === 'precombat_main' || state.phase === 'postcombat_main';
+  if (!activePlayer || activePlayer.id !== playerId || !isMainPhase || state.stack.length > 0) {
+    return { ok: false, error: 'Transmute can only be activated as a sorcery.' };
+  }
+  const hand = state.zones.hands[playerId] ?? [];
+  const card = state.cards[instanceId];
+  if (!card || card.zone !== 'hand' || !hand.includes(instanceId)) {
+    return { ok: false, error: 'You can only transmute a card from your hand.' };
+  }
+  const alt = parseAlternateCosts(card.card.oracleText ?? '');
+  if (!alt.transmute) {
+    return { ok: false, error: `${card.card.name} does not have Transmute.` };
+  }
+  const parsedCost = parseManaCost(alt.transmute.cost);
+  const plan = computeAutoTapPlanSafe(state, playerId, parsedCost);
+  if (!plan) {
+    return { ok: false, error: `Not enough mana to pay Transmute ${alt.transmute.cost} for ${card.card.name}.` };
+  }
+  return { ok: true, cost: alt.transmute.cost, parsedCost };
+}
+
+export function canActivateTransmute(
+  state: GameState,
+  playerId: string,
+  instanceId: string
+): boolean {
+  return validateTransmuteActivation(state, playerId, instanceId).ok;
+}
+
+/**
+ * Activate Transmute on `instanceId` from `playerId`'s hand (CR 702.53a):
+ * sorcery-only, pays transmute cost, discards the card, searches library for a card with
+ * the exact same mana value, reveals and puts it into hand, and shuffles.
+ */
+export function activateTransmute(
+  state: GameState,
+  playerId: string,
+  instanceId: string,
+  options?: { events?: string[] }
+): TransmuteActivationResult {
+  const events: string[] = options?.events ?? [];
+  const check = validateTransmuteActivation(state, playerId, instanceId);
+  if (!check.ok || !check.cost || !check.parsedCost) {
+    return { ok: false, error: check.error, events };
+  }
+  const player = state.players.find((p) => p.id === playerId)!;
+  const card = state.cards[instanceId]!;
+  const targetMv = card.card.cmc ?? 0;
+
+  const plan = computeAutoTapPlanSafe(state, playerId, check.parsedCost);
+  if (!plan) {
+    return { ok: false, error: `Not enough mana to pay Transmute ${check.cost}.`, events };
+  }
+  executeTapPlan(state, player, plan.taps, events);
+  const remainingPool = payManaCost(player.manaPool, check.parsedCost, 0, 0);
+  if (!remainingPool) {
+    return { ok: false, error: 'Failed to deduct Transmute mana cost.', events };
+  }
+  player.manaPool = remainingPool;
+
+  // Discard card from hand as a cost
+  moveCardToZone(state, instanceId, 'graveyard', { events });
+  fireTriggers(state, 'discard', { actorPlayerId: playerId, sourceInstanceId: instanceId }, events);
+
+  // Search library for a card with the exact same mana value
+  const lib = state.zones.libraries[playerId] ?? [];
+  const foundId = lib.find((id) => {
+    const c = state.cards[id];
+    return Boolean(c && (c.card.cmc ?? 0) === targetMv);
+  });
+  let tutoredInstanceId: string | undefined;
+  if (foundId && state.cards[foundId]) {
+    moveCardToZone(state, foundId, 'hand', { revealTo: ['all'], events });
+    tutoredInstanceId = foundId;
+    const foundName = state.cards[foundId].card.name;
+    const msg = `${player.name} transmutes ${card.card.name} (${check.cost}) to find ${foundName} (MV ${targetMv}).`;
+    events.push(msg);
+    appendLog(state, 'ability', msg, {
+      actorPlayerId: playerId,
+      cardName: card.card.name,
+      instanceId,
+    });
+  } else {
+    const msg = `${player.name} transmutes ${card.card.name} (${check.cost}) — no card with MV ${targetMv} found.`;
+    events.push(msg);
+    appendLog(state, 'ability', msg, {
+      actorPlayerId: playerId,
+      cardName: card.card.name,
+      instanceId,
+    });
+  }
+  shufflePlayerLibrary(state, playerId);
+  runStateBasedActions(state, events);
+  return { ok: true, costPaid: check.cost, tutoredInstanceId, events };
+}
+
+/**
+ * Execute a promised Gift (CR 702.174a) for an opponent when a Gift spell is cast/resolved,
+ * stamping `gift_promised = '1'` on `cardInst` so bonus effects unlock cleanly.
+ */
+export function resolveGiftPromise(
+  state: GameState,
+  controllerId: string,
+  cardInst: CardInstance,
+  giftKind: string,
+  events: string[],
+  preferredOpponentId?: string
+): boolean {
+  const opp =
+    (preferredOpponentId
+      ? state.players.find((p) => p.id === preferredOpponentId && p.id !== controllerId && !p.eliminated)
+      : undefined) ?? state.players.find((p) => p.id !== controllerId && !p.eliminated);
+  if (!opp) return false;
+
+  setInternalTag(cardInst, 'gift_promised', '1');
+  const kindLow = giftKind.trim().toLowerCase();
+
+  const spawnGiftToken = (spec: {
+    name: string;
+    power: number;
+    toughness: number;
+    colors: ManaColor[];
+    typeLine: string;
+    tapped?: boolean;
+    oracleText?: string;
+  }): void => {
+    let salt = 0;
+    let tokId = `tok_gift_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${salt}`;
+    while (state.cards[tokId]) {
+      salt += 1;
+      tokId = `tok_gift_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${salt}`;
+    }
+    const tokInst = createTokenCardInstance({
+      instanceId: tokId,
+      controllerId: opp.id,
+      name: spec.name,
+      power: spec.power,
+      toughness: spec.toughness,
+      colors: spec.colors,
+      typeLine: spec.typeLine,
+      tapped: spec.tapped,
+      oracleText: spec.oracleText,
+      turnNumber: state.turnNumber,
+    });
+    state.cards[tokId] = tokInst;
+    state.zones.battlefield.push(tokId);
+    recordTokensCreatedThisTurn(state, opp.id, 1);
+    fireTriggers(state, 'etb', { sourceInstanceId: tokId, actorPlayerId: opp.id }, events);
+  };
+
+  if (kindLow.includes('card')) {
+    drawCardsForPlayer(state, opp.id, 1, events);
+    events.push(`${cardInst.card.name} gifts a card to ${opp.name}.`);
+  } else if (kindLow.includes('treasure')) {
+    spawnGiftToken({
+      name: 'Treasure',
+      power: 0,
+      toughness: 0,
+      colors: [],
+      typeLine: 'Token Artifact — Treasure',
+      oracleText: '{T}, Sacrifice this artifact: Add one mana of any color.',
+    });
+    events.push(`${cardInst.card.name} gifts a Treasure token to ${opp.name}.`);
+  } else if (kindLow.includes('food')) {
+    spawnGiftToken({
+      name: 'Food',
+      power: 0,
+      toughness: 0,
+      colors: [],
+      typeLine: 'Token Artifact — Food',
+      oracleText: '{2}, {T}, Sacrifice this artifact: You gain 3 life.',
+    });
+    events.push(`${cardInst.card.name} gifts a Food token to ${opp.name}.`);
+  } else if (kindLow.includes('fish')) {
+    spawnGiftToken({
+      name: 'Fish',
+      power: 1,
+      toughness: 1,
+      colors: ['U'],
+      typeLine: 'Token Creature — Fish',
+      tapped: kindLow.includes('tapped'),
+    });
+    events.push(`${cardInst.card.name} gifts a tapped 1/1 Fish token to ${opp.name}.`);
+  } else if (kindLow.includes('octopus')) {
+    spawnGiftToken({
+      name: 'Octopus',
+      power: 8,
+      toughness: 8,
+      colors: ['U'],
+      typeLine: 'Token Creature — Octopus',
+    });
+    events.push(`${cardInst.card.name} gifts an 8/8 Octopus token to ${opp.name}.`);
+  } else if (kindLow.includes('extra turn')) {
+    state.extraTurnQueue = state.extraTurnQueue ?? [];
+    state.extraTurnQueue.push(opp.id);
+    events.push(`${cardInst.card.name} gifts an extra turn to ${opp.name}.`);
+  } else {
+    drawCardsForPlayer(state, opp.id, 1, events);
+    events.push(`${cardInst.card.name} promises a gift (${giftKind}) to ${opp.name}.`);
+  }
+  return true;
 }
 
 /**

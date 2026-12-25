@@ -2032,7 +2032,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Sword of Hearth and Home',
     () => [
       staticEff('t2k_sword_hearth_static', [{ type: 'static_anthem', powerMod: 2, toughnessMod: 2, scope: 'equipped_or_enchanted' }], 'Equipped creature gets +2/+2 and protection from green and white.'),
-      trigEff('t2k_sword_hearth_dmg', 'deals_combat_damage_to_player', [sh('v4:blink:own_creature'), { type: 'ramp_basic_land', count: 1, tapped: false, toZone: 'battlefield' }], 'On combat damage to player, blink a creature you own and fetch an untapped basic land.'),
+      trigEff('t2k_sword_hearth_dmg', 'deals_combat_damage_to_player', [sh('v4:blink:own_creature'), { type: 'ramp_basic_land', count: 1, tapped: false, toZone: 'battlefield' }], 'Whenever equipped creature deals combat damage to a player, exile up to one target creature you own, then return that card to the battlefield under your control and search your library for a basic land card and put it onto the battlefield.'),
       actEff('t2k_sword_hearth_equip', { mana: '{2}' }, [{ type: 'equip', cost: '{2}', powerMod: 2, toughnessMod: 2 }], 'Equip {2}'),
     ],
   ],
@@ -2409,7 +2409,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Sword of Truth and Justice',
     () => [
       staticEff('t2k_sword_truth_static', [{ type: 'static_anthem', powerMod: 2, toughnessMod: 2, scope: 'equipped_or_enchanted' }], 'Equipped creature gets +2/+2 and protection from white and blue.'),
-      trigEff('t2k_sword_truth_dmg', 'deals_combat_damage_to_player', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }, sh('v4:proliferate:1')], 'On combat damage to player, put a +1/+1 counter on a creature you control, then proliferate.'),
+      trigEff('t2k_sword_truth_dmg', 'deals_combat_damage_to_player', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }, sh('v4:proliferate:1')], 'Whenever equipped creature deals combat damage to a player, put a +1/+1 counter on a creature you control, then proliferate.'),
       actEff('t2k_sword_truth_equip', { mana: '{2}' }, [{ type: 'equip', cost: '{2}', powerMod: 2, toughnessMod: 2 }], 'Equip {2}'),
     ],
   ],
@@ -2806,7 +2806,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Necromancy',
-    () => [trigEff('t2k_necromancy_etb', 'etb', [sh('animate_dead_etb')], 'May cast with flash. ETB reanimate target creature card from any graveyard and attach.')],
+    () => [trigEff('t2k_necromancy_etb', 'etb', [sh('animate_dead_etb')], 'When Necromancy enters, return target creature card from any graveyard to the battlefield and attach Necromancy to it.')],
   ],
   [
     'Training Grounds',
@@ -3018,7 +3018,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Mantle of the Ancients',
     () => [
-      trigEff('t2k_mantle_ancients_etb', 'etb', [sh('v4:reanimate:artifact:any:untapped:battlefield')], 'ETB return Auras and Equipment from your graveyard attached to enchanted creature.'),
+      trigEff('t2k_mantle_ancients_etb', 'etb', [sh('v4:reanimate:artifact:any:untapped:battlefield')], 'When Mantle of the Ancients enters, return any number of target Aura and/or Equipment cards from your graveyard to the battlefield attached to enchanted creature.'),
       staticEff('t2k_mantle_ancients_scale', [sh('v4:static:scale_pt:enchanted:own_enchantments:+1/+1')], 'Enchanted creature gets +1/+1 for each Aura and Equipment attached to it.'),
     ],
   ],
@@ -3096,7 +3096,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Eldrazi Conscription',
     () => [
       staticEff('t2k_eldrazi_conscription_static', [{ type: 'static_anthem', powerMod: 10, toughnessMod: 10, keywords: ['Trample'], scope: 'equipped_or_enchanted' }], 'Enchanted creature gets +10/+10, trample, and annihilator 2.'),
-      trigEff('t2k_eldrazi_conscription_atk', 'attacks', [sh('v4:sac:target_opponent:permanent:2')], 'Annihilator 2.'),
+      trigEff('t2k_eldrazi_conscription_atk', 'attacks', [sh('v4:sac:target_opponent:permanent:2')], 'Whenever enchanted creature attacks, defending player sacrifices two permanents (Annihilator 2).'),
     ],
   ],
   [
@@ -3350,7 +3350,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Marionette Apprentice',
     () => [
-      trigEff('t2k_marionette_apprentice_etb', 'etb', [{ type: 'create_token', count: 1, name: 'Servo', power: 1, toughness: 1, colors: [], typeLine: 'Token Artifact Creature — Servo' }], 'Fabricate 1.'),
+      trigEff('t2k_marionette_apprentice_etb', 'etb', [{ type: 'create_token', count: 1, name: 'Servo', power: 1, toughness: 1, colors: [], typeLine: 'Token Artifact Creature — Servo' }], 'When Marionette Apprentice enters, create a 1/1 colorless Servo artifact creature token (Fabricate 1).'),
       trigEff('t2k_marionette_apprentice_dies', 'dies', [{ type: 'lose_life', amount: 1, target: 'each_opponent' }], 'Whenever another creature or artifact you control dies, each opponent loses 1 life.'),
     ],
   ],
@@ -3573,8 +3573,8 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Archon of Cruelty',
     () => [
-      trigEff('t2k_archon_cruelty_etb', 'etb', [sh('v4:multi:v4:sac:target_opponent:creature:1;;v4:discard:target_opponent:1;;v4:life:target_opponent:-3;;v4:draw:self:1;;v4:life:self:3')], 'Flying. ETB: target opponent sacs creature/PW, discards, loses 3 life; you draw 1 and gain 3 life.'),
-      trigEff('t2k_archon_cruelty_atk', 'attacks', [sh('v4:multi:v4:sac:target_opponent:creature:1;;v4:discard:target_opponent:1;;v4:life:target_opponent:-3;;v4:draw:self:1;;v4:life:self:3')], 'Attacks: target opponent sacs creature/PW, discards, loses 3 life; you draw 1 and gain 3 life.'),
+      trigEff('t2k_archon_cruelty_etb', 'etb', [sh('v4:multi:v4:sac:target_opponent:creature:1;;v4:discard:target_opponent:1;;v4:life:target_opponent:-3;;v4:draw:self:1;;v4:life:self:3')], 'When Archon of Cruelty enters, target opponent sacrifices a creature or planeswalker, discards a card, and loses 3 life. You draw a card and gain 3 life.'),
+      trigEff('t2k_archon_cruelty_atk', 'attacks', [sh('v4:multi:v4:sac:target_opponent:creature:1;;v4:discard:target_opponent:1;;v4:life:target_opponent:-3;;v4:draw:self:1;;v4:life:self:3')], 'Whenever Archon of Cruelty attacks, target opponent sacrifices a creature or planeswalker, discards a card, and loses 3 life. You draw a card and gain 3 life.'),
     ],
   ],
   [
@@ -3630,7 +3630,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Karmic Guide',
-    () => [trigEff('t2k_karmic_guide_etb', 'etb', [sh('v4:reanimate:creature:any:untapped:battlefield')], 'Flying, protection from black, Echo {3}{W}{W}. ETB return target creature from graveyard to battlefield.')],
+    () => [trigEff('t2k_karmic_guide_etb', 'etb', [sh('v4:reanimate:creature:any:untapped:battlefield')], 'When Karmic Guide enters, return target creature card from your graveyard to the battlefield.')],
   ],
   [
     'Cruel Celebrant',
@@ -3657,7 +3657,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Combustible Gearhulk',
-    () => [trigEff('t2k_combustible_gearhulk_etb', 'etb', [{ type: 'draw', amount: 3, target: 'self' }], 'First strike. ETB opponent lets you draw 3 or you mill 3 and deal total MV damage to them.')],
+    () => [trigEff('t2k_combustible_gearhulk_etb', 'etb', [{ type: 'draw', amount: 3, target: 'self' }], "When Combustible Gearhulk enters, target opponent may have you draw three cards. If they don't, mill three cards and Combustible Gearhulk deals damage equal to their total mana value.")],
   ],
   [
     'Razorkin Needlehead',
@@ -3669,7 +3669,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Noxious Gearhulk',
-    () => [trigEff('t2k_noxious_gearhulk_etb', 'etb', [{ type: 'destroy', target: 'target_creature' }, { type: 'gain_life', amount: 3, target: 'self' }], 'Menace. ETB destroy another target creature and gain life equal to its toughness.')],
+    () => [trigEff('t2k_noxious_gearhulk_etb', 'etb', [{ type: 'destroy', target: 'target_creature' }, { type: 'gain_life', amount: 3, target: 'self' }], 'When Noxious Gearhulk enters, you may destroy another target creature and gain life equal to its toughness.')],
   ],
   [
     'Spellskite',
@@ -3699,7 +3699,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Wurmcoil Engine',
-    () => [trigEff('t2k_wurmcoil_engine_dies', 'dies', [{ type: 'create_token', count: 1, name: 'Phyrexian Wurm', power: 3, toughness: 3, colors: [], typeLine: 'Token Artifact Creature — Phyrexian Wurm', keywords: ['Deathtouch'] }, { type: 'create_token', count: 1, name: 'Phyrexian Wurm', power: 3, toughness: 3, colors: [], typeLine: 'Token Artifact Creature — Phyrexian Wurm', keywords: ['Lifelink'] }], 'Deathtouch, lifelink. When Wurmcoil Engine dies, create a 3/3 deathtouch Wurm and a 3/3 lifelink Wurm.')],
+    () => [trigEff('t2k_wurmcoil_engine_dies', 'dies', [{ type: 'create_token', count: 1, name: 'Phyrexian Wurm', power: 3, toughness: 3, colors: [], typeLine: 'Token Artifact Creature — Phyrexian Wurm', keywords: ['Deathtouch'] }, { type: 'create_token', count: 1, name: 'Phyrexian Wurm', power: 3, toughness: 3, colors: [], typeLine: 'Token Artifact Creature — Phyrexian Wurm', keywords: ['Lifelink'] }], 'When Wurmcoil Engine dies, create a 3/3 colorless Phyrexian Wurm artifact creature token with deathtouch and a 3/3 colorless Phyrexian Wurm artifact creature token with lifelink.')],
   ],
   [
     'Stoneforge Mystic',
@@ -3752,7 +3752,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Moonshaker Cavalry',
-    () => [trigEff('t2k_moonshaker_cavalry_etb', 'etb', [sh('v4:multi:v4:grant_eot:own_creatures:Flying:+0/+0;;scaling:craterhoof:own_creatures')], 'Flying. ETB creatures you control gain flying and +X/+X until EOT (X = creatures you control).')],
+    () => [trigEff('t2k_moonshaker_cavalry_etb', 'etb', [sh('v4:multi:v4:grant_eot:own_creatures:Flying:+0/+0;;scaling:craterhoof:own_creatures')], 'When Moonshaker Cavalry enters, creatures you control gain flying and get +X/+X until end of turn, where X is the number of creatures you control.')],
   ],
   [
     'Grim Haruspex',
@@ -3816,7 +3816,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Artisan of Kozilek',
     () => [
       trigEff('t2k_artisan_kozilek_cast', 'cast_spell', [sh('v4:reanimate:creature:any:untapped:battlefield')], 'When you cast Artisan of Kozilek, return target creature card from your graveyard to the battlefield.'),
-      trigEff('t2k_artisan_kozilek_atk', 'attacks', [sh('v4:sac:target_opponent:permanent:2')], 'Annihilator 2.'),
+      trigEff('t2k_artisan_kozilek_atk', 'attacks', [sh('v4:sac:target_opponent:permanent:2')], 'Whenever Artisan of Kozilek attacks, defending player sacrifices two permanents (Annihilator 2).'),
     ],
   ],
   [
@@ -3873,7 +3873,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Topiary Stomper',
-    () => [trigEff('t2k_topiary_stomper_etb', 'etb', [{ type: 'ramp_basic_land', count: 1, tapped: true, toZone: 'battlefield' }], 'Vigilance. ETB fetch basic land tapped. Cant attack/block until you control 7+ lands.')],
+    () => [trigEff('t2k_topiary_stomper_etb', 'etb', [{ type: 'ramp_basic_land', count: 1, tapped: true, toZone: 'battlefield' }], 'When Topiary Stomper enters, search your library for a basic land card, put it onto the battlefield tapped, then shuffle.')],
   ],
   [
     'Vigor',
@@ -3932,7 +3932,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Restoration Angel',
-    () => [trigEff('t2k_restoration_angel_etb', 'etb', [sh('v4:blink:other_own_creature')], 'Flash, flying. ETB exile target non-Angel creature you control and return it.')],
+    () => [trigEff('t2k_restoration_angel_etb', 'etb', [sh('v4:blink:other_own_creature')], 'When Restoration Angel enters, you may exile target non-Angel creature you control, then return that card to the battlefield under your control.')],
   ],
   [
     'Cavern-Hoard Dragon',
@@ -4017,7 +4017,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Silent Hallcreeper',
     () => [
       staticEff('t2k_silent_hallcreeper_unblock', [sh('v4:static:ability:unblockable')], "Silent Hallcreeper can't be blocked."),
-      trigEff('t2k_silent_hallcreeper_dmg', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'On combat damage to player, choose unchosen mode: two +1/+1 counters, draw 1, or copy another creature.'),
+      trigEff('t2k_silent_hallcreeper_dmg', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever Silent Hallcreeper deals combat damage to a player, choose one that has not been chosen — put two +1/+1 counters on it, draw a card, or copy another creature you control.'),
     ],
   ],
   [
@@ -4053,7 +4053,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Ancient Silver Dragon',
-    () => [trigEff('t2k_ancient_silver_dmg', 'deals_combat_damage_to_player', [sh('v4:ancient_silver_dragon_dmg')], 'Flying. On combat damage to player, roll a d20 and draw that many cards; no max hand size.')],
+    () => [trigEff('t2k_ancient_silver_dmg', 'deals_combat_damage_to_player', [sh('v4:ancient_silver_dragon_dmg')], 'Whenever Ancient Silver Dragon deals combat damage to a player, roll a d20 and draw cards equal to the result.')],
   ],
   [
     'Disciple of Bolas',
@@ -4129,7 +4129,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Unstoppable Slasher',
     () => [
-      trigEff('t2k_unstoppable_slasher_dmg', 'deals_combat_damage_to_player', [sh('v4:life:target_opponent:-half_life')], 'Deathtouch. On combat damage to player, they lose half their life rounded up.'),
+      trigEff('t2k_unstoppable_slasher_dmg', 'deals_combat_damage_to_player', [sh('v4:life:target_opponent:-half_life')], 'Whenever Unstoppable Slasher deals combat damage to a player, they lose half their life, rounded up.'),
       trigEff('t2k_unstoppable_slasher_dies', 'dies', [sh('v4:multi:v4:reanimate:creature:any:tapped:battlefield;;v4:counters:self:stun:2')], 'When Unstoppable Slasher dies with no counters, return it tapped with two stun counters.'),
     ],
   ],
@@ -4187,7 +4187,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Marionette Master',
     () => [
-      trigEff('t2k_marionette_master_etb', 'etb', [{ type: 'add_counters', counterType: '+1/+1', amount: 3, target: 'self' }], 'Fabricate 3.'),
+      trigEff('t2k_marionette_master_etb', 'etb', [{ type: 'add_counters', counterType: '+1/+1', amount: 3, target: 'self' }], 'When Marionette Master enters, put three +1/+1 counters on it (Fabricate 3).'),
       trigEff('t2k_marionette_master_dies', 'dies', [sh('v4:life:target_opponent:-self_power')], "Whenever an artifact you control dies, target opponent loses life equal to Marionette Master's power."),
     ],
   ],
@@ -4205,7 +4205,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'End-Raze Forerunners',
-    () => [trigEff('t2k_end_raze_forerunners_etb', 'etb', [sh('v4:grant_eot:other_own_creatures:Vigilance+Trample:+2/+2')], 'Vigilance, trample, haste. ETB other creatures you control get +2/+2, vigilance, and trample until EOT.')],
+    () => [trigEff('t2k_end_raze_forerunners_etb', 'etb', [sh('v4:grant_eot:other_own_creatures:Vigilance+Trample:+2/+2')], 'When End-Raze Forerunners enters, other creatures you control get +2/+2 and gain vigilance and trample until end of turn.')],
   ],
   [
     'Woe Strider',
@@ -4308,7 +4308,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Hoarding Broodlord',
     () => [
-      trigEff('t2k_hoarding_broodlord_etb', 'etb', [sh('v4:tutor:any:exile:untapped:1')], 'Convoke, flying. ETB tutor any card into exile face down; castable with convoke.'),
+      trigEff('t2k_hoarding_broodlord_etb', 'etb', [sh('v4:tutor:any:exile:untapped:1')], 'When Hoarding Broodlord enters, search your library for a card, exile it face down, then shuffle.'),
     ],
   ],
   [
@@ -4361,7 +4361,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Overlord of the Hauntwoods',
     () => [
-      trigEff('t2k_overlord_hauntwoods_etb', 'etb', [{ type: 'create_token', count: 1, name: 'Everywhere', power: 0, toughness: 0, colors: [], typeLine: 'Token Land — Plains Island Swamp Mountain Forest', tapped: true }], 'Impending 4—{1}{G}{G}. ETB create a tapped Everywhere land token.'),
+      trigEff('t2k_overlord_hauntwoods_etb', 'etb', [{ type: 'create_token', count: 1, name: 'Everywhere', power: 0, toughness: 0, colors: [], typeLine: 'Token Land — Plains Island Swamp Mountain Forest', tapped: true }], 'Whenever Overlord of the Hauntwoods enters or attacks, create a tapped colorless land token named Everywhere that is every basic land type.'),
       trigEff('t2k_overlord_hauntwoods_atk', 'attacks', [{ type: 'create_token', count: 1, name: 'Everywhere', power: 0, toughness: 0, colors: [], typeLine: 'Token Land — Plains Island Swamp Mountain Forest', tapped: true }], 'Whenever Overlord of the Hauntwoods attacks, create a tapped Everywhere land token.'),
     ],
   ],
@@ -4383,7 +4383,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Colossal Grave-Reaver',
     () => [
-      trigEff('t2k_colossal_grave_etb', 'etb', [{ type: 'mill', amount: 3, target: 'self' }, sh('v4:reanimate:creature:any:untapped:battlefield')], 'Flying. ETB mill 3; creatures milled from library enter battlefield.'),
+      trigEff('t2k_colossal_grave_etb', 'etb', [{ type: 'mill', amount: 3, target: 'self' }, sh('v4:reanimate:creature:any:untapped:battlefield')], 'When Colossal Grave-Reaver enters, mill three cards and put a creature card from your graveyard onto the battlefield.'),
       trigEff('t2k_colossal_grave_atk', 'attacks', [{ type: 'mill', amount: 3, target: 'self' }, sh('v4:reanimate:creature:any:untapped:battlefield')], 'Whenever Colossal Grave-Reaver attacks, mill 3; reanimate a milled creature.'),
     ],
   ],
@@ -4413,7 +4413,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Ancient Brass Dragon',
-    () => [trigEff('t2k_ancient_brass_dmg', 'deals_combat_damage_to_player', [sh('v4:reanimate:creature:any:untapped:battlefield')], 'Flying. On combat damage to player, roll a d20 and reanimate creatures with total MV <= result.')],
+    () => [trigEff('t2k_ancient_brass_dmg', 'deals_combat_damage_to_player', [sh('v4:reanimate:creature:any:untapped:battlefield')], 'Whenever Ancient Brass Dragon deals combat damage to a player, roll a d20 and return creature cards with total mana value X or less from graveyards to the battlefield.')],
   ],
   [
     'Grateful Apparition',
@@ -4423,7 +4423,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Battle Angels of Tyr',
     () => [
       trigEff('t2k_battle_angels_myriad', 'attacks', [sh('v4:token_copy:self:tapped')], 'Flying, myriad.'),
-      trigEff('t2k_battle_angels_dmg', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }, { type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }, { type: 'gain_life', amount: 3, target: 'self' }], 'On combat damage to player: catch-up draw 1, create a Treasure, gain 3 life.'),
+      trigEff('t2k_battle_angels_dmg', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }, { type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }, { type: 'gain_life', amount: 3, target: 'self' }], 'Whenever Battle Angels of Tyr deals combat damage to a player, draw a card, create a Treasure token, and gain 3 life if you trail that player.'),
     ],
   ],
   [
@@ -4447,7 +4447,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Claim Jumper',
-    () => [trigEff('t2k_claim_jumper_etb', 'etb', [sh('conditional_ramp:plains:2:tapped:battlefield')], 'Vigilance. ETB if an opponent controls more lands, search for up to two Plains tapped.')],
+    () => [trigEff('t2k_claim_jumper_etb', 'etb', [sh('conditional_ramp:plains:2:tapped:battlefield')], 'When Claim Jumper enters, if an opponent controls more lands than you, search your library for up to two Plains cards and put them onto the battlefield tapped.')],
   ],
   [
     'Tree of Perdition',
@@ -4533,7 +4533,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Guardian of Faith',
-    () => [trigEff('t2k_guardian_of_faith_etb', 'etb', [sh('v4:phase_out:own_creatures')], 'Flash, vigilance. ETB any number of other target creatures you control phase out.')],
+    () => [trigEff('t2k_guardian_of_faith_etb', 'etb', [sh('v4:phase_out:own_creatures')], 'When Guardian of Faith enters, any number of other target creatures you control phase out.')],
   ],
   [
     'Hulking Raptor',
@@ -4541,7 +4541,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Hellkite Courser',
-    () => [trigEff('t2k_hellkite_courser_etb', 'etb', [sh('command_beacon_etb_hand')], 'Flying. ETB put your commander from command zone onto battlefield with haste until end step.')],
+    () => [trigEff('t2k_hellkite_courser_etb', 'etb', [sh('command_beacon_etb_hand')], 'When Hellkite Courser enters, you may put a commander you own from the command zone onto the battlefield with haste until end of turn.')],
   ],
   [
     'Lord of the Accursed',
@@ -4575,7 +4575,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Solitude',
     () => [
-      trigEff('t2k_solitude_etb', 'etb', [sh('swords_to_plowshares')], 'Flash, lifelink. ETB exile another target creature; controller gains life equal to its power.'),
+      trigEff('t2k_solitude_etb', 'etb', [sh('swords_to_plowshares')], 'When Solitude enters, exile up to one other target creature; its controller gains life equal to its power.'),
       staticEff('t2k_solitude_evoke', [sh('evoke:exile_white')], 'Evoke — Exile a white card from your hand.'),
     ],
   ],
@@ -4597,7 +4597,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Aven Interrupter',
     () => [
-      trigEff('t2k_aven_interrupter_etb', 'etb', [sh('counter_bonus:spell:exile')], 'Flash, flying. ETB exile target spell (becomes plotted).'),
+      trigEff('t2k_aven_interrupter_etb', 'etb', [sh('counter_bonus:spell:exile')], 'When Aven Interrupter enters, exile target spell. It becomes plotted.'),
       staticEff('t2k_aven_interrupter_tax', [sh('static_engine:aven_interrupter_tax')], 'Spells your opponents cast from graveyards or from exile cost {2} more to cast.'),
     ],
   ],

@@ -281,6 +281,18 @@ function parseColorsFromWords(text: string): ManaColor[] {
   return colors;
 }
 
+const V4_NON_LEGENDARY_SHORT_NAME_STOPWORDS = new Set([
+  'the', 'a', 'an', 'this', 'that', 'your', 'each', 'any', 'lord', 'king', 'queen', 'prince',
+  'princess', 'god', 'goddess', 'master', 'lady', 'captain', 'general', 'commander', 'doctor',
+  'professor', 'avatar', 'agent', 'knight', 'angel', 'demon', 'dragon', 'spirit', 'wizard',
+  'elf', 'human', 'goblin', 'zombie', 'vampire', 'soldier', 'warrior', 'cleric', 'rogue',
+  'shaman', 'druid', 'monk', 'beast', 'bird', 'cat', 'dog', 'wolf', 'bear', 'spider', 'rat',
+  'squirrel', 'sliver', 'giant', 'elemental', 'artifact', 'enchantment', 'creature', 'land',
+  'ancient', 'elder', 'great', 'high', 'iron', 'dark', 'black', 'white', 'blue', 'red', 'green',
+  'golden', 'silver', 'blood', 'soul', 'star', 'sun', 'moon', 'storm', 'fire', 'ice', 'shadow',
+  'light', 'void', 'grave', 'death', 'life', 'time', 'world', 'mind', 'heart', 'hand', 'eye',
+]);
+
 function getCardNameRegexPattern(card: CardData): string {
   const parts = [
     '~',
@@ -314,20 +326,44 @@ function getCardNameRegexPattern(card: CardData): string {
     }
   }
   const fullName = card.name.trim();
-  if (fullName) {
-    parts.push(escapeRegExp(fullName));
-    if (fullName.includes('//')) {
-      for (const face of fullName.split('//')) {
-        const f = face.trim();
-        if (f.length >= 3) parts.push(escapeRegExp(f));
+  const isLeg = /\blegendary\b/i.test(card.typeLine ?? '');
+  const addShortVariants = (faceName: string) => {
+    const f = faceName.trim();
+    if (f.length < 3) return;
+    parts.push(escapeRegExp(f));
+    const commaShort = f.split(',')[0].trim();
+    if (commaShort.length >= 3 && commaShort.toLowerCase() !== f.toLowerCase()) {
+      parts.push(escapeRegExp(commaShort));
+    }
+    if (isLeg) {
+      const ofTheMatch = f.match(/^([A-Za-zÀ-ÖØ-öø-ÿ'’-]+(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ'’-]+)?)\s+(?:of|the)\s+/i);
+      if (ofTheMatch && ofTheMatch[1]) {
+        const s = ofTheMatch[1].trim();
+        if (s.length >= 3 && !V4_NON_LEGENDARY_SHORT_NAME_STOPWORDS.has(s.toLowerCase())) {
+          parts.push(escapeRegExp(s));
+        }
+      }
+      const firstWordMatch = f.match(/^([A-Za-zÀ-ÖØ-öø-ÿ][a-zÀ-ÖØ-öø-ÿ'’-]{2,})(?:\s+(?:of|the)\s+|\s+[A-ZÀ-ÖØ-Þ][a-zÀ-ÖØ-öø-ÿ'’-]+)/);
+      if (firstWordMatch && firstWordMatch[1]) {
+        const w = firstWordMatch[1].trim();
+        if (w.length >= 3 && !V4_NON_LEGENDARY_SHORT_NAME_STOPWORDS.has(w.toLowerCase())) {
+          parts.push(escapeRegExp(w));
+        }
       }
     }
-    const shortName = fullName.split(',')[0].trim();
-    if (shortName.length >= 3 && shortName.toLowerCase() !== fullName.toLowerCase()) {
-      parts.push(escapeRegExp(shortName));
+  };
+  if (fullName) {
+    if (/\s+\/\/\s+/.test(fullName)) {
+      parts.push(escapeRegExp(fullName));
+      for (const face of fullName.split(/\s+\/\/\s+/)) {
+        addShortVariants(face);
+      }
+    } else {
+      addShortVariants(fullName);
     }
   }
-  return `(?:${parts.join('|')})`;
+  const unique = Array.from(new Set(parts)).sort((a, b) => b.length - a.length);
+  return `(?:${unique.join('|')})`;
 }
 
 function isSelfRef(phrase: string, card: CardData): boolean {
@@ -1168,9 +1204,46 @@ function parseSingleV4KeywordItem(
     };
   }
 
+  // 8b. Saddle N (CR 702.171a) — real activated Mount ability (sorcery speed, taps other untapped creatures with total power >= N)
+  const saddleMatch = cleaned.match(/^saddle\s+(\d+)$/i);
+  if (saddleMatch) {
+    const n = parseInt(saddleMatch[1], 10);
+    return {
+      recognized: true,
+      effects: [
+        {
+          id: `ext_kw:saddle_${n}`,
+          timing: 'activated',
+          actions: [{ type: 'scripted_handler', scriptId: `v4:saddle_mount:${n}` }],
+          description: `Saddle ${n} — Tap any number of other untapped creatures you control with total power ${n} or greater: This Mount becomes saddled until end of turn. Activate only as a sorcery.`,
+          tier: 'compiled',
+        },
+      ],
+    };
+  }
+
+  // 8c. Cumulative upkeep <cost> (CR 702.24a) — real upkeep trigger adding age counter and paying N × cost or sacrificing!
+  const cumUpkeepMatch = cleaned.match(/^cumulative\s+upkeep(?:\s*—\s*|\s+)(.+)$/i);
+  if (cumUpkeepMatch) {
+    const rawUpkeepCost = cumUpkeepMatch[1].trim().replace(/\.$/, '');
+    return {
+      recognized: true,
+      effects: [
+        {
+          id: `ext_trig:your_upkeep:cumulative_upkeep`,
+          timing: 'triggered',
+          trigger: 'upkeep',
+          actions: [{ type: 'scripted_handler', scriptId: `v4:cumulative_upkeep:${rawUpkeepCost}` }],
+          description: `At the beginning of your upkeep, cumulative upkeep (${rawUpkeepCost}).`,
+          tier: 'compiled',
+        },
+      ],
+    };
+  }
+
   // 9. Numeric/parameterized static keywords (NEVER `timing: 'activated'`!)
   const numStaticKwMatch = cleaned.match(
-    /^(toxic|poisonous|afflict|bushido|rampage|renown|tribute|modular|dredge|devour|bloodthirst|hideaway|saddle|casualty|vanishing|fading|suspend|impending|absorb|frenzy|soulshift|splice|amplif(?:y|ied)|graft|ripple|flanking|annihilator|crew|station|endure|earthbend|waterbend|airbend|tier)\s+(\d+|x)(?:\s*—\s*.+)?$/i
+    /^(toxic|poisonous|afflict|bushido|rampage|renown|tribute|modular|dredge|devour|bloodthirst|hideaway|casualty|vanishing|fading|suspend|impending|absorb|frenzy|soulshift|splice|amplif(?:y|ied)|graft|ripple|flanking|annihilator|crew|station|endure|earthbend|waterbend|airbend|tier)\s+(\d+|x)(?:\s*—\s*.+)?$/i
   );
   if (numStaticKwMatch) {
     const kw = numStaticKwMatch[1].toLowerCase();
@@ -1191,7 +1264,7 @@ function parseSingleV4KeywordItem(
 
   // 10. Off-battlefield / alternate-cost / additional-cost keywords (ALWAYS `timing: 'static'`, `activationCost: undefined`!)
   const costedStaticKwMatch = cleaned.match(
-    /^(squad|offspring|gift|blitz|mutate|bestow|disturb|prototype|emerge|madness|miracle|spectacle|surge|prowl|transmute|transfigure|dash|morph|megamorph|disguise|cloak|ninjutsu|commander\s+ninjutsu|embalm|encore|escape|unearth|eternalize|flashback|foretell|plot|suspend|buyback|kicker|multikicker|overload|evoke|entwine|escalate|replicate|awaken|cleave|craft|warp|sneak|freerunning|harmonize|mayhem|web-slinging|more\s+than\s+meets\s+the\s+eye|echo|cumulative\s+upkeep|cycling|basic\s+landcycling|plainscycling|islandcycling|swampcycling|mountaincycling|forestcycling|landcycling|wizardcycling|slivercycling|artifact\s+cycling|typecycling|reinforce|scavenge|recover|auraswap|boast|exhaust)(?:\s*—\s*|\s+)(.+)$/i
+    /^(squad|offspring|gift|blitz|mutate|bestow|disturb|prototype|emerge|madness|miracle|spectacle|surge|prowl|transmute|transfigure|dash|morph|megamorph|disguise|cloak|ninjutsu|commander\s+ninjutsu|embalm|encore|escape|unearth|eternalize|flashback|foretell|plot|suspend|buyback|kicker|multikicker|overload|evoke|entwine|escalate|replicate|awaken|cleave|craft|warp|sneak|freerunning|harmonize|mayhem|web-slinging|more\s+than\s+meets\s+the\s+eye|echo|cycling|basic\s+landcycling|plainscycling|islandcycling|swampcycling|mountaincycling|forestcycling|landcycling|wizardcycling|slivercycling|artifact\s+cycling|typecycling|reinforce|scavenge|recover|auraswap|boast|exhaust)(?:\s*—\s*|\s+)(.+)$/i
   );
   if (costedStaticKwMatch) {
     const kw = slugify(costedStaticKwMatch[1]);
@@ -1575,6 +1648,18 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     if (/^whenever\s+(?:a|an|one\s+or\s+more)\s+(?:creature\s+)?tokens?\s+(?:you\s+control\s+enters?|enters?(?:\s+the\s+battlefield)?\s+under\s+your\s+control)$/i.test(lower)) {
       return { kind: 'v4_token_etb', baseTrigger: 'etb', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
     }
+    if (/^whenever\s+(?:a|an|another|one\s+or\s+more)\s+lands?\s+enters?(?:\s+the\s+battlefield)?$/i.test(lower)) {
+      return {
+        kind: 'v4_own_typed_etb',
+        baseTrigger: 'etb',
+        actorScope: 'any',
+        excludeSelf: /\banother\b/i.test(lower),
+        subjectFilter: 'land',
+        conditionSlug,
+        abilityWord,
+        rawHeader: working,
+      };
+    }
     if (
       new RegExp(
         `^whenever\\s+(?:${selfPat}\\s+or\\s+another|a|an|another|one\\s+or\\s+more)\\s+(?:other\\s+)?(?:nontoken\\s+)?(?:permanent|nonland\\s+permanent|legendary\\s+(?:creature|permanent)|historic\\s+permanent|equipment|aura|land|plains|island|swamp|mountain|forest|artifact\\s+creature|enchantment\\s+creature|artifact|enchantment)s?\\s+(?:(?:you\\s+control|your\\s+team\\s+controls)\\s+enters?|enters?(?:\\s+the\\s+battlefield)?\\s+under\\s+your\\s+control)$`,
@@ -1728,6 +1813,17 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     if (/^whenever\s+you\s+attack$/i.test(lower)) {
       return { kind: 'v4_you_attack', baseTrigger: 'attacks', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
     }
+    if (/^whenever\s+a\s+player\s+attacks\s+(?:with\s+.+|one\s+or\s+more\s+of\s+your\s+opponents)$/i.test(lower)) {
+      return {
+        kind: /\bwith\s+/.test(lower) ? 'v4_you_attack_with' : 'v4_you_attack',
+        baseTrigger: 'attacks',
+        actorScope: 'any',
+        subjectFilter: slugify(lower.replace(/^whenever\s+a\s+player\s+attacks\s+/, '')),
+        conditionSlug,
+        abilityWord,
+        rawHeader: working,
+      };
+    }
     if (/^whenever\s+you\s+attack\s+with\s+.+$/i.test(lower)) {
       return {
         kind: 'v4_you_attack_with',
@@ -1796,14 +1892,31 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
 
   // 6. Combat damage & Damage triggers
   if (/\bdeals?\s+(?:combat\s+|noncombat\s+)?damage\b|\bis\s+dealt\s+damage\b/i.test(lower)) {
+    if (
+      new RegExp(
+        `^whenever\\s+${selfPat}\\s+or\\s+an\\s+enchanted\\s+creature\\s+you\\s+control\\s+deals?\\s+combat\\s+damage\\s+to\\s+(?:a\\s+player|an\\s+opponent)$`,
+        'i'
+      ).test(working)
+    ) {
+      return {
+        kind: 'own_creatures_combat_damage_player',
+        baseTrigger: 'deals_combat_damage_to_player',
+        actorScope: 'you',
+        subjectFilter: 'self_or_enchanted',
+        conditionSlug,
+        abilityWord,
+        rawHeader: working,
+      };
+    }
     const groupCombatMatch = working.match(
-      /^whenever\s+(?:a|an|another|one\s+or\s+more)\s+(.+?)\s+deals?\s+combat\s+damage\s+to\s+(?:a\s+player|an\s+opponent|one\s+of\s+your\s+opponents|a\s+player\s+or\s+planeswalker)$/i
+      /^whenever\s+(?:a|an|another|one\s+or\s+more)\s+(.+?)\s+deals?\s+(?:combat\s+)?damage\s+to\s+(?:a\s+player|an\s+opponent|your\s+opponents|one\s+of\s+your\s+opponents|one\s+or\s+more\s+of\s+your\s+opponents|a\s+player\s+or\s+planeswalker)$/i
     );
-    if (groupCombatMatch) {
+    if (groupCombatMatch && (/\bcombat\s+damage\b/i.test(lower) || /\bpirates?\b/i.test(groupCombatMatch[1]))) {
       const subjRaw = groupCombatMatch[1].trim();
       const hasYouControl = /\byou\s+control$/i.test(subjRaw);
+      const hasOppControl = /\ban?\s+opponents?\s+controls?$/i.test(subjRaw);
       const subjNoCtrl = subjRaw
-        .replace(/\s+you\s+control$/i, '')
+        .replace(/\s+(?:you\s+control|an?\s+opponents?\s+controls?)$/i, '')
         .replace(/^(?:nontoken|other|modified|unblocked)\s+/i, '')
         .replace(/\s+creatures?$/i, '')
         .trim();
@@ -1813,7 +1926,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
         return {
           kind: `v4_tribe_combat_damage_${tribeKey}`,
           baseTrigger: 'deals_combat_damage_to_player',
-          actorScope: hasYouControl ? 'you' : 'any',
+          actorScope: hasOppControl ? 'opponent' : hasYouControl ? 'you' : 'any',
           subjectFilter: tribeKey,
           excludeSelf: /^whenever\s+another\b/i.test(lower),
           conditionSlug,
@@ -1824,7 +1937,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
       return {
         kind: 'own_creatures_combat_damage_player',
         baseTrigger: 'deals_combat_damage_to_player',
-        actorScope: hasYouControl ? 'you' : 'any',
+        actorScope: hasOppControl ? 'opponent' : hasYouControl ? 'you' : 'any',
         subjectFilter: slugify(subjRaw),
         excludeSelf: /^whenever\s+another\b/i.test(lower),
         conditionSlug,
@@ -1899,11 +2012,11 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     if (/^whenever\s+(?:one\s+or\s+more\s+)?(?:cards?|creature\s+cards?)\s+leaves?\s+your\s+graveyard$/i.test(lower)) {
       return { kind: 'v4_leaves_graveyard', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
     }
-    if (/^whenever\s+(?:a|an|another|one\s+or\s+more)\s+(?:nontoken\s+)?(?:land|creature|artifact|permanent|card)s?\s+(?:cards?\s+)?(?:is|are)\s+put\s+into\s+(?:your|a|an\s+opponent's)\s+graveyard(?:\s+from\s+(?:anywhere|the\s+battlefield|your\s+library|a\s+library))?$/i.test(lower)) {
+    if (/^whenever\s+(?:a|an|another|one\s+or\s+more)\s+(?:nontoken\s+)?(?:land|creature|artifact|permanent|card)s?(?:\s+cards?)?(?:\s+you\s+control|\s+an\s+opponent\s+controls)?\s+(?:is|are)\s+put\s+into\s+(?:your|a|an\s+opponent's)\s+graveyard(?:\s+from\s+(?:anywhere|the\s+battlefield|your\s+library|a\s+library))?$/i.test(lower)) {
       return {
         kind: 'v4_put_into_gy',
         baseTrigger: /from\s+the\s+battlefield/i.test(lower) ? 'dies' : undefined,
-        actorScope: /opponent/i.test(lower) ? 'opponent' : /your/i.test(lower) ? 'you' : 'any',
+        actorScope: /opponent/i.test(lower) ? 'opponent' : /you\s+control|your/i.test(lower) ? 'you' : 'any',
         conditionSlug,
         abilityWord,
         rawHeader: working,
@@ -1944,11 +2057,13 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
         };
       }
     }
-    if (/^whenever\s+(?:a|another)\s+(?:creature|permanent|token)(?:\s+you\s+control)?\s+leaves\s+the\s+battlefield(?:\s+during\s+your\s+turn)?$/i.test(lower)) {
+    if (/^when(?:ever)?\s+(?:(?:a|an|another|one\s+or\s+more)\s+(?:nontoken\s+)?(?:creature\s+tokens?|creatures?|permanents?|artifacts?|enchantments?|tokens?)(?:\s+you\s+control)?|the\s+chosen\s+creature)\s+leaves?\s+the\s+battlefield(?:\s+without\s+dying|\s+during\s+your\s+turn)?$/i.test(lower)) {
       return {
         kind: 'leaves_battlefield',
         baseTrigger: 'leaves_battlefield',
         actorScope: /you\s+control/i.test(lower) ? 'you' : 'any',
+        excludeSelf: /\banother\b/i.test(lower),
+        nontokenOnly: /\bnontoken\b/i.test(lower),
         conditionSlug,
         abilityWord,
         rawHeader: working,
@@ -2082,6 +2197,9 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
   if (/^when(?:ever)?\s+you\s+unlock\s+(?:this\s+door|a\s+door)$/i.test(lower)) {
     return { kind: 'v4_unlock_door', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
   }
+  if (/^whenever\s+you\s+draw\s+a\s+card\s+during\s+(?:an|each)\s+opponent's\s+turn$/i.test(lower)) {
+    return { kind: 'you_draw_card', baseTrigger: 'draw_card', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
+  }
   if (/^whenever\s+(?:an\s+opponent|a\s+player|you)\s+draws?\s+(?:their|your)\s+(?:first\s+or\s+second|second|third)\s+card\s+each\s+turn$/i.test(lower)) {
     const actorScope = /opponent/i.test(lower) ? 'opponent' : /a\s+player/i.test(lower) ? 'any' : 'you';
     return { kind: `v4_${actorScope}_draw_second`, baseTrigger: 'draw_card', actorScope, conditionSlug, abilityWord, rawHeader: working };
@@ -2092,7 +2210,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
   if (/^whenever\s+you\s+gain\s+life(?:\s+for\s+the\s+first\s+time\s+each\s+turn)?$/i.test(lower)) {
     return { kind: 'you_gain_life', baseTrigger: 'gain_life', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
   }
-  if (/^whenever\s+(?:you|a\s+player|an\s+opponent)\s+(?:loses?\s+life|discards?\s+(?:one\s+or\s+more\s+cards?|a\s+(?:[a-z]+\s+)?cards?)|mills?\s+one\s+or\s+more\s+cards?|searches?\s+their\s+library|sacrifices?\s+(?:one\s+or\s+more|a|an)\s+[a-z\s]+|creates?\s+(?:or\s+sacrifices?\s+)?(?:one\s+or\s+more|a|an)\s+[a-z\s]*tokens?|puts?\s+one\s+or\s+more\s+[+-]\d+\/[+-]\d+\s+counters\s+on\s+.+)$/i.test(lower)) {
+  if (/^whenever\s+(?:you|a\s+player|an\s+opponent)\s+(?:loses?\s+life(?:\s+for\s+the\s+first\s+time\s+during\s+each\s+of\s+their\s+turns)?|discards?\s+(?:one\s+or\s+more\s+cards?|a\s+(?:[a-z]+\s+)?cards?)|mills?\s+one\s+or\s+more\s+cards?|searches?\s+their\s+library|sacrifices?\s+(?:one\s+or\s+more|a|an)\s+[a-z\s]+|creates?\s+(?:or\s+sacrifices?\s+)?(?:one\s+or\s+more|a|an)\s+[a-z\s]*tokens?|puts?\s+one\s+or\s+more\s+[+-]\d+\/[+-]\d+\s+counters\s+on\s+.+)$/i.test(lower)) {
     const actorScope = /^whenever\s+an\s+opponent/i.test(lower)
       ? 'opponent'
       : /^whenever\s+a\s+player/i.test(lower)
@@ -2114,8 +2232,21 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
   if (/^whenever\s+one\s+or\s+more\s+[+-]\d+\/[+-]\d+\s+counters\s+are\s+put\s+on\s+.+$/i.test(lower)) {
     return { kind: 'v4_counters_put', baseTrigger: 'counters_put', actorScope: 'any', conditionSlug, abilityWord, rawHeader: working };
   }
-  if (lower.includes('becomes the target') && new RegExp(`^whenever\\s+(?:${selfPat}|a\\s+creature\\s+you\\s+control|a\\s+creature)\\s+becomes\\s+the\\s+target\\s+of\\s+a\\s+spell(?:\\s+or\\s+ability)?$`, 'i').test(working)) {
-    return { kind: 'v4_targeted', baseTrigger: 'becomes_target', actorScope: /you\s+control/i.test(lower) ? 'you' : /a\s+creature\s+becomes/i.test(lower) ? 'any' : 'self', conditionSlug, abilityWord, rawHeader: working };
+  if (lower.includes('becomes the target') && new RegExp(`^whenever\\s+(?:${selfPat}|a\\s+creature\\s+(?:you\\s+control|an\\s+opponent\\s+controls)|a\\s+creature)\\s+becomes\\s+the\\s+target\\s+of\\s+a\\s+spell(?:\\s+or\\s+ability)?(?:\\s+you\\s+control)?$`, 'i').test(working)) {
+    return {
+      kind: 'v4_targeted',
+      baseTrigger: 'becomes_target',
+      actorScope: /an\s+opponent\s+controls/i.test(lower)
+        ? 'opponent'
+        : /you\s+control/i.test(lower)
+          ? 'you'
+          : /a\s+creature\s+becomes/i.test(lower)
+            ? 'any'
+            : 'self',
+      conditionSlug,
+      abilityWord,
+      rawHeader: working,
+    };
   }
   if (/^whenever\s+you\s+(?:exile\s+one\s+or\s+more\s+cards?|pay\s+\{e\}|get\s+one\s+or\s+more\s+\{e\})$/i.test(lower)) {
     return { kind: 'v4_resource_event', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
@@ -2965,10 +3096,6 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   if (/^target\s+creature(?:\s+you\s+control)?(?:\s+with\s+power\s+\d+\s+or\s+less)?\s+can't\s+be\s+blocked\s+this\s+turn$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:grant_eot:target_creature:unblockable:+0/+0' }];
   }
-  // 3. Activation restriction boilerplate ("Activate only if you control a Swamp", "Do this only once each turn", "If you search your library this way, shuffle")
-  if (/^(?:do\s+this\s+only\s+once\s+each\s+turn|activate\s+only\s+(?:if\s+.+|during\s+.+|once\s+each\s+turn|as\s+a\s+sorcery)|you\s+may\s+choose\s+the\s+same\s+mode\s+more\s+than\s+once)$/i.test(text)) {
-    return [{ type: 'scripted_handler', scriptId: 'v4:static:ability:restriction_marker' }];
-  }
   if (/^if\s+you\s+search\s+your\s+library\s+this\s+way,\s*shuffle$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:noop:shuffle' }];
   }
@@ -3369,13 +3496,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   if (/^until\s+end\s+of\s+turn,\s*you\s+don't\s+lose\s+this\s+mana\s+as\s+steps\s+and\s+phases\s+end$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:static:ability:keep_unspent_mana' }];
   }
-  if (/^spend\s+this\s+mana\s+only\s+to\s+.+$/i.test(text)) {
-    return [{ type: 'scripted_handler', scriptId: 'v4:static:ability:mana_spend_restriction' }];
-  }
-  if (/^(?:do\s+this\s+only\s+once\s+each\s+turn|activate\s+only\s+(?:if\s+.+|during\s+.+|once\s+each\s+turn|as\s+a\s+sorcery)|you\s+may\s+choose\s+the\s+same\s+mode\s+more\s+than\s+once)$/i.test(text)) {
-    return [{ type: 'scripted_handler', scriptId: 'v4:static:ability:restriction_marker' }];
-  }
-  if (/^it's\s+(?:still\s+a\s+land|an\s+enchantment|an\s+artifact|a\s+creature(?:\s+in\s+addition\s+to\s+its\s+other\s+types)?)$/i.test(text)) {
+  if (/^it's\s+(?:an\s+enchantment|an\s+artifact|a\s+creature(?:\s+in\s+addition\s+to\s+its\s+other\s+types)?)$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:static:ability:type_override' }];
   }
 
@@ -3815,9 +3936,24 @@ function findTopLevelColon(line: string): number {
   return -1;
 }
 
+function isV4AbilityMetadataClause(clause: string): boolean {
+  const c = clause.trim().replace(/\.$/, '');
+  if (!c) return true;
+  if (/^(?:do\s+this\s+only\s+once\s+each\s+turn|activate\s+only\s+(?:if\s+.+|during\s+.+|on\s+your\s+turn|once\s+each\s+turn|as\s+a\s+sorcery)|you\s+may\s+choose\s+the\s+same\s+mode\s+more\s+than\s+once)$/i.test(c)) {
+    return true;
+  }
+  if (/^spend\s+this\s+mana\s+only\s+to\s+.+$/i.test(c)) {
+    return true;
+  }
+  if (/^it's\s+still\s+a\s+land$/i.test(c)) {
+    return true;
+  }
+  return false;
+}
+
 function parseSimpleBodyToV4Actions(body: string, card: CardData): CompiledEffectAction[] {
   const cleaned = stripReminderText(body)
-    .replace(/\s*activate\s+only\s+[^.]+\.?$/gi, '')
+    .replace(/\s*(?:activate\s+only\s+[^.]+|do\s+this\s+only\s+once\s+each\s+turn|spend\s+this\s+mana\s+only\s+to\s+[^.]+|it's\s+still\s+a\s+land)\.?$/gi, '')
     .trim();
   if (!cleaned) return [];
 
@@ -3833,6 +3969,9 @@ function parseSimpleBodyToV4Actions(body: string, card: CardData): CompiledEffec
     .filter(Boolean);
 
   for (const s of sentences) {
+    if (isV4AbilityMetadataClause(s)) {
+      continue;
+    }
     const v4 = parseV4EffectClause(s, card);
     if (v4.length > 0) {
       actions.push(...v4);

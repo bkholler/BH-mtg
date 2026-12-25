@@ -685,6 +685,10 @@ function applyEntersWithCountersAndAsEntersReplacements(
       addEtbCounters('+1/+1', devoured * mult);
     }
   }
+  const vanishingMatch = matchStandaloneKeywordParam('vanishing', '\\d+');
+  if (vanishingMatch) {
+    addEtbCounters('time', parseInt(vanishingMatch[1], 10));
+  }
 
   // 4. Clean Oracle "enters with ..." lines (strictly skipping triggered abilities, conditionals, activated abilities, and lord/other replacements!)
   for (const line of lines) {
@@ -1671,6 +1675,7 @@ export function isLegalAuraHost(
   if (/\bartifact\b/.test(targetDesc)) checks.push(hostIsArtifact);
   if (/\benchantment\b/.test(targetDesc)) checks.push(hostIsEnchantment);
   if (/\bplaneswalker\b/.test(targetDesc)) checks.push(hostIsPlaneswalker);
+  if (/\bvehicle\b/.test(targetDesc)) checks.push(hostTypeLower.includes('vehicle'));
 
   return checks.length > 0 ? checks.some(Boolean) : true;
 }
@@ -1796,6 +1801,36 @@ export function moveCardToZone(
     }
     zoneRepAppliedSource = zRep.appliedSource;
     pendingExtraTokens = zRep.extraTokens;
+  }
+
+  // CR 702.35a Madness: If a player would discard a card with Madness from hand, exile it instead
+  // so its owner may cast it for its madness cost (uncast madness cards move to graveyard at cleanup).
+  if (
+    fromZone === 'hand' &&
+    replacedZone === 'graveyard' &&
+    !options.isManualOverride &&
+    state.settings.rulesMode !== 'full_manual' &&
+    state.status === 'playing' &&
+    !card.isToken
+  ) {
+    const rawMadOracle = (card.card.cardFaces?.[0]?.oracleText ?? card.card.oracleText ?? '').replace(/\([^)]*\)/g, '');
+    const madnessLine = rawMadOracle
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => /^madness(?:\s*(?:—|\u2014|-)\s*|\s+)(?:\{[^}]+\}|.+)/i.test(l));
+    if (madnessLine) {
+      const mCost = madnessLine.replace(/^madness(?:\s*(?:—|\u2014|-)\s*|\s+)/i, '').replace(/\.$/, '').trim();
+      replacedZone = 'exile';
+      setInternalTag(card, 'madness_castable_turn', String(state.turnNumber));
+      setInternalTag(card, 'madness_owner', card.ownerId);
+      const madMsg = `${card.card.name} is exiled via Madness (castable for ${mCost} this turn).`;
+      options.events?.push(madMsg);
+      appendLog(state, 'zone', madMsg, {
+        actorPlayerId: card.ownerId,
+        cardName: card.card.name,
+        instanceId: card.instanceId,
+      });
+    }
   }
 
   // CR 608.2h: Capture Last Known Information (LKI) BEFORE removing from battlefield so static anthems,
@@ -1960,7 +1995,29 @@ export function moveCardToZone(
     card.summoningSick = false;
     card.attachedTo = undefined;
     // Clear CR 400.7 object-local tags when leaving battlefield (preserving player_experience!)
+    const wasBlitzOnBf = getInternalTagValue(card, 'blitz_draw_on_dies') === '1';
+    const wasAttackingOnBf = state.combat.attackers.some((a) => a.attackerId === instanceId);
     removeInternalTag(card, 'return_control_eot');
+    removeInternalTag(card, 'return_to_hand_at_end_step');
+    removeInternalTag(card, 'saddled_turn');
+    removeInternalTag(card, 'shifting_woodland_eot_turn');
+    removeInternalTag(card, 'blitz_draw_on_dies');
+    removeInternalTag(card, 'cast_dash_turn');
+    removeInternalTag(card, 'cast_blitz_turn');
+    removeInternalTag(card, 'offspring_paid');
+    removeInternalTag(card, 'squad_paid');
+    removeInternalTag(card, 'gift_promised');
+    removeInternalTag(card, 'mistrise_uncounterable');
+    if (wasAttackingOnBf) {
+      setInternalTag(card, 'left_bf_was_attacking', String(state.turnNumber));
+    } else {
+      removeInternalTag(card, 'left_bf_was_attacking');
+    }
+    if (wasBlitzOnBf && replacedZone === 'graveyard') {
+      setInternalTag(card, 'died_with_blitz', '1');
+    } else {
+      removeInternalTag(card, 'died_with_blitz');
+    }
     removeInternalTag(card, 'deathtouch_damaged');
     removeInternalTag(card, 'entered_under_non_owner');
     removeInternalTag(card, 'loyalty_activated_turn');
@@ -2177,10 +2234,12 @@ export function moveCardToZone(
     }
   }
 
-  // Clear stale `exiled_until_leaves` & `exiled_by_gisa` whenever a card leaves exile for any other zone (CR 400.7)
+  // Clear stale `exiled_until_leaves`, `exiled_by_gisa` & Madness castability whenever a card leaves exile (CR 400.7)
   if (fromZone === 'exile' && replacedZone !== 'exile') {
     removeInternalTag(card, 'exiled_until_leaves');
     removeInternalTag(card, 'exiled_by_gisa');
+    removeInternalTag(card, 'madness_castable_turn');
+    removeInternalTag(card, 'madness_owner');
   }
   // Clear delayed `grave_betrayal_pending` whenever a card leaves the graveyard before end step (CR 400.7)
   if (fromZone === 'graveyard' && replacedZone !== 'graveyard') {
@@ -2420,6 +2479,8 @@ export function moveCardToZone(
         card.lastKnownInfo = undefined;
         clearCreatureDamagedByTags(card);
         removeInternalTag(card, 'lki_abilities_removed');
+        removeInternalTag(card, 'left_bf_was_attacking');
+        removeInternalTag(card, 'died_with_blitz');
         // CR 702.179a / 704.5z: "Start your engines!" sets controller's speed from 0 to 1 ONLY if not ability-stripped (Humility/Dress Down)
         if (permanentHasStartYourEngines(card)) {
           const etbLm = hasActiveLayerEffects(state)
@@ -2482,6 +2543,14 @@ export function moveCardToZone(
     removeInternalTag(card, 'cast_mana_spent');
     removeInternalTag(card, 'cast_colors_spent');
     removeInternalTag(card, 'cavern_uncounterable');
+    removeInternalTag(card, 'mistrise_uncounterable');
+    if (finalZone !== 'battlefield') {
+      removeInternalTag(card, 'cast_dash_turn');
+      removeInternalTag(card, 'cast_blitz_turn');
+      removeInternalTag(card, 'offspring_paid');
+      removeInternalTag(card, 'squad_paid');
+      removeInternalTag(card, 'gift_promised');
+    }
   }
 
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield' && !options.isManualOverride) {

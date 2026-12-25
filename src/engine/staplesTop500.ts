@@ -286,14 +286,14 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Mistrise Village',
     () => [
       manaEff('t5_mistrise_village_u', [{ type: 'add_mana', colors: ['U'], amount: 1 }], '{T}: Add {U}.'),
-      actEff('t5_mistrise_village_unc', { mana: '{U}', tap: true }, [sh('generic_utility_resolve')], "{U}, {T}: The next spell you cast this turn can't be countered."),
+      actEff('t5_mistrise_village_unc', { mana: '{U}', tap: true }, [sh('v4:next_spell_uncounterable')], "{U}, {T}: The next spell you cast this turn can't be countered."),
     ],
   ],
   [
     'Shifting Woodland',
     () => [
       manaEff('t5_shifting_woodland_g', [{ type: 'add_mana', colors: ['G'], amount: 1 }], '{T}: Add {G}.'),
-      actEff('t5_shifting_woodland_delirium', { mana: '{2}{G}{G}' }, [sh('generic_utility_resolve')], 'Delirium — {2}{G}{G}: Shifting Woodland becomes a copy of target permanent card in your graveyard until end of turn.'),
+      actEff('t5_shifting_woodland_delirium', { mana: '{2}{G}{G}' }, [sh('v4:shifting_woodland_copy')], 'Delirium — {2}{G}{G}: Shifting Woodland becomes a copy of target permanent card in your graveyard until end of turn.'),
     ],
   ],
   [
@@ -972,7 +972,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Loran of the Third Path',
     () => [
-      trigEff('t5_loran_etb', 'etb', [sh('destroy_bonus:artifact_or_enchantment:none')], 'When Loran enters, destroy up to one target artifact or enchantment.'),
+      trigEff('t5_loran_etb', 'etb', [sh('destroy_bonus:artifact_or_enchantment:none')], 'When Loran of the Third Path enters, destroy up to one target artifact or enchantment.'),
       actEff('t5_loran_draw', { tap: true }, [sh('loran_draw')], '{T}: You and target opponent each draw a card.'),
     ],
   ],

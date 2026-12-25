@@ -528,23 +528,59 @@ function isSelfCardReference(phrase: string, card: CardData): boolean {
   return false;
 }
 
+const NON_LEGENDARY_SHORT_NAME_STOPWORDS = new Set([
+  'the', 'a', 'an', 'this', 'that', 'your', 'each', 'any', 'lord', 'king', 'queen', 'prince',
+  'princess', 'god', 'goddess', 'master', 'lady', 'captain', 'general', 'commander', 'doctor',
+  'professor', 'avatar', 'agent', 'knight', 'angel', 'demon', 'dragon', 'spirit', 'wizard',
+  'elf', 'human', 'goblin', 'zombie', 'vampire', 'soldier', 'warrior', 'cleric', 'rogue',
+  'shaman', 'druid', 'monk', 'beast', 'bird', 'cat', 'dog', 'wolf', 'bear', 'spider', 'rat',
+  'squirrel', 'sliver', 'giant', 'elemental', 'artifact', 'enchantment', 'creature', 'land',
+  'ancient', 'elder', 'great', 'high', 'iron', 'dark', 'black', 'white', 'blue', 'red', 'green',
+  'golden', 'silver', 'blood', 'soul', 'star', 'sun', 'moon', 'storm', 'fire', 'ice', 'shadow',
+  'light', 'void', 'grave', 'death', 'life', 'time', 'world', 'mind', 'heart', 'hand', 'eye',
+]);
+
 function getCardNameRegexPattern(card: CardData): string {
   const parts = ['~', 'this creature', 'this permanent', 'this artifact', 'this enchantment', 'this land', 'this planeswalker', 'this spell', 'this card'];
   const fullName = card.name.trim();
-  if (fullName) {
-    parts.push(escapeRegExp(fullName));
-    if (fullName.includes('//')) {
-      for (const face of fullName.split('//')) {
-        const f = face.trim();
-        if (f.length >= 3) parts.push(escapeRegExp(f));
+  const isLeg = /\blegendary\b/i.test(card.typeLine ?? '');
+  const addShortVariants = (faceName: string) => {
+    const f = faceName.trim();
+    if (f.length < 3) return;
+    parts.push(escapeRegExp(f));
+    const commaShort = f.split(',')[0].trim();
+    if (commaShort.length >= 3 && commaShort.toLowerCase() !== f.toLowerCase()) {
+      parts.push(escapeRegExp(commaShort));
+    }
+    if (isLeg) {
+      const ofTheMatch = f.match(/^([A-Za-zÀ-ÖØ-öø-ÿ'’-]+(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ'’-]+)?)\s+(?:of|the)\s+/i);
+      if (ofTheMatch && ofTheMatch[1]) {
+        const s = ofTheMatch[1].trim();
+        if (s.length >= 3 && !NON_LEGENDARY_SHORT_NAME_STOPWORDS.has(s.toLowerCase())) {
+          parts.push(escapeRegExp(s));
+        }
+      }
+      const firstWordMatch = f.match(/^([A-Za-zÀ-ÖØ-öø-ÿ][a-zÀ-ÖØ-öø-ÿ'’-]{2,})(?:\s+(?:of|the)\s+|\s+[A-ZÀ-ÖØ-Þ][a-zÀ-ÖØ-öø-ÿ'’-]+)/);
+      if (firstWordMatch && firstWordMatch[1]) {
+        const w = firstWordMatch[1].trim();
+        if (w.length >= 3 && !NON_LEGENDARY_SHORT_NAME_STOPWORDS.has(w.toLowerCase())) {
+          parts.push(escapeRegExp(w));
+        }
       }
     }
-    const shortName = fullName.split(',')[0].trim();
-    if (shortName.length >= 3 && shortName.toLowerCase() !== fullName.toLowerCase()) {
-      parts.push(escapeRegExp(shortName));
+  };
+  if (fullName) {
+    if (/\s+\/\/\s+/.test(fullName)) {
+      parts.push(escapeRegExp(fullName));
+      for (const face of fullName.split(/\s+\/\/\s+/)) {
+        addShortVariants(face);
+      }
+    } else {
+      addShortVariants(fullName);
     }
   }
-  return `(?:${parts.join('|')})`;
+  const unique = Array.from(new Set(parts)).sort((a, b) => b.length - a.length);
+  return `(?:${unique.join('|')})`;
 }
 
 // ============================================================================
@@ -3760,6 +3796,24 @@ function parseKeywordAbilityLine(line: string): { effects: CompiledCardEffect[];
     };
   }
 
+  // Saddle N (Mounts, CR 702.171a)
+  const saddleMatch = cleaned.match(/^saddle\s+(\d+)$/i);
+  if (saddleMatch) {
+    const powerReq = parseInt(saddleMatch[1], 10);
+    return {
+      recognized: true,
+      effects: [
+        {
+          id: `ext_kw:saddle_${powerReq}`,
+          timing: 'activated',
+          actions: [{ type: 'scripted_handler', scriptId: `saddle_mount:${powerReq}` }],
+          description: `Saddle ${powerReq} — Tap any number of other untapped creatures you control with total power ${powerReq} or greater: This Mount becomes saddled until end of turn. Activate only as a sorcery.`,
+          tier: 'compiled',
+        },
+      ],
+    };
+  }
+
   // Equip {cost} — strictly separate unqualified Equip from qualified Equip (e.g. "Equip Knight {1}")
   const equipMatch = cleaned.match(/^equip(?:\s+([a-z\s]+?))?\s+((?:\{[^}]+\})+)$/i);
   if (equipMatch) {
@@ -4187,9 +4241,36 @@ function findTopLevelColon(line: string): number {
   return -1;
 }
 
+function isAbilityMetadataClause(clause: string): boolean {
+  const cleaned = stripReminderText(clause).trim().replace(/\.$/, '');
+  if (!cleaned) return true;
+  if (/^activate\s+only\s+(?:as\s+a\s+sorcery|once\s+each\s+turn|during\s+your\s+turn|on\s+your\s+turn|during\s+combat|during\s+your\s+upkeep)$/i.test(cleaned)) {
+    return true;
+  }
+  if (/^activate\s+only\s+if\s+.+$/i.test(cleaned)) {
+    return true;
+  }
+  if (/^do\s+this\s+only\s+once\s+each\s+turn$/i.test(cleaned)) {
+    return true;
+  }
+  if (/^you\s+may\s+choose\s+the\s+same\s+mode\s+more\s+than\s+once$/i.test(cleaned)) {
+    return true;
+  }
+  if (/^spend\s+this\s+mana\s+only\s+to\s+.+$/i.test(cleaned)) {
+    return true;
+  }
+  if (/^it's\s+still\s+a\s+land$/i.test(cleaned)) {
+    return true;
+  }
+  if (/^if\s+you\s+search\s+your\s+library\s+this\s+way,\s*shuffle$/i.test(cleaned)) {
+    return true;
+  }
+  return false;
+}
+
 function stripTrailingActivationRestrictions(effectBody: string): string {
   return effectBody
-    .replace(/\s*activate\s+only\s+(?:as\s+a\s+sorcery|once\s+each\s+turn|during\s+your\s+turn)\.?$/gi, '')
+    .replace(/\s*activate\s+only\s+(?:as\s+a\s+sorcery|once\s+each\s+turn|during\s+your\s+turn|on\s+your\s+turn|during\s+combat|during\s+your\s+upkeep)\.?$/gi, '')
     .trim();
 }
 
@@ -4501,7 +4582,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
       totalSentences += lineTotal;
 
       for (const cl of clauses) {
-        if (isRecognizedBoilerplateLine(cl, card)) {
+        if (isRecognizedBoilerplateLine(cl, card) || isAbilityMetadataClause(cl)) {
           lineRecognizedCount++;
           continue;
         }
@@ -4588,7 +4669,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
 
       if (headerSpec) {
         for (const cl of bodyClauses) {
-          if (isRecognizedBoilerplateLine(cl, card)) {
+          if (isRecognizedBoilerplateLine(cl, card) || isAbilityMetadataClause(cl)) {
             matchedBodyClauses++;
             continue;
           }
@@ -4680,7 +4761,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
         let matchedBodyClauses = 0;
         const localUnrecognized: string[] = [];
         for (const cl of bodyClauses) {
-          if (isRecognizedBoilerplateLine(cl, card)) {
+          if (isRecognizedBoilerplateLine(cl, card) || isAbilityMetadataClause(cl)) {
             matchedBodyClauses++;
             continue;
           }
@@ -4774,7 +4855,7 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
       let matched = 0;
       const localUnrecognized: string[] = [];
       for (const cl of clauses) {
-        if (isRecognizedBoilerplateLine(cl, card)) {
+        if (isRecognizedBoilerplateLine(cl, card) || isAbilityMetadataClause(cl)) {
           matched++;
           continue;
         }

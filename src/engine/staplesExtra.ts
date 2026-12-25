@@ -896,7 +896,12 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
   {
     canonicalName: 'Mystic Remora',
     build: () => [
-      trigEff('mystic_remora_cumulative_upkeep', 'upkeep', [sh('generic_utility_resolve')], 'Cumulative upkeep {1}.'),
+      trigEff(
+        'mystic_remora_cumulative_upkeep',
+        'upkeep',
+        [sh('v4:cumulative_upkeep:{1}')],
+        'At the beginning of your upkeep, put an age counter on Mystic Remora, then sacrifice it unless you pay {1} for each age counter on it (Cumulative upkeep {1}).'
+      ),
       trigEff('mystic_remora_draw_trigger', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent casts a noncreature spell, you may draw a card unless that player pays {4}.'),
     ],
   },

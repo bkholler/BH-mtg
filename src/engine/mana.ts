@@ -1,4 +1,4 @@
-import type { CardInstance, GameState, ManaColor, ManaCost, ManaPool } from '@/types';
+import type { CardData, CardInstance, GameState, ManaColor, ManaCost, ManaPool } from '@/types';
 import {
   boardMayHaveAbilityRemoval,
   effectBelongsToActiveFace,
@@ -348,7 +348,46 @@ export interface ManaSourceInfo {
   bonusMana?: ManaColor[];
   /** True when an extra-input land (e.g. Three Tree City) also has a free `{T}: Add {C}` fallback mode when its input fuel cannot be paid. */
   fallbackColorlessTap?: boolean;
+  /** Optional mana spend restriction parsed from `"Spend this mana only to cast ..."` (e.g. `'creature'`, `'artifact'`, `'instant_or_sorcery'`, `'multicolored'`, `'subtype:dragon'`). */
+  spendRestriction?: string;
   priority: number; // Lower = tap first (basic lands before multi-lands before rocks before pain sources)
+}
+
+function parseSpendRestrictionFromLine(line: string): string | undefined {
+  const m = line.match(/spend\s+this\s+mana\s+only\s+to\s+cast\s+([^.\n]+)/i);
+  if (!m) return undefined;
+  const spec = m[1].trim().toLowerCase();
+  if (/\binstant\s+(?:and\/or|or)\s+sorcery\b/.test(spec)) return 'instant_or_sorcery';
+  if (/\bartifact\s+spells?\b|\ban\s+artifact\s+spell\b/.test(spec)) return 'artifact';
+  if (/\benchantment\s+spells?\b|\ban\s+enchantment\s+spell\b/.test(spec)) return 'enchantment';
+  if (/\bcreature\s+spells?\b|\ba\s+creature\s+spell\b/.test(spec)) return 'creature';
+  if (/\bmulticolored\s+spells?\b|\ba\s+multicolored\s+spell\b/.test(spec)) return 'multicolored';
+  if (/\blegendary\s+spells?\b|\ba\s+legendary\s+spell\b/.test(spec)) return 'legendary';
+  if (/\bcolorless\s+spells?\b|\ba\s+colorless\s+spell\b/.test(spec)) return 'colorless';
+  const tribeM = spec.match(/^(?:a|an)?\s*([a-z]+)\s+spells?\b/);
+  if (tribeM && tribeM[1] && !['a', 'an', 'the', 'noncreature', 'your'].includes(tribeM[1])) {
+    return `subtype:${tribeM[1]}`;
+  }
+  return undefined;
+}
+
+/** Check whether a mana source's spend restriction allows paying for `spellCard` (true when unrestricted or matching). */
+export function manaSourceMatchesSpell(info: ManaSourceInfo, spellCard?: CardData | null): boolean {
+  if (!info.spendRestriction || !spellCard) return true;
+  const r = info.spendRestriction;
+  const tl = spellCard.typeLine.toLowerCase();
+  if (r === 'creature') return isCreature(spellCard);
+  if (r === 'artifact') return isArtifact(spellCard);
+  if (r === 'enchantment') return isEnchantment(spellCard);
+  if (r === 'instant_or_sorcery') return tl.includes('instant') || tl.includes('sorcery');
+  if (r === 'multicolored') return spellCard.colors.filter((c) => c !== 'C').length >= 2;
+  if (r === 'legendary') return tl.includes('legendary');
+  if (r === 'colorless') return spellCard.colors.filter((c) => c !== 'C').length === 0;
+  if (r.startsWith('subtype:')) {
+    const sub = r.slice('subtype:'.length);
+    return tl.includes(sub) || hasKeyword(spellCard.keywords ?? [], 'changeling');
+  }
+  return true;
 }
 
 function getAttachedLandAuraBonusMana(
@@ -1853,6 +1892,7 @@ function getPrintedManaSourceInfo(
       anyColor: false,
       requiresGenericInput: 1,
       producesMultiBundle: ['U', 'B', 'R'],
+      spendRestriction: 'instant_or_sorcery',
       priority: 44,
     };
   }
@@ -2014,25 +2054,31 @@ function getPrintedManaSourceInfo(
     (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && isGrantedQuotedTapManaLine(line)
   );
 
-  // Per-line "{T}: Add one mana of any color [in your commander's color identity]" (fixes Commander's Sphere!)
+  // Per-line "{T}: Add one/two/three mana of any [one] color [in your commander's color identity]" (Commander's Sphere, Ancient Ziggurat, Somberwald Sage!)
   const anyColorLine = nonSacTapManaLines.find(
     (line) =>
-      /\{T\}[^:]*:\s*Add\s+one mana of any color/i.test(line) &&
+      /\{T\}[^:]*:\s*Add\s+(?:one|two|three|four|\d+)\s+mana\s+of\s+any(?:\s+one)?\s+color/i.test(line) &&
       !lineCostRequiresExtraMana(line) &&
       !/\bactivate\s+only\s+if\b/i.test(line)
   );
   if (anyColorLine) {
+    const qtyMatch = anyColorLine.match(/Add\s+(one|two|three|four|\d+)\s+mana\s+of\s+any/i);
+    const wordToNum: Record<string, number> = { one: 1, two: 2, three: 3, four: 4 };
+    const rawQty = (qtyMatch?.[1] ?? 'one').toLowerCase();
+    const amount = wordToNum[rawQty] ?? (parseInt(rawQty, 10) || 1);
     const isIdentityOnly = /commander's\s+color\s+identity/i.test(anyColorLine);
     const identity = isIdentityOnly ? getPlayerCommanderColorIdentity(state, playerId) : [];
     const colors: ManaColor[] = identity.length > 0 ? identity : ['W', 'U', 'B', 'R', 'G'];
     const dealsPain = /deals?\s+1\s+damage\s+to\s+you|pay\s+1\s+life/i.test(anyColorLine);
+    const spendRestriction = parseSpendRestrictionFromLine(anyColorLine);
     return {
       instanceId: instance.instanceId,
       colors,
-      amount: 1,
+      amount,
       anyColor: colors.length >= 5,
       requiresGenericInput: 0,
       painDamage: dealsPain ? 1 : undefined,
+      spendRestriction,
       priority: isLandCard ? (dealsPain ? 39 : 22) : 36,
     };
   }
@@ -2323,7 +2369,8 @@ export function computeAutoTapPlan(
   xValue = 0,
   precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
   precomputedHighTideCount?: number,
-  precomputedSortedSources?: readonly ManaSourceInfo[]
+  precomputedSortedSources?: readonly ManaSourceInfo[],
+  forSpellCard?: CardData | null
 ): AutoTapPlan | null {
   const player = state.players.find((p) => p.id === playerId);
   if (!player) return null;
@@ -2334,11 +2381,14 @@ export function computeAutoTapPlan(
   }
 
   // Gather all currently available mana sources (reuse precomputed sorted sources when supplied!)
-  const sources: readonly ManaSourceInfo[] =
+  const rawSources: readonly ManaSourceInfo[] =
     precomputedSortedSources !== undefined
       ? precomputedSortedSources
       : collectPlayerManaSources(state, playerId, precomputedLayerMap, precomputedHighTideCount)
           .sortedSources;
+  const sources: readonly ManaSourceInfo[] = forSpellCard
+    ? rawSources.filter((s) => manaSourceMatchesSpell(s, forSpellCard))
+    : rawSources;
 
   const used = new Set<string>();
   const taps: AutoTapPlan['taps'] = [];

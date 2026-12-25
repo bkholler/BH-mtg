@@ -2189,6 +2189,10 @@ export function getSelectedModeClauses(oracleText: string, chosenModes: number[]
   const normalized = spec.allowDuplicates ? [...valid] : Array.from(new Set(valid));
   normalized.sort((a, b) => a - b);
 
-  const capped = normalized.slice(0, spec.maxSelections);
+  // CR 702.42a Entwine: when all modes are chosen on an Entwine spell, keep every mode
+  const isEntwineAll =
+    /(?:^|\n)\s*entwine\b/im.test(oracleText.replace(/\([^)]*\)/g, '')) &&
+    normalized.length === spec.modes.length;
+  const capped = normalized.slice(0, isEntwineAll ? spec.modes.length : spec.maxSelections);
   return capped.map((idx) => spec.modes[idx].text);
 }
