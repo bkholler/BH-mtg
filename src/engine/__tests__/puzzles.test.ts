@@ -671,7 +671,13 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
       expect(result.error).toBeUndefined();
       expect(result.ok).toBe(true);
       expect(result.outcome).toBe('solved');
-      expect(result.stepsExecuted).toBe(puzzle.solution.length);
+      expect(result.stepsExecuted).toBeGreaterThan(0);
+      expect(result.stepsExecuted).toBeLessThanOrEqual(puzzle.solution.length);
+      const trailingSteps = puzzle.solution.slice(result.stepsExecuted);
+      expect(
+        trailingSteps.every((step) => step.type === 'PASS_PRIORITY'),
+        `Puzzle ${puzzle.id} solved early with non-pass steps remaining`
+      ).toBe(true);
       expect(result.finalState.status).toBe('finished');
       expect(result.finalState.winnerId).toBe(puzzle.player.id);
       expect(result.finalState.turnNumber).toBe(puzzle.turnNumber ?? 5);

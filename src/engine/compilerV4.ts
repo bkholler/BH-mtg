@@ -1558,7 +1558,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
     }
     if (
       new RegExp(
-        `^whenever\\s+(?:${selfPat}\\s+or\\s+another|a|an|another|one\\s+or\\s+more)\\s+(?:other\\s+)?(?:nontoken\\s+)?(?:permanent|nonland\\s+permanent|legendary\\s+(?:creature|permanent)|historic\\s+permanent|equipment|aura|land|artifact\\s+creature|enchantment\\s+creature|artifact|enchantment)s?\\s+(?:(?:you\\s+control|your\\s+team\\s+controls)\\s+enters?|enters?(?:\\s+the\\s+battlefield)?\\s+under\\s+your\\s+control)$`,
+        `^whenever\\s+(?:${selfPat}\\s+or\\s+another|a|an|another|one\\s+or\\s+more)\\s+(?:other\\s+)?(?:nontoken\\s+)?(?:permanent|nonland\\s+permanent|legendary\\s+(?:creature|permanent)|historic\\s+permanent|equipment|aura|land|plains|island|swamp|mountain|forest|artifact\\s+creature|enchantment\\s+creature|artifact|enchantment)s?\\s+(?:(?:you\\s+control|your\\s+team\\s+controls)\\s+enters?|enters?(?:\\s+the\\s+battlefield)?\\s+under\\s+your\\s+control)$`,
         'i'
       ).test(working)
     ) {
@@ -1885,7 +1885,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
         };
       }
     }
-    if (/^whenever\s+(?:a|another)\s+(?:creature|permanent|token)(?:\s+you\s+control)?\s+leaves\s+the\s+battlefield$/i.test(lower)) {
+    if (/^whenever\s+(?:a|another)\s+(?:creature|permanent|token)(?:\s+you\s+control)?\s+leaves\s+the\s+battlefield(?:\s+during\s+your\s+turn)?$/i.test(lower)) {
       return {
         kind: 'leaves_battlefield',
         baseTrigger: 'leaves_battlefield',
@@ -1910,8 +1910,8 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
         rawHeader: working,
       };
     }
-    if (/^whenever\s+(you|a\s+player|an\s+opponent)\s+casts?\s+(?:your|their)\s+(first|second)\s+(?:(noncreature|creature|instant\s+or\s+sorcery)\s+)?spell\s+each\s+turn$/i.test(lower)) {
-      const m = lower.match(/^whenever\s+(you|a\s+player|an\s+opponent)\s+casts?\s+(?:your|their)\s+(first|second)\s+(?:(noncreature|creature|instant\s+or\s+sorcery)\s+)?spell\s+each\s+turn$/i)!;
+    if (/^whenever\s+(you|a\s+player|an\s+opponent)\s+casts?\s+(?:your|their)\s+(first|second)\s+(?:(noncreature|creature|instant\s+or\s+sorcery)\s+)?spell\s+(?:each\s+turn|during\s+(?:each|an)\s+opponent's\s+turn)$/i.test(lower)) {
+      const m = lower.match(/^whenever\s+(you|a\s+player|an\s+opponent)\s+casts?\s+(?:your|their)\s+(first|second)\s+(?:(noncreature|creature|instant\s+or\s+sorcery)\s+)?spell\s+(?:each\s+turn|during\s+(?:each|an)\s+opponent's\s+turn)$/i)!;
       const actorScope = m[1] === 'an opponent' ? 'opponent' : m[1] === 'a player' ? 'any' : 'you';
       return {
         kind: `v4_${actorScope}_cast_${m[2]}_spell`,

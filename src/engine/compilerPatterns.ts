@@ -4428,6 +4428,34 @@ function analyzeCardExtended(card: CardData): InternalCardAnalysis {
         prefixRecognized = false;
       }
 
+      const serializeModalAction = (a: CompiledEffectAction): string => {
+        if (a.type === 'scripted_handler') return a.scriptId;
+        if (a.type === 'create_token') {
+          const kwSuffix = a.keywords && a.keywords.length > 0 ? `:${a.keywords.join('+')}` : '';
+          return `v4:tokens:${slugify(a.name)}:${a.power}/${a.toughness}:${a.colors.join('') || 'C'}:${a.count}${kwSuffix}`;
+        }
+        if (a.type === 'draw') return `draw:${a.target}:${a.amount}`;
+        if (a.type === 'gain_life') return `gain_life:${a.target}:${a.amount}`;
+        if (a.type === 'lose_life') return `lose_life:${a.target}:${a.amount}`;
+        if (a.type === 'deal_damage') return `deal_damage:${a.target}:${a.amount}`;
+        if (a.type === 'scry') return `v4:scry:${a.amount}`;
+        if (a.type === 'surveil') return `v4:surveil:${a.amount}`;
+        if (a.type === 'mill') return `mill:${a.target}:${a.amount}`;
+        if (a.type === 'discard') return `discard:${a.target}:${a.amount}`;
+        if (a.type === 'add_counters') return `add_counters:${a.target}:${a.counterType}:${a.amount}`;
+        if (a.type === 'pump_until_eot') {
+          const p = a.power >= 0 ? `+${a.power}` : `${a.power}`;
+          const t = a.toughness >= 0 ? `+${a.toughness}` : `${a.toughness}`;
+          const kws = a.keywords && a.keywords.length > 0 ? a.keywords.join('+') : 'none';
+          return `v4:grant_eot:${a.target}:${kws}:${p}/${t}`;
+        }
+        if (a.type === 'destroy') return `destroy:${a.target}`;
+        if (a.type === 'exile') return `exile:${a.target}`;
+        if (a.type === 'bounce') return `bounce:${a.target}`;
+        if (a.type === 'tap_or_untap') return `${a.mode}:${a.target}`;
+        return a.type;
+      };
+
       const modeSummaries: string[] = [];
       for (const mode of spec.modes) {
         totalSentences++;

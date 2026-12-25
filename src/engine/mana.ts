@@ -10,6 +10,7 @@ import {
   hasKeyword,
   isActiveArtifact,
   isActiveCreature,
+  isActiveEnchantment,
   isActiveLand,
   isActiveLegendary,
   isArtifact,
@@ -489,15 +490,40 @@ export function getManaSourceInfo(
   if (instance.tapped) return null;
   if (isPhasedOut(instance)) return null;
 
-  // Evaluate CR 613 Layer 4/6 effects only when global/local layer effects are present
-  const layerChars =
+  // Evaluate CR 613 Layer 4/6 effects whenever layer effects or ability removal are on board
+  const resolvedBoardLayerMap =
     precomputedLayerMap !== undefined
-      ? precomputedLayerMap?.[instance.instanceId] ?? null
-      : hasActiveLayerEffects(state, instance.instanceId)
-        ? evaluateCardCharacteristics(state, instance.instanceId)
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state, instance.instanceId) || boardMayHaveAbilityRemoval(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
+  const layerChars = resolvedBoardLayerMap?.[instance.instanceId] ?? null;
 
   const isLandCard = layerChars ? layerChars.isLand : isActiveLand(instance);
+  const isCreatureCardEarly = layerChars
+    ? layerChars.isCreature ||
+      (instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined)
+    : isActiveCreature(instance, state.turnNumber);
+  const isArtifactCardEarly = layerChars ? layerChars.isArtifact : isActiveArtifact(instance);
+  const isEnchantmentCardEarly = layerChars ? layerChars.isEnchantment : isActiveEnchantment(instance);
+
+  // Enforce Drana and Linvala ("Activated abilities of creatures your opponents control can't be activated" — INCLUDES mana abilities!)
+  // and Grand Abolisher ("During your turn, opponents can't activate abilities of artifacts, creatures, or enchantments" — INCLUDES mana abilities!)
+  if (isCreatureCardEarly || isArtifactCardEarly || isEnchantmentCardEarly) {
+    const activeTurnPlayerId = state.players[state.activePlayerIndex]?.id;
+    for (const bfId of state.zones.battlefield) {
+      const p = state.cards[bfId];
+      if (!p || isPhasedOut(p) || p.faceDown || p.controllerId === playerId) continue;
+      if (resolvedBoardLayerMap?.[bfId]?.abilitiesRemoved) continue;
+      const pName = (resolvedBoardLayerMap?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase();
+      if (pName === 'drana and linvala' && isCreatureCardEarly) {
+        return null;
+      }
+      if (pName === 'grand abolisher' && activeTurnPlayerId === p.controllerId) {
+        return null;
+      }
+    }
+  }
   const effectiveTypeLineLower = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
   const isIslandLand =
     isLandCard &&
@@ -524,7 +550,7 @@ export function getManaSourceInfo(
     if (isLandCard) {
       const auraBonus = precomputedManaBoardCtx
         ? precomputedManaBoardCtx.attachedLandBonusByHost?.get(instance.instanceId) ?? []
-        : getAttachedLandAuraBonusMana(state, instance.instanceId, precomputedLayerMap);
+        : getAttachedLandAuraBonusMana(state, instance.instanceId, resolvedBoardLayerMap);
       if (auraBonus.length > 0) {
         const remainingBonus: ManaColor[] = [];
         let extraSameColor = 0;
@@ -579,14 +605,11 @@ export function getManaSourceInfo(
     };
   };
 
-  const isCreatureCard = layerChars
-    ? layerChars.isCreature ||
-      (instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined)
-    : isActiveCreature(instance, state.turnNumber);
+  const isCreatureCard = isCreatureCardEarly;
   if (isCreatureCard && instance.summoningSick) {
     const effectiveKeywords = layerChars
       ? layerChars.keywords
-      : getEffectiveKeywords(state, instance.instanceId, precomputedLayerMap);
+      : getEffectiveKeywords(state, instance.instanceId, resolvedBoardLayerMap);
     if (!hasKeyword(effectiveKeywords, 'haste')) {
       return null;
     }
@@ -609,21 +632,58 @@ export function getManaSourceInfo(
     return null;
   }
 
-  const baseInfo = getPrintedManaSourceInfo(state, instance, playerId, layerChars, precomputedLayerMap);
-  const afterLayer = withLayerMana(baseInfo);
+  const baseInfo = getPrintedManaSourceInfo(state, instance, playerId, layerChars, resolvedBoardLayerMap);
+  let afterLayer = withLayerMana(baseInfo);
 
-  // Lazily compute board layer map when ability removal (Humility/Lignify/Song of the Dryads/Dress Down) is on board
-  // even when caller omitted `precomputedLayerMap`, so Jaheira/Enduring Vitality/Chromatic Lantern stay Layer-6-accurate!
-  let resolvedBoardLayerMap: Record<string, ComputedCardCharacteristics> | null | undefined =
-    precomputedLayerMap;
-  const getBoardLayerMap = () => {
-    if (resolvedBoardLayerMap === undefined) {
-      resolvedBoardLayerMap = boardMayHaveAbilityRemoval(state)
-        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-        : null;
+  // Drana and Linvala: "Drana and Linvala has all activated abilities of all creatures your opponents control."
+  // Borrow opponent creatures' {T} mana abilities (e.g. Llanowar Elves, Birds of Paradise) cleanly!
+  if (
+    !instance.faceDown &&
+    !layerChars?.abilitiesRemoved &&
+    (layerChars?.activeName ?? instance.card.name).trim().toLowerCase() === 'drana and linvala'
+  ) {
+    const borrowedColors: ManaColor[] = [];
+    let borrowedAmount = 1;
+    let borrowedAnyColor = false;
+    for (const bfId of state.zones.battlefield) {
+      const opp = state.cards[bfId];
+      if (!opp || isPhasedOut(opp) || opp.faceDown || opp.controllerId === playerId) continue;
+      const oppChars = resolvedBoardLayerMap?.[bfId] ?? null;
+      if (oppChars?.abilitiesRemoved) continue;
+      const oppIsCrea = oppChars ? oppChars.isCreature : isActiveCreature(opp, state.turnNumber);
+      if (!oppIsCrea) continue;
+      const oppPrinted = getPrintedManaSourceInfo(state, opp, opp.controllerId, oppChars, resolvedBoardLayerMap);
+      if (!oppPrinted || oppPrinted.requiresGenericInput > 0 || (oppPrinted.requiresColoredInput?.length ?? 0) > 0) continue;
+      for (const c of oppPrinted.colors) {
+        if (!borrowedColors.includes(c)) borrowedColors.push(c);
+      }
+      if (oppPrinted.amount > borrowedAmount) borrowedAmount = oppPrinted.amount;
+      if (oppPrinted.anyColor) borrowedAnyColor = true;
     }
-    return resolvedBoardLayerMap;
-  };
+    if (borrowedColors.length > 0) {
+      if (!afterLayer) {
+        afterLayer = {
+          instanceId: instance.instanceId,
+          colors: borrowedColors,
+          amount: borrowedAmount,
+          anyColor: borrowedAnyColor || borrowedColors.filter((c) => c !== 'C').length >= 5,
+          requiresGenericInput: 0,
+          priority: 35,
+        };
+      } else {
+        const merged = Array.from(new Set([...afterLayer.colors, ...borrowedColors]));
+        afterLayer = {
+          ...afterLayer,
+          colors: merged,
+          amount: Math.max(afterLayer.amount, borrowedAmount),
+          anyColor: afterLayer.anyColor || borrowedAnyColor || merged.filter((c) => c !== 'C').length >= 5,
+        };
+      }
+    }
+  }
+
+  // Reuse the resolved board layer map computed above so Jaheira/Enduring Vitality/Chromatic Lantern stay Layer-6-accurate!
+  const getBoardLayerMap = () => resolvedBoardLayerMap;
 
   // Chromatic Lantern grants lands "{T}: Add one mana of any color" WITHOUT overriding native multi-mana (Ancient Tomb / Gaea's Cradle / Cabal Coffers)!
   if (isLandCard) {
@@ -657,39 +717,6 @@ export function getManaSourceInfo(
         colors: mergedColors,
         baseColors: preserveBase,
         anyColor: true,
-      });
-    }
-  }
-
-  // Jaheira, Friend of the Forest: Tokens you control (creature AND noncreature tokens like Food/Treasure!) have "{T}: Add {G}."
-  if (instance.isToken) {
-    const hasJaheira = precomputedManaBoardCtx
-      ? precomputedManaBoardCtx.hasJaheira
-      : state.zones.battlefield.some((id) => {
-          const c = state.cards[id];
-          if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) return false;
-          if (c.card.name.trim().toLowerCase() !== 'jaheira, friend of the forest') return false;
-          return !getBoardLayerMap()?.[id]?.abilitiesRemoved;
-        });
-    if (hasJaheira) {
-      if (!afterLayer) {
-        return applyHighTideIfIsland({
-          instanceId: instance.instanceId,
-          colors: ['G'],
-          amount: 1,
-          anyColor: false,
-          requiresGenericInput: 0,
-          priority: isCreatureCard ? 35 : 27,
-        });
-      }
-      const mergedColors = Array.from(new Set([...afterLayer.colors, 'G' as ManaColor]));
-      const preserveBase =
-        afterLayer.baseColors ??
-        (afterLayer.amount > 1 || afterLayer.producesMultiBundle ? [...afterLayer.colors] : undefined);
-      return applyHighTideIfIsland({
-        ...afterLayer,
-        colors: mergedColors,
-        baseColors: preserveBase,
       });
     }
   }
@@ -728,7 +755,8 @@ export function getManaSourceInfo(
           isLegCreature &&
           id !== instance.instanceId &&
           (cn === 'esika, god of the tree' || cn.startsWith('esika, god of the tree //')) &&
-          (c.activeFaceIndex ?? 0) === 0
+          (c.activeFaceIndex ?? 0) === 0 &&
+          !getBoardLayerMap()?.[id]?.abilitiesRemoved
         ) {
           grantsAnyColorToCreature = true;
           break;
@@ -759,6 +787,67 @@ export function getManaSourceInfo(
     }
   }
 
+  // Jaheira, Friend of the Forest ("Tokens you control have '{T}: Add {G}.'")
+  // Night of the Sweets' Revenge ("Foods you control have '{T}: Add {G}.'")
+  let grantsGreenToPermanent = false;
+  const instTypeLowerForGrant = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
+  const isFoodArtifact =
+    instTypeLowerForGrant.includes('food') ||
+    (instTypeLowerForGrant.includes('artifact') &&
+      state.zones.battlefield.some((id) => {
+        const c = state.cards[id];
+        return Boolean(
+          c &&
+            !isPhasedOut(c) &&
+            !c.faceDown &&
+            !resolvedBoardLayerMap?.[id]?.abilitiesRemoved &&
+            c.controllerId === playerId &&
+            c.card.name.toLowerCase() === 'ragost, deft gastronaut'
+        );
+      }));
+  if (instance.isToken && precomputedManaBoardCtx?.hasJaheira) {
+    grantsGreenToPermanent = true;
+  } else if (instance.isToken || isFoodArtifact) {
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) continue;
+      if (resolvedBoardLayerMap?.[id]?.abilitiesRemoved) continue;
+      const cn = c.card.name.trim().toLowerCase();
+      if (instance.isToken && cn === 'jaheira, friend of the forest') {
+        grantsGreenToPermanent = true;
+        break;
+      }
+      if (isFoodArtifact && cn === "night of the sweets' revenge") {
+        grantsGreenToPermanent = true;
+        break;
+      }
+    }
+  }
+  if (grantsGreenToPermanent) {
+    if (!afterLayer) {
+      afterLayer = {
+        instanceId: instance.instanceId,
+        colors: ['G'],
+        amount: 1,
+        anyColor: false,
+        requiresGenericInput: 0,
+        priority: isCreatureCard ? 36 : 33,
+      };
+    } else if (!afterLayer.colors.includes('G')) {
+      const mergedColors: ManaColor[] = Array.from(new Set([...afterLayer.colors, 'G']));
+      const preserveBase =
+        afterLayer.baseColors ??
+        (afterLayer.amount > 1 || afterLayer.producesMultiBundle || afterLayer.painDamage
+          ? [...afterLayer.colors]
+          : undefined);
+      afterLayer = {
+        ...afterLayer,
+        colors: mergedColors,
+        baseColors: preserveBase,
+      };
+    }
+  }
+
   // Galazeth Prismari: Artifacts you control have "{T}: Add one mana of any color."
   const isArtifactCard = layerChars ? layerChars.isArtifact : isActiveArtifact(instance);
   if (isArtifactCard) {
@@ -771,7 +860,7 @@ export function getManaSourceInfo(
               !isPhasedOut(c) &&
               !c.faceDown &&
               c.controllerId === playerId &&
-              !precomputedLayerMap?.[id]?.abilitiesRemoved &&
+              !resolvedBoardLayerMap?.[id]?.abilitiesRemoved &&
               c.card.name.toLowerCase() === 'galazeth prismari'
           );
         });
@@ -1175,6 +1264,63 @@ function getPrintedManaSourceInfo(
     };
   }
 
+  if (nameLower === 'marwyn, the nurturer') {
+    const pt = getEffectivePowerToughness(state, instance.instanceId, precomputedLayerMap);
+    const amt = Math.max(0, pt?.power ?? 1);
+    if (amt <= 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['G'],
+      amount: amt,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: 32,
+    };
+  }
+
+  if (nameLower === "urza's saga") {
+    // Chapter I grants "{T}: Add {C}" (and Urza's Saga enters with a lore counter).
+    if ((instance.counters['lore'] ?? 0) >= 1 || instance.zone === 'battlefield') {
+      return {
+        instanceId: instance.instanceId,
+        colors: ['C'],
+        amount: 1,
+        anyColor: false,
+        requiresGenericInput: 0,
+        priority: 12,
+      };
+    }
+  }
+
+  if (nameLower === 'cabal stronghold') {
+    let basicSwamps = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
+      const chars = precomputedLayerMap?.[id] ?? null;
+      const tl = (chars?.typeLine ?? c.card.typeLine).toLowerCase();
+      if (tl.includes('basic') && tl.includes('swamp')) basicSwamps++;
+    }
+    if (basicSwamps >= 4) {
+      return {
+        instanceId: instance.instanceId,
+        colors: ['B'],
+        amount: basicSwamps,
+        anyColor: false,
+        requiresGenericInput: 3,
+        priority: 46,
+      };
+    }
+    return {
+      instanceId: instance.instanceId,
+      colors: ['C'],
+      amount: 1,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: 12,
+    };
+  }
+
   if (nameLower === 'ilysian caryatid') {
     let hasPower4 = false;
     for (const id of state.zones.battlefield) {
@@ -1307,7 +1453,6 @@ function getPrintedManaSourceInfo(
       priority: 19,
     };
   }
-
   if (nameLower === 'cabal coffers') {
     const coffersLayerMap =
       precomputedLayerMap !== undefined
@@ -1323,14 +1468,14 @@ function getPrintedManaSourceInfo(
       const tl = (chars?.typeLine ?? c.card.typeLine).toLowerCase();
       if (tl.includes('swamp')) swamps++;
     }
-    if (swamps < 3) return null;
+    if (swamps < 1) return null;
     return {
       instanceId: instance.instanceId,
       colors: ['B'],
       amount: swamps,
       anyColor: false,
       requiresGenericInput: 2,
-      priority: 46,
+      priority: swamps >= 3 ? 46 : 60,
     };
   }
 

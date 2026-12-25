@@ -31,6 +31,8 @@ import {
 import {
   canCreatureBlockAttacker,
   createCombatBlockContext,
+  getAttackTaxPerCreature,
+  getCombatAttackerLimits,
   getEligibleBlockers,
   getMustAttackEachCombatIds,
   hasAttackTaxAgainstPlayer,
@@ -1769,6 +1771,49 @@ function computeBotBlockers(
   const blocks: Array<{ blockerId: string; blockingAttackerId: string }> = [];
   const usedBlockers = new Set<string>();
 
+  // Respect Silent Arbiter / opposing attacking Mirri, Weatherlight Duelist (max 1 blocker total!)
+  const maxOneBlocker =
+    state.zones.battlefield.some((id) => {
+      const p = state.cards[id];
+      return Boolean(
+        p &&
+          !isPhasedOut(p) &&
+          !p.faceDown &&
+          !ctx.stats.get(id)?.abilitiesRemoved &&
+          p.card.name.trim().toLowerCase() === 'silent arbiter'
+      );
+    }) ||
+    state.combat.attackers.some((a) => {
+      const c = state.cards[a.attackerId];
+      return Boolean(c && c.card.name.trim().toLowerCase() === 'mirri, weatherlight duelist' && c.controllerId !== bot.id);
+    });
+
+  if (maxOneBlocker) {
+    // Only single non-Menace blocks are legal! Pick the single best block.
+    const sorted = [...atkMeta]
+      .filter((a) => !a.menace)
+      .sort(
+        (a, b) =>
+          (b.isCmdLethal ? 1 : 0) - (a.isCmdLethal ? 1 : 0) ||
+          (b.isPoisonLethal ? 1 : 0) - (a.isPoisonLethal ? 1 : 0) ||
+          b.threat - a.threat ||
+          b.unblockedDmg - a.unblockedDmg
+      );
+    for (const a of sorted) {
+      const cands = legalBlockersByAttacker.get(a.attackerId) ?? [];
+      if (cands.length === 0) continue;
+      const fav =
+        cands.find((bid) => {
+          const sim = simulateCombatBlock(ctx, a.attackerId, [bid]);
+          return !sim.dyingBlockerIds.includes(bid) || sim.attackerDies;
+        }) ?? ((isLethalIncoming && a.attackingPlayer) || a.isCmdLethal ? cands[0] : undefined);
+      if (fav) {
+        return [{ blockerId: fav, blockingAttackerId: a.attackerId }];
+      }
+    }
+    return [];
+  }
+
   // TIER 1: CASUAL — Only blocks to survive or prevent direct lethal; skips complex favorable trades/double-blocks
   if (difficulty === 'casual') {
     if (!isLethalIncoming) {
@@ -2268,15 +2313,84 @@ function computeBotAttackers(
   const declarations: Array<{ attackerId: string; defendingPlayerId: string }> = [];
   const committedAttackers = new Set<string>();
 
+  // Respect Silent Arbiter (global max 1), Crawlspace (max 2 per defender), tapped Mirri (max 1 per defender),
+  // and attack taxes (Ghostly Prison, Propaganda, Windborn Muse, Sphere of Safety)!
+  const globalLimits = getCombatAttackerLimits(state, undefined, boardLayerMap);
+  const perDefenderCount = new Map<string, number>();
+  const perDefenderMax = new Map<string, number | null>();
+  const perDefenderTax = new Map<string, number>();
+  for (const o of opponents) {
+    perDefenderMax.set(o.id, getCombatAttackerLimits(state, o.id, boardLayerMap).perDefenderMax);
+    perDefenderTax.set(o.id, getAttackTaxPerCreature(state, o.id, false, boardLayerMap));
+  }
+  let totalAttackTaxCommitted = 0;
+  const cachedBotManaSources = collectPlayerManaSources(state, bot.id, boardLayerMap).sortedSources;
+
+  const canAddAttackerAt = (oppId: string, candidateAtkId?: string): boolean => {
+    if (globalLimits.globalMax !== null && declarations.length >= globalLimits.globalMax) return false;
+    const defMax = perDefenderMax.get(oppId) ?? null;
+    if (defMax !== null && (perDefenderCount.get(oppId) ?? 0) >= defMax) return false;
+    const addTax = perDefenderTax.get(oppId) ?? 0;
+    if (addTax > 0) {
+      const nextTax = totalAttackTaxCommitted + addTax;
+      // Exclude committed non-vigilance attackers (and candidate attacker) since CR 508.1f taps them BEFORE attack tax payment!
+      const excludedIds = new Set<string>();
+      for (const d of declarations) {
+        if (!ctx.stats.get(d.attackerId)?.vigilance) excludedIds.add(d.attackerId);
+      }
+      if (candidateAtkId && !ctx.stats.get(candidateAtkId)?.vigilance) {
+        excludedIds.add(candidateAtkId);
+      }
+      const availSources =
+        excludedIds.size > 0
+          ? cachedBotManaSources.filter((s) => !excludedIds.has(s.instanceId))
+          : cachedBotManaSources;
+      if (
+        computeAutoTapPlan(
+          state,
+          bot.id,
+          parseManaCost(`{${nextTax}}`),
+          0,
+          0,
+          boardLayerMap,
+          undefined,
+          availSources
+        ) === null
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const pushAttackDecl = (atkId: string, oppId: string): boolean => {
+    const goad = getGoadConstraints(state, atkId);
+    if (
+      goad.isGoaded &&
+      goad.requiredDefendingPlayerIds.length > 0 &&
+      !goad.requiredDefendingPlayerIds.includes(oppId)
+    ) {
+      return false;
+    }
+    if (!canAddAttackerAt(oppId, atkId)) return false;
+    declarations.push({ attackerId: atkId, defendingPlayerId: oppId });
+    committedAttackers.add(atkId);
+    perDefenderCount.set(oppId, (perDefenderCount.get(oppId) ?? 0) + 1);
+    totalAttackTaxCommitted += perDefenderTax.get(oppId) ?? 0;
+    return true;
+  };
+
   // Step 1 (ALL tiers): Satisfy mandatory Goad & CR 508.1d attacks_each_combat constraints FIRST so legality is 100% invariant
   for (const atkId of eligible) {
     const goad = getGoadConstraints(state, atkId);
     if (goad.mustAttack && goad.requiredDefendingPlayerIds.length > 0) {
       const legalTarget =
-        rankedOpponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id)) ??
-        opponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id));
+        rankedOpponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id) && canAddAttackerAt(o.id)) ??
+        opponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id) && canAddAttackerAt(o.id));
       if (legalTarget) {
-        declarations.push({ attackerId: atkId, defendingPlayerId: legalTarget.id });
+        pushAttackDecl(atkId, legalTarget.id);
+      } else {
+        // All non-goader targets are blocked by tax/cap; never let later heuristics attack a forbidden goader
         committedAttackers.add(atkId);
       }
     }
@@ -2285,12 +2399,11 @@ function computeBotAttackers(
   for (const mustId of mustAttackEachCombatIds) {
     if (committedAttackers.has(mustId)) continue;
     const legalTarget =
-      rankedOpponents.find((o) => !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap)) ??
-      rankedOpponents[0] ??
-      opponents[0];
+      rankedOpponents.find((o) => !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) && canAddAttackerAt(o.id, mustId)) ??
+      opponents.find((o) => !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) && canAddAttackerAt(o.id, mustId)) ??
+      rankedOpponents.find((o) => canAddAttackerAt(o.id, mustId));
     if (legalTarget) {
-      declarations.push({ attackerId: mustId, defendingPlayerId: legalTarget.id });
-      committedAttackers.add(mustId);
+      pushAttackDecl(mustId, legalTarget.id);
     }
   }
 
@@ -2298,13 +2411,13 @@ function computeBotAttackers(
   if (difficulty === 'competitive') {
     const remainingEligible = eligible.filter((id) => !committedAttackers.has(id));
     for (const opp of rankedOpponents) {
+      if (!canAddAttackerAt(opp.id)) continue;
       const stillFree = remainingEligible.filter((id) => !committedAttackers.has(id));
       if (stillFree.length === 0) break;
       const lethal = checkGuaranteedLethalOnOpponent(state, stillFree, opp, ctx);
       if (lethal.isLethal && lethal.attackerIds.length > 0) {
         for (const atkId of lethal.attackerIds) {
-          declarations.push({ attackerId: atkId, defendingPlayerId: opp.id });
-          committedAttackers.add(atkId);
+          pushAttackDecl(atkId, opp.id);
         }
       }
     }
@@ -2316,6 +2429,7 @@ function computeBotAttackers(
 
       let chosenOppId: string | null = null;
       for (const opp of rankedOpponents) {
+        if (!canAddAttackerAt(opp.id)) continue;
         const legalBlockers = getOppLegalBlockers(opp.id, atkId);
         const menaceUnblockable = st.menace && legalBlockers.length < 2;
         if (legalBlockers.length === 0 || menaceUnblockable || st.indestructible) {
@@ -2355,8 +2469,7 @@ function computeBotAttackers(
       }
 
       if (chosenOppId) {
-        declarations.push({ attackerId: atkId, defendingPlayerId: chosenOppId });
-        committedAttackers.add(atkId);
+        pushAttackDecl(atkId, chosenOppId);
       }
     }
 
@@ -2364,7 +2477,7 @@ function computeBotAttackers(
   }
 
   // TIER 1 (CASUAL) & TIER 2 (STANDARD)
-  const targetOpp = rankedOpponents[0];
+  const targetOpp = rankedOpponents.find((o) => canAddAttackerAt(o.id)) ?? rankedOpponents[0];
   const oppAllUntapped = ctx.untappedBlockersByPlayer.get(targetOpp.id) ?? [];
   const oppMaxBlockerPower = oppAllUntapped.reduce(
     (max, id) => Math.max(max, ctx.stats.get(id)?.power ?? 0),
@@ -2373,6 +2486,7 @@ function computeBotAttackers(
 
   for (const atkId of eligible) {
     if (committedAttackers.has(atkId)) continue;
+    if (!canAddAttackerAt(targetOpp.id)) break;
     const st = ctx.stats.get(atkId);
     if (!st || st.power <= 0) continue;
 
@@ -2395,7 +2509,7 @@ function computeBotAttackers(
         oppMaxBlockerPower === 0 ||
         (st.toughness > legalMaxPower && !hasDeathtouchBlocker);
       if (isEvasiveOrSafe) {
-        declarations.push({ attackerId: atkId, defendingPlayerId: targetOpp.id });
+        pushAttackDecl(atkId, targetOpp.id);
       }
     } else {
       const safe =
@@ -2407,7 +2521,7 @@ function computeBotAttackers(
         st.toughness > legalMaxPower ||
         st.power >= 3;
       if (safe) {
-        declarations.push({ attackerId: atkId, defendingPlayerId: targetOpp.id });
+        pushAttackDecl(atkId, targetOpp.id);
       }
     }
   }
@@ -3604,6 +3718,20 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       }
 
       case 'modal': {
+        // Hylda of the Icy Crown triggered modal choice: pick best positive mode (never decline if mana affordable)
+        if (choice.id.startsWith('choice_hylda_')) {
+          const ownCreas = state.zones.battlefield.filter((id) => {
+            const c = state.cards[id];
+            return Boolean(c && !isPhasedOut(c) && c.controllerId === botPlayerId && isPublicBattlefieldCreature(c, state.turnNumber, boardLayerMap));
+          }).length;
+          const pickId = ownCreas >= 3 ? 'mode_1' : 'mode_0';
+          return {
+            type: 'RESOLVE_CHOICE',
+            playerId: botPlayerId,
+            choiceId: choice.id,
+            selectedIds: [pickId],
+          };
+        }
         // Pick valid modes using hoisted `boardLayerMap` and rank modes to avoid self-harm (e.g. Abrade shooting own creature!)
         const stackItem = state.stack.find((s) => s.id === choice.stackItemId);
         let candidateOpts = choice.options;
