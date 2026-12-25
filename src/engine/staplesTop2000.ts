@@ -2023,7 +2023,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Blade of Selves',
     () => [
       staticEff('t2k_blade_of_selves_static', [{ type: 'static_anthem', powerMod: 0, toughnessMod: 0, keywords: ['Myriad'], scope: 'equipped_or_enchanted' }], 'Equipped creature has myriad.'),
-      trigEff('t2k_blade_of_selves_atk', 'attacks', [sh('v4:token_copy:own_creature:tapped')], 'Myriad — Create attacking token copies for other opponents.'),
+      trigEff('t2k_blade_of_selves_atk', 'attacks', [sh('v4:myriad')], 'Myriad — Whenever equipped creature attacks, for each opponent other than defending player, create a tapped and attacking token copy and exile it at end of combat.'),
       actEff('t2k_blade_of_selves_equip', { mana: '{4}' }, [{ type: 'equip', cost: '{4}', keywords: ['Myriad'] }], 'Equip {4}'),
     ],
   ],
@@ -2099,7 +2099,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Nettlecyst',
     () => [
-      trigEff('t2k_nettlecyst_lw', 'etb', [sh('v4:living_weapon')], 'Living weapon.'),
+      trigEff('t2k_nettlecyst_lw', 'etb', [sh('v4:living_weapon')], 'Living weapon — When Nettlecyst enters, create a 0/0 black Phyrexian Germ creature token, then attach Nettlecyst to it.'),
       staticEff('t2k_nettlecyst_scale', [sh('v4:static:scale_pt:equipped:own_artifacts_and_enchantments:+1/+1')], 'Equipped creature gets +1/+1 for each artifact and/or enchantment you control.'),
       actEff('t2k_nettlecyst_equip', { mana: '{2}' }, [{ type: 'equip', cost: '{2}' }], 'Equip {2}'),
     ],
@@ -2114,6 +2114,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Door of Destinies',
     () => [
+      trigEff('t2k_door_destinies_etb', 'etb', [sh('v4:choose_majority_tribe')], 'As Door of Destinies enters, choose a creature type.'),
       trigEff('t2k_door_destinies_cast', 'cast_spell', [sh('v4:counters:self:charge:1')], 'Whenever you cast a spell of the chosen creature type, put a charge counter on Door of Destinies.'),
       staticEff('t2k_door_destinies_anthem', [sh('v4:static:scale_pt:own_creatures:self_counters:+1/+1')], 'Creatures you control of chosen type get +1/+1 for each charge counter on Door of Destinies.'),
     ],
@@ -2185,7 +2186,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     "Conqueror's Flail",
     () => [
-      staticEff('t2k_conquerors_flail_scale', [sh('v4:static:scale_pt:equipped:domain:+1/+1')], 'Equipped creature gets +1/+1 per color among your permanents; opponents cant cast spells on your turn.'),
+      staticEff('t2k_conquerors_flail_scale', [sh('v4:static:scale_pt:equipped:colors_among_permanents_you_control:+1/+1')], 'Equipped creature gets +1/+1 per color among your permanents; opponents cant cast spells on your turn.'),
       actEff('t2k_conquerors_flail_equip', { mana: '{2}' }, [{ type: 'equip', cost: '{2}' }], 'Equip {2}'),
     ],
   ],
@@ -2427,7 +2428,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Kaldra Compleat',
     () => [
-      trigEff('t2k_kaldra_compleat_lw', 'etb', [sh('v4:living_weapon')], 'Living weapon.'),
+      trigEff('t2k_kaldra_compleat_lw', 'etb', [sh('v4:living_weapon')], 'Living weapon — When Kaldra Compleat enters, create a 0/0 black Phyrexian Germ creature token, then attach Kaldra Compleat to it.'),
       staticEff('t2k_kaldra_compleat_static', [{ type: 'static_anthem', powerMod: 5, toughnessMod: 5, keywords: ['First strike', 'Trample', 'Indestructible', 'Haste'], scope: 'equipped_or_enchanted' }], 'Indestructible. Equipped creature gets +5/+5, first strike, trample, indestructible, haste, exiles damaged creatures.'),
       actEff('t2k_kaldra_compleat_equip', { mana: '{7}' }, [{ type: 'equip', cost: '{7}', powerMod: 5, toughnessMod: 5, keywords: ['First strike', 'Trample', 'Indestructible', 'Haste'] }], 'Equip {7}'),
     ],
@@ -2498,7 +2499,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     "Bitterthorn, Nissa's Animus",
     () => [
-      trigEff('t2k_bitterthorn_lw', 'etb', [sh('v4:living_weapon')], 'Living weapon.'),
+      trigEff('t2k_bitterthorn_lw', 'etb', [sh('v4:living_weapon')], 'Living weapon — When Bitterthorn enters, create a 0/0 black Phyrexian Germ creature token, then attach Bitterthorn to it.'),
       staticEff('t2k_bitterthorn_static', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 1, scope: 'equipped_or_enchanted' }], 'Equipped creature gets +1/+1.'),
       trigEff('t2k_bitterthorn_atk', 'attacks', [{ type: 'ramp_basic_land', count: 1, tapped: true, toZone: 'battlefield' }], 'Whenever equipped creature attacks, search for a basic land tapped.'),
       actEff('t2k_bitterthorn_equip', { mana: '{3}' }, [{ type: 'equip', cost: '{3}', powerMod: 1, toughnessMod: 1 }], 'Equip {3}'),
@@ -3532,7 +3533,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Gyre Sage',
     () => [
-      trigEff('t2k_gyre_sage_evolve', 'etb', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }], 'Evolve.'),
+      trigEff('t2k_gyre_sage_evolve', 'etb', [sh('v4:evolve_resolve')], 'Evolve — Whenever another creature you control enters, if it has greater power or toughness than Gyre Sage, put a +1/+1 counter on Gyre Sage.'),
       manaEff('t2k_gyre_sage_mana', [sh('v4:mana_scaled:G:self_counters')], '{T}: Add {G} for each +1/+1 counter on Gyre Sage.'),
     ],
   ],
@@ -3900,7 +3901,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Pollywog Prodigy',
     () => [
-      trigEff('t2k_pollywog_prodigy_evolve', 'etb', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }], 'Evolve.'),
+      trigEff('t2k_pollywog_prodigy_evolve', 'etb', [sh('v4:evolve_resolve')], 'Evolve — Whenever another creature you control enters, if it has greater power or toughness than Pollywog Prodigy, put a +1/+1 counter on Pollywog Prodigy.'),
       trigEff('t2k_pollywog_prodigy_cast', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent casts a noncreature spell with MV < power, draw a card.'),
     ],
   ],
@@ -4083,8 +4084,8 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'It That Betrays',
     () => [
-      trigEff('t2k_it_that_betrays_atk', 'attacks', [sh('v4:sac:target_opponent:permanent:2')], 'Annihilator 2.'),
-      trigEff('t2k_it_that_betrays_steal', 'dies', [sh('v4:reanimate:permanent:any:untapped:battlefield')], 'Whenever an opponent sacrifices a nontoken permanent, put it onto the battlefield under your control.'),
+      trigEff('t2k_it_that_betrays_atk', 'attacks', [sh('v4:sac:target_opponent:permanent:2')], 'Annihilator 2 — Whenever It That Betrays attacks, defending player sacrifices two permanents.'),
+      trigEff('t2k_it_that_betrays_steal', 'sacrifice', [sh('v4:it_that_betrays_steal')], 'Whenever an opponent sacrifices a nontoken permanent, put that card onto the battlefield under your control.'),
     ],
   ],
   [
@@ -4275,7 +4276,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Fathom Mage',
     () => [
-      trigEff('t2k_fathom_mage_evolve', 'etb', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }, { type: 'draw', amount: 1, target: 'self' }], 'Evolve. Whenever a +1/+1 counter is put on Fathom Mage, you may draw a card.'),
+      trigEff('t2k_fathom_mage_evolve', 'etb', [sh('v4:evolve_resolve:draw')], 'Evolve — Whenever another creature you control enters, if it has greater power or toughness than Fathom Mage, put a +1/+1 counter on Fathom Mage and draw a card.'),
     ],
   ],
   [

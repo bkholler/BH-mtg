@@ -1935,30 +1935,75 @@ type SelfEntersTappedRule =
   | { kind: 'slowland' }
   | { kind: 'tangoland' }
   | { kind: 'revealland'; subA: string; subB: string }
+  | { kind: 'single_reveal'; wanted: string }
   | { kind: 'single_type'; wanted: string }
+  | { kind: 'opp_lands_gte'; minLands: number }
+  | { kind: 'other_subtype_gte'; subtype: string; minCount: number }
+  | { kind: 'your_turn' }
   | { kind: 'unconditional' };
 
 interface CachedSelfEntersTapped {
   name: string;
   oracleText: string | undefined;
-  rule: SelfEntersTappedRule | null;
+  cardFaces: CardData['cardFaces'];
+  byFace: Map<number, SelfEntersTappedRule | null>;
 }
 
 const selfEntersTappedCache = new WeakMap<CardData, CachedSelfEntersTapped>();
 
-function getSelfEntersTappedRule(card: CardData): SelfEntersTappedRule | null {
-  const hit = selfEntersTappedCache.get(card);
-  if (hit && hit.name === card.name && hit.oracleText === card.oracleText) {
-    return hit.rule;
+const ETB_WORD_NUM: Record<string, number> = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+};
+
+function getSelfEntersTappedRule(card: CardData, activeFaceIndex?: number): SelfEntersTappedRule | null {
+  const effectiveFaceIdx =
+    activeFaceIndex !== undefined
+      ? activeFaceIndex
+      : card.cardFaces && card.cardFaces.length > 0 && card.layout !== 'split'
+        ? 0
+        : -1;
+  const faceKey = effectiveFaceIdx;
+  let cacheEntry = selfEntersTappedCache.get(card);
+  if (
+    cacheEntry &&
+    cacheEntry.name === card.name &&
+    cacheEntry.oracleText === card.oracleText &&
+    cacheEntry.cardFaces === card.cardFaces
+  ) {
+    if (cacheEntry.byFace.has(faceKey)) {
+      return cacheEntry.byFace.get(faceKey) ?? null;
+    }
+  } else {
+    cacheEntry = {
+      name: card.name,
+      oracleText: card.oracleText,
+      cardFaces: card.cardFaces,
+      byFace: new Map(),
+    };
+    selfEntersTappedCache.set(card, cacheEntry);
   }
 
-  const rawOracle = card.oracleText ?? '';
+  const activeFace =
+    effectiveFaceIdx >= 0 && card.cardFaces?.[effectiveFaceIdx]
+      ? card.cardFaces[effectiveFaceIdx]
+      : undefined;
+  const rawOracle = activeFace?.oracleText ?? card.oracleText ?? '';
+  const activeName = activeFace?.name ?? (card.name.split(/\s*\/\/\s*/)[0] ?? card.name).trim();
   let rule: SelfEntersTappedRule | null = null;
 
   if (rawOracle.length > 0 && rawOracle.toLowerCase().includes('tapped')) {
     const oracle = rawOracle.replace(/\([^)]*\)/g, '');
     if (oracle.trim().length > 0 && oracle.toLowerCase().includes('tapped')) {
-      const frontName = (card.name.split(/\s*\/\/\s*/)[0] ?? card.name).trim();
+      const frontName = activeName;
       const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const nameAlts = [escapeRegex(frontName)];
       const shortBeforeComma = frontName.split(',')[0]?.trim();
@@ -1972,7 +2017,7 @@ function getSelfEntersTappedRule(card: CardData): SelfEntersTappedRule | null {
         'i'
       );
       const checklandRegex = new RegExp(
-        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+([a-z]+)\\s+or\\s+an?\\s+([a-z]+)`,
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+([a-z]+)\\s+or\\s+(?:an?\\s+)?([a-z]+)`,
         'i'
       );
       const crowdlandRegex = new RegExp(
@@ -1995,12 +2040,28 @@ function getSelfEntersTappedRule(card: CardData): SelfEntersTappedRule | null {
         `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+more\\s+basic\\s+lands`,
         'i'
       );
+      const oppLandsRegex = new RegExp(
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+your\\s+opponents\\s+control\\s+(one|two|three|four|five|six|seven|eight|nine|ten|\\d+)\\s+or\\s+more\\s+lands`,
+        'i'
+      );
+      const otherSubtypeGteRegex = new RegExp(
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+(one|two|three|four|five|\\d+)\\s+or\\s+more\\s+other\\s+(plains|islands|swamps|mountains|forests)`,
+        'i'
+      );
+      const yourTurnRegex = new RegExp(
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+it's\\s+your\\s+turn`,
+        'i'
+      );
       const reveallandRegex = new RegExp(
-        `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+reveal\\s+an?\\s+([a-z]+)\\s+or\\s+([a-z]+)\\s+card\\s+from\\s+your\\s+hand\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfSubject})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
+        `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+reveal\\s+an?\\s+([a-z]+)\\s+or\\s+(?:an?\\s+)?([a-z]+)\\s+card\\s+from\\s+your\\s+hand\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfSubject})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
+        'i'
+      );
+      const singleRevealRegex = new RegExp(
+        `^as\\s+${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?,\\s*you\\s+may\\s+reveal\\s+an?\\s+([a-z]+)\\s+card\\s+from\\s+your\\s+hand\\.\\s*if\\s+you\\s+don't,\\s*(?:it|${selfSubject})\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
         'i'
       );
       const singleTypeCheckRegex = new RegExp(
-        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+(basic\\s+land|plains|island|swamp|mountain|forest|gate|desert|artifact|enchantment|creature|legendary\\s+creature)`,
+        `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+an?\\s+(basic\\s+land|legendary\\s+(?:(?:white|blue|black|red|green)\\s+)?creature|plains|island|swamp|mountain|forest|gate|desert|artifact|enchantment|planeswalker|equipment|mount|vehicle|creature)`,
         'i'
       );
       const unconditionalTapRegex = new RegExp(
@@ -2044,9 +2105,34 @@ function getSelfEntersTappedRule(card: CardData): SelfEntersTappedRule | null {
           rule = { kind: 'tangoland' };
           break;
         }
+        const oppLandsMatch = line.match(oppLandsRegex);
+        if (oppLandsMatch) {
+          const rawN = oppLandsMatch[1].toLowerCase();
+          const minLands = ETB_WORD_NUM[rawN] ?? (parseInt(rawN, 10) || 8);
+          rule = { kind: 'opp_lands_gte', minLands };
+          break;
+        }
+        const otherSubMatch = line.match(otherSubtypeGteRegex);
+        if (otherSubMatch) {
+          const rawN = otherSubMatch[1].toLowerCase();
+          const minCount = ETB_WORD_NUM[rawN] ?? (parseInt(rawN, 10) || 3);
+          const rawSub = otherSubMatch[2].toLowerCase();
+          const subtype = rawSub === 'plains' ? 'plains' : rawSub.replace(/s$/, '');
+          rule = { kind: 'other_subtype_gte', subtype, minCount };
+          break;
+        }
+        if (yourTurnRegex.test(line)) {
+          rule = { kind: 'your_turn' };
+          break;
+        }
         const revealMatch = line.match(reveallandRegex);
         if (revealMatch) {
           rule = { kind: 'revealland', subA: revealMatch[1].toLowerCase(), subB: revealMatch[2].toLowerCase() };
+          break;
+        }
+        const singleRevealMatch = line.match(singleRevealRegex);
+        if (singleRevealMatch) {
+          rule = { kind: 'single_reveal', wanted: singleRevealMatch[1].toLowerCase() };
           break;
         }
         const singleCheckMatch = line.match(singleTypeCheckRegex);
@@ -2066,7 +2152,7 @@ function getSelfEntersTappedRule(card: CardData): SelfEntersTappedRule | null {
     }
   }
 
-  selfEntersTappedCache.set(card, { name: card.name, oracleText: card.oracleText, rule });
+  cacheEntry.byFace.set(faceKey, rule);
   return rule;
 }
 
@@ -2083,7 +2169,7 @@ export function evaluateEnteredTapped(
     return { entersTapped: false, appliedSources: [], hasAmuletOfVigor: false, amuletOfVigorCount: 0 };
   }
 
-  const selfRule = getSelfEntersTappedRule(inst.card);
+  const selfRule = getSelfEntersTappedRule(inst.card, inst.activeFaceIndex);
   const hasBfModifier = battlefieldHasAnyNamed(state, ENTERED_TAPPED_BF_NAMES);
   const hasConeOfColdTapped = Object.values(state.cards).some((c) =>
     Boolean(c.notes && c.notes.includes('__cone_of_cold_tapped_until:'))
@@ -2101,6 +2187,8 @@ export function evaluateEnteredTapped(
       selfRule.kind === 'dnd_fastland' ||
       selfRule.kind === 'slowland' ||
       selfRule.kind === 'tangoland' ||
+      selfRule.kind === 'opp_lands_gte' ||
+      selfRule.kind === 'other_subtype_gte' ||
       selfRule.kind === 'single_type') &&
     hasActiveLayerEffects(state);
 
@@ -2343,16 +2431,94 @@ export function evaluateEnteredTapped(
           if (hid === instanceId) return false;
           const hc = state.cards[hid];
           if (!hc) return false;
-          const tl = hc.card.typeLine.toLowerCase();
-          return tl.includes(subA) || tl.includes(subB);
+          const p = parseCardTypeLine(hc.card);
+          const allTokens = [...p.cardTypes, ...p.subtypes, ...p.supertypes].map((t) => t.toLowerCase());
+          return allTokens.includes(subA) || allTokens.includes(subB);
         });
         if (!hasRevealable) {
           appliedSources.push(inst.card.name);
         }
         break;
       }
+      case 'single_reveal': {
+        const { wanted } = selfRule;
+        const NON_CREATURE_REVEAL_TYPES = new Set([
+          'plains', 'island', 'swamp', 'mountain', 'forest', 'gate', 'desert', 'cave', 'locus', 'town', 'sphere', 'lair', 'urza',
+          'artifact', 'creature', 'enchantment', 'instant', 'sorcery', 'land', 'planeswalker', 'battle', 'kindred', 'tribal',
+          'aura', 'equipment', 'vehicle', 'food', 'clue', 'treasure', 'blood', 'saga', 'class', 'basic', 'legendary', 'snow',
+        ]);
+        const wantedIsCreatureSubtype = !NON_CREATURE_REVEAL_TYPES.has(wanted);
+        const hand = state.zones.hands[inst.controllerId] ?? [];
+        const hasRevealable = hand.some((hid) => {
+          if (hid === instanceId) return false;
+          const hc = state.cards[hid];
+          if (!hc) return false;
+          const p = parseCardTypeLine(hc.card);
+          const allTokens = [...p.cardTypes, ...p.subtypes, ...p.supertypes].map((t) => t.toLowerCase());
+          if (allTokens.includes(wanted)) return true;
+          if (
+            wantedIsCreatureSubtype &&
+            p.cardTypes.includes('Creature') &&
+            ((hc.card.keywords ?? []).some((k) => k.toLowerCase() === 'changeling') ||
+              /\bchangeling\b/i.test(hc.card.oracleText ?? ''))
+          ) {
+            return true;
+          }
+          return false;
+        });
+        if (!hasRevealable) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+      case 'opp_lands_gte': {
+        let oppLands = 0;
+        for (const bfId of state.zones.battlefield) {
+          const other = state.cards[bfId];
+          if (!other || isPhasedOut(other) || other.controllerId === inst.controllerId) continue;
+          const otherIsLand = computed
+            ? Boolean(computed[bfId]?.isLand)
+            : parseCardTypeLine(other.card).cardTypes.includes('Land');
+          if (otherIsLand) oppLands += 1;
+        }
+        if (oppLands < selfRule.minLands) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+      case 'other_subtype_gte': {
+        let matchCount = 0;
+        for (const bfId of state.zones.battlefield) {
+          if (bfId === instanceId) continue;
+          const other = state.cards[bfId];
+          if (!other || isPhasedOut(other) || other.controllerId !== inst.controllerId) continue;
+          const subs = computed ? computed[bfId]?.subtypes ?? [] : parseCardTypeLine(other.card).subtypes;
+          if (subs.some((s) => s.toLowerCase() === selfRule.subtype)) {
+            matchCount += 1;
+          }
+        }
+        if (matchCount < selfRule.minCount) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+      case 'your_turn': {
+        const activePlayerId = state.players[state.activePlayerIndex]?.id;
+        if (activePlayerId !== inst.controllerId) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
       case 'single_type': {
         const { wanted } = selfRule;
+        const colorWordMap: Record<string, ManaColor> = {
+          white: 'W',
+          blue: 'U',
+          black: 'B',
+          red: 'R',
+          green: 'G',
+        };
+        const legColMatch = wanted.match(/^legendary\s+(?:(white|blue|black|red|green)\s+)?creature$/);
         const controlsWanted = state.zones.battlefield.some((bfId) => {
           if (bfId === instanceId) return false;
           const other = state.cards[bfId];
@@ -2362,15 +2528,30 @@ export function evaluateEnteredTapped(
             const p = parseCardTypeLine(other.card);
             return p.cardTypes.includes('Land') && p.supertypes.includes('Basic');
           }
-          if (wanted === 'legendary creature') {
+          if (legColMatch) {
             const isCreaOther = computed
               ? Boolean(computed[bfId]?.isCreature)
               : parseCardTypeLine(other.card).cardTypes.includes('Creature');
-            return isCreaOther && other.card.typeLine.toLowerCase().includes('legendary');
+            if (!isCreaOther || !other.card.typeLine.toLowerCase().includes('legendary')) return false;
+            const reqColor = legColMatch[1] ? colorWordMap[legColMatch[1]] : null;
+            if (!reqColor) return true;
+            const cols = computed ? computed[bfId]?.colors ?? other.card.colors : other.card.colors;
+            return cols.includes(reqColor);
           }
-          if (other.card.typeLine.toLowerCase().includes(wanted)) return true;
-          const subs = computed ? computed[bfId]?.subtypes ?? [] : parseCardTypeLine(other.card).subtypes;
-          return subs.some((s) => s.toLowerCase() === wanted);
+          const comp = computed?.[bfId];
+          if (comp) {
+            if (wanted === 'artifact') return comp.isArtifact;
+            if (wanted === 'enchantment') return comp.isEnchantment;
+            if (wanted === 'creature') return comp.isCreature;
+            if (wanted === 'planeswalker') return comp.isPlaneswalker;
+            if (wanted === 'land') return comp.isLand;
+            return comp.subtypes.some((s) => s.toLowerCase() === wanted);
+          }
+          const parsedOther = parseCardTypeLine(other.card);
+          return (
+            parsedOther.cardTypes.some((t) => t.toLowerCase() === wanted) ||
+            parsedOther.subtypes.some((s) => s.toLowerCase() === wanted)
+          );
         });
         if (!controlsWanted) {
           appliedSources.push(inst.card.name);

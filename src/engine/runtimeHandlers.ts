@@ -331,11 +331,13 @@ const WUBRG: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G'];
 export const IMPLEMENTED_STATIC_ENGINE_IDS: ReadonlySet<string> = new Set<string>([
   'static_engine:artifact_power_bonus',
   'static_engine:blackblade_lands',
+  'static_engine:conditional_etb_land',
   'static_engine:creature_count_power',
   'static_engine:equipped_unblockable',
   'static_engine:faeburrow_pt',
   'static_engine:hand_size_pt',
   'static_engine:life_30_buff',
+  'static_engine:modular',
   'static_engine:teysa_tokens',
   'static_engine:urborg_swamps',
   'static_engine:yavimaya_forests',
@@ -457,6 +459,7 @@ function spawnTokens(
     colors: ManaColor[];
     typeLine: string;
     keywords?: string[];
+    oracleText?: string;
     tapped?: boolean;
   },
   events: string[],
@@ -479,7 +482,7 @@ function spawnTokens(
       colors: esixCopy ? esixCopy.colors : spec.colors,
       typeLine: esixCopy ? esixCopy.typeLine : spec.typeLine,
       keywords: esixCopy ? esixCopy.keywords : spec.keywords,
-      oracleText: esixCopy ? esixCopy.oracleText : undefined,
+      oracleText: esixCopy ? esixCopy.oracleText : spec.oracleText,
       turnNumber: state.turnNumber,
     });
     if (spec.tapped) inst.tapped = true;
@@ -766,28 +769,50 @@ export function getExtendedSpellCostReduction(
   const typeLower = cardInst.card.typeLine.toLowerCase();
   const colors = cardInst.card.colors;
 
+  // Compute Layer-4/6 board characteristics ONCE so Affinity & battlefield cost reducers honor Mycosynth Lattice, Urborg, Humility, etc.!
+  const evalMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const selfOracleNoParens = oracleLower.replace(/\([^)]*\)/g, '');
+
   // Self cost reductions
   if (
     nameLower === 'blasphemous act' ||
-    /this spell costs \{1\} less to cast for each creature on the battlefield/i.test(oracleLower)
+    /this spell costs \{1\} less to cast for each creature on the battlefield/i.test(selfOracleNoParens)
   ) {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (c && !isPhasedOut(c) && (isCreature(c.card) || c.faceDown)) reduction += 1;
+      const isCrea = c ? (evalMap?.[id] ? evalMap[id].isCreature : isCreature(c.card) || c.faceDown) : false;
+      if (c && !isPhasedOut(c) && isCrea) reduction += 1;
     }
-  } else if (nameLower === 'emry, lurker of the loch' || /affinity for artifacts\b/i.test(oracleLower)) {
+  } else if (
+    nameLower === 'emry, lurker of the loch' ||
+    /(?:^|\n|,\s*)affinity\s+for\s+artifacts(?:\s|$|\n|\.)/i.test(selfOracleNoParens)
+  ) {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArtifact(c.card)) reduction += 1;
+      const isArt = c ? (evalMap?.[id] ? evalMap[id].isArtifact : isArtifact(c.card)) : false;
+      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArt) reduction += 1;
     }
-  } else if (nameLower === 'urza, chief artificer' || /affinity for artifact creatures/i.test(oracleLower)) {
+  } else if (
+    nameLower === 'urza, chief artificer' ||
+    /(?:^|\n|,\s*)affinity\s+for\s+artifact\s+creatures(?:\s|$|\n|\.)/i.test(selfOracleNoParens)
+  ) {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArtifact(c.card) && isCreature(c.card)) {
+      const isArt = c ? (evalMap?.[id] ? evalMap[id].isArtifact : isArtifact(c.card)) : false;
+      const isCrea = c ? (evalMap?.[id] ? evalMap[id].isCreature : isCreature(c.card)) : false;
+      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArt && isCrea) {
         reduction += 1;
       }
     }
-  } else if (nameLower === 'junk winder' || /affinity for tokens/i.test(oracleLower)) {
+  } else if (
+    nameLower === 'junk winder' ||
+    /(?:^|\n|,\s*)affinity\s+for\s+tokens(?:\s|$|\n|\.)/i.test(selfOracleNoParens)
+  ) {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
       if (c && !isPhasedOut(c) && c.controllerId === player.id && c.isToken) reduction += 1;
@@ -800,7 +825,8 @@ export function getExtendedSpellCostReduction(
       if (opp.id === player.id || opp.eliminated) continue;
       const cnt = state.zones.battlefield.filter((id) => {
         const c = state.cards[id];
-        return Boolean(c && !isPhasedOut(c) && c.controllerId === opp.id && isArtifact(c.card));
+        const isArt = c ? (evalMap?.[id] ? evalMap[id].isArtifact : isArtifact(c.card)) : false;
+        return Boolean(c && !isPhasedOut(c) && c.controllerId === opp.id && isArt);
       }).length;
       if (cnt > maxOppArts) maxOppArts = cnt;
     }
@@ -808,7 +834,9 @@ export function getExtendedSpellCostReduction(
   } else if (nameLower === 'metalwork colossus') {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArtifact(c.card) && !isCreature(c.card)) {
+      const isArt = c ? (evalMap?.[id] ? evalMap[id].isArtifact : isArtifact(c.card)) : false;
+      const isCrea = c ? (evalMap?.[id] ? evalMap[id].isCreature : isCreature(c.card)) : false;
+      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArt && !isCrea) {
         reduction += Math.max(0, c.card.cmc ?? 0);
       }
     }
@@ -831,7 +859,7 @@ export function getExtendedSpellCostReduction(
       });
     });
     if (anyOppHasNoBasics) reduction += 1;
-  } else if (/this spell costs \{1\} less to cast for each (?:instant and sorcery|card) in your graveyard/i.test(oracleLower)) {
+  } else if (/this spell costs \{1\} less to cast for each instant and sorcery card in your graveyard/i.test(selfOracleNoParens)) {
     const gy = state.zones.graveyards[player.id] ?? [];
     for (const id of gy) {
       const c = state.cards[id];
@@ -840,27 +868,16 @@ export function getExtendedSpellCostReduction(
   } else if (nameLower === 'the great henge') {
     reduction += countMetric(state, player.id, 'greatest_power');
   } else if (nameLower === 'ghalta, primal hunger') {
-    const ghaltaMap =
-      precomputedLayerMap !== undefined
-        ? precomputedLayerMap
-        : hasActiveLayerEffects(state)
-          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-          : null;
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (!c || isPhasedOut(c) || c.controllerId !== player.id || !isCreature(c.card)) continue;
-      const pt = getEffectivePowerToughness(state, id, ghaltaMap);
+      const isCrea = c ? (evalMap?.[id] ? evalMap[id].isCreature : isCreature(c.card)) : false;
+      if (!c || isPhasedOut(c) || c.controllerId !== player.id || !isCrea) continue;
+      const pt = getEffectivePowerToughness(state, id, evalMap);
       if (pt) reduction += Math.max(0, pt.power);
     }
   }
 
   // Battlefield static cost reducers controlled by player (or global like Helm of Awakening)
-  const evalMap =
-    precomputedLayerMap !== undefined
-      ? precomputedLayerMap
-      : hasActiveLayerEffects(state)
-        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-        : null;
   for (const id of state.zones.battlefield) {
     const perm = state.cards[id];
     if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
@@ -3146,9 +3163,13 @@ export function executeExtendedScriptedHandler(
         break;
       }
     }
+    if (!enteredId) {
+      const cardRef = stackItem.targets.find((t) => t.type === 'card');
+      if (cardRef && cardRef.type === 'card') enteredId = cardRef.instanceId;
+    }
     const enteredPerm = enteredId ? state.cards[enteredId] : undefined;
     // CR 608.2d: Opponent may tap the entering permanent ONLY if it is still on the battlefield & untapped.
-    // Break mirror-match Charismatic Conqueror ping-pong loops cleanly via the legal "may tap" option!
+    // Tap tokens & summoning-sick non-haste creatures (also breaks Conqueror mirror ping-pong loops cleanly!).
     if (
       enteredPerm &&
       enteredPerm.zone === 'battlefield' &&
@@ -3156,16 +3177,6 @@ export function executeExtendedScriptedHandler(
       !enteredPerm.tapped &&
       enteredPerm.controllerId !== controllerId
     ) {
-      const oppControlsConqueror = state.zones.battlefield.some((id) => {
-        const p = state.cards[id];
-        return (
-          p &&
-          !p.faceDown &&
-          !isPhasedOut(p) &&
-          p.controllerId === enteredPerm.controllerId &&
-          p.card.name.trim().toLowerCase() === 'charismatic conqueror'
-        );
-      });
       const enteredLayerMap = hasActiveLayerEffects(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
@@ -3176,7 +3187,7 @@ export function executeExtendedScriptedHandler(
         enteredIsCrea &&
         enteredPerm.summoningSick &&
         !hasKeyword(getEffectiveKeywords(state, enteredPerm.instanceId, enteredLayerMap), 'haste');
-      if (oppControlsConqueror && (isSummoningSickNoHaste || enteredPerm.isToken)) {
+      if (isSummoningSickNoHaste || enteredPerm.isToken) {
         enteredPerm.tapped = true;
         const oppPlayer = state.players.find((p) => p.id === enteredPerm.controllerId);
         const msg = `${oppPlayer?.name ?? enteredPerm.controllerId} taps ${enteredPerm.card.name} for Charismatic Conqueror.`;
@@ -3370,55 +3381,22 @@ export function executeExtendedScriptedHandler(
   }
 
   if (scriptId === 'urzas_saga_construct') {
-    const rep = applyTokenReplacements(state, controllerId, 1, {
-      isCreatureToken: true,
-      tokenName: 'Construct',
-    });
-    const esixCopy = rep.replaceWithCopyOf;
-    for (let i = 0; i < rep.finalCount; i++) {
-      const id = nextDetId(state, 'rtok', i);
-      const inst = createTokenCardInstance({
-        instanceId: id,
-        controllerId,
-        name: esixCopy ? esixCopy.name : 'Construct',
-        power: esixCopy ? esixCopy.power : 0,
-        toughness: esixCopy ? esixCopy.toughness : 0,
-        colors: esixCopy ? esixCopy.colors : [],
-        typeLine: esixCopy ? esixCopy.typeLine : 'Token Artifact Creature — Construct',
-        keywords: esixCopy ? esixCopy.keywords : undefined,
-        oracleText: esixCopy ? esixCopy.oracleText : 'This creature gets +1/+1 for each artifact you control.',
-        turnNumber: state.turnNumber,
-      });
-      state.cards[id] = inst;
-      state.zones.battlefield.push(id);
-      cb.fireTrigger(state, 'etb', { sourceInstanceId: id, actorPlayerId: controllerId }, events);
-    }
-    if (rep.finalCount > 0) {
-      recordTokensCreatedThisTurn(state, controllerId, rep.finalCount);
-    }
-    if (rep.extraTokens && rep.extraTokens.length > 0) {
-      let extraSalt = rep.finalCount + 1;
-      for (const extra of rep.extraTokens) {
-        for (let ei = 0; ei < extra.count; ei++) {
-          const extraId = nextDetId(state, 'rtokx', extraSalt++);
-          state.cards[extraId] = createTokenCardInstance({
-            instanceId: extraId,
-            controllerId: extra.controllerId,
-            name: extra.name,
-            power: extra.power,
-            toughness: extra.toughness,
-            colors: extra.colors,
-            typeLine: extra.typeLine,
-            turnNumber: state.turnNumber,
-          });
-          state.zones.battlefield.push(extraId);
-          cb.fireTrigger(state, 'etb', { sourceInstanceId: extraId, actorPlayerId: extra.controllerId }, events);
-        }
-        if (extra.count > 0) {
-          recordTokensCreatedThisTurn(state, extra.controllerId, extra.count);
-        }
-      }
-    }
+    // CR-accurate 0/0 Construct artifact creature token (honoring Esix & extra token replacements via spawnTokens!)
+    spawnTokens(
+      state,
+      controllerId,
+      {
+        count: 1,
+        name: 'Construct',
+        power: 0,
+        toughness: 0,
+        colors: [],
+        typeLine: 'Token Artifact Creature — Construct',
+        oracleText: 'This creature gets +1/+1 for each artifact you control.',
+      },
+      events,
+      cb
+    );
     return true;
   }
 

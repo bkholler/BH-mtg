@@ -1566,8 +1566,28 @@ function getPrintedManaSourceInfo(
     return null;
   }
 
-  // Marwyn, the Nurturer & general scaled `{T}: Add <color> equal to <metric>` mana abilities (`v4:mana_scaled:*`)
+  // Direct printed `{T}: Add an amount of {C} equal to <self>'s power` (Marwyn, Topiary Lecturer, Viridian Joiner, Cradle Clearcutter)
+  // Always compute from live Layer-7 effective power (including +1/+1 counters, buffs, Equipment, Humility)!
   const oracleLowerFast = oracle.toLowerCase();
+  const powerManaLineMatch = oracleLowerFast.match(
+    /(?:^|\n)\{t\}:\s*add\s+an\s+amount\s+of\s+\{([wubrgc])\}\s+equal\s+to\s+(?:this\s+creature's|[^.\n']+'s)\s+power\b/
+  );
+  if (powerManaLineMatch) {
+    const pt = getEffectivePowerToughness(state, instance.instanceId, precomputedLayerMap);
+    const amount = Math.max(0, pt?.power ?? 0);
+    if (amount <= 0) return null;
+    const col = powerManaLineMatch[1].toUpperCase() as ManaColor;
+    return {
+      instanceId: instance.instanceId,
+      colors: [col],
+      amount,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: 44,
+    };
+  }
+
+  // Marwyn, the Nurturer & general scaled `{T}: Add <color> equal to <metric>` mana abilities (`v4:mana_scaled:*`)
   if (
     nameLower === 'marwyn, the nurturer' ||
     nameLower === 'gyre sage' ||

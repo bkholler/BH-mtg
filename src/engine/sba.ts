@@ -63,6 +63,8 @@ export interface MoveCardOptions {
   revealTo?: string[];
   /** Optional pre-captured CR 608.2h LKI snapshot (used for simultaneous SBA deaths so anthems/lords still apply). */
   precomputedLki?: CardLastKnownInfo;
+  /** Optional pre-captured CR 608.2h Layer-6 abilitiesRemoved flag for simultaneous SBA deaths. */
+  precomputedAbilitiesRemoved?: boolean;
   /** Optional precomputed battlefield layer map to avoid O(N^2) re-evaluation during mass moves/elimination. */
   precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null;
   /** Skip CR 608.2h LKI capture when leaving battlefield (e.g. CR 800.4a player elimination cleanup). */
@@ -113,6 +115,13 @@ export interface ZoneTriggerHooks {
     previousControllerId: string,
     events: string[],
     previousActiveFaceIndex?: number
+  ) => void;
+  /** Hook fired when a card leaves a player's graveyard for another zone (e.g. Insidious Roots, Teval's Judgment). */
+  onLeftGraveyard?: (
+    state: GameState,
+    instanceId: string,
+    ownerId: string,
+    events: string[]
   ) => void;
   /** Hook fired when a permanent returns to the battlefield via internal zone cleanup (e.g. Sheltered by Ghosts LTB). */
   onEnteredBattlefield?: (
@@ -176,6 +185,16 @@ export function setInternalTag(card: CardInstance, key: string, value: string): 
 export function removeInternalTag(card: CardInstance, key: string): void {
   if (!card.notes) return;
   const prefix = `__${key}:`;
+  const kept = card.notes
+    .split(TAG_SEP)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && !p.startsWith(prefix));
+  card.notes = kept.length > 0 ? kept.join(TAG_SEP) : undefined;
+}
+
+export function removeInternalTagsByPrefix(card: CardInstance, keyPrefix: string): void {
+  if (!card.notes) return;
+  const prefix = `__${keyPrefix}`;
   const kept = card.notes
     .split(TAG_SEP)
     .map((p) => p.trim())
@@ -782,16 +801,63 @@ function applyEntersWithCountersAndAsEntersReplacements(
     }
 
     // Fixed count counters ("This creature enters with four +1/+1 counters on it.", "enters tapped with three charge counters on it.")
+    // Conditional clauses ("if you control an Elf", "if it's your turn", "if a creature died this turn", etc.) are evaluated strictly!
     const fixedMatch = line.match(
       /enters\s+(?:the\s+battlefield\s+)?(?:tapped\s+)?with\s+(a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+)\s+([+-]\d+\/[+-]\d+|[a-z]+)\s+counters?\s+on\s+(?:it|him|her|this\b)/i
     );
     if (fixedMatch && !/\bfor\s+each\b/i.test(line)) {
-      const n = parseEtbWordCount(fixedMatch[1]);
-      if (n !== null && n > 0) {
-        addEtbCounters(fixedMatch[2], n);
+      const hasCondition = /\bif\b|\bunless\b|\bas\s+long\s+as\b|\bwas\s+kicked\b/i.test(line);
+      let condMet = !hasCondition;
+      if (hasCondition) {
+        const ctrlMatch = line.match(/\bif\s+you\s+control\s+(?:another|an?)\s+([a-z][a-z\s-]{1,28}?)(?:\.|,|$)/i);
+        if (ctrlMatch) {
+          const wanted = ctrlMatch[1].trim().toLowerCase();
+          const lm = getLayerMap();
+          // CR 614.12: Replacement effects checking "if you control a(n)/another X" evaluate BEFORE the permanent enters (never self-count)!
+          condMet = state.zones.battlefield.some((bfId) => {
+            if (bfId === instanceId) return false;
+            const other = state.cards[bfId];
+            if (!other || other.faceDown || isPhasedOut(other) || other.controllerId !== controllerId) return false;
+            const c = lm?.[bfId];
+            if (wanted === 'creature') return c ? c.isCreature : isActiveCreature(other, state.turnNumber);
+            if (wanted === 'artifact') return c ? c.isArtifact : isArtifact(other.card);
+            if (wanted === 'enchantment') return c ? c.isEnchantment : isEnchantment(other.card);
+            if (wanted === 'land') return c ? c.isLand : isActiveLand(other);
+            if (wanted === 'planeswalker') return c ? c.isPlaneswalker : isActivePlaneswalker(other);
+            const subs = c
+              ? c.subtypes
+              : (getActiveFaceTypeLine(other).split('—')[1] ?? '').trim().split(/\s+/).filter(Boolean);
+            if (subs.some((s: string) => s.toLowerCase() === wanted)) return true;
+            const NON_CREATURE_SUBTYPES = new Set([
+              'plains', 'island', 'swamp', 'mountain', 'forest', 'desert', 'gate', 'cave', 'locus', 'sphere', 'town', 'urza',
+              'aura', 'equipment', 'vehicle', 'treasure', 'clue', 'food', 'blood', 'map', 'powerstone', 'saga', 'class', 'shrine', 'curse', 'role', 'room',
+            ]);
+            if (NON_CREATURE_SUBTYPES.has(wanted)) return false;
+            const kws = c ? c.keywords : other.card.keywords ?? [];
+            const isCreaOther = c ? c.isCreature : isActiveCreature(other, state.turnNumber);
+            return isCreaOther && kws.some((k: string) => k.toLowerCase() === 'changeling');
+          });
+        } else if (/\bif\s+it's\s+your\s+turn\b/i.test(line)) {
+          condMet = state.players[state.activePlayerIndex]?.id === controllerId;
+        } else if (/\bif\s+a\s+creature\s+died\s+this\s+turn\b/i.test(line)) {
+          condMet = (state.creaturesDiedThisTurn ?? state.turnStats?.creaturesDiedThisTurn ?? 0) > 0;
+        } else if (/\bif\s+you\s+gained\s+life\s+this\s+turn\b/i.test(line)) {
+          condMet = (state.turnStats?.lifeGainedByPlayer?.[controllerId] ?? 0) > 0;
+        }
+      }
+      if (condMet) {
+        const n = parseEtbWordCount(fixedMatch[1]);
+        if (n !== null && n > 0) {
+          addEtbCounters(fixedMatch[2], n);
+        }
       }
     }
   }
+}
+
+/** Return true if a permanent departed the battlefield with Layer-6 abilities removed (e.g. Humility / Dress Down). */
+export function hadLkiAbilitiesRemoved(card: CardInstance | undefined): boolean {
+  return Boolean(card && getInternalTagValue(card, 'lki_abilities_removed') === '1');
 }
 
 /** Create a fresh zeroed `TurnStats` snapshot. */
@@ -1547,23 +1613,28 @@ export function moveCardToZone(
   }
 
   // CR 608.2h: Capture Last Known Information (LKI) BEFORE removing from battlefield so static anthems,
-  // lords, and continuous Layer 4/7 effects on the battlefield STILL apply to the departing permanent!
+  // lords, and continuous Layer 4/6/7 effects on the battlefield STILL apply to the departing permanent!
   let lkiSnapshot: CardLastKnownInfo | null = null;
+  let lkiAbilitiesRemoved = false;
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield' && !options.skipLki) {
+    if (
+      bfLayerMap === undefined &&
+      state.settings.rulesMode !== 'full_manual' &&
+      hasActiveLayerEffects(state, instanceId)
+    ) {
+      bfLayerMap = evaluateContinuousEffects(state, {
+        battlefieldOnly: true,
+        includeInstanceIds: [instanceId],
+      });
+    }
+    const lkiChars = bfLayerMap?.[instanceId];
+    lkiAbilitiesRemoved =
+      options.precomputedAbilitiesRemoved !== undefined
+        ? options.precomputedAbilitiesRemoved
+        : Boolean(lkiChars?.abilitiesRemoved);
     if (options.precomputedLki) {
       lkiSnapshot = options.precomputedLki;
     } else {
-      if (
-        bfLayerMap === undefined &&
-        state.settings.rulesMode !== 'full_manual' &&
-        hasActiveLayerEffects(state, instanceId)
-      ) {
-        bfLayerMap = evaluateContinuousEffects(state, {
-          battlefieldOnly: true,
-          includeInstanceIds: [instanceId],
-        });
-      }
-      const lkiChars = bfLayerMap?.[instanceId];
       const activeCrea = lkiChars ? lkiChars.isCreature : isActiveCreature(card, state.turnNumber);
       const activeLand = lkiChars ? lkiChars.isLand : isActiveLand(card);
       const activeLeg = isActiveLegendary(card);
@@ -1759,6 +1830,9 @@ export function moveCardToZone(
     removeInternalTag(card, 'cast_x_value');
     removeInternalTag(card, 'cr122_6_applied');
     removeInternalTag(card, 'berserk_destroy_turn');
+    removeInternalTag(card, 'sac_at_end_step');
+    removeInternalTag(card, 'exile_at_end_step');
+    removeInternalTag(card, 'exile_at_end_of_combat');
     removeInternalTag(card, 'not_a_creature');
     removeInternalTag(card, 'chosen_player');
     removeInternalTag(card, 'chosen_color');
@@ -1777,9 +1851,19 @@ export function moveCardToZone(
     removeInternalTag(card, 'last_sac_mv');
     removeInternalTag(card, 'granted_subtypes');
     removeInternalTag(card, 'cant_block');
+    // CR 400.7: Clear transient Spider-damage turn tags on non-death LTB (blink/bounce/exile) while preserving it
+    // through `battlefield -> graveyard` so both immediate `onDied` AND simultaneous board-wipe Shelob triggers see it!
+    if (replacedZone !== 'graveyard') {
+      removeInternalTagsByPrefix(card, 'damaged_by_spider_t');
+    }
 
     // Store pre-departure LKI snapshot on dedicated internal `card.lastKnownInfo` (NEVER polluting user-visible `card.notes`!)
     card.lastKnownInfo = lkiSnapshot ?? undefined;
+    if (lkiAbilitiesRemoved) {
+      setInternalTag(card, 'lki_abilities_removed', '1');
+    } else {
+      removeInternalTag(card, 'lki_abilities_removed');
+    }
 
     // Detach any attachments pointing to this permanent (preserve LKI tag for "equipped/enchanted creature dies" triggers!)
     for (const bfId of state.zones.battlefield) {
@@ -2030,6 +2114,9 @@ export function moveCardToZone(
   const wasFaceDown = Boolean(card.faceDown);
   if (fromZone !== finalZone) {
     removeInternalTag(card, 'static_top_reveal');
+    if (finalZone === 'battlefield' || fromZone === 'graveyard') {
+      removeInternalTagsByPrefix(card, 'damaged_by_spider_t');
+    }
     card.revealedTo = undefined;
 
     if (options.faceDown === true) {
@@ -2134,6 +2221,7 @@ export function moveCardToZone(
         // Clear any prior LKI snapshot and stale damage-source tags upon re-entering battlefield (CR 400.7 new game object)
         card.lastKnownInfo = undefined;
         clearCreatureDamagedByTags(card);
+        removeInternalTag(card, 'lki_abilities_removed');
         // CR 702.179a: "Start your engines!" sets controller's speed from 0 to 1 on entry
         if (
           !card.faceDown &&
@@ -2204,6 +2292,14 @@ export function moveCardToZone(
       previousControllerId,
       options.events ?? [],
       previousActiveFaceIndex
+    );
+  }
+  if (fromZone === 'graveyard' && finalZone !== 'graveyard' && !options.isManualOverride) {
+    zoneTriggerHooks?.onLeftGraveyard?.(
+      state,
+      instanceId,
+      card.ownerId,
+      options.events ?? []
     );
   }
   if (diedFromBattlefield) {
@@ -2748,6 +2844,7 @@ export function runStateBasedActions(
         appendLog(state, 'zone', d.msg, { cardName: d.cardName, instanceId: d.id });
         moveCardToZone(state, d.id, 'graveyard', {
           precomputedLki: preDeathLkiMap.get(d.id),
+          precomputedAbilitiesRemoved: deadBlocked,
           events,
           onDied: onCreatureDied
             ? (deadId, deadCtrl, prevFace) => {

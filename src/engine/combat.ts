@@ -17,10 +17,12 @@ import {
   isActiveCreature,
   isActivePlaneswalker as isCardActivePlaneswalker,
   isArtifact,
+  isCreature,
   isEnchantment,
   isLand,
   isPlaneswalker,
 } from './cardUtils';
+import { hasInstanceSubtype } from './dynamicRuntime';
 import { applyNoMercyAndDissipationField, fireTriggers } from './effects';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import {
@@ -29,6 +31,7 @@ import {
   payManaCost,
 } from './mana';
 import {
+  getGoadConstraints,
   handleMonarchCombatTransfer,
   validateGoadAttackDeclarations,
 } from './mechanics';
@@ -162,6 +165,180 @@ export function hasDefenderDeclaredBlockers(state: GameState, defenderId: string
   return false;
 }
 
+/** Escape regex special characters for exact card-name matching. */
+function escapeCombatRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Build an exact self-subject regex pattern for a permanent's active face (`this creature`, `~`, full name, short name before comma). */
+function getSelfCombatSubjectPattern(inst: CardInstance): string {
+  const activeName = (
+    inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]
+      ? inst.card.cardFaces[inst.activeFaceIndex].name
+      : inst.card.cardFaces?.[0]?.name ?? inst.card.name.split(/\s*\/\/\s*/)[0] ?? inst.card.name
+  ).trim();
+  const alts = ['~', 'this\\s+creature', escapeCombatRegex(activeName)];
+  const shortBeforeComma = activeName.split(',')[0]?.trim();
+  if (shortBeforeComma && shortBeforeComma !== activeName) {
+    alts.push(escapeCombatRegex(shortBeforeComma));
+  }
+  return `(?:${alts.join('|')})`;
+}
+
+/**
+ * Check whether a creature is unconditionally prohibited from attacking (e.g. Pacifism, Arrest,
+ * enchanted/equipped "can't attack", or unconditional self "can't attack"), respecting
+ * `faceDown`, `isPhasedOut`, and Layer-6 `abilitiesRemoved`!
+ */
+export function isCreaturePreventedFromAttacking(
+  state: GameState,
+  inst: CardInstance,
+  layerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  if (!inst.faceDown && !layerMap?.[inst.instanceId]?.abilitiesRemoved) {
+    const oracle = getActiveOracleText(inst).replace(/\([^)]*\)/g, '');
+    const selfPat = getSelfCombatSubjectPattern(inst);
+    const selfCantAttack = new RegExp(`^${selfPat}\\s+can't\\s+attack(?:\\s+or\\s+block)?\\.?$`, 'i');
+    for (const rawLine of oracle.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/\bunless\b|\balone\b|\bif\b|\bas\s+long\s+as\b/i.test(line)) continue;
+      if (selfCantAttack.test(line)) return true;
+    }
+  }
+  for (const bfId of state.zones.battlefield) {
+    const att = state.cards[bfId];
+    if (!att || att.faceDown || isPhasedOut(att) || att.attachedTo !== inst.instanceId) continue;
+    if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+    const attOracle = getActiveOracleText(att).replace(/\([^)]*\)/g, '');
+    for (const rawLine of attOracle.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/\bunless\b|\balone\b|\bif\b|\bas\s+long\s+as\b/i.test(line)) continue;
+      if (/(?:enchanted|equipped)\s+creature\s+can't\s+attack\b/i.test(line)) return true;
+    }
+  }
+  return false;
+}
+
+const KNOWN_ATTACK_TAX_SOURCES = new Set<string>([
+  'propaganda',
+  'ghostly prison',
+  'sphere of safety',
+  'baird, steward of argive',
+  "norn's annex",
+  'windborn muse',
+]);
+
+/**
+ * CR 508.1d: Determine whether attacking `defendingPlayerId` imposes an attack tax
+ * (Propaganda, Ghostly Prison, Sphere of Safety, Baird, Norn's Annex, Windborn Muse, etc.).
+ * Respects `faceDown`, `isPhasedOut`, and Layer-6 `abilitiesRemoved`!
+ */
+export function hasAttackTaxAgainstPlayer(
+  state: GameState,
+  defendingPlayerId: string,
+  layerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  if (getAttackTaxPerCreature(state, defendingPlayerId, false, layerMap) > 0) {
+    return true;
+  }
+  for (const bfId of state.zones.battlefield) {
+    const perm = state.cards[bfId];
+    if (!perm || perm.faceDown || isPhasedOut(perm) || perm.controllerId !== defendingPlayerId) continue;
+    if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+    const nameLow = perm.card.name.trim().toLowerCase();
+    if (KNOWN_ATTACK_TAX_SOURCES.has(nameLow)) return true;
+    const oracle = getActiveOracleText(perm).replace(/\([^)]*\)/g, '');
+    if (/creatures?\s+can't\s+attack\s+you[^.\n]*\bunless\s+their\s+controller\s+pays\b/i.test(oracle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * CR 508.1d: Return all eligible attacker instanceIds controlled by `playerId` that MUST
+ * attack each combat if able (via own static text or attached Aura/Equipment).
+ * Shared by `combat.ts`, `reducer.ts` (`PASS_PRIORITY` / `ADVANCE_STEP`), and `bot.ts`!
+ * Skips mandatory-attack enforcement when EVERY living opponent imposes an attack tax (CR 508.1d).
+ */
+export function getMustAttackEachCombatIds(
+  state: GameState,
+  playerId: string,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): string[] {
+  const livingOpponents = state.players.filter((p) => p.id !== playerId && !p.eliminated);
+  if (livingOpponents.length === 0) return [];
+
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+
+  // CR 508.1d: A player is never required to pay a cost (Propaganda/Ghostly Prison/etc.) to satisfy a must-attack requirement,
+  // nor violate Silent Arbiter/Crawlspace/Mirri caps or CR 701.38 Goad restrictions!
+  const globalLim = getCombatAttackerLimits(state, undefined, layerMap);
+  if (globalLim.globalMax === 0) return [];
+
+  const taxFreeOpenOpponents = livingOpponents.filter(
+    (opp) =>
+      !hasAttackTaxAgainstPlayer(state, opp.id, layerMap) &&
+      getCombatAttackerLimits(state, opp.id, layerMap).perDefenderMax !== 0
+  );
+  if (taxFreeOpenOpponents.length === 0) return [];
+
+  const eligible = getEligibleAttackers(state, playerId, layerMap);
+  if (eligible.length === 0) return [];
+
+  const mustIds: string[] = [];
+  for (const eligId of eligible) {
+    const eligInst = state.cards[eligId];
+    if (!eligInst || isPhasedOut(eligInst)) continue;
+    let mustAttack = false;
+    if (!eligInst.faceDown && !layerMap?.[eligId]?.abilitiesRemoved) {
+      const oracle = getActiveOracleText(eligInst).replace(/\([^)]*\)/g, '');
+      const selfPat = getSelfCombatSubjectPattern(eligInst);
+      const selfMustRe = new RegExp(`^${selfPat}\\s+attacks\\s+each\\s+combat\\s+if\\s+able\\.?$`, 'i');
+      for (const rawLine of oracle.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (/^(?:enchanted|equipped)\s+creature\b/i.test(line)) continue;
+        if (selfMustRe.test(line)) {
+          mustAttack = true;
+          break;
+        }
+      }
+    }
+    if (!mustAttack) {
+      for (const bfId of state.zones.battlefield) {
+        const att = state.cards[bfId];
+        if (!att || att.faceDown || isPhasedOut(att) || att.attachedTo !== eligId) continue;
+        if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+        const attOracle = getActiveOracleText(att).replace(/\([^)]*\)/g, '');
+        if (/(?:enchanted|equipped)\s+creature[^.\n]*\battacks\s+each\s+combat\s+if\s+able\b/i.test(attOracle)) {
+          mustAttack = true;
+          break;
+        }
+      }
+    }
+    if (mustAttack) {
+      // Intersect per-creature CR 701.38 Goad allowed opponents with tax-free open opponents so Goad + Ghostly Prison never deadlocks!
+      const goad = getGoadConstraints(state, eligId, layerMap);
+      const hasLegalFreeTarget =
+        goad.isGoaded && goad.requiredDefendingPlayerIds.length > 0
+          ? taxFreeOpenOpponents.some((opp) => goad.requiredDefendingPlayerIds.includes(opp.id))
+          : true;
+      if (hasLegalFreeTarget) {
+        mustIds.push(eligId);
+      }
+    }
+  }
+  return mustIds;
+}
+
 /** Return all creature instanceIds controlled by `playerId` legally able to attack right now. */
 export function getEligibleAttackers(
   state: GameState,
@@ -195,6 +372,7 @@ export function getEligibleAttackers(
     const kws = getEffectiveKeywords(state, id, layerMap, atkBatchKey);
     if (hasKeyword(kws, 'defender')) continue;
     if (inst.summoningSick && !hasKeyword(kws, 'haste')) continue;
+    if (isCreaturePreventedFromAttacking(state, inst, layerMap)) continue;
 
     eligible.push(id);
   }
@@ -515,7 +693,7 @@ export function createCombatBlockContext(
       attachmentsByHost = new Map<string, CardInstance[]>();
       for (const bfId of state.zones.battlefield) {
         const att = state.cards[bfId];
-        if (!att || !att.attachedTo || isPhasedOut(att)) continue;
+        if (!att || att.faceDown || !att.attachedTo || isPhasedOut(att)) continue;
         if (layerMap?.[bfId]?.abilitiesRemoved) continue;
         const list = attachmentsByHost.get(att.attachedTo);
         if (list) list.push(att);
@@ -627,7 +805,7 @@ export function getBlockIneligibilityReason(
   if (blocker.notes && hasInternalTag(blocker, 'cant_block')) {
     return 'Cannot block';
   }
-  const blkEvasion = !blkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(blocker) : null;
+  const blkEvasion = !blocker.faceDown && !blkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(blocker) : null;
   if (blkEvasion?.cannotBlockByOracle) {
     return 'Cannot block';
   }
@@ -685,7 +863,7 @@ export function getBlockIneligibilityReason(
     }
   }
 
-  const atkEvasion = !atkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(attacker) : null;
+  const atkEvasion = !attacker.faceDown && !atkChars?.abilitiesRemoved ? getCombatCardEvasionMeta(attacker) : null;
   if (atkEvasion) {
     if (atkEvasion.unblockableByOracle) {
       return 'Unblockable';
@@ -714,7 +892,7 @@ export function getBlockIneligibilityReason(
   } else {
     for (const bfId of state.zones.battlefield) {
       const att = state.cards[bfId];
-      if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
+      if (att && !att.faceDown && !isPhasedOut(att) && att.attachedTo === attackerId) {
         if (layerMap?.[bfId]?.abilitiesRemoved) continue;
         if (getCombatCardEvasionMeta(att).isAttachedUnblockable) {
           return 'Unblockable';
@@ -810,7 +988,7 @@ export function getBlockIneligibilityReason(
   } else {
     for (const bfId of state.zones.battlefield) {
       const att = state.cards[bfId];
-      if (att && !isPhasedOut(att) && att.attachedTo === attackerId) {
+      if (att && !att.faceDown && !isPhasedOut(att) && att.attachedTo === attackerId) {
         if (layerMap?.[bfId]?.abilitiesRemoved) continue;
         const attProt = evalProtectionMeta(
           getCombatCardEvasionMeta(att).attachedProtection,
@@ -948,6 +1126,63 @@ export function executeDeclareAttackers(
   const goadCheck = validateGoadAttackDeclarations(state, playerId, declarations);
   if (!goadCheck.ok) {
     return { ok: false, error: goadCheck.error ?? 'Goaded creature must attack a legal opponent.' };
+  }
+
+  // Enforce CR 508.1d "attacks each combat if able" requirement maximization (respecting taxes, Goad restrictions,
+  // Silent Arbiter/Crawlspace/Mirri caps, Pacifism, summoning sickness, defender, tapped, faceDown, abilitiesRemoved!)
+  const mustAttackIds = getMustAttackEachCombatIds(state, playerId, atkLayerMap);
+  if (mustAttackIds.length > 0) {
+    const mustAttackSet = new Set(mustAttackIds);
+    const livingOpps = state.players.filter((p) => p.id !== playerId && !p.eliminated);
+    const isMandatoryDeclared = (attackerId: string): boolean =>
+      mustAttackSet.has(attackerId) || getGoadConstraints(state, attackerId, atkLayerMap).mustAttack;
+    const voluntaryDeclared = combatAttackers.filter((ca) => !isMandatoryDeclared(ca.attackerId));
+    const globalCapReached = limits.globalMax !== null && combatAttackers.length >= limits.globalMax;
+
+    for (const mustId of mustAttackIds) {
+      if (seenAttackers.has(mustId)) continue;
+      const goad = getGoadConstraints(state, mustId, atkLayerMap);
+      const validTaxFreeOpps = livingOpps.filter((opp) => {
+        if (hasAttackTaxAgainstPlayer(state, opp.id, atkLayerMap)) return false;
+        if (getCombatAttackerLimits(state, opp.id, atkLayerMap).perDefenderMax === 0) return false;
+        if (goad.isGoaded && goad.requiredDefendingPlayerIds.length > 0) {
+          return goad.requiredDefendingPlayerIds.includes(opp.id);
+        }
+        return true;
+      });
+      if (validTaxFreeOpps.length === 0) continue;
+
+      let canSatisfyMoreRequirements = false;
+      if (globalCapReached) {
+        // Under Silent Arbiter (globalMax = 1), declaring a voluntary Bear instead of Juggernaut violates CR 508.1d!
+        canSatisfyMoreRequirements = voluntaryDeclared.some((vol) =>
+          validTaxFreeOpps.some((opp) => {
+            const defMax = getCombatAttackerLimits(state, opp.id, atkLayerMap).perDefenderMax;
+            if (defMax === null) return true;
+            const curCnt = perDefenderAttackCounts.get(opp.id) ?? 0;
+            const freed = !vol.defendingPlaneswalkerId && vol.defendingPlayerId === opp.id ? 1 : 0;
+            return curCnt - freed < defMax;
+          })
+        );
+      } else {
+        canSatisfyMoreRequirements = validTaxFreeOpps.some((opp) => {
+          const defMax = getCombatAttackerLimits(state, opp.id, atkLayerMap).perDefenderMax;
+          if (defMax === null) return true;
+          const curCnt = perDefenderAttackCounts.get(opp.id) ?? 0;
+          if (curCnt < defMax) return true;
+          // At Crawlspace/Mirri cap on `opp`: still illegal if a voluntary attacker took `opp`'s slot over `mustId`!
+          return voluntaryDeclared.some((vol) => !vol.defendingPlaneswalkerId && vol.defendingPlayerId === opp.id);
+        });
+      }
+
+      if (canSatisfyMoreRequirements) {
+        const mustInst = state.cards[mustId];
+        return {
+          ok: false,
+          error: `${mustInst?.card.name ?? mustId} must attack each combat if able.`,
+        };
+      }
+    }
   }
 
   // CR 508.1f -> 508.1i: Tap declared attackers without Vigilance BEFORE paying attack costs
@@ -1701,7 +1936,7 @@ export function resolveCombatDamage(
 
   const damageToCreatures = new Map<
     string,
-    { amount: number; deathtouch: boolean; sourceId: string; sourceIds: string[] }
+    { amount: number; deathtouch: boolean; sourceId: string; sourceIds: string[]; spiderControllerId?: string }
   >();
   const damageToPlaneswalkers = new Map<
     string,
@@ -1752,6 +1987,20 @@ export function resolveCombatDamage(
     prev.amount += rep.finalAmount;
     prev.deathtouch = prev.deathtouch || deathtouch;
     if (sourceId && !prev.sourceIds.includes(sourceId)) prev.sourceIds.push(sourceId);
+    const srcInst = state.cards[sourceId];
+    if (srcInst && !srcInst.faceDown) {
+      const lChars = combatLayerMap?.[sourceId];
+      const srcIsCrea = lChars ? lChars.isCreature : isCreature(srcInst.card);
+      const srcTypeLine = (lChars?.typeLine ?? srcInst.card.typeLine).toLowerCase();
+      const srcKws = lChars?.keywords ?? srcInst.card.keywords ?? [];
+      const layerHasSpider =
+        (lChars?.subtypes ?? []).some((s) => s.toLowerCase() === 'spider') ||
+        /\bspider\b/.test(srcTypeLine) ||
+        (srcIsCrea && !lChars?.abilitiesRemoved && hasKeyword(srcKws, 'changeling'));
+      if (layerHasSpider || (srcIsCrea && hasInstanceSubtype(state, srcInst, 'spider'))) {
+        prev.spiderControllerId = srcInst.controllerId;
+      }
+    }
     damageToCreatures.set(actualTargetId, prev);
     return rep.finalAmount;
   };
@@ -2005,6 +2254,9 @@ export function resolveCombatDamage(
     }
     if (dmg.deathtouch) {
       setInternalTag(inst, 'deathtouch_damaged', '1');
+    }
+    if (dmg.spiderControllerId) {
+      setInternalTag(inst, `damaged_by_spider_t${state.turnNumber}`, dmg.spiderControllerId);
     }
     if (hasInternalTag(inst, 'strength_of_will_turn') && dmg.amount > 0) {
       inst.counters['+1/+1'] = (inst.counters['+1/+1'] ?? 0) + dmg.amount;

@@ -1975,8 +1975,8 @@ export function createTokenCardInstance(params: {
   toughness: number;
   colors: ManaColor[];
   typeLine?: string;
-  oracleText?: string;
   keywords?: string[];
+  oracleText?: string;
   tapped?: boolean;
   turnNumber: number;
 }): CardInstance {

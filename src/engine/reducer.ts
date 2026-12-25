@@ -61,6 +61,7 @@ import {
   executeDeclareBlockers,
   getEligibleAttackers,
   getEligibleBlockers,
+  getMustAttackEachCombatIds,
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
   resolveCombatDamage,
@@ -1886,9 +1887,152 @@ function hasUnlimitedHandSize(state: GameState, playerId: string): boolean {
   return false;
 }
 
-function emptyAllManaPools(state: GameState): void {
-  for (const p of state.players) {
-    p.manaPool = createEmptyManaPool();
+const MANA_WORD_TO_COLOR: Record<string, ManaColor> = {
+  white: 'W',
+  blue: 'U',
+  black: 'B',
+  red: 'R',
+  green: 'G',
+  colorless: 'C',
+};
+
+function emptyAllManaPools(
+  state: GameState,
+  options?: { isCleanup?: boolean; isEndOfCombat?: boolean }
+): void {
+  // Always prune expired temporary mana-retention tags on step/turn boundaries
+  if (options?.isCleanup || options?.isEndOfCombat) {
+    for (const id in state.cards) {
+      const c = state.cards[id];
+      if (!c?.notes) continue;
+      if (options.isCleanup && c.notes.includes('__keep_mana_eot:')) {
+        removeInternalTag(c, 'keep_mana_eot');
+      }
+      if ((options.isCleanup || options.isEndOfCombat) && c.notes.includes('__keep_mana_eoc:')) {
+        removeInternalTag(c, 'keep_mana_eoc');
+      }
+    }
+  }
+
+  const playersWithMana = state.players.filter((p) => hasFloatingMana(p));
+  if (playersWithMana.length === 0) return;
+
+  const layerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
+
+  // Scan battlefield ONCE for static unspent-mana keepers (Kruphix, Horizon Stone, Omnath, Leyline Tyrant, Electro, Ashling, Upwelling)
+  let globalKeepAll = false;
+  const keepAllAsColorlessByPlayer = new Set<string>();
+  const keepColorsByPlayer = new Map<string, Set<ManaColor>>();
+  const addKeepColor = (pid: string, color: ManaColor) => {
+    let set = keepColorsByPlayer.get(pid);
+    if (!set) {
+      set = new Set<ManaColor>();
+      keepColorsByPlayer.set(pid, set);
+    }
+    set.add(color);
+  };
+  const addKeepAllColors = (pid: string) => {
+    for (const c of ['W', 'U', 'B', 'R', 'G', 'C'] as const) addKeepColor(pid, c);
+  };
+
+  for (const id of state.zones.battlefield) {
+    const perm = state.cards[id];
+    if (!perm || perm.faceDown || isPhasedOut(perm)) continue;
+    if (layerMap?.[id]?.abilitiesRemoved) continue;
+    const pName = perm.card.name.toLowerCase();
+    const oracle = getActiveFaceOracleText(perm).toLowerCase();
+    if (
+      pName === 'upwelling' ||
+      /players\s+don't\s+lose\s+unspent\s+mana\s+as\s+steps\s+and\s+phases\s+end/.test(oracle)
+    ) {
+      globalKeepAll = true;
+      break;
+    }
+    if (
+      pName === 'kruphix, god of horizons' ||
+      pName === 'horizon stone' ||
+      /if\s+you\s+would\s+lose\s+unspent\s+mana,\s*that\s+mana\s+becomes\s+colorless\s+instead/.test(oracle)
+    ) {
+      keepAllAsColorlessByPlayer.add(perm.controllerId);
+    }
+    if (pName === 'omnath, locus of mana') {
+      addKeepColor(perm.controllerId, 'G');
+    }
+    if (
+      pName === 'leyline tyrant' ||
+      pName === 'electro, assaulting battery' ||
+      pName === 'ashling, flame dancer'
+    ) {
+      addKeepColor(perm.controllerId, 'R');
+    }
+    const staticKeepRegex =
+      /you\s+don't\s+lose\s+unspent\s+(?:(white|blue|black|red|green|colorless)\s+)?mana\s+as\s+steps\s+and\s+phases\s+end/gi;
+    let m: RegExpExecArray | null;
+    while ((m = staticKeepRegex.exec(oracle)) !== null) {
+      const colWord = m[1]?.toLowerCase();
+      if (colWord && MANA_WORD_TO_COLOR[colWord]) {
+        addKeepColor(perm.controllerId, MANA_WORD_TO_COLOR[colWord]);
+      } else {
+        addKeepAllColors(perm.controllerId);
+      }
+    }
+  }
+
+  // Scan temporary turn-scoped (`keep_mana_eot`) and combat-scoped (`keep_mana_eoc`, e.g. Firebending) mana retention tags.
+  // Format: `turn:colors` or `turn:colors:playerId` (explicit playerId prevents a stolen permanent from redirecting retention!).
+  if (!globalKeepAll && !options?.isCleanup) {
+    const inCombat = state.phase === 'combat' && !options?.isEndOfCombat;
+    const turnStr = String(state.turnNumber);
+    const applyRetentionTag = (c: CardInstance, raw: string, defaultCol: string) => {
+      const [tPart, colPart = defaultCol, explicitPid] = raw.split(':');
+      if (tPart === turnStr || tPart === '1' || tPart === 'true') {
+        const ownerPid = explicitPid || c.ownerId || c.controllerId;
+        if (colPart === 'ALL') addKeepAllColors(ownerPid);
+        else {
+          for (const tok of colPart.split(',')) {
+            const up = tok.trim().toUpperCase() as ManaColor;
+            if (up === 'W' || up === 'U' || up === 'B' || up === 'R' || up === 'G' || up === 'C') {
+              addKeepColor(ownerPid, up);
+            }
+          }
+        }
+      }
+    };
+    for (const id in state.cards) {
+      const c = state.cards[id];
+      if (!c?.notes) continue;
+      if (c.notes.includes('__keep_mana_eot:')) {
+        const raw = getInternalTagValue(c, 'keep_mana_eot');
+        if (raw) applyRetentionTag(c, raw, 'ALL');
+      }
+      if (inCombat && c.notes.includes('__keep_mana_eoc:')) {
+        const raw = getInternalTagValue(c, 'keep_mana_eoc');
+        if (raw) applyRetentionTag(c, raw, 'R');
+      }
+    }
+  }
+
+  for (const p of playersWithMana) {
+    if (globalKeepAll) continue;
+    const keepCols = keepColorsByPlayer.get(p.id);
+    const keepColorless = keepAllAsColorlessByPlayer.has(p.id);
+    if (!keepCols && !keepColorless) {
+      p.manaPool = createEmptyManaPool();
+      continue;
+    }
+    const nextPool = createEmptyManaPool();
+    for (const c of ['W', 'U', 'B', 'R', 'G', 'C'] as const) {
+      const amt = p.manaPool[c] ?? 0;
+      if (amt <= 0) continue;
+      if (keepCols?.has(c)) {
+        nextPool[c] += amt;
+      } else if (keepColorless) {
+        nextPool.C += amt;
+      }
+    }
+    p.manaPool = nextPool;
   }
 }
 
@@ -2387,7 +2531,12 @@ function collectGlobalFlashGrantors(
       pName === 'high fae trickster' ||
       pName === 'leyline of anticipation' ||
       pName === 'vedalken orrery' ||
-      /you\s+may\s+cast\s+spells\s+as\s+though\s+they\s+had\s+flash/.test(oracle);
+      /you\s+may\s+cast\s+(?:(?:nonland|any)\s+)?spells\s+as\s+though\s+they\s+had\s+flash/.test(oracle);
+
+    const hasRestrictedFlashOracle =
+      /you\s+may\s+cast\s+(?!spells\b|nonland\s+spells\b|any\s+spells\b)[^.\n]+?\s+as\s+though\s+they\s+had\s+flash/i.test(
+        oracle
+      );
 
     let firstSpellFilter: string | undefined;
     if (isRadagast) {
@@ -2397,7 +2546,12 @@ function collectGlobalFlashGrantors(
       firstSpellFilter = raw === '' ? 'any' : raw === 'instant or sorcery' ? 'instant_sorcery' : raw;
     }
 
-    if (!grantsAll && !firstSpellFilter && !GLOBAL_FLASH_GRANTOR_NAMES.has(pName)) {
+    if (
+      !grantsAll &&
+      !hasRestrictedFlashOracle &&
+      !firstSpellFilter &&
+      !GLOBAL_FLASH_GRANTOR_NAMES.has(pName)
+    ) {
       const compiled = compileCard(perm.card);
       grantsAll = compiled.effects.some(
         (e) =>
@@ -2432,6 +2586,66 @@ function collectGlobalFlashGrantors(
   return grantors;
 }
 
+function cardMatchesFlashClause(cardInst: CardInstance, rawClause: string): boolean {
+  let c = rawClause
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:your|other|any)\s+/, '')
+    .replace(/\s+(?:spells?|cards?)$/, '')
+    .trim();
+  if (!c) return false;
+  if (c === 'nonland') return !isLand(cardInst.card);
+  if (c === 'noncreature') return !isCreature(cardInst.card);
+  if (c === 'historic') {
+    return (
+      isArtifact(cardInst.card) ||
+      isLegendary(cardInst.card) ||
+      cardInst.card.typeLine.toLowerCase().includes('saga')
+    );
+  }
+  if (c === 'multicolored') return cardInst.card.colors.length >= 2;
+  if (c === 'colorless') return cardInst.card.colors.length === 0;
+
+  // Handle optional leading color word (e.g. "green creature", "blue instant", "black")
+  const colorMap: Record<string, ManaColor> = {
+    white: 'W',
+    blue: 'U',
+    black: 'B',
+    red: 'R',
+    green: 'G',
+  };
+  const colPrefix = c.match(/^(white|blue|black|red|green)(?:\s+(.+))?$/);
+  if (colPrefix) {
+    if (!cardInst.card.colors.includes(colorMap[colPrefix[1]])) return false;
+    if (!colPrefix[2]) return true;
+    c = colPrefix[2].trim();
+  }
+
+  if (c === 'creature') return isCreature(cardInst.card);
+  if (c === 'artifact') return isArtifact(cardInst.card);
+  if (c === 'enchantment') return isEnchantment(cardInst.card);
+  if (c === 'planeswalker') return isPlaneswalker(cardInst.card);
+  if (c === 'instant') return isInstant(cardInst.card);
+  if (c === 'sorcery') return isSorcery(cardInst.card);
+  if (c === 'legendary') return isLegendary(cardInst.card);
+  if (c === 'aura') return isAura(cardInst.card);
+  if (c === 'equipment') return isEquipment(cardInst.card);
+  if (c === 'permanent') return !isInstant(cardInst.card) && !isSorcery(cardInst.card);
+
+  // Subtype match (e.g. "ally", "spirit", "wizard", "dragon", "saga", "vehicle", "ninja", "rogue", "goblin", "elf")
+  const tl = cardInst.card.typeLine.toLowerCase();
+  const escaped = c.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (new RegExp(`\\b${escaped}\\b`).test(tl)) return true;
+  if (
+    !EXT_NON_CREATURE_SUBTYPES.has(c) &&
+    isCreature(cardInst.card) &&
+    hasKeyword(cardInst.card.keywords ?? [], 'changeling')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function matchesGlobalFlashGrantors(
   state: GameState,
   playerId: string,
@@ -2451,6 +2665,22 @@ function matchesGlobalFlashGrantors(
         return true;
       }
       continue;
+    }
+    // Generic CR restricted flash-grant parser ("You may cast Ally spells and artifact spells as though they had flash.",
+    // "You may cast creature spells as though they had flash.", "You may cast Spirit spells as though they had flash.", etc.)
+    const restrictedRegex =
+      /you\s+may\s+cast\s+([^.\n]+?)\s+as\s+though\s+they\s+had\s+flash/gi;
+    let rm: RegExpExecArray | null;
+    while ((rm = restrictedRegex.exec(oracle)) !== null) {
+      const clauseList = rm[1]
+        .split(/\s+and\/or\s+|\s+and\s+|\s+or\s+|,\s*/i)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const cl of clauseList) {
+        if (cardMatchesFlashClause(cardInst, cl)) {
+          return true;
+        }
+      }
     }
     if (
       (pName === 'teferi, mage of zhalfir' ||
@@ -3918,7 +4148,7 @@ function beginNewTurn(state: GameState, events: string[]): void {
 
   const fullManual = isFullManualMode(state);
   if (!fullManual) {
-    emptyAllManaPools(state);
+    emptyAllManaPools(state, { isCleanup: true });
   }
   setStep(state, 'untap');
   state.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
@@ -4286,7 +4516,7 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
   }
 
   if (!fullManual) {
-    emptyAllManaPools(state);
+    emptyAllManaPools(state, { isCleanup: true });
   }
   state.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
 
@@ -4367,7 +4597,10 @@ function advanceToNextStep(state: GameState, events: string[]): void {
 
   const fullManual = isFullManualMode(state);
   if (!fullManual) {
-    emptyAllManaPools(state);
+    emptyAllManaPools(state, {
+      isEndOfCombat: state.step === 'end_of_combat',
+      isCleanup: state.step === 'cleanup',
+    });
   }
   const active = state.players[state.activePlayerIndex];
 
@@ -4714,16 +4947,41 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       setStep(state, 'end_step');
       state.priorityPlayerIndex = state.activePlayerIndex;
       if (!fullManual && active) {
-        // Exile any tokens/permanents tagged `exile_at_end_step` (e.g. Valduk, Keeper of the Flame Elementals!)
+        // Exile or sacrifice any tokens/permanents tagged `exile_at_end_step` or `sac_at_end_step` (e.g. Valduk, Mobilize, delayed_sac_eot!)
+        const isTagDueThisEndStep = (rawTurn: string | null): boolean => {
+          if (rawTurn === null) return false;
+          if (rawTurn === '1' || rawTurn === 'true') return true;
+          const tNum = parseInt(rawTurn, 10);
+          return !Number.isNaN(tNum) && tNum <= state.turnNumber;
+        };
         for (const bfId of [...state.zones.battlefield]) {
           const perm = state.cards[bfId];
           if (!perm || isPhasedOut(perm)) continue;
           const eotTag = getInternalTagValue(perm, 'exile_at_end_step');
-          if (eotTag !== null && (eotTag === String(state.turnNumber) || eotTag === '1' || eotTag === 'true')) {
+          if (isTagDueThisEndStep(eotTag)) {
             moveCardToZone(state, bfId, 'exile', { events });
             const exMsg = `${perm.card.name} is exiled at the beginning of the end step.`;
             events.push(exMsg);
             appendLog(state, 'zone', exMsg, { actorPlayerId: perm.controllerId, cardName: perm.card.name });
+            continue;
+          }
+          const sacTag = getInternalTagValue(perm, 'sac_at_end_step');
+          if (isTagDueThisEndStep(sacTag)) {
+            const sacCtrl = perm.controllerId;
+            moveCardToZone(state, bfId, 'graveyard', {
+              events,
+              onDied: (deadId, deadCtrl, prevFace) =>
+                fireTriggers(
+                  state,
+                  'dies',
+                  { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+                  events
+                ),
+            });
+            fireTriggers(state, 'sacrifice', { sourceInstanceId: bfId, actorPlayerId: sacCtrl }, events);
+            const sacMsg = `${perm.card.name} is sacrificed at the beginning of the end step.`;
+            events.push(sacMsg);
+            appendLog(state, 'zone', sacMsg, { actorPlayerId: sacCtrl, cardName: perm.card.name });
           }
           // Berserk: "At the beginning of the next end step, destroy that creature if it attacked this turn."
           if (
@@ -4746,6 +5004,31 @@ function advanceToNextStep(state: GameState, events: string[]): void {
               });
               events.push(`${perm.card.name} is destroyed at the beginning of the end step (Berserk).`);
             }
+          }
+        }
+        // Return any exiled cards tagged `return_at_end_step` (e.g. Eerie Interlude, Waterbender's Restoration delayed blink!)
+        for (const exId of [...state.zones.exile]) {
+          const exCard = state.cards[exId];
+          if (!exCard || exCard.zone !== 'exile') continue;
+          const retTag = getInternalTagValue(exCard, 'return_at_end_step');
+          if (!retTag) continue;
+          const [retTurn, retCtrlRaw, retTapRaw] = retTag.split(':');
+          if (isTagDueThisEndStep(retTurn)) {
+            removeInternalTag(exCard, 'return_at_end_step');
+            const targetCtrl = retCtrlRaw && state.players.some((p) => p.id === retCtrlRaw && !p.eliminated)
+              ? retCtrlRaw
+              : exCard.ownerId;
+            exCard.controllerId = targetCtrl;
+            const forceTapped = retTapRaw === 'tapped';
+            const enterTapped = forceTapped || evaluateEnteredTapped(state, exId).entersTapped;
+            exCard.tapped = enterTapped;
+            exCard.summoningSick = isCreature(exCard.card);
+            exCard.enteredBattlefieldTurn = state.turnNumber;
+            moveCardToZone(state, exId, 'battlefield', { tapped: enterTapped, events });
+            const retMsg = `${exCard.card.name} returns from exile to the battlefield${enterTapped ? ' tapped' : ''} at the beginning of the end step.`;
+            events.push(retMsg);
+            appendLog(state, 'zone', retMsg, { actorPlayerId: targetCtrl, cardName: exCard.card.name, instanceId: exId });
+            fireTriggers(state, 'etb', { sourceInstanceId: exId, actorPlayerId: targetCtrl }, events);
           }
         }
         // Delayed Grave Betrayal returns: return exact marked creature cards still in ANY graveyard under controller's control!
@@ -7129,6 +7412,18 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         });
       }
 
+      // Honor "Until end of turn, you don't lose this mana as steps and phases end." on tapped mana abilities!
+      const tappedOracle = getActiveFaceOracleText(perm).replace(/\([^)]*\)/g, '');
+      if (/until\s+end\s+of\s+turn,\s*you\s+don't\s+lose\s+this\s+mana\s+as\s+steps\s+and\s+phases\s+end/i.test(tappedOracle)) {
+        const anchor = getStablePlayerTagAnchor(next, player.id) ?? perm;
+        if (anchor) {
+          const retainedCols = info.producesMultiBundle
+            ? Array.from(new Set(info.producesMultiBundle)).join(',')
+            : (tappedProducedColor ?? 'ALL');
+          setInternalTag(anchor, 'keep_mana_eot', `${next.turnNumber}:${retainedCols}:${player.id}`);
+        }
+      }
+
       fireTriggers(
         next,
         'tap_for_mana',
@@ -7489,7 +7784,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         targets,
         chosenModes: action.chosenModes,
         xValue:
-          rawCost.xCount > 0 || (action.xValue !== undefined && action.xValue > 0)
+          rawCost.xCount > 0 || action.xValue !== undefined
             ? xValue
             : undefined,
         automationTier: compiled.tier,
@@ -7686,6 +7981,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         if (!isSelfCast) continue;
         if (/\b(?:cascade|storm)\b/i.test(selfEff.description ?? '')) continue;
         if (next.stack.length > 40) break;
+        const selfCastXValue =
+          stackItem.xValue !== undefined
+            ? stackItem.xValue
+            : /where\s+x\s+is\s+the\s+amount\s+of\s+mana\s+spent\s+to\s+cast\s+it/i.test(selfEff.description ?? '')
+              ? totalManaSpent
+              : undefined;
         next.stack.push({
           id: `stk_${next.actionSequence}_${next.stack.length + 1}_${cardInst.instanceId}_cast`,
           kind: 'triggered_ability',
@@ -7695,7 +7996,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           card: cardInst.card,
           abilityText: selfEff.description,
           targets: targets.map((t) => ({ ...t })),
-          xValue: stackItem.xValue,
+          xValue: selfCastXValue,
           automationTier: selfEff.tier,
           compiledEffects: [selfEff],
           createdAtTurn: next.turnNumber,
@@ -8961,7 +9262,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
     case 'PASS_PRIORITY': {
       if (!hasPriority) return fail('You do not currently hold priority.');
-      // CR 701.38b / 508.1d: Active player cannot bypass Goad by passing out of declare_attackers with 0 attackers
+      // CR 701.38b / 508.1d: Active player cannot bypass Goad or attacks_each_combat by passing out of declare_attackers with 0 attackers
       if (
         next.step === 'declare_attackers' &&
         isActive &&
@@ -8971,6 +9272,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         const goadCheck = validateGoadAttackDeclarations(next, player.id, []);
         if (!goadCheck.ok) {
           return fail(goadCheck.error ?? 'Goaded creature must attack this combat.');
+        }
+        const mustAttackIds = getMustAttackEachCombatIds(next, player.id);
+        if (mustAttackIds.length > 0) {
+          const mustInst = next.cards[mustAttackIds[0]];
+          return fail(`${mustInst?.card.name ?? mustAttackIds[0]} must attack each combat if able.`);
         }
       }
       next.actionSequence += 1;
@@ -8989,6 +9295,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         const goadCheck = validateGoadAttackDeclarations(next, player.id, []);
         if (!goadCheck.ok) {
           return fail(goadCheck.error ?? 'Goaded creature must attack this combat.');
+        }
+        const mustAttackIds = getMustAttackEachCombatIds(next, player.id);
+        if (mustAttackIds.length > 0) {
+          const mustInst = next.cards[mustAttackIds[0]];
+          return fail(`${mustInst?.card.name ?? mustAttackIds[0]} must attack each combat if able.`);
         }
       }
       next.actionSequence += 1;
@@ -9218,7 +9529,8 @@ export function createSandboxGame(options: CreateSandboxGameOptions): GameState 
 
   for (const pOpt of options.players) {
     for (const placement of pOpt.placements ?? []) {
-      const beforeIds = new Set(Object.keys(state.cards));
+      const prevIds =
+        placement.isToken || placement.counters ? new Set(Object.keys(state.cards)) : null;
       const res = applyAction(state, {
         type: 'SANDBOX_SPAWN_CARD',
         playerId: actorId,
@@ -9232,14 +9544,18 @@ export function createSandboxGame(options: CreateSandboxGameOptions): GameState 
       });
       if (res.ok) {
         state = res.state;
-        if (placement.isToken || placement.counters) {
-          for (const id of Object.keys(state.cards)) {
-            if (beforeIds.has(id)) continue;
-            const inst = state.cards[id];
-            if (!inst) continue;
-            if (placement.isToken) inst.isToken = true;
+        if (prevIds) {
+          for (const cid of Object.keys(state.cards)) {
+            if (prevIds.has(cid)) continue;
+            const spawned = state.cards[cid];
+            if (!spawned) continue;
+            if (placement.isToken) spawned.isToken = true;
             if (placement.counters) {
-              inst.counters = { ...inst.counters, ...placement.counters };
+              for (const [ck, cv] of Object.entries(placement.counters)) {
+                if (typeof cv === 'number' && Number.isFinite(cv) && cv !== 0) {
+                  spawned.counters[ck] = cv;
+                }
+              }
             }
           }
         }

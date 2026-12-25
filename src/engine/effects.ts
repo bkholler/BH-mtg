@@ -51,6 +51,7 @@ import {
   getRequiredTargetForDynamicScriptId,
   handleNoncombatCreatureDamageHooks,
   isSpellUncounterable,
+  recordStackAffectedId,
 } from './dynamicRuntime';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import { parseManaCost } from './mana';
@@ -77,6 +78,7 @@ import {
   getInternalTagValue,
   getLastLifeGained,
   getStablePlayerTagAnchor,
+  hadLkiAbilitiesRemoved,
   hasPlayerAttackedThisTurn,
   isLegalAuraHost,
   moveCardToZone,
@@ -116,6 +118,7 @@ export interface TriggerContext {
   previousActiveFaceIndex?: number;
   enteredFromCast?: boolean;
   wasCast?: boolean;
+  leftGraveyard?: boolean;
   /** Controller of the spell or ability that destroyed the permanent (for Karmic Justice — NOT sacrifice or SBA!). */
   destroyedByPlayerId?: string;
   /** Stack item ID of the spell or ability that targeted a permanent (for Kira, Great Glass-Spinner). */
@@ -156,6 +159,14 @@ registerZoneTriggerHooks({
       state,
       'leaves_battlefield',
       { sourceInstanceId: instanceId, actorPlayerId: previousControllerId, previousActiveFaceIndex },
+      events
+    );
+  },
+  onLeftGraveyard: (state, instanceId, ownerId, events) => {
+    fireTriggers(
+      state,
+      'leaves_battlefield',
+      { sourceInstanceId: instanceId, actorPlayerId: ownerId, leftGraveyard: true },
       events
     );
   },
@@ -332,21 +343,33 @@ function normalizeDescWithSelf(description: string, cardName: string): string {
   let normalized = escaped.length >= 2
     ? description.replace(new RegExp(escaped, 'gi'), '~')
     : description;
-  // Handle short legendary names before comma (e.g. "Alela, Cunning Conqueror" -> "Alela")
+  // Handle short legendary names before comma (e.g. "Alela, Cunning Conqueror" -> "Alela"),
+  // " of " / " the " phrases (e.g. "Loran of the Third Path" -> "Loran", "Rosie Cotton of South Lane" -> "Rosie Cotton", "Ureni of the Unwritten" -> "Ureni"),
+  // and non-comma legendary names ("Kaalia of the Vast" -> "Kaalia", "Rhys the Exiled" -> "Rhys", "Elanor Gardner" -> "Elanor").
+  const nonLegendaryFirstWordRe = /^(?:The|A|An|This|That|Your|Each|Any|Agent|Angel|Ancient|Archfiend|Aven|Battle|Blighted|Blood|Bountiful|Brave|Cabal|Castle|Clever|Cloud|Coastal|Command|Copperhorn|Crypt|Curiosity|Darksteel|Dauthi|Deadeye|Dread|Elvish|Enduring|Eternal|Faerie|Favorable|Felidar|Fierce|Firemane|Flawless|Fortune|Frostcliff|Generous|Ghostly|Gilded|Glaring|Glen|Glimmer|Goldvein|Grand|Grave|Grim|Guardian|Hagra|Hammers|High|Honest|Hungering|Hydroid|Impact|Invisible|Iron|Ivory|Killer|Kuldotha|Laboratory|Lantern|Leyline|Lightmine|Lion|Liquimetal|Lunarch|Lupinflower|Maze|Midnight|Military|Minister|Mirror|Mistveil|Mockingbird|Molten|Monastery|Myriad|Mystic|Nesting|Night|Nimbus|No|Notorious|Nykthos|Oakhollow|Ocelot|Ogre|Orzhov|Paladin|Parting|Patchwork|Path|Pawn|Persistent|Phantasmal|Phoenix|Phyrexian|Placid|Polymorphist|Primordial|Prismatic|Professional|Professor|Prowess|Rathi|Realmwalker|Reassembling|Reckless|Reliquary|Restless|Retreat|Righteous|Rimewood|Rootcast|Rustvale|Sacred|Sanguine|Scoured|Scourge|Sculpting|Sea|Season|Second|Secret|Shambling|Shamanic|Shardmage|Sheltered|Shoreline|Silent|Silundi|Single|Skyhunter|Slayers|Solitary|Spark|Spellstutter|Sphere|Spirit|Split|Springleaf|Starfield|Starscape|Stitch|Stocking|Stone|Storm|Sunblast|Sundering|Sunhome|Sunlit|Sunset|Supreme|Suture|Talisman|Tangled|Tectonic|Teleportation|Tempest|Temple|Tender|Terramorphic|Terror|Thought|Three|Thriving|Thundering|Timely|Tome|Touch|Toxic|Tragic|Tramway|Treasure|Twinflame|Unbound|Undergrowth|Unstoppable|Utopia|Valakut|Vastwood|Vault|Vaultborn|Verdant|Village|Vineglimmer|Voice|Void|Volatile|Voracious|Warren|Wash|Waterlogged|Weapons|Wear|Weftstalker|Welcoming|Wild|Wilderness|Wind|Windborn|Windswept|Witch|Witty|Woe|Wooded|Woodland)$/i;
   if (frontName.includes(',')) {
     const shortName = frontName.split(',')[0].trim();
-    if (shortName.length >= 3) {
+    if (shortName.length >= 3 && !/^(?:the|a|an|this|that|your|each|any)$/i.test(shortName)) {
       normalized = normalized.replace(
         new RegExp(`\\b${shortName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'),
         '~'
       );
     }
   } else {
-    // Also handle non-comma legendary names ("Kaalia of the Vast" -> "Kaalia", "Rhys the Exiled" -> "Rhys", "Elanor Gardner" -> "Elanor")
+    const ofMatch = frontName.match(/^([A-Za-zÀ-ÖØ-öø-ÿ'’-]+(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ'’-]+)?)\s+(?:of|the)\s+/i);
+    if (ofMatch && ofMatch[1]) {
+      const ofShort = ofMatch[1].trim();
+      if (ofShort.length >= 4 && !nonLegendaryFirstWordRe.test(ofShort)) {
+        normalized = normalized.replace(
+          new RegExp(`\\b${ofShort.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'),
+          '~'
+        );
+      }
+    }
     const firstWordMatch = frontName.match(/^([A-Z][a-z'\u2019-]{2,})(?:\s+(?:of|the)\s+|\s+[A-Z][a-z'\u2019-]+)/);
     if (firstWordMatch) {
       const shortWord = firstWordMatch[1];
-      if (!/^(?:The|Agent|Angel|Ancient|Archfiend|Aven|Battle|Blighted|Blood|Bountiful|Brave|Cabal|Castle|Clever|Cloud|Coastal|Command|Copperhorn|Crypt|Curiosity|Darksteel|Dauthi|Deadeye|Dread|Elvish|Enduring|Eternal|Faerie|Favorable|Felidar|Fierce|Firemane|Flawless|Fortune|Frostcliff|Generous|Ghostly|Gilded|Glaring|Glen|Glimmer|Goldvein|Grand|Grave|Grim|Guardian|Hagra|Hammers|High|Honest|Hungering|Hydroid|Impact|Invisible|Iron|Ivory|Killer|Kuldotha|Laboratory|Lantern|Leyline|Lightmine|Lion|Liquimetal|Lunarch|Lupinflower|Maze|Midnight|Military|Minister|Mirror|Mistveil|Mockingbird|Molten|Monastery|Myriad|Mystic|Nesting|Night|Nimbus|No|Notorious|Nykthos|Oakhollow|Ocelot|Ogre|Orzhov|Paladin|Parting|Patchwork|Path|Pawn|Persistent|Phantasmal|Phoenix|Phyrexian|Placid|Polymorphist|Primordial|Prismatic|Professional|Professor|Prowess|Rathi|Realmwalker|Reassembling|Reckless|Reliquary|Restless|Retreat|Righteous|Rimewood|Rootcast|Rustvale|Sacred|Sanguine|Scoured|Scourge|Sculpting|Sea|Season|Second|Secret|Shambling|Shamanic|Shardmage|Sheltered|Shoreline|Silent|Silundi|Single|Skyhunter|Slayers|Solitary|Spark|Spellstutter|Sphere|Spirit|Split|Springleaf|Starfield|Starscape|Stitch|Stocking|Stone|Storm|Sunblast|Sundering|Sunhome|Sunlit|Sunset|Supreme|Suture|Talisman|Tangled|Tectonic|Teleportation|Tempest|Temple|Tender|Terramorphic|Terror|Thought|Three|Thriving|Thundering|Timely|Tome|Touch|Toxic|Tragic|Tramway|Treasure|Twinflame|Unbound|Undergrowth|Unstoppable|Utopia|Valakut|Vastwood|Vault|Vaultborn|Verdant|Village|Vineglimmer|Voice|Void|Volatile|Voracious|Warren|Wash|Waterlogged|Weapons|Wear|Weftstalker|Welcoming|Wild|Wilderness|Wind|Windborn|Windswept|Witch|Witty|Woe|Wooded|Woodland)$/i.test(shortWord)) {
+      if (!nonLegendaryFirstWordRe.test(shortWord)) {
         normalized = normalized.replace(
           new RegExp(`\\b${shortWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'gi'),
           '~'
@@ -372,6 +395,13 @@ function extractTriggerHeaderPart(description: string, cardName: string): string
   );
   if (etbLeadMatch) {
     return etbLeadMatch[1].trim();
+  }
+  // Preserve multi-comma spell type enumerations ("Whenever you cast an artifact, instant, or sorcery spell, ...")
+  const castLeadMatch = normalized.match(
+    /(?:^|[.\n]\s*)((?:[A-Za-z0-9'\s!-]{2,32}\s+—\s+)?when(?:ever)?\s+(?:you|an?\s+opponent|a\s+player)\s+casts?\s+[^.\n]+?\bspells?(?:\s+(?:from|during|with|of|other)\s+[^,.\n]+)*)(?:,|$)/i
+  );
+  if (castLeadMatch) {
+    return castLeadMatch[1].trim();
   }
   // If prefixed by keywords (e.g. "Deathtouch. Whenever a nontoken creature..."), jump to trigger keyword
   const leadMatch = normalized.match(
@@ -598,10 +628,19 @@ function cardHasSubtypeOrChangeling(
   rawTribe: string,
   getLayerMap?: LazyLayerMapGetter
 ): boolean {
-  const parts = rawTribe
+  const rawParts = rawTribe
     .split(/\||\s+or\s+/i)
     .map((p) => p.trim().toLowerCase().replace(/_/g, ' '))
     .filter(Boolean);
+  // CR 700.12: Outlaws are Assassins, Mercenaries, Pirates, Rogues, and Warlocks
+  const parts: string[] = [];
+  for (const p of rawParts) {
+    if (p === 'outlaw' || p === 'outlaws') {
+      parts.push('assassin', 'mercenary', 'pirate', 'rogue', 'warlock');
+    } else {
+      parts.push(p);
+    }
+  }
   if (parts.length === 0) return false;
 
   const layerMap = getLayerMap ? getLayerMap() : undefined;
@@ -1068,15 +1107,47 @@ const KNOWN_TRIGGER_SUBTYPES = [
   'dinosaur', 'pirate', 'samurai', 'ninja', 'assassin', 'eldrazi', 'phyrexian', 'noble', 'outlaw',
   'wolf', 'werewolf', 'fungus', 'treefolk', 'plant', 'hydra', 'sphinx', 'leviathan', 'kraken',
   'serpent', 'octopus', 'shark', 'dog', 'fox', 'mouse', 'rabbit', 'otter', 'frog', 'lizard',
-  'bat', 'raccoon', 'bird', 'horse', 'unicorn', 'pegasus', 'mount', 'vehicle', 'clue', 'food',
+  'bat', 'raccoon', 'horse', 'unicorn', 'pegasus', 'mount', 'vehicle', 'clue', 'food',
   'treasure', 'blood', 'map', 'shard', 'powerstone', 'saga', 'shrine', 'aura', 'equipment',
+  'dwarf', 'devil', 'mutant', 'spider', 'god', 'villain', 'lesson', 'klingon', 'hero', 'mercenary',
+  'warlock', 'archer', 'artificer', 'rebel', 'giant', 'orc', 'kithkin', 'bear', 'pest', 'avatar',
+  'construct', 'golem', 'minotaur', 'centaur', 'rhino', 'elephant', 'ox', 'boar', 'turtle', 'crab',
+  'drake', 'phoenix', 'imp', 'horror', 'ooze', 'skeleton', 'gorgon', 'troll', 'ogre', 'kobold',
+  'wurm', 'monk', 'advisor', 'bard', 'citizen', 'detective', 'scout', 'ranger', 'berserker',
+  'barbarian', 'minion', 'pilot', 'robot', 'alien', 'spacecraft', 'town', 'gate', 'desert',
+  'forest', 'island', 'plains', 'swamp', 'mountain', 'adventure', 'arcane', 'fish', 'snail',
+  'monkey', 'ape', 'sloth', 'hamster', 'vulcan', 'doctor', 'tyranid', 'necron', 'astartes',
 ] as const;
+
+const IRREGULAR_SUBTYPE_PLURALS: Record<string, string> = {
+  elf: 'elves',
+  wolf: 'wolves',
+  werewolf: 'werewolves',
+  dwarf: 'dwarves',
+  mouse: 'mice',
+  fungus: 'fungi',
+  sphinx: 'sphinxes',
+  fox: 'foxes',
+  octopus: 'octopuses',
+  hero: 'heroes',
+  phoenix: 'phoenixes',
+  ox: 'oxen',
+  merfolk: 'merfolk',
+  fish: 'fish',
+  plains: 'plains',
+  kithkin: 'kithkin',
+  eldrazi: 'eldrazi',
+  samurai: 'samurai',
+  ninja: 'ninjas',
+};
 
 function extractTriggerSubtypesFromHeader(headerLower: string): string[] {
   const cleaned = headerLower.replace(/\bnon-?[a-z]+\b/g, ' ');
   const found: string[] = [];
   for (const sub of KNOWN_TRIGGER_SUBTYPES) {
-    const plural = sub.endsWith('y') && !/[aeiou]y$/.test(sub) ? `${sub.slice(0, -1)}ies` : `${sub}s`;
+    const plural =
+      IRREGULAR_SUBTYPE_PLURALS[sub] ??
+      (sub.endsWith('y') && !/[aeiou]y$/.test(sub) ? `${sub.slice(0, -1)}ies` : `${sub}s`);
     const re = new RegExp(`\\b(?:${sub}|${plural})\\b`, 'i');
     if (re.test(cleaned)) {
       found.push(sub);
@@ -1085,12 +1156,99 @@ function extractTriggerSubtypesFromHeader(headerLower: string): string[] {
   return found;
 }
 
+/**
+ * Shared attack-trigger qualifier filter enforcing power thresholds, total-power thresholds,
+ * Ferocious ("while you control a creature with power N or greater"), and subtype filters.
+ */
+function checkAttackQualifiers(
+  state: GameState,
+  perm: CardInstance,
+  attacker: CardInstance,
+  hdrLower: string,
+  getLayerMap?: LazyLayerMapGetter
+): boolean {
+  const lMap = getLayerMap ? getLayerMap() : undefined;
+
+  // "while you control a creature with power N or greater" (Ferocious!)
+  const whileCtrlPow = hdrLower.match(
+    /\bwhile\s+you\s+control\s+a\s+creature\s+with\s+power\s+(\d+)\s+or\s+greater\b/
+  );
+  if (whileCtrlPow) {
+    const minPow = parseInt(whileCtrlPow[1], 10);
+    const hasQualifying = state.zones.battlefield.some((id) => {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== perm.controllerId || !isActiveCreature(c, state.turnNumber)) {
+        return false;
+      }
+      return (getEffectivePowerToughness(state, id, lMap)?.power ?? 0) >= minPow;
+    });
+    if (!hasQualifying) return false;
+  }
+
+  // "while creatures you control have total power N or greater" (e.g. Tactical Officer)
+  const whileTotalPow = hdrLower.match(
+    /\bwhile\s+creatures\s+you\s+control\s+have\s+total\s+power\s+(\d+)\s+or\s+greater\b/
+  );
+  if (whileTotalPow) {
+    const minTotal = parseInt(whileTotalPow[1], 10);
+    let total = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.controllerId !== perm.controllerId || !isActiveCreature(c, state.turnNumber)) {
+        continue;
+      }
+      total += Math.max(0, getEffectivePowerToughness(state, id, lMap)?.power ?? 0);
+    }
+    if (total < minTotal) return false;
+  }
+
+  // "with creatures with total power N or greater" (e.g. Desert Were-Worm)
+  const atkTotalPow = hdrLower.match(/\bwith\s+total\s+power\s+(\d+)\s+or\s+greater\b/);
+  if (atkTotalPow && !whileTotalPow) {
+    const minTotal = parseInt(atkTotalPow[1], 10);
+    const atkIds =
+      state.combat.attackers.length > 0
+        ? state.combat.attackers.map((a) => a.attackerId)
+        : [attacker.instanceId];
+    let total = 0;
+    for (const aid of atkIds) {
+      const ac = state.cards[aid];
+      if (!ac || ac.controllerId !== attacker.controllerId) continue;
+      total += Math.max(0, getEffectivePowerToughness(state, aid, lMap)?.power ?? 0);
+    }
+    if (total < minTotal) return false;
+  }
+
+  // Individual creature power threshold ("with power N or greater" / "with power N or less")
+  if (!whileCtrlPow && !whileTotalPow && !atkTotalPow) {
+    const powGte = hdrLower.match(/\bwith\s+power\s+(\d+)\s+or\s+greater\b/);
+    if (powGte) {
+      const minPow = parseInt(powGte[1], 10);
+      const atkPow = getEffectivePowerToughness(state, attacker.instanceId, lMap)?.power ?? 0;
+      if (atkPow < minPow) return false;
+    }
+    const powLte = hdrLower.match(/\bwith\s+power\s+(\d+)\s+or\s+less\b/);
+    if (powLte) {
+      const maxPow = parseInt(powLte[1], 10);
+      const atkPow = getEffectivePowerToughness(state, attacker.instanceId, lMap)?.power ?? 99;
+      if (atkPow > maxPow) return false;
+    }
+  }
+
+  // "non-Human" check
+  if (/\bnon-?human\b/.test(hdrLower) && cardHasSubtypeOrChangeling(state, attacker, 'human', getLayerMap)) {
+    return false;
+  }
+
+  return true;
+}
+
 /** Track per-player draws seen this turn by `perm` and evaluate extra/2nd/3rd draw rules accurately. */
 function checkPerTurnDrawTrigger(
   state: GameState,
   perm: CardInstance,
   actorPlayerId: string | undefined,
-  mode: 'second' | 'third' | 'extra',
+  mode: 'second' | 'third' | 'extra' | 'first_or_second',
   onlyDuringActorsTurn = false
 ): boolean {
   if (!actorPlayerId) return false;
@@ -1108,6 +1266,9 @@ function checkPerTurnDrawTrigger(
     // On an opponent's own turn, their 1st draw is their draw-step draw (skip);
     // on ANY other player's turn, even their 1st draw is an extra draw (triggers)!
     return !(isActorsTurn && nextCount === 1);
+  }
+  if (mode === 'first_or_second') {
+    return nextCount === 1 || nextCount === 2;
   }
   if (mode === 'third') {
     return nextCount === 3;
@@ -1182,16 +1343,16 @@ function matchesTriggerByKind(
   const scopeIsOwn = hdr?.actorScope === 'you' || hdr?.actorScope === 'self';
   const scopeIsOpp = hdr?.actorScope === 'opponent';
   const excludeSelf = Boolean(hdr?.excludeSelf);
-  const nontokenOnly = Boolean(hdr?.nontokenOnly);
   const filterStr = (hdr?.subjectFilter ?? '').toLowerCase();
-  const rawHdrLower = (hdr?.rawHeader ?? effDescription).toLowerCase();
+  const rawHdrLower = (hdr?.rawHeader ?? extractTriggerHeaderPart(effDescription, perm.card.name) ?? effDescription).toLowerCase();
+  const nontokenOnly = Boolean(hdr?.nontokenOnly) || /\bnontoken\b/.test(rawHdrLower);
 
   switch (condition) {
     case 'etb': {
       const entered = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!entered) return false;
       const isSelf = context.sourceInstanceId === perm.instanceId;
-      if (nontokenOnly && entered.isToken) return false;
+      if (nontokenOnly && entered.isToken && !(isSelf && /\bor\s+another\s+nontoken\b/.test(rawHdrLower))) return false;
       // CR 111.1 / 601.2 / 603.4: "if it / he / she / they / this <type> was cast" / "if you cast it" requires entering from a cast spell (not blink, reanimate, or token copy).
       const fromCast = Boolean(context.enteredFromCast || context.wasCast);
       if (requiresEnteredFromCast(effDescription, perm.card.name) && (!fromCast || entered.isToken)) {
@@ -1240,41 +1401,55 @@ function matchesTriggerByKind(
             if (entered.controllerId !== perm.controllerId) return false;
           }
           if (excludeSelf && isSelf) return false;
-          const filterWords = filterStr.replace(/_/g, ' ');
+          const isSelfOrAnotherClause = /\bthis\s+(?:creature|artifact|enchantment|permanent)\s+or\s+another\b/.test(rawHdrLower);
+          if (isSelf && isSelfOrAnotherClause) {
+            return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
+          }
+          const filterWords = (
+            isSelfOrAnotherClause
+              ? rawHdrLower.replace(/\bthis\s+(?:creature|artifact|enchantment|permanent)\s+or\s+another\b/, '')
+              : filterStr.replace(/_/g, ' ')
+          ).trim();
           if (!checkColorFilter(entered.card, filterWords)) return false;
-          if (filterStr.includes('legendary') && !isLegendary(entered.card)) return false;
+          if (/\blegendary\b/.test(filterWords) && !isLegendary(entered.card)) return false;
           if (
-            filterStr.includes('historic') &&
+            /\bhistoric\b/.test(filterWords) &&
             !isArtifact(entered.card) &&
             !isLegendary(entered.card) &&
             !entered.card.typeLine.toLowerCase().includes('saga')
           ) {
             return false;
           }
-          if (filterStr.includes('equipment') && !entered.card.typeLine.toLowerCase().includes('equipment')) {
+          if (/\bequipment\b/.test(filterWords) && !entered.card.typeLine.toLowerCase().includes('equipment')) {
             return false;
           }
-          if (filterStr.includes('aura') && !isAura(entered.card)) return false;
-          if (filterStr.includes('artifact_creature') && (!enteredIsArt || !enteredIsCrea)) {
+          if (/\bauras?\b/.test(filterWords) && !isAura(entered.card)) return false;
+          if (/\bartifact\s+creatures?\b/.test(filterWords) && (!enteredIsArt || !enteredIsCrea)) {
             return false;
           }
-          if (
-            filterStr.includes('enchantment_creature') &&
-            (!enteredIsEnch || !enteredIsCrea)
-          ) {
+          if (/\benchantment\s+creatures?\b/.test(filterWords) && (!enteredIsEnch || !enteredIsCrea)) {
             return false;
           }
-          if (filterStr.includes('nonland') && enteredIsLand) return false;
-          if (filterStr.includes('creature') && !enteredIsCrea) return false;
+          if (/\bartifacts?\b/.test(filterWords) && !/\bartifact\s+creatures?\b/.test(filterWords) && !enteredIsArt) {
+            return false;
+          }
+          if (/\benchantments?\b/.test(filterWords) && !/\benchantment\s+creatures?\b/.test(filterWords) && !enteredIsEnch) {
+            return false;
+          }
+          if (/\blands?\b/.test(filterWords) && !/\bnonland\b/.test(filterWords) && !enteredIsLand) {
+            return false;
+          }
+          if (/\bnonland\b/.test(filterWords) && enteredIsLand) return false;
+          if (/\bcreatures?\b/.test(filterWords) && !enteredIsCrea) return false;
           const enteredTlLow = (getLayerMap?.()?.[entered.instanceId]?.typeLine ?? entered.card.typeLine).toLowerCase();
           if (/\bswamp\b/.test(rawHdrLower) && !enteredTlLow.includes('swamp')) return false;
           if (/\bisland\b/.test(rawHdrLower) && !enteredTlLow.includes('island')) return false;
           if (/\bplains\b/.test(rawHdrLower) && !enteredTlLow.includes('plains')) return false;
           if (/\bmountain\b/.test(rawHdrLower) && !enteredTlLow.includes('mountain')) return false;
           if (/\bforest\b/.test(rawHdrLower) && !enteredTlLow.includes('forest')) return false;
-          if (filterStr.includes('chosen_type') || /\bchosen\s+type\b/.test(rawHdrLower)) {
+          if (filterStr.includes('chosen_type') || /\bchosen\s+(?:creature\s+)?type\b/.test(rawHdrLower)) {
             const chosenType = getInternalTagValue(perm, 'chosen_type');
-            if (chosenType && !cardHasSubtypeOrChangeling(state, entered, chosenType, getLayerMap)) return false;
+            if (!chosenType || !cardHasSubtypeOrChangeling(state, entered, chosenType, getLayerMap)) return false;
           }
           const kwMatch = rawHdrLower.match(
             /\bwith\s+(flying|trample|haste|lifelink|deathtouch|vigilance|menace|first\s+strike|double\s+strike|reach|hexproof|indestructible|defender|flash)\b/
@@ -1304,10 +1479,28 @@ function matchesTriggerByKind(
           if (scopeIsOwn && entered.controllerId !== perm.controllerId) return false;
           if (scopeIsOpp && entered.controllerId === perm.controllerId) return false;
           return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
-        case 'own_creature_etb':
+        case 'v4_evolve': {
+          // CR 702.100a: Whenever another creature enters under your control, if it has greater power or toughness than this creature
+          if (isSelf || !enteredIsCrea || entered.controllerId !== perm.controllerId) return false;
+          const lMap = getLayerMap ? getLayerMap() : undefined;
+          const selfPt = getEffectivePowerToughness(state, perm.instanceId, lMap);
+          const entPt = getEffectivePowerToughness(state, entered.instanceId, lMap);
+          if (!selfPt || !entPt) return false;
+          return entPt.power > selfPt.power || entPt.toughness > selfPt.toughness;
+        }
+        case 'own_creature_etb': {
           if (!enteredIsCrea || entered.controllerId !== perm.controllerId) return false;
           if (excludeSelf && isSelf) return false;
+          if (effId.includes('evolve') || /^evolve\b/.test(rawHdrLower)) {
+            if (isSelf) return false;
+            const lMap = getLayerMap ? getLayerMap() : undefined;
+            const selfPt = getEffectivePowerToughness(state, perm.instanceId, lMap);
+            const entPt = getEffectivePowerToughness(state, entered.instanceId, lMap);
+            if (!selfPt || !entPt) return false;
+            return entPt.power > selfPt.power || entPt.toughness > selfPt.toughness;
+          }
           return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
+        }
         case 'opponent_creature_etb':
           if (!enteredIsCrea || entered.controllerId === perm.controllerId) return false;
           return checkEtbStatQualifiers(state, entered, rawHdrLower, getLayerMap);
@@ -1346,7 +1539,14 @@ function matchesTriggerByKind(
       const dead = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!dead) return false;
       const isSelf = context.sourceInstanceId === perm.instanceId;
-      if (nontokenOnly && dead.isToken) return false;
+      if (nontokenOnly && dead.isToken && !(isSelf && /\bor\s+another\s+nontoken\b/.test(rawHdrLower))) return false;
+      if (/\bduring\s+your\s+turn\b/.test(rawHdrLower)) {
+        const activeP = state.players[state.activePlayerIndex];
+        if (activeP?.id !== perm.controllerId) return false;
+      }
+      if (/\bowned\s+by\s+another\s+player\b/.test(rawHdrLower) && dead.ownerId === perm.controllerId) {
+        return false;
+      }
       if (/\bdealt\s+damage\s+by\s+(?:~|this\s+creature|it)\s+this\s+turn\b/.test(rawHdrLower)) {
         const deadWasCrea = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isCreature : isCreature(dead.card);
         return !isSelf && deadWasCrea && wasCreatureDamagedBySourceThisTurn(state, dead, perm.instanceId);
@@ -1425,6 +1625,15 @@ function matchesTriggerByKind(
     case 'leaves_battlefield': {
       const left = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       const isSelf = context.sourceInstanceId === perm.instanceId;
+      const isGyLeaveTrig = /\bleaves?\s+your\s+graveyard\b/.test(rawHdrLower);
+      if (context.leftGraveyard) {
+        if (!isGyLeaveTrig || !left) return false;
+        if (context.actorPlayerId !== perm.controllerId) return false;
+        if (/\bcreature\s+cards?\b/.test(rawHdrLower) && !isCreature(left.card)) return false;
+        if (/\bartifact\s+cards?\b/.test(rawHdrLower) && !isArtifact(left.card)) return false;
+        return true;
+      }
+      if (isGyLeaveTrig) return false;
       if (/\bduring\s+your\s+turn\b/.test(rawHdrLower)) {
         const activeP = state.players[state.activePlayerIndex];
         if (activeP?.id !== perm.controllerId) return false;
@@ -1464,7 +1673,47 @@ function matchesTriggerByKind(
         return true;
       }
       if (kind === 'self_attacks' || kind === 'self_etb_or_attacks') {
-        return isSelf;
+        if (!isSelf) return false;
+        // CR 702.134a Mentor: requires another attacking creature you control with strictly lesser power
+        if (effId.includes(':mentor') || /^mentor\b/.test(rawHdrLower)) {
+          if (state.combat.attackers.length > 0) {
+            const lMap = getLayerMap ? getLayerMap() : undefined;
+            const myPow = getEffectivePowerToughness(state, perm.instanceId, lMap)?.power ?? 0;
+            const hasLesserAlly = state.combat.attackers.some((a) => {
+              if (a.attackerId === perm.instanceId) return false;
+              const ally = state.cards[a.attackerId];
+              if (!ally || ally.controllerId !== perm.controllerId) return false;
+              return (getEffectivePowerToughness(state, ally.instanceId, lMap)?.power ?? 0) < myPow;
+            });
+            if (!hasLesserAlly) return false;
+          }
+        }
+        // CR 702.149a Training: requires another attacking creature you control with strictly greater power
+        if (effId.includes(':training') || /^training\b/.test(rawHdrLower)) {
+          if (state.combat.attackers.length > 0) {
+            const lMap = getLayerMap ? getLayerMap() : undefined;
+            const myPow = getEffectivePowerToughness(state, perm.instanceId, lMap)?.power ?? 0;
+            const hasGreaterAlly = state.combat.attackers.some((a) => {
+              if (a.attackerId === perm.instanceId) return false;
+              const ally = state.cards[a.attackerId];
+              if (!ally || ally.controllerId !== perm.controllerId) return false;
+              return (getEffectivePowerToughness(state, ally.instanceId, lMap)?.power ?? 0) > myPow;
+            });
+            if (!hasGreaterAlly) return false;
+          }
+        }
+        // CR 702.105a Dethrone: defending player must have the most life (or tied), and MUST attack a player (NOT a planeswalker!)
+        if (effId.includes(':dethrone') || /^dethrone\b/.test(rawHdrLower)) {
+          const atkEntry = state.combat.attackers.find((a) => a.attackerId === attacker.instanceId);
+          if (atkEntry?.defendingPlaneswalkerId || context.attackingPlaneswalker) return false;
+          const defId = atkEntry?.defendingPlayerId ?? context.targetPlayerId;
+          if (!defId) return false;
+          const defPlayer = state.players.find((p) => p.id === defId && !p.eliminated);
+          if (!defPlayer) return false;
+          const maxLife = Math.max(...state.players.filter((p) => !p.eliminated).map((p) => p.life));
+          if (defPlayer.life < maxLife) return false;
+        }
+        return checkAttackQualifiers(state, perm, attacker, rawHdrLower, getLayerMap);
       }
       if (kind === 'equipped_creature_attacks' || kind === 'enchanted_creature_attacks') {
         return perm.attachedTo === attacker.instanceId;
@@ -1488,6 +1737,18 @@ function matchesTriggerByKind(
           if (attacker.controllerId !== perm.controllerId) return false;
         }
         if (/\bartifact\s+creatures?\b/.test(rawHdrLower) && !isArtifact(attacker.card)) return false;
+        // Extract ONLY trigger header + any pre-comma `while`/`if` condition clause — NEVER feed post-comma effect body into checkAttackQualifiers!
+        const descLow = (effDescription ?? '').toLowerCase();
+        const preCommaDesc = descLow.split(',')[0] ?? '';
+        const atkFullHdr = preCommaDesc.includes('attack') ? `${rawHdrLower} ${preCommaDesc}` : rawHdrLower;
+        if (!checkAttackQualifiers(state, perm, attacker, atkFullHdr, getLayerMap)) return false;
+        const atkWithSubs = extractTriggerSubtypesFromHeader(rawHdrLower);
+        if (
+          atkWithSubs.length > 0 &&
+          !atkWithSubs.some((sub) => cardHasSubtypeOrChangeling(state, attacker, sub, getLayerMap))
+        ) {
+          return false;
+        }
         const cntMatch = rawHdrLower.match(/\bwith\s+(two|three|four|five|\d+)\s+or\s+more\b/);
         if (cntMatch) {
           const wordMap: Record<string, number> = { two: 2, three: 3, four: 4, five: 5 };
@@ -1503,13 +1764,15 @@ function matchesTriggerByKind(
       if (kind === 'own_creatures_attack') {
         if (excludeSelf && isSelf) return false;
         if (!isCreature(attacker.card) || attacker.controllerId !== perm.controllerId) return false;
-        if (/\bnon-?human\b/.test(rawHdrLower) && cardHasSubtypeOrChangeling(state, attacker, 'human')) {
-          return false;
-        }
+        if (!checkAttackQualifiers(state, perm, attacker, rawHdrLower, getLayerMap)) return false;
         if (/\bartifact\s+creatures?\b/.test(rawHdrLower) && !isArtifact(attacker.card)) return false;
-        if (/\bchosen\s+type\b/.test(rawHdrLower)) {
+        if (/\bchosen\s+(?:creature\s+)?type\b/.test(rawHdrLower)) {
           const chosenType = getInternalTagValue(perm, 'chosen_type');
-          if (chosenType && !cardHasSubtypeOrChangeling(state, attacker, chosenType)) return false;
+          if (!chosenType || !cardHasSubtypeOrChangeling(state, attacker, chosenType, getLayerMap)) return false;
+        }
+        const atkSubs = extractTriggerSubtypesFromHeader(rawHdrLower);
+        if (atkSubs.length > 0 && !atkSubs.some((sub) => cardHasSubtypeOrChangeling(state, attacker, sub, getLayerMap))) {
+          return false;
         }
         if (/\bone\s+or\s+more\b/.test(rawHdrLower)) {
           return claimAttackBatchOnce(state, perm, effId);
@@ -1728,9 +1991,12 @@ function matchesTriggerByKind(
         if (filterStr.includes('instant') && !filterStr.includes('sorcery') && !isInstant(spell.card)) return false;
         if (filterStr.includes('sorcery') && !filterStr.includes('instant') && !isSorcery(spell.card)) return false;
         if (filterStr.includes('with_x') && !(spell.card.manaCost ?? '').toUpperCase().includes('{X}')) return false;
-        if (filterStr.includes('chosen_type') || /\bchosen\s+type\b/.test(rawHdrLower)) {
+        if (filterStr.includes('chosen_type') || /\bchosen\s+(?:creature\s+)?type\b/.test(rawHdrLower)) {
+          const isCreaOrKindred =
+            isCreature(spell.card) || /\b(?:kindred|tribal)\b/i.test(spell.card.typeLine);
+          if (!isCreaOrKindred) return false;
           const chosenType = getInternalTagValue(perm, 'chosen_type');
-          if (!chosenType || !cardHasSubtypeOrChangeling(state, spell, chosenType)) return false;
+          if (!chosenType || !cardHasSubtypeOrChangeling(state, spell, chosenType, getLayerMap)) return false;
         }
         const powGte = filterStr.match(/power_(\d+)_or_greater/) ?? rawHdrLower.match(/power\s+(\d+)\s+or\s+greater/);
         if (powGte && (!isCreature(spell.card) || parseStatNumber(spell.card.power) < parseInt(powGte[1], 10))) {
@@ -1756,10 +2022,13 @@ function matchesTriggerByKind(
         if (/\bfrom\s+anywhere\s+other\s+than\s+(?:your\s+)?hand\b|\bother\s+than\s+(?:your\s+)?hand\b/.test(rawHdrLower)) {
           return Boolean(context.castFromZone && context.castFromZone !== 'hand');
         }
-        if (/\bchosen\s+type\b/.test(rawHdrLower)) {
+        if (/\bchosen\s+(?:creature\s+)?type\b/.test(rawHdrLower)) {
+          const isCreaOrKindred =
+            isCreature(spell.card) || /\b(?:kindred|tribal)\b/i.test(spell.card.typeLine);
+          if (!isCreaOrKindred) return false;
           const chosenType = getInternalTagValue(perm, 'chosen_type');
-          if (!chosenType) return false;
-          return cardHasSubtypeOrChangeling(state, spell, chosenType);
+          if (!chosenType || !cardHasSubtypeOrChangeling(state, spell, chosenType, getLayerMap)) return false;
+          return true;
         }
         if (/\bwithout\s+paying\s+its\s+mana\s+cost\b/.test(rawHdrLower)) {
           return false;
@@ -1823,6 +2092,8 @@ function matchesTriggerByKind(
         const mode =
           kind === 'v4_opp_extra_draw'
             ? 'extra'
+            : /\bfirst\s+or\s+second\s+card\b/.test(rawHdrLower)
+            ? 'first_or_second'
             : /\b(?:third|3rd)\s+card\b/.test(rawHdrLower)
             ? 'third'
             : 'second';
@@ -1843,18 +2114,38 @@ function matchesTriggerByKind(
     }
 
     case 'sacrifice': {
+      const sacCard = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       const sacCardData =
         context.sacrificedCard ??
         (context.sourceInstanceId
-          ? state.cards[context.sourceInstanceId]?.card ?? getDeletedTokenCardSnapshot(state, context.sourceInstanceId)
+          ? sacCard?.card ?? getDeletedTokenCardSnapshot(state, context.sourceInstanceId)
           : undefined);
       if (scopeIsOwn && context.actorPlayerId !== perm.controllerId) return false;
       if (scopeIsOpp && context.actorPlayerId === perm.controllerId) return false;
+      if (nontokenOnly && (sacCard?.isToken || (!sacCard && Boolean(context.sourceInstanceId && getDeletedTokenCardSnapshot(state, context.sourceInstanceId))))) {
+        return false;
+      }
       const needsTypeFilter =
         /\b(?:artifact|creature|treasure|clue|foods?|land)\b/.test(rawHdrLower) &&
         !/\bpermanent\b/.test(rawHdrLower);
       if (!sacCardData) {
         return !needsTypeFilter;
+      }
+      const sacColorPairs: Array<[RegExp, ManaColor]> = [
+        [/\bwhite\b/, 'W'],
+        [/\bblue\b/, 'U'],
+        [/\bblack\b/, 'B'],
+        [/\bred\b/, 'R'],
+        [/\bgreen\b/, 'G'],
+      ];
+      const sacReqCols = sacColorPairs.filter(([re]) => re.test(rawHdrLower)).map(([, col]) => col);
+      if (sacReqCols.length > 0) {
+        const isOr = /\b(?:white|blue|black|red|green)\s+or\s+(?:white|blue|black|red|green)\b/.test(rawHdrLower);
+        if (isOr) {
+          if (!sacReqCols.some((c) => sacCardData.colors.includes(c))) return false;
+        } else if (!sacReqCols.every((c) => sacCardData.colors.includes(c))) {
+          return false;
+        }
       }
       if (/\bartifact\s+or\s+creature\b|\bcreature\s+or\s+artifact\b/.test(rawHdrLower)) {
         if (!isArtifact(sacCardData) && !isCreature(sacCardData)) return false;
@@ -2040,6 +2331,22 @@ export function matchesScriptedTrigger(
       if (isSelf || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
       return (getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined)?.power ?? 99) <= 2;
     }
+    if (/^evolve\b/.test(desc.trim()) || /\bevolve\s*[—.]/.test(desc)) {
+      // CR 702.100a: Whenever another creature enters under your control, if it has greater power or toughness than this creature
+      if (isSelf || !enteredIsCrea || entered.controllerId !== perm.controllerId) return false;
+      const lMap = getLayerMap ? getLayerMap() : undefined;
+      const selfPt = getEffectivePowerToughness(state, perm.instanceId, lMap);
+      const entPt = getEffectivePowerToughness(state, entered.instanceId, lMap);
+      if (!selfPt || !entPt) return false;
+      return entPt.power > selfPt.power || entPt.toughness > selfPt.toughness;
+    }
+    if (
+      /^living\s+weapon\b|^for\s+mirrodin\b|^job\s+select\b|^hideaway\b|^backup\s+\d+\b/.test(
+        desc.trim()
+      )
+    ) {
+      return isSelf;
+    }
     if (nameLower === 'authority of the consuls') {
       return !isSelf && isCreature(entered.card) && entered.controllerId !== perm.controllerId;
     }
@@ -2060,7 +2367,7 @@ export function matchesScriptedTrigger(
     if (nameLower === 'kindred discovery') {
       if (isSelf || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
       const chosenType = getInternalTagValue(perm, 'chosen_type');
-      return chosenType ? cardHasSubtypeOrChangeling(state, entered, chosenType, getLayerMap) : true;
+      return Boolean(chosenType && cardHasSubtypeOrChangeling(state, entered, chosenType, getLayerMap));
     }
     if (nameLower === 'weftstalker ardent') {
       return !isSelf && entered.controllerId === perm.controllerId && (isCreature(entered.card) || isArtifact(entered.card));
@@ -2170,9 +2477,6 @@ export function matchesScriptedTrigger(
         entered.card.typeLine.toLowerCase().includes('food')
       );
     }
-    if (nameLower === 'scurry oak' && eff.id.includes('_evolve')) {
-      return !isSelf && isCreature(entered.card) && entered.controllerId === perm.controllerId;
-    }
     if (nameLower === 'soul of the harvest') {
       return !isSelf && !entered.isToken && isCreature(entered.card) && entered.controllerId === perm.controllerId;
     }
@@ -2180,7 +2484,9 @@ export function matchesScriptedTrigger(
 
   if (condition === 'beginning_of_combat') {
     if (nameLower === 'helm of the host') {
-      return context.actorPlayerId === perm.controllerId && Boolean(perm.attachedTo && state.cards[perm.attachedTo]?.zone === 'battlefield');
+      // CR 603.4: Helm of the Host has NO intervening-if clause — it always triggers at your beginning of combat
+      // (and simply creates no token on resolution if not attached to a creature).
+      return context.actorPlayerId === perm.controllerId;
     }
     if (nameLower === 'unnatural growth') {
       return true;
@@ -2278,7 +2584,7 @@ export function matchesScriptedTrigger(
     if (nameLower === 'kindred discovery') {
       if (!isCreature(attacker.card) || attacker.controllerId !== perm.controllerId) return false;
       const chosenType = getInternalTagValue(perm, 'chosen_type');
-      return chosenType ? cardHasSubtypeOrChangeling(state, attacker, chosenType) : true;
+      return Boolean(chosenType && cardHasSubtypeOrChangeling(state, attacker, chosenType));
     }
     if (nameLower === 'mangara, the diplomat') {
       if (attacker.controllerId === perm.controllerId) return false;
@@ -2317,6 +2623,37 @@ export function matchesScriptedTrigger(
           : parseInt(getInternalTagValue(attacker, 'declared_attackers_batch') ?? '0', 10) || 0;
       if (atkCount < reqCount) return false;
       return claimAttackBatchOnce(state, perm, eff.id);
+    }
+    if (nameLower === 'magda, brazen outlaw') {
+      return (
+        isCreature(attacker.card) &&
+        attacker.controllerId === perm.controllerId &&
+        cardHasSubtypeOrChangeling(state, attacker, 'dwarf', getLayerMap)
+      );
+    }
+    if (
+      /^myriad\b|^mobilize\s+\d+\b|^firebending\s+(?:\d+|x)\b|^battle\s+cry\b|^melee\b|^annihilator\s+\d+\b/.test(
+        desc.trim()
+      )
+    ) {
+      if (isEquipment(perm.card) || isAura(perm.card)) {
+        return perm.attachedTo === attacker.instanceId;
+      }
+      return isSelf;
+    }
+    if (/^mentor\b/.test(desc.trim())) {
+      if (!isSelf) return false;
+      if (state.combat.attackers.length > 0) {
+        const lMap = getLayerMap ? getLayerMap() : undefined;
+        const myPow = getEffectivePowerToughness(state, perm.instanceId, lMap)?.power ?? 0;
+        return state.combat.attackers.some((a) => {
+          if (a.attackerId === perm.instanceId) return false;
+          const ally = state.cards[a.attackerId];
+          if (!ally || ally.controllerId !== perm.controllerId) return false;
+          return (getEffectivePowerToughness(state, ally.instanceId, lMap)?.power ?? 0) < myPow;
+        });
+      }
+      return true;
     }
     if (nameLower === 'ranger class') {
       const curLvl = parseInt(getInternalTagValue(perm, 'class_level') ?? '1', 10) || 1;
@@ -2476,6 +2813,11 @@ export function matchesScriptedTrigger(
     if (nameLower === 'midnight reaper' || nameLower === 'grim haruspex' || nameLower === 'pawn of ulamog') {
       return !isSelf && !dead.isToken && deadWasCrea && context.actorPlayerId === perm.controllerId;
     }
+    if (nameLower === 'shelob, child of ungoliant') {
+      if (isSelf || !deadWasCrea) return false;
+      const dmgTag = getInternalTagValue(dead, `damaged_by_spider_t${state.turnNumber}`);
+      return dmgTag === perm.controllerId;
+    }
     if (nameLower === 'starfield mystic') {
       return !isSelf && isEnchantment(dead.card) && context.actorPlayerId === perm.controllerId;
     }
@@ -2535,7 +2877,7 @@ export function matchesScriptedTrigger(
     if (nameLower === "vanquisher's banner") {
       if (!isOwnCast || !isCreature(spell.card)) return false;
       const chosenType = getInternalTagValue(perm, 'chosen_type');
-      return chosenType ? cardHasSubtypeOrChangeling(state, spell, chosenType) : true;
+      return Boolean(chosenType && cardHasSubtypeOrChangeling(state, spell, chosenType));
     }
     if (nameLower === 'esper sentinel') {
       if (isOwnCast || isCreature(spell.card)) return false;
@@ -2664,6 +3006,82 @@ export function matchesScriptedTrigger(
     if (/\bextort\b/.test(desc)) {
       return isOwnCast;
     }
+    if (nameLower === 'folk hero') {
+      if (!isOwnCast) return false;
+      const isCreaOrKindred =
+        isCreature(spell.card) || /\b(?:kindred|tribal)\b/i.test(spell.card.typeLine);
+      if (!isCreaOrKindred) return false;
+      const lMap = getLayerMap ? getLayerMap() : undefined;
+      const ownCommanders = state.zones.battlefield
+        .map((id) => state.cards[id])
+        .filter(
+          (c): c is CardInstance =>
+            Boolean(
+              c &&
+                !c.faceDown &&
+                !isPhasedOut(c) &&
+                !lMap?.[c.instanceId]?.abilitiesRemoved &&
+                c.ownerId === perm.controllerId &&
+                c.controllerId === perm.controllerId &&
+                c.isCommander &&
+                (lMap?.[c.instanceId] ? lMap[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber))
+            )
+        );
+      if (ownCommanders.length === 0) return false;
+      const spellIsChangeling =
+        hasKeyword(spell.card.keywords ?? [], 'changeling') ||
+        /\bchangeling\b/i.test(spell.card.oracleText ?? '');
+      const spellSubs = getCardSubtypesLower(spell.card).filter((s) => !NON_CREATURE_SUBTYPES.has(s));
+      return ownCommanders.some((cmd) => {
+        const cmdLayer = lMap?.[cmd.instanceId];
+        const cmdIsChangeling =
+          hasKeyword(cmdLayer?.keywords ?? cmd.card.keywords ?? [], 'changeling') ||
+          (!cmdLayer?.abilitiesRemoved && /\bchangeling\b/i.test(cmd.card.oracleText ?? ''));
+        const cmdSubs = (cmdLayer ? cmdLayer.subtypes.map((s) => s.toLowerCase()) : getCardSubtypesLower(cmd.card)).filter(
+          (s) => !NON_CREATURE_SUBTYPES.has(s)
+        );
+        if (spellIsChangeling) return cmdIsChangeling || cmdSubs.length > 0;
+        if (cmdIsChangeling) return spellSubs.length > 0;
+        return spellSubs.some((s) => cmdSubs.includes(s));
+      });
+    }
+    if (nameLower === 'dragonlord kolaghan') {
+      if (isOwnCast) return false;
+      if (!isCreature(spell.card) && !isPlaneswalker(spell.card)) return false;
+      const casterGy = state.zones.graveyards[context.actorPlayerId ?? ''] ?? [];
+      const spellNameLow = spell.card.name.trim().toLowerCase();
+      return casterGy.some((gid) => state.cards[gid]?.card.name.trim().toLowerCase() === spellNameLow);
+    }
+    if (nameLower === 'kalamax, the stormsire') {
+      if (!isOwnCast || !isInstant(spell.card) || !perm.tapped) return false;
+      const anchor = getPlayerAnchorCard(state, perm.controllerId);
+      const instantCount = anchor
+        ? parseInt(getInternalTagValue(anchor, `instants_cast_t${state.turnNumber}`) ?? '1', 10) || 1
+        : 1;
+      return instantCount === 1;
+    }
+    if (nameLower === 'zimone, infinite analyst') {
+      return isOwnCast && (spell.card.manaCost ?? '').toUpperCase().includes('{X}');
+    }
+    if (nameLower === 'legolas, master archer') {
+      if (!isOwnCast) return false;
+      const cardTargets = (context.spellTargets ?? []).filter((t) => t.type === 'card');
+      if (/\btargets?\s+(?:legolas|~)\b/.test(desc)) {
+        return cardTargets.some((t) => t.instanceId === perm.instanceId);
+      }
+      if (/\btargets?\s+a\s+creature\s+you\s+don't\s+control\b/.test(desc)) {
+        return cardTargets.some((t) => {
+          const tc = state.cards[t.instanceId];
+          return Boolean(tc && tc.controllerId !== perm.controllerId && isCreature(tc.card));
+        });
+      }
+    }
+    if (nameLower === 'sokka, bold boomeranger') {
+      return (
+        isOwnCast &&
+        (isArtifact(spell.card) || cardHasSubtypeOrChangeling(state, spell, 'lesson', getLayerMap))
+      );
+    }
     if (nameLower === 'alela, cunning conqueror' || nameLower === "nymris, oona's trickster") {
       if (!isOwnCast) return false;
       const activeP = state.players[state.activePlayerIndex];
@@ -2724,7 +3142,7 @@ export function matchesScriptedTrigger(
     }
   }
 
-  if (condition === 'leaves_battlefield') {
+  if (condition === 'leaves_battlefield' && !context.leftGraveyard) {
     const left = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
     if (nameLower === 'illusions of grandeur') {
       return isSelf;
@@ -2881,13 +3299,22 @@ export function matchesScriptedTrigger(
       if (requiresEnteredFromCast(eff.description, perm.card.name) && (!fromCast || entered.isToken)) {
         return false;
       }
-      if (/\bnontoken\b/.test(headerDesc) && entered.isToken) return false;
+      if (/\bnontoken\b/.test(headerDesc) && entered.isToken && !(isSelf && /\bor\s+another\s+nontoken\b/.test(headerDesc))) return false;
+      if (/\benters(?:\s+the\s+battlefield)?\s+untapped\b/.test(headerDesc) && entered.tapped) return false;
 
       const checkHeaderTypeAndStats = (): boolean => {
         if (/\btokens?\b/.test(headerDesc) && !/\bnontoken\b/.test(headerDesc) && !entered.isToken) return false;
         if (/\bnonlands?\b/.test(headerDesc) && isLand(entered.card)) return false;
         if (/\bnon-?auras?\b/.test(headerDesc) && isAura(entered.card)) return false;
         if (/\blegendary\b/.test(headerDesc) && !/\bnonlegendary\b/.test(headerDesc) && !isLegendary(entered.card)) return false;
+        if (
+          /\bhistoric\b/.test(headerDesc) &&
+          !isArtifact(entered.card) &&
+          !isLegendary(entered.card) &&
+          !entered.card.typeLine.toLowerCase().includes('saga')
+        ) {
+          return false;
+        }
 
         const mentionsArt = /\bartifacts?\b/.test(headerDesc);
         const mentionsEnch = /\benchantments?\b/.test(headerDesc);
@@ -3004,7 +3431,13 @@ export function matchesScriptedTrigger(
       const deadWasLand = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isLand : isLand(dead.card);
       const deadWasCrea = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isCreature : isCreature(dead.card);
       const deadWasLeg = dead.lastKnownInfo !== undefined ? dead.lastKnownInfo.isLegendary : isLegendary(dead.card);
-      if (/\bnontoken\b/.test(diesHdr) && dead.isToken) return false;
+      if (/\bnontoken\b/.test(diesHdr) && dead.isToken && !(isSelf && /\bor\s+another\s+nontoken\b/.test(diesHdr))) return false;
+      if (/\bduring\s+your\s+turn\b/.test(diesHdr) && state.players[state.activePlayerIndex]?.id !== perm.controllerId) {
+        return false;
+      }
+      if (/\bowned\s+by\s+another\s+player\b/.test(diesHdr) && dead.ownerId === perm.controllerId) {
+        return false;
+      }
       if (/\bequipped\b|\benchanted\b/.test(diesHdr)) {
         const detached = getInternalTagValue(perm, 'just_detached_from');
         return perm.attachedTo === dead.instanceId || detached === `${dead.instanceId}@${state.actionSequence}`;
@@ -3041,6 +3474,7 @@ export function matchesScriptedTrigger(
           if (context.actorPlayerId !== perm.controllerId) return false;
         }
         if (!deadWasCrea) return false;
+        if (/\btokens?\b/.test(diesHdr) && !/\bnontoken\b/.test(diesHdr) && !dead.isToken) return false;
         if (/\blegendary\b/.test(diesHdr) && !deadWasLeg) return false;
         if (/\bwhite\b/.test(diesHdr) && !dead.card.colors.includes('W')) return false;
         if (/\bblue\b/.test(diesHdr) && !dead.card.colors.includes('U')) return false;
@@ -3059,6 +3493,15 @@ export function matchesScriptedTrigger(
 
     case 'leaves_battlefield': {
       const left = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
+      const isGyLeave = /\bleaves?\s+your\s+graveyard\b/.test(desc);
+      if (context.leftGraveyard) {
+        if (!isGyLeave || !left) return false;
+        if (context.actorPlayerId !== perm.controllerId) return false;
+        if (/\bcreature\s+cards?\b/.test(desc) && !isCreature(left.card)) return false;
+        if (/\bartifact\s+cards?\b/.test(desc) && !isArtifact(left.card)) return false;
+        return true;
+      }
+      if (isGyLeave) return false;
       if (/\bduring\s+your\s+turn\b/.test(desc)) {
         const activeP = state.players[state.activePlayerIndex];
         if (activeP?.id !== perm.controllerId) return false;
@@ -3077,8 +3520,14 @@ export function matchesScriptedTrigger(
       if (!attacker) return false;
       const atkHdr = extractTriggerHeaderPart(eff.description, perm.card.name).toLowerCase() || desc;
       if (/\bdethrone\b/.test(desc)) {
-        if (!isSelf && attacker.controllerId !== perm.controllerId) return false;
+        const grantsOtherDethrone = /\bcreatures?\s+you\s+control\s+have\s+dethrone\b|\bother\s+creatures?\s+you\s+control\s+have\s+dethrone\b/.test(desc);
+        if (grantsOtherDethrone) {
+          if (attacker.controllerId !== perm.controllerId) return false;
+        } else if (!isSelf) {
+          return false;
+        }
         const atkEntry = state.combat.attackers.find((a) => a.attackerId === attacker.instanceId);
+        if (atkEntry?.defendingPlaneswalkerId || context.attackingPlaneswalker) return false;
         const defId = atkEntry?.defendingPlayerId ?? context.targetPlayerId;
         if (!defId) return false;
         const defPlayer = state.players.find((p) => p.id === defId && !p.eliminated);
@@ -3109,6 +3558,7 @@ export function matchesScriptedTrigger(
         } else if (/\byou\s+(?:control|attack)\b/.test(atkHdr)) {
           if (attacker.controllerId !== perm.controllerId) return false;
         }
+        if (!checkAttackQualifiers(state, perm, attacker, atkHdr, getLayerMap)) return false;
         const atkSubs = extractTriggerSubtypesFromHeader(atkHdr);
         if (atkSubs.length > 0 && !atkSubs.some((sub) => cardHasSubtypeOrChangeling(state, attacker, sub, getLayerMap))) {
           return false;
@@ -3118,7 +3568,7 @@ export function matchesScriptedTrigger(
         }
         return true;
       }
-      return isSelf;
+      return isSelf && checkAttackQualifiers(state, perm, attacker, atkHdr, getLayerMap);
     }
 
     case 'deals_combat_damage_to_player': {
@@ -3178,7 +3628,7 @@ export function matchesScriptedTrigger(
       // Never trigger self-cast ("When you cast this spell") from the battlefield!
       if (/\bwhen(?:ever)?\s+you\s+cast\s+this\s+spell\b/.test(desc)) return false;
       // Fail closed if description does not describe a spell-cast trigger
-      if (!/\bcasts?\b|\bmagecraft\b|\bprowess\b/.test(desc)) return false;
+      if (!/\bcasts?\b|\bmagecraft\b|\bprowess\b|\bextort\b/.test(desc)) return false;
 
       const castHdr = extractTriggerHeaderPart(eff.description, perm.card.name).toLowerCase() || desc;
       const isOwnCast = context.actorPlayerId === perm.controllerId;
@@ -3203,11 +3653,23 @@ export function matchesScriptedTrigger(
         const onlyTgt = state.cards[cardTargets[0].instanceId];
         if (!onlyTgt || !isCreature(onlyTgt.card) || onlyTgt.instanceId === perm.instanceId) return false;
       }
-      if (/\bchosen\s+type\b/.test(castHdr)) {
+      if (/\bchosen\s+(?:creature\s+)?type\b/.test(castHdr)) {
+        const isCreaOrKindred =
+          isCreature(spell.card) || /\b(?:kindred|tribal)\b/i.test(spell.card.typeLine);
+        if (!isCreaOrKindred) return false;
         const chosenType = getInternalTagValue(perm, 'chosen_type');
-        if (!chosenType || !cardHasSubtypeOrChangeling(state, spell, chosenType)) return false;
+        if (!chosenType || !cardHasSubtypeOrChangeling(state, spell, chosenType, getLayerMap)) return false;
       }
-      if (/\binstant\s+or\s+sorcery\b/.test(castHdr)) {
+      if (/\bwith\s+\{x\}\s+in\s+its\s+mana\s+cost\b/.test(castHdr)) {
+        if (!(spell.card.manaCost ?? '').toUpperCase().includes('{X}')) return false;
+      }
+      if (/\bartifact,\s*instant,\s*or\s+sorcery\b/.test(castHdr)) {
+        if (!isArtifact(spell.card) && !isInstant(spell.card) && !isSorcery(spell.card)) return false;
+      } else if (/\bartifact\s+or\s+lesson\b/.test(castHdr)) {
+        if (!isArtifact(spell.card) && !cardHasSubtypeOrChangeling(state, spell, 'lesson', getLayerMap)) return false;
+      } else if (/\bcreature\s+or\s+planeswalker\b/.test(castHdr)) {
+        if (!isCreature(spell.card) && !isPlaneswalker(spell.card)) return false;
+      } else if (/\binstant\s+or\s+sorcery\b/.test(castHdr)) {
         if (!isInstant(spell.card) && !isSorcery(spell.card)) return false;
       }
       if (/\bmana\s+value\s+greater\s+than\s+the\s+number\s+of\s+experience\s+counters\b/.test(castHdr)) {
@@ -3285,6 +3747,9 @@ export function matchesScriptedTrigger(
         if (!isOwnDraw) return false;
       }
       const onlyDuringTurn = /\bduring\s+(?:their|your|each)\s+turn\b/.test(desc);
+      if (/\bfirst\s+or\s+second\s+card\b/.test(desc)) {
+        return checkPerTurnDrawTrigger(state, perm, context.actorPlayerId, 'first_or_second', onlyDuringTurn);
+      }
       if (/\b(?:third|3rd)\s+card\b/.test(desc)) {
         return checkPerTurnDrawTrigger(state, perm, context.actorPlayerId, 'third', onlyDuringTurn);
       }
@@ -3313,31 +3778,56 @@ export function matchesScriptedTrigger(
     }
 
     case 'sacrifice': {
+      const sacCard = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       const sacCardData =
         context.sacrificedCard ??
         (context.sourceInstanceId
-          ? state.cards[context.sourceInstanceId]?.card ?? getDeletedTokenCardSnapshot(state, context.sourceInstanceId)
+          ? sacCard?.card ?? getDeletedTokenCardSnapshot(state, context.sourceInstanceId)
           : undefined);
-      if (/\bopponent\b/.test(desc)) {
+      const sacHdr = extractTriggerHeaderPart(eff.description, perm.card.name).toLowerCase() || desc;
+      if (
+        /\bnontoken\b/.test(sacHdr) &&
+        (sacCard?.isToken || (!sacCard && Boolean(context.sourceInstanceId && getDeletedTokenCardSnapshot(state, context.sourceInstanceId))))
+      ) {
+        return false;
+      }
+      if (/\bopponent\b/.test(sacHdr)) {
         if (!context.actorPlayerId || context.actorPlayerId === perm.controllerId) return false;
-      } else if (!/\ba\s+player\b/.test(desc)) {
+      } else if (!/\ba\s+player\b/.test(sacHdr)) {
         if (context.actorPlayerId !== perm.controllerId) return false;
       }
       const needsTypeFilter =
-        /\b(?:artifact|creature|foods?|treasures?|clues?|land)\b/.test(desc) &&
-        !/\bpermanent\b/.test(desc);
+        /\b(?:artifact|creature|foods?|treasures?|clues?|land)\b/.test(sacHdr) &&
+        !/\bpermanent\b/.test(sacHdr);
       if (!sacCardData) {
         return !needsTypeFilter;
       }
-      if (/\bartifact\s+or\s+creature\b|\bcreature\s+or\s+artifact\b/.test(desc)) {
+      if (/\bartifact\s+or\s+creature\b|\bcreature\s+or\s+artifact\b/.test(sacHdr)) {
         if (!isArtifact(sacCardData) && !isCreature(sacCardData)) return false;
       } else {
-        if (/\bcreature\b/.test(desc) && !/\bpermanent\b/.test(desc) && !isCreature(sacCardData)) return false;
-        if (/\bartifact\b/.test(desc) && !/\bpermanent\b/.test(desc) && !isArtifact(sacCardData)) return false;
+        if (/\bcreature\b/.test(sacHdr) && !/\bpermanent\b/.test(sacHdr) && !isCreature(sacCardData)) return false;
+        if (/\bartifact\b/.test(sacHdr) && !/\bpermanent\b/.test(sacHdr) && !isArtifact(sacCardData)) return false;
       }
-      if (/\bfoods?\b/.test(desc) && !sacCardData.typeLine.toLowerCase().includes('food')) return false;
-      if (/\btreasures?\b/.test(desc) && !sacCardData.typeLine.toLowerCase().includes('treasure')) return false;
-      if (/\bclues?\b/.test(desc) && !sacCardData.typeLine.toLowerCase().includes('clue')) return false;
+      if (/\bland\b/.test(sacHdr) && !/\bpermanent\b/.test(sacHdr) && !isLand(sacCardData)) return false;
+      if (/\bfoods?\b/.test(sacHdr) && !sacCardData.typeLine.toLowerCase().includes('food')) return false;
+      if (/\btreasures?\b/.test(sacHdr) && !sacCardData.typeLine.toLowerCase().includes('treasure')) return false;
+      if (/\bclues?\b/.test(sacHdr) && !sacCardData.typeLine.toLowerCase().includes('clue')) return false;
+      const colorPairs: Array<[RegExp, ManaColor]> = [
+        [/\bwhite\b/, 'W'],
+        [/\bblue\b/, 'U'],
+        [/\bblack\b/, 'B'],
+        [/\bred\b/, 'R'],
+        [/\bgreen\b/, 'G'],
+      ];
+      const reqCols = colorPairs.filter(([re]) => re.test(sacHdr)).map(([, col]) => col);
+      if (reqCols.length > 0) {
+        const isOr = /\b(?:white|blue|black|red|green)\s+or\s+(?:white|blue|black|red|green)\b/.test(sacHdr);
+        if (isOr) {
+          if (!reqCols.some((c) => sacCardData.colors.includes(c))) return false;
+        } else if (!reqCols.every((c) => sacCardData.colors.includes(c))) {
+          return false;
+        }
+      }
       return true;
     }
 
@@ -4009,6 +4499,16 @@ export function fireTriggers(
   // CR 119.8 / 614: Prevented or zero-amount life gain NEVER triggers `gain_life` abilities!
   if (condition === 'gain_life' && context.xValue !== undefined && context.xValue <= 0) return;
 
+  // Track actual instant spells cast this turn per player (for Kalamax CR 603.4 first-instant check!)
+  if (condition === 'cast_spell' && context.spellCard && isInstant(context.spellCard.card) && context.actorPlayerId) {
+    const casterAnchor = getPlayerAnchorCard(state, context.actorPlayerId);
+    if (casterAnchor) {
+      const instKey = `instants_cast_t${state.turnNumber}`;
+      const nextInstCount = (parseInt(getInternalTagValue(casterAnchor, instKey) ?? '0', 10) || 0) + 1;
+      setInternalTag(casterAnchor, instKey, String(nextInstCount));
+    }
+  }
+
   // Volo's Journal: Whenever you cast a creature spell, note one of its creature types that hasn't been noted yet
   if (condition === 'cast_spell' && context.spellCard && isCreature(context.spellCard.card) && context.actorPlayerId) {
     const rawTl = context.spellCard.card.cardFaces?.[0]?.typeLine ?? context.spellCard.card.typeLine;
@@ -4318,17 +4818,25 @@ export function fireTriggers(
           // Enforce once-per-turn triggers AFTER computeTriggerCopies on the live `tagTarget`
           // so Elesh Norn / Hushbringer suppression (`rawCopies <= 0`) NEVER burns the once-per-turn slot!
           let triggerCopies = rawCopies;
-          if (
+          const isStrictOncePerTurn =
             /\b(?:triggers?\s+only\s+once\s+each\s+turn|only\s+once\s+each\s+turn|once\s+each\s+turn|once\s+per\s+turn)\b/i.test(
               eff.description
-            )
-          ) {
+            );
+          const isFirstTimeEachTurn =
+            !isStrictOncePerTurn &&
+            !/\bfirst\s+or\s+second\b/i.test(eff.description) &&
+            /\byour\s+first\s+[^.,]*\beach\s+turn\b/i.test(eff.description);
+          if (isStrictOncePerTurn || isFirstTimeEachTurn) {
             const onceKey = `trig_once_${eff.id.replace(/[^a-z0-9_]/gi, '')}`;
             if (getInternalTagValue(tagTarget, onceKey) === String(state.turnNumber)) {
               continue;
             }
             setInternalTag(tagTarget, onceKey, String(state.turnNumber));
-            triggerCopies = Math.min(1, rawCopies);
+            // CR 603.2i vs CR 603.2d: "triggers only once each turn" caps total copies at 1,
+            // whereas "attacks for the first time each turn" (Aurelia / Godo) still gets doubled by Isshin!
+            if (isStrictOncePerTurn) {
+              triggerCopies = Math.min(1, rawCopies);
+            }
           }
 
           // CR 605.4a: Triggered mana abilities (e.g. Mirari's Wake / Vorinclex / Zendikar Resurgent / Vernal Bloom / Wild Growth) resolve immediately!
@@ -4427,9 +4935,19 @@ export function fireTriggers(
             if (condition === 'etb' && context.sourceInstanceId) {
               const entInst = state.cards[context.sourceInstanceId];
               if (entInst) {
-                if (effScriptsLow.includes('charismatic_conqueror_etb')) {
+                const isEvolveOrConq =
+                  eff.actions.some(
+                    (a) =>
+                      a.type === 'scripted_handler' &&
+                      (a.scriptId.startsWith('v4:evolve_resolve') || a.scriptId === 'charismatic_conqueror_etb')
+                  );
+                if (isEvolveOrConq) {
                   trackEnteringCreatureId = entInst.instanceId;
-                } else if (
+                  if (!inheritedTargets.some((t) => t.type === 'card')) {
+                    inheritedTargets.push({ type: 'card', instanceId: entInst.instanceId });
+                  }
+                }
+                if (
                   eff.id === 't5_terror_of_the_peaks' ||
                   /\b(?:its|that\s+creature's)\s+power\b|target_power|eq_its_power/.test(`${effDescLow} ${effScriptsLow}`)
                 ) {
@@ -4497,6 +5015,13 @@ export function fireTriggers(
                     triggerXValue = cnt;
                   }
                 }
+              }
+            } else if (condition === 'sacrifice' && context.sourceInstanceId) {
+              if (
+                eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:it_that_betrays_steal') &&
+                !inheritedTargets.some((t) => t.type === 'card')
+              ) {
+                inheritedTargets.push({ type: 'card', instanceId: context.sourceInstanceId });
               }
             } else if (condition === 'dies' && context.sourceInstanceId) {
               const deadInst = state.cards[context.sourceInstanceId];
@@ -4751,7 +5276,13 @@ export function fireTriggers(
   // Self-dies trigger for the permanent (including tokens!) that just died — strictly exclude non-self, faceDown, and Layer 6 abilitiesRemoved!
   if (condition === 'dies' && context.sourceInstanceId && !context.selfAbilitiesRemoved) {
     const deadCard = state.cards[context.sourceInstanceId];
-    if (deadCard && deadCard.zone !== 'battlefield' && !deadCard.faceDown && getCardTriggerEventSet(deadCard.card).has('dies')) {
+    if (
+      deadCard &&
+      deadCard.zone !== 'battlefield' &&
+      !deadCard.faceDown &&
+      !hadLkiAbilitiesRemoved(deadCard) &&
+      getCardTriggerEventSet(deadCard.card).has('dies')
+    ) {
       const compiled = compileCard(deadCard.card);
       const controllerId = context.actorPlayerId ?? deadCard.ownerId;
       const lkiFace =
@@ -4815,8 +5346,8 @@ export function fireTriggers(
         if (/\bdealt\s+damage\s+by\s+(?:~|this\s+creature|it)\s+this\s+turn\b/.test(dHdr)) {
           continue;
         }
-        if (/\bnontoken\b/.test(dLow) && deadCard.isToken) continue;
         const allowsSelfViaOrAnother = /\bor\s+another\b/.test(dHdr);
+        if (/\bnontoken\b/.test(dLow) && deadCard.isToken && !allowsSelfViaOrAnother) continue;
         if (
           /\b(?:an\s+opponent\s+controls|opponent's)\b/.test(dHdr) ||
           (!allowsSelfViaOrAnother && /\b(?:another|other)\b/.test(dHdr))
@@ -4865,13 +5396,16 @@ export function fireTriggers(
           selfDiesCopies = Math.min(1, rawSelfDiesCopies);
         }
 
-        // Snapshot pre-death LKI power / mana value for self-dies triggers (Elenda, Juri, Kokusho, etc.)
-        const selfDiesXValue = /\bmana\s+value\b/.test(dLow)
-          ? (deadCard.lastKnownInfo ? deadCard.lastKnownInfo.manaValue : (deadCard.card.cmc ?? 0))
-          : Math.max(
-              0,
-              deadCard.lastKnownInfo ? deadCard.lastKnownInfo.power : parseStatNumber(deadCard.card.power)
-            );
+        // Snapshot pre-death LKI power / mana value for self-dies triggers (Elenda, Juri, Kokusho, Moorland Rescuer, Sandbender Scavengers, etc.)
+        const refsSelfPower =
+          /(?:equal\s+to|where\s+x\s+is)\s+(?:its|this\s+creature's|[^.,]*'s)\s+power\b/i.test(dLow);
+        const selfDiesXValue =
+          !refsSelfPower && /\bmana\s+value\b/.test(dLow)
+            ? (deadCard.lastKnownInfo ? deadCard.lastKnownInfo.manaValue : (deadCard.card.cmc ?? 0))
+            : Math.max(
+                0,
+                deadCard.lastKnownInfo ? deadCard.lastKnownInfo.power : parseStatNumber(deadCard.card.power)
+              );
 
         for (let sdc = 0; sdc < selfDiesCopies; sdc++) {
           if (state.stack.length > 40) break;
@@ -4896,6 +5430,62 @@ export function fireTriggers(
             actorPlayerId: controllerId,
             cardName: deadCard.card.name,
             instanceId: deadCard.instanceId,
+          });
+        }
+      }
+    }
+
+    // CR 702.43a Modular dies trigger: move all +1/+1 counters from dying permanent onto target artifact creature!
+    const deadModCard = state.cards[context.sourceInstanceId];
+    const lkiPlusCounters = deadModCard?.lastKnownInfo?.counters?.['+1/+1'] ?? 0;
+    if (
+      deadModCard &&
+      deadModCard.zone !== 'battlefield' &&
+      !deadModCard.faceDown &&
+      !hadLkiAbilitiesRemoved(deadModCard) &&
+      lkiPlusCounters > 0
+    ) {
+      const lkiFace =
+        context.previousActiveFaceIndex ?? deadModCard.lastKnownInfo?.activeFaceIndex ?? deadModCard.activeFaceIndex ?? 0;
+      const activeOracleMod = (
+        deadModCard.card.cardFaces?.[lkiFace]?.oracleText ?? deadModCard.card.oracleText ?? ''
+      );
+      const hasModular =
+        /\bmodular\s+\d+\b/i.test(activeOracleMod) ||
+        hasKeyword(deadModCard.card.keywords ?? [], 'modular');
+      if (hasModular) {
+        const modCtrl = context.actorPlayerId ?? deadModCard.ownerId;
+        const modCopies = computeTriggerCopies(state, { ...deadModCard, controllerId: modCtrl }, 'dies', context, true);
+        const modEff: CompiledCardEffect = {
+          id: `modular_dies_${deadModCard.instanceId}`,
+          timing: 'triggered',
+          trigger: 'dies',
+          actions: [{ type: 'scripted_handler', scriptId: 'v4:modular_move_counters' }],
+          description: `Modular — Put ${lkiPlusCounters} +1/+1 counter(s) on target artifact creature.`,
+          tier: 'compiled',
+        };
+        for (let mc = 0; mc < modCopies; mc++) {
+          if (state.stack.length > 40) break;
+          state.stack.push({
+            id: `stk_${state.actionSequence}_${state.stack.length + 1}_${deadModCard.instanceId}_mod${mc > 0 ? `_d${mc}` : ''}`,
+            kind: 'triggered_ability',
+            sourceInstanceId: deadModCard.instanceId,
+            controllerId: modCtrl,
+            cardName: deadModCard.card.name,
+            card: deadModCard.card,
+            abilityText: modEff.description,
+            targets: [],
+            xValue: lkiPlusCounters,
+            automationTier: 'compiled',
+            compiledEffects: [modEff],
+            createdAtTurn: state.turnNumber,
+          });
+          const modMsg = `${deadModCard.card.name}'s modular trigger goes on the stack (${lkiPlusCounters} +1/+1 counter${lkiPlusCounters === 1 ? '' : 's'}).`;
+          events.push(modMsg);
+          appendLog(state, 'ability', modMsg, {
+            actorPlayerId: modCtrl,
+            cardName: deadModCard.card.name,
+            instanceId: deadModCard.instanceId,
           });
         }
       }
@@ -4967,9 +5557,16 @@ export function fireTriggers(
   }
 
   // Self leaves-the-battlefield trigger for the permanent that just left the battlefield!
-  if (condition === 'leaves_battlefield' && context.sourceInstanceId && !context.selfAbilitiesRemoved) {
+  // NEVER fire self-LTB when a card is merely leaving a graveyard (`context.leftGraveyard`, e.g. Thragtusk/Ukkima/Reveillark exiled from GY)!
+  if (condition === 'leaves_battlefield' && context.sourceInstanceId && !context.selfAbilitiesRemoved && !context.leftGraveyard) {
     const leftCard = state.cards[context.sourceInstanceId];
-    if (leftCard && leftCard.zone !== 'battlefield' && !leftCard.faceDown && getCardTriggerEventSet(leftCard.card).has('leaves_battlefield')) {
+    if (
+      leftCard &&
+      leftCard.zone !== 'battlefield' &&
+      !leftCard.faceDown &&
+      !hadLkiAbilitiesRemoved(leftCard) &&
+      getCardTriggerEventSet(leftCard.card).has('leaves_battlefield')
+    ) {
       const compiled = compileCard(leftCard.card);
       const controllerId = context.actorPlayerId ?? leftCard.ownerId;
       const lkiFace =
@@ -6737,7 +7334,7 @@ function executeAction(
     }
 
     case 'create_token': {
-      const { finalCount } = spawnTokensWithEtb(
+      const { finalCount, createdIds } = spawnTokensWithEtb(
         state,
         {
           controllerId,
@@ -6752,6 +7349,9 @@ function executeAction(
         },
         events
       );
+      for (const cid of createdIds) {
+        recordStackAffectedId(stackItem, cid);
+      }
       events.push(`${controller.name} creates ${finalCount} ${act.name} token(s).`);
       return undefined;
     }

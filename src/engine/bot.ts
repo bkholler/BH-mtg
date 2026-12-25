@@ -34,7 +34,10 @@ import {
   getAttackTaxPerCreature,
   getCombatAttackerLimits,
   getEligibleBlockers,
+  getMustAttackEachCombatIds,
+  hasAttackTaxAgainstPlayer,
   hasDefenderDeclaredBlockers,
+  isCreaturePreventedFromAttacking,
   type CombatBlockContext,
 } from './combat';
 import { compileCard, compileModalModeClauses } from './compiler';
@@ -1856,6 +1859,7 @@ function getEligibleAttackersFast(
     const st = ctx.stats.get(id);
     if (!c || !st || st.defender) continue;
     if (c.summoningSick && !st.haste) continue;
+    if (isCreaturePreventedFromAttacking(state, c)) continue;
     eligible.push(id);
   }
   return eligible;
@@ -2541,19 +2545,30 @@ function computeBotAttackers(
     return true;
   };
 
-  // Step 1 (ALL tiers): Satisfy mandatory Goad attack constraints FIRST so legality is 100% invariant
+  // Step 1 (ALL tiers): Satisfy mandatory Goad & CR 508.1d attacks_each_combat constraints FIRST so legality is 100% invariant
   for (const atkId of eligible) {
     const goad = getGoadConstraints(state, atkId);
     if (goad.mustAttack && goad.requiredDefendingPlayerIds.length > 0) {
       const legalTarget =
-        rankedOpponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id) && canAddAttackerAt(o.id)) ??
-        opponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id) && canAddAttackerAt(o.id));
+        rankedOpponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id) && canAddAttackerAt(o.id, atkId)) ??
+        opponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id) && canAddAttackerAt(o.id, atkId));
       if (legalTarget) {
         pushAttackDecl(atkId, legalTarget.id);
       } else {
         // All non-goader targets are blocked by tax/cap; never let later heuristics attack a forbidden goader
         committedAttackers.add(atkId);
       }
+    }
+  }
+  const mustAttackEachCombatIds = getMustAttackEachCombatIds(state, bot.id, boardLayerMap);
+  for (const mustId of mustAttackEachCombatIds) {
+    if (committedAttackers.has(mustId)) continue;
+    const legalTarget =
+      rankedOpponents.find((o) => !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) && canAddAttackerAt(o.id, mustId)) ??
+      opponents.find((o) => !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) && canAddAttackerAt(o.id, mustId)) ??
+      rankedOpponents.find((o) => canAddAttackerAt(o.id, mustId));
+    if (legalTarget) {
+      pushAttackDecl(mustId, legalTarget.id);
     }
   }
 
