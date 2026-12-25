@@ -825,7 +825,6 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
         (inst.counters['__switch_pt'] ?? 0) > 0 ||
         (inst.counters['__sakashima_clone_active'] ?? 0) > 0 ||
         (inst.counters['__phased_out'] ?? 0) > 0 ||
-        (inst.counters['__sakashima_clone_active'] ?? 0) > 0 ||
         (inst.notes &&
           (inst.notes.includes('__switch_pt') ||
             inst.notes.includes('phased_out') ||

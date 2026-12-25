@@ -2868,5 +2868,15 @@ describe('5. Round 2 Adversarial Audit Regressions — All 29 Reviewer Items', (
         targets: [{ type: 'card', instanceId: shroudCmd }],
       }).ok
     ).toBe(false);
+
+    // Round 4 regression: Jaheira + Enduring Vitality on a creature token & Jaheira + Galazeth Prismari on a Food token both preserve 5-color anyColor: true!
+    const stJahCombo = setupMainPhase();
+    addCard(stJahCombo, mkCard({ name: 'Jaheira, Friend of the Forest', typeLine: 'Legendary Creature — Human Elf Druid', power: '2', toughness: '3' }), 'battlefield', 'p1');
+    addCard(stJahCombo, mkCard({ name: 'Enduring Vitality', typeLine: 'Enchantment Creature — Elk Glimmer', power: '3', toughness: '3' }), 'battlefield', 'p1');
+    addCard(stJahCombo, mkCard({ name: 'Galazeth Prismari', typeLine: 'Legendary Creature — Elder Dragon', power: '3', toughness: '4' }), 'battlefield', 'p1');
+    const elfTok = addCard(stJahCombo, mkCard({ name: 'Elf Warrior', typeLine: 'Token Creature — Elf Warrior', power: '1', toughness: '1', colors: ['G'] }), 'battlefield', 'p1', { isToken: true, summoningSick: false });
+    const foodTok = addCard(stJahCombo, mkCard({ name: 'Food', typeLine: 'Token Artifact — Food' }), 'battlefield', 'p1', { isToken: true });
+    expect(getManaSourceInfo(stJahCombo, stJahCombo.cards[elfTok], 'p1')?.anyColor).toBe(true);
+    expect(getManaSourceInfo(stJahCombo, stJahCombo.cards[foodTok], 'p1')?.anyColor).toBe(true);
   });
 });

@@ -721,39 +721,6 @@ export function getManaSourceInfo(
     }
   }
 
-  // Jaheira, Friend of the Forest: Tokens you control (creature AND noncreature tokens like Food/Treasure!) have "{T}: Add {G}."
-  if (instance.isToken) {
-    const hasJaheira = precomputedManaBoardCtx
-      ? precomputedManaBoardCtx.hasJaheira
-      : state.zones.battlefield.some((id) => {
-          const c = state.cards[id];
-          if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) return false;
-          if (c.card.name.trim().toLowerCase() !== 'jaheira, friend of the forest') return false;
-          return !getBoardLayerMap()?.[id]?.abilitiesRemoved;
-        });
-    if (hasJaheira) {
-      if (!afterLayer) {
-        return applyHighTideIfIsland({
-          instanceId: instance.instanceId,
-          colors: ['G'],
-          amount: 1,
-          anyColor: false,
-          requiresGenericInput: 0,
-          priority: isCreatureCard ? 35 : 27,
-        });
-      }
-      const mergedColors = Array.from(new Set([...afterLayer.colors, 'G' as ManaColor]));
-      const preserveBase =
-        afterLayer.baseColors ??
-        (afterLayer.amount > 1 || afterLayer.producesMultiBundle ? [...afterLayer.colors] : undefined);
-      return applyHighTideIfIsland({
-        ...afterLayer,
-        colors: mergedColors,
-        baseColors: preserveBase,
-      });
-    }
-  }
-
   // Creature mana-granting permanents (Springleaf Parade for creature tokens; Cryptolith Rite / Enduring Vitality / Elven Chorus for all creatures; Esika front face for other legendary creatures)
   if (isCreatureCard) {
     let grantsAnyColorToCreature = false;
@@ -838,12 +805,14 @@ export function getManaSourceInfo(
             c.card.name.toLowerCase() === 'ragost, deft gastronaut'
         );
       }));
-  if (instance.isToken || isFoodArtifact) {
+  if (instance.isToken && precomputedManaBoardCtx?.hasJaheira) {
+    grantsGreenToPermanent = true;
+  } else if (instance.isToken || isFoodArtifact) {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
       if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) continue;
       if (resolvedBoardLayerMap?.[id]?.abilitiesRemoved) continue;
-      const cn = c.card.name.toLowerCase();
+      const cn = c.card.name.trim().toLowerCase();
       if (instance.isToken && cn === 'jaheira, friend of the forest') {
         grantsGreenToPermanent = true;
         break;
