@@ -1430,8 +1430,10 @@ export function executeExtendedScriptedHandler(
     }
 
     state.stack.splice(idx, 1);
-    if (state.cards[countered.sourceInstanceId]) {
+    if (countered.kind === 'spell' && !countered.isCopy && state.cards[countered.sourceInstanceId]) {
       moveCardToZone(state, countered.sourceInstanceId, bonus === 'exile' ? 'exile' : 'graveyard', { events });
+    } else if (countered.kind === 'spell' && countered.isCopy && state.cards[countered.sourceInstanceId]?.isToken) {
+      delete state.cards[countered.sourceInstanceId];
     }
     const counteredCtrl = countered.controllerId;
     if (bonus === 'two_treasures') {

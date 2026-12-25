@@ -640,7 +640,7 @@ export function getManaSourceInfo(
   if (isCreatureCard && instance.summoningSick) {
     const effectiveKeywords = layerChars
       ? layerChars.keywords
-      : getEffectiveKeywords(state, instance.instanceId, resolvedBoardLayerMap);
+      : getEffectiveKeywords(state, instance.instanceId, resolvedBoardLayerMap, precomputedManaBoardCtx);
     if (!hasKeyword(effectiveKeywords, 'haste')) {
       return null;
     }

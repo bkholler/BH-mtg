@@ -992,6 +992,30 @@ function shouldCompetitiveCounterSpell(
   return false;
 }
 
+/** Extract conditional color requirement from blast/hate modal text (e.g. Pyroblast "if it's blue", Hydroblast "if it's red"). */
+function getRequiredColorFromClause(clauseText: string): ManaColor | null {
+  const m = clauseText.match(/\bif\s+it's\s+(white|blue|black|red|green)\b/i) ??
+    clauseText.match(/\btarget\s+(white|blue|black|red|green)\s+(?:spell|permanent|creature)\b/i);
+  if (!m) return null;
+  const word = m[1].toLowerCase();
+  if (word === 'white') return 'W';
+  if (word === 'blue') return 'U';
+  if (word === 'black') return 'B';
+  if (word === 'red') return 'R';
+  if (word === 'green') return 'G';
+  return null;
+}
+
+function permanentHasColor(
+  c: CardInstance,
+  color: ManaColor,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  const comp = boardLayerMap?.[c.instanceId];
+  const cols = comp ? comp.colors : (c.faceDown ? [] : c.card.colors);
+  return cols.includes(color);
+}
+
 function chooseTargetForBotSpell(
   state: GameState,
   botId: string,
@@ -1001,12 +1025,13 @@ function chooseTargetForBotSpell(
 ): TargetRef[] | null {
   const bot = state.players.find((p) => p.id === botId);
   if (!bot) return null;
+  const chooseBatchKey = {};
 
-  // Cast-time modal spells (Abrade, Warping Wail, Over the Edge, Collective Resistance) defer mode & target
+  // Cast-time modal spells (Abrade, Warping Wail, Over the Edge, Collective Resistance, Pyroblast) defer mode & target
   // selection to `RESOLVE_CHOICE` (`modal` -> `targeting`); verify at least one sensible legal mode exists!
   const modalSpec = parseModalChoices(card.card.oracleText ?? '', card.card.typeLine);
   if (modalSpec) {
-    const legalModeIndices = getLegalModalModeIndices(state, botId, card.card, modalSpec, boardLayerMap);
+    const legalModeIndices = getLegalModalModeIndices(state, botId, card.card, modalSpec, boardLayerMap, chooseBatchKey);
     const minUnique = modalSpec.allowDuplicates
       ? modalSpec.minSelections > 0
         ? 1
@@ -1025,11 +1050,13 @@ function chooseTargetForBotSpell(
       const needsGyMvCheck = /less\s+than\s+or\s+equal\s+to\s+the\s+number\s+of\s+cards\s+in\s+its\s+controller's\s+graveyard/i.test(
         mode.text
       );
-      const tlist = getLegalTargetsForKind(state, botId, req, boardLayerMap);
+      const reqColor = getRequiredColorFromClause(mode.text);
+      const tlist = getLegalTargetsForKind(state, botId, req, boardLayerMap, undefined, chooseBatchKey);
       return tlist.some((ref) => {
         if (ref.type === 'card') {
           const c = state.cards[ref.instanceId];
           if (!c || c.controllerId === botId) return false;
+          if (reqColor && !permanentHasColor(c, reqColor, boardLayerMap)) return false;
           if (needsGyMvCheck && c.card.cmc > (state.zones.graveyards[c.controllerId]?.length ?? 0)) return false;
           return true;
         }
@@ -1038,6 +1065,7 @@ function chooseTargetForBotSpell(
         }
         const s = state.stack.find((si) => si.id === ref.stackItemId);
         if (!s || s.controllerId === botId) return false;
+        if (reqColor && !(s.card?.colors.includes(reqColor) ?? false)) return false;
         if (needsGyMvCheck && s.card && s.card.cmc > (state.zones.graveyards[s.controllerId]?.length ?? 0)) return false;
         return true;
       });
@@ -1208,7 +1236,7 @@ function chooseTargetForBotSpell(
   if (!reqKind) return [];
 
   // Single source of truth: draw STRICTLY from `getLegalTargetsForCardSpell` (includes exact Aura host checks)
-  const legalTargets = getLegalTargetsForCardSpell(state, botId, card, reqKind, boardLayerMap);
+  const legalTargets = getLegalTargetsForCardSpell(state, botId, card, reqKind, boardLayerMap, chooseBatchKey);
   if (legalTargets.length === 0) return null;
 
   if (
@@ -2584,7 +2612,11 @@ function computeBotAttackers(
         }
 
         const oppTotalUntapped = countUntappedBlockers(opp.id);
-        if (eligible.length >= oppTotalUntapped + 2 && st.power >= 2 && !st.isCommander) {
+        if (
+          eligible.length >= oppTotalUntapped + 2 &&
+          !st.isCommander &&
+          (st.power >= 2 || (st.power >= 1 && eligible.length >= oppTotalUntapped + 4))
+        ) {
           chosenOppId = opp.id;
           break;
         }
@@ -2599,12 +2631,29 @@ function computeBotAttackers(
   }
 
   // TIER 1 (CASUAL) & TIER 2 (STANDARD)
+  // Standard bots check guaranteed lethal first so go-wide token swarms (Scute Swarm, Homunculus Horde) close games cleanly!
+  if (difficulty === 'standard') {
+    const remainingEligible = eligible.filter((id) => !committedAttackers.has(id));
+    for (const opp of rankedOpponents) {
+      if (!canAddAttackerAt(opp.id)) continue;
+      const stillFree = remainingEligible.filter((id) => !committedAttackers.has(id));
+      if (stillFree.length === 0) break;
+      const lethal = checkGuaranteedLethalOnOpponent(state, stillFree, opp, ctx);
+      if (lethal.isLethal && lethal.attackerIds.length > 0) {
+        for (const atkId of lethal.attackerIds) {
+          pushAttackDecl(atkId, opp.id);
+        }
+      }
+    }
+  }
+
   const targetOpp = rankedOpponents.find((o) => canAddAttackerAt(o.id)) ?? rankedOpponents[0];
   const oppAllUntapped = ctx.untappedBlockersByPlayer.get(targetOpp.id) ?? [];
   const oppMaxBlockerPower = oppAllUntapped.reduce(
     (max, id) => Math.max(max, ctx.stats.get(id)?.power ?? 0),
     0
   );
+  const hasGoWideSwarmAdvantage = eligible.length >= oppAllUntapped.length + 4;
 
   for (const atkId of eligible) {
     if (committedAttackers.has(atkId)) continue;
@@ -2641,7 +2690,8 @@ function computeBotAttackers(
         st.indestructible ||
         st.vigilance ||
         st.toughness > legalMaxPower ||
-        st.power >= 3;
+        st.power >= 3 ||
+        (hasGoWideSwarmAdvantage && !st.isCommander);
       if (safe) {
         pushAttackDecl(atkId, targetOpp.id);
       }
@@ -3907,6 +3957,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
               const effs = compileModalModeClauses(stackItem.card!, clauses);
               const req = getRequiredTargetKind(effs);
               if (!req) return { opt, legal: true, score: 60 };
+              const reqColor = getRequiredColorFromClause(clauses.join('\n'));
               const tlist = getLegalTargetsForKind(state, botPlayerId, req, boardLayerMap, stackItem.id);
               if (tlist.length === 0) return { opt, legal: false, score: -1000 };
 
@@ -3930,14 +3981,22 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
                 return { opt, legal: true, score: hasOwn ? 85 : 20 };
               }
 
-              const hasOppTarget = tlist.some((ref) =>
-                ref.type === 'card'
-                  ? state.cards[ref.instanceId]?.controllerId !== botPlayerId
-                  : ref.type === 'player'
-                    ? ref.playerId !== botPlayerId
-                    : state.stack.find((s) => s.id === ref.stackItemId)?.controllerId !== botPlayerId
-              );
-              // Strongly penalize hostile modes that ONLY have self-targets (prevents Abrade shooting own creature!)
+              const hasOppTarget = tlist.some((ref) => {
+                if (ref.type === 'card') {
+                  const c = state.cards[ref.instanceId];
+                  if (!c || c.controllerId === botPlayerId) return false;
+                  if (reqColor && !permanentHasColor(c, reqColor, boardLayerMap)) return false;
+                  return true;
+                }
+                if (ref.type === 'player') {
+                  return ref.playerId !== botPlayerId;
+                }
+                const s = state.stack.find((si) => si.id === ref.stackItemId);
+                if (!s || s.controllerId === botPlayerId) return false;
+                if (reqColor && !(s.card?.colors.includes(reqColor) ?? false)) return false;
+                return true;
+              });
+              // Strongly penalize hostile modes that ONLY have self-targets (prevents Abrade shooting own creature / Pyroblast hitting non-blue!)
               return { opt, legal: true, score: hasOppTarget ? 100 : -50 };
             });
 
@@ -3971,6 +4030,13 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
             )
         );
         const archenemyId = difficulty === 'competitive' ? getArchenemyPlayerId(state, botPlayerId, boardLayerMap) : null;
+        const targetingReqColor = stackItem?.card
+          ? getRequiredColorFromClause(
+              stackItem.chosenModes && stackItem.chosenModes.length > 0
+                ? getSelectedModeClauses(stackItem.card.oracleText ?? '', stackItem.chosenModes).join('\n')
+                : stackItem.card.oracleText ?? ''
+            )
+          : null;
         const optScores = new Map<string, number>();
         for (const o of choice.options) {
           let sc = 50;
@@ -3981,11 +4047,16 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
             } else {
               const isOwn = c.controllerId === botPlayerId;
               const sideBonus = wantOwn ? (isOwn ? 100 : 0) : isOwn ? 0 : 100;
+              const colorBonus = targetingReqColor
+                ? permanentHasColor(c, targetingReqColor, boardLayerMap)
+                  ? 300
+                  : -300
+                : 0;
               const archenemyBonus = !wantOwn && !isOwn && c.controllerId === archenemyId ? 10 : 0;
               const permScore = isPublicBattlefieldCreature(c, state.turnNumber, boardLayerMap)
                 ? scoreCreatureThreat(state, c.instanceId, boardLayerMap)
                 : getPublicCmc(c);
-              sc = sideBonus + archenemyBonus + permScore;
+              sc = sideBonus + colorBonus + archenemyBonus + permScore;
             }
           } else if (o.target?.type === 'player') {
             if (o.target.playerId === botPlayerId) sc = 0;
@@ -3994,7 +4065,13 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
           } else if (o.target?.type === 'stack') {
             const stackItemId = o.target.stackItemId;
             const item = state.stack.find((s) => s.id === stackItemId);
-            sc = !item ? 0 : item.controllerId === botPlayerId ? 0 : 100 + (item.card?.cmc ?? 0);
+            const colorBonus =
+              item && targetingReqColor
+                ? item.card?.colors.includes(targetingReqColor)
+                  ? 300
+                  : -300
+                : 0;
+            sc = !item ? 0 : item.controllerId === botPlayerId ? 0 : 100 + colorBonus + (item.card?.cmc ?? 0);
           }
           optScores.set(o.id, sc);
         }

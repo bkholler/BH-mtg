@@ -1012,6 +1012,63 @@ function isTokenReferencedOnStackOrChoice(state: GameState, instanceId: string):
   return false;
 }
 
+/** CR 702.179: Read a player's current Speed (0 if no speed yet, else 1..4). */
+export function getPlayerSpeed(state: GameState, playerId: string): number {
+  const player = state.players.find((p) => p.id === playerId);
+  const raw = player?.playerCounters?.['speed'] ?? 0;
+  return Math.max(0, Math.min(4, raw));
+}
+
+/** CR 702.179a: "Start your engines!" initializes a player's speed from 0 to 1. */
+export function ensureStartYourEnginesSpeed(state: GameState, playerId: string): number {
+  const player = state.players.find((p) => p.id === playerId && !p.eliminated);
+  if (!player) return 0;
+  const cur = player.playerCounters?.['speed'] ?? 0;
+  if (cur >= 1) return Math.min(4, cur);
+  if (!player.playerCounters) player.playerCounters = {};
+  player.playerCounters['speed'] = 1;
+  return 1;
+}
+
+/** Record that `sourceInstanceId` dealt damage to `target` creature during the current turn (for Zurgo Helmsmasher / Sengir triggers). */
+export function recordCreatureDamagedBySource(
+  state: GameState,
+  target: CardInstance | undefined,
+  sourceInstanceId: string | undefined
+): void {
+  if (!target || !sourceInstanceId || target.zone !== 'battlefield') return;
+  const key = `damaged_by_t${state.turnNumber}`;
+  const prev = getInternalTagValue(target, key);
+  if (prev) {
+    const parts = prev.split(',');
+    if (parts.includes(sourceInstanceId)) return;
+    setInternalTag(target, key, `${prev},${sourceInstanceId}`);
+  } else {
+    setInternalTag(target, key, sourceInstanceId);
+  }
+}
+
+/** Returns true if `card` was dealt damage by `sourceInstanceId` during `state.turnNumber`. */
+export function wasCreatureDamagedBySourceThisTurn(
+  state: GameState,
+  card: CardInstance | undefined,
+  sourceInstanceId: string | undefined
+): boolean {
+  if (!card || !sourceInstanceId) return false;
+  const raw = getInternalTagValue(card, `damaged_by_t${state.turnNumber}`);
+  if (!raw) return false;
+  return raw.split(',').includes(sourceInstanceId);
+}
+
+/** Clear all turn-scoped `damaged_by_t*` tags from a card instance (called on ETB / cleanup). */
+export function clearCreatureDamagedByTags(card: CardInstance | undefined): void {
+  if (!card?.notes || !card.notes.includes('__damaged_by_t')) return;
+  const kept = card.notes
+    .split(' | ')
+    .filter((part) => !part.trim().startsWith('__damaged_by_t'));
+  card.notes = kept.length > 0 ? kept.join(' | ') : undefined;
+}
+
 /** Track positive life gain and negative life loss (damage, drain, life payments) separately for the current turn. */
 export function recordTurnLifeChange(state: GameState, playerId: string, delta: number): void {
   if (state.status !== 'playing' || !Number.isFinite(delta) || delta === 0) return;
@@ -1031,6 +1088,20 @@ export function recordTurnLifeChange(state: GameState, playerId: string, delta: 
     stats.lifeLostByPlayer[playerId] = (stats.lifeLostByPlayer[playerId] ?? 0) + lost;
     if (player) {
       player.lifeLostThisTurn = (player.lifeLostThisTurn ?? 0) + lost;
+    }
+    // CR 702.179b: Once on each of your turns when an opponent loses life, increase your speed by 1 (up to 4).
+    const activePlayer = state.players[state.activePlayerIndex];
+    if (activePlayer && !activePlayer.eliminated && activePlayer.id !== playerId) {
+      const curSpeed = activePlayer.playerCounters?.['speed'] ?? 0;
+      if (curSpeed >= 1 && curSpeed < 4) {
+        const anchor = getTurnCounterAnchor(state, activePlayer.id);
+        const turnStr = String(state.turnNumber);
+        if (!anchor || getInternalTagValue(anchor, 'speed_inc_turn') !== turnStr) {
+          if (!activePlayer.playerCounters) activePlayer.playerCounters = {};
+          activePlayer.playerCounters['speed'] = Math.min(4, curSpeed + 1);
+          if (anchor) setInternalTag(anchor, 'speed_inc_turn', turnStr);
+        }
+      }
     }
   }
 }
@@ -2060,8 +2131,17 @@ export function moveCardToZone(
           // Track direct entry under non-owner's control (e.g. reanimating opponent's creature -> CR 800.4a exile on leave)
           setInternalTag(card, 'entered_under_non_owner', '1');
         }
-        // Clear any prior LKI snapshot upon re-entering battlefield (CR 400.7 new game object)
+        // Clear any prior LKI snapshot and stale damage-source tags upon re-entering battlefield (CR 400.7 new game object)
         card.lastKnownInfo = undefined;
+        clearCreatureDamagedByTags(card);
+        // CR 702.179a: "Start your engines!" sets controller's speed from 0 to 1 on entry
+        if (
+          !card.faceDown &&
+          (/\bstart\s+your\s+engines!/i.test(card.card.oracleText ?? '') ||
+            card.card.keywords.some((k) => k.toLowerCase().includes('start your engines')))
+        ) {
+          ensureStartYourEnginesSpeed(state, card.controllerId);
+        }
         // Initialize starting loyalty counters on Planeswalkers entering battlefield (CR 306.5b + CR 614 Doubling Season / Vorinclex ETB!)
         const isActivePw = isActivePlaneswalker(card);
         const rawLoyalty = getActiveFaceLoyalty(card);
@@ -2996,11 +3076,12 @@ export function canTargetPermanent(
   state: GameState,
   targetInstanceId: string,
   sourceControllerId: string,
-  precomputedLayerMap?: Record<string, { keywords: string[]; abilitiesRemoved: boolean }> | null
+  precomputedLayerMap?: Record<string, { keywords: string[]; abilitiesRemoved: boolean }> | null,
+  batchCacheKey?: object | null
 ): boolean {
   const target = state.cards[targetInstanceId];
   if (!target || target.zone !== 'battlefield' || isPhasedOut(target)) return false;
-  const kws = getEffectiveKeywords(state, targetInstanceId, precomputedLayerMap);
+  const kws = getEffectiveKeywords(state, targetInstanceId, precomputedLayerMap, batchCacheKey);
   if (hasKeyword(kws, 'shroud')) return false;
   if (hasKeyword(kws, 'hexproof') && target.controllerId !== sourceControllerId) {
     // Glaring Spotlight: Creatures your opponents control with hexproof can be targeted by you as though they didn't have hexproof

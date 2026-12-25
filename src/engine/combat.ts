@@ -44,6 +44,7 @@ import {
   getInternalTagValue,
   hasInternalTag,
   moveCardToZone,
+  recordCreatureDamagedBySource,
   recordPlayerAttackedThisTurn,
   recordTurnLifeChange,
   runStateBasedActions,
@@ -183,6 +184,7 @@ export function getEligibleAttackers(
       : null;
   }
   const eligible: string[] = [];
+  const atkBatchKey = {};
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId) continue;
@@ -190,7 +192,7 @@ export function getEligibleAttackers(
     if (!isCrea) continue;
     if (inst.tapped) continue;
 
-    const kws = getEffectiveKeywords(state, id, layerMap);
+    const kws = getEffectiveKeywords(state, id, layerMap, atkBatchKey);
     if (hasKeyword(kws, 'defender')) continue;
     if (inst.summoningSick && !hasKeyword(kws, 'haste')) continue;
 
@@ -1699,7 +1701,7 @@ export function resolveCombatDamage(
 
   const damageToCreatures = new Map<
     string,
-    { amount: number; deathtouch: boolean; sourceId: string }
+    { amount: number; deathtouch: boolean; sourceId: string; sourceIds: string[] }
   >();
   const damageToPlaneswalkers = new Map<
     string,
@@ -1746,9 +1748,10 @@ export function resolveCombatDamage(
     }
     if (rep.prevented || rep.finalAmount <= 0) return 0;
     const actualTargetId = rep.redirectToCreatureId ?? id;
-    const prev = damageToCreatures.get(actualTargetId) ?? { amount: 0, deathtouch: false, sourceId };
+    const prev = damageToCreatures.get(actualTargetId) ?? { amount: 0, deathtouch: false, sourceId, sourceIds: [] };
     prev.amount += rep.finalAmount;
     prev.deathtouch = prev.deathtouch || deathtouch;
+    if (sourceId && !prev.sourceIds.includes(sourceId)) prev.sourceIds.push(sourceId);
     damageToCreatures.set(actualTargetId, prev);
     return rep.finalAmount;
   };
@@ -1770,8 +1773,9 @@ export function resolveCombatDamage(
     }
     if (rep.prevented || rep.finalAmount <= 0) return 0;
     if (rep.redirectToCreatureId) {
-      const prev = damageToCreatures.get(rep.redirectToCreatureId) ?? { amount: 0, deathtouch: false, sourceId };
+      const prev = damageToCreatures.get(rep.redirectToCreatureId) ?? { amount: 0, deathtouch: false, sourceId, sourceIds: [] };
       prev.amount += rep.finalAmount;
+      if (sourceId && !prev.sourceIds.includes(sourceId)) prev.sourceIds.push(sourceId);
       damageToCreatures.set(rep.redirectToCreatureId, prev);
       return rep.finalAmount;
     }
@@ -1859,9 +1863,11 @@ export function resolveCombatDamage(
             amount: 0,
             deathtouch: atkHasDeathtouch,
             sourceId: atk.attackerId,
+            sourceIds: [],
           };
           prev.amount += rep.finalAmount;
           prev.deathtouch = prev.deathtouch || atkHasDeathtouch;
+          if (atk.attackerId && !prev.sourceIds.includes(atk.attackerId)) prev.sourceIds.push(atk.attackerId);
           damageToCreatures.set(rep.redirectToCreatureId, prev);
           return rep.finalAmount;
         }
@@ -1992,6 +1998,11 @@ export function resolveCombatDamage(
     const inst = state.cards[id];
     if (!inst || inst.zone !== 'battlefield') continue;
     inst.damageMarked += dmg.amount;
+    if (dmg.amount > 0) {
+      for (const srcId of dmg.sourceIds) {
+        recordCreatureDamagedBySource(state, inst, srcId);
+      }
+    }
     if (dmg.deathtouch) {
       setInternalTag(inst, 'deathtouch_damaged', '1');
     }
@@ -2031,6 +2042,7 @@ export function resolveCombatDamage(
           if (sdRep.redirectToCreatureId && state.cards[sdRep.redirectToCreatureId]?.zone === 'battlefield') {
             const redir = state.cards[sdRep.redirectToCreatureId];
             redir.damageMarked += sdRep.finalAmount;
+            recordCreatureDamagedBySource(state, redir, id);
             const sdKws = getEffectiveKeywords(state, id, combatLayerMap);
             if (hasKeyword(sdKws, 'deathtouch')) {
               setInternalTag(redir, 'deathtouch_damaged', '1');

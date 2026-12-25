@@ -77,7 +77,7 @@ const COMMANDER_SPECS: ReadonlyArray<readonly [string, readonly EffSpec[]]> = [
   ["Raphael, the Nightwatcher", [S([sh("v4:static:anthem_kw:own_attacking:Double Strike")],"Attacking creatures you control have double strike.")]],
   ["Scion of the Ur-Dragon", [A({mana:"{2}"},[sh("v4:tutor:dragon:graveyard:untapped:1")],"{2}: Search your library for a Dragon card, put it into your graveyard, and Scion becomes a copy of it until end of turn.")]],
   ["Choco, Seeker of Paradise", [T("landfall",[pump(1,0,"self")],"Landfall — Whenever a land you control enters, Choco gets +1/+0 until end of turn.")]],
-  ["The Speed Demon", [T("end_step",[sh("v4:draw:self:x")],"At the beginning of your end step, you draw X cards and lose X life, where X is your speed.")]],
+  ["The Speed Demon", [T("end_step",[sh("v4:speed_demon_end_step")],"At the beginning of your end step, you draw X cards and lose X life, where X is your speed.")]],
   ["Kari Zev, Skyship Raider", [T("attacks",[tok("Ragavan",2,1,["R"],"Token Legendary Creature — Monkey",1,undefined,true)],"Whenever Kari Zev attacks, create Ragavan, a legendary 2/1 red Monkey token tapped and attacking.")]],
   ["Savra, Queen of the Golgari", [T("dies",[sh("v4:sac:each_opponent:creature:1"),life(2)],"Whenever you sacrifice a black or green creature, opponents sacrifice a creature or you gain 2 life.")]],
   ["Itzquinth, Firstborn of Gishath", [T("etb",[sh("v4:damage:target_creature:self_power")],"When Itzquinth enters, you may pay {2}. When you do, target Dinosaur you control deals damage equal to its power to another target creature.")]],
