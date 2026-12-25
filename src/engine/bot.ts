@@ -616,7 +616,9 @@ function isPositiveTargetSpell(card: CardData, compiledEffects: CompiledCardEffe
             a.scriptId.startsWith('pump_eot:') ||
             a.scriptId.startsWith('grant_keywords_eot:') ||
             a.scriptId.startsWith('v4:grant_eot:') ||
-            (a.scriptId.startsWith('v4:counters:') && a.scriptId.includes(':+1/+1:'))))
+            (a.scriptId.startsWith('v4:counters:') &&
+              a.scriptId.includes(':+1/+1:') &&
+              !a.scriptId.includes(':+1/+1:-'))))
     )
   );
 }
@@ -3638,7 +3640,8 @@ function tryMainPhaseActivatedAbilities(
           (a.type === 'add_counters' && a.counterType === '+1/+1') ||
           (a.type === 'scripted_handler' &&
             a.scriptId.startsWith('v4:counters:') &&
-            a.scriptId.includes(':+1/+1:')) ||
+            a.scriptId.includes(':+1/+1:') &&
+            !a.scriptId.includes(':+1/+1:-')) ||
           (a.type === 'pump_until_eot' && state.step === 'precombat_main')
       );
       if (!isValueAbility) continue;
@@ -4515,8 +4518,67 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
             return { id, priority: -1, targets: null, xValue: undefined };
           }
 
-          const { cost } = computeEffectiveSpellCost(state, bot, inst, boardLayerMap);
+          // Soul Immolation / Blight X safety: NEVER cast with 0 creatures, and never suicide our own
+          // Commander/biggest creature on an empty opponent board unless lethal to an opponent or a net wipe!
           let xValue: number | undefined;
+          const isBlightXSpell =
+            inst.card.name.trim().toLowerCase() === 'soul immolation' ||
+            /^as\s+an\s+additional\s+cost\s+to\s+cast\s+this\s+spell,\s*blight\s+x\b/im.test(
+              inst.card.oracleText ?? ''
+            );
+          if (isBlightXSpell) {
+            const ownCreas = state.zones.battlefield
+              .map((bid) => state.cards[bid])
+              .filter((b): b is CardInstance =>
+                Boolean(
+                  b &&
+                    !isPhasedOut(b) &&
+                    b.controllerId === botPlayerId &&
+                    (boardLayerMap?.[b.instanceId]?.isCreature ?? isActiveCreature(b, state.turnNumber))
+                )
+              )
+              .map((b) => ({
+                inst: b,
+                tgh: Math.max(0, getEffectivePowerToughness(state, b.instanceId, boardLayerMap)?.toughness ?? 0),
+              }))
+              .sort((a, b) => b.tgh - a.tgh);
+            const maxTgh = ownCreas[0]?.tgh ?? 0;
+            if (ownCreas.length === 0 || maxTgh <= 0) {
+              return { id, priority: -1, targets: null, xValue: undefined };
+            }
+            const lethalToOpp = state.players.some(
+              (p) => p.id !== botPlayerId && !p.eliminated && p.life <= maxTgh
+            );
+            const oppCreas = state.zones.battlefield
+              .map((bid) => state.cards[bid])
+              .filter((b): b is CardInstance =>
+                Boolean(
+                  b &&
+                    !isPhasedOut(b) &&
+                    b.controllerId !== botPlayerId &&
+                    (boardLayerMap?.[b.instanceId]?.isCreature ?? isActiveCreature(b, state.turnNumber))
+                )
+              );
+            if (lethalToOpp) {
+              return { id, priority: 118, targets: [], xValue: maxTgh };
+            }
+            if (oppCreas.length === 0) {
+              return { id, priority: -1, targets: null, xValue: undefined };
+            }
+            const safeX = maxTgh - 1;
+            const oppKillsAtMax = oppCreas.filter(
+              (oc) => (getEffectivePowerToughness(state, oc.instanceId, boardLayerMap)?.toughness ?? 0) <= maxTgh
+            ).length;
+            if (safeX >= 1) {
+              xValue = safeX;
+            } else if (!ownCreas[0].inst.isCommander && oppKillsAtMax >= 2) {
+              xValue = maxTgh;
+            } else {
+              return { id, priority: -1, targets: null, xValue: undefined };
+            }
+          }
+
+          const { cost } = computeEffectiveSpellCost(state, bot, inst, boardLayerMap);
           if (cost.xCount > 0) {
             const { highTideCount, sortedSources } = getManaCache();
             const bestX = computeMaxAffordableX(state, bot, inst, boardLayerMap, highTideCount, sortedSources);

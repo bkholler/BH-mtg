@@ -10,6 +10,7 @@ import type {
   PendingDamageAssignment,
 } from '@/types';
 import {
+  boardMayHaveAbilityRemoval,
   getActiveFaceOracleText,
   getEffectiveKeywords,
   getEffectivePowerToughness,
@@ -357,9 +358,10 @@ export function getEligibleAttackers(
 
   let layerMap: Record<string, ComputedCardCharacteristics> | null | undefined = precomputedLayerMap;
   if (layerMap === undefined) {
-    layerMap = hasActiveLayerEffects(state)
-      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-      : null;
+    layerMap =
+      hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
   }
   const defendersCanAttack = state.zones.battlefield.some((bid) => {
     const p = state.cards[bid];
@@ -1820,9 +1822,10 @@ export function buildPendingDamageAssignment(
   }
 
   const pendingAttackers: PendingAttackerDamageInfo[] = [];
-  const damageLayerMap = hasActiveLayerEffects(state)
-    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-    : null;
+  const damageLayerMap =
+    hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
 
   for (const atk of state.combat.attackers) {
     const atkCard = state.cards[atk.attackerId];
@@ -1878,7 +1881,7 @@ export function buildPendingDamageAssignment(
     pendingAttackers.push({
       attackerId: atk.attackerId,
       cardName: atkCard.card.name,
-      power: atkPt.power,
+      power: atkDmgPower,
       toughness: atkPt.toughness,
       hasTrample,
       hasDeathtouch,
@@ -2177,9 +2180,10 @@ export function resolveCombatDamage(
     lifeGainedByPlayer.set(controllerId, (lifeGainedByPlayer.get(controllerId) ?? 0) + amount);
   };
 
-  const combatLayerMap = hasActiveLayerEffects(state)
-    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-    : null;
+  const combatLayerMap =
+    hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
 
   for (const atk of state.combat.attackers) {
     const atkCard = state.cards[atk.attackerId];
@@ -2617,7 +2621,6 @@ export function resolveCombatDamage(
   const combatDamageBatchKeys = new Set<string>();
   for (const pd of actuallyDamagedPlayers) {
     handleMonarchCombatTransfer(state, pd.sourceControllerId, pd.playerId, events);
-    applyRenownOnPlayerCombatDamage(state, pd.sourceInstanceId, events, combatLayerMap);
     fireTriggers(
       state,
       'deals_combat_damage_to_player',
@@ -2644,7 +2647,7 @@ export function resolveCombatDamage(
     );
   }
 
-  // 3. Run State-Based Actions IMMEDIATELY after combat damage & trigger capture (CR 704.3):
+  // 3. Run State-Based Actions IMMEDIATELY after combat damage & trigger capture (CR 704.3 / CR 704.5g):
   // kills lethally damaged creatures (firing 'dies' triggers), destroys 0-loyalty planeswalkers,
   // and eliminates players at <=0 life / >=21 commander damage (cleaning up eliminated players' stack items).
   runStateBasedActions(state, events, (deadId, deadCtrl, prevFace) => {
@@ -2655,6 +2658,12 @@ export function resolveCombatDamage(
       events
     );
   });
+
+  // 3b. CR 702.112a / CR 704.5g: Renown is a triggered ability that resolves AFTER lethal combat damage SBAs!
+  // A lethally damaged Trample+Renown creature (e.g. Rhox Maulers) dies to SBA before Renown +1/+1 counters can save it.
+  for (const pd of actuallyDamagedPlayers) {
+    applyRenownOnPlayerCombatDamage(state, pd.sourceInstanceId, events, combatLayerMap);
+  }
 
   // 4. Resolve No Mercy & Dissipation Field AFTER combat damage SBAs (CR 704.3 -> triggers resolve after SBA!)
   // so lethal-damaged attackers (e.g. a trampler killed by blockers) die to SBA instead of bouncing to hand,

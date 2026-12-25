@@ -97,6 +97,12 @@ export interface ZoneTriggerHooks {
     events: string[],
     previousActiveFaceIndex?: number
   ) => void;
+  onSacrificed?: (
+    state: GameState,
+    instanceId: string,
+    controllerId: string,
+    events: string[]
+  ) => void;
   onSimultaneousBatchDied?: (
     state: GameState,
     diedBatch: Array<{
@@ -341,11 +347,15 @@ function applyEntersWithCountersAndAsEntersReplacements(
     }
   } else if (nameLow === 'corrupted shapeshifter') {
     setInternalTag(card, 'corrupted_shape', '3/3:Flying');
-  } else if (nameLow === 'sewer nemesis' || /as\s+.+?\s+enters,\s*choose\s+a\s+player/i.test(cleanOracle)) {
-    let bestPid = controllerId;
+  } else if (nameLow === 'sewer nemesis' || /as\s+.+?\s+enters,\s*choose\s+(?:a\s+player|an\s+opponent)/i.test(cleanOracle)) {
+    const oppOnly = /choose\s+an\s+opponent/i.test(cleanOracle);
+    let bestPid = oppOnly
+      ? (state.players.find((p) => p.id !== controllerId && !p.eliminated)?.id ?? controllerId)
+      : controllerId;
     let bestGy = -1;
     for (const p of state.players) {
       if (p.eliminated) continue;
+      if (oppOnly && p.id === controllerId) continue;
       const gyLen = state.zones.graveyards[p.id]?.length ?? 0;
       if (gyLen > bestGy) {
         bestGy = gyLen;
@@ -661,6 +671,7 @@ function applyEntersWithCountersAndAsEntersReplacements(
     if (fodder.length > 0) {
       const sac = fodder[0];
       moveCardToZone(state, sac.instanceId, 'graveyard', { events: options.events });
+      zoneTriggerHooks?.onSacrificed?.(state, sac.instanceId, controllerId, options.events ?? []);
       const devoured = 1;
       const mult = devourMatch[1].toLowerCase() === 'x' ? devoured : parseInt(devourMatch[1], 10) || 1;
       addEtbCounters('+1/+1', devoured * mult);
@@ -1910,6 +1921,7 @@ export function moveCardToZone(
     removeInternalTag(card, 'whacker_t');
     removeInternalTag(card, 'cast_mana_spent');
     removeInternalTag(card, 'cast_colors_spent');
+    removeInternalTag(card, 'cavern_uncounterable');
     removeInternalTag(card, 'last_sac_power');
     removeInternalTag(card, 'last_sac_toughness');
     removeInternalTag(card, 'last_sac_mv');
@@ -2337,6 +2349,7 @@ export function moveCardToZone(
   if (fromZone === 'stack' && finalZone !== 'stack') {
     removeInternalTag(card, 'cast_mana_spent');
     removeInternalTag(card, 'cast_colors_spent');
+    removeInternalTag(card, 'cavern_uncounterable');
   }
 
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield' && !options.isManualOverride) {
@@ -3213,6 +3226,68 @@ export function runStateBasedActions(
       if (getActiveStackSourceIds().has(id)) continue;
       removeCardFromAllZones(state, id);
       delete state.cards[id];
+      changed = true;
+    }
+
+    // 5b. CR 603.8 Dark Depths state-triggered ability: when any battlefield permanent whose effective name is
+    // "Dark Depths" (including Dark Depths under Solemnity OR Thespian's Stage copying Dark Depths!) has 0 ice
+    // counters and its abilities are NOT removed (e.g. NOT under Blood Moon / Harbinger / Humility / face-down /
+    // phased out), sacrifice it first (preventing infinite Marit Lage loops!) and create Marit Lage (20/20 flying indestructible)!
+    const ddSnap = state.zones.battlefield.slice();
+    for (let i = 0; i < ddSnap.length; i++) {
+      const id = ddSnap[i];
+      const inst = state.cards[id];
+      if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst) || inst.faceDown) continue;
+      if ((inst.counters['ice'] ?? 0) > 0) continue;
+      const isPotentialDd =
+        inst.card.name.trim().toLowerCase() === 'dark depths' ||
+        (inst.counters?.['__sakashima_clone_active'] ?? 0) > 0 ||
+        getInternalTagValue(inst, 'sakashima_copy_name')?.trim().toLowerCase() === 'dark depths' ||
+        getInternalTagValue(inst, 'clone_name')?.trim().toLowerCase() === 'dark depths';
+      if (!isPotentialDd) continue;
+      const ddLayerMap =
+        hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+      const lChars = ddLayerMap?.[id];
+      const effName = (
+        lChars?.activeName ??
+        getInternalTagValue(inst, 'sakashima_copy_name') ??
+        getInternalTagValue(inst, 'clone_name') ??
+        inst.card.name
+      )
+        .trim()
+        .toLowerCase();
+      if (effName !== 'dark depths') continue;
+      if (lChars?.abilitiesRemoved) continue;
+
+      const ddCtrl = inst.controllerId;
+      moveCardToZone(state, id, 'graveyard', { events });
+      zoneTriggerHooks?.onSacrificed?.(state, id, ddCtrl, events);
+      const tokRep = applyTokenReplacements(state, ddCtrl, 1, {
+        isCreatureToken: true,
+        tokenName: 'Marit Lage',
+      });
+      for (let ti = 0; ti < tokRep.finalCount; ti++) {
+        const tokId = `tok_marit_${state.actionSequence}_${Object.keys(state.cards).length}`;
+        const tok = createTokenCardInstance({
+          instanceId: tokId,
+          controllerId: ddCtrl,
+          name: 'Marit Lage',
+          power: 20,
+          toughness: 20,
+          colors: ['B'],
+          typeLine: 'Legendary Token Creature — Avatar',
+          keywords: ['Flying', 'Indestructible'],
+          turnNumber: state.turnNumber,
+        });
+        state.cards[tokId] = tok;
+        state.zones.battlefield.push(tokId);
+        zoneTriggerHooks?.onEnteredBattlefield?.(state, tokId, ddCtrl, events);
+      }
+      const msg = `${inst.card.name} has no ice counters — sacrificed to create Marit Lage (20/20 flying indestructible Avatar)!`;
+      events.push(msg);
+      appendLog(state, 'ability', msg, { actorPlayerId: ddCtrl, cardName: inst.card.name, instanceId: id });
       changed = true;
     }
 

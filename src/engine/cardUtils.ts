@@ -896,6 +896,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             inst.notes.includes('storm_of_souls_spirit') ||
             inst.notes.includes('__corrupted_shape') ||
             inst.notes.includes('__whacker_p') ||
+            inst.notes.includes('__chosen_land_type:') ||
             inst.notes.includes('__granted_subtypes:')))
       ) {
         return true;
@@ -932,6 +933,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             perm.notes.includes('__not_a_creature') ||
             perm.notes.includes('__corrupted_shape') ||
             perm.notes.includes('__whacker_p') ||
+            perm.notes.includes('__chosen_land_type:') ||
             perm.notes.includes('__granted_subtypes:'))
       )
     ) {

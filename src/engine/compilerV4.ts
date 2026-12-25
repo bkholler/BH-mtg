@@ -2785,8 +2785,12 @@ export function parseV4StaticLine(
     }
   }
 
-  // Static mana-ability grant ("Creatures/Lands/Artifacts/Treasures you control have \"{T}: Add ...\"")
-  if (/^(?:creatures|lands|artifacts|treasures|enchantments)\s+you\s+control\s+have\s+"[^"]*add\s+[^"]*"\.?$/i.test(cleaned)) {
+  // Static mana-ability grant — strictly limited to grantors genuinely enforced in `mana.ts`!
+  if (
+    /^(?:(?:creatures|lands|artifacts)\s+you\s+control\s+have\s+"\{t\}:\s*add\s+one\s+mana\s+of\s+any\s+color\.?"|creatures\s+you\s+control\s+have\s+"\{t\}:\s*add\s+\{g\}\.?"|artifacts\s+you\s+control\s+have\s+"\{t\}:\s*add\s+\{u\}\.?")\.?$/i.test(
+      cleaned
+    )
+  ) {
     return {
       id: `v4_static_${++effectIdxRef.n}`,
       timing: 'static',
@@ -2807,12 +2811,12 @@ export function parseV4StaticLine(
     };
   }
 
-  // Enters tapped + choose a color/creature type ("This land enters tapped. As it enters, choose a color.")
+  // Enters tapped + choose a color/creature type/basic land type/player/opponent — strictly matching `sba.ts` ETB choices!
   if (
     lower.includes('enters') &&
     lower.includes('choose') &&
     new RegExp(
-      `^(?:${getSelfPat()}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.\\s*)?as\\s+(?:${getSelfPat()}|it)\\s+enters(?:\\s+the\\s+battlefield)?,\\s*choose\\s+(?:a\\s+color|a\\s+creature\\s+type|a\\s+player|an\\s+opponent|a\\s+card\\s+name|a\\s+number|one\\s+of\\s+.+)\\.?$`,
+      `^(?:${getSelfPat()}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\.\\s*)?as\\s+(?:${getSelfPat()}|it)\\s+enters(?:\\s+the\\s+battlefield)?,\\s*choose\\s+(?:a\\s+color|a\\s+creature\\s+type|a\\s+basic\\s+land\\s+type|a\\s+player|an\\s+opponent)\\.?$`,
       'i'
     ).test(cleaned)
   ) {
@@ -3379,7 +3383,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
     return [{ type: 'scripted_handler', scriptId: `v4:mana_add:${cols || 'any'}:${n}` }];
   }
   const scaledManaMatch = text.match(
-    /^add\s+x\s+mana\s+of\s+any\s+(?:one\s+)?color(?:,\s*where\s+x\s+is\s+(.+))?$/i
+    /^add\s+x\s+mana\s+(?:of\s+any\s+(?:one\s+)?color|in\s+any\s+combination\s+of\s+colors)(?:,\s*where\s+x\s+is\s+(.+))?$/i
   );
   if (scaledManaMatch) {
     const metric = scaledManaMatch[1] ? (normalizeV4Metric(scaledManaMatch[1], card) ?? 'x') : 'x';

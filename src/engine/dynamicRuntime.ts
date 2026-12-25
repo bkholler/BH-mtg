@@ -11,6 +11,7 @@ import type {
 import {
   createTokenCardInstance,
   effectBelongsToActiveFace,
+  getActiveFaceOracleText,
   getActiveFaceTypeLine,
   getEffectiveKeywords,
   getEffectivePowerToughness,
@@ -535,8 +536,15 @@ function isImplementedV4StaticAbility(slug: string): boolean {
   if (IMPLEMENTED_V4_STATIC_ABILITIES.has(slug)) return true;
   // CR 702.82a Devour N (`sba.ts` applyEtbReplacementEffects)
   if (/^devour_(?:x|\d+)$/.test(slug)) return true;
-  // CR 702.21a Ward (mana / pay life / discard / sacrifice — enforced in `reducer.ts`)
-  if (slug.startsWith('ward_') && slug.length > 'ward_'.length) return true;
+  // CR 702.21a Ward — ONLY concrete costs genuinely enforced by `enforceWardOnTargets` (`reducer.ts`)!
+  if (
+    /^ward_(?:pay_)?(?:\d+|[wubrgc])(?:_(?:\d+|[wubrgc]))*$/.test(slug) ||
+    /^ward_pay_\d+_life$/.test(slug) ||
+    /^ward_discard_(?:a|an|one|two|three|\d+)_cards?$/.test(slug) ||
+    /^ward_sacrifice_(?:a|an|one|two|three|\d+)_creatures?$/.test(slug)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -2195,7 +2203,13 @@ export function evaluateDynamicMetric(
     return srcInst ? Math.max(0, srcInst.counters['charge'] ?? 0) : 0;
   }
   if (m === 'self_plus_counters') {
-    return srcInst ? Math.max(0, srcInst.counters['+1/+1'] ?? 0) : 0;
+    if (!srcInst) return 0;
+    // CR 608.2h: Strictly read `+1/+1` counters only (preserving pre-death LKI when source left battlefield, NEVER falling back to -1/-1 or stun/shield counters!)
+    const ctrMap =
+      srcInst.zone === 'battlefield'
+        ? srcInst.counters
+        : (srcInst.lastKnownInfo?.counters ?? srcInst.counters);
+    return Math.max(0, ctrMap['+1/+1'] ?? 0);
   }
   if (m === 'own_base_pt_1') {
     return bfCount((c) => {
@@ -3126,9 +3140,7 @@ function isNonCreatureAllowedStaticScope(scope: string): boolean {
     sc === 'all_permanents' ||
     sc === 'equipped' ||
     sc === 'enchanted' ||
-    sc === 'equipped_or_enchanted' ||
-    sc === 'own' ||
-    sc === 'other_own'
+    sc === 'equipped_or_enchanted'
   );
 }
 
@@ -3231,7 +3243,7 @@ function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMet
               kind: 'tribal_kw',
               tribe,
               scope,
-              allowNonCreature: isNonCreatureAllowedStaticScope(scope),
+              allowNonCreature: false,
               requireCreatureCheck: true,
               keywords: kws,
             });
@@ -3252,8 +3264,8 @@ function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMet
               kind: 'tribal_kw',
               tribe,
               scope,
-              allowNonCreature: true,
-              requireCreatureCheck: false,
+              allowNonCreature: false,
+              requireCreatureCheck: true,
               keywords: kws,
             });
           }
@@ -3320,8 +3332,8 @@ function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMet
             (kwRules ??= []).push({
               kind: 'scoped_kw',
               scope,
-              allowNonCreature: true,
-              requireCreatureCheck: false,
+              allowNonCreature: isNonCreatureAllowedStaticScope(scope),
+              requireCreatureCheck: true,
               keywords: kws,
             });
           }
@@ -4609,34 +4621,99 @@ export function hasCastMatchingSpellThisTurn(
 }
 
 /**
- * Determine whether `spell` on the stack cannot be countered (CR 101.2):
- * - Intrinsic `"This spell can't be countered"` (e.g. Toski, Frenzied Baloth, Dovin's Veto)
- * - Active `Frenzied Baloth` / `Allosaurus Shepherd` / `Rhythm of the Wild` / `Destiny Spinner` on caster's board for creature spells
+ * Unified CR 101.2 uncounterability check for spells AND abilities (used by counterspells, Kira, Valkmira, AND Ward):
+ * - Intrinsic `"This spell can't be countered"`, `"<CardName> can't be countered"`, or standalone `"Can't be countered."`
+ * - Cavern of Souls mana (`cavern_uncounterable` tag stamped when cast using Cavern of Souls matching chosen type)
+ * - Global & controller-scoped board grantors (Spider-Punk, Lier, Chimil, Hexing Squelcher, Allosaurus Shepherd,
+ *   Destiny Spinner, Frenzied Baloth, Rhythm of the Wild, Prowling Serpopard, Surrak Dragonclaw, Domri, Thryx)
  */
 export function isSpellUncounterable(state: GameState, spell: StackItem): boolean {
+  const layerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
+
+  // Global uncounterable check for abilities too (Spider-Punk: "Spells and abilities can't be countered.")
+  for (const bfId of state.zones.battlefield) {
+    const perm = state.cards[bfId];
+    if (!perm || isPhasedOutFast(perm) || perm.faceDown) continue;
+    if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+    const pName = perm.card.name.trim().toLowerCase();
+    const pOracle = getActiveFaceOracleText(perm).toLowerCase();
+    if (pName === 'spider-punk' || /spells\s+and\s+abilities\s+can't\s+be\s+countered/.test(pOracle)) {
+      return true;
+    }
+  }
+
   if (spell.kind !== 'spell' || !spell.card) return false;
   const oracle = (spell.card.oracleText ?? '').toLowerCase();
-  if (/this\s+spell\s+can't\s+be\s+countered/i.test(oracle)) return true;
+  const fullNameLow = spell.card.name.trim().toLowerCase();
+  const shortNameLow = fullNameLow.includes(',') ? fullNameLow.slice(0, fullNameLow.indexOf(',')).trim() : fullNameLow;
+  const escFull = fullNameLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escShort = shortNameLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (
+    /(?:^|\n)\s*can't\s+be\s+countered\.?$/m.test(oracle) ||
+    new RegExp(`(?:^|\\n)\\s*(?:this\\s+spell|${escFull}${escShort && escShort !== escFull ? `|${escShort}` : ''})\\s+can't\\s+be\\s+countered\\b`, 'i').test(oracle)
+  ) {
+    return true;
+  }
+
+  // Cavern of Souls mana spent to cast matching creature spell
+  const spellInst = spell.sourceInstanceId ? state.cards[spell.sourceInstanceId] : undefined;
+  if (spellInst && getInternalTagValue(spellInst, 'cavern_uncounterable') === '1') {
+    return true;
+  }
 
   const isCrea = isCreature(spell.card);
-  if (isCrea) {
-    const layerMap = hasActiveLayerEffects(state)
-      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-      : null;
-    for (const bfId of state.zones.battlefield) {
-      const perm = state.cards[bfId];
-      if (!perm || isPhasedOutFast(perm) || perm.faceDown || perm.controllerId !== spell.controllerId) continue;
-      if (layerMap?.[bfId]?.abilitiesRemoved) continue;
-      const pName = perm.card.name.trim().toLowerCase();
-      if (
-        pName === 'frenzied baloth' ||
+  const isEnch = isEnchantment(spell.card);
+  const isGreen = spell.card.colors.includes('G');
+
+  for (const bfId of state.zones.battlefield) {
+    const perm = state.cards[bfId];
+    if (!perm || isPhasedOutFast(perm) || perm.faceDown) continue;
+    if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+    const pName = perm.card.name.trim().toLowerCase();
+    const pOracle = getActiveFaceOracleText(perm).toLowerCase();
+
+    // Global spell uncounterability (Lier, Disciple of the Drowned)
+    if (pName === 'lier, disciple of the drowned' || /(?:^|\n)spells\s+can't\s+be\s+countered\b/m.test(pOracle)) {
+      return true;
+    }
+
+    if (perm.controllerId !== spell.controllerId) continue;
+
+    if (
+      pName === 'chimil, the inner sun' ||
+      pName === 'hexing squelcher' ||
+      /(?:^|\n)spells\s+you\s+control\s+can't\s+be\s+countered\b/m.test(pOracle)
+    ) {
+      return true;
+    }
+    if (
+      isGreen &&
+      (pName === 'allosaurus shepherd' || /green\s+spells\s+you\s+control\s+can't\s+be\s+countered/.test(pOracle))
+    ) {
+      return true;
+    }
+    if (
+      (isCrea || isEnch) &&
+      (pName === 'destiny spinner' ||
+        /creature\s+and\s+enchantment\s+spells\s+you\s+control\s+can't\s+be\s+countered/.test(pOracle))
+    ) {
+      return true;
+    }
+    if (
+      isCrea &&
+      (pName === 'frenzied baloth' ||
         pName === 'rhythm of the wild' ||
-        pName === 'destiny spinner' ||
         pName === 'prowling serpopard' ||
-        /creature\s+spells\s+you\s+control\s+can't\s+be\s+countered/i.test(perm.card.oracleText ?? '')
-      ) {
-        return true;
-      }
+        pName === 'surrak dragonclaw' ||
+        pName === 'domri, anarch of bolas' ||
+        /creature\s+spells\s+you\s+control\s+can't\s+be\s+countered/.test(pOracle))
+    ) {
+      return true;
+    }
+    if (pName === 'thryx, the sudden storm' && (spell.card.cmc ?? 0) >= 5) {
+      return true;
     }
   }
   return false;
@@ -5713,11 +5790,31 @@ function matchesPermanentFilter(
     if (cmp === 'gte' && val < bound) return false;
     if (cmp === 'lte' && val > bound) return false;
   }
-  if (xValue !== undefined) {
-    if (/with_mana_value_x_or_less|mana_value_x_or_less/.test(f)) {
-      if (card.cmc > xValue) return false;
+  if (
+    /with_mana_value_x_or_less|mana_value_x_or_less|mv_lte_x|with_mana_value_x(?:\b|_|$)|with_power_x_or_less|power_x_or_less|power_lte_x|with_power_x(?:\b|_|$)|with_toughness_x_or_less|toughness_x_or_less|toughness_lte_x|with_toughness_x(?:\b|_|$)/.test(
+      f
+    )
+  ) {
+    const xBound = xValue ?? 0;
+    const effMv = inst.faceDown ? 0 : Math.max(0, card.cmc ?? 0);
+    if (/with_mana_value_x_or_less|mana_value_x_or_less|mv_lte_x/.test(f)) {
+      if (effMv > xBound) return false;
     } else if (/with_mana_value_x(?:\b|_|$)/.test(f)) {
-      if (card.cmc !== xValue) return false;
+      if (effMv !== xBound) return false;
+    }
+    if (/with_power_x_or_less|power_x_or_less|power_lte_x/.test(f)) {
+      const pt = getEffectivePowerToughness(state, inst.instanceId);
+      if ((pt?.power ?? 0) > xBound) return false;
+    } else if (/with_power_x(?:\b|_|$)/.test(f)) {
+      const pt = getEffectivePowerToughness(state, inst.instanceId);
+      if ((pt?.power ?? 0) !== xBound) return false;
+    }
+    if (/with_toughness_x_or_less|toughness_x_or_less|toughness_lte_x/.test(f)) {
+      const pt = getEffectivePowerToughness(state, inst.instanceId);
+      if ((pt?.toughness ?? 0) > xBound) return false;
+    } else if (/with_toughness_x(?:\b|_|$)/.test(f)) {
+      const pt = getEffectivePowerToughness(state, inst.instanceId);
+      if ((pt?.toughness ?? 0) !== xBound) return false;
     }
   }
   if (f.includes('number_of_cards_in_its_controllers_graveyard')) {
@@ -6298,34 +6395,6 @@ function applyCountersToPermanent(
     const next = cur - removed;
     if (next <= 0) delete target.counters[normalized];
     else target.counters[normalized] = next;
-    // Dark Depths state-triggered ability: when Dark Depths has no ice counters on it, sacrifice it and create Marit Lage (20/20 flying indestructible Avatar)!
-    if (
-      normalized === 'ice' &&
-      (target.counters['ice'] ?? 0) <= 0 &&
-      target.zone === 'battlefield' &&
-      target.card.name.trim().toLowerCase() === 'dark depths'
-    ) {
-      const ddCtrl = target.controllerId;
-      moveCardToZone(state, target.instanceId, 'graveyard', { events });
-      if (cb && events) {
-        emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: target.instanceId, actorPlayerId: ddCtrl }, events);
-        spawnDynamicTokens(
-          state,
-          ddCtrl,
-          {
-            count: 1,
-            name: 'Marit Lage',
-            power: 20,
-            toughness: 20,
-            colors: ['B'],
-            typeLine: 'Legendary Token Creature — Avatar',
-            keywords: ['Flying', 'Indestructible'],
-          },
-          events,
-          cb
-        );
-      }
-    }
     return -removed;
   }
   const rep = applyCounterReplacements(state, target.instanceId, normalized, amount, 'effect', {
@@ -7372,8 +7441,10 @@ function executeTransformSelf(
     /exile\s+[^.\n]*return\s+(?:it|her|him|them)\s+to\s+the\s+battlefield\s+transformed/i.test(faceText) ||
     (!prevIsPlaneswalker && nextIsPlaneswalker);
 
+  // CR 400.7: Dies-trigger transformed return (Ojer Taq, Ojer Axonil, Ojer Kaslem, Ojer Pakpatiq) ONLY finds the
+  // card if it is STILL in the graveyard — NEVER pull it back from exile if exiled in response!
   const isReturnFromGyTransform =
-    (self.zone === 'graveyard' || self.zone === 'exile') &&
+    self.zone === 'graveyard' &&
     /return\s+(?:it|her|him|them)\s+to\s+the\s+battlefield\s+(?:tapped\s+and\s+)?transformed/i.test(faceText);
 
   if (isReturnFromGyTransform) {
@@ -7636,18 +7707,28 @@ function executeReanimate(
     return;
   }
 
-  // Single-target power <= X or MV <= X reanimate (e.g. Sandbender Scavengers: "return target creature card with mana value <= this creature's power")
+  // Single-target power <= X or MV <= X reanimate (e.g. Ruthless Technomancer, Sandbender Scavengers)
   if (destZoneRaw === 'battlefield' && (maxMvLow === 'power_lte_x' || maxMvLow === 'mv_lte_x')) {
-    const cap = Math.max(0, stackItem.xValue!);
-    const gy = [...(state.zones.graveyards[controllerId] ?? [])].reverse();
-    const match = gy
-      .map((id) => state.cards[id])
-      .filter((c): c is CardInstance => {
-        if (!c || c.instanceId === stackItem.sourceInstanceId || !isCreature(c.card)) return false;
-        const val = maxMvLow === 'power_lte_x' ? Math.max(0, parseStatNumber(c.card.power)) : Math.max(0, c.card.cmc ?? 0);
-        return val <= cap;
-      })
-      .sort((a, b) => (b.card.cmc ?? 0) - (a.card.cmc ?? 0))[0];
+    const cap = Math.max(0, stackItem.xValue ?? 0);
+    const gyIds = state.zones.graveyards[controllerId] ?? [];
+    const matchesBound = (c: CardInstance): boolean => {
+      if (c.instanceId === stackItem.sourceInstanceId || !isCreature(c.card)) return false;
+      const val =
+        maxMvLow === 'power_lte_x' ? Math.max(0, parseStatNumber(c.card.power)) : Math.max(0, c.card.cmc ?? 0);
+      return val <= cap;
+    };
+    const explicitRef = stackItem.targets.find((t) => t.type === 'card' && gyIds.includes(t.instanceId));
+    const explicitCard = explicitRef && explicitRef.type === 'card' ? state.cards[explicitRef.instanceId] : undefined;
+    const match =
+      explicitCard && matchesBound(explicitCard)
+        ? explicitCard
+        : explicitCard
+          ? undefined
+          : [...gyIds]
+              .reverse()
+              .map((id) => state.cards[id])
+              .filter((c): c is CardInstance => Boolean(c && matchesBound(c)))
+              .sort((a, b) => (b.card.cmc ?? 0) - (a.card.cmc ?? 0))[0];
     if (match) {
       match.controllerId = controllerId;
       const enterTapped = tapped || evaluateEnteredTapped(state, match.instanceId).entersTapped;
@@ -10921,10 +11002,6 @@ function executeDynamicInternal(
 
       case 'geralf_zombie_counters': {
         const anchor = getStablePlayerTagAnchor(state, controllerId) ?? sourceInst;
-        const tagKey = `geralf_zombies_t${state.turnNumber}`;
-        const prevEntered = anchor ? (parseInt(getInternalTagValue(anchor, tagKey) ?? '0', 10) || 0) : 0;
-        if (anchor) setInternalTag(anchor, tagKey, String(prevEntered + 1));
-        if (prevEntered <= 0) return true;
         const explicitRef = stackItem.targets.find((t) => t.type === 'card');
         const targetZombie =
           (explicitRef && explicitRef.type === 'card' && state.cards[explicitRef.instanceId]?.zone === 'battlefield'
@@ -10937,9 +11014,20 @@ function executeDynamicInternal(
               (c): c is CardInstance =>
                 Boolean(c && !isPhasedOut(c) && c.controllerId === controllerId && hasSubtype(c.card, 'zombie', state, controllerId))
             );
+        const idsKey = `geralf_zombie_ids_t${state.turnNumber}`;
+        const rawIds = anchor ? (getInternalTagValue(anchor, idsKey) ?? '') : '';
+        const enteredIds = new Set(rawIds.split(',').filter(Boolean));
         if (targetZombie) {
-          applyCountersToPermanent(state, targetZombie, '+1/+1', prevEntered, controllerId, cb, events);
-          events.push(`Geralf, the Fleshwright puts ${prevEntered} +1/+1 counter(s) on ${targetZombie.card.name}.`);
+          enteredIds.add(targetZombie.instanceId);
+          if (anchor) setInternalTag(anchor, idsKey, Array.from(enteredIds).join(','));
+        }
+        const otherCount = targetZombie
+          ? Array.from(enteredIds).filter((id) => id !== targetZombie.instanceId).length
+          : Math.max(0, enteredIds.size - 1);
+        if (otherCount <= 0) return true;
+        if (targetZombie) {
+          applyCountersToPermanent(state, targetZombie, '+1/+1', otherCount, controllerId, cb, events);
+          events.push(`Geralf, the Fleshwright puts ${otherCount} +1/+1 counter(s) on ${targetZombie.card.name}.`);
         }
         return true;
       }
@@ -10985,22 +11073,23 @@ function executeDynamicInternal(
       case 'chrome_mox_imprint': {
         if (!sourceInst || sourceInst.zone !== 'battlefield') return true;
         const hand = state.zones.hands[controllerId] ?? [];
-        const candId =
-          hand.find((hid) => {
-            const hc = state.cards[hid];
-            return Boolean(hc && !isLand(hc.card) && !isArtifact(hc.card) && hc.card.colors.length > 0);
-          }) ??
-          hand.find((hid) => {
-            const hc = state.cards[hid];
-            return Boolean(hc && !isLand(hc.card) && !isArtifact(hc.card));
-          });
+        // Optional Imprint ("you may exile..."): ONLY imprint a colored nonartifact nonland card (never exile colorless All Is Dust for 0 colors!)
+        const candId = hand.find((hid) => {
+          const hc = state.cards[hid];
+          return Boolean(
+            hc &&
+              !isLand(hc.card) &&
+              !isArtifact(hc.card) &&
+              hc.card.colors.some((c) => c !== 'C')
+          );
+        });
         if (candId && state.cards[candId]) {
           const imprintCard = state.cards[candId];
           const cols = imprintCard.card.colors.filter((c) => c !== 'C');
           moveCardToZone(state, candId, 'exile', { events });
           setInternalTag(sourceInst, 'imprinted_colors', cols.join(','));
           setInternalTag(sourceInst, 'imprinted_id', candId);
-          events.push(`Chrome Mox imprints ${imprintCard.card.name} (${cols.join('/') || 'colorless'}).`);
+          events.push(`Chrome Mox imprints ${imprintCard.card.name} (${cols.join('/')}).`);
         }
         return true;
       }
@@ -16322,14 +16411,20 @@ function executeDynamicInternal(
     const isDynamicTotalPower =
       tgtLow.includes('total_power') &&
       (tgtLow.includes('x_or_less') || tgtLow.includes('lte_x') || tgtLow.includes('_power'));
+    const isDynamicPowerLteX =
+      !isDynamicTotalPower &&
+      (tgtLow.includes('power_x_or_less') ||
+        tgtLow.includes('power_lte_x') ||
+        tgtLow.includes('with_power_x_or_less') ||
+        (tgtLow.includes('power') && (tgtLow.includes('x_or_less') || tgtLow.includes('lte_x'))));
     const isDynamicMvLtePowerOrX =
       (tgtLow.includes('mana_value') || tgtLow.includes('mv_')) &&
       (tgtLow.includes('this_creatures_power') ||
         tgtLow.includes('its_power') ||
         tgtLow.includes('_x_or_less') ||
         tgtLow.includes('mv_lte_x'));
-    if (isDynamicTotalPower || isDynamicMvLtePowerOrX) {
-      mvConstraint = isDynamicTotalPower ? 'total_power_lte_x' : 'mv_lte_x';
+    if (isDynamicTotalPower || isDynamicPowerLteX || isDynamicMvLtePowerOrX) {
+      mvConstraint = isDynamicTotalPower ? 'total_power_lte_x' : isDynamicPowerLteX ? 'power_lte_x' : 'mv_lte_x';
       if (tgtLow.includes('creature')) cardType = 'creature';
       else if (tgtLow.includes('artifact')) cardType = 'artifact';
       else if (tgtLow.includes('enchantment')) cardType = 'enchantment';

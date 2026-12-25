@@ -420,7 +420,6 @@ export const IMPLEMENTED_STATIC_ENGINE_IDS: ReadonlySet<string> = new Set<string
   'static_engine:clan_crafter',
   'static_engine:play_lands_from_graveyard',
   'static_engine:renown',
-  'static_engine:fabricate',
   'static_engine:esix_fractal_bloom',
   'static_engine:edgar_gy_artifact',
   'static_engine:banon_gy_creature',
@@ -919,11 +918,13 @@ export function getExtendedSpellCostReduction(
       continue;
     }
     if (pName === 'pearl-ear, imperial advisor') {
-      // Enchantment spells you cast have affinity for Auras.
+      // Enchantment spells you cast have affinity for Auras (CR 708.2: face-down permanents have no subtypes!).
       if (isEnchantment(cardInst.card)) {
         for (const aid of state.zones.battlefield) {
           const a = state.cards[aid];
-          if (a && !isPhasedOut(a) && a.controllerId === player.id && a.card.typeLine.toLowerCase().includes('aura')) {
+          if (!a || isPhasedOut(a) || a.faceDown || a.controllerId !== player.id) continue;
+          const aTl = (evalMap?.[aid]?.typeLine ?? a.card.typeLine).toLowerCase();
+          if (aTl.includes('aura')) {
             reduction += 1;
           }
         }
@@ -964,7 +965,7 @@ export function getExtendedSpellCostReduction(
           const bIsArt = bChars ? bChars.isArtifact : (!b.faceDown && isArtifact(b.card));
           const bIsEnch = bChars ? bChars.isEnchantment : (!b.faceDown && isEnchantment(b.card));
           const bIsCrea = bChars ? bChars.isCreature : isActiveCreature(b, state.turnNumber);
-          const bTl = (bChars?.typeLine ?? b.card.typeLine).toLowerCase();
+          const bTl = (bChars?.typeLine ?? (b.faceDown ? '' : b.card.typeLine)).toLowerCase();
           if (affTarget === 'artifacts' && bIsArt) reduction += 1;
           else if (affTarget === 'enchantments' && bIsEnch) reduction += 1;
           else if (affTarget === 'creatures' && bIsCrea) reduction += 1;

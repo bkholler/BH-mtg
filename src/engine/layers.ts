@@ -1086,6 +1086,53 @@ function collectLayer4Effects(
       continue;
     }
 
+    // Multiversal Passage (and lands with ETB `chosen_land_type` "This land is the chosen type."):
+    // Apply the chosen basic land subtype in CR 613 Layer 4 so Cabal Coffers / Scourge of Fleets / Valakut / High Tide recognize it!
+    const chosenLandRaw = getStringNoteTag(state.cards[bfId]?.notes, '__chosen_land_type');
+    if (
+      chosenLandRaw &&
+      (lowerName === 'multiversal passage' ||
+        /this\s+land\s+is\s+the\s+chosen\s+type/i.test(src.activeOracleText))
+    ) {
+      const capSubtype =
+        chosenLandRaw.trim().charAt(0).toUpperCase() + chosenLandRaw.trim().slice(1).toLowerCase();
+      const manaCol = BASIC_SUBTYPE_TO_MANA[capSubtype];
+      if (BASIC_LAND_SUBTYPES.has(capSubtype) && manaCol) {
+        effects.push({
+          id: `L4_chosen_land_${bfId}`,
+          layer: '4',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: `Is a ${capSubtype} (chosen basic land type).`,
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: (wMap) => {
+            const w = wMap.get(bfId);
+            return w && !w.phasedOut && isWorkingLand(w) ? [bfId] : [];
+          },
+          apply: (wMap, recordLog) => {
+            const w = wMap.get(bfId);
+            if (!w || w.phasedOut || !isWorkingLand(w)) return;
+            addUnique(w.subtypes, capSubtype);
+            w.canonicalTypeLine = null;
+            addUnique(w.producedMana, manaCol);
+            addUnique(w.layerGrantedMana, manaCol);
+            w.producedManaDirty = true;
+            if (recordLog) {
+              w.appliedEffects.push({
+                layer: '4',
+                sourceInstanceId: bfId,
+                sourceName: src.activeName,
+                description: `Gains chosen basic land subtype ${capSubtype} ({T}: Add {${manaCol}}).`,
+                timestamp: src.timestamp,
+              });
+            }
+          },
+        });
+      }
+    }
+
     // Urborg, Tomb of Yawgmoth: Each land is a Swamp in addition to its other land types
     if (lowerName === 'urborg, tomb of yawgmoth') {
       effects.push({

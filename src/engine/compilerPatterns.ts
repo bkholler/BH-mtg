@@ -3726,7 +3726,7 @@ function parseKeywordAbilityLine(line: string): { effects: CompiledCardEffect[];
     };
   }
 
-  const paramKwMatch = cleaned.match(/^(fabricate|modular|ravenous|dredge|bushido|rampage|renown|tribute)\s+(\d+)$/i);
+  const paramKwMatch = cleaned.match(/^(modular|ravenous|dredge|bushido|rampage|renown|tribute)\s+(\d+)$/i);
   if (paramKwMatch) {
     return {
       recognized: true,

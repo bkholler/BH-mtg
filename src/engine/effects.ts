@@ -126,6 +126,29 @@ export interface TriggerContext {
 /** Hooks registered by `reducer.ts` to avoid ESM cycle between `effects.ts` <-> `mechanics.ts`. */
 let evokeSacrificeHook: ((state: GameState, instanceId: string, events: string[]) => void) | null = null;
 let flashbackExileHook: ((state: GameState, instanceId: string, events: string[]) => boolean) | null = null;
+let wardEnforcementHook:
+  | ((
+      state: GameState,
+      actorPlayerId: string,
+      targets: TargetRef[],
+      stackItem: StackItem,
+      events: string[],
+      layerMap?: Record<string, ComputedCardCharacteristics> | null
+    ) => boolean)
+  | null = null;
+
+export function registerWardEnforcementHook(
+  hook: (
+    state: GameState,
+    actorPlayerId: string,
+    targets: TargetRef[],
+    stackItem: StackItem,
+    events: string[],
+    layerMap?: Record<string, ComputedCardCharacteristics> | null
+  ) => boolean
+): void {
+  wardEnforcementHook = hook;
+}
 
 export function registerMechanicsEffectHooks(hooks: {
   resolveEvokeSacrifice: (state: GameState, instanceId: string, events: string[]) => void;
@@ -157,6 +180,9 @@ registerZoneTriggerHooks({
       { sourceInstanceId: instanceId, actorPlayerId: previousControllerId, previousActiveFaceIndex },
       events
     );
+  },
+  onSacrificed: (state, instanceId, controllerId, events) => {
+    fireTriggers(state, 'sacrifice', { sourceInstanceId: instanceId, actorPlayerId: controllerId }, events);
   },
   onLeftGraveyard: (state, instanceId, ownerId, events) => {
     fireTriggers(
@@ -3052,9 +3078,7 @@ export function matchesScriptedTrigger(
       const isOppAbility = /\bopponent\b/.test(desc);
       if (isOppAbility && isOwnCast) return false;
       if (!isOppAbility && !isOwnCast) return false;
-      const jgKey = `jg_${isOppAbility ? 'opp' : 'own'}_t${state.turnNumber}`;
-      if (getInternalTagValue(perm, jgKey) === '1') return false;
-      setInternalTag(perm, jgKey, '1');
+      // Once-per-turn gating is enforced side-effect-free in `fireTriggers` (`isStrictOncePerTurn`)!
       return true;
     }
   }
@@ -3110,9 +3134,7 @@ export function matchesScriptedTrigger(
       if (context.actorPlayerId && context.actorPlayerId !== perm.controllerId) return false;
       if (context.counterType && context.counterType !== '+1/+1') return false;
       if ((context.counterAmount ?? context.xValue ?? 1) <= 0) return false;
-      const tKey = `terrasymbiosis_t${state.turnNumber}`;
-      if (getInternalTagValue(perm, tKey) === '1') return false;
-      setInternalTag(perm, tKey, '1');
+      // Once-per-turn gating is enforced side-effect-free in `fireTriggers` (`isStrictOncePerTurn`)!
       return true;
     }
     if (nameLower === 'simic ascendancy') {
@@ -4195,7 +4217,8 @@ function buildTriggeredTargets(
       pLow === 'bramble sovereign' ||
       pLow === 'kodama of the east tree' ||
       pLow === 'selvala, heart of the wilds' ||
-      pLow === 'scurry oak'
+      pLow === 'scurry oak' ||
+      pLow === 'geralf, the fleshwright'
     ) {
       if (!targets.some((t) => t.type === 'card' && t.instanceId === context.sourceInstanceId)) {
         targets.push({ type: 'card', instanceId: context.sourceInstanceId });
@@ -4889,12 +4912,30 @@ export function fireTriggers(
                   eff.actions.some(
                     (a) =>
                       a.type === 'scripted_handler' &&
-                      (a.scriptId.startsWith('v4:evolve_resolve') || a.scriptId === 'charismatic_conqueror_etb')
+                      (a.scriptId.startsWith('v4:evolve_resolve') ||
+                        a.scriptId === 'charismatic_conqueror_etb' ||
+                        a.scriptId === 'v4:geralf_zombie_counters' ||
+                        a.scriptId === 'geralf_zombie_counters')
                   );
                 if (isEvolveOrConq) {
                   trackEnteringCreatureId = entInst.instanceId;
                   if (!inheritedTargets.some((t) => t.type === 'card')) {
                     inheritedTargets.push({ type: 'card', instanceId: entInst.instanceId });
+                  }
+                  if (
+                    eff.actions.some(
+                      (a) =>
+                        a.type === 'scripted_handler' &&
+                        (a.scriptId === 'v4:geralf_zombie_counters' || a.scriptId === 'geralf_zombie_counters')
+                    )
+                  ) {
+                    const gAnchor = getStablePlayerTagAnchor(state, perm.controllerId) ?? perm;
+                    if (gAnchor) {
+                      const idsKey = `geralf_zombie_ids_t${state.turnNumber}`;
+                      const curIds = new Set((getInternalTagValue(gAnchor, idsKey) ?? '').split(',').filter(Boolean));
+                      curIds.add(entInst.instanceId);
+                      setInternalTag(gAnchor, idsKey, Array.from(curIds).join(','));
+                    }
                   }
                 }
                 if (
@@ -5061,6 +5102,16 @@ export function fireTriggers(
               cardName: perm.card.name,
               instanceId: perm.instanceId,
             });
+
+            // CR 702.21a Ward enforcement when a triggered ability directly targets an opponent's Ward permanent
+            if (
+              wardEnforcementHook &&
+              condition !== 'becomes_target' &&
+              /\btarget\b/i.test(eff.description ?? '') &&
+              inheritedTargets.some((t) => t.type === 'card')
+            ) {
+              wardEnforcementHook(state, perm.controllerId, inheritedTargets, stackItem, events, getTriggerLayerMap());
+            }
 
             // CR 603.2 / Kira, Great Glass-Spinner / Horobi / Phantasmal Image: fire `becomes_target` when a
             // triggered ability targets a battlefield permanent (skip when already inside `becomes_target` to avoid loops!)
@@ -8446,7 +8497,87 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
       (item.kind === 'spell' && item.card
         ? compileCard(item.card).effects.filter((e) => e.timing === 'spell_resolution')
         : []);
-    if (hasAnyLegalTargetOnResolution(state, item, effects)) {
+    // CR 702.21a: Enforce Ward on triggered/activated abilities that explicitly target an opponent's permanent,
+    // OR hostile permanent-only auto-targeted triggers (e.g. Ravenous Chupacabra ETB with empty targets).
+    // NEVER hijack `any` target (Terror of the Peaks / Mayhem Devil shoot players!) or untap/gain-control triggers (Zealous Conscripts)!
+    let counteredByWard = false;
+    if (wardEnforcementHook && (item.kind === 'triggered_ability' || item.kind === 'activated_ability')) {
+      if (item.targets.some((t) => t.type === 'card')) {
+        counteredByWard = wardEnforcementHook(state, item.controllerId, item.targets, item, events, null);
+      } else {
+        const descCombined = `${item.abilityText ?? ''} ${effects.map((e) => e.description ?? '').join(' ')}`;
+        const isHostilePermanentOnlyTrigger =
+          /\btarget\b/i.test(descCombined) &&
+          !/\btarget\s+(?:creature|permanent|artifact|enchantment|land)\s+you\s+control\b/i.test(descCombined) &&
+          !/\buntap\b|\bgain\s+control\b|\bany\s+target\b/i.test(descCombined) &&
+          /\b(?:destroy|exile|return\s+target|fights?)\b/i.test(descCombined);
+        if (isHostilePermanentOnlyTrigger) {
+          const reqKind = getRequiredTargetKind(effects, true, true);
+          if (
+            reqKind === 'creature' ||
+            reqKind === 'opponent_creature' ||
+            reqKind === 'permanent' ||
+            reqKind === 'nonland_permanent' ||
+            reqKind === 'artifact' ||
+            reqKind === 'enchantment' ||
+            reqKind === 'artifact_or_enchantment' ||
+            reqKind === 'creature_or_planeswalker'
+          ) {
+            const autoLm = hasActiveLayerEffects(state)
+              ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+              : null;
+            const isOptionalFight =
+              /\bfights?\b/i.test(descCombined) && /\bup\s+to\b|\byou\s+may\b/i.test(descCombined);
+            const fightSrc = isOptionalFight ? state.cards[item.sourceInstanceId] : undefined;
+            const fightSrcPt = fightSrc ? getEffectivePowerToughness(state, fightSrc.instanceId, autoLm) : null;
+            const fightSrcRemTgh = fightSrcPt?.remainingToughness ?? 0;
+            const autoOpp = state.zones.battlefield
+              .map((id) => state.cards[id])
+              .find((c): c is CardInstance => {
+                if (!c || isPhasedOut(c) || c.controllerId === item.controllerId) return false;
+                if (c.instanceId === item.sourceInstanceId) return false;
+                if (!canTargetPermanent(state, c.instanceId, item.controllerId, autoLm)) return false;
+                const isCrea = autoLm?.[c.instanceId] ? autoLm[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber);
+                const isArt = autoLm?.[c.instanceId] ? autoLm[c.instanceId].isArtifact : (!c.faceDown && isArtifact(c.card));
+                const isEnch = autoLm?.[c.instanceId] ? autoLm[c.instanceId].isEnchantment : (!c.faceDown && isEnchantment(c.card));
+                const isLand = autoLm?.[c.instanceId] ? autoLm[c.instanceId].isLand : isActiveLand(c);
+                const isPw = autoLm?.[c.instanceId] ? autoLm[c.instanceId].isPlaneswalker : isActivePlaneswalker(c);
+                let matchesKind = true;
+                if (reqKind === 'creature' || reqKind === 'opponent_creature') matchesKind = isCrea;
+                else if (reqKind === 'artifact') matchesKind = isArt;
+                else if (reqKind === 'enchantment') matchesKind = isEnch;
+                else if (reqKind === 'artifact_or_enchantment') matchesKind = isArt || isEnch;
+                else if (reqKind === 'nonland_permanent') matchesKind = !isLand;
+                else if (reqKind === 'creature_or_planeswalker') matchesKind = isCrea || isPw;
+                if (!matchesKind) return false;
+                if (isOptionalFight && fightSrc) {
+                  const oppKws = getEffectiveKeywords(state, c.instanceId, autoLm);
+                  const oppPt = getEffectivePowerToughness(state, c.instanceId, autoLm);
+                  const oppPow = oppPt?.power ?? 0;
+                  const srcIndestructible = hasKeyword(getEffectiveKeywords(state, fightSrc.instanceId, autoLm), 'indestructible');
+                  if (!srcIndestructible && (hasKeyword(oppKws, 'deathtouch') || oppPow >= fightSrcRemTgh)) {
+                    return false;
+                  }
+                }
+                return true;
+              });
+            if (autoOpp) {
+              counteredByWard = wardEnforcementHook(
+                state,
+                item.controllerId,
+                [{ type: 'card', instanceId: autoOpp.instanceId }],
+                item,
+                events,
+                autoLm
+              );
+            }
+          }
+        }
+      }
+    }
+    if (counteredByWard) {
+      // Already logged and countered by Ward!
+    } else if (hasAnyLegalTargetOnResolution(state, item, effects)) {
       const allActions: CompiledEffectAction[] = effects.flatMap((e) => e.actions);
       for (let i = 0; i < allActions.length; i++) {
         const act = allActions[i];
@@ -8708,7 +8839,7 @@ export function getRequiredTargetKind(
         if (act.target === 'creature') return 'creature';
       }
       if (act.type === 'pump_until_eot' && act.target === 'target_creature') {
-        return 'creature';
+        return /\btarget\s+creature\s+you\s+control\b/i.test(eff.description ?? '') ? 'own_creature' : 'creature';
       }
       if (act.type === 'add_counters' && act.target === 'target_creature') {
         return /\btarget\s+creature\s+you\s+control\b/i.test(eff.description ?? '') ? 'own_creature' : 'creature';

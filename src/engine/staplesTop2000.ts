@@ -3436,7 +3436,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Chasm Skulker',
     () => [
       trigEff('t2k_chasm_skulker_draw', 'draw_card', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }], 'Whenever you draw a card, put a +1/+1 counter on Chasm Skulker.'),
-      trigEff('t2k_chasm_skulker_dies', 'dies', [sh('v4:tokens:Squid:1/1:U:self_counters')], 'When Chasm Skulker dies, create 1/1 blue islandwalk Squid tokens equal to its +1/+1 counters.'),
+      trigEff('t2k_chasm_skulker_dies', 'dies', [sh('v4:tokens:Squid:1/1:U:self_plus_counters')], 'When Chasm Skulker dies, create 1/1 blue islandwalk Squid tokens equal to its +1/+1 counters.'),
     ],
   ],
   [

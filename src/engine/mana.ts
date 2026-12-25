@@ -875,7 +875,13 @@ export function getManaSourceInfo(
       const mergedColors = Array.from(new Set([...afterLayer.colors, ...WUBRG_COLORS]));
       const preserveBase =
         afterLayer.baseColors ??
-        (afterLayer.amount > 1 || afterLayer.producesMultiBundle ? [...afterLayer.colors] : undefined);
+        (afterLayer.amount > 1 ||
+        afterLayer.producesMultiBundle ||
+        afterLayer.painDamage ||
+        afterLayer.requiresGenericInput > 0 ||
+        (afterLayer.requiresColoredInput?.length ?? 0) > 0
+          ? [...afterLayer.colors]
+          : undefined);
       return applyHighTideIfIsland({
         ...afterLayer,
         colors: mergedColors,
@@ -894,7 +900,21 @@ export function getManaSourceInfo(
           priority: 36,
         };
       } else if (!afterLayer.colors.includes('G')) {
-        afterLayer = { ...afterLayer, colors: Array.from(new Set([...afterLayer.colors, 'G'])) };
+        const mergedColors: ManaColor[] = Array.from(new Set([...afterLayer.colors, 'G']));
+        const preserveBase =
+          afterLayer.baseColors ??
+          (afterLayer.amount > 1 ||
+          afterLayer.producesMultiBundle ||
+          afterLayer.painDamage ||
+          afterLayer.requiresGenericInput > 0 ||
+          (afterLayer.requiresColoredInput?.length ?? 0) > 0
+            ? [...afterLayer.colors]
+            : undefined);
+        afterLayer = {
+          ...afterLayer,
+          colors: mergedColors,
+          baseColors: preserveBase,
+        };
       }
     }
   }
@@ -1002,7 +1022,11 @@ export function getManaSourceInfo(
       const mergedColors = Array.from(new Set([...afterLayer.colors, ...WUBRG_COLORS]));
       const preserveBase =
         afterLayer.baseColors ??
-        (afterLayer.amount > 1 || afterLayer.producesMultiBundle || afterLayer.painDamage
+        (afterLayer.amount > 1 ||
+        afterLayer.producesMultiBundle ||
+        afterLayer.painDamage ||
+        afterLayer.requiresGenericInput > 0 ||
+        (afterLayer.requiresColoredInput?.length ?? 0) > 0
           ? [...afterLayer.colors]
           : undefined);
       return applyHighTideIfIsland({
@@ -1022,7 +1046,8 @@ export function getManaSourceInfo(
               !c.faceDown &&
               c.controllerId === playerId &&
               !resolvedBoardLayerMap?.[id]?.abilitiesRemoved &&
-              c.card.name.toLowerCase() === "mm'menon, the right hand"
+              (c.card.name.toLowerCase() === "mm'menon, the right hand" ||
+                getActiveFaceOracleText(c).toLowerCase().includes('artifacts you control have "{t}: add {u}'))
           );
         });
     if (hasMmmenon) {
@@ -1037,7 +1062,21 @@ export function getManaSourceInfo(
         });
       }
       if (!afterLayer.colors.includes('U')) {
-        afterLayer = { ...afterLayer, colors: Array.from(new Set([...afterLayer.colors, 'U'])) };
+        const mergedColors: ManaColor[] = Array.from(new Set([...afterLayer.colors, 'U']));
+        const preserveBase =
+          afterLayer.baseColors ??
+          (afterLayer.amount > 1 ||
+          afterLayer.producesMultiBundle ||
+          afterLayer.painDamage ||
+          afterLayer.requiresGenericInput > 0 ||
+          (afterLayer.requiresColoredInput?.length ?? 0) > 0
+            ? [...afterLayer.colors]
+            : undefined);
+        afterLayer = {
+          ...afterLayer,
+          colors: mergedColors,
+          baseColors: preserveBase,
+        };
       }
     }
   }
@@ -1078,6 +1117,8 @@ function getPrintedManaSourceInfo(
   layerChars: ReturnType<typeof evaluateCardCharacteristics> | null,
   precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): ManaSourceInfo | null {
+  // CR 708.2: Face-down permanents have NO printed mana abilities (external Layer-6 grantors still apply in getManaSourceInfo!).
+  if (instance.faceDown) return null;
   const typeLine = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
   const nameLower = instance.card.name.toLowerCase();
   const oracle = getActiveFaceOracleText(instance);
@@ -1632,14 +1673,38 @@ function getPrintedManaSourceInfo(
   }
 
   // Nyx Lotus: "{T}: Choose a color. Add an amount of mana of that color equal to your devotion to that color."
+  // CR 700.5 / CR 712.8e: Count normal, hybrid, and Phyrexian mana symbols on active faces of permanents you control!
   if (nameLower === 'nyx lotus') {
     const devByColor: Record<ManaColor, number> = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
       if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) continue;
-      const parsed = parseManaCost(c.card.manaCost ?? '');
+      const activeManaCost =
+        c.card.cardFaces && c.card.cardFaces.length > 1
+          ? (c.card.cardFaces[c.activeFaceIndex ?? 0]?.manaCost ?? '')
+          : (c.activeFaceIndex ?? 0) === 1 && c.card.name.includes(' // ')
+            ? (c.card.manaCost?.includes(' // ') ? c.card.manaCost.split(' // ')[1] ?? '' : '')
+            : (c.card.manaCost ?? '');
+      if (!activeManaCost) continue;
+      const parsed = parseManaCost(activeManaCost);
       for (const col of WUBRG_COLORS) {
         devByColor[col] += parsed[col];
+      }
+      if (parsed.phyrexian) {
+        for (const pCol of parsed.phyrexian) {
+          if (WUBRG_COLORS.includes(pCol)) devByColor[pCol] += 1;
+        }
+      }
+      if (parsed.hybrid) {
+        for (const hyb of parsed.hybrid) {
+          const seen = new Set<ManaColor>();
+          for (const part of hyb.split('/')) {
+            if ((WUBRG_COLORS as readonly string[]).includes(part) && !seen.has(part as ManaColor)) {
+              seen.add(part as ManaColor);
+              devByColor[part as ManaColor] += 1;
+            }
+          }
+        }
       }
     }
     let bestDev = 0;
@@ -1682,24 +1747,23 @@ function getPrintedManaSourceInfo(
     };
   }
 
-  // Chrome Mox: produces imprinted card's colors (falls back to commander colors only if never imprinted via ETB)
+  // Chrome Mox: produces ONLY the imprinted card's colors (returns null when nothing is imprinted — NEVER free WUBRG!)
   if (nameLower === 'chrome mox') {
     const imprintedTag = getInternalTagValue(instance, 'imprinted_colors');
-    if (imprintedTag !== null) {
-      const cols = imprintedTag
-        .split(',')
-        .map((s) => s.trim().toUpperCase())
-        .filter((s): s is ManaColor => (WUBRG_COLORS as readonly string[]).includes(s));
-      if (cols.length === 0) return null;
-      return {
-        instanceId: instance.instanceId,
-        colors: cols,
-        amount: 1,
-        anyColor: cols.length >= 5,
-        requiresGenericInput: 0,
-        priority: 32,
-      };
-    }
+    if (!imprintedTag) return null;
+    const cols = imprintedTag
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter((s): s is ManaColor => (WUBRG_COLORS as readonly string[]).includes(s));
+    if (cols.length === 0) return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: cols,
+      amount: 1,
+      anyColor: cols.length >= 5,
+      requiresGenericInput: 0,
+      priority: 32,
+    };
   }
 
   // Jenson Carthalion, Druid Exile ("{5}, {T}: Add {W}{U}{B}{R}{G}") & Codie, Vociferous Codex ("{4}, {T}: Add {W}{U}{B}{R}{G}")
@@ -2225,7 +2289,7 @@ export function collectPlayerManaSources(
   const boardLayerMap =
     precomputedLayerMap !== undefined
       ? precomputedLayerMap
-      : hasActiveLayerEffects(state)
+      : hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
   const highTideCount =
@@ -2336,6 +2400,10 @@ export function computeAutoTapPlan(
 
   const hasExtraInput = (s: ManaSourceInfo): boolean =>
     s.requiresGenericInput > 0 || Boolean(s.requiresColoredInput && s.requiresColoredInput.length > 0);
+  const hasExtraInputForColor = (s: ManaSourceInfo, color: ManaColor): boolean => {
+    if (s.baseColors && !s.baseColors.includes(color)) return false;
+    return hasExtraInput(s);
+  };
   const getTotalInputCount = (s: ManaSourceInfo): number =>
     s.requiresGenericInput + (s.requiresColoredInput?.length ?? 0);
 
@@ -2349,7 +2417,7 @@ export function computeAutoTapPlan(
       .filter(
         (s) =>
           !used.has(s.instanceId) &&
-          !hasExtraInput(s) &&
+          !hasExtraInputForColor(s, needed) &&
           (s.colors.includes(needed) || (s.anyColor && needed !== 'C'))
       )
       .sort(
@@ -2383,7 +2451,7 @@ export function computeAutoTapPlan(
           .filter(
             (s) =>
               !used.has(s.instanceId) &&
-              !hasExtraInput(s) &&
+              !hasExtraInputForColor(s, color) &&
               (s.colors.includes(color) || (s.anyColor && color !== 'C'))
           )
           .sort(
@@ -2725,22 +2793,30 @@ export function computeAutoTapPlan(
   }
 
   // Step 3b: Fallback free `{T}: Add {C}` mode for dual-mode lands (e.g. Three Tree City when `{2}` fuel wasn't payable)
+  // AND free granted mana modes on input-gated sources (e.g. Magus of the Coffers under Citanul Hierophants tapping for free `{G}`)!
   if (!canPayManaCost(workingPool, cost, additionalGeneric, xValue)) {
     for (const s of sources) {
       if (canPayManaCost(workingPool, cost, additionalGeneric, xValue)) break;
-      if (used.has(s.instanceId) || !s.fallbackColorlessTap) continue;
-      used.add(s.instanceId);
-      workingPool.C += 1;
-      const bonusMana = s.bonusMana && s.bonusMana.length > 0 ? [...s.bonusMana] : undefined;
-      if (bonusMana) {
-        for (const bc of bonusMana) workingPool[bc] += 1;
+      if (used.has(s.instanceId)) continue;
+      if (s.fallbackColorlessTap) {
+        used.add(s.instanceId);
+        workingPool.C += 1;
+        const bonusMana = s.bonusMana && s.bonusMana.length > 0 ? [...s.bonusMana] : undefined;
+        if (bonusMana) {
+          for (const bc of bonusMana) workingPool[bc] += 1;
+        }
+        taps.push({
+          instanceId: s.instanceId,
+          color: 'C',
+          amount: 1,
+          bonusMana,
+        });
+      } else if (hasExtraInput(s) && s.baseColors) {
+        const freeGrantedColor = s.colors.find((c) => !s.baseColors!.includes(c));
+        if (freeGrantedColor) {
+          tapSourceForColor(s, freeGrantedColor);
+        }
       }
-      taps.push({
-        instanceId: s.instanceId,
-        color: 'C',
-        amount: 1,
-        bonusMana,
-      });
     }
   }
 
