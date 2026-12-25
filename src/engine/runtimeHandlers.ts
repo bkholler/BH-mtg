@@ -1,4 +1,5 @@
 import type {
+  CardData,
   CardInstance,
   GameState,
   ManaColor,
@@ -160,9 +161,18 @@ function applyExtCreatureDamage(
   amount: number,
   hasDeathtouch: boolean,
   events: string[],
-  cb: ExtendedRuntimeCallbacks
+  cb: ExtendedRuntimeCallbacks,
+  sourceCard?: CardData | null
 ): number {
-  const rep = applyDamageReplacements(state, sourceId, { kind: 'creature', id: target.instanceId }, amount, false);
+  const rep = applyDamageReplacements(
+    state,
+    sourceId,
+    { kind: 'creature', id: target.instanceId },
+    amount,
+    false,
+    false,
+    sourceCard
+  );
   if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
     const vt = state.cards[rep.vigorTargetId];
     if (vt && vt.zone === 'battlefield') {
@@ -1957,7 +1967,7 @@ export function executeExtendedScriptedHandler(
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && isCreature(c.card)) {
-          applyExtCreatureDamage(state, stackItem.sourceInstanceId, c, n, false, events, cb);
+          applyExtCreatureDamage(state, stackItem.sourceInstanceId, c, n, false, events, cb, stackItem.card);
         }
       }
       events.push(`Chain Reaction deals ${n} damage to each creature.`);
@@ -2195,13 +2205,13 @@ export function executeExtendedScriptedHandler(
           isCreature(tgt.card) &&
           canTargetPermanent(state, tgt.instanceId, controllerId)
         ) {
-          applyExtCreatureDamage(state, stackItem.sourceInstanceId, tgt, 4, false, events, cb);
+          applyExtCreatureDamage(state, stackItem.sourceInstanceId, tgt, 4, false, events, cb, stackItem.card);
         }
       } else {
         for (const id of state.zones.battlefield) {
           const c = state.cards[id];
           if (c && !isPhasedOut(c) && c.controllerId !== controllerId && isCreature(c.card)) {
-            applyExtCreatureDamage(state, stackItem.sourceInstanceId, c, 4, false, events, cb);
+            applyExtCreatureDamage(state, stackItem.sourceInstanceId, c, 4, false, events, cb, stackItem.card);
           }
         }
       }

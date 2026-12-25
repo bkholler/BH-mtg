@@ -1016,7 +1016,8 @@ export function getBlockIneligibilityReason(
         )
       ) {
         const blkIsWall = layerMap?.[blockerId]
-          ? layerMap[blockerId].subtypes.some((s) => s.toLowerCase() === 'wall')
+          ? layerMap[blockerId].subtypes.some((s) => s.toLowerCase() === 'wall') ||
+            hasKeyword(layerMap[blockerId].keywords, 'changeling')
           : hasInstanceSubtype(state, blocker, 'wall');
         if (!blkIsWall) {
           return 'Invisibility (can only be blocked by Walls)';
@@ -1039,7 +1040,8 @@ export function getBlockIneligibilityReason(
           )
         ) {
           const blkIsWall = layerMap?.[blockerId]
-            ? layerMap[blockerId].subtypes.some((s) => s.toLowerCase() === 'wall')
+            ? layerMap[blockerId].subtypes.some((s) => s.toLowerCase() === 'wall') ||
+              hasKeyword(layerMap[blockerId].keywords, 'changeling')
             : hasInstanceSubtype(state, blocker, 'wall');
           if (!blkIsWall) {
             return 'Invisibility (can only be blocked by Walls)';

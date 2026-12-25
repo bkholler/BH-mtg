@@ -5413,6 +5413,14 @@ export function getLegalActions(
           }
         }
         if (
+          eff.activationCost?.sacrificeSelf &&
+          !c.faceDown &&
+          !boardLayerMap?.[id]?.abilitiesRemoved &&
+          (boardLayerMap?.[id]?.activeName ?? c.card.name).trim().toLowerCase() === 'hithlain rope'
+        ) {
+          return false;
+        }
+        if (
           eff.activationCost?.discard &&
           (state.zones.hands[playerId]?.length ?? 0) < eff.activationCost.discard
         ) {
@@ -5429,8 +5437,13 @@ export function getLegalActions(
         continue;
       }
       // Ragost, Deft Gastronaut grants every artifact you control "{2}, {T}, Sacrifice: Gain 3 life"
+      const isCantBeSacrificedRope =
+        !c.faceDown &&
+        !boardLayerMap?.[id]?.abilitiesRemoved &&
+        (boardLayerMap?.[id]?.activeName ?? c.card.name).trim().toLowerCase() === 'hithlain rope';
       if (
         hasOwnRagost &&
+        !isCantBeSacrificedRope &&
         !c.tapped &&
         (boardLayerMap?.[id]?.isArtifact ?? isArtifact(c.card)) &&
         checkCanPayTwoGeneric(c, true)
@@ -11300,6 +11313,14 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       }
       if (cost?.discard && (next.zones.hands[player.id]?.length ?? 0) < cost.discard) {
         return fail(`Requires discarding ${cost.discard} card(s) from hand.`);
+      }
+      if (
+        cost?.sacrificeSelf &&
+        !perm.faceDown &&
+        !activeLayerForGrant?.[perm.instanceId]?.abilitiesRemoved &&
+        (activeLayerForGrant?.[perm.instanceId]?.activeName ?? perm.card.name).trim().toLowerCase() === 'hithlain rope'
+      ) {
+        return fail(`${perm.card.name} can't be sacrificed.`);
       }
 
       const rawActX = (action as { xValue?: number }).xValue;

@@ -2333,5 +2333,227 @@ describe('Wave F1 Round 1 Adversarial Review Regressions (Items 1–20)', () => 
       expect(applyAction(stateAa, aaBotAct).ok).toBe(true);
     }
   });
+
+  it('Round 2 P1: executeRemoval + destroyPermanentsSimultaneously never double-moves Umbra Aura under Dauthi Voidwalker or Kalitas/Leyline of the Void', () => {
+    const ruinousUlt = mkCard({
+      name: 'Ruinous Ultimatum',
+      manaCost: '{R}{R}{W}{W}{W}{B}{B}',
+      cmc: 7,
+      typeLine: 'Sorcery',
+      oracleText: 'Destroy all nonland permanents your opponents control.',
+      colors: ['R', 'W', 'B'],
+    });
+
+    // 1. Dauthi Voidwalker + v4:destroy:opp_nonland in BOTH [Felidar Umbra, Bear] and [Bear, Felidar Umbra] orderings!
+    for (const auraFirst of [true, false]) {
+      let state = setupMainPhase(2);
+      addCard(
+        state,
+        mkCard({
+          name: 'Dauthi Voidwalker',
+          typeLine: 'Creature — Dauthi Rogue',
+          power: '3',
+          toughness: '2',
+          oracleText:
+            "Shadow\nIf a card would be put into an opponent's graveyard from anywhere, instead exile it with a void counter on it.",
+        }),
+        'battlefield',
+        'p1'
+      );
+      let auraId = '';
+      let bearId = '';
+      if (auraFirst) {
+        auraId = addCard(
+          state,
+          mkCard({
+            name: 'Felidar Umbra',
+            typeLine: 'Enchantment — Aura',
+            oracleText: 'Enchant creature\nEnchanted creature has lifelink.\nUmbra armor',
+            keywords: ['Umbra armor'],
+          }),
+          'battlefield',
+          'p2'
+        );
+        bearId = addCard(state, mkCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+      } else {
+        bearId = addCard(state, mkCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+        auraId = addCard(
+          state,
+          mkCard({
+            name: 'Felidar Umbra',
+            typeLine: 'Enchantment — Aura',
+            oracleText: 'Enchant creature\nEnchanted creature has lifelink.\nUmbra armor',
+            keywords: ['Umbra armor'],
+          }),
+          'battlefield',
+          'p2'
+        );
+      }
+      state.cards[auraId].attachedTo = bearId;
+
+      state.stack.push({
+        id: 'stk_ruinous_voidwalker',
+        kind: 'spell',
+        sourceInstanceId: '',
+        controllerId: 'p1',
+        cardName: ruinousUlt.name,
+        card: ruinousUlt,
+        abilityText: ruinousUlt.oracleText,
+        targets: [],
+        automationTier: 'scripted',
+        compiledEffects: [
+          {
+            id: 'test_opp_nonland_wipe',
+            timing: 'spell_resolution',
+            actions: [{ type: 'scripted_handler', scriptId: 'v4:destroy:opp_nonland' }],
+            description: 'Destroy all nonland permanents your opponents control.',
+            tier: 'scripted',
+          },
+        ],
+        createdAtTurn: state.turnNumber,
+      });
+      state = resolveAllStack(state);
+      expect(state.cards[bearId].zone).toBe('battlefield');
+      expect(state.cards[auraId].zone).toBe('exile');
+      // Strictly 1 void counter (never double-moved!)
+      expect(state.cards[auraId].counters['void']).toBe(1);
+    }
+
+    // 2. Kalitas, Traitor of Ghet + animated creature Felidar Umbra + v4:destroy:opp_nonland: Felidar Umbra stays in exile (never pulled back to graveyard!)
+    let stateKal = setupMainPhase(2);
+    addCard(
+      stateKal,
+      mkCard({
+        name: 'Kalitas, Traitor of Ghet',
+        typeLine: 'Legendary Creature — Vampire Warrior',
+        power: '3',
+        toughness: '4',
+        oracleText:
+          'Lifelink\nIf a nontoken creature an opponent controls would die, instead exile that card and create a 2/2 black Zombie creature token.',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const animAura = addCard(
+      stateKal,
+      mkCard({
+        name: 'Felidar Umbra',
+        typeLine: 'Enchantment — Aura',
+        oracleText: 'Enchant creature\nEnchanted creature has lifelink.\nUmbra armor',
+        keywords: ['Umbra armor'],
+      }),
+      'battlefield',
+      'p2'
+    );
+    setInternalTag(stateKal.cards[animAura], 'animated_creature_turn', `${stateKal.turnNumber}:2/2`);
+    const bear2 = addCard(stateKal, mkCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    stateKal.cards[animAura].attachedTo = bear2;
+
+    stateKal.stack.push({
+      id: 'stk_ruinous_kalitas',
+      kind: 'spell',
+      sourceInstanceId: '',
+      controllerId: 'p1',
+      cardName: ruinousUlt.name,
+      card: ruinousUlt,
+      abilityText: ruinousUlt.oracleText,
+      targets: [],
+      automationTier: 'scripted',
+      compiledEffects: [
+        {
+          id: 'test_opp_nonland_wipe_kal',
+          timing: 'spell_resolution',
+          actions: [{ type: 'scripted_handler', scriptId: 'v4:destroy:opp_nonland' }],
+          description: 'Destroy all nonland permanents your opponents control.',
+          tier: 'scripted',
+        },
+      ],
+      createdAtTurn: stateKal.turnNumber,
+    });
+    stateKal = resolveAllStack(stateKal);
+    expect(stateKal.cards[bear2].zone).toBe('battlefield');
+    expect(stateKal.cards[animAura].zone).toBe('exile');
+  });
+
+  it('Round 2 P2 polish: Invisibility+Changeling, Hithlain Rope+Ragost sacrificeSelf, copied Chain Reaction vs Sword, Oblivion Ring pre-ETB flicker', () => {
+    // 1. Invisibility + Changeling blocker (with layerMap AND bot parity)
+    const stInv = setupMainPhase(2);
+    stInv.players[1].isBot = true;
+    stInv.players[1].botDifficulty = 'competitive';
+    const invAtk = addCard(stInv, mkCard({ name: 'Big Attacker', typeLine: 'Creature — Beast', power: '5', toughness: '5' }), 'battlefield', 'p1');
+    const invAura = addCard(stInv, mkCard({ name: 'Invisibility', typeLine: 'Enchantment — Aura', oracleText: "Enchant creature\nEnchanted creature can't be blocked except by Walls." }), 'battlefield', 'p1');
+    stInv.cards[invAura].attachedTo = invAtk;
+    const chg = addCard(stInv, mkCard({ name: 'Chameleon Colossus', typeLine: 'Creature — Shapeshifter', power: '5', toughness: '6', keywords: ['Changeling'], oracleText: 'Changeling' }), 'battlefield', 'p2');
+    const lm = evaluateContinuousEffects(stInv, { battlefieldOnly: true });
+    expect(canCreatureBlockAttacker(stInv, chg, invAtk, lm)).toBe(true);
+    stInv.phase = 'combat';
+    stInv.step = 'declare_blockers';
+    stInv.combat.active = true;
+    stInv.combat.attackers = [{ attackerId: invAtk, defendingPlayerId: 'p2', blockerIds: [], blocked: false }];
+    stInv.priorityPlayerIndex = 1;
+    const chgBlk = computeBotAction(stInv, 'p2');
+    expect(chgBlk?.type).toBe('DECLARE_BLOCKERS');
+    if (chgBlk && chgBlk.type === 'DECLARE_BLOCKERS') {
+      expect(chgBlk.blockers.some((b) => b.blockerId === chg && b.blockingAttackerId === invAtk)).toBe(true);
+    }
+
+    // 2. Hithlain Rope + Ragost granted sacrificeSelf cost must be rejected
+    const stRope = setupMainPhase(2);
+    addCard(stRope, mkCard({ name: 'Ragost, Deft Gastronaut', typeLine: 'Legendary Creature — Lobster Citizen', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    const rope = addCard(stRope, mkCard({ name: 'Hithlain Rope', typeLine: 'Artifact' }), 'battlefield', 'p1');
+    stRope.players[0].manaPool.C = 5;
+    const failRagost = applyAction(stRope, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: rope, effectId: 'ragost_food_eat' });
+    expect(failRagost.ok).toBe(false);
+    expect(stRope.cards[rope].zone).toBe('battlefield');
+
+    // 3. Copied Chain Reaction (sourceInstanceId: '') deals 0 damage to creature equipped with Sword of Wealth and Power
+    let stSword = setupMainPhase(2);
+    const bear = addCard(stSword, mkCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    addCard(stSword, mkCard({ name: 'Bystander Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    const sword = addCard(stSword, mkCard({ name: 'Sword of Wealth and Power', typeLine: 'Artifact — Equipment' }), 'battlefield', 'p2');
+    stSword.cards[sword].attachedTo = bear;
+    const chainCard = mkCard({
+      name: 'Chain Reaction',
+      manaCost: '{2}{R}{R}',
+      cmc: 4,
+      typeLine: 'Sorcery',
+      oracleText: 'Chain Reaction deals X damage to each creature, where X is the number of creatures on the battlefield.',
+      colors: ['R'],
+    });
+    stSword.stack.push({
+      id: 'stk_copied_chain_reaction',
+      kind: 'spell',
+      sourceInstanceId: '',
+      isCopy: true,
+      controllerId: 'p1',
+      cardName: 'Chain Reaction',
+      card: chainCard,
+      abilityText: chainCard.oracleText,
+      targets: [],
+      automationTier: 'scripted',
+      compiledEffects: compileCard(chainCard).effects,
+      createdAtTurn: stSword.turnNumber,
+    });
+    stSword = resolveAllStack(stSword);
+    expect(stSword.cards[bear].zone).toBe('battlefield');
+    expect(stSword.cards[bear].damageMarked).toBe(0);
+
+    // 4. Oblivion Ring pre-ETB flicker: LTB_1 (snapshotted nothing) must NOT return ETB_2's newly exiled permanent!
+    let stOr = setupMainPhase(2);
+    const victim2 = addCard(stOr, mkCard({ name: 'Target Two', typeLine: 'Creature — Bear', power: '3', toughness: '3' }), 'battlefield', 'p2');
+    const oring = addCard(stOr, mkCard({ name: 'Oblivion Ring', typeLine: 'Enchantment' }), 'battlefield', 'p1');
+    // Flicker BEFORE ETB_1 resolved (oring_exiled_id is null when LTB_1 triggers!)
+    moveCardToZone(stOr, oring, 'exile');
+    expect(stOr.stack.some((s) => s.sourceInstanceId === oring && s.targets.length === 0)).toBe(true);
+    // Re-enter -> ETB_2 goes on top of LTB_1, exiles victim2, then LTB_1 resolves underneath and must NOT return victim2!
+    moveCardToZone(stOr, oring, 'battlefield', {
+      toOwnerId: 'p1',
+      onEnteredBattlefield: (enteredId) =>
+        fireTriggers(stOr, 'etb', { sourceInstanceId: enteredId, actorPlayerId: 'p1' }, []),
+    });
+    stOr = resolveAllStack(stOr);
+    expect(stOr.cards[victim2].zone).toBe('exile');
+    expect(getInternalTagValue(stOr.cards[oring], 'oring_exiled_id')).toBe(victim2);
+  });
 });
 

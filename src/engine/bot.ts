@@ -482,8 +482,8 @@ function buildBotCombatContext(
       colors: chars ? chars.colors : c.faceDown ? [] : c.card.colors,
       isArtifact: chars ? chars.isArtifact : c.faceDown ? false : isArtifact(c.card),
       isWall: chars
-        ? chars.subtypes.some((s) => s.toLowerCase() === 'wall')
-        : !c.faceDown && c.card.typeLine.toLowerCase().includes('wall'),
+        ? chars.subtypes.some((s) => s.toLowerCase() === 'wall') || hasKeyword(chars.keywords, 'changeling')
+        : !c.faceDown && (c.card.typeLine.toLowerCase().includes('wall') || hasKeyword(kws, 'changeling')),
       abilitiesRemoved,
       flying: hasKeyword(kws, 'flying'),
       reach: hasKeyword(kws, 'reach'),

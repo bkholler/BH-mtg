@@ -18823,11 +18823,12 @@ function executeDynamicInternal(
       }
 
       case 'f1_oring_return': {
+        // CR 400.7: Read ONLY the LTB-snapshotted exiled card ID from `stackItem.targets` so flickering
+        // Oblivion Ring before its first ETB resolves never prematurely returns the second ETB's exiled card!
         const snapRef = stackItem.targets.find(
           (t): t is { type: 'card'; instanceId: string } => t.type === 'card'
         );
-        const exiledId =
-          snapRef?.instanceId ?? (sourceInst ? getInternalTagValue(sourceInst, 'oring_exiled_id') : null);
+        const exiledId = snapRef?.instanceId ?? null;
         if (sourceInst && exiledId && getInternalTagValue(sourceInst, 'oring_exiled_id') === exiledId) {
           removeInternalTag(sourceInst, 'oring_exiled_id');
         }
@@ -21288,9 +21289,10 @@ function destroyPermanentsSimultaneously(
   cb: DynamicRuntimeCallbacks,
   destroyedByPlayerId?: string
 ): number {
-  if (toDestroy.length === 0) return 0;
-  if (toDestroy.length === 1) {
-    const c = toDestroy[0];
+  const liveTargets = toDestroy.filter((c) => c.zone === 'battlefield');
+  if (liveTargets.length === 0) return 0;
+  if (liveTargets.length === 1) {
+    const c = liveTargets[0];
     if (
       tryApplyUmbraArmor(state, c.instanceId, events, (deadId, deadCtrl, prevFace) =>
         emitTrigger(
@@ -21309,6 +21311,7 @@ function destroyPermanentsSimultaneously(
     ) {
       return 0;
     }
+    if (c.zone !== 'battlefield') return 0;
     moveCardToZone(state, c.instanceId, 'graveyard', {
       events,
       onDied: (deadId, deadCtrl, prevFace) =>
@@ -21349,7 +21352,7 @@ function destroyPermanentsSimultaneously(
     }));
   // CR 702.89a: Evaluate Umbra Armor replacements on the target set BEFORE moving any simultaneously destroyed Auras off the battlefield!
   const umbraSavedHostIds = new Set<string>();
-  for (const c of toDestroy) {
+  for (const c of liveTargets) {
     if (
       tryApplyUmbraArmor(
         state,
@@ -21374,7 +21377,7 @@ function destroyPermanentsSimultaneously(
       umbraSavedHostIds.add(c.instanceId);
     }
   }
-  const finalToDestroy = toDestroy.filter((c) => !umbraSavedHostIds.has(c.instanceId) && c.zone === 'battlefield');
+  const finalToDestroy = liveTargets.filter((c) => !umbraSavedHostIds.has(c.instanceId) && c.zone === 'battlefield');
   const simultaneousDiedIds = new Set(finalToDestroy.map((c) => c.instanceId));
   const actuallyDied: Array<{
     instanceId: string;
@@ -21543,26 +21546,16 @@ function executeRemoval(
   if (mode === 'destroy') {
     const destroyable: CardInstance[] = [];
     for (const c of targets) {
+      if (c.zone !== 'battlefield') continue;
       const kws = getEffectiveKeywords(state, c.instanceId);
       if (hasKeyword(kws, 'indestructible')) {
         events.push(`${c.card.name} is indestructible.`);
         continue;
       }
-      if (
-        tryApplyUmbraArmor(state, c.instanceId, events, (deadId, deadCtrl, prevFace) =>
-          emitTrigger(
-            cb,
-            state,
-            'dies',
-            { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace, destroyedByPlayerId: controllerId },
-            events
-          )
-        )
-      ) {
-        continue;
-      }
       destroyable.push(c);
     }
+    // Delegate all Umbra Armor 2-pass replacement handling cleanly to `destroyPermanentsSimultaneously`
+    // so destroyed Auras are NEVER moved twice (e.g. under Dauthi Voidwalker or Kalitas)!
     affectedCount = destroyPermanentsSimultaneously(state, destroyable, events, cb, controllerId);
   } else {
     for (const c of targets) {
