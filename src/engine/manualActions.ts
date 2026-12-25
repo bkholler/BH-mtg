@@ -2162,12 +2162,12 @@ export function executeManualTabletopAction(
           if (!targetArr.some((k) => k.trim().toLowerCase() === kwLower)) {
             targetArr.push(kw);
           }
-          if (!action.untilEndOfTurn && !trackedPresetKws.some((k) => k.toLowerCase() === kwLower)) {
+          if (!trackedPresetKws.some((k) => k.toLowerCase() === kwLower)) {
             trackedPresetKws.push(kw);
           }
           addedKws.push(kw);
         }
-        if (!action.untilEndOfTurn && trackedPresetKws.length > 0) {
+        if (trackedPresetKws.length > 0) {
           setInternalTag(card, 'manual_preset_kws', trackedPresetKws.join(','));
         }
         if (addedKws.length > 0) {

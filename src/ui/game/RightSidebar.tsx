@@ -21,7 +21,9 @@ import {
   X,
 } from 'lucide-react';
 import {
+  canPlayerSeeFaceDownCard,
   getEffectiveKeywords,
+  getEffectiveManualBasePT,
   getEffectivePowerToughness,
   getEffectiveTypeLine,
   getManualCharacteristicsSummary,
@@ -915,7 +917,9 @@ export function RightSidebar({
             </div>
           ) : (() => {
             const isHiddenFaceDown =
-              Boolean(inspectedInstance.faceDown) && inspectedInstance.card.name === 'Hidden Card';
+              Boolean(inspectedInstance.faceDown) &&
+              !canPlayerSeeFaceDownCard(gameState, inspectedInstance, myPlayerId);
+            const isHiddenNonBf = isHiddenFaceDown && inspectedInstance.zone !== 'battlefield';
             const face = getActiveCardFaceDisplay(inspectedInstance);
             const fullImg = isHiddenFaceDown
               ? undefined
@@ -925,7 +929,7 @@ export function RightSidebar({
               : undefined;
             const attachedLabel = inspectedInstance.attachedTo
               ? attachedCard
-                ? attachedCard.faceDown && attachedCard.card.name === 'Hidden Card'
+                ? attachedCard.faceDown && !canPlayerSeeFaceDownCard(gameState, attachedCard, myPlayerId)
                   ? 'Face-Down (2/2)'
                   : getActiveCardFaceDisplay(attachedCard).name
                 : gameState.players.find((p) => p.id === inspectedInstance.attachedTo)?.name ?? null
@@ -934,6 +938,7 @@ export function RightSidebar({
             const effTypeLine = getEffectiveTypeLine(inspectedInstance, gameState.turnNumber);
             const hasManualTypeOverride = isManualTypeOverrideActive(inspectedInstance, gameState.turnNumber);
             const charSummary = getManualCharacteristicsSummary(inspectedInstance, gameState.turnNumber);
+            const activeManualBase = getEffectiveManualBasePT(inspectedInstance, gameState.turnNumber);
             const isStolen = inspectedInstance.ownerId !== inspectedInstance.controllerId;
             const ownerName = gameState.players.find((p) => p.id === inspectedInstance.ownerId)?.name;
             const controllerName = gameState.players.find((p) => p.id === inspectedInstance.controllerId)?.name;
@@ -957,7 +962,11 @@ export function RightSidebar({
               <div className="space-y-1.5">
                 <div className="flex items-start justify-between gap-2">
                   <h3 className="text-sm font-semibold leading-snug" style={{ color: 'var(--text-primary)' }}>
-                    {isHiddenFaceDown ? 'Face-Down Creature (2/2)' : face.name}
+                    {isHiddenFaceDown
+                      ? isHiddenNonBf
+                        ? 'Face-Down Card (Hidden)'
+                        : 'Face-Down Creature (2/2)'
+                      : face.name}
                   </h3>
                   {!isHiddenFaceDown && <ManaPips manaCost={face.manaCost} size="sm" />}
                 </div>
@@ -965,9 +974,11 @@ export function RightSidebar({
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
                     {isHiddenFaceDown
-                      ? hasManualTypeOverride
-                        ? effTypeLine
-                        : 'Creature — Face-Down'
+                      ? isHiddenNonBf
+                        ? 'Private face-down card'
+                        : hasManualTypeOverride
+                          ? effTypeLine
+                          : 'Creature — Face-Down'
                       : effTypeLine}
                   </span>
                   <AutomationBadge tier={inspectedInstance.automationTier} />
@@ -982,7 +993,11 @@ export function RightSidebar({
                   )}
                   {inspectedInstance.isCommander && <span>· Commander</span>}
                   {inspectedInstance.isToken && <span>· Token</span>}
-                  {inspectedInstance.faceDown && <span style={{ color: '#c4b5fd' }}>· Face-Down (2/2)</span>}
+                  {inspectedInstance.faceDown && (
+                    <span style={{ color: '#c4b5fd' }}>
+                      {inspectedInstance.zone === 'battlefield' ? '· Face-Down (2/2)' : '· Face-Down'}
+                    </span>
+                  )}
                   {isPhasedOut && <span style={{ color: '#7dd3fc' }}>· Phased Out</span>}
                   {inspectedInstance.cantUntapNextUntap && <span style={{ color: '#7dd3fc' }}>· Doesn&apos;t Untap</span>}
                   {attachedLabel && <span style={{ color: '#93c5fd' }}>· Attached to {attachedLabel}</span>}
@@ -1005,7 +1020,7 @@ export function RightSidebar({
                   </div>
                 )}
 
-                {inspectedInstance.note && (
+                {!isHiddenFaceDown && inspectedInstance.note && (
                   <div
                     className="rounded px-2 py-1 text-[11px] font-medium"
                     style={{
@@ -1019,7 +1034,7 @@ export function RightSidebar({
                 )}
 
                 {/* Effective P/T Breakdown */}
-                {inspectedPt && (
+                {inspectedPt && !isHiddenNonBf && (
                   <div
                     className="rounded px-2.5 py-1.5 text-xs font-mono flex items-center justify-between gap-2"
                     style={{
@@ -1028,8 +1043,8 @@ export function RightSidebar({
                     }}
                   >
                     <span style={{ color: 'var(--text-muted)' }}>
-                      {inspectedInstance.basePowerOverride !== undefined ||
-                      inspectedInstance.baseToughnessOverride !== undefined
+                      {activeManualBase.basePower !== undefined ||
+                      activeManualBase.baseToughness !== undefined
                         ? 'Base Override'
                         : 'Base'}{' '}
                       {inspectedPt.basePower}/{inspectedPt.baseToughness}
@@ -1069,7 +1084,7 @@ export function RightSidebar({
               >
                 {isHiddenFaceDown ? (
                   <span style={{ color: 'var(--text-muted)' }}>
-                    Face-down 2/2 creature with no abilities.
+                    {isHiddenNonBf ? 'Private face-down card.' : 'Face-down 2/2 creature with no abilities.'}
                   </span>
                 ) : face.oracleText ? (
                   <div className={charSummary.abilitiesRemoved ? 'opacity-45 line-through' : ''}>

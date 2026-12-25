@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { CardData, Deck, GameState } from '@/types';
 import {
   applyAction,
+  canPlayerSeeFaceDownCard,
   createGame,
   createSandboxGame,
   evaluateCardCharacteristics,
@@ -1502,5 +1503,147 @@ describe('fdtomlin Full Manual Mode — Complete Mechanic & Privacy Audit', () =
     expect(undoState.stack).toHaveLength(2);
     undoState = approveUndo(undoState);
     expect(undoState.stack).toHaveLength(1);
+  });
+
+  it('9. CR 613.6 Layer 4/5 vs Layer 6 ordering (Blood Moon / Mycosynth Lattice + Avacyn), single appliedEffects entry, same-turn EOT grantKeywords reset & canPlayerSeeFaceDownCard', () => {
+    const bloodMoon = makeCard({
+      name: 'Blood Moon',
+      manaCost: '{2}{R}',
+      cmc: 3,
+      typeLine: 'Enchantment',
+      oracleText: 'Nonbasic lands are Mountains.',
+      colors: ['R'],
+      colorIdentity: ['R'],
+    });
+    const lattice = makeCard({
+      name: 'Mycosynth Lattice',
+      manaCost: '{6}',
+      cmc: 6,
+      typeLine: 'Artifact',
+      oracleText: 'All permanents are artifacts in addition to their other types.\nAll cards that aren’t on the battlefield, spells, and permanents are colorless.',
+      colors: [],
+      colorIdentity: [],
+    });
+    const commandTower = makeCard({
+      name: 'Command Tower',
+      typeLine: 'Land',
+      oracleText: '{T}: Add one mana of any color in your commander’s color identity.',
+      colors: [],
+      colorIdentity: [],
+    });
+    const avacyn = makeCard({
+      name: 'Avacyn, Angel of Hope',
+      manaCost: '{5}{W}{W}{W}',
+      cmc: 8,
+      typeLine: 'Legendary Creature — Angel',
+      oracleText: 'Flying, vigilance, indestructible\nOther permanents you control have indestructible.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+      keywords: ['Flying', 'Vigilance', 'Indestructible'],
+      power: '8',
+      toughness: '8',
+    });
+
+    const deck = makeSimpleDeck('LayerOrderDeck', ZEDRUU, [
+      { card: bloodMoon, quantity: 1 },
+      { card: lattice, quantity: 1 },
+      { card: commandTower, quantity: 1 },
+      { card: avacyn, quantity: 1 },
+      { card: CARDS.grizzlyBears, quantity: 2 },
+      { card: CARDS.plains, quantity: 10 },
+    ]);
+
+    let s = createSandboxGame({
+      roomId: 'cr613-6-check',
+      players: [
+        { id: 'p1', uid: 'u1', name: 'Alice', isBot: false, deck },
+        { id: 'p2', uid: 'u2', name: 'Bob', isBot: false, deck },
+      ],
+      settings: { rulesMode: 'auto', allowUndo: true },
+    });
+
+    const moonId = findCard(s, 'p1', 'Blood Moon');
+    const towerId = findCard(s, 'p1', 'Command Tower');
+    const avacynId = findCard(s, 'p1', 'Avacyn, Angel of Hope');
+    const bearId = findCard(s, 'p1', 'Grizzly Bears');
+    for (const cid of [moonId, towerId, avacynId, bearId]) {
+      s = mustApply(s, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: cid, toZone: 'battlefield', toOwnerId: 'p1' });
+    }
+
+    // 1. CR 613.6: Blood Moon loses all abilities in Layer 6 -> STILL turns Command Tower into a Mountain in Layer 4!
+    s = mustApply(s, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p2',
+      instanceId: moonId,
+      abilitiesRemoved: true,
+    });
+    const moonChars = evaluateCardCharacteristics(s, moonId)!;
+    const towerChars = evaluateCardCharacteristics(s, towerId)!;
+    expect(moonChars.abilitiesRemoved).toBe(true);
+    expect(towerChars.subtypes).toContain('Mountain');
+    expect(moonChars.appliedEffects.filter((e) => e.sourceName === 'Manual Ability Removal')).toHaveLength(1);
+
+    // 2. CR 613.6: Mycosynth Lattice loses all abilities in Layer 6 -> STILL turns Bear into a colorless Artifact in Layers 4-5!
+    const latticeId = findCard(s, 'p1', 'Mycosynth Lattice');
+    s = mustApply(s, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: latticeId, toZone: 'battlefield', toOwnerId: 'p1' });
+    s = mustApply(s, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p2',
+      instanceId: latticeId,
+      abilitiesRemoved: true,
+    });
+    const bearUnderLattice = evaluateCardCharacteristics(s, bearId)!;
+    expect(bearUnderLattice.isArtifact).toBe(true);
+    expect(bearUnderLattice.colors).toEqual([]);
+
+    // 3. Layer 6 dependency: Avacyn with abilitiesRemoved: true stops granting Indestructible to Bear AND logs Manual Ability Removal strictly ONCE!
+    s = mustApply(s, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p2',
+      instanceId: avacynId,
+      abilitiesRemoved: true,
+    });
+    const avChars = evaluateCardCharacteristics(s, avacynId)!;
+    const bearAfterAv = evaluateCardCharacteristics(s, bearId)!;
+    expect(avChars.abilitiesRemoved).toBe(true);
+    expect(avChars.keywords).not.toContain('Indestructible');
+    expect(bearAfterAv.keywords).not.toContain('Indestructible');
+    expect(avChars.appliedEffects.filter((e) => e.sourceName === 'Manual Ability Removal')).toHaveLength(1);
+
+    // 4. Same-turn `reset: true` clears EOT `grantKeywords` (`tempGrantedKeywords`) cleanly!
+    s = mustApply(s, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p1',
+      instanceId: bearId,
+      grantKeywords: ['Haste', 'Indestructible'],
+      untilEndOfTurn: true,
+    });
+    expect(s.cards[bearId].tempGrantedKeywords).toEqual(expect.arrayContaining(['Haste', 'Indestructible']));
+    expect(getEffectiveKeywords(s, bearId)).toEqual(expect.arrayContaining(['Haste', 'Indestructible']));
+
+    s = mustApply(s, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p1',
+      instanceId: bearId,
+      reset: true,
+    });
+    expect(s.cards[bearId].tempGrantedKeywords ?? []).toEqual([]);
+    expect(getEffectiveKeywords(s, bearId)).toEqual([]);
+
+    // 5. Canonical `canPlayerSeeFaceDownCard` checks across battlefield & exile (host-unredacted and redacted)
+    s = mustApply(s, { type: 'MANUAL_TOGGLE_FACE_DOWN', playerId: 'p1', instanceId: bearId, faceDown: true });
+    expect(canPlayerSeeFaceDownCard(s, s.cards[bearId], 'p1')).toBe(true);
+    expect(canPlayerSeeFaceDownCard(s, s.cards[bearId], 'p2')).toBe(false);
+
+    // Redacted placeholder is NEVER visible
+    const { publicState } = redactGameStateForPublic(s);
+    expect(canPlayerSeeFaceDownCard(publicState, publicState.cards[bearId], 'p1')).toBe(false);
+    expect(canPlayerSeeFaceDownCard(publicState, publicState.cards[bearId], 'p2')).toBe(false);
+
+    // Private face-down exile card is visible ONLY to authorized viewers (not non-viewer owner/host!)
+    s = mustApply(s, { type: 'MANUAL_MOVE_CARD', playerId: 'p2', instanceId: bearId, toZone: 'exile', faceDown: true });
+    expect(s.cards[bearId].visibleToPlayerIds).toEqual(['p2']);
+    expect(canPlayerSeeFaceDownCard(s, s.cards[bearId], 'p2')).toBe(true);
+    expect(canPlayerSeeFaceDownCard(s, s.cards[bearId], 'p1')).toBe(false);
   });
 });

@@ -12,7 +12,7 @@ import {
   Shuffle,
   X,
 } from 'lucide-react';
-import { isCardRevealedToPlayer } from '@/engine';
+import { canPlayerSeeFaceDownCard } from '@/engine';
 import type { CardInstance, GameAction, GameState, ZoneType } from '@/types';
 import { getCardArtUrl, ManaPips } from './helpers';
 
@@ -70,7 +70,7 @@ export function ZoneViewerModal({
 
   const isHiddenCardForMe = (c: CardInstance): boolean =>
     c.card.name === 'Hidden Card' ||
-    (Boolean(c.faceDown) && !isCardRevealedToPlayer(gameState, c, myPlayerId));
+    (Boolean(c.faceDown) && !canPlayerSeeFaceDownCard(gameState, c, myPlayerId));
 
   const allRedacted = cards.length > 0 && cards.every(isHiddenCardForMe);
   const hasAnyHiddenExile = zone === 'exile' && cards.some(isHiddenCardForMe);
@@ -391,7 +391,9 @@ export function ZoneViewerModal({
                 return (
                   <div
                     key={inst.instanceId}
-                    onMouseEnter={() => onInspectHover(inst.instanceId)}
+                    onMouseEnter={() => {
+                      if (!isHiddenCard) onInspectHover(inst.instanceId);
+                    }}
                     onMouseLeave={() => onInspectHover(null)}
                     onContextMenu={(e) => !isHiddenCard && onCardContextMenu?.(e, inst)}
                     className="flex flex-col justify-between gap-2.5 rounded-[var(--radius-md)] border p-2.5 transition-colors"
@@ -406,7 +408,7 @@ export function ZoneViewerModal({
                         if (canTarget && onTargetCard) {
                           onTargetCard(inst);
                           onClose();
-                        } else {
+                        } else if (!isHiddenCard) {
                           onInspectPin(inst.instanceId);
                         }
                       }}

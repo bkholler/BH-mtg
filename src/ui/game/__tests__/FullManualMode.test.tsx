@@ -27,6 +27,7 @@ import { BattlefieldCard } from '../BattlefieldCard';
 import { getDedicatedZoneCategory } from '../helpers';
 import { OpponentBoardModal } from '../OpponentBoardModal';
 import { PlayerMarkersBar } from '../PlayerMarkersBar';
+import { RightSidebar } from '../RightSidebar';
 import { ZoneViewerModal } from '../ZoneViewerModal';
 
 beforeEach(() => {
@@ -1950,5 +1951,211 @@ describe('Full Manual Tabletop UI & Controls', () => {
     expect(getDedicatedZoneCategory(moonAngel, 1)).toBe('lands');
     expect(getDedicatedZoneCategory(enduringNonCrea, 1)).toBe('enchantments');
     expect(getDedicatedZoneCategory(tibaltBack, 1)).toBe('other');
+  });
+
+  it('locks down host-client face-down privacy across RightSidebar, BattlefieldCard, CardContextMenu, PlayerMarkersBar, OpponentBoardModal & ZoneViewerModal, and expires Base Override label', () => {
+    const hostFullState = buildManualState();
+
+    // 1. Opponent's unredacted face-down Curse attached to host p1 (hostFullState has real card data!)
+    const secretCurseCard = makeCard({
+      name: 'Secret Curse of Doom',
+      manaCost: '{2}{B}{B}',
+      cmc: 4,
+      typeLine: 'Enchantment — Aura Curse',
+      oracleText: 'Super secret curse oracle text.',
+      colors: ['B'],
+    });
+    // 2. Opponent's unredacted face-down Morph permanent on battlefield
+    const oppMorphCard = makeCard({
+      name: 'Craterhoof Behemoth',
+      manaCost: '{5}{G}{G}{G}',
+      cmc: 8,
+      typeLine: 'Creature — Beast',
+      oracleText: 'Haste. Craterhoof secret text.',
+      colors: ['G'],
+      power: '5',
+      toughness: '5',
+    });
+    // 3. Opponent's unredacted private face-down exiled creature (visibleToPlayerIds: ['p2'] ONLY!)
+    const oppExiledCreature = makeCard({
+      name: 'Elesh Norn, Grand Cenobite',
+      manaCost: '{5}{W}{W}',
+      cmc: 7,
+      typeLine: 'Legendary Creature — Phyrexian Praetor',
+      oracleText: 'Vigilance. Secret Elesh Norn text.',
+      colors: ['W'],
+      power: '4',
+      toughness: '7',
+    });
+    // 4. Host p1's own face-down battlefield creature (p1 IS controller -> private peek allowed!)
+    const ownMorphCard = makeCard({
+      name: 'My Secret Morph',
+      manaCost: '{2}{U}',
+      cmc: 3,
+      typeLine: 'Creature — Wizard',
+      oracleText: 'Own secret morph text.',
+      colors: ['U'],
+      power: '2',
+      toughness: '2',
+    });
+
+    hostFullState.cards['c-host-fd-curse'] = makeInstance('c-host-fd-curse', secretCurseCard, 'p2', 'battlefield', {
+      controllerId: 'p2',
+      faceDown: true,
+      attachedTo: 'p1',
+      note: 'Hidden curse note',
+      visibleToPlayerIds: ['p2'],
+    });
+    hostFullState.cards['c-host-opp-morph'] = makeInstance('c-host-opp-morph', oppMorphCard, 'p2', 'battlefield', {
+      controllerId: 'p2',
+      faceDown: true,
+      note: 'Secret Hoof note',
+      visibleToPlayerIds: ['p2'],
+    });
+    hostFullState.cards['c-host-opp-exile-crea'] = makeInstance('c-host-opp-exile-crea', oppExiledCreature, 'p2', 'exile', {
+      controllerId: 'p2',
+      faceDown: true,
+      note: 'Secret Exile Note',
+      visibleToPlayerIds: ['p2'],
+    });
+    hostFullState.cards['c-host-own-morph'] = makeInstance('c-host-own-morph', ownMorphCard, 'p1', 'battlefield', {
+      controllerId: 'p1',
+      faceDown: true,
+      visibleToPlayerIds: ['p1'],
+    });
+    // Also set an EXPIRED EOT base P/T override on c-maralen (turnNumber is 3, exp is 2!) to verify Base Override label clears!
+    hostFullState.cards['c-maralen'] = {
+      ...hostFullState.cards['c-maralen'],
+      basePowerOverride: 1,
+      baseToughnessOverride: 1,
+      notes: '__manual_base_pt_exp:2',
+    };
+
+    hostFullState.zones.battlefield.push('c-host-fd-curse', 'c-host-opp-morph', 'c-host-own-morph');
+    hostFullState.zones.exile.push('c-host-opp-exile-crea');
+
+    // A. GameTableView: click opponent's face-down Curse chip in PlayerMarkersBar -> RightSidebar MUST NOT leak name, oracle text, or note!
+    render(
+      <GameTableView
+        room={buildManualRoom('full_manual')}
+        gameState={hostFullState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+    const curseChip = screen.getByTestId('player-curse-p1-c-host-fd-curse');
+    expect(curseChip).toHaveTextContent('Face-Down Permanent');
+    fireEvent.click(curseChip);
+    expect(screen.queryByText(/Secret Curse of Doom/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Super secret curse oracle text/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Hidden curse note/i)).not.toBeInTheDocument();
+
+    // Right-click Maralen -> Attach submenu MUST mask opponent's unredacted face-down Morph (never shows Craterhoof Behemoth!)
+    const yourBoard = screen.getByLabelText('Your Battlefield');
+    fireEvent.contextMenu(within(yourBoard).getByTitle(/^Maralen, Fae Ascendant/i));
+    const ctxMenu = screen.getByTestId('card-context-menu');
+    fireEvent.click(within(ctxMenu).getByRole('button', { name: /Attach \/ Detach/i }));
+    expect(ctxMenu.textContent).not.toContain('Craterhoof Behemoth');
+    expect(ctxMenu.textContent).not.toContain('Secret Curse of Doom');
+    cleanup();
+
+    // B. RightSidebar inspecting opponent's private face-down EXILED creature -> NEVER leaks name, oracle text, note, or 4/7 P/T!
+    render(
+      <RightSidebar
+        gameState={hostFullState}
+        myPlayerId="p1"
+        canPassPriority={false}
+        inspectedCardId="c-host-opp-exile-crea"
+        isPinned
+        isStackItemTargetable={() => false}
+        isStackItemTargeted={() => false}
+        onTargetStackItem={vi.fn()}
+        onInspectHover={vi.fn()}
+        onTogglePin={vi.fn()}
+        onOpenTabletopAssist={vi.fn()}
+        onDispatchAction={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Face-Down Card (Hidden)')).toBeInTheDocument();
+    expect(screen.getByText('Private face-down card')).toBeInTheDocument();
+    expect(screen.queryByText(/Elesh Norn/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Secret Elesh Norn text/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Secret Exile Note/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/4\/7/)).not.toBeInTheDocument();
+    cleanup();
+
+    // C. RightSidebar inspecting expired EOT base P/T override -> displays "Base 4/5" (NOT "Base Override")!
+    render(
+      <RightSidebar
+        gameState={hostFullState}
+        myPlayerId="p1"
+        canPassPriority={false}
+        inspectedCardId="c-maralen"
+        isPinned
+        isStackItemTargetable={() => false}
+        isStackItemTargeted={() => false}
+        onTargetStackItem={vi.fn()}
+        onInspectHover={vi.fn()}
+        onTogglePin={vi.fn()}
+        onOpenTabletopAssist={vi.fn()}
+        onDispatchAction={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText(/Base Override/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/Base 4\/5/i)).toBeInTheDocument();
+    cleanup();
+
+    // D. BattlefieldCard on opponent's unredacted face-down Morph does NOT show private peek `Craterhoof Behemoth`,
+    //    whereas host p1's OWN face-down Morph DOES show private peek `My Secret Morph`!
+    render(
+      <>
+        <BattlefieldCard
+          gameState={hostFullState}
+          instance={hostFullState.cards['c-host-opp-morph']}
+          myPlayerId="p1"
+          isOwnPermanent={false}
+          cardStyle="full"
+          onInspectHover={vi.fn()}
+          onInspectPin={vi.fn()}
+          onDispatchAction={vi.fn()}
+        />
+        <BattlefieldCard
+          gameState={hostFullState}
+          instance={hostFullState.cards['c-host-own-morph']}
+          myPlayerId="p1"
+          isOwnPermanent
+          cardStyle="full"
+          onInspectHover={vi.fn()}
+          onInspectPin={vi.fn()}
+          onDispatchAction={vi.fn()}
+        />
+      </>,
+    );
+    expect(screen.queryByText(/Craterhoof Behemoth/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/My Secret Morph/i)).toBeInTheDocument();
+    cleanup();
+
+    // E. ZoneViewerModal & OpponentBoardModal suppress hover/pin on hidden face-down exile cards!
+    const onHover = vi.fn();
+    const onPin = vi.fn();
+    render(
+      <ZoneViewerModal
+        gameState={hostFullState}
+        playerId="p2"
+        zone="exile"
+        myPlayerId="p1"
+        onInspectHover={onHover}
+        onInspectPin={onPin}
+        onDispatchAction={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const hiddenExileBtn = screen.getByText('Face-Down Card (Hidden)').closest('button') as HTMLElement;
+    fireEvent.mouseEnter(hiddenExileBtn);
+    fireEvent.click(hiddenExileBtn);
+    expect(onHover).not.toHaveBeenCalledWith('c-host-opp-exile-crea');
+    expect(onPin).not.toHaveBeenCalledWith('c-host-opp-exile-crea');
   });
 });

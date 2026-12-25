@@ -11,10 +11,10 @@ import {
   X,
 } from 'lucide-react';
 import {
+  canPlayerSeeFaceDownCard,
   getKnownHandCardsForViewer,
   getKnownTopLibraryCardForViewer,
   getPlayerBoardPower,
-  isCardRevealedToPlayer,
 } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
 import type { BotDifficulty, CardInstance, GameAction, GameState } from '@/types';
@@ -175,7 +175,7 @@ export function OpponentBoardModal({
         {cards.map((inst) => {
           const isHiddenCard =
             inst.card.name === 'Hidden Card' ||
-            (Boolean(inst.faceDown) && !isCardRevealedToPlayer(gameState, inst, myPlayerId));
+            (Boolean(inst.faceDown) && !canPlayerSeeFaceDownCard(gameState, inst, myPlayerId));
           const fullImg = isHiddenCard ? undefined : getCardFullImageUrl(inst.card);
           const targetable = isCardTargetable(inst);
           return (
@@ -186,11 +186,13 @@ export function OpponentBoardModal({
                 if (targetable) {
                   onTargetCard(inst);
                   onClose();
-                } else {
+                } else if (!isHiddenCard) {
                   onInspectPin(inst.instanceId);
                 }
               }}
-              onMouseEnter={() => onInspectHover(inst.instanceId)}
+              onMouseEnter={() => {
+                if (!isHiddenCard) onInspectHover(inst.instanceId);
+              }}
               onMouseLeave={() => onInspectHover(null)}
               onContextMenu={(e) => !isHiddenCard && onCardContextMenu?.(e, inst)}
               className="relative w-full rounded-[7px] border overflow-hidden text-left mtg-table-card cursor-pointer"

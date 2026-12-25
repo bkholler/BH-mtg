@@ -466,6 +466,24 @@ export function isCardRevealedToPlayer(
 }
 
 /**
+ * Canonical face-down visibility check for both host-unredacted and redacted client states:
+ * - Face-up cards are visible (true).
+ * - Redacted placeholders (`Hidden Card`) are never visible (false).
+ * - Battlefield face-down permanents are visible to their current controller (CR 708.5).
+ * - Otherwise visible strictly when `isCardRevealedToPlayer` is true (e.g. `visibleToPlayerIds`, `revealedTo`, active peek).
+ */
+export function canPlayerSeeFaceDownCard(
+  state: GameState,
+  card: CardInstance,
+  viewerPlayerId: string
+): boolean {
+  if (!card.faceDown) return true;
+  if (card.card.name === 'Hidden Card') return false;
+  if (card.zone === 'battlefield' && card.controllerId === viewerPlayerId) return true;
+  return isCardRevealedToPlayer(state, card, viewerPlayerId);
+}
+
+/**
  * Return true when at least one player OTHER than `card.ownerId` currently knows/sees this card
  * (used to display the `👁 Known` badge on your own hand/library cards).
  */

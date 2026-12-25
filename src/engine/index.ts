@@ -62,6 +62,7 @@ export {
   computeStaticRevealExposure,
   isCardRevealedToAll,
   isCardRevealedToPlayer,
+  canPlayerSeeFaceDownCard,
   isCardKnownToOpponents,
   getKnownHandCardsForViewer,
   getKnownTopLibraryCardForViewer,

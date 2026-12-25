@@ -21,6 +21,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  canPlayerSeeFaceDownCard,
   getEffectiveColors,
   getEffectiveKeywords,
   getEffectiveManualBasePT,
@@ -379,7 +380,8 @@ export function BattlefieldCard({
   const resolvedSize = size ?? (compact ? 'sm' : 'md');
   const faceDisplay = getActiveCardFaceDisplay(instance);
   const isFaceDown = Boolean(instance.faceDown);
-  const canPrivatelyPeekFaceDown = isFaceDown && instance.card.name !== 'Hidden Card';
+  const canPrivatelyPeekFaceDown =
+    isFaceDown && canPlayerSeeFaceDownCard(gameState, instance, myPlayerId);
   const displayName = isFaceDown ? 'Face-Down Creature (2/2)' : faceDisplay.name;
   const effTypeLine = getEffectiveTypeLine(instance, gameState.turnNumber);
   const displayTypeLine = isFaceDown ? 'Creature (Face-Down 2/2)' : effTypeLine;
@@ -391,7 +393,7 @@ export function BattlefieldCard({
   const attachedCard = instance.attachedTo ? gameState.cards[instance.attachedTo] : undefined;
   const attachedTargetLabel = instance.attachedTo
     ? attachedCard
-      ? attachedCard.faceDown && attachedCard.card.name === 'Hidden Card'
+      ? attachedCard.faceDown && !canPlayerSeeFaceDownCard(gameState, attachedCard, myPlayerId)
         ? 'Face-Down (2/2)'
         : getActiveCardFaceDisplay(attachedCard).name
       : gameState.players.find((p) => p.id === instance.attachedTo)?.name ?? null
@@ -940,7 +942,7 @@ export function BattlefieldCard({
                   <span className="truncate">{attachedTargetLabel}</span>
                 </span>
               )}
-              {instance.note && (
+              {(!isFaceDown || canPrivatelyPeekFaceDown) && instance.note && (
                 <span
                   className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[8px] font-semibold leading-none truncate max-w-[96px]"
                   style={{
@@ -1879,7 +1881,7 @@ export function BattlefieldCard({
                   <span className="truncate">{attachedTargetLabel}</span>
                 </span>
               )}
-              {instance.note && (
+              {(!isFaceDown || canPrivatelyPeekFaceDown) && instance.note && (
                 <span
                   className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9px] leading-none truncate max-w-[120px]"
                   style={{

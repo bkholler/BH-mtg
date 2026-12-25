@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  canPlayerSeeFaceDownCard,
   getEffectiveColors,
   hasManualAbilitiesRemoved,
   isCardPermanentFace,
@@ -101,12 +102,15 @@ export function CardContextMenu({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
+  const canSeeInstance =
+    !instance || canPlayerSeeFaceDownCard(gameState, instance, myPlayerId);
+
   useEffect(() => {
-    setNoteText(instance?.note ?? '');
+    setNoteText(canSeeInstance ? (instance?.note ?? '') : '');
     setSubPanel('none');
     setTypeInput('');
     setCharEot(false);
-  }, [menu.instanceId, instance?.note]);
+  }, [menu.instanceId, instance?.note, canSeeInstance]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -130,7 +134,9 @@ export function CardContextMenu({
 
   if (!instance) return null;
 
-  const isHidden = instance.card.name === 'Hidden Card';
+  const isHidden =
+    instance.card.name === 'Hidden Card' ||
+    (Boolean(instance.faceDown) && !canPlayerSeeFaceDownCard(gameState, instance, myPlayerId));
   const face = getActiveCardFaceDisplay(instance);
   const displayName = instance.faceDown
     ? isHidden
@@ -1136,7 +1142,7 @@ export function CardContextMenu({
                   ))}
                   {battlefieldTargets.map((perm) => {
                     const permLabel = perm.faceDown
-                      ? perm.card.name === 'Hidden Card'
+                      ? !canPlayerSeeFaceDownCard(gameState, perm, myPlayerId)
                         ? 'Face-Down Card (2/2)'
                         : `Face-Down (${getActiveCardFaceDisplay(perm).name})`
                       : getActiveCardFaceDisplay(perm).name;

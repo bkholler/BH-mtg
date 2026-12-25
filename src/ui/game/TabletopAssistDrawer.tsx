@@ -33,6 +33,7 @@ import {
 import type { CardData, CardInstance, GameAction, GameState, ManaColor, Step, ZoneType } from '@/types';
 import { SAMPLE_CARDS_BY_NAME } from '@/data';
 import {
+  canPlayerSeeFaceDownCard,
   getCardAutomationTier,
   getEffectiveColors,
   getEffectiveTypeLine,
@@ -282,12 +283,15 @@ export function TabletopAssistDrawer({
       isCardPermanentFace(activeCard.card, 1),
   );
 
+  const activeCanSeeCard =
+    !activeCard || canPlayerSeeFaceDownCard(gameState, activeCard, myPlayerId);
+
   useEffect(() => {
-    setNoteInput(activeCard?.note ?? '');
+    setNoteInput(activeCanSeeCard ? (activeCard?.note ?? '') : '');
     setAttachTargetId(activeCard?.attachedTo ?? '');
     setCharTypeLineInput(activeManualTypeLine);
     setMoveBackFace(false);
-  }, [activeCardId, activeCard?.note, activeCard?.attachedTo, activeManualTypeLine]);
+  }, [activeCardId, activeCard?.note, activeCard?.attachedTo, activeManualTypeLine, activeCanSeeCard]);
 
   if (!open) return null;
 
@@ -2539,7 +2543,9 @@ export function TabletopAssistDrawer({
                       aria-label="Card note text"
                       value={noteInput}
                       onChange={(e) => setNoteInput(e.target.value)}
-                      placeholder={activeCard.note ?? 'e.g. Named: Faeries'}
+                      placeholder={
+                        (activeCanSeeCard ? activeCard.note : undefined) ?? 'e.g. Named: Faeries'
+                      }
                       className="flex-1 min-w-[140px] rounded px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs outline-none"
                       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
                     />

@@ -916,41 +916,6 @@ function collectLayer4Effects(
       });
     }
 
-    // Manual Tabletop Layer 6 "Loses All Abilities" override MUST participate in Layer 6 dependency resolution
-    // so stripping abilities from static granters (e.g. Avacyn, Angel of Hope) suppresses their grants!
-    if (hasManualAbilitiesRemoved(src.instance, state.turnNumber)) {
-      effects.push({
-        id: `L6_manual_remove_abilities_${bfId}`,
-        layer: '6',
-        sourceInstanceId: bfId,
-        sourceName: 'Manual Ability Removal',
-        description: 'Loses all abilities (manual override).',
-        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 2 },
-        requiresSourceAbilities: false,
-        canCauseDependency: true,
-        getAffectedIds: () => [bfId],
-        apply: (wMap, recordLog) => {
-          const w = wMap.get(bfId);
-          if (!w || w.phasedOut) return;
-          w.abilitiesRemoved = true;
-          w.keywords.clear();
-          w.producedMana = [];
-          w.layerGrantedMana = [];
-          for (const kw of w.instance.grantedKeywords) addKeywordToWorking(w, kw);
-          for (const kw of w.instance.tempGrantedKeywords ?? []) addKeywordToWorking(w, kw);
-          if (recordLog) {
-            w.appliedEffects.push({
-              layer: '6',
-              sourceInstanceId: bfId,
-              sourceName: 'Manual Ability Removal',
-              description: 'Loses all abilities (manual override).',
-              timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 2 },
-            });
-          }
-        },
-      });
-    }
-
     if (src.abilitiesRemoved || src.instance.faceDown) continue;
 
     const lowerName = src.activeName.trim().toLowerCase();
