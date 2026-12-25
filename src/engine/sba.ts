@@ -347,8 +347,12 @@ function applyEntersWithCountersAndAsEntersReplacements(
     }
   } else if (nameLow === 'corrupted shapeshifter') {
     setInternalTag(card, 'corrupted_shape', '3/3:Flying');
-  } else if (nameLow === 'sewer nemesis' || /as\s+.+?\s+enters,\s*choose\s+(?:a\s+player|an\s+opponent)/i.test(cleanOracle)) {
-    const oppOnly = /choose\s+an\s+opponent/i.test(cleanOracle);
+  } else if (
+    nameLow === 'sewer nemesis' ||
+    nameLow === 'black vise' ||
+    /as\s+.+?\s+enters(?:\s+the\s+battlefield)?,\s*choose\s+(?:a\s+player|an\s+opponent)/i.test(cleanOracle)
+  ) {
+    const oppOnly = nameLow === 'black vise' || /choose\s+an\s+opponent/i.test(cleanOracle);
     const scoreByHand =
       nameLow === 'black vise' || /\bcards?\s+in\s+(?:their|that\s+player['’]s)\s+hand\b/i.test(cleanOracle);
     let bestPid = oppOnly

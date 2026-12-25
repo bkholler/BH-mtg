@@ -8,15 +8,21 @@ import {
 } from '../cardUtils';
 import { compileCard } from '../compiler';
 import { canCreatureBlockAttacker, createCombatBlockContext } from '../combat';
+import { fireTriggers } from '../effects';
 import { evaluateContinuousEffects } from '../layers';
-import { applyAction, createSandboxGame, getLegalActions } from '../reducer';
+import { collectPlayerManaSources } from '../mana';
+import { goadCreature } from '../mechanics';
+import { applyAction, createSandboxGame, getExilePlayPermission, getLegalActions } from '../reducer';
 import {
+  applyDamageReplacements,
   applyTokenReplacements,
+  applyZoneChangeReplacements,
   MAX_BATTLEFIELD_TOKENS_PER_PLAYER,
 } from '../replacements';
 import {
   getInternalTagValue,
   moveCardToZone,
+  setInternalTag,
 } from '../sba';
 import {
   advanceToStep,
@@ -1051,11 +1057,11 @@ describe('Marathon CP18–CP40 P0/P1 Fixes', () => {
         name: 'SpiritPlayer',
         placements: [
           { card: VANGUARD_OF_THE_RESTLESS, zone: 'graveyard' },
-          { card: SPIRIT_TOKEN_CREA, zone: 'hand' },
+          { card: SPIRIT_TOKEN_CREA, zone: 'hand', count: 2 },
           { card: CARDS.grizzlyBears, zone: 'hand' },
-          { card: CARDS.island, zone: 'battlefield', count: 2 },
+          { card: CARDS.island, zone: 'battlefield', count: 7 },
           { card: CARDS.plains, zone: 'battlefield', count: 4 },
-          { card: CARDS.forest, zone: 'battlefield', count: 2 },
+          { card: CARDS.forest, zone: 'battlefield', count: 3 },
         ],
       },
       { id: 'p2', name: 'Opp' },
@@ -1079,19 +1085,12 @@ describe('Marathon CP18–CP40 P0/P1 Fixes', () => {
     state = resolveAllStack(state);
     expect(state.cards[vanguardId].zone).toBe('battlefield');
 
-    // Once Vanguard is ON THE BATTLEFIELD, another Spirit entering MUST NOT fire its graveyard-only trigger!
-    const secondSpirit = createTokenCardInstance({
-      instanceId: 'tok_spirit_2',
-      controllerId: 'p1',
-      name: 'Spirit',
-      power: 1,
-      toughness: 1,
-      colors: ['W'],
-      typeLine: 'Token Creature — Spirit',
-      turnNumber: state.turnNumber,
-    });
-    state.cards[secondSpirit.instanceId] = secondSpirit;
-    state.zones.battlefield.push(secondSpirit.instanceId);
+    // Once Vanguard is ON THE BATTLEFIELD, casting & resolving a SECOND Spirit MUST NOT fire its graveyard-only trigger!
+    const secondSpiritHandId = state.zones.hands.p1.find((id) => state.cards[id].card.name === 'Rattlechains')!;
+    expect(secondSpiritHandId).toBeDefined();
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: secondSpiritHandId });
+    state = passAllPriority(state); // Second Rattlechains resolves & enters battlefield -> Vanguard is on BF so MUST NOT trigger!
+    expect(state.cards[secondSpiritHandId].zone).toBe('battlefield');
     expect(state.stack.some((s) => s.sourceInstanceId === vanguardId)).toBe(false);
 
     // Part B: Hormagaunt Horde in GRAVEYARD triggers on own landfall -> pays {2}{G} -> returns to hand!
@@ -1170,5 +1169,862 @@ describe('Marathon CP18–CP40 P0/P1 Fixes', () => {
     state = advanceToStep(state, 'upkeep', 4);
     expect(state.players[state.activePlayerIndex].id).toBe('p1');
     expect(state.stack.some((s) => s.sourceInstanceId === viseId)).toBe(false);
+  });
+
+  // ============================================================================
+  // Round 2 Adversarial Review Regression Tests (Items 1-12)
+  // ============================================================================
+
+  it('[R2-1 & R2-6] Wick, the Whorled Mind: Maskwood Nexus & oracle-only Changeling activate cleanly, face-down/Lignify rejected, and highest-power Snail sacrificed first', () => {
+    const universalAutomaton = makeCard({
+      name: 'Universal Automaton',
+      manaCost: '{1}',
+      cmc: 1,
+      typeLine: 'Artifact Creature — Shapeshifter',
+      oracleText: 'Changeling (This card is every creature type.)',
+      colors: [],
+      colorIdentity: [],
+      keywords: [], // Oracle-only Changeling!
+      power: '1',
+      toughness: '1',
+    });
+    const lignify = makeCard({
+      name: 'Lignify',
+      manaCost: '{1}{G}',
+      cmc: 2,
+      typeLine: 'Kindred Enchantment — Treefolk Aura',
+      oracleText: 'Enchant creature\nEnchanted creature is a Treefolk with base power and toughness 0/4 and loses all abilities.',
+      colors: ['G'],
+      colorIdentity: ['G'],
+    });
+
+    // 1A: Wick + Maskwood Nexus + Grizzly Bears (no printed Snail) -> activates cleanly, sacrifices Bear (power 2)!
+    let sMask = makeSandbox([
+      {
+        id: 'p1',
+        name: 'WickMask',
+        placements: [
+          { card: WICK_THE_WHORLED_MIND, zone: 'battlefield' },
+          { card: MASKWOOD_NEXUS, zone: 'battlefield' },
+          { card: CARDS.grizzlyBears, zone: 'battlefield' },
+          { card: CARDS.island, zone: 'battlefield' },
+          { card: CARDS.swamp, zone: 'battlefield' },
+          { card: CARDS.mountain, zone: 'battlefield' },
+        ],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const wickMaskId = sMask.zones.battlefield.find((id) => sMask.cards[id].card.name === 'Wick, the Whorled Mind')!;
+    const bearMaskId = sMask.zones.battlefield.find((id) => sMask.cards[id].card.name === 'Grizzly Bears')!;
+    const wickEffId = compileCard(WICK_THE_WHORLED_MIND).effects.find((e) => e.timing === 'activated')!.id;
+    expect(getLegalActions(sMask, 'p1').activatablePermanentIds).toContain(wickMaskId);
+    const handBeforeMask = sMask.zones.hands.p1.length;
+    sMask = mustApply(sMask, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: wickMaskId,
+      effectId: wickEffId,
+    });
+    sMask = resolveAllStack(sMask);
+    expect(sMask.cards[bearMaskId].zone).toBe('graveyard');
+    expect(sMask.players.find((p) => p.id === 'p2')!.life).toBe(38);
+    expect(sMask.zones.hands.p1.length).toBe(handBeforeMask + 2);
+
+    // 1B: Wick + oracle-only Changeling Universal Automaton (keywords: []) -> activates cleanly!
+    let sAuto = makeSandbox([
+      {
+        id: 'p1',
+        name: 'WickAuto',
+        placements: [
+          { card: WICK_THE_WHORLED_MIND, zone: 'battlefield' },
+          { card: universalAutomaton, zone: 'battlefield' },
+          { card: CARDS.island, zone: 'battlefield' },
+          { card: CARDS.swamp, zone: 'battlefield' },
+          { card: CARDS.mountain, zone: 'battlefield' },
+        ],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const wickAutoId = sAuto.zones.battlefield.find((id) => sAuto.cards[id].card.name === 'Wick, the Whorled Mind')!;
+    const autoId = sAuto.zones.battlefield.find((id) => sAuto.cards[id].card.name === 'Universal Automaton')!;
+    expect(getLegalActions(sAuto, 'p1').activatablePermanentIds).toContain(wickAutoId);
+    sAuto = mustApply(sAuto, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: wickAutoId,
+      effectId: wickEffId,
+    });
+    sAuto = resolveAllStack(sAuto);
+    expect(sAuto.cards[autoId].zone).toBe('graveyard');
+    expect(sAuto.players.find((p) => p.id === 'p2')!.life).toBe(39);
+
+    // 1C: Face-down Universal Automaton or Lignified Universal Automaton is NOT a Snail -> Wick cannot activate!
+    let sDenied = makeSandbox([
+      {
+        id: 'p1',
+        name: 'WickDenied',
+        placements: [
+          { card: WICK_THE_WHORLED_MIND, zone: 'battlefield' },
+          { card: universalAutomaton, zone: 'battlefield' },
+          { card: CARDS.island, zone: 'battlefield' },
+          { card: CARDS.swamp, zone: 'battlefield' },
+          { card: CARDS.mountain, zone: 'battlefield' },
+        ],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const wickDenId = sDenied.zones.battlefield.find((id) => sDenied.cards[id].card.name === 'Wick, the Whorled Mind')!;
+    const autoDenId = sDenied.zones.battlefield.find((id) => sDenied.cards[id].card.name === 'Universal Automaton')!;
+    sDenied.cards[autoDenId].faceDown = true;
+    expect(
+      applyAction(sDenied, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: wickDenId, effectId: wickEffId }).ok
+    ).toBe(false);
+
+    sDenied.cards[autoDenId].faceDown = false;
+    const lignifyInst = createTokenCardInstance({
+      instanceId: 'aura_lignify_wick',
+      controllerId: 'p2',
+      name: lignify.name,
+      power: 0,
+      toughness: 0,
+      colors: ['G'],
+      typeLine: lignify.typeLine,
+      oracleText: lignify.oracleText,
+      turnNumber: sDenied.turnNumber,
+    });
+    lignifyInst.isToken = false;
+    lignifyInst.attachedTo = autoDenId;
+    sDenied.cards[lignifyInst.instanceId] = lignifyInst;
+    sDenied.zones.battlefield.push(lignifyInst.instanceId);
+    expect(
+      applyAction(sDenied, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: wickDenId, effectId: wickEffId }).ok
+    ).toBe(false);
+
+    // R2-6: With both a 1/1 Snail and a 5/5 Snail on board, Wick sacrifices the 5/5 Snail FIRST!
+    let sOrder = makeSandbox([
+      {
+        id: 'p1',
+        name: 'WickOrder',
+        placements: [
+          { card: WICK_THE_WHORLED_MIND, zone: 'battlefield' },
+          { card: CARDS.island, zone: 'battlefield' },
+          { card: CARDS.swamp, zone: 'battlefield' },
+          { card: CARDS.mountain, zone: 'battlefield' },
+        ],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const wickOrderId = sOrder.zones.battlefield.find((id) => sOrder.cards[id].card.name === 'Wick, the Whorled Mind')!;
+    const smallSnail = createTokenCardInstance({
+      instanceId: 'tok_snail_small',
+      controllerId: 'p1',
+      name: 'Snail',
+      power: 1,
+      toughness: 1,
+      colors: ['B'],
+      typeLine: 'Token Creature — Snail',
+      turnNumber: sOrder.turnNumber,
+    });
+    const bigSnail = createTokenCardInstance({
+      instanceId: 'tok_snail_big',
+      controllerId: 'p1',
+      name: 'Snail',
+      power: 1,
+      toughness: 1,
+      colors: ['B'],
+      typeLine: 'Token Creature — Snail',
+      turnNumber: sOrder.turnNumber,
+    });
+    bigSnail.counters['+1/+1'] = 4; // 5/5 Snail!
+    sOrder.cards[smallSnail.instanceId] = smallSnail;
+    sOrder.cards[bigSnail.instanceId] = bigSnail;
+    sOrder.zones.battlefield.push(smallSnail.instanceId, bigSnail.instanceId);
+    const handBeforeOrder = sOrder.zones.hands.p1.length;
+    sOrder = mustApply(sOrder, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: wickOrderId,
+      effectId: wickEffId,
+    });
+    sOrder = resolveAllStack(sOrder);
+    expect(sOrder.zones.battlefield).toContain(smallSnail.instanceId);
+    expect(sOrder.zones.battlefield).not.toContain(bigSnail.instanceId);
+    expect(sOrder.players.find((p) => p.id === 'p2')!.life).toBe(35);
+    expect(sOrder.zones.hands.p1.length).toBe(handBeforeOrder + 5);
+  });
+
+  it('[R2-2 & R2-5] Ojer Taq DFC with activeFaceIndex===undefined triples tokens; back-face Temple does not; applyTokenReplacements guards NaN/Infinity/fractional counts', () => {
+    const ojerTaqDfc: CardData = {
+      ...makeCard({
+        name: 'Ojer Taq, Deepest Foundation // Temple of Civilization',
+        manaCost: '{4}{W}{W}',
+        cmc: 6,
+        typeLine: 'Legendary Creature — God // Land',
+        oracleText:
+          'Vigilance\nIf one or more creature tokens would be created under your control, three times that many of those tokens are created instead.',
+        colors: ['W'],
+        colorIdentity: ['W'],
+        power: '6',
+        toughness: '6',
+      }),
+      cardFaces: [
+        {
+          name: 'Ojer Taq, Deepest Foundation',
+          manaCost: '{4}{W}{W}',
+          typeLine: 'Legendary Creature — God',
+          oracleText:
+            'Vigilance\nIf one or more creature tokens would be created under your control, three times that many of those tokens are created instead.',
+          power: '6',
+          toughness: '6',
+          colors: ['W'],
+        },
+        {
+          name: 'Temple of Civilization',
+          manaCost: '',
+          typeLine: 'Land',
+          oracleText: '{T}: Add {W}.',
+          colors: [],
+        },
+      ],
+    };
+
+    const state = makeSandbox([
+      {
+        id: 'p1',
+        name: 'OjerPlayer',
+        placements: [{ card: ojerTaqDfc, zone: 'battlefield' }],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const ojerId = state.zones.battlefield[0];
+    // Explicitly ensure fresh ETB `activeFaceIndex === undefined`
+    state.cards[ojerId].activeFaceIndex = undefined;
+    expect(applyTokenReplacements(state, 'p1', 1, { isCreatureToken: true, tokenName: 'Soldier' }).finalCount).toBe(3);
+
+    // Even if `cardFaces` is absent and only the `//` name exists, front face still triples
+    const ojerNoFaces = { ...ojerTaqDfc, cardFaces: undefined };
+    const sNoFaces = makeSandbox([
+      { id: 'p1', name: 'OjerNoFaces', placements: [{ card: ojerNoFaces, zone: 'battlefield' }] },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    sNoFaces.cards[sNoFaces.zones.battlefield[0]].activeFaceIndex = undefined;
+    expect(applyTokenReplacements(sNoFaces, 'p1', 1, { isCreatureToken: true, tokenName: 'Soldier' }).finalCount).toBe(3);
+
+    // Transformed back-face Temple of Civilization (activeFaceIndex = 1) MUST NOT triple tokens!
+    state.cards[ojerId].activeFaceIndex = 1;
+    expect(applyTokenReplacements(state, 'p1', 1, { isCreatureToken: true, tokenName: 'Soldier' }).finalCount).toBe(1);
+
+    // R2-5: NaN / Infinity / negative / fractional baseCount guards + huge Manufactor exponent clamp
+    const sClean = makeSandbox([{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2' }]);
+    expect(applyTokenReplacements(sClean, 'p1', Number.NaN)).toEqual({ finalCount: 0, appliedSources: [] });
+    expect(applyTokenReplacements(sClean, 'p1', Number.POSITIVE_INFINITY)).toEqual({ finalCount: 0, appliedSources: [] });
+    expect(applyTokenReplacements(sClean, 'p1', -3)).toEqual({ finalCount: 0, appliedSources: [] });
+    expect(applyTokenReplacements(sClean, 'p1', 0.9)).toEqual({ finalCount: 0, appliedSources: [] });
+    expect(applyTokenReplacements(sClean, 'p1', 2.8)).toEqual({ finalCount: 2, appliedSources: [] });
+
+    const academyManufactor = makeCard({
+      name: 'Academy Manufactor',
+      manaCost: '{3}',
+      cmc: 3,
+      typeLine: 'Artifact Creature — Assembly-Worker',
+      oracleText: 'If you would create a Clue, Food, or Treasure token, instead create one of each.',
+      colors: [],
+      colorIdentity: [],
+      power: '1',
+      toughness: '3',
+    });
+    const sManu = makeSandbox([
+      { id: 'p1', name: 'Manu', placements: [{ card: academyManufactor, zone: 'battlefield', count: 15 }] },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const manuRep = applyTokenReplacements(sManu, 'p1', 1, { isCreatureToken: false, tokenName: 'Treasure' });
+    expect(Number.isFinite(manuRep.finalCount)).toBe(true);
+    expect(manuRep.finalCount).toBeGreaterThan(0);
+    expect(manuRep.finalCount).toBeLessThanOrEqual(MAX_BATTLEFIELD_TOKENS_PER_PLAYER);
+  });
+
+  it('[R2-3 & R2-4] Changeling Layer-4/faceDown consistency (Three Tree City, Galadhrim Ambush, Maralen countOwnElvesAndFaeries, Lathril, Ur-Dragon) & Maskwood Nexus token has Changeling', () => {
+    const universalAutomaton = makeCard({
+      name: 'Universal Automaton',
+      manaCost: '{1}',
+      cmc: 1,
+      typeLine: 'Artifact Creature — Shapeshifter',
+      oracleText: 'Changeling (This card is every creature type.)',
+      colors: [],
+      colorIdentity: [],
+      keywords: [],
+      power: '1',
+      toughness: '1',
+    });
+    const threeTreeCity = makeCard({
+      name: 'Three Tree City',
+      manaCost: '',
+      cmc: 0,
+      typeLine: 'Legendary Land',
+      oracleText:
+        'As Three Tree City enters, choose a creature type.\n{T}: Add {C}.\n{2}, {T}: Choose a color. Add an amount of mana of that color equal to the number of creatures you control of the chosen type.',
+      colors: [],
+      colorIdentity: [],
+    });
+    const lignify = makeCard({
+      name: 'Lignify',
+      manaCost: '{1}{G}',
+      cmc: 2,
+      typeLine: 'Kindred Enchantment — Treefolk Aura',
+      oracleText: 'Enchant creature\nEnchanted creature is a Treefolk with base power and toughness 0/4 and loses all abilities.',
+      colors: ['G'],
+      colorIdentity: ['G'],
+    });
+    const humility = makeCard({
+      name: 'Humility',
+      manaCost: '{2}{W}{W}',
+      cmc: 4,
+      typeLine: 'Enchantment',
+      oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+    });
+
+    // R2-4: Maskwood Nexus activated token has Changeling keyword!
+    let sTok = makeSandbox([
+      {
+        id: 'p1',
+        name: 'MaskTok',
+        placements: [
+          { card: MASKWOOD_NEXUS, zone: 'battlefield' },
+          { card: CARDS.island, zone: 'battlefield', count: 3 },
+        ],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const nexusId = sTok.zones.battlefield.find((id) => sTok.cards[id].card.name === 'Maskwood Nexus')!;
+    const nexusEffId = compileCard(MASKWOOD_NEXUS).effects.find((e) => e.timing === 'activated')!.id;
+    expect(getLegalActions(sTok, 'p1').activatablePermanentIds).toContain(nexusId);
+    sTok = mustApply(sTok, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: nexusId,
+      effectId: nexusEffId,
+    });
+    sTok = resolveAllStack(sTok);
+    const shapeTok = sTok.zones.battlefield
+      .map((id) => sTok.cards[id])
+      .find((c) => c.isToken && c.card.name === 'Shapeshifter')!;
+    expect(shapeTok).toBeDefined();
+    expect(shapeTok.card.keywords).toContain('Changeling');
+    expect(hasPrintedChangeling(shapeTok.card)).toBe(true);
+
+    // R2-3A: Three Tree City counts oracle-only Changeling & Humility-affected Changeling, ignores face-down & Lignified Changeling!
+    const sTtc = makeSandbox([
+      {
+        id: 'p1',
+        name: 'TtcPlayer',
+        placements: [
+          { card: threeTreeCity, zone: 'battlefield' },
+          { card: CARDS.llanowarElves, zone: 'battlefield', count: 2 },
+          { card: universalAutomaton, zone: 'battlefield' },
+        ],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const ttcId = sTtc.zones.battlefield.find((id) => sTtc.cards[id].card.name === 'Three Tree City')!;
+    const autoTtcId = sTtc.zones.battlefield.find((id) => sTtc.cards[id].card.name === 'Universal Automaton')!;
+    setInternalTag(sTtc.cards[ttcId], 'chosen_type', 'Elf');
+    const getTtcAmount = (st: GameState) => {
+      const lm = evaluateContinuousEffects(st, { battlefieldOnly: true });
+      return collectPlayerManaSources(st, 'p1', lm).sortedSources.find((s) => s.instanceId === ttcId)!.amount;
+    };
+    expect(getTtcAmount(sTtc)).toBe(3); // 2 Elves + Universal Automaton
+    sTtc.cards[autoTtcId].faceDown = true;
+    expect(getTtcAmount(sTtc)).toBe(1); // Face-down loses Changeling -> drops to {C} fallback!
+    sTtc.cards[autoTtcId].faceDown = false;
+    const ligInst = createTokenCardInstance({
+      instanceId: 'aura_lignify_ttc',
+      controllerId: 'p2',
+      name: lignify.name,
+      power: 0,
+      toughness: 0,
+      colors: ['G'],
+      typeLine: lignify.typeLine,
+      oracleText: lignify.oracleText,
+      turnNumber: sTtc.turnNumber,
+    });
+    ligInst.isToken = false;
+    ligInst.attachedTo = autoTtcId;
+    sTtc.cards[ligInst.instanceId] = ligInst;
+    sTtc.zones.battlefield.push(ligInst.instanceId);
+    expect(getTtcAmount(sTtc)).toBe(1); // Lignify overwrites Layer 4 to Treefolk -> NOT an Elf!
+
+    // Remove Lignify, add Humility (Layer 6 only) -> Changeling STILL applies in Layer 4 (CR 613.3)!
+    sTtc.zones.battlefield = sTtc.zones.battlefield.filter((id) => id !== ligInst.instanceId);
+    delete sTtc.cards[ligInst.instanceId];
+    const humInst = createTokenCardInstance({
+      instanceId: 'ench_humility_ttc',
+      controllerId: 'p2',
+      name: humility.name,
+      power: 0,
+      toughness: 0,
+      colors: ['W'],
+      typeLine: humility.typeLine,
+      oracleText: humility.oracleText,
+      turnNumber: sTtc.turnNumber,
+    });
+    humInst.isToken = false;
+    sTtc.cards[humInst.instanceId] = humInst;
+    sTtc.zones.battlefield.push(humInst.instanceId);
+    expect(getTtcAmount(sTtc)).toBe(3);
+
+    // R2-3B: Galadhrim Ambush prevents damage from face-down/Lignified Changeling, NOT from normal/Humility Changeling!
+    const sGal = makeSandbox([
+      {
+        id: 'p1',
+        name: 'Attacker',
+        placements: [{ card: universalAutomaton, zone: 'battlefield' }],
+      },
+      {
+        id: 'p2',
+        name: 'Defender',
+        placements: [{ card: CARDS.forest, zone: 'battlefield' }],
+      },
+    ]);
+    const galAutoId = sGal.zones.battlefield.find((id) => sGal.cards[id].card.name === 'Universal Automaton')!;
+    const galAnchorId = sGal.zones.battlefield.find((id) => sGal.cards[id].controllerId === 'p2')!;
+    setInternalTag(sGal.cards[galAnchorId], 'galadhrim_ambush_turn', `p2@${sGal.turnNumber}`);
+    expect(applyDamageReplacements(sGal, galAutoId, { kind: 'player', id: 'p2' }, 3, true).prevented).toBe(false);
+    sGal.cards[galAutoId].faceDown = true;
+    expect(applyDamageReplacements(sGal, galAutoId, { kind: 'player', id: 'p2' }, 3, true).prevented).toBe(true);
+    sGal.cards[galAutoId].faceDown = false;
+    const ligGal = { ...ligInst, instanceId: 'aura_lignify_gal', attachedTo: galAutoId };
+    sGal.cards[ligGal.instanceId] = ligGal;
+    sGal.zones.battlefield.push(ligGal.instanceId);
+    expect(applyDamageReplacements(sGal, galAutoId, { kind: 'player', id: 'p2' }, 3, true).prevented).toBe(true);
+
+    // R2-3C: countOwnElvesAndFaeries (via Maralen getExilePlayPermission) respects Lignify Layer-4 override!
+    const maralen = makeCard({
+      name: 'Maralen, Fae Ascendant',
+      manaCost: '{2}{B}{G}',
+      cmc: 4,
+      typeLine: 'Legendary Creature — Elf Faerie',
+      oracleText: 'Flying',
+      colors: ['B', 'G'],
+      colorIdentity: ['B', 'G'],
+      power: '3',
+      toughness: '3',
+    });
+    const cmc2Spell = makeCard({
+      name: 'Divination',
+      manaCost: '{1}{U}',
+      cmc: 2,
+      typeLine: 'Sorcery',
+      oracleText: 'Draw two cards.',
+      colors: ['U'],
+      colorIdentity: ['U'],
+    });
+    const sMar = makeSandbox([
+      {
+        id: 'p1',
+        name: 'MaralenOwner',
+        placements: [
+          { card: maralen, zone: 'battlefield' },
+          { card: universalAutomaton, zone: 'battlefield' },
+          { card: cmc2Spell, zone: 'hand' },
+        ],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const marId = sMar.zones.battlefield.find((id) => sMar.cards[id].card.name === 'Maralen, Fae Ascendant')!;
+    const autoMarId = sMar.zones.battlefield.find((id) => sMar.cards[id].card.name === 'Universal Automaton')!;
+    const exSpellId = sMar.zones.hands.p1.find((id) => sMar.cards[id].card.name === 'Divination')!;
+    moveCardToZone(sMar, exSpellId, 'exile');
+    setInternalTag(sMar.cards[exSpellId], 'maralen_exiled', `p1@${marId}@${sMar.turnNumber}`);
+    expect(getExilePlayPermission(sMar, sMar.players[0], sMar.cards[exSpellId]).allowed).toBe(true); // Maralen (1) + Auto (1) = 2 >= cmc 2
+    const ligMar = { ...ligInst, instanceId: 'aura_lignify_mar', attachedTo: autoMarId };
+    sMar.cards[ligMar.instanceId] = ligMar;
+    sMar.zones.battlefield.push(ligMar.instanceId);
+    expect(getExilePlayPermission(sMar, sMar.players[0], sMar.cards[exSpellId]).allowed).toBe(false); // Only Maralen (1) < cmc 2!
+
+    // R2-3D: Lathril lathril_drain_10 counts oracle-only Changeling and rejects Lignified Changeling!
+    const lathril = makeCard({
+      name: 'Lathril, Blade of the Elves',
+      manaCost: '{2}{B}{G}',
+      cmc: 4,
+      typeLine: 'Legendary Creature — Elf Noble',
+      oracleText:
+        'Menace\nWhenever Lathril deals combat damage to a player, create that many 1/1 green Elf Warrior creature tokens.\n{T}, Tap ten untapped Elves you control: Each opponent loses 10 life and you gain 10 life.',
+      colors: ['B', 'G'],
+      colorIdentity: ['B', 'G'],
+      power: '2',
+      toughness: '3',
+    });
+    let sLath = makeSandbox([
+      {
+        id: 'p1',
+        name: 'LathrilOwner',
+        placements: [
+          { card: lathril, zone: 'battlefield' },
+          { card: CARDS.llanowarElves, zone: 'battlefield', count: 9 },
+          { card: universalAutomaton, zone: 'battlefield' },
+        ],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const lathId = sLath.zones.battlefield.find((id) => sLath.cards[id].card.name === 'Lathril, Blade of the Elves')!;
+    const autoLathId = sLath.zones.battlefield.find((id) => sLath.cards[id].card.name === 'Universal Automaton')!;
+    sLath.cards[lathId].enteredBattlefieldTurn = 0;
+    const lathDrainEffId = compileCard(lathril).effects.find((e) =>
+      e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'commander_effect:lathril_drain_10')
+    )!.id;
+    // Attach Lignify first -> only 9 Elves -> cannot activate!
+    const ligLath = { ...ligInst, instanceId: 'aura_lignify_lath', attachedTo: autoLathId };
+    sLath.cards[ligLath.instanceId] = ligLath;
+    sLath.zones.battlefield.push(ligLath.instanceId);
+    expect(
+      applyAction(sLath, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: lathId, effectId: lathDrainEffId }).ok
+    ).toBe(false);
+    // Remove Lignify -> 9 Elves + Universal Automaton = 10 Elves -> activates & drains 10!
+    sLath.zones.battlefield = sLath.zones.battlefield.filter((id) => id !== ligLath.instanceId);
+    delete sLath.cards[ligLath.instanceId];
+    sLath = mustApply(sLath, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: lathId, effectId: lathDrainEffId });
+    sLath = resolveAllStack(sLath);
+    expect(sLath.players.find((p) => p.id === 'p2')!.life).toBe(30);
+
+    // R2-3E: Ur-Dragon ur_dragon_attack respects Lignify on attacking Changeling!
+    const urDragon = makeCard({
+      name: 'The Ur-Dragon',
+      manaCost: '{4}{W}{U}{B}{R}{G}',
+      cmc: 9,
+      typeLine: 'Legendary Creature — Dragon Avatar',
+      oracleText:
+        'Eminence — As long as The Ur-Dragon is in the command zone or on the battlefield, other Dragon spells you cast cost {1} less to cast.\nFlying\nWhenever one or more Dragons you control attack, draw that many cards, then you may put a permanent card from your hand onto the battlefield.',
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      colorIdentity: ['W', 'U', 'B', 'R', 'G'],
+      power: '10',
+      toughness: '10',
+    });
+    const runUrAttack = (lignifyAuto: boolean): number => {
+      let sUr = makeSandbox([
+        {
+          id: 'p1',
+          name: 'UrPlayer',
+          placements: [
+            { card: urDragon, zone: 'battlefield' },
+            { card: universalAutomaton, zone: 'battlefield' },
+          ],
+        },
+        { id: 'p2', name: 'Opp' },
+      ]);
+      const urId = sUr.zones.battlefield.find((id) => sUr.cards[id].card.name === 'The Ur-Dragon')!;
+      const autoUrId = sUr.zones.battlefield.find((id) => sUr.cards[id].card.name === 'Universal Automaton')!;
+      sUr.cards[urId].enteredBattlefieldTurn = 0;
+      sUr.cards[autoUrId].enteredBattlefieldTurn = 0;
+      if (lignifyAuto) {
+        const ligUr = { ...ligInst, instanceId: 'aura_lignify_ur', attachedTo: autoUrId };
+        sUr.cards[ligUr.instanceId] = ligUr;
+        sUr.zones.battlefield.push(ligUr.instanceId);
+      }
+      sUr = advanceToStep(sUr, 'declare_attackers', 1);
+      const libBefore = sUr.zones.libraries.p1.length;
+      sUr = mustApply(sUr, {
+        type: 'DECLARE_ATTACKERS',
+        playerId: 'p1',
+        attackers: [
+          { attackerId: urId, defendingPlayerId: 'p2' },
+          { attackerId: autoUrId, defendingPlayerId: 'p2' },
+        ],
+      });
+      sUr = resolveAllStack(sUr);
+      return libBefore - sUr.zones.libraries.p1.length;
+    };
+    expect(runUrAttack(false)).toBe(2); // Ur-Dragon + Universal Automaton = 2 Dragons -> draws 2!
+    expect(runUrAttack(true)).toBe(1); // Lignified Universal Automaton is a Treefolk, not a Dragon -> draws 1!
+  });
+
+  it('[R2-7] CR 113.6m GY landfall fires even when context.actorPlayerId is omitted (Rampant Growth / fetchland / blink)', () => {
+    let state = makeSandbox([
+      {
+        id: 'p1',
+        name: 'RampPlayer',
+        placements: [
+          { card: HORMAGAUNT_HORDE, zone: 'graveyard' },
+          { card: CARDS.forest, zone: 'battlefield', count: 3 },
+          { card: CARDS.forest, zone: 'library', count: 2 },
+        ],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const hordeId = state.zones.graveyards.p1.find((id) => state.cards[id].card.name === 'Hormagaunt Horde')!;
+    const libForestId = state.zones.libraries.p1.find((id) => state.cards[id].card.name === 'Forest')!;
+    // Simulate Rampant Growth / fetchland putting land onto battlefield and firing landfall WITHOUT `actorPlayerId`!
+    const events: string[] = [];
+    moveCardToZone(state, libForestId, 'battlefield', { toOwnerId: 'p1', events });
+    fireTriggers(state, 'landfall', { sourceInstanceId: libForestId }, events);
+    expect(state.stack.some((s) => s.sourceInstanceId === hordeId)).toBe(true);
+    state = resolveAllStack(state);
+    expect(state.cards[hordeId].zone).toBe('hand');
+  });
+
+  it('[R2-8] Disturb back-face exile replacement respects Humility / Dress Down from battlefield (CR 614.10a) while still exiling from stack or normally', () => {
+    const malevolentHermit: CardData = {
+      ...makeCard({
+        name: 'Malevolent Hermit // Benevolent Geist',
+        manaCost: '{1}{U}',
+        cmc: 2,
+        typeLine: 'Creature — Human Wizard // Creature — Spirit',
+        oracleText: 'Sacrifice Malevolent Hermit: Counter target noncreature spell unless its controller pays {3}.\nDisturb {2}{U}',
+        colors: ['U'],
+        colorIdentity: ['U'],
+        power: '2',
+        toughness: '1',
+      }),
+      cardFaces: [
+        {
+          name: 'Malevolent Hermit',
+          manaCost: '{1}{U}',
+          typeLine: 'Creature — Human Wizard',
+          oracleText: 'Sacrifice Malevolent Hermit: Counter target noncreature spell unless its controller pays {3}.\nDisturb {2}{U}',
+          power: '2',
+          toughness: '1',
+          colors: ['U'],
+        },
+        {
+          name: 'Benevolent Geist',
+          manaCost: '',
+          typeLine: 'Creature — Spirit',
+          oracleText:
+            'Flying\nNoncreature spells you control can\'t be countered.\nIf Benevolent Geist would be put into a graveyard from anywhere, exile it instead.',
+          power: '2',
+          toughness: '2',
+          colors: ['U'],
+        },
+      ],
+    };
+    const humility = makeCard({
+      name: 'Humility',
+      manaCost: '{2}{W}{W}',
+      cmc: 4,
+      typeLine: 'Enchantment',
+      oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+    });
+
+    const state = makeSandbox([
+      {
+        id: 'p1',
+        name: 'SpiritOwner',
+        placements: [{ card: malevolentHermit, zone: 'battlefield' }],
+      },
+      { id: 'p2', name: 'Opp' },
+    ]);
+    const geistId = state.zones.battlefield[0];
+    state.cards[geistId].activeFaceIndex = 1;
+
+    // Without Humility: dying from battlefield EXILES Benevolent Geist
+    expect(applyZoneChangeReplacements(state, geistId, 'battlefield', 'graveyard').finalZone).toBe('exile');
+
+    // Add Humility: dying from battlefield goes to GRAVEYARD (CR 614.10a — ability removed!)
+    const humInst = createTokenCardInstance({
+      instanceId: 'ench_humility_disturb',
+      controllerId: 'p2',
+      name: humility.name,
+      power: 0,
+      toughness: 0,
+      colors: ['W'],
+      typeLine: humility.typeLine,
+      oracleText: humility.oracleText,
+      turnNumber: state.turnNumber,
+    });
+    humInst.isToken = false;
+    state.cards[humInst.instanceId] = humInst;
+    state.zones.battlefield.push(humInst.instanceId);
+    expect(applyZoneChangeReplacements(state, geistId, 'battlefield', 'graveyard').finalZone).toBe('graveyard');
+
+    // From non-battlefield (stack), Humility does NOT apply -> STILL exiles!
+    expect(applyZoneChangeReplacements(state, geistId, 'stack', 'graveyard').finalZone).toBe('exile');
+  });
+
+  it('[R2-9] Pre-Bloomburrow Black Vise ("As Black Vise enters the battlefield, choose an opponent.") sets chosen_player and triggers on their upkeep', () => {
+    const oldBlackVise = makeCard({
+      name: 'Black Vise',
+      manaCost: '{1}',
+      cmc: 1,
+      typeLine: 'Artifact',
+      oracleText:
+        "As Black Vise enters the battlefield, choose an opponent.\nAt the beginning of the chosen player's upkeep, Black Vise deals X damage to that player, where X is the number of cards in their hand minus 4.",
+      colors: [],
+      colorIdentity: [],
+    });
+    let state = makeSandbox([
+      {
+        id: 'p1',
+        name: 'ViseOwner',
+        placements: [
+          { card: oldBlackVise, zone: 'hand' },
+          { card: CARDS.island, zone: 'battlefield', count: 2 },
+        ],
+      },
+      { id: 'p2', name: 'SmallOpp', placements: [{ card: CARDS.plains, zone: 'hand', count: 2 }] },
+      { id: 'p3', name: 'BigOpp', placements: [{ card: CARDS.plains, zone: 'hand', count: 7 }] },
+    ]);
+    const viseId = state.zones.hands.p1.find((id) => state.cards[id].card.name === 'Black Vise')!;
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: viseId });
+    state = resolveAllStack(state);
+    expect(getInternalTagValue(state.cards[viseId], 'chosen_player')).toBe('p3');
+
+    state = advanceToStep(state, 'upkeep', 3);
+    expect(state.players[state.activePlayerIndex].id).toBe('p3');
+    expect(state.stack.some((s) => s.sourceInstanceId === viseId)).toBe(true);
+    state = resolveAllStack(state);
+    expect(state.players.find((p) => p.id === 'p3')!.life).toBe(37); // 7 - 4 = 3 damage!
+  });
+
+  it('[R2-10] Sundering Eruption tag check uses exact turn equality (Turn 10 tag never leaks to Turn 1)', () => {
+    const state = makeSandbox([
+      { id: 'p1', name: 'Attacker', placements: [{ card: CARDS.grizzlyBears, zone: 'battlefield' }] },
+      { id: 'p2', name: 'Defender', placements: [{ card: CARDS.grizzlyBears, zone: 'battlefield' }] },
+    ]);
+    const atkId = state.zones.battlefield.find((id) => state.cards[id].controllerId === 'p1')!;
+    const blkId = state.zones.battlefield.find((id) => state.cards[id].controllerId === 'p2')!;
+    state.turnNumber = 1;
+    // Tag says Turn 10 — substring `includes('nonflying_cant_block_turn:1')` WOULD falsely match Turn 1!
+    setInternalTag(state.cards[atkId], 'nonflying_cant_block_turn', '10');
+    const ctxTurn1 = createCombatBlockContext(state);
+    expect(canCreatureBlockAttacker(state, blkId, atkId, null, ctxTurn1)).toBe(true);
+    expect(canCreatureBlockAttacker(state, blkId, atkId)).toBe(true);
+
+    state.turnNumber = 10;
+    const ctxTurn10 = createCombatBlockContext(state);
+    expect(canCreatureBlockAttacker(state, blkId, atkId, null, ctxTurn10)).toBe(false);
+    expect(canCreatureBlockAttacker(state, blkId, atkId)).toBe(false);
+  });
+
+  it('[R2-11] Bot Step 1 Goad: mandatory tax-free attackers commit BEFORE optional taxed Goad attacks so mana dorks are never starved (all 3 tiers)', () => {
+    const tiers: BotDifficulty[] = ['casual', 'standard', 'competitive'];
+    for (const tier of tiers) {
+      let state = makeSandbox([
+        {
+          id: 'p1',
+          name: 'BotGoadTax',
+          isBot: true,
+          botDifficulty: tier,
+          placements: [
+            // Grizzly Bears is placed BEFORE Llanowar Elves!
+            // Grizzly Bears is Goaded by p2 -> ONLY legal target is taxed p3 (optional taxed Goad!).
+            // Llanowar Elves is Goaded by p3 -> ONLY legal target is tax-free p2 (MANDATORY tax-free Goad!).
+            // Only 1 Forest + Llanowar Elves = 2 total mana -> if Bears committed to taxed p3 first,
+            // it would starve Llanowar Elves from attacking mandatory tax-free p2!
+            { card: CARDS.grizzlyBears, zone: 'battlefield' },
+            { card: CARDS.llanowarElves, zone: 'battlefield' },
+            { card: CARDS.forest, zone: 'battlefield', count: 1 },
+          ],
+        },
+        { id: 'p2', name: 'TaxFreeOpp' },
+        { id: 'p3', name: 'PrisonOpp', placements: [{ card: PROPAGANDA, zone: 'battlefield' }] },
+      ]);
+      const bearsId = state.zones.battlefield.find((id) => state.cards[id].card.name === 'Grizzly Bears')!;
+      const elfId = state.zones.battlefield.find((id) => state.cards[id].card.name === 'Llanowar Elves')!;
+      state.cards[bearsId].enteredBattlefieldTurn = 0;
+      state.cards[elfId].enteredBattlefieldTurn = 0;
+      goadCreature(state, bearsId, 'p2');
+      goadCreature(state, elfId, 'p3');
+
+      state = advanceToStep(state, 'declare_attackers', 1);
+      const act = computeBotAction(state, 'p1');
+      expect(act?.type).toBe('DECLARE_ATTACKERS');
+      const res = applyAction(state, act!);
+      expect(res.ok, `tier=${tier} err=${res.error ?? 'none'}`).toBe(true);
+      if (act?.type === 'DECLARE_ATTACKERS') {
+        expect(act.attackers.some((d) => d.attackerId === elfId && d.defendingPlayerId === 'p2')).toBe(true);
+        expect(act.attackers.some((d) => d.attackerId === bearsId)).toBe(false);
+      }
+    }
+  });
+
+  it('[R2-12] Player-targeting Overload respects playerHasShroud (Mind Rake vs Ivory Mask casts Overloaded or targets non-Shroud opponent)', () => {
+    const ivoryMask = makeCard({
+      name: 'Ivory Mask',
+      manaCost: '{2}{W}{W}',
+      cmc: 4,
+      typeLine: 'Enchantment',
+      oracleText: 'You have shroud.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+    });
+
+    // Case A: Sole opponent has Ivory Mask (playerHasShroud), bot has {2}{B} (can pay BOTH Base and Overload)
+    // -> Bot MUST cast Mind Rake Overloaded (targets: []) instead of illegally targeting Shroud p2!
+    let sShroud1 = makeSandbox([
+      {
+        id: 'p1',
+        name: 'BotRake',
+        isBot: true,
+        botDifficulty: 'standard',
+        placements: [
+          { card: MIND_RAKE, zone: 'hand' },
+          { card: CARDS.swamp, zone: 'battlefield', count: 3 },
+        ],
+      },
+      {
+        id: 'p2',
+        name: 'ShroudOpp',
+        placements: [
+          { card: ivoryMask, zone: 'battlefield' },
+          { card: CARDS.plains, zone: 'hand', count: 4 },
+        ],
+      },
+    ]);
+    const rakeId1 = sShroud1.zones.hands.p1.find((id) => sShroud1.cards[id].card.name === 'Mind Rake')!;
+    const act1 = computeBotAction(sShroud1, 'p1');
+    expect(act1?.type).toBe('CAST_SPELL');
+    if (act1?.type === 'CAST_SPELL') {
+      expect(act1.instanceId).toBe(rakeId1);
+      expect(act1.targets ?? []).toEqual([]);
+    }
+    const res1 = applyAction(sShroud1, act1!);
+    expect(res1.ok, `err=${res1.error ?? 'none'}`).toBe(true);
+
+    // Case B: 2 opponents (p2 has Ivory Mask + 7 cards, p3 has no Shroud + 2 cards), Overload too expensive ({5}{B}), Base payable ({1}{B})
+    // -> Bot MUST target non-Shroud p3 instead of Shroud p2!
+    const expensiveOverloadDiscard = makeCard({
+      name: 'Mind Rake',
+      manaCost: '{1}{B}',
+      cmc: 2,
+      typeLine: 'Sorcery',
+      oracleText: 'Target player discards two cards.\nOverload {5}{B}',
+      colors: ['B'],
+      colorIdentity: ['B'],
+    });
+    const sShroud2 = makeSandbox([
+      {
+        id: 'p1',
+        name: 'BotRake2',
+        isBot: true,
+        botDifficulty: 'standard',
+        placements: [
+          { card: expensiveOverloadDiscard, zone: 'hand' },
+          { card: CARDS.swamp, zone: 'battlefield', count: 2 },
+        ],
+      },
+      {
+        id: 'p2',
+        name: 'ShroudBigHand',
+        placements: [
+          { card: ivoryMask, zone: 'battlefield' },
+          { card: CARDS.plains, zone: 'hand', count: 7 },
+        ],
+      },
+      {
+        id: 'p3',
+        name: 'OpenOpp',
+        placements: [{ card: CARDS.plains, zone: 'hand', count: 2 }],
+      },
+    ]);
+    const act2 = computeBotAction(sShroud2, 'p1');
+    expect(act2?.type).toBe('CAST_SPELL');
+    if (act2?.type === 'CAST_SPELL') {
+      expect(act2.targets).toEqual([{ type: 'player', playerId: 'p3' }]);
+    }
+    const res2 = applyAction(sShroud2, act2!);
+    expect(res2.ok, `err=${res2.error ?? 'none'}`).toBe(true);
   });
 });

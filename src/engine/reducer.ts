@@ -788,7 +788,9 @@ function cardMatchesExtFilter(
   }
   const card = inst.card;
   const chars = checkBattlefieldActive ? layerMap?.[inst.instanceId] : undefined;
-  const tl = (chars?.typeLine ?? card.typeLine).toLowerCase();
+  const tl = checkBattlefieldActive
+    ? (chars ? chars.typeLine : (inst.faceDown ? '' : getActiveFaceTypeLine(inst))).toLowerCase()
+    : card.typeLine.toLowerCase();
   const isCreaEff = checkBattlefieldActive ? (chars ? chars.isCreature : isActiveCreature(inst, state.turnNumber)) : isCreature(card);
   const isArtEff = checkBattlefieldActive ? (chars ? chars.isArtifact : (!inst.faceDown && isArtifact(card))) : isArtifact(card);
   const isEnchEff = checkBattlefieldActive ? (chars ? chars.isEnchantment : (!inst.faceDown && isEnchantment(card))) : isEnchantment(card);
@@ -835,12 +837,24 @@ function cardMatchesExtFilter(
   if (sing === 'historic') return isArtEff || (chars ? chars.supertypes.includes('Legendary') : isLegendary(card)) || tl.includes('saga');
   if (sing === 'legendary') return chars ? chars.supertypes.includes('Legendary') : isLegendary(card);
   if (sing === 'permanent' || sing === 'card') return true;
+  if (checkBattlefieldActive) {
+    if (chars && chars.subtypes.some((s) => s.toLowerCase() === sing)) return true;
+    if (hasInstanceSubtype(state, inst, sing)) return true;
+    if (
+      !EXT_NON_CREATURE_SUBTYPES.has(sing) &&
+      isCreaEff &&
+      chars &&
+      hasKeyword(chars.keywords, 'changeling')
+    ) {
+      return true;
+    }
+    return false;
+  }
   if (tl.includes(sing)) return true;
-  // CR 702.73a: Changeling creatures have all CREATURE types only (never Food, Clue, Treasure, Forest, etc.!)
+  // CR 702.73a: Changeling applies in ALL zones (including Kindred cards) for creature subtypes only!
   if (
     !EXT_NON_CREATURE_SUBTYPES.has(sing) &&
-    isCreaEff &&
-    hasKeyword(chars ? chars.keywords : card.keywords, 'changeling')
+    (hasPrintedChangeling(card) || hasKeyword(card.keywords, 'changeling'))
   ) {
     return true;
   }
@@ -1095,9 +1109,22 @@ function selectExtendedActCostResources(
             isCrea ? (getEffectivePowerToughness(state, inst.instanceId, sacLayerMap)?.power ?? 0) : 0
           );
         }
-        // Prefer sacrificing tokens first, then lowest-CMC / lowest-power non-commander non-source, then source, then commander,
+        const preferHighestPower =
+          eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:wick_sac_snail') ||
+          perm.card.name.trim().toLowerCase() === 'wick, the whorled mind';
+        // Wick, the Whorled Mind wants to sacrifice its HIGHEST-power Snail (matching dynamicRuntime.ts);
+        // otherwise prefer sacrificing tokens first, then lowest-CMC / lowest-power non-commander non-source, then source, then commander,
         // and explicitly chosen ability targets DEAD LAST (so Jason Bright never sacrifices its own chosen target if fodder exists!).
         candidates.sort((a, b) => {
+          if (preferHighestPower) {
+            const pDiff = (sacPowerById.get(b.instanceId) ?? 0) - (sacPowerById.get(a.instanceId) ?? 0);
+            if (pDiff !== 0) return pDiff;
+            const tokDiff = (b.isToken ? 1 : 0) - (a.isToken ? 1 : 0);
+            if (tokDiff !== 0) return tokDiff;
+            const selfCmdRank = (x: CardInstance) =>
+              x.instanceId === perm.instanceId ? 2 : x.isCommander ? 1 : 0;
+            return selfCmdRank(a) - selfCmdRank(b);
+          }
           const rank = (x: CardInstance) =>
             protectedTargetIds?.has(x.instanceId)
               ? 5
@@ -2797,13 +2824,10 @@ function countOwnElvesAndFaeries(state: GameState, playerId: string): number {
   let count = 0;
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || isPhasedOut(inst) || inst.faceDown || inst.controllerId !== playerId) continue;
-    const tl = getActiveFaceTypeLine(inst);
-    const hasTribe = /\belf\b/i.test(tl) || /\bfaerie\b/i.test(tl);
-    const isChangeling =
-      hasKeyword(getEffectiveKeywords(state, id), 'changeling') ||
-      hasPrintedChangeling(inst.card);
-    if (hasTribe || isChangeling) count += 1;
+    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId) continue;
+    if (hasInstanceSubtype(state, inst, 'elf') || hasInstanceSubtype(state, inst, 'faerie')) {
+      count += 1;
+    }
   }
   return count;
 }
@@ -4633,8 +4657,7 @@ export function getLegalActions(
             if (bid === id) return false;
             const e = state.cards[bid];
             if (!e || isPhasedOut(e) || e.controllerId !== playerId || e.tapped) return false;
-            const tl = getActiveFaceTypeLine(e).toLowerCase();
-            return tl.includes('elf') || hasKeyword(getEffectiveKeywords(state, bid, boardLayerMap), 'changeling');
+            return hasInstanceSubtype(state, e, 'elf');
           }).length;
           if (otherUntappedElves < 10) return false;
         }
@@ -4642,8 +4665,7 @@ export function getLegalActions(
           const untappedElves = state.zones.battlefield.filter((bid) => {
             const e = state.cards[bid];
             if (!e || isPhasedOut(e) || e.controllerId !== playerId || e.tapped) return false;
-            const tl = getActiveFaceTypeLine(e).toLowerCase();
-            return tl.includes('elf') || hasKeyword(getEffectiveKeywords(state, bid, boardLayerMap), 'changeling');
+            return hasInstanceSubtype(state, e, 'elf');
           }).length;
           if (untappedElves < 3) return false;
         }
@@ -9241,8 +9263,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           if (bid === perm.instanceId) return false;
           const e = next.cards[bid];
           if (!e || isPhasedOut(e) || e.controllerId !== player.id || e.tapped) return false;
-          const tl = getActiveFaceTypeLine(e).toLowerCase();
-          return tl.includes('elf') || hasKeyword(getEffectiveKeywords(next, bid), 'changeling');
+          return hasInstanceSubtype(next, e, 'elf');
         }).length;
         if (otherUntappedElves < 10) {
           return fail(`Lathril, Blade of the Elves requires tapping 10 other untapped Elves (only ${otherUntappedElves} available).`);
@@ -9252,8 +9273,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         const untappedElves = next.zones.battlefield.filter((bid) => {
           const e = next.cards[bid];
           if (!e || isPhasedOut(e) || e.controllerId !== player.id || e.tapped) return false;
-          const tl = getActiveFaceTypeLine(e).toLowerCase();
-          return tl.includes('elf') || hasKeyword(getEffectiveKeywords(next, bid), 'changeling');
+          return hasInstanceSubtype(next, e, 'elf');
         }).length;
         if (untappedElves < 3) {
           return fail(`High Perfect Morcant requires tapping 3 untapped Elves (only ${untappedElves} available).`);
@@ -9388,7 +9408,10 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         const hasOwnSnail = next.zones.battlefield.some((bid) => {
           const b = next.cards[bid];
           if (!b || isPhasedOut(b) || b.controllerId !== player.id) return false;
-          return isActiveCreature(b, next.turnNumber) && hasInstanceSubtype(next, b, 'snail');
+          const bIsCrea = activeLayerForGrant?.[bid]
+            ? activeLayerForGrant[bid].isCreature
+            : isActiveCreature(b, next.turnNumber);
+          return bIsCrea && hasInstanceSubtype(next, b, 'snail');
         });
         if (!hasOwnSnail) {
           return fail('You must control a Snail to activate Wick, the Whorled Mind.');
@@ -9942,8 +9965,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           const sacInst = next.cards[sid];
           if (!sacInst || sacInst.zone !== 'battlefield') continue;
           sacrificedManaValue = (sacrificedManaValue ?? 0) + (sacInst.faceDown ? 0 : Math.max(0, sacInst.card.cmc ?? 0));
-          if (isActiveCreature(sacInst, next.turnNumber)) {
-            const pt = getEffectivePowerToughness(next, sid);
+          const sacIsCrea = activeLayerForGrant?.[sid]
+            ? activeLayerForGrant[sid].isCreature
+            : isActiveCreature(sacInst, next.turnNumber);
+          if (sacIsCrea) {
+            const pt = getEffectivePowerToughness(next, sid, activeLayerForGrant);
             sacrificedPower = (sacrificedPower ?? 0) + Math.max(0, pt?.power ?? 0);
             sacrificedToughness = (sacrificedToughness ?? 0) + Math.max(0, pt?.toughness ?? 0);
           }

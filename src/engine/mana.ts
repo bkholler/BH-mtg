@@ -19,7 +19,7 @@ import {
 } from './cardUtils';
 import { compileCard } from './compiler';
 import { evaluateCardCharacteristics, evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
-import { isPhasedOut } from './replacements';
+import { hasBattlefieldCreatureSubtype, isPhasedOut } from './replacements';
 import { getInternalTagValue } from './sba';
 
 export const MANA_COLORS: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G', 'C'] as const;
@@ -1553,14 +1553,7 @@ function getPrintedManaSourceInfo(
       const chars = precomputedLayerMap?.[c.instanceId];
       const isCrea = chars ? chars.isCreature : isActiveCreature(c, state.turnNumber);
       if (!isCrea) return false;
-      if (chars) {
-        if (chars.subtypes.some((s) => s.toLowerCase() === tribeLow)) return true;
-        if (hasKeyword(chars.keywords, 'changeling')) return true;
-        return false;
-      }
-      const tl = getActiveFaceTypeLine(c).toLowerCase();
-      if (tl.includes(tribeLow)) return true;
-      return hasKeyword(c.card.keywords ?? [], 'changeling') || /\bchangeling\b/i.test(c.card.oracleText ?? '');
+      return hasBattlefieldCreatureSubtype(state, c, tribeLow, precomputedLayerMap);
     };
     if (chosen) {
       const tribeLow = chosen.trim().toLowerCase();
@@ -1572,25 +1565,32 @@ function getPrintedManaSourceInfo(
       }
     } else {
       const subCounts = new Map<string, number>();
+      let allTypeCreatures = 0;
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (!c || isPhasedOut(c) || c.controllerId !== playerId) continue;
         const chars = precomputedLayerMap?.[id];
         const isCrea = chars ? chars.isCreature : isActiveCreature(c, state.turnNumber);
         if (!isCrea) continue;
+        if (hasBattlefieldCreatureSubtype(state, c, '__all_creature_types_probe__', precomputedLayerMap)) {
+          allTypeCreatures += 1;
+          continue;
+        }
         const subs = chars
           ? chars.subtypes.map((s) => s.toLowerCase())
-          : (() => {
-              const tl = getActiveFaceTypeLine(c);
-              const dash = tl.indexOf('—');
-              return dash === -1
-                ? []
-                : tl
-                    .slice(dash + 1)
-                    .split(/\s+/)
-                    .map((s) => s.trim().toLowerCase())
-                    .filter(Boolean);
-            })();
+          : c.faceDown
+            ? []
+            : (() => {
+                const tl = getActiveFaceTypeLine(c);
+                const dash = tl.indexOf('—');
+                return dash === -1
+                  ? []
+                  : tl
+                      .slice(dash + 1)
+                      .split(/\s+/)
+                      .map((s) => s.trim().toLowerCase())
+                      .filter(Boolean);
+              })();
         for (const s of subs) {
           subCounts.set(s, (subCounts.get(s) ?? 0) + 1);
         }
@@ -1598,6 +1598,7 @@ function getPrintedManaSourceInfo(
       for (const v of subCounts.values()) {
         if (v > count) count = v;
       }
+      count += allTypeCreatures;
     }
     if (count >= 3) {
       return {

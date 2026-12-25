@@ -494,7 +494,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Maskwood Nexus',
     () => [
       staticEff('t5_maskwood_nexus_types', [sh('static_engine:all_creature_types')], 'Creatures you control are every creature type.'),
-      actEff('t5_maskwood_nexus_token', { mana: '{3}', tap: true }, [{ type: 'create_token', count: 1, name: 'Shapeshifter', power: 2, toughness: 2, colors: ['U'], typeLine: 'Token Creature — Shapeshifter' }], '{3}, {T}: Create a 2/2 blue Shapeshifter creature token with changeling.'),
+      actEff('t5_maskwood_nexus_token', { mana: '{3}', tap: true }, [{ type: 'create_token', count: 1, name: 'Shapeshifter', power: 2, toughness: 2, colors: ['U'], typeLine: 'Token Creature — Shapeshifter', keywords: ['Changeling'] }], '{3}, {T}: Create a 2/2 blue Shapeshifter creature token with changeling.'),
     ],
   ],
   [

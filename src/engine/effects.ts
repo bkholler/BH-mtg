@@ -5888,51 +5888,57 @@ export function fireTriggers(
         }
       }
     }
-  } else if (condition === 'landfall' && context.actorPlayerId) {
-    const gyIds = state.zones.graveyards[context.actorPlayerId] ?? [];
-    for (const gyId of gyIds) {
-      const gyCard = state.cards[gyId];
-      if (!gyCard || gyCard.zone !== 'graveyard') continue;
-      if (!getCardTriggerEventSet(gyCard.card).has('landfall')) continue;
-      const gyCompiled = compileCard(gyCard.card);
-      const gyProbe: CardInstance = { ...gyCard, controllerId: gyCard.ownerId };
-      for (const eff of gyCompiled.effects) {
-        if (eff.timing !== 'triggered') continue;
-        const listened = resolveEffectiveTriggerEvents(eff, gyCard.card, gyCompiled.effects);
-        if (!listened.includes('landfall')) continue;
-        const descLow = (eff.description ?? '').toLowerCase();
-        const isGySelfReturn =
-          eff.actions.some(
-            (a) =>
-              a.type === 'scripted_handler' &&
-              (a.scriptId.includes('return_self_from_gy:') || a.scriptId.startsWith('return_self_from_gy:'))
-          ) || /\breturn\s+(?:this\s+card|it|~)\s+from\s+your\s+graveyard\s+to\s+(?:the\s+battlefield|your\s+hand)\b/.test(descLow);
-        if (!isGySelfReturn) continue;
-        const matched = eff.id.startsWith('ext_trig:')
-          ? matchesExtendedTrigger(state, gyProbe, eff, 'landfall', context)
-          : matchesScriptedTrigger(state, gyProbe, eff, 'landfall', context);
-        if (!matched) continue;
-        if (state.stack.length > 40) break;
-        state.stack.push({
-          id: `stk_gy_${state.actionSequence}_${state.stack.length + 1}_${gyCard.instanceId}`,
-          kind: 'triggered_ability',
-          sourceInstanceId: gyCard.instanceId,
-          controllerId: gyCard.ownerId,
-          cardName: gyCard.card.name,
-          card: gyCard.card,
-          abilityText: eff.description,
-          targets: [],
-          automationTier: eff.tier,
-          compiledEffects: [eff],
-          createdAtTurn: state.turnNumber,
-        });
-        const msg = `${gyCard.card.name}'s graveyard triggered ability goes on the stack.`;
-        events.push(msg);
-        appendLog(state, 'ability', msg, {
-          actorPlayerId: gyCard.ownerId,
-          cardName: gyCard.card.name,
-          instanceId: gyCard.instanceId,
-        });
+  } else if (condition === 'landfall') {
+    const landControllerId =
+      context.actorPlayerId ??
+      (context.sourceInstanceId ? state.cards[context.sourceInstanceId]?.controllerId : undefined);
+    if (landControllerId) {
+      const effectiveCtx = context.actorPlayerId ? context : { ...context, actorPlayerId: landControllerId };
+      const gyIds = state.zones.graveyards[landControllerId] ?? [];
+      for (const gyId of gyIds) {
+        const gyCard = state.cards[gyId];
+        if (!gyCard || gyCard.zone !== 'graveyard') continue;
+        if (!getCardTriggerEventSet(gyCard.card).has('landfall')) continue;
+        const gyCompiled = compileCard(gyCard.card);
+        const gyProbe: CardInstance = { ...gyCard, controllerId: gyCard.ownerId };
+        for (const eff of gyCompiled.effects) {
+          if (eff.timing !== 'triggered') continue;
+          const listened = resolveEffectiveTriggerEvents(eff, gyCard.card, gyCompiled.effects);
+          if (!listened.includes('landfall')) continue;
+          const descLow = (eff.description ?? '').toLowerCase();
+          const isGySelfReturn =
+            eff.actions.some(
+              (a) =>
+                a.type === 'scripted_handler' &&
+                (a.scriptId.includes('return_self_from_gy:') || a.scriptId.startsWith('return_self_from_gy:'))
+            ) || /\breturn\s+(?:this\s+card|it|~)\s+from\s+your\s+graveyard\s+to\s+(?:the\s+battlefield|your\s+hand)\b/.test(descLow);
+          if (!isGySelfReturn) continue;
+          const matched = eff.id.startsWith('ext_trig:')
+            ? matchesExtendedTrigger(state, gyProbe, eff, 'landfall', effectiveCtx)
+            : matchesScriptedTrigger(state, gyProbe, eff, 'landfall', effectiveCtx);
+          if (!matched) continue;
+          if (state.stack.length > 40) break;
+          state.stack.push({
+            id: `stk_gy_${state.actionSequence}_${state.stack.length + 1}_${gyCard.instanceId}`,
+            kind: 'triggered_ability',
+            sourceInstanceId: gyCard.instanceId,
+            controllerId: gyCard.ownerId,
+            cardName: gyCard.card.name,
+            card: gyCard.card,
+            abilityText: eff.description,
+            targets: [],
+            automationTier: eff.tier,
+            compiledEffects: [eff],
+            createdAtTurn: state.turnNumber,
+          });
+          const msg = `${gyCard.card.name}'s graveyard triggered ability goes on the stack.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, {
+            actorPlayerId: gyCard.ownerId,
+            cardName: gyCard.card.name,
+            instanceId: gyCard.instanceId,
+          });
+        }
       }
     }
   }

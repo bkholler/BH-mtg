@@ -801,11 +801,11 @@ export function createCombatBlockContext(
     },
     isNonFlyingCantBlockThisTurn(): boolean {
       if (nonFlyingCantBlockCached === null) {
-        const needle = `nonflying_cant_block_turn:${state.turnNumber}`;
+        const turnStr = String(state.turnNumber);
         nonFlyingCantBlockCached = false;
         for (const cid in state.cards) {
-          const notes = state.cards[cid]?.notes;
-          if (notes && notes.includes(needle)) {
+          const c = state.cards[cid];
+          if (c?.notes && getInternalTagValue(c, 'nonflying_cant_block_turn') === turnStr) {
             nonFlyingCantBlockCached = true;
             break;
           }
@@ -937,10 +937,10 @@ export function getBlockIneligibilityReason(
     if (ctx) {
       nonFlyingCantBlock = ctx.isNonFlyingCantBlockThisTurn();
     } else {
-      const needle = `nonflying_cant_block_turn:${state.turnNumber}`;
+      const turnStr = String(state.turnNumber);
       for (const cid in state.cards) {
-        const notes = state.cards[cid]?.notes;
-        if (notes && notes.includes(needle)) {
+        const c = state.cards[cid];
+        if (c?.notes && getInternalTagValue(c, 'nonflying_cant_block_turn') === turnStr) {
           nonFlyingCantBlock = true;
           break;
         }

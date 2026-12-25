@@ -1,5 +1,11 @@
 import type { CardData, CardInstance, GameState, ManaColor, PlayerState, ZoneType } from '@/types';
-import { hasActiveLayerEffects, hasPrintedChangeling } from './cardUtils';
+import {
+  getActiveFaceTypeLine,
+  hasActiveLayerEffects,
+  hasKeyword,
+  hasPrintedChangeling,
+  isActiveCreature,
+} from './cardUtils';
 import {
   evaluateContinuousEffects,
   parseCardTypeLine,
@@ -400,6 +406,20 @@ function isDamageUnpreventable(
   return false;
 }
 
+/** Return the active face's trimmed lowercase name (handles DFCs even when `activeFaceIndex` is undefined or `cardFaces` is absent). */
+function getActiveFaceNameLower(inst: CardInstance): string {
+  const faceIdx = inst.activeFaceIndex ?? 0;
+  const faceName = inst.card.cardFaces?.[faceIdx]?.name;
+  if (faceName) return faceName.trim().toLowerCase();
+  const rawName = inst.card.name;
+  if (rawName.includes('//')) {
+    const parts = rawName.split('//');
+    const picked = parts[faceIdx] ?? parts[0];
+    if (picked && picked.trim().length > 0) return picked.trim().toLowerCase();
+  }
+  return rawName.trim().toLowerCase();
+}
+
 /** Return active battlefield permanents (not phased out, face-up, abilities not removed by Layer 4/6). */
 function getActiveBattlefieldPermanents(
   state: GameState,
@@ -411,11 +431,137 @@ function getActiveBattlefieldPermanents(
     const inst = state.cards[bfId];
     const comp = computed[bfId];
     if (!inst || !comp || inst.faceDown || isPhasedOut(inst) || comp.abilitiesRemoved) continue;
-    const lowerName = (comp.activeName !== undefined ? comp.activeName : inst.card.name).trim().toLowerCase();
+    const rawName = comp.activeName !== undefined ? comp.activeName : inst.card.name;
+    let lowerName = rawName.trim().toLowerCase();
+    if (lowerName.includes('//')) {
+      const parts = lowerName.split('//');
+      const faceIdx = inst.activeFaceIndex ?? 0;
+      const picked = parts[faceIdx] ?? parts[0];
+      if (picked && picked.trim().length > 0) lowerName = picked.trim();
+    }
     if (!lowerName) continue;
     result.push({ inst, comp, lowerName });
   }
   return result;
+}
+
+/**
+ * Layer-4 & face-down aware battlefield creature-subtype check (usable without circular imports across
+ * `mana.ts`, `replacements.ts`, and `runtimeHandlers.ts`).
+ * - Respects face-down (CR 708.2: no printed subtypes or printed Changeling).
+ * - Respects Layer-4 subtype-overwriting effects (`Lignify`, `Kenrith's Transformation`, `Song of the Dryads`,
+ *   `Darksteel Mutation`, `Imprisoned in the Moon`, `Polymorphist's Jest`).
+ * - Respects CR 613.3: Layer-6-only ability removal (`Humility`, `Dress Down`) does NOT remove Layer-4 Changeling!
+ * - Respects active `Maskwood Nexus` for creatures you control.
+ */
+export function hasBattlefieldCreatureSubtype(
+  state: GameState,
+  inst: CardInstance,
+  rawSubtype: string,
+  computedMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  const target = rawSubtype.trim().toLowerCase();
+  if (!target) return false;
+
+  const hasActiveMaskwood = (controllerId: string): boolean => {
+    const bf = state.zones.battlefield;
+    for (let i = 0; i < bf.length; i++) {
+      const bid = bf[i];
+      const perm = state.cards[bid];
+      if (!perm || perm.faceDown || isPhasedOut(perm) || perm.controllerId !== controllerId) continue;
+      if (computedMap?.[bid]?.abilitiesRemoved) continue;
+      if (getActiveFaceNameLower(perm) === 'maskwood nexus') return true;
+    }
+    return false;
+  };
+
+  if (inst.zone !== 'battlefield') {
+    const tl = inst.card.typeLine.toLowerCase();
+    const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`\\b${escaped}\\b`, 'i').test(tl)) return true;
+    return hasPrintedChangeling(inst.card);
+  }
+
+  const comp = computedMap?.[inst.instanceId];
+
+  // Face-down battlefield permanents have NO printed subtypes or Changeling (CR 708.2)
+  if (inst.faceDown) {
+    if (comp?.subtypes.some((s) => s.toLowerCase() === target)) return true;
+    if (target === 'bear' && inst.notes?.includes('__added_subtype_bear:')) return true;
+    const granted = readInternalTag(inst.notes, 'granted_subtypes');
+    if (granted && granted.split(',').some((s) => s.trim().toLowerCase() === target)) return true;
+    const isCrea = comp ? comp.isCreature : true;
+    return isCrea && hasActiveMaskwood(inst.controllerId);
+  }
+
+  // Check Layer-4 subtype-overwriting effects
+  let layer4Overwritten = false;
+  let becameNonCreatureLand = false;
+  if (inst.notes?.includes(`__polymorphists_jest_turn:${state.turnNumber}`)) {
+    layer4Overwritten = true;
+    if (target === 'frog') return true;
+  } else {
+    const bf = state.zones.battlefield;
+    for (let i = 0; i < bf.length; i++) {
+      const auraId = bf[i];
+      const aura = state.cards[auraId];
+      if (!aura || aura.attachedTo !== inst.instanceId || isPhasedOut(aura) || aura.faceDown) continue;
+      if (computedMap?.[auraId]?.abilitiesRemoved) continue;
+      const aLow = getActiveFaceNameLower(aura);
+      if (aLow === 'song of the dryads' || aLow === 'imprisoned in the moon') {
+        layer4Overwritten = true;
+        becameNonCreatureLand = true;
+        break;
+      }
+      if (aLow === 'lignify' || aLow === "kenrith's transformation" || aLow === 'darksteel mutation') {
+        layer4Overwritten = true;
+        if (
+          (aLow === 'lignify' && target === 'treefolk') ||
+          (aLow === "kenrith's transformation" && target === 'elk') ||
+          (aLow === 'darksteel mutation' && target === 'insect')
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  if (becameNonCreatureLand) {
+    return false;
+  }
+
+  if (comp && comp.subtypes.some((s) => s.toLowerCase() === target)) {
+    return true;
+  }
+
+  if (!layer4Overwritten) {
+    if (!comp) {
+      // Check granted subtypes / active clone copy / active face typeLine when no precomputed layer map is passed
+      if (target === 'bear' && inst.notes?.includes('__added_subtype_bear:')) return true;
+      const granted = readInternalTag(inst.notes, 'granted_subtypes');
+      if (granted && granted.split(',').some((s) => s.trim().toLowerCase() === target)) return true;
+      const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if ((inst.counters?.['__sakashima_clone_active'] ?? 0) > 0) {
+        const copyType = readInternalTag(inst.notes, 'sakashima_copy_type') ?? '';
+        if (new RegExp(`\\b${escaped}\\b`, 'i').test(copyType)) return true;
+        const copyKws = (readInternalTag(inst.notes, 'sakashima_copy_kws') ?? '').toLowerCase();
+        if (copyKws.includes('changeling')) return true;
+      } else {
+        const tl = getActiveFaceTypeLine(inst).toLowerCase();
+        if (new RegExp(`\\b${escaped}\\b`, 'i').test(tl)) return true;
+      }
+    }
+    // CR 613.3: Changeling is Layer 4, so Layer-6-only ability removal (Humility / Dress Down) does NOT strip it!
+    if (hasPrintedChangeling(inst.card)) return true;
+    const kws = comp ? comp.keywords : inst.card.keywords ?? [];
+    if (hasKeyword(kws, 'changeling')) return true;
+  }
+
+  const isCrea = comp ? comp.isCreature : isActiveCreature(inst, state.turnNumber);
+  if (isCrea && hasActiveMaskwood(inst.controllerId)) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -529,11 +675,7 @@ function battlefieldHasAnyNamed(state: GameState, names: ReadonlySet<string>): b
   for (let i = 0; i < bf.length; i++) {
     const inst = cards[bf[i]];
     if (!inst || inst.faceDown || isPhasedOut(inst)) continue;
-    const activeName =
-      inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]?.name
-        ? inst.card.cardFaces[inst.activeFaceIndex].name
-        : inst.card.name;
-    if (names.has(activeName.trim().toLowerCase())) return true;
+    if (names.has(getActiveFaceNameLower(inst))) return true;
   }
   return false;
 }
@@ -578,10 +720,10 @@ function getRemainingTokenBudget(state: GameState, playerId: string): number {
 }
 
 function clampTokenMult(val: number): number {
-  if (!Number.isFinite(val) || val > MAX_BATTLEFIELD_TOKENS_PER_PLAYER + 1) {
-    return MAX_BATTLEFIELD_TOKENS_PER_PLAYER + 1;
+  if (!Number.isFinite(val) || Number.isNaN(val) || val <= 0) {
+    return 0;
   }
-  return Math.max(0, val);
+  return Math.min(val, MAX_BATTLEFIELD_TOKENS_PER_PLAYER + 1);
 }
 
 export function applyTokenReplacements(
@@ -590,7 +732,11 @@ export function applyTokenReplacements(
   baseCount: number,
   options?: { isCreatureToken?: boolean; tokenName?: string }
 ): TokenReplacementResult {
-  if (baseCount <= 0) {
+  if (!Number.isFinite(baseCount) || baseCount <= 0) {
+    return { finalCount: 0, appliedSources: [] };
+  }
+  const safeBaseCount = Math.floor(baseCount);
+  if (safeBaseCount <= 0) {
     return { finalCount: 0, appliedSources: [] };
   }
   const initialBudget = getRemainingTokenBudget(state, controllerId);
@@ -598,7 +744,7 @@ export function applyTokenReplacements(
     return { finalCount: 0, appliedSources: [] };
   }
   if (!battlefieldHasAnyNamed(state, TOKEN_REPLACEMENT_NAMES)) {
-    return { finalCount: Math.min(baseCount, initialBudget), appliedSources: [] };
+    return { finalCount: Math.min(safeBaseCount, initialBudget), appliedSources: [] };
   }
 
   let isCreatureToken = options?.isCreatureToken ?? true;
@@ -776,16 +922,15 @@ export function applyTokenReplacements(
   // Optimal CR 616.1: when Esix, Fractal Bloom replaces the event with creature copies (`replaceWithCopyOf`),
   // apply Academy Manufactor FIRST (1 Treasure -> 3^k tokens) then Esix turns ALL 3^k tokens into creature copies!
   const esixAbsorbsManufactor = Boolean(replaceWithCopyOf && manufactorCount > 0 && isManufactorKind);
+  const manufactorExp = Math.min(10, esixAbsorbsManufactor ? manufactorCount : manufactorCount - 1);
   const manufactorMult =
-    manufactorCount > 0 && isManufactorKind
-      ? clampTokenMult(esixAbsorbsManufactor ? Math.pow(3, manufactorCount) : Math.pow(3, manufactorCount - 1))
-      : 1;
+    manufactorCount > 0 && isManufactorKind ? clampTokenMult(Math.pow(3, manufactorExp)) : 1;
   const primaryMultiplier = clampTokenMult(
     isCreatureToken || replaceWithCopyOf
       ? allTokenMultiplier * creatureTokenMultiplier * manufactorMult
       : allTokenMultiplier * manufactorMult
   );
-  const rawFinalCount = clampTokenMult(baseCount * primaryMultiplier);
+  const rawFinalCount = clampTokenMult(safeBaseCount * primaryMultiplier);
   const finalCount = Math.min(initialBudget, Math.max(0, Math.floor(rawFinalCount)));
   const remainingByPlayer = new Map<string, number>([[controllerId, Math.max(0, initialBudget - finalCount)]]);
   const consumeExtraBudget = (pid: string, requested: number): number => {
@@ -804,7 +949,7 @@ export function applyTokenReplacements(
 
   // Academy Manufactor extra Clue/Food/Treasure tokens when primary is one of the trio (skipped if Esix absorbed all 3^k into primary!)
   if (manufactorCount > 0 && isManufactorKind && !esixAbsorbsManufactor) {
-    const eachCount = clampTokenMult(baseCount * manufactorMult * allTokenMultiplier);
+    const eachCount = clampTokenMult(safeBaseCount * manufactorMult * allTokenMultiplier);
     const trio: Array<{ key: string; name: string; typeLine: string }> = [
       { key: 'clue', name: 'Clue', typeLine: 'Token Artifact — Clue' },
       { key: 'food', name: 'Food', typeLine: 'Token Artifact — Food' },
@@ -831,7 +976,7 @@ export function applyTokenReplacements(
   if (peregrinCount > 0) {
     const foodBase = clampTokenMult(peregrinCount * allTokenMultiplier);
     if (manufactorCount > 0) {
-      const mFactor = clampTokenMult(Math.pow(3, manufactorCount - 1));
+      const mFactor = clampTokenMult(Math.pow(3, Math.min(10, manufactorCount - 1)));
       const cnt = clampTokenMult(foodBase * mFactor);
       for (const item of [
         { name: 'Food', typeLine: 'Token Artifact — Food' },
@@ -872,8 +1017,8 @@ export function applyTokenReplacements(
     // Under optimal CR 616.1 ordering, apply Chatterfang(s) first, then all-token multipliers,
     // then creature-token multipliers (Squirrels are always creature tokens!).
     const basePlusExtras = clampTokenMult(
-      baseCount * (manufactorCount > 0 && isManufactorKind ? clampTokenMult(Math.pow(3, manufactorCount)) : 1) +
-        (peregrinCount > 0 ? peregrinCount * (manufactorCount > 0 ? clampTokenMult(3 * Math.pow(3, manufactorCount - 1)) : 1) : 0)
+      safeBaseCount * (manufactorCount > 0 && isManufactorKind ? clampTokenMult(Math.pow(3, Math.min(10, manufactorCount))) : 1) +
+        (peregrinCount > 0 ? peregrinCount * (manufactorCount > 0 ? clampTokenMult(3 * Math.pow(3, Math.min(10, manufactorCount - 1))) : 1) : 0)
     );
     let squirrelBase = 0;
     for (let i = 0; i < chatterfangCount; i++) {
@@ -1242,8 +1387,9 @@ export function applyZoneChangeReplacements(
     };
   }
 
-  // CR 702.146 / Disturb back-face exile replacement (e.g. Ghastly Mimicry:
-  // "If Ghastly Mimicry would be put into a graveyard from anywhere, exile it instead.")
+  // CR 702.146 / Disturb back-face exile replacement (e.g. Ghastly Mimicry, Benevolent Geist:
+  // "If [card] would be put into a graveyard from anywhere, exile it instead.")
+  let isDisturbBackFaceExile = false;
   if (card.activeFaceIndex === 1 && !card.faceDown) {
     const backFaceOracle =
       card.card.cardFaces?.[1]?.oracleText ??
@@ -1252,14 +1398,16 @@ export function applyZoneChangeReplacements(
       backFaceOracle &&
       /if\s+.+?\s+would\s+be\s+put\s+into\s+a\s+graveyard\s+from\s+anywhere,\s*exile\s+it\s+instead/i.test(backFaceOracle)
     ) {
-      return {
-        finalZone: 'exile',
-        appliedSource: card.card.cardFaces?.[1]?.name ?? card.card.name,
-      };
+      isDisturbBackFaceExile = true;
     }
   }
 
-  if (!isSelfShuffler && !hasFinalityCounter && !battlefieldHasAnyNamed(state, ZONE_REPLACEMENT_BF_NAMES)) {
+  if (
+    !isSelfShuffler &&
+    !hasFinalityCounter &&
+    !isDisturbBackFaceExile &&
+    !battlefieldHasAnyNamed(state, ZONE_REPLACEMENT_BF_NAMES)
+  ) {
     return { finalZone: toZone };
   }
 
@@ -1274,10 +1422,17 @@ export function applyZoneChangeReplacements(
   const activePerms = getActiveBattlefieldPermanents(state, computed);
 
   // 1. True self-shuffle replacement cards (Blightsteel Colossus, Darksteel Colossus, Progenitus, etc.)
+  //    and Disturb back-face self-exile replacement effects (Ghastly Mimicry, Benevolent Geist).
   //    On battlefield, Humility/Dress Down removes this ability before the move (CR 614.10a).
-  //    From hand/library/stack, Humility does not apply so it ALWAYS replaces into library!
+  //    From hand/library/stack, Humility does not apply so it ALWAYS replaces!
   //    Under CR 616.1, if both Blightsteel and Rest in Peace / Finality counter apply, owner chooses Blightsteel -> library!
   const cardAbilitiesActive = !(fromZone === 'battlefield' && cardComp?.abilitiesRemoved);
+  if (cardAbilitiesActive && isDisturbBackFaceExile) {
+    return {
+      finalZone: 'exile',
+      appliedSource: card.card.cardFaces?.[1]?.name ?? card.card.name,
+    };
+  }
   if (cardAbilitiesActive && isTrueSelfShuffler) {
     return {
       finalZone: 'library',
@@ -1644,12 +1799,7 @@ export function applyDamageReplacements(
         srcInstPrev &&
         srcPrevIsCrea
       ) {
-        const srcSubs = srcCompPrev ? srcCompPrev.subtypes : parseCardTypeLine(srcInstPrev.card).subtypes;
-        const srcKws = srcCompPrev ? srcCompPrev.keywords : srcInstPrev.card.keywords ?? [];
-        const isElf =
-          srcSubs.some((s) => s.toLowerCase() === 'elf') ||
-          srcKws.some((k) => k.toLowerCase() === 'changeling') ||
-          hasPrintedChangeling(srcInstPrev.card);
+        const isElf = hasBattlefieldCreatureSubtype(state, srcInstPrev, 'elf', computed);
         if (!isElf) {
           return { finalAmount: 0, prevented: true, appliedSources: ['Galadhrim Ambush'] };
         }

@@ -15,7 +15,6 @@ import {
   getSelectedModeClauses,
   hasActiveLayerEffects,
   hasKeyword,
-  hasPrintedChangeling,
   isActiveCreature,
   isActivePlaneswalker,
   isArtifact,
@@ -37,6 +36,7 @@ import {
   applyLifeChangeReplacements,
   applyPlayerCounterReplacements,
   applyTokenReplacements,
+  hasBattlefieldCreatureSubtype,
   isPhasedOut,
 } from './replacements';
 import { shuffleArray } from './rng';
@@ -3999,13 +3999,15 @@ export function executeExtendedScriptedHandler(
       spawnTokens(state, controllerId, { count: dmg, name: 'Elf Warrior', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Elf Warrior' }, events, cb);
     } else if (slug === 'lathril_drain_10') {
       // Must tap TEN OTHER untapped Elves you control (in addition to {T} on Lathril)!
+      const lathrilLayerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
       const untappedElves = state.zones.battlefield
         .map((id) => state.cards[id])
         .filter((c): c is CardInstance => {
           if (!c || isPhasedOut(c) || c.controllerId !== controllerId || c.tapped) return false;
           if (c.instanceId === stackItem.sourceInstanceId) return false;
-          const tl = c.card.typeLine.toLowerCase();
-          return /\belf\b/i.test(tl) || hasPrintedChangeling(c.card);
+          return hasBattlefieldCreatureSubtype(state, c, 'elf', lathrilLayerMap);
         });
       if (untappedElves.length < 10) {
         events.push(`Lathril, Blade of the Elves requires 10 other untapped Elves (only ${untappedElves.length} available).`);
@@ -4132,10 +4134,13 @@ export function executeExtendedScriptedHandler(
       }
     } else if (slug === 'ur_dragon_attack') {
       // Count attacking Dragons you control (min 1 if invoked directly outside combat)
+      const urLayerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
       const attackingDragons = state.combat.attackers.filter((atk) => {
         const c = state.cards[atk.attackerId];
         if (!c || c.controllerId !== controllerId) return false;
-        return /\bdragon\b/i.test(c.card.typeLine) || hasPrintedChangeling(c.card);
+        return hasBattlefieldCreatureSubtype(state, c, 'dragon', urLayerMap);
       }).length;
       const drawCount = attackingDragons > 0 ? attackingDragons : 1;
       cb.drawCards(state, controllerId, drawCount, events);

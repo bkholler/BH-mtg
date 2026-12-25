@@ -67,6 +67,7 @@ import {
   getLegalTargetsForCardSpell,
   getLegalTargetsForKind,
   getOverloadCostString,
+  playerHasShroud,
 } from './reducer';
 import { applyLifeChangeReplacements, getActiveCombatFogSource, isPhasedOut } from './replacements';
 import { canTargetPermanent, getInternalTagValue, hasInternalTag } from './sba';
@@ -1287,7 +1288,11 @@ function chooseTargetForBotSpell(
       if (opponents.length >= 2 && canPayOverload()) {
         return [];
       }
-      const bestOpp = [...opponents].sort(
+      const targetableOpps = opponents.filter((p) => !playerHasShroud(state, p.id, boardLayerMap));
+      if (targetableOpps.length === 0) {
+        return canPayOverload() ? [] : null;
+      }
+      const bestOpp = [...targetableOpps].sort(
         (a, b) => (state.zones.hands[b.id]?.length ?? 0) - (state.zones.hands[a.id]?.length ?? 0)
       )[0];
       return bestOpp ? [{ type: 'player', playerId: bestOpp.id }] : null;
@@ -2627,30 +2632,80 @@ function computeBotAttackers(
     return true;
   };
 
-  // Step 1 (ALL tiers): Satisfy mandatory Goad & CR 508.1d attacks_each_combat constraints FIRST so legality is 100% invariant
+  // Step 1 (ALL tiers): Satisfy mandatory Goad & CR 508.1d attacks_each_combat constraints FIRST so legality is 100% invariant.
+  // Split into Pass 1a (mandatory TAX-FREE attacks) before Pass 1b (optional TAXED attacks) so an optional taxed
+  // attack never commits mana / taps a mana dork needed for, or starves, mandatory tax-free attackers!
+  const goadByAttacker = new Map<string, ReturnType<typeof getGoadConstraints>>();
   for (const atkId of eligible) {
-    const goad = getGoadConstraints(state, atkId);
+    goadByAttacker.set(atkId, getGoadConstraints(state, atkId));
+  }
+  const mustAttackEachCombatIds = getMustAttackEachCombatIds(state, bot.id, boardLayerMap);
+
+  // Pass 1a: Mandatory tax-free Goad attacks + mandatory tax-free mustAttackEachCombat attacks
+  for (const atkId of eligible) {
+    const goad = goadByAttacker.get(atkId)!;
     if (goad.mustAttack && goad.requiredDefendingPlayerIds.length > 0) {
-      const legalTarget =
+      const taxFreeTarget =
+        rankedOpponents.find(
+          (o) =>
+            goad.requiredDefendingPlayerIds.includes(o.id) &&
+            !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) &&
+            canAddAttackerAt(o.id, atkId)
+        ) ??
+        opponents.find(
+          (o) =>
+            goad.requiredDefendingPlayerIds.includes(o.id) &&
+            !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) &&
+            canAddAttackerAt(o.id, atkId)
+        );
+      if (taxFreeTarget) {
+        pushAttackDecl(atkId, taxFreeTarget.id);
+      }
+    }
+  }
+  for (const mustId of mustAttackEachCombatIds) {
+    if (committedAttackers.has(mustId)) continue;
+    const goad = goadByAttacker.get(mustId) ?? getGoadConstraints(state, mustId);
+    const isGoadLegalOpp = (oppId: string): boolean =>
+      !goad.isGoaded || goad.requiredDefendingPlayerIds.length === 0 || goad.requiredDefendingPlayerIds.includes(oppId);
+    const taxFreeTarget =
+      rankedOpponents.find(
+        (o) => isGoadLegalOpp(o.id) && !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) && canAddAttackerAt(o.id, mustId)
+      ) ??
+      opponents.find(
+        (o) => isGoadLegalOpp(o.id) && !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) && canAddAttackerAt(o.id, mustId)
+      );
+    if (taxFreeTarget) {
+      pushAttackDecl(mustId, taxFreeTarget.id);
+    }
+  }
+
+  // Pass 1b: Optional taxed Goad attacks + optional taxed mustAttackEachCombat attacks
+  for (const atkId of eligible) {
+    if (committedAttackers.has(atkId)) continue;
+    const goad = goadByAttacker.get(atkId)!;
+    if (goad.mustAttack && goad.requiredDefendingPlayerIds.length > 0) {
+      const taxedTarget =
         rankedOpponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id) && canAddAttackerAt(o.id, atkId)) ??
         opponents.find((o) => goad.requiredDefendingPlayerIds.includes(o.id) && canAddAttackerAt(o.id, atkId));
-      if (legalTarget) {
-        pushAttackDecl(atkId, legalTarget.id);
+      if (taxedTarget) {
+        pushAttackDecl(atkId, taxedTarget.id);
       } else {
         // All non-goader targets are blocked by tax/cap; never let later heuristics attack a forbidden goader
         committedAttackers.add(atkId);
       }
     }
   }
-  const mustAttackEachCombatIds = getMustAttackEachCombatIds(state, bot.id, boardLayerMap);
   for (const mustId of mustAttackEachCombatIds) {
     if (committedAttackers.has(mustId)) continue;
-    const legalTarget =
-      rankedOpponents.find((o) => !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) && canAddAttackerAt(o.id, mustId)) ??
-      opponents.find((o) => !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) && canAddAttackerAt(o.id, mustId)) ??
-      rankedOpponents.find((o) => canAddAttackerAt(o.id, mustId));
-    if (legalTarget) {
-      pushAttackDecl(mustId, legalTarget.id);
+    const goad = goadByAttacker.get(mustId) ?? getGoadConstraints(state, mustId);
+    const isGoadLegalOpp = (oppId: string): boolean =>
+      !goad.isGoaded || goad.requiredDefendingPlayerIds.length === 0 || goad.requiredDefendingPlayerIds.includes(oppId);
+    const taxedTarget =
+      rankedOpponents.find((o) => isGoadLegalOpp(o.id) && canAddAttackerAt(o.id, mustId)) ??
+      opponents.find((o) => isGoadLegalOpp(o.id) && canAddAttackerAt(o.id, mustId));
+    if (taxedTarget) {
+      pushAttackDecl(mustId, taxedTarget.id);
     }
   }
 

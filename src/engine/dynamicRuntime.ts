@@ -1407,6 +1407,12 @@ export function hasInstanceSubtype(
     }
   }
 
+  if (inst.notes?.includes(`__polymorphists_jest_turn:${state.turnNumber}`)) {
+    if (target === 'frog') return true;
+    if (NON_CREATURE_SUBTYPES_DYN.has(target)) return false;
+    return hasActiveMaskwoodNexus(state, inst.controllerId, precomputedBfIndex);
+  }
+
   if (latestOverrideKind === 'song') {
     return target === 'forest';
   }
@@ -16160,7 +16166,11 @@ function executeDynamicInternal(
             const ap = getEffectivePowerToughness(state, a.instanceId, wickLayerMap)?.power ?? getFastInstancePower(a);
             const bp = getEffectivePowerToughness(state, b.instanceId, wickLayerMap)?.power ?? getFastInstancePower(b);
             if (bp !== ap) return bp - ap;
-            return (b.isToken ? 1 : 0) - (a.isToken ? 1 : 0);
+            const tokDiff = (b.isToken ? 1 : 0) - (a.isToken ? 1 : 0);
+            if (tokDiff !== 0) return tokDiff;
+            const selfCmdRank = (x: CardInstance) =>
+              x.instanceId === stackItem.sourceInstanceId ? 2 : x.isCommander ? 1 : 0;
+            return selfCmdRank(a) - selfCmdRank(b);
           })[0];
           sacPower = Math.max(
             0,
