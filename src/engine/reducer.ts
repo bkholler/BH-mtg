@@ -159,6 +159,7 @@ import {
   appendLog,
   canTargetPermanent,
   checkWinCondition,
+  clearCreatureDamagedByTags,
   createEmptyTurnStats,
   eliminatePlayer,
   flushTriggerQueueAPNAP,
@@ -2513,14 +2514,27 @@ function deepCloneState(state: GameState): GameState {
         }
       : undefined,
     turnStats: state.turnStats
-      ? {
-          spellsCastThisTurn: state.turnStats.spellsCastThisTurn,
-          creaturesDiedThisTurn: state.turnStats.creaturesDiedThisTurn,
-          creaturesDiedByPlayer: cloneFlatRecord(state.turnStats.creaturesDiedByPlayer),
-          lifeGainedByPlayer: cloneFlatRecord(state.turnStats.lifeGainedByPlayer),
-          lifeLostByPlayer: cloneFlatRecord(state.turnStats.lifeLostByPlayer),
-          landsPlayedByPlayer: cloneFlatRecord(state.turnStats.landsPlayedByPlayer),
-        }
+      ? (() => {
+          const ts = state.turnStats as typeof state.turnStats & {
+            speedIncrementedByPlayer?: Record<string, boolean>;
+            countersPutTriggersByPerm?: Record<string, number>;
+          };
+          const cloned: typeof ts = {
+            spellsCastThisTurn: ts.spellsCastThisTurn,
+            creaturesDiedThisTurn: ts.creaturesDiedThisTurn,
+            creaturesDiedByPlayer: cloneFlatRecord(ts.creaturesDiedByPlayer),
+            lifeGainedByPlayer: cloneFlatRecord(ts.lifeGainedByPlayer),
+            lifeLostByPlayer: cloneFlatRecord(ts.lifeLostByPlayer),
+            landsPlayedByPlayer: cloneFlatRecord(ts.landsPlayedByPlayer),
+          };
+          if (ts.speedIncrementedByPlayer) {
+            cloned.speedIncrementedByPlayer = { ...ts.speedIncrementedByPlayer };
+          }
+          if (ts.countersPutTriggersByPerm) {
+            cloned.countersPutTriggersByPerm = cloneFlatRecord(ts.countersPutTriggersByPerm);
+          }
+          return cloned;
+        })()
       : undefined,
     log: state.log.slice(),
     winnerIds: state.winnerIds ? state.winnerIds.slice() : undefined,
@@ -3600,13 +3614,15 @@ export function getLegalModalModeIndices(
   playerId: string,
   card: CardData,
   modalSpec: NonNullable<ReturnType<typeof parseModalChoices>>,
-  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
+  batchCacheKey?: object | null
 ): number[] {
+  const activeBatchKey = batchCacheKey ?? {};
   const legalIndices: number[] = [];
   for (const mode of modalSpec.modes) {
     const modeEffects = compileModalModeClauses(card, [mode.text]);
     const reqKind = getRequiredTargetKind(modeEffects);
-    if (!reqKind || getLegalTargetsForKind(state, playerId, reqKind, precomputedLayerMap).length > 0) {
+    if (!reqKind || getLegalTargetsForKind(state, playerId, reqKind, precomputedLayerMap, undefined, activeBatchKey).length > 0) {
       legalIndices.push(mode.index);
     }
   }
@@ -3656,7 +3672,8 @@ export function getLegalTargetsForKind(
   controllerId: string,
   kind: RequiredTargetKind,
   precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
-  excludeStackItemId?: string
+  excludeStackItemId?: string,
+  batchCacheKey?: object | null
 ): TargetRef[] {
   const refs: TargetRef[] = [];
   if (kind === 'player') {
@@ -3716,6 +3733,7 @@ export function getLegalTargetsForKind(
       : hasActiveLayerEffects(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
+  const activeBatchKey = batchCacheKey ?? {};
 
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
@@ -3746,7 +3764,7 @@ export function getLegalTargetsForKind(
     if (kind === 'creature_or_planeswalker' && !isCrea && !isPw) continue;
     if (kind === 'creature_land_or_planeswalker' && !isCrea && !isLnd && !isPw) continue;
     if (kind === 'any' && !isCrea && !isPw) continue;
-    if (!canTargetPermanent(state, id, controllerId, precomputedLayerMap)) continue;
+    if (!canTargetPermanent(state, id, controllerId, resolvedLayerMap, activeBatchKey)) continue;
     refs.push({ type: 'card', instanceId: id });
   }
 
@@ -3771,9 +3789,11 @@ export function getLegalTargetsForCardSpell(
   controllerId: string,
   cardInst: CardInstance,
   kind: RequiredTargetKind,
-  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
+  batchCacheKey?: object | null
 ): TargetRef[] {
-  const baseTargets = getLegalTargetsForKind(state, controllerId, kind, precomputedLayerMap);
+  const activeBatchKey = batchCacheKey ?? {};
+  const baseTargets = getLegalTargetsForKind(state, controllerId, kind, precomputedLayerMap, undefined, activeBatchKey);
   if (
     !isAura(cardInst.card) ||
     kind === 'player' ||
@@ -3801,7 +3821,7 @@ export function getLegalTargetsForCardSpell(
           host,
           layerMap,
           state.turnNumber,
-          getEffectiveKeywords(state, host.instanceId, layerMap),
+          getEffectiveKeywords(state, host.instanceId, layerMap, activeBatchKey),
           state
         )
     );
@@ -4324,25 +4344,73 @@ export function getLegalActions(
       }
     }
 
-    // Hoist global flash grantor scan ONCE outside the candidate loop (only needed when !sorceryTiming!)
+    // Hoist global flash grantor scan, cast-restriction flags, and per-kind target cache ONCE outside candidate loop!
+    const legalBatchKey = {};
     const flashGrantors = sorceryTiming
       ? []
       : collectGlobalFlashGrantors(state, playerId, boardLayerMap);
+    const kindHasLegalTargetCache = new Map<RequiredTargetKind, boolean>();
+    const hasLegalTargetForKindCached = (kind: RequiredTargetKind): boolean => {
+      const hit = kindHasLegalTargetCache.get(kind);
+      if (hit !== undefined) return hit;
+      const ok = getLegalTargetsForKind(state, playerId, kind, boardLayerMap, undefined, legalBatchKey).length > 0;
+      kindHasLegalTargetCache.set(kind, ok);
+      return ok;
+    };
+
+    // Hoist battlefield & note-tag cast restrictions ONCE instead of O(|cards| * |hand|) per candidate!
+    let allCastsBlocked = false;
+    let creaturePwCastsBlocked = false;
+    for (let bi = 0; bi < state.zones.battlefield.length; bi++) {
+      const bid = state.zones.battlefield[bi];
+      const bp = state.cards[bid];
+      if (!bp || isPhasedOut(bp) || bp.faceDown || bp.controllerId === playerId) continue;
+      if (boardLayerMap?.[bid]?.abilitiesRemoved) continue;
+      const bn = bp.card.name.trim().toLowerCase();
+      if (
+        (bn === 'grand abolisher' || bn === 'kutzil, malamet exemplar' || bn === 'voice of victory') &&
+        activePlayer?.id === bp.controllerId
+      ) {
+        allCastsBlocked = true;
+        break;
+      }
+    }
+    if (!allCastsBlocked) {
+      for (const cid in state.cards) {
+        const sc = state.cards[cid];
+        const notes = sc.notes;
+        if (!notes) continue;
+        if (!creaturePwCastsBlocked && notes.includes('__cant_cast_creature_pw_until:')) {
+          creaturePwCastsBlocked = true;
+        }
+        if (notes.includes('__opps_cant_cast_turn:')) {
+          const rawVal = getInternalTagValue(sc, 'opps_cant_cast_turn');
+          if (rawVal) {
+            const [casterId, turnTag] = rawVal.includes('@') ? rawVal.split('@') : [rawVal, undefined];
+            if ((!turnTag || turnTag === String(state.turnNumber)) && casterId && casterId !== playerId) {
+              allCastsBlocked = true;
+              break;
+            }
+          }
+        }
+      }
+    }
 
     for (const id of candidateIds) {
+      if (allCastsBlocked) break;
       const c = state.cards[id];
       if (!c || isLand(c.card)) continue;
-      if (getPlayerCastOrActivateRestriction(state, playerId, 'cast', c, boardLayerMap) !== null) continue;
+      if (creaturePwCastsBlocked && (isCreature(c.card) || isPlaneswalker(c.card))) continue;
       if (!sorceryTiming) {
         const isTimelyWardWithCmd =
           c.card.name.trim().toLowerCase() === 'timely ward' &&
           state.zones.battlefield.some((bid) => {
             const b = state.cards[bid];
-            return Boolean(b && !isPhasedOut(b) && b.isCommander && isCreature(b.card) && canTargetPermanent(state, bid, playerId, boardLayerMap));
+            return Boolean(b && !isPhasedOut(b) && b.isCommander && isCreature(b.card) && canTargetPermanent(state, bid, playerId, boardLayerMap, legalBatchKey));
           });
         const instantSpeed =
           isInstant(c.card) ||
-          hasFlash(c.card, getEffectiveKeywords(state, id, boardLayerMap)) ||
+          hasFlash(c.card, getEffectiveKeywords(state, id, boardLayerMap, legalBatchKey)) ||
           matchesGlobalFlashGrantors(state, playerId, c, flashGrantors) ||
           isTimelyWardWithCmd;
         if (!instantSpeed) continue;
@@ -4361,7 +4429,7 @@ export function getLegalActions(
       const modalSpec = parseModalChoices(c.card.oracleText ?? '', c.card.typeLine);
       let reqTargetForOverload: ReturnType<typeof getRequiredTargetKindForCard> = null;
       if (modalSpec) {
-        const legalModes = getLegalModalModeIndices(state, playerId, c.card, modalSpec, boardLayerMap);
+        const legalModes = getLegalModalModeIndices(state, playerId, c.card, modalSpec, boardLayerMap, legalBatchKey);
         const minUnique = modalSpec.allowDuplicates
           ? modalSpec.minSelections > 0
             ? 1
@@ -4372,11 +4440,13 @@ export function getLegalActions(
         }
       } else {
         reqTargetForOverload = getRequiredTargetKindForCard(c.card, compiled.effects);
-        if (
-          reqTargetForOverload &&
-          getLegalTargetsForCardSpell(state, playerId, c, reqTargetForOverload, boardLayerMap).length === 0
-        ) {
-          continue;
+        if (reqTargetForOverload) {
+          const hasLegalTgt = isAura(c.card)
+            ? getLegalTargetsForCardSpell(state, playerId, c, reqTargetForOverload, boardLayerMap, legalBatchKey).length > 0
+            : hasLegalTargetForKindCached(reqTargetForOverload);
+          if (!hasLegalTgt) {
+            continue;
+          }
         }
       }
 
@@ -4470,6 +4540,16 @@ export function getLegalActions(
           computeAutoTapPlan(state, playerId, parseManaCost('{2}'), 0, 0, boardLayerMap, highTideCount, sortedManaSources) !== null;
       }
       return canPayTwoGenericCached;
+    };
+
+    const actBatchKey = {};
+    const actKindTargetCache = new Map<RequiredTargetKind, boolean>();
+    const hasLegalActTargetCached = (kind: RequiredTargetKind): boolean => {
+      const hit = actKindTargetCache.get(kind);
+      if (hit !== undefined) return hit;
+      const ok = getLegalTargetsForKind(state, playerId, kind, boardLayerMap, undefined, actBatchKey).length > 0;
+      actKindTargetCache.set(kind, ok);
+      return ok;
     };
 
     for (const id of state.zones.battlefield) {
@@ -4673,7 +4753,7 @@ export function getLegalActions(
           if (!hasUntappedSq) return false;
         }
         const reqActTarget = isEquip ? 'own_creature' : getRequiredTargetKind([eff], false, true);
-        if (reqActTarget && getLegalTargetsForKind(state, playerId, reqActTarget, boardLayerMap).length === 0) {
+        if (reqActTarget && !hasLegalActTargetCached(reqActTarget)) {
           return false;
         }
         if (eff.activationCost?.tap) {
@@ -4681,7 +4761,7 @@ export function getLegalActions(
           if (
             (boardLayerMap?.[id]?.isCreature ?? isActiveCreature(c, state.turnNumber)) &&
             c.summoningSick &&
-            !hasKeyword(getEffectiveKeywords(state, id, boardLayerMap), 'haste')
+            !hasKeyword(getEffectiveKeywords(state, id, boardLayerMap, actBatchKey), 'haste')
           ) {
             return false;
           }
@@ -5117,6 +5197,21 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     inst.tempToughnessMod = 0;
     inst.tempGrantedKeywords = [];
     removeInternalTag(inst, 'deathtouch_damaged');
+    clearCreatureDamagedByTags(inst);
+    const clearSubEot = getInternalTagValue(inst, 'clear_granted_subtypes_eot');
+    if (clearSubEot !== null) {
+      const existingSubs = getInternalTagValue(inst, 'granted_subtypes');
+      if (existingSubs) {
+        const toRemove = new Set(clearSubEot.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean));
+        const kept = existingSubs
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => s && !toRemove.has(s.toLowerCase()));
+        if (kept.length > 0) setInternalTag(inst, 'granted_subtypes', kept.join(','));
+        else removeInternalTag(inst, 'granted_subtypes');
+      }
+      removeInternalTag(inst, 'clear_granted_subtypes_eot');
+    }
     removeInternalTag(inst, 'unblockable_eot');
     removeInternalTag(inst, 'dealt_first_strike_damage');
     removeInternalTag(inst, 'liquimetal_artifact_turn');
@@ -7100,7 +7195,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           const rem = payManaCost(pHylda.manaPool, oneMana, 0, 0);
           if (rem) pHylda.manaPool = rem;
           if (pickedMode === 'mode_0') {
-            const tokId = `tok_hylda_${next.actionSequence}_${Object.keys(next.cards).length}`;
+            let hyldaSalt = 0;
+            let tokId = `tok_hylda_${next.actionSequence}_${Object.keys(next.cards).length}`;
+            while (next.cards[tokId]) {
+              hyldaSalt += 1;
+              tokId = `tok_hylda_${next.actionSequence}_${Object.keys(next.cards).length}_${hyldaSalt}`;
+            }
             next.cards[tokId] = createTokenCardInstance({
               instanceId: tokId,
               controllerId: pHylda.id,
@@ -7229,6 +7329,19 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           stackItem.chosenModes = chosenIndices;
           if (nextCompiledEffects) {
             stackItem.compiledEffects = nextCompiledEffects;
+          }
+          // Propagate chosen modes & compiled effects to any Unbound Flourishing copies pushed alongside this spell!
+          const copyPrefix = `${stackItem.id}_unbound_copy_`;
+          const copyResEffects = nextCompiledEffects
+            ? nextCompiledEffects.filter((e) => e.timing === 'spell_resolution')
+            : undefined;
+          for (const s of next.stack) {
+            if (s.id.startsWith(copyPrefix)) {
+              s.chosenModes = [...chosenIndices];
+              if (copyResEffects && copyResEffects.length > 0) {
+                s.compiledEffects = copyResEffects;
+              }
+            }
           }
         }
         next.pendingChoice = null;
@@ -8621,37 +8734,44 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         events.push(`${player.name} blights ${castBlightX} on ${castBlightCreature.card.name} to cast ${cardInst.card.name}.`);
       }
 
-      // Unbound Flourishing: Double X on permanent X spells; copy instant/sorcery X spells
-      if (rawCost.xCount > 0 && xValue > 0) {
-        const castLayerMap = hasActiveLayerEffects(next)
-          ? evaluateContinuousEffects(next, { battlefieldOnly: true })
-          : null;
-        const unboundCount = next.zones.battlefield.filter((bid) => {
-          const bp = next.cards[bid];
-          return Boolean(
-            bp &&
-              !isPhasedOut(bp) &&
-              !bp.faceDown &&
-              !castLayerMap?.[bid]?.abilitiesRemoved &&
-              bp.controllerId === player.id &&
-              bp.card.name.trim().toLowerCase() === 'unbound flourishing'
-          );
-        }).length;
-        if (unboundCount > 0) {
-          if (isInstant(cardInst.card) || isSorcery(cardInst.card)) {
-            for (let ui = 0; ui < unboundCount; ui++) {
-              next.stack.push({
-                ...stackItem,
-                id: `${stackItem.id}_unbound_copy_${ui + 1}`,
-                isCopy: true,
-                targets: targets.map((t) => ({ ...t })),
-              });
+      // Unbound Flourishing: Double X on permanent X spells (when X > 0); copy instant/sorcery X spells even when X = 0!
+      if (rawCost.xCount > 0) {
+        const isInstOrSorc = isInstant(cardInst.card) || isSorcery(cardInst.card);
+        if (isInstOrSorc || xValue > 0) {
+          const castLayerMap = hasActiveLayerEffects(next)
+            ? evaluateContinuousEffects(next, { battlefieldOnly: true })
+            : null;
+          const unboundCount = next.zones.battlefield.filter((bid) => {
+            const bp = next.cards[bid];
+            return Boolean(
+              bp &&
+                !isPhasedOut(bp) &&
+                !bp.faceDown &&
+                !castLayerMap?.[bid]?.abilitiesRemoved &&
+                bp.controllerId === player.id &&
+                bp.card.name.trim().toLowerCase() === 'unbound flourishing'
+            );
+          }).length;
+          if (unboundCount > 0) {
+            if (isInstOrSorc) {
+              const copyResolutionEffects = effectiveEffects.filter((e) => e.timing === 'spell_resolution');
+              for (let ui = 0; ui < unboundCount; ui++) {
+                next.stack.push({
+                  ...stackItem,
+                  id: `${stackItem.id}_unbound_copy_${ui + 1}`,
+                  sourceInstanceId: '',
+                  isCopy: true,
+                  abilityText: `Unbound Flourishing copy of ${cardInst.card.name}`,
+                  targets: targets.map((t) => ({ ...t })),
+                  compiledEffects: copyResolutionEffects.length > 0 ? copyResolutionEffects : undefined,
+                });
+              }
+              events.push(`Unbound Flourishing copies ${cardInst.card.name} ${unboundCount} time(s).`);
+            } else {
+              const doubledX = xValue * Math.pow(2, unboundCount);
+              stackItem.xValue = doubledX;
+              events.push(`Unbound Flourishing doubles X for ${cardInst.card.name} (${xValue} -> ${doubledX}).`);
             }
-            events.push(`Unbound Flourishing copies ${cardInst.card.name} ${unboundCount} time(s).`);
-          } else {
-            const doubledX = xValue * Math.pow(2, unboundCount);
-            stackItem.xValue = doubledX;
-            events.push(`Unbound Flourishing doubles X for ${cardInst.card.name} (${xValue} -> ${doubledX}).`);
           }
         }
       }
@@ -8808,7 +8928,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         });
       }
 
-      // Fire `cast_spell` triggers (e.g. Rhystic Study, Niv-Mizzet, Parun, Prosper, Ivy, Thousand-Year Storm)
+      // Fire `cast_spell` triggers (e.g. Rhystic Study, Niv-Mizzet, Parun, Prosper, Ivy, Thousand-Year Storm, Vexing Bauble)
       fireTriggers(
         next,
         'cast_spell',
@@ -8819,6 +8939,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           spellTargets: targets,
           castFromZone: originalZone,
           xValue: stackItem.xValue,
+          manaSpent: totalManaSpent,
         },
         events
       );

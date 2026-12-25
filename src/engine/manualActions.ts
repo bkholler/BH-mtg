@@ -938,6 +938,8 @@ export function resolveFullManualStackItem(
         });
         break;
     }
+  } else if (item.kind === 'spell' && item.isCopy && next.cards[item.sourceInstanceId]?.isToken) {
+    delete next.cards[item.sourceInstanceId];
   }
 
   const modeVerb: Record<Exclude<typeof options.mode, 'resolve'>, string> = {

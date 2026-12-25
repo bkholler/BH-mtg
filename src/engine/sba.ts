@@ -1224,6 +1224,93 @@ function isTokenReferencedOnStackOrChoice(state: GameState, instanceId: string):
   return false;
 }
 
+/** CR 702.179: Read a player's current Speed (0 if no speed yet, else 1..4). */
+export function getPlayerSpeed(state: GameState, playerId: string): number {
+  const player = state.players.find((p) => p.id === playerId);
+  const raw = player?.playerCounters?.['speed'] ?? 0;
+  return Math.max(0, Math.min(4, raw));
+}
+
+/** Check if a battlefield permanent currently has "Start your engines!" (CR 702.179 / 704.5z), respecting face-down, phased-out, Layer 6, active face & clones. */
+function permanentHasStartYourEngines(
+  card: CardInstance,
+  layerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  if (card.zone !== 'battlefield' || card.faceDown || isPhasedOut(card)) return false;
+  if (layerMap?.[card.instanceId]?.abilitiesRemoved) return false;
+  const activeFace =
+    card.card.cardFaces && card.card.cardFaces.length > 0
+      ? card.card.cardFaces[card.activeFaceIndex ?? 0] ?? card.card.cardFaces[0]
+      : null;
+  const oracle = activeFace?.oracleText ?? card.card.oracleText ?? '';
+  if (/\bstart\s+your\s+engines!/i.test(oracle)) return true;
+  if (!activeFace && card.card.keywords.some((k) => k.toLowerCase().includes('start your engines'))) {
+    return true;
+  }
+  const cloneKws = getInternalTagValue(card, 'sakashima_copy_kws');
+  if (cloneKws && cloneKws.toLowerCase().includes('start your engines')) return true;
+  return false;
+}
+
+/** CR 702.179a: "Start your engines!" initializes a player's speed from 0 to 1. */
+export function ensureStartYourEnginesSpeed(state: GameState, playerId: string): number {
+  const player = state.players.find((p) => p.id === playerId && !p.eliminated);
+  if (!player) return 0;
+  const cur = player.playerCounters?.['speed'] ?? 0;
+  if (cur >= 1) return Math.min(4, cur);
+  if (!player.playerCounters) player.playerCounters = {};
+  player.playerCounters['speed'] = 1;
+  return 1;
+}
+
+/** Build CR 400.7 object-identity token for a damage source (includes its current `etb_seq` so blinking breaks the link). */
+function getDamageSourceObjectKey(state: GameState, sourceInstanceId: string): string {
+  const src = state.cards[sourceInstanceId];
+  const etbSeq = src ? (getInternalTagValue(src, 'etb_seq') ?? '0') : '0';
+  return `${sourceInstanceId}@${etbSeq}`;
+}
+
+/** Record that `sourceInstanceId` dealt damage to `target` creature during the current turn (for Zurgo Helmsmasher / Sengir triggers). */
+export function recordCreatureDamagedBySource(
+  state: GameState,
+  target: CardInstance | undefined,
+  sourceInstanceId: string | undefined
+): void {
+  if (!target || !sourceInstanceId || target.zone !== 'battlefield') return;
+  const key = `damaged_by_t${state.turnNumber}`;
+  const token = getDamageSourceObjectKey(state, sourceInstanceId);
+  const prev = getInternalTagValue(target, key);
+  if (prev) {
+    const parts = prev.split(',');
+    if (parts.includes(token)) return;
+    setInternalTag(target, key, `${prev},${token}`);
+  } else {
+    setInternalTag(target, key, token);
+  }
+}
+
+/** Returns true if `card` was dealt damage by the CURRENT battlefield object `sourceInstanceId` during `state.turnNumber` (CR 400.7 blink-safe). */
+export function wasCreatureDamagedBySourceThisTurn(
+  state: GameState,
+  card: CardInstance | undefined,
+  sourceInstanceId: string | undefined
+): boolean {
+  if (!card || !sourceInstanceId) return false;
+  const raw = getInternalTagValue(card, `damaged_by_t${state.turnNumber}`);
+  if (!raw) return false;
+  const token = getDamageSourceObjectKey(state, sourceInstanceId);
+  return raw.split(',').includes(token);
+}
+
+/** Clear all turn-scoped `damaged_by_t*` tags from a card instance (called on ETB / cleanup). */
+export function clearCreatureDamagedByTags(card: CardInstance | undefined): void {
+  if (!card?.notes || !card.notes.includes('__damaged_by_t')) return;
+  const kept = card.notes
+    .split(' | ')
+    .filter((part) => !part.trim().startsWith('__damaged_by_t'));
+  card.notes = kept.length > 0 ? kept.join(' | ') : undefined;
+}
+
 /** Track positive life gain and negative life loss (damage, drain, life payments) separately for the current turn. */
 export function recordTurnLifeChange(state: GameState, playerId: string, delta: number): void {
   if (state.status !== 'playing' || !Number.isFinite(delta) || delta === 0) return;
@@ -1243,6 +1330,22 @@ export function recordTurnLifeChange(state: GameState, playerId: string, delta: 
     stats.lifeLostByPlayer[playerId] = (stats.lifeLostByPlayer[playerId] ?? 0) + lost;
     if (player) {
       player.lifeLostThisTurn = (player.lifeLostThisTurn ?? 0) + lost;
+    }
+    // CR 702.179b: Once on each of your turns when an opponent loses life, increase your speed by 1 (up to 4).
+    const activePlayer = state.players[state.activePlayerIndex];
+    if (activePlayer && !activePlayer.eliminated && activePlayer.id !== playerId) {
+      const curSpeed = activePlayer.playerCounters?.['speed'] ?? 0;
+      if (curSpeed >= 1 && curSpeed < 4) {
+        const statsWithSpeed = stats as typeof stats & { speedIncrementedByPlayer?: Record<string, boolean> };
+        if (!statsWithSpeed.speedIncrementedByPlayer) {
+          statsWithSpeed.speedIncrementedByPlayer = {};
+        }
+        if (!statsWithSpeed.speedIncrementedByPlayer[activePlayer.id]) {
+          if (!activePlayer.playerCounters) activePlayer.playerCounters = {};
+          activePlayer.playerCounters['speed'] = Math.min(4, curSpeed + 1);
+          statsWithSpeed.speedIncrementedByPlayer[activePlayer.id] = true;
+        }
+      }
     }
   }
 }
@@ -1926,6 +2029,7 @@ export function moveCardToZone(
     removeInternalTag(card, 'last_sac_toughness');
     removeInternalTag(card, 'last_sac_mv');
     removeInternalTag(card, 'granted_subtypes');
+    removeInternalTag(card, 'clear_granted_subtypes_eot');
     removeInternalTag(card, 'cant_block');
     // CR 400.7: Clear transient Spider-damage turn tags on non-death LTB (blink/bounce/exile) while preserving it
     // through `battlefield -> graveyard` so both immediate `onDied` AND simultaneous board-wipe Shelob triggers see it!
@@ -1974,7 +2078,12 @@ export function moveCardToZone(
       });
       const esixCopy = tokRep.replaceWithCopyOf;
       for (let ti = 0; ti < tokRep.finalCount; ti++) {
-        const tokId = `tok_rep_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${ti}`;
+        let salt = ti;
+        let tokId = `tok_rep_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${salt}`;
+        while (state.cards[tokId]) {
+          salt += 1;
+          tokId = `tok_rep_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${salt}`;
+        }
         state.cards[tokId] = createTokenCardInstance({
           instanceId: tokId,
           controllerId: spec.controllerId,
@@ -1996,7 +2105,12 @@ export function moveCardToZone(
       if (tokRep.extraTokens && tokRep.extraTokens.length > 0) {
         for (const extra of tokRep.extraTokens) {
           for (let ei = 0; ei < extra.count; ei++) {
-            const extraId = `tok_rep_ex_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${ei}`;
+            let exSalt = ei;
+            let extraId = `tok_rep_ex_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${exSalt}`;
+            while (state.cards[extraId]) {
+              exSalt += 1;
+              extraId = `tok_rep_ex_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${exSalt}`;
+            }
             state.cards[extraId] = createTokenCardInstance({
               instanceId: extraId,
               controllerId: extra.controllerId,
@@ -2294,9 +2408,19 @@ export function moveCardToZone(
           // Track direct entry under non-owner's control (e.g. reanimating opponent's creature -> CR 800.4a exile on leave)
           setInternalTag(card, 'entered_under_non_owner', '1');
         }
-        // Clear any prior LKI snapshot upon re-entering battlefield (CR 400.7 new game object)
+        // Clear any prior LKI snapshot and stale damage-source tags upon re-entering battlefield (CR 400.7 new game object)
         card.lastKnownInfo = undefined;
+        clearCreatureDamagedByTags(card);
         removeInternalTag(card, 'lki_abilities_removed');
+        // CR 702.179a / 704.5z: "Start your engines!" sets controller's speed from 0 to 1 ONLY if not ability-stripped (Humility/Dress Down)
+        if (permanentHasStartYourEngines(card)) {
+          const etbLm = hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
+          if (!etbLm?.[card.instanceId]?.abilitiesRemoved) {
+            ensureStartYourEnginesSpeed(state, card.controllerId);
+          }
+        }
         // Initialize starting loyalty counters on Planeswalkers entering battlefield (CR 306.5b + CR 614 Doubling Season / Vorinclex ETB!)
         const isActivePw = isActivePlaneswalker(card);
         const rawLoyalty = getActiveFaceLoyalty(card);
@@ -2814,6 +2938,20 @@ export function runStateBasedActions(
     };
 
     const layerMap = bfSnapshot.length > 0 ? getSbaLayerMap() : null;
+    // CR 704.5z: If a player has no speed and controls a permanent with "Start your engines!" (e.g. after stealing
+    // The Speed Demon or after Humility/Dress Down leaves), that player's speed becomes 1 as a state-based action!
+    for (let i = 0; i < bfSnapshot.length; i++) {
+      const inst = state.cards[bfSnapshot[i]];
+      if (!inst || !permanentHasStartYourEngines(inst)) continue;
+      const ctrl = state.players.find((p) => p.id === inst.controllerId && !p.eliminated);
+      if (!ctrl || (ctrl.playerCounters?.['speed'] ?? 0) >= 1) continue;
+      const syeLayerMap =
+        layerMap ?? (hasActiveLayerEffects(state) ? evaluateContinuousEffects(state, { battlefieldOnly: true }) : null);
+      if (permanentHasStartYourEngines(inst, syeLayerMap)) {
+        ensureStartYourEnginesSpeed(state, ctrl.id);
+        changed = true;
+      }
+    }
     const sbaReadBatch = {};
     for (let i = 0; i < bfSnapshot.length; i++) {
       const id = bfSnapshot[i];
@@ -3303,11 +3441,12 @@ export function canTargetPermanent(
   state: GameState,
   targetInstanceId: string,
   sourceControllerId: string,
-  precomputedLayerMap?: Record<string, { keywords: string[]; abilitiesRemoved: boolean }> | null
+  precomputedLayerMap?: Record<string, { keywords: string[]; abilitiesRemoved: boolean }> | null,
+  batchCacheKey?: object | null
 ): boolean {
   const target = state.cards[targetInstanceId];
   if (!target || target.zone !== 'battlefield' || isPhasedOut(target)) return false;
-  const kws = getEffectiveKeywords(state, targetInstanceId, precomputedLayerMap);
+  const kws = getEffectiveKeywords(state, targetInstanceId, precomputedLayerMap, batchCacheKey);
   if (hasKeyword(kws, 'shroud')) return false;
   if (hasKeyword(kws, 'hexproof') && target.controllerId !== sourceControllerId) {
     // Glaring Spotlight: Creatures your opponents control with hexproof can be targeted by you as though they didn't have hexproof

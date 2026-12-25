@@ -48,6 +48,7 @@ import {
   getInternalTagValue,
   hasInternalTag,
   moveCardToZone,
+  recordCreatureDamagedBySource,
   recordTokensCreatedThisTurn,
   recordTurnLifeChange,
   recordTurnSpellCast,
@@ -443,6 +444,8 @@ export function resolveCascade(
     if (hitCard) {
       moveCardToZone(state, hitInstanceId, 'stack', { events });
       hitCard.controllerId = casterId;
+      setInternalTag(hitCard, 'cast_mana_spent', '0');
+      setInternalTag(hitCard, 'cast_colors_spent', '0');
       const compiled = compileCard(hitCard.card);
       castStackItem = {
         id: `stk_${state.actionSequence}_${state.stack.length + 1}_${hitCard.instanceId}_cascade`,
@@ -500,12 +503,18 @@ export function resolveCascade(
     }
   }
 
-  // CR 702.85a / 603.3: Fire cast_spell triggers (e.g. Rhystic Study, Niv-Mizzet) onto stack above cascaded spell
+  // CR 702.85a / 603.3: Fire cast_spell triggers (e.g. Rhystic Study, Niv-Mizzet, Vexing Bauble) onto stack above cascaded spell
   if (hitInstanceId && castStackItem && state.cards[hitInstanceId]) {
     fireTriggers(
       state,
       'cast_spell',
-      { actorPlayerId: casterId, spellCard: state.cards[hitInstanceId] },
+      {
+        actorPlayerId: casterId,
+        spellCard: state.cards[hitInstanceId],
+        spellStackItemId: castStackItem.id,
+        castFromZone: 'exile',
+        manaSpent: 0,
+      },
       events
     );
   }
@@ -1006,10 +1015,24 @@ export function castWithFlashback(
   }
 
   executeTapPlan(state, player, plan.taps, events);
+  const fbBeforeW = player.manaPool.W;
+  const fbBeforeU = player.manaPool.U;
+  const fbBeforeB = player.manaPool.B;
+  const fbBeforeR = player.manaPool.R;
+  const fbBeforeG = player.manaPool.G;
+  const fbBeforeTotal = fbBeforeW + fbBeforeU + fbBeforeB + fbBeforeR + fbBeforeG + player.manaPool.C;
   const rem = payManaCost(player.manaPool, cost, 0, 0);
   if (!rem) {
     return { ok: false, error: 'Failed to pay Flashback mana cost.', events };
   }
+  const fbAfterTotal = rem.W + rem.U + rem.B + rem.R + rem.G + rem.C;
+  const fbManaSpent = Math.max(0, fbBeforeTotal - fbAfterTotal);
+  const fbColorsSpent =
+    (fbBeforeW > rem.W ? 1 : 0) +
+    (fbBeforeU > rem.U ? 1 : 0) +
+    (fbBeforeB > rem.B ? 1 : 0) +
+    (fbBeforeR > rem.R ? 1 : 0) +
+    (fbBeforeG > rem.G ? 1 : 0);
   player.manaPool = rem;
 
   if (fb.lifeCost) {
@@ -1020,6 +1043,8 @@ export function castWithFlashback(
   moveCardToZone(state, instanceId, 'stack', { events });
   card.controllerId = playerId;
   setInternalTag(card, FLASHBACK_CAST_TAG, '1');
+  setInternalTag(card, 'cast_mana_spent', String(fbManaSpent));
+  setInternalTag(card, 'cast_colors_spent', String(fbColorsSpent));
 
   const compiled = compileCard(card.card);
   const stackItem: StackItem = {
@@ -1051,7 +1076,18 @@ export function castWithFlashback(
     instanceId,
   });
 
-  fireTriggers(state, 'cast_spell', { actorPlayerId: playerId, spellCard: card }, events);
+  fireTriggers(
+    state,
+    'cast_spell',
+    {
+      actorPlayerId: playerId,
+      spellCard: card,
+      spellStackItemId: stackItem.id,
+      castFromZone: 'graveyard',
+      manaSpent: fbManaSpent,
+    },
+    events
+  );
   runStateBasedActions(state, events);
 
   return { ok: true, stackItem, events };
@@ -1287,6 +1323,7 @@ export function resolveFight(
     const totalSelfDmg = dmgA * 2;
     if (totalSelfDmg > 0) {
       a.damageMarked += totalSelfDmg;
+      recordCreatureDamagedBySource(state, a, creatureAId);
       if (aDeathtouch) {
         setInternalTag(a, DEATHTOUCH_DAMAGED_TAG, '1');
       }
@@ -1309,12 +1346,14 @@ export function resolveFight(
     // Apply simultaneous damage
     if (dmgA > 0) {
       b.damageMarked += dmgA;
+      recordCreatureDamagedBySource(state, b, creatureAId);
       if (aDeathtouch) {
         setInternalTag(b, DEATHTOUCH_DAMAGED_TAG, '1');
       }
     }
     if (dmgB > 0) {
       a.damageMarked += dmgB;
+      recordCreatureDamagedBySource(state, a, creatureBId);
       if (bDeathtouch) {
         setInternalTag(a, DEATHTOUCH_DAMAGED_TAG, '1');
       }
@@ -2367,11 +2406,58 @@ export function getGoadConstraints(
     .map((p) => p.id);
 
   const kws = getEffectiveKeywords(state, instanceId, layerMap);
+  // CR 508.1c / 508.1d: A creature prevented from attacking (Pacifism, Arrest, "~ can't attack") cannot satisfy Goad's
+  // "attacks each combat if able" requirement — never force an illegal attack or deadlock the combat step!
+  let preventedFromAttacking = false;
+  if (!inst.faceDown && !layerChar?.abilitiesRemoved) {
+    const face =
+      inst.card.cardFaces && inst.card.cardFaces.length > 0
+        ? inst.card.cardFaces[inst.activeFaceIndex ?? 0] ?? inst.card.cardFaces[0]
+        : null;
+    const activeOracle = (face?.oracleText ?? inst.card.oracleText ?? '').replace(/\([^)]*\)/g, '');
+    const activeName = (face?.name ?? inst.card.name).trim();
+    const shortName = activeName.includes(',') ? activeName.split(',')[0].trim() : '';
+    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const subjParts = [esc(activeName), 'this\\s+creature', 'this\\s+permanent', 'it', '~'];
+    if (shortName.length >= 3 && shortName !== activeName) subjParts.push(esc(shortName));
+    const selfCantAtkRe = new RegExp(`^(?:${subjParts.join('|')})\\s+can't\\s+attack(?:\\s+or\\s+block)?\\.?$`, 'i');
+    for (const rawLine of activeOracle.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || /\bunless\b|\balone\b|\bif\b|\bas\s+long\s+as\b/i.test(line)) continue;
+      if (selfCantAtkRe.test(line)) {
+        preventedFromAttacking = true;
+        break;
+      }
+    }
+  }
+  if (!preventedFromAttacking) {
+    for (const bfId of state.zones.battlefield) {
+      const att = state.cards[bfId];
+      if (!att || att.faceDown || isPhasedOut(att) || att.attachedTo !== inst.instanceId) continue;
+      if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+      const attFace =
+        att.card.cardFaces && att.card.cardFaces.length > 0
+          ? att.card.cardFaces[att.activeFaceIndex ?? 0] ?? att.card.cardFaces[0]
+          : null;
+      const attOracle = (attFace?.oracleText ?? att.card.oracleText ?? '').replace(/\([^)]*\)/g, '');
+      for (const rawLine of attOracle.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || /\bunless\b|\balone\b|\bif\b|\bas\s+long\s+as\b/i.test(line)) continue;
+        if (/(?:enchanted|equipped)\s+creature\s+can't\s+attack\b/i.test(line)) {
+          preventedFromAttacking = true;
+          break;
+        }
+      }
+      if (preventedFromAttacking) break;
+    }
+  }
+
   const ableToAttack =
     aliveOpponents.length > 0 &&
     !inst.tapped &&
     !hasKeyword(kws, 'defender') &&
-    (!inst.summoningSick || hasKeyword(kws, 'haste'));
+    (!inst.summoningSick || hasKeyword(kws, 'haste')) &&
+    !preventedFromAttacking;
 
   const goaderSet = new Set(goadedByPlayerIds);
   const nonGoaderOpponents = aliveOpponents.filter((pid) => !goaderSet.has(pid));
