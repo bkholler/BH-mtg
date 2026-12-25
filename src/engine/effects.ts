@@ -19,6 +19,7 @@ import {
   getEffectivePowerToughness,
   hasActiveLayerEffects,
   hasKeyword,
+  hasPrintedChangeling,
   isActiveAura,
   isActiveCreature,
   isActiveLand,
@@ -418,6 +419,13 @@ function requiresEnteredFromCast(description: string, cardName: string): boolean
   );
 }
 
+function requiresEnteredNotCast(description: string, cardName: string): boolean {
+  const normLower = normalizeDescWithSelf(description, cardName).toLowerCase();
+  return /\bif\s+(?:it|that\s+creature|this\s+\w+|he|she|they|~)\s+wasn['’]t\s+cast\b|\bif\s+(?:it|that\s+creature|this\s+\w+|he|she|they|~)\s+was\s+not\s+cast\b/.test(
+    normLower
+  );
+}
+
 function extractTriggerHeaderPart(description: string, cardName: string): string {
   const normalized = normalizeDescWithSelf(description, cardName);
   // Preserve multi-comma type enumerations before the trigger verb ("Whenever an artifact, creature, or enchantment you control enters, ...")
@@ -748,8 +756,7 @@ function cardHasSubtypeOrChangeling(
   if (
     !inst.faceDown &&
     !subtypeOverwrittenInLayer4 &&
-    (hasKeyword(inst.card.keywords ?? [], 'changeling') ||
-      (inst.card.oracleText ? /\bchangeling\b/i.test(inst.card.oracleText) : false))
+    hasPrintedChangeling(inst.card)
   ) {
     return true;
   }
@@ -1420,9 +1427,13 @@ function matchesTriggerByKind(
       if (!entered) return false;
       const isSelf = context.sourceInstanceId === perm.instanceId;
       if (nontokenOnly && entered.isToken && !(isSelf && /\bor\s+another\s+nontoken\b/.test(rawHdrLower))) return false;
-      // CR 111.1 / 601.2 / 603.4: "if it / he / she / they / this <type> was cast" / "if you cast it" requires entering from a cast spell (not blink, reanimate, or token copy).
+      // CR 111.1 / 601.2 / 603.4: "if it / he / she / they / this <type> was cast" / "if you cast it" requires entering from a cast spell (not blink, reanimate, or token copy);
+      // conversely "if it wasn't cast" (e.g. Preston, the Vanisher) MUST NOT trigger on a cast creature spell!
       const fromCast = Boolean(context.enteredFromCast || context.wasCast);
       if (requiresEnteredFromCast(effDescription, perm.card.name) && (!fromCast || entered.isToken)) {
+        return false;
+      }
+      if (requiresEnteredNotCast(effDescription, perm.card.name) && fromCast) {
         return false;
       }
 
@@ -3311,7 +3322,15 @@ export function matchesScriptedTrigger(
     ) {
       return isOwnTurn;
     }
-    if (nameLower === 'iron maiden' || nameLower === 'black vise' || nameLower === 'persistent constrictor') {
+    if (nameLower === 'black vise') {
+      if (isOwnTurn) return false;
+      const chosenPid = getInternalTagValue(perm, 'chosen_player');
+      if (chosenPid) {
+        return context.actorPlayerId === chosenPid;
+      }
+      return true;
+    }
+    if (nameLower === 'iron maiden' || nameLower === 'persistent constrictor') {
       return !isOwnTurn;
     }
   }
@@ -3494,6 +3513,9 @@ export function matchesScriptedTrigger(
 
       const fromCast = Boolean(context.enteredFromCast || context.wasCast);
       if (requiresEnteredFromCast(eff.description, perm.card.name) && (!fromCast || entered.isToken)) {
+        return false;
+      }
+      if (requiresEnteredNotCast(eff.description, perm.card.name) && fromCast) {
         return false;
       }
       if (/\bnontoken\b/.test(headerDesc) && entered.isToken && !(isSelf && /\bor\s+another\s+nontoken\b/.test(headerDesc))) return false;
@@ -4714,9 +4736,7 @@ export function fireTriggers(
     // Strip Adventure / DFC back-face after `//` so `Faerie Rogue // Instant — Adventure` only extracts `Faerie`, `Rogue`!
     const tl = rawTl.split('//')[0].trim();
     const dashIdx = tl.indexOf('—');
-    const spellIsChangeling =
-      hasKeyword(context.spellCard.card.keywords ?? [], 'changeling') ||
-      /\bchangeling\b/i.test(context.spellCard.card.oracleText ?? '');
+    const spellIsChangeling = hasPrintedChangeling(context.spellCard.card);
     const subs =
       dashIdx !== -1
         ? tl
@@ -4857,7 +4877,7 @@ export function fireTriggers(
           const listenedEvents = resolveEffectiveTriggerEvents(eff, perm.card, compiled.effects);
           if (!listenedEvents.includes(condition)) continue;
 
-          // CR 113.6m: Graveyard-only self-return triggers (e.g. Nether Traitor) MUST NOT fire from the battlefield!
+          // CR 113.6m: Graveyard-only self-return triggers (e.g. Nether Traitor, Vanguard of the Restless, Silvan Reveler, Hormagaunt Horde) MUST NOT fire from the battlefield!
           const effDescLow = (eff.description ?? '').toLowerCase();
           if (
             eff.actions.some(
@@ -4865,7 +4885,7 @@ export function fireTriggers(
                 a.type === 'scripted_handler' &&
                 (a.scriptId.includes('return_self_from_gy:') || a.scriptId.startsWith('return_self_from_gy:'))
             ) ||
-            /\breturn\s+(?:this\s+card|it|~)\s+from\s+your\s+graveyard\s+to\s+the\s+battlefield\b/.test(effDescLow)
+            /\breturn\s+(?:this\s+card|it|~)\s+from\s+your\s+graveyard\s+to\s+(?:the\s+battlefield|your\s+hand)\b/.test(effDescLow)
           ) {
             continue;
           }
@@ -4906,11 +4926,18 @@ export function fireTriggers(
             }
           }
 
-          // CR 603.4 cast-only ETB check (e.g. The One Ring, Zacama, Primal Calamity, Anti-Venom: "When ~ enters, if you cast it / if he was cast, ...")
+          // CR 603.4 cast-only / non-cast ETB checks (e.g. The One Ring / Zacama "if you cast it", Preston "if it wasn't cast")
           if (
             condition === 'etb' &&
             (eff.id === 'the_one_ring_etb' || requiresEnteredFromCast(eff.description ?? '', perm.card.name)) &&
             !(context.enteredFromCast || context.wasCast)
+          ) {
+            continue;
+          }
+          if (
+            condition === 'etb' &&
+            requiresEnteredNotCast(eff.description ?? '', perm.card.name) &&
+            (context.enteredFromCast || context.wasCast)
           ) {
             continue;
           }
@@ -5792,6 +5819,120 @@ export function fireTriggers(
             instanceId: gyCard.instanceId,
           });
         }
+      }
+    }
+  }
+
+  // CR 113.6m: Graveyard-resident ETB & Landfall self-return triggers
+  // (e.g. Vanguard of the Restless: "Whenever a Spirit you control enters, you may pay {2}{W}. If you do, return this card from your graveyard to the battlefield.",
+  // Silvan Reveler / Hormagaunt Horde: "Whenever a land you control enters, you may pay {cost}. If you do, return this card from your graveyard to your hand.")
+  if (condition === 'etb' && context.sourceInstanceId) {
+    const enteredCard = state.cards[context.sourceInstanceId];
+    if (enteredCard && enteredCard.zone === 'battlefield') {
+      const gyIds = state.zones.graveyards[enteredCard.controllerId] ?? [];
+      if (gyIds.length > 0) {
+        let gyLayerMap: Record<string, ComputedCardCharacteristics> | null | undefined;
+        const getGyLayerMap: LazyLayerMapGetter = () => {
+          if (gyLayerMap === undefined) {
+            gyLayerMap = hasActiveLayerEffects(state)
+              ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+              : null;
+          }
+          return gyLayerMap;
+        };
+        for (const gyId of gyIds) {
+          if (gyId === enteredCard.instanceId) continue;
+          const gyCard = state.cards[gyId];
+          if (!gyCard || gyCard.zone !== 'graveyard') continue;
+          if (!getCardTriggerEventSet(gyCard.card).has('etb')) continue;
+          const gyCompiled = compileCard(gyCard.card);
+          const gyProbe: CardInstance = { ...gyCard, controllerId: gyCard.ownerId };
+          for (const eff of gyCompiled.effects) {
+            if (eff.timing !== 'triggered') continue;
+            const listened = resolveEffectiveTriggerEvents(eff, gyCard.card, gyCompiled.effects);
+            if (!listened.includes('etb')) continue;
+            const descLow = (eff.description ?? '').toLowerCase();
+            const isGySelfReturn =
+              eff.actions.some(
+                (a) =>
+                  a.type === 'scripted_handler' &&
+                  (a.scriptId.includes('return_self_from_gy:') || a.scriptId.startsWith('return_self_from_gy:'))
+              ) || /\breturn\s+(?:this\s+card|it|~)\s+from\s+your\s+graveyard\s+to\s+(?:the\s+battlefield|your\s+hand)\b/.test(descLow);
+            if (!isGySelfReturn) continue;
+            const matched = eff.id.startsWith('ext_trig:')
+              ? matchesExtendedTrigger(state, gyProbe, eff, 'etb', context, getGyLayerMap)
+              : matchesScriptedTrigger(state, gyProbe, eff, 'etb', context, getGyLayerMap);
+            if (!matched) continue;
+            if (state.stack.length > 40) break;
+            state.stack.push({
+              id: `stk_gy_${state.actionSequence}_${state.stack.length + 1}_${gyCard.instanceId}`,
+              kind: 'triggered_ability',
+              sourceInstanceId: gyCard.instanceId,
+              controllerId: gyCard.ownerId,
+              cardName: gyCard.card.name,
+              card: gyCard.card,
+              abilityText: eff.description,
+              targets: [],
+              automationTier: eff.tier,
+              compiledEffects: [eff],
+              createdAtTurn: state.turnNumber,
+            });
+            const msg = `${gyCard.card.name}'s graveyard triggered ability goes on the stack.`;
+            events.push(msg);
+            appendLog(state, 'ability', msg, {
+              actorPlayerId: gyCard.ownerId,
+              cardName: gyCard.card.name,
+              instanceId: gyCard.instanceId,
+            });
+          }
+        }
+      }
+    }
+  } else if (condition === 'landfall' && context.actorPlayerId) {
+    const gyIds = state.zones.graveyards[context.actorPlayerId] ?? [];
+    for (const gyId of gyIds) {
+      const gyCard = state.cards[gyId];
+      if (!gyCard || gyCard.zone !== 'graveyard') continue;
+      if (!getCardTriggerEventSet(gyCard.card).has('landfall')) continue;
+      const gyCompiled = compileCard(gyCard.card);
+      const gyProbe: CardInstance = { ...gyCard, controllerId: gyCard.ownerId };
+      for (const eff of gyCompiled.effects) {
+        if (eff.timing !== 'triggered') continue;
+        const listened = resolveEffectiveTriggerEvents(eff, gyCard.card, gyCompiled.effects);
+        if (!listened.includes('landfall')) continue;
+        const descLow = (eff.description ?? '').toLowerCase();
+        const isGySelfReturn =
+          eff.actions.some(
+            (a) =>
+              a.type === 'scripted_handler' &&
+              (a.scriptId.includes('return_self_from_gy:') || a.scriptId.startsWith('return_self_from_gy:'))
+          ) || /\breturn\s+(?:this\s+card|it|~)\s+from\s+your\s+graveyard\s+to\s+(?:the\s+battlefield|your\s+hand)\b/.test(descLow);
+        if (!isGySelfReturn) continue;
+        const matched = eff.id.startsWith('ext_trig:')
+          ? matchesExtendedTrigger(state, gyProbe, eff, 'landfall', context)
+          : matchesScriptedTrigger(state, gyProbe, eff, 'landfall', context);
+        if (!matched) continue;
+        if (state.stack.length > 40) break;
+        state.stack.push({
+          id: `stk_gy_${state.actionSequence}_${state.stack.length + 1}_${gyCard.instanceId}`,
+          kind: 'triggered_ability',
+          sourceInstanceId: gyCard.instanceId,
+          controllerId: gyCard.ownerId,
+          cardName: gyCard.card.name,
+          card: gyCard.card,
+          abilityText: eff.description,
+          targets: [],
+          automationTier: eff.tier,
+          compiledEffects: [eff],
+          createdAtTurn: state.turnNumber,
+        });
+        const msg = `${gyCard.card.name}'s graveyard triggered ability goes on the stack.`;
+        events.push(msg);
+        appendLog(state, 'ability', msg, {
+          actorPlayerId: gyCard.ownerId,
+          cardName: gyCard.card.name,
+          instanceId: gyCard.instanceId,
+        });
       }
     }
   }

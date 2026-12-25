@@ -4918,7 +4918,15 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Mirrorhall Mimic // Ghastly Mimicry',
     () => [
       staticEff('t2k_mirrorhall_mimic_clone', [sh('v4:static:ability:clone_enter_as_copy')], "You may have Mirrorhall Mimic enter as a copy of any creature on the battlefield, except it's a Spirit in addition to its other types."),
-      trigEff('t2k_ghastly_mimicry_upkeep', 'upkeep', [sh('v4:cond:is_transformed:v4:token_copy:enchanted_creature')], "Ghastly Mimicry — At the beginning of your upkeep, create a token that's a copy of enchanted creature."),
+      {
+        ...trigEff(
+          't2k_ghastly_mimicry_upkeep',
+          'upkeep',
+          [sh('v4:cond:is_transformed:v4:token_copy:enchanted_creature')],
+          "Ghastly Mimicry — At the beginning of your upkeep, create a token that's a copy of enchanted creature, except it's a Spirit in addition to its other types."
+        ),
+        faceIndex: 1 as const,
+      },
       manualStaticEff('t2k_mirrorhall_mimic_disturb', 'Disturb {3}{U}{U}: Cast from your graveyard transformed as Ghastly Mimicry.'),
     ],
   ],
@@ -5173,7 +5181,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     trigEff('t2k_killer_service_end', 'end_step', [sh('v4:killer_service_end')], 'At the beginning of your end step, you may pay {2} and sacrifice a token to create a 4/4 green Rhino Warrior creature token.'),
   ]],
   ['Benevolent Blessing', () => [staticEff('t2k_benevolent_blessing', [{ type: 'static_anthem', powerMod: 0, toughnessMod: 0, keywords: ['Protection'], scope: 'equipped_or_enchanted' }], 'Flash. Enchanted creature has protection from the chosen color.')]],
-  ['Black Vise', () => [trigEff('t2k_black_vise_upkeep', 'upkeep', [sh('v4:black_vise_upkeep')], "At the beginning of the chosen opponent's upkeep, Black Vise deals X damage to that player, where X is cards in their hand minus 4.")]],
+  ['Black Vise', () => [trigEff('t2k_black_vise_upkeep', 'upkeep', [sh('v4:black_vise_upkeep')], "At the beginning of an opponent's upkeep, if they are the chosen opponent, Black Vise deals X damage to that player, where X is cards in their hand minus 4.")]],
   ['Folio of Fancies', () => [
     staticEff('t2k_folio_hand', [sh('v4:static:ability:no_max_hand_size')], 'Players have no maximum hand size.'),
     actEff('t2k_folio_draw', { mana: '{X}{X}', tap: true }, [sh('v4:folio_draw')], '{X}{X}, {T}: Each player draws X cards.'),

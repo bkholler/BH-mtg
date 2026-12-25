@@ -1265,17 +1265,27 @@ function formatStaticKeywordName(raw: string): string {
     .join(' ');
 }
 
+/**
+ * CR 702.73a: Returns true iff `card` itself has the printed Changeling keyword ability.
+ * Strictly avoids false positives on cards that merely create tokens "with changeling"
+ * (e.g. Maskwood Nexus, Birthing Boughs, Black Market Connections, Crib Swap)!
+ */
+export function hasPrintedChangeling(card: CardData): boolean {
+  if ((card.keywords ?? []).some((k) => k.toLowerCase() === 'changeling')) return true;
+  const oracle = card.oracleText ?? '';
+  if (!oracle) return false;
+  return /(?:^|\n)\s*(?:(?:flash|flying|haste|vigilance|trample|deathtouch|lifelink|first strike|double strike|menace|reach|defender|indestructible|hexproof|shroud|ward|prowess),\s*)*changeling(?:\s*\(|[.,;]|$|\n)/i.test(
+    oracle
+  );
+}
+
 function cardMatchesSubtypeOrChangelingBasic(inst: CardInstance, tribe: string): boolean {
   const t = tribe.trim().toLowerCase().replace(/_/g, ' ');
   if (!t) return false;
   const tl = getActiveFaceTypeLine(inst).toLowerCase();
   const escaped = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   if (new RegExp(`\\b${escaped}\\b`, 'i').test(tl)) return true;
-  if (
-    hasKeyword(inst.card.keywords, 'changeling') ||
-    hasKeyword(inst.grantedKeywords, 'changeling') ||
-    /\bchangeling\b/i.test(inst.card.oracleText ?? '')
-  ) {
+  if (hasPrintedChangeling(inst.card) || hasKeyword(inst.grantedKeywords, 'changeling')) {
     return true;
   }
   return false;

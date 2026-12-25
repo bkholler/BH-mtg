@@ -69,7 +69,7 @@ import {
   getOverloadCostString,
 } from './reducer';
 import { applyLifeChangeReplacements, getActiveCombatFogSource, isPhasedOut } from './replacements';
-import { canTargetPermanent, hasInternalTag } from './sba';
+import { canTargetPermanent, getInternalTagValue, hasInternalTag } from './sba';
 
 function getDifficulty(bot: PlayerState): BotDifficulty {
   return bot.botDifficulty ?? 'standard';
@@ -1139,6 +1139,15 @@ function chooseTargetForBotSpell(
   // to single-target mode with a verified legal target (or `null` if neither mode is payable/useful).
   const overloadCostStr = getOverloadCostString(card.card);
   if (overloadCostStr && !reqKind) {
+    const canPayBase = (): boolean => {
+      const { cost: baseCost, additionalGeneric: baseAdd } = computeEffectiveSpellCost(
+        state,
+        bot,
+        card,
+        boardLayerMap
+      );
+      return computeAutoTapPlan(state, botId, baseCost, baseAdd, 0, boardLayerMap) !== null;
+    };
     const canPayOverload = (): boolean => {
       const { cost: ovCost, additionalGeneric: ovAdd } = computeEffectiveSpellCost(
         state,
@@ -1149,6 +1158,12 @@ function chooseTargetForBotSpell(
       );
       return computeAutoTapPlan(state, botId, ovCost, ovAdd, 0, boardLayerMap) !== null;
     };
+
+    // Cheaper Overload (e.g. Mind Rake: base {2}{B}, Overload {1}{B}): when Overload is affordable
+    // and base cost is NOT, MUST cast overloaded (`[]`) — never return a single target that forces unpayable Base cost!
+    if (!canPayBase()) {
+      return canPayOverload() ? [] : null;
+    }
 
     const nameLower = card.card.name.trim().toLowerCase();
     const oracleLower = (card.card.oracleText ?? '').toLowerCase();
@@ -1264,8 +1279,19 @@ function chooseTargetForBotSpell(
       return targetable ? [{ type: 'card', instanceId: targetable.instanceId }] : null;
     }
 
-    // Fallback for any other `!reqKind` Overload spell (e.g. March of Progress, Scale Up, Teleportal, Corporeal Projection):
+    // Fallback for any other `!reqKind` Overload spell (e.g. Mind Rake, March of Progress, Scale Up, Teleportal, Corporeal Projection):
     // NEVER return `[]` unless Overload mana is genuinely payable!
+    if (/\btarget\s+(?:player|opponent)\b/.test(oracleLower)) {
+      const opponents = state.players.filter((p) => p.id !== botId && !p.eliminated);
+      if (opponents.length === 0) return null;
+      if (opponents.length >= 2 && canPayOverload()) {
+        return [];
+      }
+      const bestOpp = [...opponents].sort(
+        (a, b) => (state.zones.hands[b.id]?.length ?? 0) - (state.zones.hands[a.id]?.length ?? 0)
+      )[0];
+      return bestOpp ? [{ type: 'player', playerId: bestOpp.id }] : null;
+    }
     const targetsOpp = /\byou\s+don't\s+control\b|\ban\s+opponent\s+controls\b/.test(oracleLower);
     const targetsArtifactCreature = /\btarget\s+artifact\s+creature\b/.test(oracleLower);
     const targetsCreature = /\btarget\s+(?:[^.,;]*\s+)?creature\b/.test(oracleLower);
@@ -2551,9 +2577,10 @@ function computeBotAttackers(
     const defMax = perDefenderMax.get(oppId) ?? null;
     if (defMax !== null && (perDefenderCount.get(oppId) ?? 0) >= defMax) return false;
     const addTax = perDefenderTax.get(oppId) ?? 0;
-    if (addTax > 0) {
-      const nextTax = totalAttackTaxCommitted + addTax;
-      // Exclude committed non-vigilance attackers (and candidate attacker) since CR 508.1f taps them BEFORE attack tax payment!
+    const nextTax = totalAttackTaxCommitted + addTax;
+    if (nextTax > 0) {
+      // Exclude ALL committed non-vigilance attackers PLUS candidate attacker (even when attacking an untaxed opponent!)
+      // since CR 508.1f taps ALL non-vigilance attackers BEFORE CR 508.1i pays any committed attack taxes!
       const excludedIds = new Set<string>();
       for (const d of declarations) {
         if (!ctx.stats.get(d.attackerId)?.vigilance) excludedIds.add(d.attackerId);
@@ -2683,7 +2710,8 @@ function computeBotAttackers(
       }
     }
     const addTax = perDefenderTax.get(oppId) ?? 0;
-    if (addTax > 0) {
+    const nextTax = totalAttackTaxCommitted + attackerIds.length * addTax;
+    if (nextTax > 0) {
       const excludedIds = new Set<string>();
       for (const d of declarations) {
         if (!ctx.stats.get(d.attackerId)?.vigilance) excludedIds.add(d.attackerId);
@@ -2699,7 +2727,7 @@ function computeBotAttackers(
         computeAutoTapPlan(
           state,
           bot.id,
-          parseManaCost(`{${totalAttackTaxCommitted + attackerIds.length * addTax}}`),
+          parseManaCost(`{${nextTax}}`),
           0,
           0,
           boardLayerMap,
@@ -3627,6 +3655,42 @@ function tryMainPhaseActivatedAbilities(
         instanceId: permId,
         effectId: rampEff.id,
       };
+    }
+
+    // Class enchantment level-up abilities (CR 716.2a — Hunter's Talent, Leader's Talent, Artist's Talent,
+    // Wizard Class, Caretaker's Talent, etc.): advance sequentially at sorcery speed when affordable!
+    if (perm.card.typeLine.toLowerCase().includes('class') && state.stack.length === 0) {
+      const curClassLvl = parseInt(getInternalTagValue(perm, 'class_level') ?? '1', 10) || 1;
+      const classLvlEff = compiled.effects.find((e) => {
+        if (e.timing !== 'activated') return false;
+        let targetLvl: number | null = null;
+        for (const a of e.actions) {
+          if (a.type !== 'scripted_handler') continue;
+          const m = a.scriptId.match(/^v4:class_level_up:(\d+)$/);
+          if (m) {
+            targetLvl = parseInt(m[1], 10);
+            break;
+          }
+          if (a.scriptId === 'v4:caretakers_talent_l2' || a.scriptId === 'v4:wizard_class_l2') {
+            targetLvl = 2;
+            break;
+          }
+          if (a.scriptId === 'v4:caretakers_talent_l3') {
+            targetLvl = 3;
+            break;
+          }
+        }
+        if (targetLvl === null || curClassLvl !== targetLvl - 1) return false;
+        return canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap, highTideCount, sortedSources);
+      });
+      if (classLvlEff) {
+        return {
+          type: 'ACTIVATE_ABILITY',
+          playerId: bot.id,
+          instanceId: permId,
+          effectId: classLvlEff.id,
+        };
+      }
     }
 
     // The One Ring: {T}: Put a burden counter on The One Ring, then draw a card for each burden counter

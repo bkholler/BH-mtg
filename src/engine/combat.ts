@@ -682,6 +682,9 @@ export interface CombatBlockContext {
   getPT: (instanceId: string) => ReturnType<typeof getEffectivePowerToughness>;
   getAttachments: (hostId: string) => readonly CardInstance[];
   defenderHasLandSubtype: (defenderId: string, subtype: string) => boolean;
+  getChampionOfLambholtMinPower: (attackerControllerId: string) => number;
+  hasTetsukoForController: (attackerControllerId: string) => boolean;
+  isNonFlyingCantBlockThisTurn: () => boolean;
 }
 
 const EMPTY_ATTACHMENTS: readonly CardInstance[] = [];
@@ -741,6 +744,40 @@ export function createCombatBlockContext(
   };
 
   const blockReadBatch = {};
+  let championMinPowerByController: Map<string, number> | null = null;
+  let tetsukoControllers: Set<string> | null = null;
+  let nonFlyingCantBlockCached: boolean | null = null;
+
+  const getPTCached = (instanceId: string) => {
+    let pt = ptCache.get(instanceId);
+    if (pt === undefined) {
+      pt = getEffectivePowerToughness(state, instanceId, layerMap, blockReadBatch);
+      ptCache.set(instanceId, pt);
+    }
+    return pt;
+  };
+
+  const initGlobalEvasionScans = (): void => {
+    championMinPowerByController = new Map<string, number>();
+    tetsukoControllers = new Set<string>();
+    for (let i = 0; i < state.zones.battlefield.length; i++) {
+      const bfId = state.zones.battlefield[i];
+      const perm = state.cards[bfId];
+      if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
+      if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+      const n = perm.card.name.trim().toLowerCase();
+      if (n === 'champion of lambholt') {
+        const pt = getPTCached(bfId);
+        if (pt) {
+          const prev = championMinPowerByController.get(perm.controllerId) ?? -Infinity;
+          if (pt.power > prev) championMinPowerByController.set(perm.controllerId, pt.power);
+        }
+      } else if (n === 'tetsuko umezawa, fugitive') {
+        tetsukoControllers.add(perm.controllerId);
+      }
+    }
+  };
+
   return {
     layerMap,
     getKeywords(instanceId: string): string[] {
@@ -751,16 +788,31 @@ export function createCombatBlockContext(
       }
       return kws;
     },
-    getPT(instanceId: string) {
-      let pt = ptCache.get(instanceId);
-      if (pt === undefined) {
-        pt = getEffectivePowerToughness(state, instanceId, layerMap, blockReadBatch);
-        ptCache.set(instanceId, pt);
-      }
-      return pt;
-    },
+    getPT: getPTCached,
     getAttachments,
     defenderHasLandSubtype,
+    getChampionOfLambholtMinPower(attackerControllerId: string): number {
+      if (championMinPowerByController === null) initGlobalEvasionScans();
+      return championMinPowerByController!.get(attackerControllerId) ?? -Infinity;
+    },
+    hasTetsukoForController(attackerControllerId: string): boolean {
+      if (tetsukoControllers === null) initGlobalEvasionScans();
+      return tetsukoControllers!.has(attackerControllerId);
+    },
+    isNonFlyingCantBlockThisTurn(): boolean {
+      if (nonFlyingCantBlockCached === null) {
+        const needle = `nonflying_cant_block_turn:${state.turnNumber}`;
+        nonFlyingCantBlockCached = false;
+        for (const cid in state.cards) {
+          const notes = state.cards[cid]?.notes;
+          if (notes && notes.includes(needle)) {
+            nonFlyingCantBlockCached = true;
+            break;
+          }
+        }
+      }
+      return nonFlyingCantBlockCached;
+    },
   };
 }
 
@@ -831,15 +883,25 @@ export function getBlockIneligibilityReason(
   }
 
   // Champion of Lambholt: "Creatures with power less than Champion of Lambholt's power can't block creatures you control."
-  for (const bfId of state.zones.battlefield) {
-    const perm = state.cards[bfId];
-    if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== attacker.controllerId) continue;
-    if (perm.card.name.trim().toLowerCase() !== 'champion of lambholt') continue;
-    if (layerMap?.[bfId]?.abilitiesRemoved) continue;
-    const champPt = ctx ? ctx.getPT(bfId) : getEffectivePowerToughness(state, bfId, layerMap);
-    const blkPt = ctx ? ctx.getPT(blockerId) : getEffectivePowerToughness(state, blockerId, layerMap);
-    if (champPt && blkPt && blkPt.power < champPt.power) {
-      return `Champion of Lambholt (power < ${champPt.power})`;
+  if (ctx) {
+    const champMinPower = ctx.getChampionOfLambholtMinPower(attacker.controllerId);
+    if (champMinPower > -Infinity) {
+      const blkPt = ctx.getPT(blockerId);
+      if (blkPt && blkPt.power < champMinPower) {
+        return `Champion of Lambholt (power < ${champMinPower})`;
+      }
+    }
+  } else {
+    for (const bfId of state.zones.battlefield) {
+      const perm = state.cards[bfId];
+      if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== attacker.controllerId) continue;
+      if (perm.card.name.trim().toLowerCase() !== 'champion of lambholt') continue;
+      if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+      const champPt = getEffectivePowerToughness(state, bfId, layerMap);
+      const blkPt = getEffectivePowerToughness(state, blockerId, layerMap);
+      if (champPt && blkPt && blkPt.power < champPt.power) {
+        return `Champion of Lambholt (power < ${champPt.power})`;
+      }
     }
   }
 
@@ -849,17 +911,19 @@ export function getBlockIneligibilityReason(
   }
 
   // Tetsuko Umezawa, Fugitive: "Creatures you control with power or toughness 1 or less can't be blocked."
-  const hasTetsuko = state.zones.battlefield.some((id) => {
-    const p = state.cards[id];
-    return Boolean(
-      p &&
-        !isPhasedOut(p) &&
-        !p.faceDown &&
-        p.controllerId === attacker.controllerId &&
-        !layerMap?.[id]?.abilitiesRemoved &&
-        p.card.name.trim().toLowerCase() === 'tetsuko umezawa, fugitive'
-    );
-  });
+  const hasTetsuko = ctx
+    ? ctx.hasTetsukoForController(attacker.controllerId)
+    : state.zones.battlefield.some((id) => {
+        const p = state.cards[id];
+        return Boolean(
+          p &&
+            !isPhasedOut(p) &&
+            !p.faceDown &&
+            p.controllerId === attacker.controllerId &&
+            !layerMap?.[id]?.abilitiesRemoved &&
+            p.card.name.trim().toLowerCase() === 'tetsuko umezawa, fugitive'
+        );
+      });
   if (hasTetsuko) {
     const atkPt = ctx ? ctx.getPT(attackerId) : getEffectivePowerToughness(state, attackerId, layerMap);
     if (atkPt && (atkPt.power <= 1 || atkPt.toughness <= 1)) {
@@ -869,9 +933,19 @@ export function getBlockIneligibilityReason(
 
   // Sundering Eruption: "Creatures without flying can't block this turn."
   if (!hasKeyword(blkKws, 'flying')) {
-    const nonFlyingCantBlock = Object.values(state.cards).some((c) =>
-      Boolean(c.notes && c.notes.includes(`nonflying_cant_block_turn:${state.turnNumber}`))
-    );
+    let nonFlyingCantBlock = false;
+    if (ctx) {
+      nonFlyingCantBlock = ctx.isNonFlyingCantBlockThisTurn();
+    } else {
+      const needle = `nonflying_cant_block_turn:${state.turnNumber}`;
+      for (const cid in state.cards) {
+        const notes = state.cards[cid]?.notes;
+        if (notes && notes.includes(needle)) {
+          nonFlyingCantBlock = true;
+          break;
+        }
+      }
+    }
     if (nonFlyingCantBlock) {
       return 'Creatures without flying cannot block this turn';
     }

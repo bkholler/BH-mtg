@@ -349,16 +349,20 @@ function applyEntersWithCountersAndAsEntersReplacements(
     setInternalTag(card, 'corrupted_shape', '3/3:Flying');
   } else if (nameLow === 'sewer nemesis' || /as\s+.+?\s+enters,\s*choose\s+(?:a\s+player|an\s+opponent)/i.test(cleanOracle)) {
     const oppOnly = /choose\s+an\s+opponent/i.test(cleanOracle);
+    const scoreByHand =
+      nameLow === 'black vise' || /\bcards?\s+in\s+(?:their|that\s+player['’]s)\s+hand\b/i.test(cleanOracle);
     let bestPid = oppOnly
       ? (state.players.find((p) => p.id !== controllerId && !p.eliminated)?.id ?? controllerId)
       : controllerId;
-    let bestGy = -1;
+    let bestScore = -1;
     for (const p of state.players) {
       if (p.eliminated) continue;
       if (oppOnly && p.id === controllerId) continue;
-      const gyLen = state.zones.graveyards[p.id]?.length ?? 0;
-      if (gyLen > bestGy) {
-        bestGy = gyLen;
+      const metric = scoreByHand
+        ? (state.zones.hands[p.id]?.length ?? 0)
+        : (state.zones.graveyards[p.id]?.length ?? 0);
+      if (metric > bestScore) {
+        bestScore = metric;
         bestPid = p.id;
       }
     }

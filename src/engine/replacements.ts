@@ -1,5 +1,5 @@
 import type { CardData, CardInstance, GameState, ManaColor, PlayerState, ZoneType } from '@/types';
-import { hasActiveLayerEffects } from './cardUtils';
+import { hasActiveLayerEffects, hasPrintedChangeling } from './cardUtils';
 import {
   evaluateContinuousEffects,
   parseCardTypeLine,
@@ -561,6 +561,29 @@ function writeInternalTag(inst: CardInstance, key: string, value: string): void 
   inst.notes = parts.join(' | ');
 }
 
+/**
+ * MTG-Arena-style per-player battlefield token ceiling preventing exponential multiplier blowups
+ * (e.g. Ojer Taq + Helm of the Host `3^7`, Myrel + Ojer Taq + Exalted Sunborn, Preston + Exalted Sunborn)
+ * from creating thousands/Infinity tokens in a single event and hanging gameplay.
+ */
+export const MAX_BATTLEFIELD_TOKENS_PER_PLAYER = 200;
+
+function getRemainingTokenBudget(state: GameState, playerId: string): number {
+  let current = 0;
+  for (let i = 0; i < state.zones.battlefield.length; i++) {
+    const c = state.cards[state.zones.battlefield[i]];
+    if (c && c.isToken && c.controllerId === playerId) current++;
+  }
+  return Math.max(0, MAX_BATTLEFIELD_TOKENS_PER_PLAYER - current);
+}
+
+function clampTokenMult(val: number): number {
+  if (!Number.isFinite(val) || val > MAX_BATTLEFIELD_TOKENS_PER_PLAYER + 1) {
+    return MAX_BATTLEFIELD_TOKENS_PER_PLAYER + 1;
+  }
+  return Math.max(0, val);
+}
+
 export function applyTokenReplacements(
   state: GameState,
   controllerId: string,
@@ -570,8 +593,12 @@ export function applyTokenReplacements(
   if (baseCount <= 0) {
     return { finalCount: 0, appliedSources: [] };
   }
+  const initialBudget = getRemainingTokenBudget(state, controllerId);
+  if (initialBudget <= 0) {
+    return { finalCount: 0, appliedSources: [] };
+  }
   if (!battlefieldHasAnyNamed(state, TOKEN_REPLACEMENT_NAMES)) {
-    return { finalCount: baseCount, appliedSources: [] };
+    return { finalCount: Math.min(baseCount, initialBudget), appliedSources: [] };
   }
 
   let isCreatureToken = options?.isCreatureToken ?? true;
@@ -695,20 +722,20 @@ export function applyTokenReplacements(
         lowerName === 'adrix and nev, twincasters' ||
         lowerName === 'exalted sunborn')
     ) {
-      allTokenMultiplier *= 2;
+      allTokenMultiplier = clampTokenMult(allTokenMultiplier * 2);
       appliedSources.push(inst.card.name);
       continue;
     }
 
     if (lowerName === 'primal vigor') {
       // Primal Vigor affects ALL players!
-      allTokenMultiplier *= 2;
+      allTokenMultiplier = clampTokenMult(allTokenMultiplier * 2);
       appliedSources.push(inst.card.name);
       continue;
     }
 
     if (isOwn && lowerName === 'ojer taq, deepest foundation') {
-      creatureTokenMultiplier *= 3;
+      creatureTokenMultiplier = clampTokenMult(creatureTokenMultiplier * 3);
       if (isCreatureToken) {
         appliedSources.push(inst.card.name);
       }
@@ -751,21 +778,33 @@ export function applyTokenReplacements(
   const esixAbsorbsManufactor = Boolean(replaceWithCopyOf && manufactorCount > 0 && isManufactorKind);
   const manufactorMult =
     manufactorCount > 0 && isManufactorKind
-      ? esixAbsorbsManufactor
-        ? Math.pow(3, manufactorCount)
-        : Math.pow(3, manufactorCount - 1)
+      ? clampTokenMult(esixAbsorbsManufactor ? Math.pow(3, manufactorCount) : Math.pow(3, manufactorCount - 1))
       : 1;
-  const primaryMultiplier =
+  const primaryMultiplier = clampTokenMult(
     isCreatureToken || replaceWithCopyOf
       ? allTokenMultiplier * creatureTokenMultiplier * manufactorMult
-      : allTokenMultiplier * manufactorMult;
-  const finalCount = baseCount * primaryMultiplier;
+      : allTokenMultiplier * manufactorMult
+  );
+  const rawFinalCount = clampTokenMult(baseCount * primaryMultiplier);
+  const finalCount = Math.min(initialBudget, Math.max(0, Math.floor(rawFinalCount)));
+  const remainingByPlayer = new Map<string, number>([[controllerId, Math.max(0, initialBudget - finalCount)]]);
+  const consumeExtraBudget = (pid: string, requested: number): number => {
+    const safeReq = Math.max(0, Math.floor(clampTokenMult(requested)));
+    if (safeReq <= 0) return 0;
+    let rem = remainingByPlayer.get(pid);
+    if (rem === undefined) {
+      rem = getRemainingTokenBudget(state, pid);
+    }
+    const granted = Math.min(rem, safeReq);
+    remainingByPlayer.set(pid, rem - granted);
+    return granted;
+  };
 
   const extraTokens: ExtraTokenSpec[] = [];
 
   // Academy Manufactor extra Clue/Food/Treasure tokens when primary is one of the trio (skipped if Esix absorbed all 3^k into primary!)
   if (manufactorCount > 0 && isManufactorKind && !esixAbsorbsManufactor) {
-    const eachCount = baseCount * manufactorMult * allTokenMultiplier;
+    const eachCount = clampTokenMult(baseCount * manufactorMult * allTokenMultiplier);
     const trio: Array<{ key: string; name: string; typeLine: string }> = [
       { key: 'clue', name: 'Clue', typeLine: 'Token Artifact — Clue' },
       { key: 'food', name: 'Food', typeLine: 'Token Artifact — Food' },
@@ -773,10 +812,12 @@ export function applyTokenReplacements(
     ];
     for (const item of trio) {
       if (item.key === tokLower) continue;
+      const capped = consumeExtraBudget(controllerId, eachCount);
+      if (capped <= 0) continue;
       extraTokens.push({
         controllerId,
         name: item.name,
-        count: eachCount,
+        count: capped,
         power: 0,
         toughness: 0,
         colors: [],
@@ -788,19 +829,21 @@ export function applyTokenReplacements(
 
   // Peregrin Took: "+1 Food" per Peregrin Took (optimal CR 616.1 applies Peregrin BEFORE doublers & Academy Manufactor!)
   if (peregrinCount > 0) {
-    const foodBase = peregrinCount * allTokenMultiplier;
+    const foodBase = clampTokenMult(peregrinCount * allTokenMultiplier);
     if (manufactorCount > 0) {
-      const mFactor = Math.pow(3, manufactorCount - 1);
-      const cnt = foodBase * mFactor;
+      const mFactor = clampTokenMult(Math.pow(3, manufactorCount - 1));
+      const cnt = clampTokenMult(foodBase * mFactor);
       for (const item of [
         { name: 'Food', typeLine: 'Token Artifact — Food' },
         { name: 'Clue', typeLine: 'Token Artifact — Clue' },
         { name: 'Treasure', typeLine: 'Token Artifact — Treasure' },
       ]) {
+        const capped = consumeExtraBudget(controllerId, cnt);
+        if (capped <= 0) continue;
         extraTokens.push({
           controllerId,
           name: item.name,
-          count: cnt,
+          count: capped,
           power: 0,
           toughness: 0,
           colors: [],
@@ -809,40 +852,49 @@ export function applyTokenReplacements(
         });
       }
     } else {
-      extraTokens.push({
-        controllerId,
-        name: 'Food',
-        count: foodBase,
-        power: 0,
-        toughness: 0,
-        colors: [],
-        typeLine: 'Token Artifact — Food',
-        source: 'Peregrin Took',
-      });
+      const capped = consumeExtraBudget(controllerId, foodBase);
+      if (capped > 0) {
+        extraTokens.push({
+          controllerId,
+          name: 'Food',
+          count: capped,
+          power: 0,
+          toughness: 0,
+          colors: [],
+          typeLine: 'Token Artifact — Food',
+          source: 'Peregrin Took',
+        });
+      }
     }
   }
 
   if (chatterfangCount > 0) {
     // Under optimal CR 616.1 ordering, apply Chatterfang(s) first, then all-token multipliers,
     // then creature-token multipliers (Squirrels are always creature tokens!).
-    const basePlusExtras =
-      baseCount * (manufactorCount > 0 && isManufactorKind ? Math.pow(3, manufactorCount) : 1) +
-      (peregrinCount > 0 ? peregrinCount * (manufactorCount > 0 ? 3 * Math.pow(3, manufactorCount - 1) : 1) : 0);
+    const basePlusExtras = clampTokenMult(
+      baseCount * (manufactorCount > 0 && isManufactorKind ? clampTokenMult(Math.pow(3, manufactorCount)) : 1) +
+        (peregrinCount > 0 ? peregrinCount * (manufactorCount > 0 ? clampTokenMult(3 * Math.pow(3, manufactorCount - 1)) : 1) : 0)
+    );
     let squirrelBase = 0;
     for (let i = 0; i < chatterfangCount; i++) {
-      squirrelBase += basePlusExtras + squirrelBase;
+      squirrelBase = clampTokenMult(squirrelBase + basePlusExtras + squirrelBase);
     }
-    const squirrelCount = squirrelBase * allTokenMultiplier * creatureTokenMultiplier;
-    extraTokens.push({
+    const squirrelCount = consumeExtraBudget(
       controllerId,
-      name: 'Squirrel',
-      count: squirrelCount,
-      power: 1,
-      toughness: 1,
-      colors: ['G'],
-      typeLine: 'Token Creature — Squirrel',
-      source: 'Chatterfang, Squirrel General',
-    });
+      clampTokenMult(squirrelBase * allTokenMultiplier * creatureTokenMultiplier)
+    );
+    if (squirrelCount > 0) {
+      extraTokens.push({
+        controllerId,
+        name: 'Squirrel',
+        count: squirrelCount,
+        power: 1,
+        toughness: 1,
+        colors: ['G'],
+        typeLine: 'Token Creature — Squirrel',
+        source: 'Chatterfang, Squirrel General',
+      });
+    }
   }
 
   return {
@@ -1188,6 +1240,23 @@ export function applyZoneChangeReplacements(
       finalZone: 'exile',
       appliedSource: 'Finality counter',
     };
+  }
+
+  // CR 702.146 / Disturb back-face exile replacement (e.g. Ghastly Mimicry:
+  // "If Ghastly Mimicry would be put into a graveyard from anywhere, exile it instead.")
+  if (card.activeFaceIndex === 1 && !card.faceDown) {
+    const backFaceOracle =
+      card.card.cardFaces?.[1]?.oracleText ??
+      (card.card.oracleText?.includes('\n//\n') ? card.card.oracleText.split(/\n\/\/\n/)[1] : '');
+    if (
+      backFaceOracle &&
+      /if\s+.+?\s+would\s+be\s+put\s+into\s+a\s+graveyard\s+from\s+anywhere,\s*exile\s+it\s+instead/i.test(backFaceOracle)
+    ) {
+      return {
+        finalZone: 'exile',
+        appliedSource: card.card.cardFaces?.[1]?.name ?? card.card.name,
+      };
+    }
   }
 
   if (!isSelfShuffler && !hasFinalityCounter && !battlefieldHasAnyNamed(state, ZONE_REPLACEMENT_BF_NAMES)) {
@@ -1580,7 +1649,7 @@ export function applyDamageReplacements(
         const isElf =
           srcSubs.some((s) => s.toLowerCase() === 'elf') ||
           srcKws.some((k) => k.toLowerCase() === 'changeling') ||
-          /\bchangeling\b/i.test(srcInstPrev.card.oracleText ?? '');
+          hasPrintedChangeling(srcInstPrev.card);
         if (!isElf) {
           return { finalAmount: 0, prevented: true, appliedSources: ['Galadhrim Ambush'] };
         }
@@ -2459,8 +2528,7 @@ export function evaluateEnteredTapped(
           if (
             wantedIsCreatureSubtype &&
             p.cardTypes.includes('Creature') &&
-            ((hc.card.keywords ?? []).some((k) => k.toLowerCase() === 'changeling') ||
-              /\bchangeling\b/i.test(hc.card.oracleText ?? ''))
+            hasPrintedChangeling(hc.card)
           ) {
             return true;
           }

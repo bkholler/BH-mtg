@@ -35,6 +35,7 @@ import {
   hasFlash,
   hasKeyword,
   hasLandBackFace,
+  hasPrintedChangeling,
   isActiveArtifact,
   isActiveCreature,
   isActiveEnchantment,
@@ -2801,8 +2802,7 @@ function countOwnElvesAndFaeries(state: GameState, playerId: string): number {
     const hasTribe = /\belf\b/i.test(tl) || /\bfaerie\b/i.test(tl);
     const isChangeling =
       hasKeyword(getEffectiveKeywords(state, id), 'changeling') ||
-      hasKeyword(inst.card.keywords ?? [], 'changeling') ||
-      /\bchangeling\b/i.test(inst.card.oracleText ?? '');
+      hasPrintedChangeling(inst.card);
     if (hasTribe || isChangeling) count += 1;
   }
   return count;
@@ -3126,9 +3126,7 @@ function getTopOfLibraryPlayPermission(
           if (!chosenType) return true;
           const tl = getActiveFaceTypeLine(cardInst);
           const escaped = chosenType.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const isChangeling =
-            hasKeyword(cardInst.card.keywords ?? [], 'changeling') ||
-            /\bchangeling\b/i.test(cardInst.card.oracleText ?? '');
+          const isChangeling = hasPrintedChangeling(cardInst.card);
           if (isChangeling || new RegExp(`\\b${escaped}\\b`, 'i').test(tl)) return true;
         }
       }
@@ -4706,6 +4704,16 @@ export function getLegalActions(
           const targetLvl = parseInt(classLvlAct.scriptId.split(':')[2] ?? '2', 10) || 2;
           const curLvl = parseInt(getInternalTagValue(c, 'class_level') ?? '1', 10) || 1;
           if (curLvl !== targetLvl - 1) return false;
+        }
+        // Wick, the Whorled Mind: "{U}{B}{R}, Sacrifice a Snail" requires controlling at least one Snail
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:wick_sac_snail')) {
+          const hasOwnSnail = state.zones.battlefield.some((bid) => {
+            const b = state.cards[bid];
+            if (!b || isPhasedOut(b) || b.controllerId !== playerId) return false;
+            const bIsCrea = boardLayerMap?.[bid] ? boardLayerMap[bid].isCreature : isActiveCreature(b, state.turnNumber);
+            return bIsCrea && hasInstanceSubtype(state, b, 'snail');
+          });
+          if (!hasOwnSnail) return false;
         }
         // Kogla, the Titan Ape: {1}{G} bounce requires controlling a targetable Human (Layer 1/4 & face-down aware)
         if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:kogla_bounce_human')) {
@@ -9372,6 +9380,18 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         const curLvl = parseInt(getInternalTagValue(perm, 'class_level') ?? '1', 10) || 1;
         if (curLvl !== targetLvl - 1) {
           return fail(`${perm.card.name} must be Level ${targetLvl - 1} to advance to Level ${targetLvl}.`);
+        }
+      }
+
+      // Wick, the Whorled Mind: "{U}{B}{R}, Sacrifice a Snail" requires controlling a Snail
+      if (chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:wick_sac_snail')) {
+        const hasOwnSnail = next.zones.battlefield.some((bid) => {
+          const b = next.cards[bid];
+          if (!b || isPhasedOut(b) || b.controllerId !== player.id) return false;
+          return isActiveCreature(b, next.turnNumber) && hasInstanceSubtype(next, b, 'snail');
+        });
+        if (!hasOwnSnail) {
+          return fail('You must control a Snail to activate Wick, the Whorled Mind.');
         }
       }
 

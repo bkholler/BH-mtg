@@ -18,6 +18,7 @@ import {
   getSelectedModeClauses,
   hasActiveLayerEffects,
   hasKeyword,
+  hasPrintedChangeling,
   isActiveCreature,
   isActivePlaneswalker,
   isArtifact,
@@ -869,6 +870,8 @@ const VALID_V4_COMMANDS = new Set<string>([
   'elenda_azor_attack',
   'excava_reanimate',
   'venom_attack',
+  'wick_etb',
+  'wick_sac_snail',
 ]);
 
 const VALID_LEGACY_SCRIPT_PREFIXES: readonly string[] = [
@@ -1243,11 +1246,7 @@ function hasSubtype(
     return true;
   }
   // CR 702.73a: Changeling grants every CREATURE type to ALL card types (including Kindred artifacts/enchantments!)
-  if (
-    !NON_CREATURE_SUBTYPES_DYN.has(target) &&
-    (card.keywords.some((k) => k.toLowerCase() === 'changeling') ||
-      (oracle.includes('changeling') && /\bchangeling\b/.test(oracle)))
-  ) {
+  if (!NON_CREATURE_SUBTYPES_DYN.has(target) && hasPrintedChangeling(card)) {
     return true;
   }
   // Ragost, Deft Gastronaut: "Artifacts you control are Foods in addition to their other types."
@@ -2656,8 +2655,19 @@ export function evaluateDynamicCondition(
       return (state.zones.graveyards[controllerId]?.length ?? 0) >= 7;
     case 'delirium':
       return countCardTypesInGraveyards(state, controllerId) >= 4;
-    case 'ferocious':
-      return ownPerms.some((c) => isCreature(c.card) && getFastInstancePower(c) >= 4);
+    case 'ferocious': {
+      const ferocLayerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+      return ownPerms.some((c) => {
+        const isCrea = ferocLayerMap?.[c.instanceId]
+          ? ferocLayerMap[c.instanceId].isCreature
+          : isActiveCreature(c, state.turnNumber);
+        if (!isCrea) return false;
+        const pt = getEffectivePowerToughness(state, c.instanceId, ferocLayerMap);
+        return (pt?.power ?? getFastInstancePower(c)) >= 4;
+      });
+    }
     case 'formidable': {
       const total = ownPerms
         .filter((c) => isCreature(c.card))
@@ -4379,9 +4389,7 @@ export function evaluateDynamicStaticPTBonus(
             } else if (rule.metric === 'target_shared_tribe_creatures') {
               // CR 708.2a: Face-down creatures have no creature types and share a creature type with nothing.
               if (!target.faceDown) {
-                const targetIsChangeling =
-                  target.card.keywords.some((k) => k.toLowerCase() === 'changeling') ||
-                  /\bchangeling\b/i.test(target.card.oracleText ?? '');
+                const targetIsChangeling = hasPrintedChangeling(target.card);
                 const dashIdx = targetFace.typeLine.indexOf('—');
                 const targetSubs =
                   dashIdx >= 0
@@ -4994,9 +5002,7 @@ export function evaluateDynamicCostReduction(
         const pHasChangeling =
           !perm.faceDown &&
           !(lChars?.abilitiesRemoved) &&
-          (lChars
-            ? hasKeyword(lChars.keywords, 'changeling')
-            : hasKeyword(perm.card.keywords, 'changeling') || /\bchangeling\b/i.test(perm.card.oracleText ?? ''));
+          (lChars ? hasKeyword(lChars.keywords, 'changeling') : hasPrintedChangeling(perm.card));
 
         if (affTarget === 'artifacts') {
           if (pIsArt) affCount++;
@@ -6256,11 +6262,11 @@ function spawnDynamicTokens(
       }
     }
     createdIds.push(id);
-    cb.fireTrigger(state, 'etb', { sourceInstanceId: id, actorPlayerId: controllerId }, events);
   }
   if (rep.finalCount > 0) {
     recordTokensCreatedThisTurn(state, controllerId, rep.finalCount);
   }
+  const extraEntries: Array<{ id: string; controllerId: string }> = [];
   if (rep.extraTokens) {
     for (const extra of rep.extraTokens) {
       for (let ei = 0; ei < extra.count; ei++) {
@@ -6277,12 +6283,19 @@ function spawnDynamicTokens(
         });
         state.zones.battlefield.push(extraId);
         createdIds.push(extraId);
-        cb.fireTrigger(state, 'etb', { sourceInstanceId: extraId, actorPlayerId: extra.controllerId }, events);
+        extraEntries.push({ id: extraId, controllerId: extra.controllerId });
       }
       if (extra.count > 0) {
         recordTokensCreatedThisTurn(state, extra.controllerId, extra.count);
       }
     }
+  }
+  // CR 603.6a: Fire ETB triggers AFTER all simultaneous tokens have entered the battlefield
+  for (let i = 0; i < rep.finalCount; i++) {
+    cb.fireTrigger(state, 'etb', { sourceInstanceId: createdIds[i], actorPlayerId: controllerId }, events);
+  }
+  for (const extraEntry of extraEntries) {
+    cb.fireTrigger(state, 'etb', { sourceInstanceId: extraEntry.id, actorPlayerId: extraEntry.controllerId }, events);
   }
   return createdIds;
 }
@@ -6865,11 +6878,34 @@ function executeTokenCopy(
   const isRatadrabikZombie =
     stackItem.cardName.toLowerCase().includes('ratadrabik') ||
     /2\/2\s+black\s+zombie/i.test(stackItem.abilityText ?? '');
+  const isPrestonIllusion =
+    stackItem.cardName.toLowerCase().includes('preston, the vanisher') ||
+    /0\/1\s+white\s+illusion/i.test(stackItem.abilityText ?? '');
+  const isGhastlyMimicrySpirit =
+    stackItem.cardName.toLowerCase().includes('mirrorhall mimic') ||
+    stackItem.cardName.toLowerCase().includes('ghastly mimicry') ||
+    /except\s+it['’]s\s+a\s+spirit\s+in\s+addition/i.test(stackItem.abilityText ?? '');
   let rawTypeLine =
     nonlegendary || isRatadrabikZombie
       ? faceTypePart.replace(/\bLegendary\s+/gi, '')
       : faceTypePart;
-  if (zombie33) {
+  if (isPrestonIllusion) {
+    // CR 707.9b/c (Preston, the Vanisher ruling): Token is a 0/1 white Illusion (replaces all creature subtypes
+    // with Illusion while preserving supertypes and noncreature card types/subtypes like Legendary/Artifact/Equipment).
+    const dashIdx = rawTypeLine.indexOf('—');
+    if (dashIdx !== -1) {
+      const left = rawTypeLine.slice(0, dashIdx).trim();
+      const nonCreatureSubs = rawTypeLine
+        .slice(dashIdx + 1)
+        .trim()
+        .split(/\s+/)
+        .filter((s) => NON_CREATURE_SUBTYPES_DYN.has(s.toLowerCase()));
+      const rightSubs = [...nonCreatureSubs, 'Illusion'].join(' ');
+      rawTypeLine = `${left} — ${rightSubs}`;
+    } else {
+      rawTypeLine = `${rawTypeLine} — Illusion`;
+    }
+  } else if (zombie33) {
     if (!/\bcreature\b/i.test(rawTypeLine)) {
       rawTypeLine = rawTypeLine.includes('—')
         ? rawTypeLine.replace('—', 'Creature —') + ' Zombie'
@@ -6879,9 +6915,11 @@ function executeTokenCopy(
     }
   } else if (isRatadrabikZombie && !/\bzombie\b/i.test(rawTypeLine)) {
     rawTypeLine = rawTypeLine.includes('—') ? `${rawTypeLine} Zombie` : `${rawTypeLine} — Zombie`;
+  } else if (isGhastlyMimicrySpirit && !/\bspirit\b/i.test(rawTypeLine)) {
+    rawTypeLine = rawTypeLine.includes('—') ? `${rawTypeLine} Spirit` : `${rawTypeLine} — Spirit`;
   }
   const typeLine = rawTypeLine.toLowerCase().startsWith('token ') ? rawTypeLine : `Token ${rawTypeLine}`;
-  const isCrea = zombie33 || typeLine.toLowerCase().includes('creature');
+  const isCrea = isPrestonIllusion || zombie33 || typeLine.toLowerCase().includes('creature');
   const clonePowStr = isSourceActiveClone ? getInternalTagValue(source, 'sakashima_copy_pow') : null;
   const cloneTghStr = isSourceActiveClone ? getInternalTagValue(source, 'sakashima_copy_tgh') : null;
   const finalPow =
@@ -6899,24 +6937,33 @@ function executeTokenCopy(
       : []
     : [...baseSource.card.keywords];
   const kws = Array.from(new Set([...baseKws, ...(haste ? ['Haste'] : [])]));
-  const copiedColors: ManaColor[] = zombie33 || isRatadrabikZombie ? ['B'] : [...face.colors];
+  const copiedColors: ManaColor[] = isPrestonIllusion
+    ? ['W']
+    : zombie33 || isRatadrabikZombie
+      ? ['B']
+      : [...face.colors];
   const copiedPower = isCrea
-    ? zombie33
-      ? '3'
-      : isRatadrabikZombie
-        ? '2'
-        : String(finalPow)
+    ? isPrestonIllusion
+      ? '0'
+      : zombie33
+        ? '3'
+        : isRatadrabikZombie
+          ? '2'
+          : String(finalPow)
     : undefined;
   const copiedToughness = isCrea
-    ? zombie33
-      ? '3'
-      : isRatadrabikZombie
-        ? '2'
-        : String(finalTgh)
+    ? isPrestonIllusion
+      ? '1'
+      : zombie33
+        ? '3'
+        : isRatadrabikZombie
+          ? '2'
+          : String(finalTgh)
     : undefined;
 
   const rep = applyTokenReplacements(state, recipientId, count, { isCreatureToken: isCrea });
   const esixCopy = rep.replaceWithCopyOf;
+  const createdCopyIds: string[] = [];
   for (let i = 0; i < rep.finalCount; i++) {
     const id = nextDynId(state, 'tcopy', i);
     const copiedCard: CardData = esixCopy
@@ -6972,7 +7019,7 @@ function executeTokenCopy(
       setInternalTag(tokInst, 'exile_at_end_of_combat', String(state.turnNumber));
     }
     state.zones.battlefield.push(id);
-    cb.fireTrigger(state, 'etb', { sourceInstanceId: id, actorPlayerId: recipientId }, events);
+    createdCopyIds.push(id);
   }
 
   if (otherPlayerDrawIfOpp && recipientId !== controllerId && rep.finalCount > 0) {
@@ -6981,6 +7028,7 @@ function executeTokenCopy(
   if (rep.finalCount > 0) {
     recordTokensCreatedThisTurn(state, controllerId, rep.finalCount);
   }
+  const extraCopyEntries: Array<{ id: string; controllerId: string }> = [];
   if (rep.extraTokens) {
     for (const extra of rep.extraTokens) {
       for (let ei = 0; ei < extra.count; ei++) {
@@ -6996,9 +7044,19 @@ function executeTokenCopy(
           turnNumber: state.turnNumber,
         });
         state.zones.battlefield.push(extraId);
-        cb.fireTrigger(state, 'etb', { sourceInstanceId: extraId, actorPlayerId: extra.controllerId }, events);
+        extraCopyEntries.push({ id: extraId, controllerId: extra.controllerId });
+      }
+      if (extra.count > 0) {
+        recordTokensCreatedThisTurn(state, extra.controllerId, extra.count);
       }
     }
+  }
+  // CR 603.6a: Fire ETB triggers AFTER all simultaneous token copies have entered the battlefield
+  for (const copyId of createdCopyIds) {
+    cb.fireTrigger(state, 'etb', { sourceInstanceId: copyId, actorPlayerId: recipientId }, events);
+  }
+  for (const extraEntry of extraCopyEntries) {
+    cb.fireTrigger(state, 'etb', { sourceInstanceId: extraEntry.id, actorPlayerId: extraEntry.controllerId }, events);
   }
 
   const msg = `${stackItem.cardName} creates ${rep.finalCount} token copy/copies of ${copiedName}${nonlegendary ? ' (nonlegendary)' : ''}.`;
@@ -16009,6 +16067,8 @@ function executeDynamicInternal(
       case 'black_vise_upkeep': {
         const activeP = state.players[state.activePlayerIndex];
         if (!activeP || activeP.id === controllerId || activeP.eliminated) return true;
+        const chosenPid = sourceInst ? getInternalTagValue(sourceInst, 'chosen_player') : null;
+        if (chosenPid && activeP.id !== chosenPid) return true;
         const handSz = (state.zones.hands[activeP.id] ?? []).length;
         const dmg = handSz - 4;
         if (dmg > 0) {
@@ -16021,6 +16081,126 @@ function executeDynamicInternal(
             }
             events.push(`Black Vise deals ${dmgRep.finalAmount} damage to ${activeP.name}.`);
           }
+        }
+        return true;
+      }
+
+      case 'wick_etb': {
+        // Wick, the Whorled Mind: "create a 1/1 black Snail creature token if you don't control a Snail.
+        // Otherwise, put a +1/+1 counter on a Snail you control." (Layer-4 / Maskwood / Changeling aware!)
+        const ownSnails: CardInstance[] = [];
+        for (let i = 0; i < state.zones.battlefield.length; i++) {
+          const perm = state.cards[state.zones.battlefield[i]];
+          if (!perm || isPhasedOutFast(perm) || perm.controllerId !== controllerId) continue;
+          if (!isInstanceEffectiveCreature(state, perm)) continue;
+          if (hasInstanceSubtype(state, perm, 'snail')) {
+            ownSnails.push(perm);
+          }
+        }
+        if (ownSnails.length === 0) {
+          spawnDynamicTokens(
+            state,
+            controllerId,
+            {
+              count: 1,
+              name: 'Snail',
+              power: 1,
+              toughness: 1,
+              colors: ['B'],
+              typeLine: 'Token Creature — Snail',
+            },
+            events,
+            cb
+          );
+          events.push(`${stackItem.cardName} creates a 1/1 black Snail creature token.`);
+        } else {
+          // Prefer growing a dedicated Snail token or highest-power Snail for Wick's sacrifice payoff
+          const bestSnail = [...ownSnails].sort((a, b) => {
+            const aTok = a.card.name.toLowerCase() === 'snail' ? 1 : 0;
+            const bTok = b.card.name.toLowerCase() === 'snail' ? 1 : 0;
+            if (bTok !== aTok) return bTok - aTok;
+            return getFastInstancePower(b) - getFastInstancePower(a);
+          })[0];
+          applyCountersToPermanent(state, bestSnail, '+1/+1', 1, controllerId, cb, events);
+          events.push(`${stackItem.cardName} puts a +1/+1 counter on ${bestSnail.card.name}.`);
+        }
+        return true;
+      }
+
+      case 'wick_sac_snail': {
+        // {U}{B}{R}, Sacrifice a Snail: Wick deals damage equal to the sacrificed creature's power to each opponent.
+        // Then draw cards equal to the sacrificed creature's power.
+        // CR 602.2: If ACTIVATE_ABILITY already paid "Sacrifice a Snail" upfront, read its LKI power from `sac_lki_<id>`
+        // without double-sacrificing a second Snail!
+        const safeId = stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_');
+        const lkiAnchor = getStablePlayerTagAnchor(state, controllerId) ?? sourceInst;
+        const rawLki = lkiAnchor ? getInternalTagValue(lkiAnchor, `sac_lki_${safeId}`) : null;
+        let sacPower: number | null = null;
+        if (rawLki !== null) {
+          const parsedPow = parseInt(rawLki.split(',')[0] ?? '', 10);
+          sacPower = Number.isNaN(parsedPow) ? 0 : Math.max(0, parsedPow);
+        } else {
+          const ownSnails: CardInstance[] = [];
+          for (let i = 0; i < state.zones.battlefield.length; i++) {
+            const perm = state.cards[state.zones.battlefield[i]];
+            if (!perm || isPhasedOutFast(perm) || perm.controllerId !== controllerId) continue;
+            if (!isInstanceEffectiveCreature(state, perm)) continue;
+            if (hasInstanceSubtype(state, perm, 'snail')) {
+              ownSnails.push(perm);
+            }
+          }
+          if (ownSnails.length === 0) {
+            events.push(`${stackItem.cardName}: no Snail to sacrifice.`);
+            return true;
+          }
+          const wickLayerMap = hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
+          const sacTarget = [...ownSnails].sort((a, b) => {
+            const ap = getEffectivePowerToughness(state, a.instanceId, wickLayerMap)?.power ?? getFastInstancePower(a);
+            const bp = getEffectivePowerToughness(state, b.instanceId, wickLayerMap)?.power ?? getFastInstancePower(b);
+            if (bp !== ap) return bp - ap;
+            return (b.isToken ? 1 : 0) - (a.isToken ? 1 : 0);
+          })[0];
+          sacPower = Math.max(
+            0,
+            getEffectivePowerToughness(state, sacTarget.instanceId, wickLayerMap)?.power ?? getFastInstancePower(sacTarget)
+          );
+          moveCardToZone(state, sacTarget.instanceId, 'graveyard', {
+            events,
+            onDied: (deadId, deadCtrl, prevFace) =>
+              cb.fireTrigger(
+                state,
+                'dies',
+                { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+                events
+              ),
+          });
+          emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: sacTarget.instanceId, actorPlayerId: controllerId }, events);
+        }
+        if (sacPower > 0) {
+          for (const opp of state.players) {
+            if (opp.id === controllerId || opp.eliminated) continue;
+            const dmgRep = applyDamageReplacements(
+              state,
+              stackItem.sourceInstanceId,
+              { kind: 'player', id: opp.id },
+              sacPower,
+              false
+            );
+            if (!dmgRep.prevented && dmgRep.finalAmount > 0) {
+              const lifeRep = applyLifeChangeReplacements(state, opp.id, -dmgRep.finalAmount);
+              if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
+                opp.life += lifeRep.finalDelta;
+                recordTurnLifeChange(state, opp.id, lifeRep.finalDelta);
+                if (lifeRep.finalDelta < 0) {
+                  emitTrigger(cb, state, 'lose_life', { actorPlayerId: opp.id, xValue: Math.abs(lifeRep.finalDelta) }, events);
+                }
+              }
+              events.push(`${stackItem.cardName} deals ${dmgRep.finalAmount} damage to ${opp.name}.`);
+            }
+          }
+          cb.drawCards(state, controllerId, sacPower, events);
         }
         return true;
       }

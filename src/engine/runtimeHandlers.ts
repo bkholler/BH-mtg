@@ -15,6 +15,7 @@ import {
   getSelectedModeClauses,
   hasActiveLayerEffects,
   hasKeyword,
+  hasPrintedChangeling,
   isActiveCreature,
   isActivePlaneswalker,
   isArtifact,
@@ -4004,11 +4005,7 @@ export function executeExtendedScriptedHandler(
           if (!c || isPhasedOut(c) || c.controllerId !== controllerId || c.tapped) return false;
           if (c.instanceId === stackItem.sourceInstanceId) return false;
           const tl = c.card.typeLine.toLowerCase();
-          return (
-            /\belf\b/i.test(tl) ||
-            c.card.keywords.some((k) => k.toLowerCase() === 'changeling') ||
-            /\bchangeling\b/i.test(c.card.oracleText ?? '')
-          );
+          return /\belf\b/i.test(tl) || hasPrintedChangeling(c.card);
         });
       if (untappedElves.length < 10) {
         events.push(`Lathril, Blade of the Elves requires 10 other untapped Elves (only ${untappedElves.length} available).`);
@@ -4138,11 +4135,7 @@ export function executeExtendedScriptedHandler(
       const attackingDragons = state.combat.attackers.filter((atk) => {
         const c = state.cards[atk.attackerId];
         if (!c || c.controllerId !== controllerId) return false;
-        return (
-          /\bdragon\b/i.test(c.card.typeLine) ||
-          c.card.keywords.some((k) => k.toLowerCase() === 'changeling') ||
-          /\bchangeling\b/i.test(c.card.oracleText ?? '')
-        );
+        return /\bdragon\b/i.test(c.card.typeLine) || hasPrintedChangeling(c.card);
       }).length;
       const drawCount = attackingDragons > 0 ? attackingDragons : 1;
       cb.drawCards(state, controllerId, drawCount, events);
