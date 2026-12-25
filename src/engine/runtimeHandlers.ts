@@ -269,6 +269,9 @@ export interface ExtendedRuntimeCallbacks {
     tappedInstanceId: string,
     events: string[]
   ) => void;
+  onNineLivesPrevent?: (state: GameState, nineLivesId: string, events: string[]) => void;
+  onSpiritLinkDamage?: (state: GameState, sourceInstanceId: string, dealtAmount: number, events: string[]) => void;
+  onSunDropletDamage?: (state: GameState, damagedPlayerId: string, dealtAmount: number, events: string[]) => void;
 }
 
 /**
@@ -445,6 +448,44 @@ export const IMPLEMENTED_STATIC_ENGINE_IDS: ReadonlySet<string> = new Set<string
   'static_engine:honest_work',
   'static_engine:devotion_not_creature',
   'static_engine:abomination_cda',
+  'static_engine:curse_of_exhaustion',
+  'static_engine:aether_tunnel',
+  'static_engine:alpha_authority',
+  'static_engine:ancestral_mask',
+  'static_engine:animal_boneyard',
+  'static_engine:auramancers_guise',
+  'static_engine:combat_research',
+  'static_engine:cant_attack_or_block_enchanted',
+  'static_engine:umbra_armor',
+  'static_engine:invisibility_walls_only',
+  'static_engine:on_serras_wings',
+  'static_engine:shardmages_rescue',
+  'static_engine:shielding_plax',
+  'static_engine:spirit_link_damage',
+  'static_engine:travelers_cloak',
+  'static_engine:unable_to_scream',
+  'static_engine:underworld_connections',
+  'static_engine:illusionists_bracers',
+  'static_engine:elderfang_venom',
+  'static_engine:legions_initiative',
+  'static_engine:nine_lives',
+  'static_engine:nowhere_to_run',
+  'static_engine:paladin_class',
+  'static_engine:solitary_sanctuary_tap',
+  'static_engine:torture_pit',
+  'static_engine:trouble_in_pairs_skip_extra',
+  'static_engine:verity_circle_tap',
+  'static_engine:banner_of_kinship',
+  'static_engine:cursed_mirror',
+  'static_engine:cant_be_sacrificed',
+  'static_engine:key_to_the_city_untap',
+  'static_engine:mirror_box',
+  'static_engine:enter_under_opponent_control',
+  'static_engine:profane_memento',
+  'static_engine:sun_droplet_damage',
+  'static_engine:double_life_gain',
+  'static_engine:ashiok_life_exile',
+  'static_engine:planeswalker_loyalty_scripted',
 ]);
 
 function nextDetId(state: GameState, prefix: string, salt = 0): string {

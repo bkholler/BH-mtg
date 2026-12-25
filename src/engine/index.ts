@@ -150,6 +150,7 @@ export { TOP500_STAPLE_NAMES } from './staplesTop500';
 export { TOP2000_STAPLE_NAMES } from './staplesTop2000';
 export { COMMANDERS_TOP1000_NAMES } from './commandersTop1000';
 export { COMMANDERS_TOP2000_NAMES } from './commandersTop2000';
+export { FDTOMLIN_NON_CREATURE_NAMES } from './fdtomlinNonCreatures';
 export { classifyCardCoverage } from './compilerPatterns';
 export {
   executeDynamicScriptedHandler,

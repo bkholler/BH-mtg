@@ -13,6 +13,7 @@ import type {
 } from '@/types';
 import {
   effectBelongsToActiveFace,
+  getActiveFaceTypeLine,
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasActiveLayerEffects,
@@ -583,6 +584,9 @@ function isHostileAuraCard(card: CardData): boolean {
     nameLower === "kenrith's transformation" ||
     nameLower === 'lignify' ||
     nameLower === 'pacifism' ||
+    nameLower === 'dreadful apathy' ||
+    nameLower === 'curse of chains' ||
+    nameLower === 'narcolepsy' ||
     nameLower === 'witness protection' ||
     nameLower === 'frogify' ||
     nameLower === 'overwhelming splendor'
@@ -1413,6 +1417,11 @@ function chooseTargetForBotSpell(
   }
 
   if (reqKind === 'player') {
+    // Paradox Haze grants the enchanted player an extra upkeep — always enchant SELF!
+    if (card.card.name.trim().toLowerCase() === 'paradox haze') {
+      const selfRef = legalTargets.find((r) => r.type === 'player' && r.playerId === botId);
+      if (selfRef) return [selfRef];
+    }
     const burnAmt = getDirectPlayerBurnAmount(card.card, compiled.effects);
     const oppRefs = legalTargets
       .filter((r): r is { type: 'player'; playerId: string } => r.type === 'player' && r.playerId !== botId)
@@ -1674,6 +1683,34 @@ function canBotPayActivatedEffect(
   const isMainPhase = state.phase === 'precombat_main' || state.phase === 'postcombat_main';
   if (checkActivationRestrictions(state, perm, eff, isActive, isMainPhase)) return false;
 
+  // Wave F1 safety guards: room doors, Isochron Scepter imprint, Rhys Elf sacrifice, Legion's Initiative self-wipe
+  const roomDoor = eff.actions.find(
+    (a): a is { type: 'scripted_handler'; scriptId: string } =>
+      a.type === 'scripted_handler' && a.scriptId.startsWith('v4:f1_unlock_room_door:')
+  );
+  if (roomDoor) {
+    if (!isActive || !isMainPhase || state.stack.length > 0) return false;
+    const dIdx = roomDoor.scriptId.endsWith(':1') ? '1' : '0';
+    if (getInternalTagValue(perm, `room_door_${dIdx}`) === '1') return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_isochron_copy_cast')) {
+    const impId = getInternalTagValue(perm, 'imprinted_card_id');
+    if (!impId || state.cards[impId]?.zone !== 'exile') return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_rhys_regen')) {
+    const hasOtherElf = state.zones.battlefield.some((bid) => {
+      if (bid === perm.instanceId) return false;
+      const e = state.cards[bid];
+      if (!e || isPhasedOut(e) || e.controllerId !== bot.id) return false;
+      const tl = boardLayerMap?.[bid]?.typeLine ?? getActiveFaceTypeLine(e);
+      return tl.toLowerCase().includes('elf');
+    });
+    if (!hasOtherElf) return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_legions_initiative_act')) {
+    return false;
+  }
+
   if (eff.activationCost?.tap) {
     if (perm.tapped) return false;
     if (
@@ -1685,7 +1722,11 @@ function canBotPayActivatedEffect(
     }
   }
   if (eff.activationCost?.mana) {
-    const actCost = parseManaCost(eff.activationCost.mana);
+    const rawActCost = parseManaCost(eff.activationCost.mana);
+    const actCost =
+      eff.id === 'f1_hyldas_crown_tap' && isActive && rawActCost.generic >= 1
+        ? { ...rawActCost, generic: rawActCost.generic - 1 }
+        : rawActCost;
     // Reject {X} activated costs: ACTIVATE_ABILITY has no xValue field (would activate at X=0 or infinite-loop!)
     if (actCost.xCount > 0) return false;
     const abilitySpendCtx = {
@@ -2008,6 +2049,12 @@ function computeBotBlockers(
     const priorCmdDmg = attackingPlayer && isCommander ? (bot.commanderDamageTaken[atk.attackerId] ?? 0) : 0;
     const isCmdLethal = attackingPlayer && isCommander && priorCmdDmg + playerDmg >= cmdThreshold;
     const isPoisonLethal = attackingPlayer && poison > 0 && bot.poison + poison >= poisonThreshold;
+    const maxOnePerAttacker = state.zones.battlefield.some((aid) => {
+      const a = state.cards[aid];
+      if (!a || isPhasedOut(a) || a.faceDown || a.attachedTo !== atk.attackerId) return false;
+      if (ctx.stats.get(aid)?.abilitiesRemoved) return false;
+      return a.card.name.trim().toLowerCase() === 'alpha authority';
+    });
     return {
       atk,
       attackerId: atk.attackerId,
@@ -2023,6 +2070,7 @@ function computeBotBlockers(
       threat: st?.threat ?? 0,
       menace: Boolean(st?.menace),
       trample: Boolean(st?.trample),
+      maxOnePerAttacker,
     };
   });
 
@@ -2107,6 +2155,7 @@ function computeBotBlockers(
       if (!stillLethal) break;
 
       const cands = (legalBlockersByAttacker.get(a.attackerId) ?? []).filter((bid) => !usedBlockers.has(bid));
+      if (a.menace && a.maxOnePerAttacker) continue;
       if (a.menace) {
         if (cands.length >= 2) {
           const sim = simulateCombatBlock(ctx, a.attackerId, [cands[0], cands[1]]);
@@ -2144,6 +2193,7 @@ function computeBotBlockers(
         (bid) => !usedBlockers.has(bid)
       );
       if (candidates.length === 0) continue;
+      if (a.menace && a.maxOnePerAttacker) continue;
       if (a.menace && candidates.length < 2) continue;
 
       if (a.menace) {
@@ -2237,7 +2287,7 @@ function computeBotBlockers(
     }
 
     // 1d. Profitable 2-blocker gang-block (bounded pool <= 8)
-    if (cands.length >= 2) {
+    if (cands.length >= 2 && !a.maxOnePerAttacker) {
       let bestPair: { pair: [string, string]; score: number } | null = null;
       const pool = cands.slice(0, 8);
       for (let i = 0; i < pool.length; i++) {
@@ -2298,6 +2348,7 @@ function computeBotBlockers(
 
     for (const a of playerAttackers) {
       const currentAssigned = assignedByAttacker.get(a.attackerId)!;
+      if (a.maxOnePerAttacker && (currentAssigned.length >= 1 || a.menace)) continue;
       if (currentAssigned.length > 0 && !a.trample) continue;
 
       const curSim = simByAttacker.get(a.attackerId)!;

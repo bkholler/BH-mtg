@@ -635,7 +635,13 @@ export function effectBelongsToActiveFace(
   allEffects?: readonly CompiledCardEffect[]
 ): boolean {
   const card = instance.card;
-  if (card.layout === 'split' || card.layout === 'adventure') return true;
+  if (
+    card.layout === 'split' ||
+    card.layout === 'adventure' ||
+    card.typeLine.toLowerCase().includes('room')
+  ) {
+    return true;
+  }
   const isDfc =
     card.name.includes(' // ') ||
     card.typeLine.includes(' // ') ||
@@ -1076,6 +1082,21 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   'rimefeather owl',
   'swampbenders',
   "luxior, giada's gift",
+  'ancestral mask',
+  "auramancer's guise",
+  'combat research',
+  "on serra's wings",
+  "shardmage's rescue",
+  "traveler's cloak",
+  'unable to scream',
+  'elderfang venom',
+  "legion's initiative",
+  'paladin class',
+  'mirror box',
+  'banner of kinship',
+  'cursed mirror',
+  'indestructibility',
+  'minas morgul, dark fortress',
 ]);
 
 const LAYER_ORACLE_PATTERN =
@@ -1211,8 +1232,12 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
         (inst.counters['__switch_pt'] ?? 0) > 0 ||
         (inst.counters['__sakashima_clone_active'] ?? 0) > 0 ||
         (inst.counters['__phased_out'] ?? 0) > 0 ||
+        (inst.counters['shadow'] ?? 0) > 0 ||
         (inst.notes &&
           (inst.notes.includes('__switch_pt') ||
+            inst.notes.includes('__oko_elk') ||
+            inst.notes.includes('__cursed_mirror_copy_turn:') ||
+            inst.notes.includes('__minas_morgul_wraith') ||
             inst.notes.includes('phased_out') ||
             inst.notes.includes('__enduring_enchantment_only') ||
             inst.notes.includes('__added_subtype_bear') ||
@@ -1252,9 +1277,13 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
       (perm.removedKeywords && perm.removedKeywords.length > 0) ||
       (perm.counters['__switch_pt'] ?? 0) > 0 ||
       (perm.counters['__sakashima_clone_active'] ?? 0) > 0 ||
+      (perm.counters['shadow'] ?? 0) > 0 ||
       Boolean(
         perm.notes &&
           (perm.notes.includes('__switch_pt') ||
+            perm.notes.includes('__oko_elk') ||
+            perm.notes.includes('__cursed_mirror_copy_turn:') ||
+            perm.notes.includes('__minas_morgul_wraith') ||
             perm.notes.includes('polymorphists_jest_turn:') ||
             perm.notes.includes('liquimetal_artifact_turn:') ||
             perm.notes.includes('color_override_eot:') ||
@@ -1324,9 +1353,13 @@ export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
       (perm.removedKeywords && perm.removedKeywords.length > 0) ||
       (perm.counters['__switch_pt'] ?? 0) > 0 ||
       (perm.counters['__sakashima_clone_active'] ?? 0) > 0 ||
+      (perm.counters['shadow'] ?? 0) > 0 ||
       Boolean(
         perm.notes &&
           (perm.notes.includes('__switch_pt') ||
+            perm.notes.includes('__oko_elk') ||
+            perm.notes.includes('__cursed_mirror_copy_turn:') ||
+            perm.notes.includes('__minas_morgul_wraith') ||
             perm.notes.includes('polymorphists_jest_turn:') ||
             perm.notes.includes('liquimetal_artifact_turn:') ||
             perm.notes.includes('color_override_eot:') ||
@@ -1469,6 +1502,7 @@ export function boardMayHaveAbilityRemoval(state: GameState): boolean {
       (perm.notes.includes('abilities_removed') ||
         perm.notes.includes('dress_down') ||
         perm.notes.includes('polymorphists_jest_turn:') ||
+        perm.notes.includes('__oko_elk') ||
         perm.notes.includes('elk'))
     ) {
       return true;

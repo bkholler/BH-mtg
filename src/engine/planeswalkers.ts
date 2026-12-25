@@ -501,28 +501,85 @@ export function activateLoyaltyAbility(
   };
   const compiled = compileCard(syntheticAbilityCard);
   let compiledEffects = compiled.effects.filter((e) => e.timing === 'spell_resolution');
-  // Dedicated Planeswalker loyalty ability handlers for complex replacement/multi-target text (e.g. Jeska, Thrice Reborn)
+  // Dedicated Planeswalker loyalty ability handlers for complex replacement/multi-target/emblem/modal text
   const abLower = ability.text.toLowerCase();
+  const pwNameLower = inst.card.name.trim().toLowerCase();
+  const makeScriptedLoyalty = (id: string, scriptId: string) => [
+    {
+      id,
+      timing: 'spell_resolution' as const,
+      tier: 'scripted' as const,
+      description: ability.text,
+      actions: [{ type: 'scripted_handler' as const, scriptId }],
+    },
+  ];
+  let forcedScripted = false;
   if (/deals\s+triple\s+that\s+damage\s+to\s+that\s+player\s+instead/.test(abLower)) {
-    compiledEffects = [
-      {
-        id: 'pw_jeska_triple_combat',
-        timing: 'spell_resolution',
-        tier: 'scripted',
-        description: ability.text,
-        actions: [{ type: 'scripted_handler', scriptId: 'v4:jeska_triple_combat_damage' }],
-      },
-    ];
+    compiledEffects = makeScriptedLoyalty('pw_jeska_triple_combat', 'v4:jeska_triple_combat_damage');
+    forcedScripted = true;
   } else if (/deals\s+x\s+damage\s+to\s+each\s+of\s+up\s+to\s+three\s+targets/.test(abLower)) {
-    compiledEffects = [
-      {
-        id: 'pw_jeska_minus_x_damage',
-        timing: 'spell_resolution',
-        tier: 'scripted',
-        description: ability.text,
-        actions: [{ type: 'scripted_handler', scriptId: 'v4:jeska_minus_x_damage' }],
-      },
-    ];
+    compiledEffects = makeScriptedLoyalty('pw_jeska_minus_x_damage', 'v4:jeska_minus_x_damage');
+    forcedScripted = true;
+  } else if (pwNameLower === 'ashiok, wicked manipulator') {
+    if (abilityIndex === 0) {
+      compiledEffects = makeScriptedLoyalty('pw_ashiok_p1', 'v4:f1_ashiok_p1');
+      forcedScripted = true;
+    } else if (abilityIndex === 1) {
+      compiledEffects = makeScriptedLoyalty('pw_ashiok_m2', 'v4:f1_ashiok_m2');
+      forcedScripted = true;
+    } else if (abilityIndex === 2) {
+      compiledEffects = makeScriptedLoyalty('pw_ashiok_m7', 'v4:f1_ashiok_m7');
+      forcedScripted = true;
+    }
+  } else if (pwNameLower === 'jace, wielder of mysteries') {
+    if (abilityIndex === 0) {
+      compiledEffects = makeScriptedLoyalty('pw_jace_wielder_p1', 'v4:f1_jace_wielder_p1');
+      forcedScripted = true;
+    } else if (abilityIndex === 1) {
+      compiledEffects = makeScriptedLoyalty('pw_jace_wielder_m8', 'v4:f1_jace_wielder_m8');
+      forcedScripted = true;
+    }
+  } else if (pwNameLower === 'karn, scion of urza') {
+    if (abilityIndex === 0) {
+      compiledEffects = makeScriptedLoyalty('pw_karn_p1', 'v4:f1_karn_p1');
+      forcedScripted = true;
+    } else if (abilityIndex === 1) {
+      compiledEffects = makeScriptedLoyalty('pw_karn_m1', 'v4:f1_karn_m1');
+      forcedScripted = true;
+    } else if (abilityIndex === 2) {
+      compiledEffects = makeScriptedLoyalty('pw_karn_m2', 'v4:f1_karn_m2');
+      forcedScripted = true;
+    }
+  } else if (pwNameLower === 'oko, thief of crowns') {
+    if (abilityIndex === 0) {
+      compiledEffects = makeScriptedLoyalty('pw_oko_p2', 'v4:f1_oko_p2');
+      forcedScripted = true;
+    } else if (abilityIndex === 1) {
+      compiledEffects = makeScriptedLoyalty('pw_oko_p1', 'v4:f1_oko_p1');
+      forcedScripted = true;
+    } else if (abilityIndex === 2) {
+      compiledEffects = makeScriptedLoyalty('pw_oko_m5', 'v4:f1_oko_m5');
+      forcedScripted = true;
+    }
+  } else if (pwNameLower === 'tamiyo, the moon sage') {
+    if (abilityIndex === 0) {
+      compiledEffects = makeScriptedLoyalty('pw_tamiyo_p1', 'v4:f1_tamiyo_p1');
+      forcedScripted = true;
+    } else if (abilityIndex === 1) {
+      compiledEffects = makeScriptedLoyalty('pw_tamiyo_m2', 'v4:f1_tamiyo_m2');
+      forcedScripted = true;
+    } else if (abilityIndex === 2) {
+      compiledEffects = makeScriptedLoyalty('pw_tamiyo_m8', 'v4:f1_tamiyo_m8');
+      forcedScripted = true;
+    }
+  } else if (pwNameLower === 'tasha, the witch queen') {
+    if (abilityIndex === 0) {
+      compiledEffects = makeScriptedLoyalty('pw_tasha_p1', 'v4:f1_tasha_p1');
+      forcedScripted = true;
+    } else if (abilityIndex === 1) {
+      compiledEffects = makeScriptedLoyalty('pw_tasha_m3', 'v4:f1_tasha_m3');
+      forcedScripted = true;
+    }
   }
   const hasAutomatedEffects =
     compiledEffects.length > 0 &&
@@ -542,7 +599,7 @@ export function activateLoyaltyAbility(
     abilityText: `${resolvedCostLabel}: ${ability.text}`,
     targets: options?.targets ? options.targets.map((t) => ({ ...t })) : [],
     xValue: ability.isX ? (xValue ?? 0) : undefined,
-    automationTier: hasAutomatedEffects ? compiled.tier : 'manual',
+    automationTier: forcedScripted ? 'scripted' : hasAutomatedEffects ? compiled.tier : 'manual',
     compiledEffects: hasAutomatedEffects ? compiledEffects : undefined,
     requiresManualResolution: !hasAutomatedEffects,
     createdAtTurn: state.turnNumber,

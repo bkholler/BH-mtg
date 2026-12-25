@@ -74,6 +74,8 @@ export interface DamageReplacementResult {
   /** If set (Vigor), prevented damage is converted into this many +1/+1 counters on `vigorTargetId`. */
   vigorTargetId?: string;
   vigorCounterCount?: number;
+  /** If set (Nine Lives), damage was prevented and 1 incarnation counter must be placed on this Nine Lives permanent. */
+  nineLivesId?: string;
   /** Populated when Deflecting Palm / Comeuppance prevents damage and reflects that much damage to the source's controller or creature. */
   reflectedDamage?: {
     amount: number;
@@ -638,6 +640,11 @@ const DAMAGE_REPLACEMENT_BF_NAMES = new Set([
   "valkmira, protector's shield",
   'ancient adamantoise',
   'vigor',
+  'nine lives',
+  'spiked corridor // torture pit',
+  'spiked corridor',
+  'torture pit',
+  'sword of wealth and power',
 ]);
 
 const LIFE_REPLACEMENT_BF_NAMES = new Set([
@@ -649,6 +656,7 @@ const LIFE_REPLACEMENT_BF_NAMES = new Set([
   'boon reflection',
   "alhammarret's archive",
   'angel of vitality',
+  'the wind crystal',
 ]);
 
 const ENTERED_TAPPED_BF_NAMES = new Set([
@@ -1715,6 +1723,38 @@ export function applyDamageReplacements(
           };
         }
       }
+      // Nine Lives: "If a source would deal damage to you, prevent that damage and put an incarnation counter on this enchantment."
+      const nineLives = activePerms.find(
+        (p) => p.lowerName === 'nine lives' && p.inst.controllerId === target.id
+      );
+      if (nineLives) {
+        return {
+          finalAmount: 0,
+          prevented: true,
+          appliedSources: [nineLives.inst.card.name],
+          nineLivesId: nineLives.inst.instanceId,
+        };
+      }
+    }
+
+    // Sword of Wealth and Power (CR 702.16e): Protection from instants and from sorceries prevents damage from instant/sorcery sources
+    if (target.kind === 'creature' && sourceInstanceId) {
+      const srcForProt = state.cards[sourceInstanceId];
+      const tgtComp = computed[target.id];
+      const srcTl = srcForProt?.card.typeLine.toLowerCase() ?? '';
+      const srcIsInst = srcTl.includes('instant');
+      const srcIsSorc = srcTl.includes('sorcery');
+      if (
+        tgtComp &&
+        ((srcIsInst && hasKeyword(tgtComp.keywords, 'protection from instants')) ||
+          (srcIsSorc && hasKeyword(tgtComp.keywords, 'protection from sorceries')))
+      ) {
+        return {
+          finalAmount: 0,
+          prevented: true,
+          appliedSources: ['Protection'],
+        };
+      }
     }
 
     // Dolmen Gate: Prevent all combat damage that would be dealt to attacking creatures you control.
@@ -1956,6 +1996,25 @@ export function applyDamageReplacements(
       continue;
     }
 
+    // Spiked Corridor // Torture Pit (right door unlocked): +2 noncombat damage from sources you control to an opponent
+    if (
+      (lowerName === 'spiked corridor // torture pit' ||
+        lowerName === 'spiked corridor' ||
+        lowerName === 'torture pit') &&
+      !isCombat &&
+      controlsSource &&
+      effectiveTarget.kind === 'player' &&
+      targetIsOpponentSide
+    ) {
+      const doorUnlocked =
+        readInternalTag(inst.notes, 'room_door_1') === '1' ||
+        inst.activeFaceIndex === 1;
+      if (doorUnlocked) {
+        additives.push({ bonus: 2, source: 'Torture Pit' });
+      }
+      continue;
+    }
+
     // Valkmira, Protector's Shield (back face of Reidane): prevent 1 damage from opponent's source to you/your permanents
     if (
       (lowerName === "reidane, god of the worthy // valkmira, protector's shield" &&
@@ -2143,7 +2202,8 @@ export function applyLifeChangeReplacements(
         inst.controllerId === playerId &&
         (lowerName === 'rhox faithmender' ||
           lowerName === 'boon reflection' ||
-          lowerName === "alhammarret's archive")
+          lowerName === "alhammarret's archive" ||
+          lowerName === 'the wind crystal')
       ) {
         finalDelta *= 2;
         appliedSources.push(inst.card.name);

@@ -189,6 +189,15 @@ const NAMED_LAYER_6_OR_7_SOURCES = new Set([
   'lignify',
   "kenrith's transformation",
   'song of the dryads',
+  'unable to scream',
+  'ancestral mask',
+  "auramancer's guise",
+  'combat research',
+  'elderfang venom',
+  "legion's initiative",
+  'paladin class',
+  'mirror box',
+  'banner of kinship',
 ]);
 
 interface ParsedTypeLine {
@@ -1506,6 +1515,73 @@ function collectLayer4Effects(
       continue;
     }
 
+    // Oko, Thief of Crowns (+1 indefinite Layer 4): Becomes a green Elk creature (loses other card/creature types)
+    if (getStringNoteTag(src.instance.notes, '__oko_elk') === '1') {
+      const elkTurn = getNumericNoteTag(src.instance.notes, '__oko_elk_turn') ?? src.timestamp.turn;
+      const elkSeq = getNumericNoteTag(src.instance.notes, '__oko_elk_seq') ?? src.timestamp.order;
+      const elkTs: LayerTimestamp = { turn: elkTurn, order: elkSeq, subOrder: src.bfIndex };
+      effects.push({
+        id: `L4_oko_elk_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: 'Oko, Thief of Crowns',
+        description: 'Becomes an Elk creature.',
+        timestamp: elkTs,
+        requiresSourceAbilities: false,
+        canCauseDependency: true,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          w.cardTypes = ['Creature'];
+          w.subtypes = ['Elk'];
+          w.canonicalTypeLine = null;
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: 'Oko, Thief of Crowns',
+              description: 'Becomes an Elk creature.',
+              timestamp: elkTs,
+            });
+          }
+        },
+      });
+    }
+
+    // Minas Morgul, Dark Fortress (Layer 4): While creature has a shadow counter, it is a Wraith in addition to its other types
+    if (
+      (src.instance.counters['shadow'] ?? 0) > 0 &&
+      getStringNoteTag(src.instance.notes, '__minas_morgul_wraith') === '1'
+    ) {
+      effects.push({
+        id: `L4_minas_morgul_wraith_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: 'Minas Morgul, Dark Fortress',
+        description: 'Is a Wraith in addition to its other types.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: false,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          addUnique(w.subtypes, 'Wraith');
+          w.canonicalTypeLine = null;
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: 'Minas Morgul, Dark Fortress',
+              description: 'Gains subtype Wraith.',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+    }
+
     // Kenrith's Transformation (Layer 4): Enchanted creature is an Elk creature (loses all other card/creature types)
     if (lowerName === "kenrith's transformation" && src.instance.attachedTo) {
       const hostId = src.instance.attachedTo;
@@ -1594,6 +1670,78 @@ function collectLayer4Effects(
       });
       continue;
     }
+    // Unable to Scream (Layer 4): Enchanted creature is a Toy artifact creature in addition to its other types
+    if (lowerName === 'unable to scream' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L4_unable_to_scream_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted creature is a Toy artifact creature in addition to its other types.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: true,
+        getAffectedIds: (wMap) => {
+          const h = wMap.get(hostId);
+          return h && !h.phasedOut && h.instance.zone === 'battlefield' ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const h = wMap.get(hostId);
+          if (!h || h.phasedOut || h.instance.zone !== 'battlefield') return;
+          addUnique(h.cardTypes, 'Artifact');
+          addUnique(h.cardTypes, 'Creature');
+          addUnique(h.subtypes, 'Toy');
+          h.canonicalTypeLine = null;
+          if (recordLog) {
+            h.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Becomes a Toy Artifact Creature in addition to its other types.',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
+    // On Serra's Wings (Layer 4): Enchanted creature is legendary
+    if (lowerName === "on serra's wings" && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L4_on_serras_wings_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted creature is legendary.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) => {
+          const h = wMap.get(hostId);
+          return h && !h.phasedOut && h.instance.zone === 'battlefield' ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const h = wMap.get(hostId);
+          if (!h || h.phasedOut || h.instance.zone !== 'battlefield') return;
+          addUnique(h.supertypes, 'Legendary');
+          h.canonicalTypeLine = null;
+          if (recordLog) {
+            h.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Becomes Legendary.',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
     // Luxior, Giada's Gift (Layer 4): Equipped planeswalker isn't a planeswalker and is a creature in addition to its other types.
     if (lowerName === "luxior, giada's gift" && src.instance.attachedTo) {
       const hostId = src.instance.attachedTo;
@@ -1866,12 +2014,23 @@ function collectLayer4Effects(
 function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardState>): void {
   const colorChangers: Array<{
     src: WorkingCardState;
-    kind: 'mycosynth_lattice' | 'kenriths_transformation' | 'song_of_the_dryads';
+    kind: 'mycosynth_lattice' | 'kenriths_transformation' | 'song_of_the_dryads' | 'oko_elk';
+    ts?: LayerTimestamp;
   }> = [];
 
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
-    if (!src || src.phasedOut || src.abilitiesRemoved || src.instance.faceDown) continue;
+    if (!src || src.phasedOut) continue;
+    if (getStringNoteTag(src.instance.notes, '__oko_elk') === '1') {
+      const elkTurn = getNumericNoteTag(src.instance.notes, '__oko_elk_turn') ?? src.timestamp.turn;
+      const elkSeq = getNumericNoteTag(src.instance.notes, '__oko_elk_seq') ?? src.timestamp.order;
+      colorChangers.push({
+        src,
+        kind: 'oko_elk',
+        ts: { turn: elkTurn, order: elkSeq, subOrder: src.bfIndex },
+      });
+    }
+    if (src.abilitiesRemoved || src.instance.faceDown) continue;
     const low = src.activeName.trim().toLowerCase();
     if (low === 'mycosynth lattice') {
       colorChangers.push({ src, kind: 'mycosynth_lattice' });
@@ -1882,9 +2041,20 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
     }
   }
 
-  colorChangers.sort((a, b) => compareTimestamps(a.src.timestamp, b.src.timestamp));
+  colorChangers.sort((a, b) => compareTimestamps(a.ts ?? a.src.timestamp, b.ts ?? b.src.timestamp));
 
   for (const eff of colorChangers) {
+    if (eff.kind === 'oko_elk') {
+      eff.src.colors = ['G'];
+      eff.src.appliedEffects.push({
+        layer: '5',
+        sourceInstanceId: eff.src.instance.instanceId,
+        sourceName: 'Oko, Thief of Crowns',
+        description: 'Becomes green.',
+        timestamp: eff.ts ?? eff.src.timestamp,
+      });
+      continue;
+    }
     if (eff.kind === 'mycosynth_lattice') {
       // Mycosynth Lattice: "All cards that aren't on the battlefield, spells, and permanents are colorless."
       for (const [, w] of working) {
@@ -2300,8 +2470,13 @@ function collectLayer6Effects(
       continue;
     }
 
-    // Lignify & Kenrith's Transformation (Layer 6): Enchanted creature loses all abilities
-    if ((lowerName === 'lignify' || lowerName === "kenrith's transformation") && src.instance.attachedTo) {
+    // Lignify, Kenrith's Transformation & Unable to Scream (Layer 6): Enchanted creature loses all abilities
+    if (
+      (lowerName === 'lignify' ||
+        lowerName === "kenrith's transformation" ||
+        lowerName === 'unable to scream') &&
+      src.instance.attachedTo
+    ) {
       const hostId = src.instance.attachedTo;
       effects.push({
         id: `L6_aura_strip_${bfId}`,
@@ -2805,8 +2980,204 @@ function collectLayer6Effects(
       continue;
     }
 
+    // Auramancer's Guise (Layer 6): Enchanted creature has vigilance
+    if (lowerName === "auramancer's guise" && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L6_auramancers_guise_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted creature has vigilance.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) => {
+          const h = wMap.get(hostId);
+          return h && !h.phasedOut && isWorkingCreature(h) ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const h = wMap.get(hostId);
+          if (!h || h.phasedOut || !isWorkingCreature(h)) return;
+          addKeywordToWorking(h, 'Vigilance');
+          if (recordLog) {
+            h.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Grants Vigilance.',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
+    // Combat Research (Layer 6): As long as enchanted creature is legendary, it has ward {1}
+    if (lowerName === 'combat research' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L6_combat_research_ward_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'As long as enchanted creature is legendary, it has ward {1}.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) => {
+          const h = wMap.get(hostId);
+          return h && !h.phasedOut && isWorkingCreature(h) && h.supertypes.includes('Legendary')
+            ? [hostId]
+            : [];
+        },
+        apply: (wMap, recordLog) => {
+          const h = wMap.get(hostId);
+          if (!h || h.phasedOut || !isWorkingCreature(h) || !h.supertypes.includes('Legendary')) return;
+          addKeywordToWorking(h, 'Ward {1}');
+          if (recordLog) {
+            h.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Grants Ward {1} (legendary).',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
+    // Shardmage's Rescue (Layer 6): As long as this Aura entered this turn, enchanted creature has hexproof
+    if (
+      lowerName === "shardmage's rescue" &&
+      src.instance.attachedTo &&
+      src.instance.enteredBattlefieldTurn === state.turnNumber
+    ) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L6_shardmages_rescue_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Enchanted creature has hexproof (entered this turn).',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) => {
+          const h = wMap.get(hostId);
+          return h && !h.phasedOut && isWorkingCreature(h) ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const h = wMap.get(hostId);
+          if (!h || h.phasedOut || !isWorkingCreature(h)) return;
+          addKeywordToWorking(h, 'Hexproof');
+          if (recordLog) {
+            h.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Grants Hexproof (entered this turn).',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+    }
+
+    // Traveler's Cloak (Layer 6): Enchanted creature has landwalk of the chosen land type
+    if (lowerName === "traveler's cloak" && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      const chosenLand = getStringNoteTag(src.instance.notes, '__chosen_land_type') ?? 'Island';
+      const walkKw = `${chosenLand.charAt(0).toUpperCase()}${chosenLand.slice(1).toLowerCase()}walk`;
+      effects.push({
+        id: `L6_travelers_cloak_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: `Enchanted creature has ${walkKw}.`,
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) => {
+          const h = wMap.get(hostId);
+          return h && !h.phasedOut && isWorkingCreature(h) ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const h = wMap.get(hostId);
+          if (!h || h.phasedOut || !isWorkingCreature(h)) return;
+          addKeywordToWorking(h, walkKw);
+          if (recordLog) {
+            h.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: `Grants ${walkKw}.`,
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
+    // Elderfang Venom (Layer 6): Attacking Elves you control have deathtouch
+    if (lowerName === 'elderfang venom') {
+      effects.push({
+        id: `L6_elderfang_venom_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Attacking Elves you control have deathtouch.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) =>
+          state.combat.attackers
+            .map((a) => a.attackerId)
+            .filter((id) => {
+              const w = wMap.get(id);
+              if (!w || w.phasedOut || !isWorkingCreature(w) || w.instance.controllerId !== src.instance.controllerId) {
+                return false;
+              }
+              return (
+                w.subtypes.some((s) => s.toLowerCase() === 'elf') ||
+                w.keywords.has('changeling')
+              );
+            }),
+        apply: (wMap, recordLog) => {
+          for (const a of state.combat.attackers) {
+            const w = wMap.get(a.attackerId);
+            if (!w || w.phasedOut || !isWorkingCreature(w) || w.instance.controllerId !== src.instance.controllerId) {
+              continue;
+            }
+            const isElf =
+              w.subtypes.some((s) => s.toLowerCase() === 'elf') ||
+              w.keywords.has('changeling');
+            if (!isElf) continue;
+            addKeywordToWorking(w, 'Deathtouch');
+            if (recordLog) {
+              w.appliedEffects.push({
+                layer: '6',
+                sourceInstanceId: bfId,
+                sourceName: src.activeName,
+                description: 'Grants Deathtouch (attacking Elf).',
+                timestamp: src.timestamp,
+              });
+            }
+          }
+        },
+      });
+      continue;
+    }
+
     // Generic compiled static_anthem keyword grants (e.g. Levitation, Fervor, custom Equipment/Auras/Lords)
     if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName)) {
+      const allowsNonCreatureHost =
+        lowerName === 'indestructibility' ||
+        /\benchant\s+permanent\b/i.test(src.activeOracleText);
       const l6Anthems = getLayerCardStaticMeta(src).l6Anthems;
       for (let i = 0; i < l6Anthems.length; i++) {
         const anthem = l6Anthems[i];
@@ -2824,15 +3195,16 @@ function collectLayer6Effects(
           getAffectedIds: (wMap) =>
             state.zones.battlefield.filter((id) => {
               const w = wMap.get(id);
-              if (!w || w.phasedOut || !isWorkingCreature(w)) return false;
+              if (!w || w.phasedOut) return false;
+              if (scope === 'equipped_or_enchanted') {
+                return src.instance.attachedTo === id && (allowsNonCreatureHost || isWorkingCreature(w));
+              }
+              if (!isWorkingCreature(w)) return false;
               if (scope === 'own_creatures') {
                 return w.instance.controllerId === src.instance.controllerId;
               }
               if (scope === 'other_own_creatures') {
                 return w.instance.controllerId === src.instance.controllerId && id !== bfId;
-              }
-              if (scope === 'equipped_or_enchanted') {
-                return src.instance.attachedTo === id;
               }
               return false;
             }),
@@ -2841,7 +3213,7 @@ function collectLayer6Effects(
               const hostId = src.instance.attachedTo;
               if (!hostId) return;
               const w = wMap.get(hostId);
-              if (!w || w.bfIndex < 0 || w.phasedOut || !isWorkingCreature(w)) return;
+              if (!w || w.bfIndex < 0 || w.phasedOut || (!allowsNonCreatureHost && !isWorkingCreature(w))) return;
               for (const kw of kwsToGrant) addKeywordToWorking(w, kw);
               if (recordLog) {
                 w.appliedEffects.push({
@@ -2885,6 +3257,69 @@ function collectLayer6Effects(
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
     if (!w || w.phasedOut) continue;
+
+    // Oko, Thief of Crowns (+1 indefinite Layer 6): loses all abilities
+    if (getStringNoteTag(w.instance.notes, '__oko_elk') === '1') {
+      const elkTurn = getNumericNoteTag(w.instance.notes, '__oko_elk_turn') ?? w.timestamp.turn;
+      const elkSeq = getNumericNoteTag(w.instance.notes, '__oko_elk_seq') ?? w.timestamp.order;
+      const elkTs: LayerTimestamp = { turn: elkTurn, order: elkSeq, subOrder: w.bfIndex };
+      effects.push({
+        id: `L6_oko_elk_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: 'Oko, Thief of Crowns',
+        description: 'Loses all abilities (Oko, Thief of Crowns).',
+        timestamp: elkTs,
+        requiresSourceAbilities: false,
+        canCauseDependency: true,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const target = wMap.get(bfId);
+          if (!target || target.phasedOut) return;
+          target.abilitiesRemoved = true;
+          target.keywords.clear();
+          target.producedMana = [];
+          if (recordLog) {
+            target.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: 'Oko, Thief of Crowns',
+              description: 'Loses all abilities.',
+              timestamp: elkTs,
+            });
+          }
+        },
+      });
+    }
+
+    // Shadow counter (CR 122.1b keyword counter — e.g. Minas Morgul, Dark Fortress)
+    if ((w.instance.counters['shadow'] ?? 0) > 0) {
+      effects.push({
+        id: `L6_shadow_counter_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: w.activeName,
+        description: 'Shadow counter grants Shadow.',
+        timestamp: w.timestamp,
+        requiresSourceAbilities: false,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const target = wMap.get(bfId);
+          if (!target || target.phasedOut) return;
+          addKeywordToWorking(target, 'Shadow');
+          if (recordLog) {
+            target.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: 'Shadow Counter',
+              description: 'Grants Shadow.',
+              timestamp: target.timestamp,
+            });
+          }
+        },
+      });
+    }
 
     const corruptedTag = !w.instance.faceDown ? getStringNoteTag(w.instance.notes, '__corrupted_shape') : undefined;
     if (corruptedTag) {
@@ -3826,11 +4261,16 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
       continue;
     }
 
-    // Lignify (0/4) & Kenrith's Transformation (3/3) Layer 7b base P/T
-    if ((lowerName === 'lignify' || lowerName === "kenrith's transformation") && src.instance.attachedTo) {
+    // Lignify (0/4), Kenrith's Transformation (3/3) & Unable to Scream (0/2) Layer 7b base P/T
+    if (
+      (lowerName === 'lignify' ||
+        lowerName === "kenrith's transformation" ||
+        lowerName === 'unable to scream') &&
+      src.instance.attachedTo
+    ) {
       const hostId = src.instance.attachedTo;
-      const setP = lowerName === 'lignify' ? 0 : 3;
-      const setT = lowerName === 'lignify' ? 4 : 3;
+      const setP = lowerName === "kenrith's transformation" ? 3 : 0;
+      const setT = lowerName === 'lignify' ? 4 : lowerName === 'unable to scream' ? 2 : 3;
       setters.push({
         sourceInstanceId: bfId,
         sourceName: src.activeName,
@@ -3871,6 +4311,23 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
         description: `Sets base power and toughness to ${setP}/${setT}.`,
       });
     }
+  }
+
+  // Oko, Thief of Crowns (+1 indefinite Layer 7b): sets base power and toughness to 3/3
+  for (const bfId of state.zones.battlefield) {
+    const w = working.get(bfId);
+    if (!w || w.phasedOut || getStringNoteTag(w.instance.notes, '__oko_elk') !== '1') continue;
+    const elkTurn = getNumericNoteTag(w.instance.notes, '__oko_elk_turn') ?? w.timestamp.turn;
+    const elkSeq = getNumericNoteTag(w.instance.notes, '__oko_elk_seq') ?? w.timestamp.order;
+    setters.push({
+      sourceInstanceId: bfId,
+      sourceName: 'Oko, Thief of Crowns',
+      timestamp: { turn: elkTurn, order: elkSeq, subOrder: w.bfIndex },
+      setPower: 3,
+      setToughness: 3,
+      matches: (t) => t.instance.instanceId === bfId && isWorkingCreature(t),
+      description: 'Sets base power and toughness to 3/3 (Oko, Thief of Crowns).',
+    });
   }
 
   // Animated creature lands Layer 7b base P/T
@@ -4121,6 +4578,225 @@ function applyLayer7cModifiersAndCounters(
         });
       }
       continue;
+    }
+
+    // Ancestral Mask: Enchanted creature gets +2/+2 for each other enchantment on the battlefield
+    if (lowerName === 'ancestral mask' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      let otherEnch = 0;
+      for (const bid of state.zones.battlefield) {
+        if (bid === bfId) continue;
+        const bw = working.get(bid);
+        if (bw && !bw.phasedOut && isWorkingEnchantment(bw)) otherEnch++;
+      }
+      if (otherEnch > 0) {
+        mods.push({
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          timestamp: src.timestamp,
+          powerDelta: otherEnch * 2,
+          toughnessDelta: otherEnch * 2,
+          matches: (t) => !t.phasedOut && t.instance.instanceId === hostId && isWorkingCreature(t),
+        });
+      }
+      continue;
+    }
+
+    // Auramancer's Guise: Enchanted creature gets +2/+2 for each Aura attached to it
+    if (lowerName === "auramancer's guise" && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      let auraCount = 0;
+      for (const bid of state.zones.battlefield) {
+        const bw = working.get(bid);
+        if (
+          bw &&
+          !bw.phasedOut &&
+          bw.instance.attachedTo === hostId &&
+          bw.subtypes.some((s) => s.toLowerCase() === 'aura')
+        ) {
+          auraCount++;
+        }
+      }
+      if (auraCount > 0) {
+        mods.push({
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          timestamp: src.timestamp,
+          powerDelta: auraCount * 2,
+          toughnessDelta: auraCount * 2,
+          matches: (t) => !t.phasedOut && t.instance.instanceId === hostId && isWorkingCreature(t),
+        });
+      }
+      continue;
+    }
+
+    // Combat Research: As long as enchanted creature is legendary, it gets +1/+1
+    if (lowerName === 'combat research' && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      mods.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        powerDelta: 1,
+        toughnessDelta: 1,
+        matches: (t) =>
+          !t.phasedOut &&
+          t.instance.instanceId === hostId &&
+          isWorkingCreature(t) &&
+          t.supertypes.includes('Legendary'),
+      });
+      continue;
+    }
+
+    // Legion's Initiative: Red creatures you control get +1/+0; White creatures you control get +0/+1
+    if (lowerName === "legion's initiative") {
+      mods.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        powerDelta: 1,
+        toughnessDelta: 0,
+        matches: (t) =>
+          !t.phasedOut &&
+          isWorkingCreature(t) &&
+          t.instance.controllerId === src.instance.controllerId &&
+          t.colors.includes('R'),
+      });
+      mods.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        powerDelta: 0,
+        toughnessDelta: 1,
+        matches: (t) =>
+          !t.phasedOut &&
+          isWorkingCreature(t) &&
+          t.instance.controllerId === src.instance.controllerId &&
+          t.colors.includes('W'),
+      });
+      continue;
+    }
+
+    // Paladin Class (Level 2+): Creatures you control get +1/+1
+    if (lowerName === 'paladin class') {
+      const curLvl = getNumericNoteTag(src.instance.notes, '__class_level') ?? 1;
+      if (curLvl >= 2) {
+        mods.push({
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          timestamp: src.timestamp,
+          powerDelta: 1,
+          toughnessDelta: 1,
+          matches: (t) =>
+            !t.phasedOut &&
+            isWorkingCreature(t) &&
+            t.instance.controllerId === src.instance.controllerId,
+        });
+      }
+      continue;
+    }
+
+    // Mirror Box: Legendary creatures you control get +1/+1; each nontoken creature you control gets +1/+1 for each other creature you control with the same name
+    if (lowerName === 'mirror box') {
+      mods.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        powerDelta: 1,
+        toughnessDelta: 1,
+        matches: (t) =>
+          !t.phasedOut &&
+          isWorkingCreature(t) &&
+          t.instance.controllerId === src.instance.controllerId &&
+          t.supertypes.includes('Legendary'),
+      });
+      const nameCounts = new Map<string, number>();
+      for (const bid of state.zones.battlefield) {
+        const bw = working.get(bid);
+        if (
+          !bw ||
+          bw.phasedOut ||
+          bw.instance.faceDown ||
+          bw.instance.controllerId !== src.instance.controllerId ||
+          !isWorkingCreature(bw)
+        ) {
+          continue;
+        }
+        const nm = bw.activeName.trim().toLowerCase();
+        if (nm) nameCounts.set(nm, (nameCounts.get(nm) ?? 0) + 1);
+      }
+      for (const bid of state.zones.battlefield) {
+        const bw = working.get(bid);
+        if (
+          !bw ||
+          bw.phasedOut ||
+          bw.instance.faceDown ||
+          bw.instance.isToken ||
+          bw.instance.controllerId !== src.instance.controllerId ||
+          !isWorkingCreature(bw)
+        ) {
+          continue;
+        }
+        const nm = bw.activeName.trim().toLowerCase();
+        const others = nm ? Math.max(0, (nameCounts.get(nm) ?? 0) - 1) : 0;
+        if (others > 0) {
+          mods.push({
+            sourceInstanceId: bfId,
+            sourceName: src.activeName,
+            timestamp: src.timestamp,
+            powerDelta: others,
+            toughnessDelta: others,
+            matches: (t) => t.instance.instanceId === bid,
+          });
+        }
+      }
+      continue;
+    }
+
+    // Banner of Kinship: Creatures you control of the chosen type get +1/+1 for each fellowship counter on it
+    if (lowerName === 'banner of kinship') {
+      const fellowship = src.instance.counters['fellowship'] ?? 0;
+      const chosenType = (getStringNoteTag(src.instance.notes, '__chosen_type') ?? '').trim().toLowerCase();
+      if (fellowship > 0 && chosenType) {
+        mods.push({
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          timestamp: src.timestamp,
+          powerDelta: fellowship,
+          toughnessDelta: fellowship,
+          matches: (t) =>
+            !t.phasedOut &&
+            isWorkingCreature(t) &&
+            t.instance.controllerId === src.instance.controllerId &&
+            (t.subtypes.some((s) => s.toLowerCase() === chosenType) ||
+              t.keywords.has('changeling')),
+        });
+      }
+      continue;
+    }
+
+    // Karnstruct token ("This token/creature gets +1/+1 for each artifact you control.")
+    if (
+      /gets\s+\+1\/\+1\s+for\s+each\s+artifact\s+you\s+control/i.test(src.activeOracleText) &&
+      isWorkingCreature(src)
+    ) {
+      let ownArtifacts = 0;
+      for (const bid of state.zones.battlefield) {
+        const bw = working.get(bid);
+        if (bw && !bw.phasedOut && bw.instance.controllerId === src.instance.controllerId && isWorkingArtifact(bw)) {
+          ownArtifacts++;
+        }
+      }
+      if (ownArtifacts > 0) {
+        mods.push({
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          timestamp: src.timestamp,
+          powerDelta: ownArtifacts,
+          toughnessDelta: ownArtifacts,
+          matches: (t) => t.instance.instanceId === bfId,
+        });
+      }
     }
 
     if (!NAMED_LAYER_6_OR_7_SOURCES.has(lowerName)) {
@@ -4658,8 +5334,15 @@ export function evaluateContinuousEffects(
     const appliedEffects: AppliedLayerEffect[] = [];
 
     // CR 613.2a / 707.5 Layer 1 Copy Effect: non-destructive Clone values applied in Layer 1 BEFORE Layer 4/6/7b!
-    // Supports BOTH structured `clone_card_types`/`clone_subtypes` tags AND `sakashima_copy_type` type-line tags!
-    if (instance.zone === 'battlefield' && (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0) {
+    // Supports BOTH structured `clone_card_types`/`clone_subtypes` tags AND `sakashima_copy_type` type-line tags
+    // as well as temporary until-EOT copy effects (Cursed Mirror)!
+    const isCursedMirrorCopy =
+      instance.zone === 'battlefield' &&
+      getStringNoteTag(instance.notes, '__cursed_mirror_copy_turn') === String(state.turnNumber);
+    if (
+      instance.zone === 'battlefield' &&
+      ((instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 || isCursedMirrorCopy)
+    ) {
       const readCloneTag = (key: string): string | undefined => {
         const notes = instance.notes;
         if (!notes) return undefined;

@@ -579,6 +579,7 @@ function normalizeV4Condition(raw: string): string | null {
   if (!c) return null;
 
   if (/\ba\s+creature\s+died\s+this\s+turn\b/.test(c) || c === 'morbid') return 'morbid';
+  if (/\ba\s+card\s+was\s+(?:put\s+into\s+exile|exiled)\s+this\s+turn\b/.test(c)) return 'card_exiled_this_turn';
   if (/\byou\s+control\s+three\s+or\s+more\s+artifacts\b/.test(c) || c === 'metalcraft') return 'metalcraft';
   if (/\bseven\s+or\s+more\s+cards\s+(?:are\s+)?in\s+your\s+graveyard\b/.test(c) || c === 'threshold') return 'threshold';
   if (/\bfour\s+or\s+more\s+card\s+types\s+among\s+cards\s+in\s+your\s+graveyard\b/.test(c) || c === 'delirium') return 'delirium';
@@ -1578,7 +1579,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
   if (/^at\s+the\s+beginning\s+of\s+each\s+opponent's\s+draw\s+step$/i.test(lower)) {
     return { kind: 'v4_opp_draw_step', baseTrigger: 'draw_step', actorScope: 'opponent', conditionSlug, abilityWord, rawHeader: working };
   }
-  if (/^at\s+the\s+beginning\s+of\s+(?:your(?:\s+next)?|each|each\s+opponent's|the(?:\s+next)?)\s+(upkeep|end\s+step|combat|main\s+phase)$/i.test(lower)) {
+  if (/^at\s+the\s+beginning\s+of\s+(?:(?:your(?:\s+next)?|each|each\s+opponent's|the(?:\s+next)?)\s+(?:upkeep|end\s+step|combat|main\s+phase)|combat\s+on\s+your\s+turn)$/i.test(lower)) {
     const isOpp = /opponent/i.test(lower);
     const isEach = /\beach\b/i.test(lower) && !isOpp;
     const isUpkeep = /upkeep/i.test(lower);
@@ -3356,9 +3357,9 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
     return [{ type: 'scripted_handler', scriptId: `v4:grant_eot:${isTeam ? 'own_creatures' : 'target_creature'}:none:${mod}` }];
   }
 
-  // "Put a +1/+1 counter on it / each of up to N target creatures / each <Tribe> you control"
+  // "Put a +1/+1 counter on this creature / it / each of up to N target creatures / each <Tribe> you control"
   const putCounterPronoun = optSelf.match(
-    /^put\s+(a|an|\w+|\d+|x)\s+([+-]\d+\/[+-]\d+|[a-z]+(?:\s+strike)?)\s+counters?\s+on\s+(it|them|that\s+creature|each\s+of\s+up\s+to\s+\w+\s+target\s+creatures?|each\s+(?:other\s+)?(?:[a-z]+\s+)?creatures?\s+you\s+control|each\s+creature\s+that\s+attacked\s+this\s+turn)$/i
+    /^put\s+(a|an|\w+|\d+|x)\s+([+-]\d+\/[+-]\d+|[a-z]+(?:\s+strike)?)\s+counters?\s+on\s+(~|this\s+(?:creature|token|permanent|artifact|enchantment)|it|them|that\s+creature|each\s+of\s+up\s+to\s+\w+\s+target\s+creatures?|each\s+(?:other\s+)?(?:[a-z]+\s+)?creatures?\s+you\s+control|each\s+creature\s+that\s+attacked\s+this\s+turn)$/i
   );
   if (putCounterPronoun) {
     const rawAmt = putCounterPronoun[1];
@@ -3366,15 +3367,23 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
     const cType = putCounterPronoun[2].trim();
     const rawTgt = putCounterPronoun[3].toLowerCase();
     const scope =
-      rawTgt === 'them' || rawTgt.startsWith('each ') && !rawTgt.includes('target')
-        ? rawTgt.includes('other') ? 'other_own_creatures' : 'own_creatures'
-        : 'target_creature';
+      rawTgt === '~' || rawTgt.startsWith('this ')
+        ? 'self'
+        : rawTgt === 'them' || (rawTgt.startsWith('each ') && !rawTgt.includes('target'))
+          ? rawTgt.includes('other') ? 'other_own_creatures' : 'own_creatures'
+          : 'target_creature';
     return [{ type: 'scripted_handler', scriptId: `v4:counters:${scope}:${cType}:${n}` }];
   }
 
   // "Double the number of +1/+1 counters on ..."
   if (/^double\s+the\s+number\s+of\s+(?:\+1\/\+1\s+)?counters\s+on\s+(?:target\s+creature|each\s+creature\s+you\s+control|it|.+)$/i.test(optSelf)) {
-    const scope = /each\s+creature/i.test(optSelf) ? 'own_creatures' : 'target_creature';
+    const scope = /each\s+creature/i.test(optSelf)
+      ? 'own_creatures'
+      : /\btarget\b/i.test(optSelf)
+        ? 'target_creature'
+        : /\b(?:this\s+(?:creature|permanent|artifact|enchantment)|it|~)\b/i.test(optSelf)
+          ? 'self'
+          : 'target_creature';
     return [{ type: 'scripted_handler', scriptId: `v4:counters:${scope}:+1/+1:double` }];
   }
 

@@ -26,7 +26,14 @@ import {
   isPlaneswalker,
 } from './cardUtils';
 import { hasInstanceSubtype } from './dynamicRuntime';
-import { applyNoMercyAndDissipationField, drawCardsForPlayer, fireTriggers } from './effects';
+import {
+  applyNineLivesPreventCounter,
+  applyNoMercyAndDissipationField,
+  drawCardsForPlayer,
+  fireSpiritLinkDamageTriggers,
+  fireSunDropletDamageTriggers,
+  fireTriggers,
+} from './effects';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import {
   computeAutoTapPlan,
@@ -611,8 +618,11 @@ function buildCombatCardEvasionMeta(inst: CardInstance): CombatCardEvasionMeta {
   const oracleProtection = parseProtectionClauseMeta(oracleLower);
   const isAttachedUnblockable =
     nameLower === 'whispersilk cloak' ||
+    nameLower === 'aether tunnel' ||
     (oracleLower.includes("can't be blocked") &&
-      /(?:equipped|enchanted) creature can't be blocked\b/.test(oracleLower));
+      /(?:equipped|enchanted)\s+creature(?:\s+[^.\n]*?\band)?\s+can't\s+be\s+blocked(?:\s*\.|\s*,|\s*$)/.test(
+        oracleLower
+      ));
 
   let attachedProtection: ProtectionClauseMeta | null = null;
   if (oracleLower.includes('protection from ')) {
@@ -882,6 +892,27 @@ export function getBlockIneligibilityReason(
     }
   }
 
+  // Attached Aura/Equipment blocking prohibitions (e.g. Dreadful Apathy, Pacifism, Arrest: "Enchanted creature can't attack or block.")
+  const blkAttachments = ctx ? ctx.getAttachments(blockerId) : null;
+  if (blkAttachments) {
+    for (let i = 0; i < blkAttachments.length; i++) {
+      const attOracle = getActiveOracleText(blkAttachments[i]).replace(/\([^)]*\)/g, '');
+      if (/(?:enchanted|equipped)\s+creature\s+can't\s+(?:attack\s+or\s+)?block\b/i.test(attOracle)) {
+        return `Cannot block (${blkAttachments[i].card.name})`;
+      }
+    }
+  } else {
+    for (const bfId of state.zones.battlefield) {
+      const att = state.cards[bfId];
+      if (!att || att.faceDown || isPhasedOut(att) || att.attachedTo !== blockerId) continue;
+      if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+      const attOracle = getActiveOracleText(att).replace(/\([^)]*\)/g, '');
+      if (/(?:enchanted|equipped)\s+creature\s+can't\s+(?:attack\s+or\s+)?block\b/i.test(attOracle)) {
+        return `Cannot block (${att.card.name})`;
+      }
+    }
+  }
+
   // Champion of Lambholt: "Creatures with power less than Champion of Lambholt's power can't block creatures you control."
   if (ctx) {
     const champMinPower = ctx.getChampionOfLambholtMinPower(attacker.controllerId);
@@ -973,8 +1004,20 @@ export function getBlockIneligibilityReason(
   const atkAttachments = ctx ? ctx.getAttachments(attackerId) : null;
   if (atkAttachments) {
     for (let i = 0; i < atkAttachments.length; i++) {
-      if (getCombatCardEvasionMeta(atkAttachments[i]).isAttachedUnblockable) {
+      const att = atkAttachments[i];
+      if (getCombatCardEvasionMeta(att).isAttachedUnblockable) {
         return 'Unblockable';
+      }
+      const attNameLow = att.card.name.trim().toLowerCase();
+      if (
+        attNameLow === 'invisibility' ||
+        /(?:enchanted|equipped)\s+creature\s+can't\s+be\s+blocked\s+except\s+by\s+walls\b/i.test(
+          getActiveOracleText(att)
+        )
+      ) {
+        if (!hasInstanceSubtype(state, blocker, 'wall')) {
+          return 'Invisibility (can only be blocked by Walls)';
+        }
       }
     }
   } else {
@@ -984,6 +1027,17 @@ export function getBlockIneligibilityReason(
         if (layerMap?.[bfId]?.abilitiesRemoved) continue;
         if (getCombatCardEvasionMeta(att).isAttachedUnblockable) {
           return 'Unblockable';
+        }
+        const attNameLow = att.card.name.trim().toLowerCase();
+        if (
+          attNameLow === 'invisibility' ||
+          /(?:enchanted|equipped)\s+creature\s+can't\s+be\s+blocked\s+except\s+by\s+walls\b/i.test(
+            getActiveOracleText(att)
+          )
+        ) {
+          if (!hasInstanceSubtype(state, blocker, 'wall')) {
+            return 'Invisibility (can only be blocked by Walls)';
+          }
         }
       }
     }
@@ -1520,8 +1574,29 @@ export function executeDeclareBlockers(
     blockersPerAttacker.set(decl.blockingAttackerId, arr);
   }
 
-  // Enforce Menace: an attacker with Menace must be blocked by 0 or >= 2 creatures!
+  // Enforce Menace (0 or >=2 blockers) AND Alpha Authority / "can't be blocked by more than one creature" (<=1 blocker)!
   for (const [attackerId, blkIds] of blockersPerAttacker) {
+    if (blkIds.length > 1) {
+      const hasMaxOneBlocker = state.zones.battlefield.some((id) => {
+        const att = state.cards[id];
+        if (!att || att.faceDown || isPhasedOut(att) || att.attachedTo !== attackerId) return false;
+        if (blockCtx?.layerMap?.[id]?.abilitiesRemoved) return false;
+        const nLow = att.card.name.trim().toLowerCase();
+        return (
+          nLow === 'alpha authority' ||
+          /(?:enchanted|equipped)\s+creature[^.\n]*\bcan't\s+be\s+blocked\s+by\s+more\s+than\s+one\s+creature\b/i.test(
+            getActiveOracleText(att)
+          )
+        );
+      });
+      if (hasMaxOneBlocker) {
+        const atkName = state.cards[attackerId]?.card.name ?? attackerId;
+        return {
+          ok: false,
+          error: `${atkName} can't be blocked by more than one creature.`,
+        };
+      }
+    }
     const atkKws = blockCtx ? blockCtx.getKeywords(attackerId) : getEffectiveKeywords(state, attackerId);
     if (hasKeyword(atkKws, 'menace') && blkIds.length === 1) {
       const aName = state.cards[attackerId]?.card.name ?? attackerId;
@@ -2258,6 +2333,12 @@ export function resolveCombatDamage(
     if (amount <= 0) return;
     lifeGainedByPlayer.set(controllerId, (lifeGainedByPlayer.get(controllerId) ?? 0) + amount);
   };
+  const nineLivesPreventedIds: string[] = [];
+  const creatureCombatDamageDealt = new Map<string, number>();
+  const recordCreatureDamageDealt = (srcId: string, amount: number) => {
+    if (amount <= 0) return;
+    creatureCombatDamageDealt.set(srcId, (creatureCombatDamageDealt.get(srcId) ?? 0) + amount);
+  };
 
   const combatLayerMap =
     hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
@@ -2322,6 +2403,10 @@ export function resolveCombatDamage(
         );
         if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
           recordVigorCounters(rep.vigorTargetId, rep.vigorCounterCount);
+          return 0;
+        }
+        if (rep.nineLivesId) {
+          nineLivesPreventedIds.push(rep.nineLivesId);
           return 0;
         }
         if (rep.reflectedDamage) {
@@ -2419,6 +2504,9 @@ export function resolveCombatDamage(
       if (atkHasLifelink && totalDealtByAtk > 0) {
         addLifelink(atkCard.controllerId, totalDealtByAtk);
       }
+      if (totalDealtByAtk > 0) {
+        recordCreatureDamageDealt(atk.attackerId, totalDealtByAtk);
+      }
     }
 
     // Blockers deal damage back to attacker simultaneously
@@ -2448,11 +2536,17 @@ export function resolveCombatDamage(
         if (blkHasLifelink && actualDealt > 0) {
           addLifelink(blkCard.controllerId, actualDealt);
         }
+        if (actualDealt > 0) {
+          recordCreatureDamageDealt(blkId, actualDealt);
+        }
       }
     }
   }
 
-  // 1. Apply ALL combat damage, Vigor prevention counters, AND Lifelink simultaneously (CR 510.2)
+  // 1. Apply ALL combat damage, Vigor & Nine Lives prevention counters, AND Lifelink simultaneously (CR 510.2)
+  for (const nlId of nineLivesPreventedIds) {
+    applyNineLivesPreventCounter(state, nlId, events);
+  }
   for (const [id, count] of vigorCountersToAdd) {
     const inst = state.cards[id];
     if (!inst || inst.zone !== 'battlefield') continue;
@@ -2709,6 +2803,7 @@ export function resolveCombatDamage(
   const combatDamageBatchedItems = new Map<string, GameState['stack'][number][]>();
   for (const pd of actuallyDamagedPlayers) {
     handleMonarchCombatTransfer(state, pd.sourceControllerId, pd.playerId, events);
+    fireSunDropletDamageTriggers(state, pd.playerId, pd.amount, events);
     fireTriggers(
       state,
       'deals_combat_damage_to_player',
@@ -2721,6 +2816,9 @@ export function resolveCombatDamage(
       },
       events
     );
+  }
+  for (const [srcId, dealtAmt] of creatureCombatDamageDealt) {
+    fireSpiritLinkDamageTriggers(state, srcId, dealtAmt, events);
   }
   for (const [lostPlayerId, lostAmt] of lifeLostByPlayer) {
     if (lostAmt > 0) {

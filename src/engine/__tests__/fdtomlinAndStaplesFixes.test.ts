@@ -244,8 +244,8 @@ describe('1. Honest Tier Integrity, Fail-Closed Static Handlers & Reversible DFC
     expect(compileCard(makeCard({ name: 'Gisela, Blade of Goldnight', typeLine: 'Legendary Creature — Angel' })).tier).toBe('scripted');
     expect(compileCard(makeCard({ name: 'Edgar Markov', typeLine: 'Legendary Creature — Vampire Knight' })).tier).toBe('partial');
     expect(compileCard(makeCard({ name: "Bolas's Citadel", typeLine: 'Legendary Artifact' })).tier).toBe('partial');
-    expect(compileCard(makeCard({ name: 'Black Market', typeLine: 'Enchantment' })).tier).toBe('partial');
-    expect(compileCard(makeCard({ name: 'Key to the City', typeLine: 'Artifact' })).tier).toBe('partial');
+    expect(compileCard(makeCard({ name: 'Black Market', typeLine: 'Enchantment' })).tier).toBe('scripted');
+    expect(compileCard(makeCard({ name: 'Key to the City', typeLine: 'Artifact' })).tier).toBe('scripted');
   });
 
   it('normalizes identical reversible DFC names ("A // A") across all registries', () => {

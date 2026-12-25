@@ -5139,6 +5139,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ['Mazemind Tome', () => [
     actEff('t2k_mazemind_scry', { tap: true }, [sh('v4:mazemind_tome_scry')], '{T}, Put a page counter on Mazemind Tome: Scry 1.'),
     actEff('t2k_mazemind_draw', { mana: '{2}', tap: true }, [sh('v4:mazemind_tome_draw')], '{2}, {T}, Put a page counter on Mazemind Tome: Draw a card.'),
+    trigEff('t2k_mazemind_exile', 'counters_put', [sh('v4:f1_mazemind_tome_exile')], 'When there are four or more page counters on Mazemind Tome, exile it. If you do, you gain 4 life.'),
   ]],
   ['Meekstone', () => [staticEff('t2k_meekstone', [sh('static_engine:meekstone')], "Creatures with power 3 or greater don't untap during their controllers' untap steps.")]],
   ["Mind's Dilation", () => [trigEff('t2k_minds_dilation', 'cast_spell', [sh('v4:minds_dilation_exile')], "Whenever an opponent casts their first spell each turn, that player exiles the top card of their library. If it's a nonland card, you may cast it without paying its mana cost.")]],
@@ -5256,7 +5257,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     trigEff('t2k_illusions_ltb', 'leaves_battlefield', [{ type: 'lose_life', amount: 20, target: 'self' }], 'When Illusions of Grandeur leaves the battlefield, you lose 20 life.'),
   ]],
   ['Sea-Dasher Octopus', () => [trigEff('t2k_sea_dasher_dmg', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Flash. Whenever Sea-Dasher Octopus deals combat damage to a player, draw a card.')]],
-  ['Sunset Saboteur', () => [trigEff('t2k_sunset_saboteur_atk', 'attacks', [sh('v4:counters:target_opp_creature:+1/+1:1')], 'Menace, ward. Whenever Sunset Saboteur attacks, put a +1/+1 counter on target creature an opponent controls.')]],
+  ['Sunset Saboteur', () => [trigEff('t2k_sunset_saboteur_atk', 'attacks', [sh('v4:counters:target_opp_creature:+1/+1:1')], 'Whenever Sunset Saboteur attacks, put a +1/+1 counter on target creature an opponent controls.')]],
   ['Tender Wildguide', () => [
     manaEff('t2k_tender_wildguide_mana', [{ type: 'add_mana', colors: ALL_COLORS, amount: 1, anyColor: true }], '{T}: Add one mana of any color.'),
     actEff('t2k_tender_wildguide_cnt', { tap: true }, [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }], '{T}: Put a +1/+1 counter on Tender Wildguide.'),

@@ -140,6 +140,13 @@ export interface ZoneTriggerHooks {
     controllerId: string,
     events: string[]
   ) => void;
+  /** Hook fired when a non-token card enters a graveyard from anywhere (Profane Memento, Tamiyo emblem). */
+  onEnteredGraveyard?: (
+    state: GameState,
+    instanceId: string,
+    ownerId: string,
+    events: string[]
+  ) => void;
 }
 
 const deletedTokenSnapshotsByState = new WeakMap<GameState, Map<string, CardData>>();
@@ -236,6 +243,108 @@ export function recordNonlandLeftThisTurn(state: GameState): void {
   if (anchor) {
     setInternalTag(anchor, `nonland_left_t${state.turnNumber}`, '1');
   }
+}
+
+/** Record that a card was put into exile this turn (for Ashiok, Wicked Manipulator Nightmare tokens). */
+export function recordCardExiledThisTurn(state: GameState): void {
+  const anchor = getGameTurnAnchorCard(state);
+  if (anchor) {
+    setInternalTag(anchor, `card_exiled_t${state.turnNumber}`, '1');
+  }
+}
+
+/** Check whether any card was put into exile this turn. */
+export function hasCardBeenExiledThisTurn(state: GameState): boolean {
+  const anchor = getGameTurnAnchorCard(state);
+  return Boolean(anchor && getInternalTagValue(anchor, `card_exiled_t${state.turnNumber}`) === '1');
+}
+
+/** Check whether a creature has an active Umbra Armor / Totem Armor Aura attached and apply CR 702.89a destruction replacement. */
+export function tryApplyUmbraArmor(
+  state: GameState,
+  targetInstanceId: string,
+  events: string[],
+  onDied?: (instanceId: string, controllerId: string, previousActiveFaceIndex?: number) => void,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  const target = state.cards[targetInstanceId];
+  if (!target || target.zone !== 'battlefield' || isPhasedOut(target)) return false;
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  for (const bfId of state.zones.battlefield) {
+    const aura = state.cards[bfId];
+    if (!aura || aura.faceDown || isPhasedOut(aura) || aura.attachedTo !== targetInstanceId) continue;
+    if (!isActiveAura(aura)) continue;
+    if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+    const auraOracle = getActiveFaceOracleText(aura).toLowerCase();
+    const hasUmbra =
+      hasKeyword(aura.card.keywords ?? [], 'umbra armor') ||
+      hasKeyword(aura.card.keywords ?? [], 'totem armor') ||
+      /\b(?:umbra|totem)\s+armor\b/.test(auraOracle);
+    if (!hasUmbra) continue;
+    target.damageMarked = 0;
+    removeInternalTag(target, 'deathtouch_damaged');
+    const msg = `Umbra armor: ${aura.card.name} is destroyed instead of ${target.card.name} (all damage removed).`;
+    events.push(msg);
+    appendLog(state, 'zone', msg, {
+      actorPlayerId: aura.controllerId,
+      cardName: aura.card.name,
+      instanceId: bfId,
+    });
+    moveCardToZone(state, bfId, 'graveyard', { events, onDied });
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Pay `amount` life for `playerId`, applying Ashiok, Wicked Manipulator's replacement effect
+ * ("If you would pay life while your library has at least that many cards in it, exile that many
+ * cards from the top of your library instead.") and Platinum Emperion's life-change prohibition.
+ */
+export function payLifeWithAshiokReplacement(
+  state: GameState,
+  playerId: string,
+  amount: number,
+  events: string[]
+): { paid: boolean; exiledInstead: number } {
+  const player = state.players.find((p) => p.id === playerId && !p.eliminated);
+  if (!player) return { paid: false, exiledInstead: 0 };
+  if (amount <= 0) return { paid: true, exiledInstead: 0 };
+
+  const layerMap =
+    hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
+  const hasAshiok = state.zones.battlefield.some((bfId) => {
+    const p = state.cards[bfId];
+    if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== playerId) return false;
+    if (layerMap?.[bfId]?.abilitiesRemoved) return false;
+    return (layerMap?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase() === 'ashiok, wicked manipulator';
+  });
+  const lib = state.zones.libraries[playerId] ?? [];
+  if (hasAshiok && lib.length >= amount) {
+    for (let i = 0; i < amount; i++) {
+      const topId = state.zones.libraries[playerId]?.[0];
+      if (!topId) break;
+      moveCardToZone(state, topId, 'exile', { events });
+    }
+    const msg = `Ashiok, Wicked Manipulator replaces paying ${amount} life: ${player.name} exiles the top ${amount} card(s) of their library.`;
+    events.push(msg);
+    appendLog(state, 'zone', msg, { actorPlayerId: playerId, cardName: 'Ashiok, Wicked Manipulator' });
+    return { paid: true, exiledInstead: amount };
+  }
+
+  if (player.life < amount) return { paid: false, exiledInstead: 0 };
+  const lifeRep = applyLifeChangeReplacements(state, playerId, -amount);
+  if (lifeRep.blocked) return { paid: false, exiledInstead: 0 };
+  player.life += lifeRep.finalDelta;
+  recordTurnLifeChange(state, playerId, lifeRep.finalDelta);
+  return { paid: true, exiledInstead: 0 };
 }
 
 /** Check whether any nonland permanent left the battlefield this turn. */
@@ -497,6 +606,117 @@ function applyEntersWithCountersAndAsEntersReplacements(
       pickBest(tallySubs(state.zones.libraries[controllerId] ?? [], false)) ??
       'Human';
     setInternalTag(card, 'chosen_type', chosenTribe);
+  }
+  // Banner of Kinship: Enters with a fellowship counter for each creature you control of the chosen type
+  if (nameLow === 'banner of kinship') {
+    const chosenTribeLow = (getInternalTagValue(card, 'chosen_type') ?? '').trim().toLowerCase();
+    if (chosenTribeLow) {
+      const lm = getLayerMap();
+      let matchingCount = 0;
+      for (const bfId of state.zones.battlefield) {
+        if (bfId === instanceId) continue;
+        const c = state.cards[bfId];
+        if (!c || isPhasedOut(c) || c.controllerId !== controllerId) continue;
+        const comp = lm?.[bfId];
+        const isCrea = comp ? comp.isCreature : isActiveCreature(c, state.turnNumber);
+        if (!isCrea) continue;
+        const isMatch = comp
+          ? comp.subtypes.some((s) => s.toLowerCase() === chosenTribeLow) ||
+            comp.keywords.some((k) => k.toLowerCase() === 'changeling')
+          : (!c.faceDown &&
+              (getActiveFaceTypeLine(c).toLowerCase().includes(chosenTribeLow) ||
+                hasKeyword(c.card.keywords ?? [], 'changeling')));
+        if (isMatch) matchingCount++;
+      }
+      addEtbCounters('fellowship', matchingCount);
+    }
+  }
+  // Traveler's Cloak: As this Aura enters, choose a land type (preferring opponents' most common basic land type)
+  if (nameLow === "traveler's cloak" && !getInternalTagValue(card, 'chosen_land_type')) {
+    const landSubs = ['Plains', 'Island', 'Swamp', 'Mountain', 'Forest'];
+    const lm = getLayerMap();
+    const oppCounts = new Map<string, number>();
+    for (const bfId of state.zones.battlefield) {
+      const perm = state.cards[bfId];
+      if (!perm || isPhasedOut(perm) || perm.controllerId === controllerId) continue;
+      const comp = lm?.[bfId];
+      const isLnd = comp ? comp.isLand : isActiveLand(perm);
+      if (!isLnd) continue;
+      const tlLow = (comp?.typeLine ?? getActiveFaceTypeLine(perm)).toLowerCase();
+      for (const sub of landSubs) {
+        if (tlLow.includes(sub.toLowerCase())) {
+          oppCounts.set(sub, (oppCounts.get(sub) ?? 0) + 1);
+        }
+      }
+    }
+    let bestLand = 'Island';
+    let bestN = 0;
+    for (const sub of landSubs) {
+      const n = oppCounts.get(sub) ?? 0;
+      if (n > bestN) {
+        bestN = n;
+        bestLand = sub;
+      }
+    }
+    setInternalTag(card, 'chosen_land_type', bestLand);
+  }
+  // Pendant of Prosperity: Enters under the control of an opponent of your choice
+  if (nameLow === 'pendant of prosperity') {
+    const opp = state.players.find((p) => p.id !== controllerId && !p.eliminated);
+    if (opp) {
+      card.controllerId = opp.id;
+    }
+  }
+  // Spiked Corridor // Torture Pit: Unlock the cast door (CR 709.5)
+  if (nameLow === 'spiked corridor // torture pit' || nameLow === 'spiked corridor' || nameLow === 'torture pit') {
+    const doorKey = activeFaceIdx === 1 ? 'room_door_1' : 'room_door_0';
+    setInternalTag(card, doorKey, '1');
+  }
+  // Cursed Mirror: As it enters, may become a copy of any creature on the battlefield until end of turn, except it has haste
+  if (nameLow === 'cursed mirror' && !getInternalTagValue(card, 'cursed_mirror_copy_turn')) {
+    const lm = getLayerMap();
+    let bestTarget: CardInstance | null = null;
+    let bestScore = -1;
+    for (const bfId of state.zones.battlefield) {
+      if (bfId === instanceId) continue;
+      const cand = state.cards[bfId];
+      if (!cand || isPhasedOut(cand)) continue;
+      const comp = lm?.[bfId];
+      const isCrea = comp ? comp.isCreature : isActiveCreature(cand, state.turnNumber);
+      if (!isCrea) continue;
+      const pt = getEffectivePowerToughness(state, bfId, lm);
+      const score = (pt?.power ?? 0) * 2 + (pt?.toughness ?? 0) + (cand.card.cmc ?? 0) + 1;
+      if (score > bestScore) {
+        bestScore = score;
+        bestTarget = cand;
+      }
+    }
+    if (bestTarget) {
+      const comp = lm?.[bestTarget.instanceId];
+      const targetFace =
+        bestTarget.activeFaceIndex !== undefined && bestTarget.card.cardFaces?.[bestTarget.activeFaceIndex]
+          ? bestTarget.card.cardFaces[bestTarget.activeFaceIndex]
+          : bestTarget.card;
+      const copyName = bestTarget.faceDown ? '' : (comp?.activeName ?? targetFace.name);
+      const copyType = bestTarget.faceDown ? 'Creature' : (comp?.typeLine ?? targetFace.typeLine);
+      const copyPow = bestTarget.faceDown
+        ? '2'
+        : String(comp?.basePower ?? parseStatNumber(targetFace.power ?? bestTarget.card.power));
+      const copyTgh = bestTarget.faceDown
+        ? '2'
+        : String(comp?.baseToughness ?? parseStatNumber(targetFace.toughness ?? bestTarget.card.toughness));
+      const copyCols = bestTarget.faceDown ? [] : (comp?.colors ?? bestTarget.card.colors);
+      const baseKws = bestTarget.faceDown ? [] : (comp?.keywords ?? bestTarget.card.keywords ?? []);
+      const kwsWithHaste = Array.from(new Set([...baseKws, 'Haste']));
+      setInternalTag(card, 'cursed_mirror_copy_turn', String(state.turnNumber));
+      setInternalTag(card, 'sakashima_copy_name', copyName);
+      setInternalTag(card, 'sakashima_copy_type', copyType);
+      setInternalTag(card, 'sakashima_copy_legendary', copyType.toLowerCase().includes('legendary') ? '1' : '0');
+      setInternalTag(card, 'sakashima_copy_colors', copyCols.join(','));
+      setInternalTag(card, 'sakashima_copy_kws', kwsWithHaste.join('|'));
+      setInternalTag(card, 'sakashima_copy_pow', copyPow);
+      setInternalTag(card, 'sakashima_copy_tgh', copyTgh);
+    }
   }
   if (
     !getInternalTagValue(card, 'chosen_land_type') &&
@@ -1928,14 +2148,6 @@ export function moveCardToZone(
     replacedZone !== 'battlefield' &&
     card.card.name.trim().toLowerCase() === 'munitions';
 
-  // Snapshot creature card leaving graveyard for Cyan, Vengeful Samurai
-  const creatureLeftOwnGy =
-    !options.isManualOverride &&
-    state.settings.rulesMode !== 'full_manual' &&
-    fromZone === 'graveyard' &&
-    replacedZone !== 'graveyard' &&
-    isCreature(card.card);
-
   // Track creatures dying this turn for Morbid / Purple Worm
   if (fromZone === 'battlefield' && replacedZone === 'graveyard' && wasActiveCreatureOnBf) {
     state.creaturesDiedThisTurn = (state.creaturesDiedThisTurn ?? 0) + 1;
@@ -2520,6 +2732,15 @@ export function moveCardToZone(
         removeInternalTag(card, 'lki_abilities_removed');
         removeInternalTag(card, 'left_bf_was_attacking');
         removeInternalTag(card, 'died_with_blitz');
+        removeInternalTag(card, 'oko_elk');
+        removeInternalTag(card, 'oko_elk_turn');
+        removeInternalTag(card, 'oko_elk_seq');
+        removeInternalTag(card, 'minas_morgul_wraith');
+        removeInternalTag(card, 'cursed_mirror_copy_turn');
+        removeInternalTag(card, 'room_door_0');
+        removeInternalTag(card, 'room_door_1');
+        removeInternalTag(card, 'imprinted_card_id');
+        removeInternalTag(card, 'oring_exiled_id');
         // CR 702.179a / 704.5z: "Start your engines!" sets controller's speed from 0 to 1 ONLY if not ability-stripped (Humility/Dress Down)
         if (permanentHasStartYourEngines(card)) {
           const etbLm = hasActiveLayerEffects(state)
@@ -2564,6 +2785,9 @@ export function moveCardToZone(
       if (kalitasVoidCounter) {
         card.counters['void'] = (card.counters['void'] ?? 0) + 1;
       }
+      if (state.status === 'playing' && fromZone !== 'exile') {
+        recordCardExiledThisTurn(state);
+      }
       break;
     }
     case 'command': {
@@ -2602,6 +2826,24 @@ export function moveCardToZone(
       options.events ?? [],
       previousActiveFaceIndex
     );
+    // CR 400.7: Clear battlefield-only state tags AFTER LTB triggers snapshot/read them
+    removeInternalTag(card, 'oko_elk');
+    removeInternalTag(card, 'oko_elk_turn');
+    removeInternalTag(card, 'oko_elk_seq');
+    removeInternalTag(card, 'minas_morgul_wraith');
+    removeInternalTag(card, 'cursed_mirror_copy_turn');
+    removeInternalTag(card, 'room_door_0');
+    removeInternalTag(card, 'room_door_1');
+    removeInternalTag(card, 'imprinted_card_id');
+  }
+  if (
+    state.status === 'playing' &&
+    !card.isToken &&
+    fromZone !== 'graveyard' &&
+    replacedZone === 'graveyard' &&
+    !options.isManualOverride
+  ) {
+    zoneTriggerHooks?.onEnteredGraveyard?.(state, instanceId, ownerZoneId, options.events ?? []);
   }
   if (fromZone === 'graveyard' && finalZone !== 'graveyard' && !options.isManualOverride) {
     zoneTriggerHooks?.onLeftGraveyard?.(
@@ -2641,23 +2883,6 @@ export function moveCardToZone(
     if (state.cards[instanceId]?.zone === 'battlefield') {
       card.counters['-1/-1'] = (card.counters['-1/-1'] ?? 0) + 1;
       options.events?.push(`${card.card.name} returns to the battlefield via Persist with a -1/-1 counter.`);
-    }
-  }
-
-  // Cyan, Vengeful Samurai: Whenever one or more creature cards leave your graveyard, put a +1/+1 counter on Cyan
-  if (creatureLeftOwnGy) {
-    for (const bfId of state.zones.battlefield) {
-      const cyan = state.cards[bfId];
-      if (
-        cyan &&
-        !isPhasedOut(cyan) &&
-        !cyan.faceDown &&
-        cyan.controllerId === card.ownerId &&
-        cyan.card.name.trim().toLowerCase() === 'cyan, vengeful samurai'
-      ) {
-        cyan.counters['+1/+1'] = (cyan.counters['+1/+1'] ?? 0) + 1;
-        options.events?.push(`Cyan, Vengeful Samurai gets a +1/+1 counter.`);
-      }
     }
   }
   } finally {
@@ -3119,12 +3344,17 @@ export function runStateBasedActions(
       if (hasLethalDamage) {
         const keywords = getEffectiveKeywords(state, id, layerMap, sbaReadBatch);
         if (!hasKeyword(keywords, 'indestructible')) {
-          sbaDyingIds.push({
-            id,
-            msg: `${inst.card.name} dies from lethal damage.`,
-            cardName: inst.card.name,
-            prevCtrl: inst.controllerId,
-          });
+          // CR 702.89a: Umbra armor replaces destruction from lethal/deathtouch damage (NOT 0 toughness!)
+          if (tryApplyUmbraArmor(state, id, events, onCreatureDied, layerMap)) {
+            changed = true;
+          } else {
+            sbaDyingIds.push({
+              id,
+              msg: `${inst.card.name} dies from lethal damage.`,
+              cardName: inst.card.name,
+              prevCtrl: inst.controllerId,
+            });
+          }
         }
       }
     }
@@ -3293,9 +3523,12 @@ export function runStateBasedActions(
         mirrorGalleryActive = true;
         break;
       }
-      // Sakashima of a Thousand Faces retains its "The 'legend rule' doesn't apply to permanents you control" ability
-      // even while copying another legendary creature (e.g. Sheoldred, the Apocalypse), unless face-down/phased-out/stripped!
-      if (nLow === 'sakashima of a thousand faces' || printedNameLow === 'sakashima of a thousand faces') {
+      // Sakashima of a Thousand Faces & Mirror Box: "The 'legend rule' doesn't apply to permanents you control."
+      if (
+        nLow === 'sakashima of a thousand faces' ||
+        printedNameLow === 'sakashima of a thousand faces' ||
+        nLow === 'mirror box'
+      ) {
         sakashimaExemptControllers.add(inst.controllerId);
       }
     }
@@ -3564,24 +3797,35 @@ export function canTargetPermanent(
 ): boolean {
   const target = state.cards[targetInstanceId];
   if (!target || target.zone !== 'battlefield' || isPhasedOut(target)) return false;
+
+  // Shielding Plax: "Enchanted creature can't be the target of spells or abilities your opponents control."
+  // (NOT Hexproof — ignores Glaring Spotlight / Nowhere to Run and checks Shielding Plax's controller!)
+  for (const bfId of state.zones.battlefield) {
+    const att = state.cards[bfId];
+    if (!att || isPhasedOut(att) || att.faceDown || att.attachedTo !== targetInstanceId) continue;
+    if (att.card.name.trim().toLowerCase() !== 'shielding plax') continue;
+    if (precomputedLayerMap?.[bfId]?.abilitiesRemoved) continue;
+    if (att.controllerId !== sourceControllerId) {
+      return false;
+    }
+  }
+
   const kws = getEffectiveKeywords(state, targetInstanceId, precomputedLayerMap, batchCacheKey);
   if (hasKeyword(kws, 'shroud')) return false;
   if (hasKeyword(kws, 'hexproof') && target.controllerId !== sourceControllerId) {
-    // Glaring Spotlight: Creatures your opponents control with hexproof can be targeted by you as though they didn't have hexproof
-    const hasGlaringSpotlight =
+    // Glaring Spotlight (your spells/abilities) & Nowhere to Run (ANY player's spells/abilities against its controller's opponents' creatures)
+    const hexproofBypassed =
       isCreature(target.card) &&
       state.zones.battlefield.some((bfId) => {
         const p = state.cards[bfId];
-        return Boolean(
-          p &&
-            !isPhasedOut(p) &&
-            !p.faceDown &&
-            p.controllerId === sourceControllerId &&
-            !precomputedLayerMap?.[bfId]?.abilitiesRemoved &&
-            p.card.name.trim().toLowerCase() === 'glaring spotlight'
-        );
+        if (!p || isPhasedOut(p) || p.faceDown) return false;
+        if (precomputedLayerMap?.[bfId]?.abilitiesRemoved) return false;
+        const pLow = p.card.name.trim().toLowerCase();
+        if (pLow === 'glaring spotlight' && p.controllerId === sourceControllerId) return true;
+        if (pLow === 'nowhere to run' && p.controllerId !== target.controllerId) return true;
+        return false;
       });
-    if (!hasGlaringSpotlight) return false;
+    if (!hexproofBypassed) return false;
   }
   return true;
 }

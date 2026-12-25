@@ -75,16 +75,22 @@ import {
   evaluateDynamicMetric,
   evaluateDynamicStaticKeywords,
   evaluateDynamicStaticPTBonus,
+  executePipBoyMode,
   getPlayerEmblems,
   getPlayerEnergy,
   hasCastMatchingSpellThisTurn,
   hasInstanceSubtype,
   isSpellUncounterable,
   matchesSpellCostFilter,
+  pushKeyToTheCityUntapTrigger,
   setPlayerEnergy,
 } from './dynamicRuntime';
 import {
+  applyNineLivesPreventCounter,
   drawCardsForPlayer,
+  fireSpiritLinkDamageTriggers,
+  fireSunDropletDamageTriggers,
+  fireTapOpponentCreatureTriggers,
   fireTriggers,
   getRequiredTargetKind,
   getRequiredTargetKindForCard,
@@ -179,6 +185,7 @@ import {
   getStablePlayerTagAnchor,
   isLegalAuraHost,
   moveCardToZone,
+  payLifeWithAshiokReplacement,
   recordInstantSorceryCastThisTurn,
   recordTurnLandPlayed,
   recordTurnLifeChange,
@@ -1781,6 +1788,20 @@ function enforceWardOnTargets(
     if (tgt.controllerId === actorPlayer.id) continue; // CR 702.21a: Ward only triggers for OPPONENTS!
     if (resolvedLayerMap?.[tgt.instanceId]?.abilitiesRemoved) continue;
 
+    // Nowhere to Run: Creatures your opponents control can be targeted as though they didn't have ward.
+    const tgtIsCrea = resolvedLayerMap?.[tgt.instanceId]
+      ? resolvedLayerMap[tgt.instanceId].isCreature
+      : isActiveCreature(tgt, state.turnNumber);
+    if (tgtIsCrea) {
+      const oppHasNowhereToRun = state.zones.battlefield.some((bid) => {
+        const bp = state.cards[bid];
+        if (!bp || isPhasedOut(bp) || bp.faceDown || bp.controllerId === tgt.controllerId) return false;
+        if (resolvedLayerMap?.[bid]?.abilitiesRemoved) return false;
+        return (resolvedLayerMap?.[bid]?.activeName ?? bp.card.name).trim().toLowerCase() === 'nowhere to run';
+      });
+      if (oppHasNowhereToRun) continue;
+    }
+
     const wardCosts = getEffectiveWardCostsForPermanent(state, tgt, resolvedLayerMap);
     if (wardCosts.length === 0) continue;
 
@@ -2303,8 +2324,21 @@ function getPlayerCastOrActivateRestriction(
     }
   }
 
-  // Kutzil, Malamet Exemplar / Voice of Victory: Your opponents can't cast spells during your turn
+  // Kutzil, Malamet Exemplar / Voice of Victory / Curse of Exhaustion
   if (kind === 'cast') {
+    const casterPlayer = state.players.find((pl) => pl.id === playerId);
+    for (const id of state.zones.battlefield) {
+      const p = state.cards[id];
+      if (!p || isPhasedOut(p) || p.faceDown) continue;
+      if (layerMap?.[id]?.abilitiesRemoved) continue;
+      const pName = (layerMap?.[id]?.activeName ?? p.card.name).trim().toLowerCase();
+      if (pName === 'curse of exhaustion') {
+        const enchPid = getInternalTagValue(p, 'enchanted_player') ?? p.attachedTo;
+        if (enchPid === playerId && (casterPlayer?.cardsCastThisTurn ?? 0) >= 1) {
+          return "Enchanted player can't cast more than one spell each turn (Curse of Exhaustion).";
+        }
+      }
+    }
     for (const id of state.zones.battlefield) {
       const p = state.cards[id];
       if (!p || isPhasedOut(p) || p.faceDown || p.controllerId === playerId) continue;
@@ -2327,10 +2361,22 @@ function applyActivatedAbilityCostReduction(
   perm: CardInstance,
   rawCost: ReturnType<typeof parseManaCost>,
   layerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
-  options?: { targetsOwnCreature?: boolean }
+  options?: { targetsOwnCreature?: boolean; effectId?: string }
 ): { cost: ReturnType<typeof parseManaCost>; usedHojoId?: string } {
   let genericRed = 0;
   let usedHojoId: string | undefined;
+
+  // Hylda's Crown of Winter: "{1}, {T}: Tap target creature. This ability costs {1} less to activate during your turn."
+  const activePlayerForCrown = state.players[state.activePlayerIndex];
+  if (
+    options?.effectId === 'f1_hyldas_crown_tap' &&
+    activePlayerForCrown?.id === perm.controllerId &&
+    rawCost.generic >= 1 &&
+    !perm.faceDown &&
+    !layerMap?.[perm.instanceId]?.abilitiesRemoved
+  ) {
+    genericRed += 1;
+  }
 
   // Heartstone: Activated abilities of creatures cost {1} less to activate (can't reduce below 1 mana).
   if (
@@ -2872,8 +2918,12 @@ function syncActivePlayerLandPlays(state: GameState): void {
 }
 
 function hasUnlimitedHandSize(state: GameState, playerId: string): boolean {
-  // Check persistent emblems / rest-of-game effects (e.g. Ancient Silver Dragon combat damage trigger!)
+  // Check persistent emblems / rest-of-game effects (e.g. Ancient Silver Dragon, Tamiyo, the Moon Sage Emblem!)
   if (getPlayerEmblems(state, playerId).includes('no_max_hand_size')) {
+    return true;
+  }
+  const ownerPl = state.players.find((p) => p.id === playerId);
+  if (ownerPl?.emblems?.some((e) => e.id === 'emblem_tamiyo_moon_sage')) {
     return true;
   }
   let layerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
@@ -3853,6 +3903,11 @@ export function computeEffectiveSpellCost(
       (cardInst.zone === 'graveyard' || cardInst.zone === 'exile')
     ) {
       spellTax += 2;
+    } else if (
+      pName === 'paladin class' &&
+      state.players[state.activePlayerIndex]?.id === p.controllerId
+    ) {
+      spellTax += 1;
     }
   }
 
@@ -4129,6 +4184,24 @@ export function getLegalTargetsForCardSpell(
 ): TargetRef[] {
   const activeBatchKey = batchCacheKey ?? {};
   const baseTargets = getLegalTargetsForKind(state, controllerId, kind, precomputedLayerMap, undefined, activeBatchKey);
+  const layerMapForProt =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const isInstSpell = isInstant(cardInst.card);
+  const isSorcSpell = isSorcery(cardInst.card);
+  const filteredProtTargets =
+    isInstSpell || isSorcSpell
+      ? baseTargets.filter((ref) => {
+          if (ref.type !== 'card') return true;
+          const kws = getEffectiveKeywords(state, ref.instanceId, layerMapForProt, activeBatchKey);
+          if (isInstSpell && hasKeyword(kws, 'protection from instants')) return false;
+          if (isSorcSpell && hasKeyword(kws, 'protection from sorceries')) return false;
+          return true;
+        })
+      : baseTargets;
   if (
     !isAura(cardInst.card) ||
     kind === 'player' ||
@@ -4136,17 +4209,12 @@ export function getLegalTargetsForCardSpell(
     kind === 'own_graveyard_creature' ||
     kind === 'graveyard_card'
   ) {
-    return baseTargets;
+    return filteredProtTargets;
   }
-  const layerMap =
-    precomputedLayerMap !== undefined
-      ? precomputedLayerMap
-      : hasActiveLayerEffects(state)
-        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-        : null;
+  const layerMap = layerMapForProt;
   const auraWithCaster: CardInstance =
     cardInst.controllerId === controllerId ? cardInst : { ...cardInst, controllerId };
-  return baseTargets.filter((ref) => {
+  return filteredProtTargets.filter((ref) => {
     if (ref.type !== 'card') return false;
     const host = state.cards[ref.instanceId];
     return Boolean(
@@ -4255,6 +4323,17 @@ function isValidExplicitTarget(
       : hasActiveLayerEffects(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
+
+  // Sword of Wealth and Power: Protection from instants / sorceries blocks targeting by instant/sorcery spells!
+  if (sourceCardInst) {
+    const tgtKws = getEffectiveKeywords(state, card.instanceId, layerMap);
+    if (isInstant(sourceCardInst.card) && hasKeyword(tgtKws, 'protection from instants')) {
+      return false;
+    }
+    if (isSorcery(sourceCardInst.card) && hasKeyword(tgtKws, 'protection from sorceries')) {
+      return false;
+    }
+  }
 
   // Enforce exact `isLegalAuraHost` parity for battlefield Aura spells (Chained to the Rocks, Utopia Sprawl + Yavimaya, etc.)
   if (sourceCardInst && isAura(sourceCardInst.card)) {
@@ -5015,6 +5094,30 @@ export function getLegalActions(
           const curClassLvl = parseInt(getInternalTagValue(c, 'class_level') ?? '1', 10) || 1;
           if (curClassLvl !== classTargetLvl - 1) return false;
         }
+        // Spiked Corridor // Torture Pit: Room door unlock is sorcery speed and only while door is locked
+        const roomDoorAct = eff.actions.find(
+          (a): a is { type: 'scripted_handler'; scriptId: string } =>
+            a.type === 'scripted_handler' && a.scriptId.startsWith('v4:f1_unlock_room_door:')
+        );
+        if (roomDoorAct) {
+          if (!sorceryTiming) return false;
+          const doorIdx = roomDoorAct.scriptId.endsWith(':1') ? '1' : '0';
+          if (getInternalTagValue(c, `room_door_${doorIdx}`) === '1') return false;
+        }
+        // Isochron Scepter: requires an imprinted card in exile
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_isochron_copy_cast')) {
+          const impId = getInternalTagValue(c, 'imprinted_card_id');
+          if (!impId || state.cards[impId]?.zone !== 'exile') return false;
+        }
+        // Rhys the Exiled: requires another phased-in Elf to sacrifice
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_rhys_regen')) {
+          const hasOtherElf = state.zones.battlefield.some((bid) => {
+            if (bid === id) return false;
+            const e = state.cards[bid];
+            return Boolean(e && !isPhasedOut(e) && e.controllerId === playerId && hasInstanceSubtype(state, e, 'elf'));
+          });
+          if (!hasOtherElf) return false;
+        }
         // #63 rule: NEVER expose truly unsupported extended-cost abilities (`ext_act:<tag>:...`) as free battlefield activations!
         const parsedExtCosts = parseExtendedActCostTags(eff.id, eff.description, eff, c.card.name);
         if (parsedExtCosts === null) return false;
@@ -5230,7 +5333,7 @@ export function getLegalActions(
             c,
             effectiveRawAct,
             boardLayerMap,
-            { targetsOwnCreature: isEquip || reqActTarget === 'own_creature' }
+            { targetsOwnCreature: isEquip || reqActTarget === 'own_creature', effectId: eff.id }
           ).cost;
           const availSources = eff.activationCost.tap
             ? sortedManaSources.filter((s) => s.instanceId !== id)
@@ -5260,10 +5363,24 @@ export function getLegalActions(
           }
         }
         if (eff.activationCost?.life && eff.activationCost.life > 0) {
-          if (player.life < eff.activationCost.life) return false;
-          // CR 119.4: A player whose life total can't change (Platinum Emperion / Teferi's Protection) cannot pay life > 0!
-          if (applyLifeChangeReplacements(state, playerId, -eff.activationCost.life).blocked) {
-            return false;
+          const hasOwnAshiok = state.zones.battlefield.some((bid) => {
+            const bp = state.cards[bid];
+            return Boolean(
+              bp &&
+                !isPhasedOut(bp) &&
+                !bp.faceDown &&
+                !boardLayerMap?.[bid]?.abilitiesRemoved &&
+                bp.controllerId === playerId &&
+                bp.card.name.trim().toLowerCase() === 'ashiok, wicked manipulator'
+            );
+          });
+          const canPayViaAshiok = hasOwnAshiok && (state.zones.libraries[playerId]?.length ?? 0) >= eff.activationCost.life;
+          if (!canPayViaAshiok) {
+            if (player.life < eff.activationCost.life) return false;
+            // CR 119.4: A player whose life total can't change (Platinum Emperion / Teferi's Protection) cannot pay life > 0!
+            if (applyLifeChangeReplacements(state, playerId, -eff.activationCost.life).blocked) {
+              return false;
+            }
           }
         }
         if (
@@ -5302,6 +5419,97 @@ export function getLegalActions(
         checkCanPayTwoGeneric(c, Boolean(boardLayerMap?.[id]?.isArtifact ?? isActiveArtifact(c)))
       ) {
         activatablePermanentIds.push(id);
+        continue;
+      }
+      // Animal Boneyard & Underworld Connections granted land abilities
+      if (!c.tapped && (boardLayerMap?.[id]?.isLand ?? isActiveLand(c))) {
+        let hasAnimalBoneyard = false;
+        let hasUnderworldConn = false;
+        for (const bid of state.zones.battlefield) {
+          const att = state.cards[bid];
+          if (!att || isPhasedOut(att) || att.faceDown || att.attachedTo !== id) continue;
+          if (boardLayerMap?.[bid]?.abilitiesRemoved) continue;
+          const an = (boardLayerMap?.[bid]?.activeName ?? att.card.name).trim().toLowerCase();
+          if (an === 'animal boneyard') hasAnimalBoneyard = true;
+          else if (an === 'underworld connections') hasUnderworldConn = true;
+        }
+        if (hasAnimalBoneyard && hasOwnCreatureCached) {
+          activatablePermanentIds.push(id);
+          continue;
+        }
+        if (hasUnderworldConn && (player.life >= 1 || (state.zones.libraries[playerId]?.length ?? 0) >= 1)) {
+          activatablePermanentIds.push(id);
+        }
+      }
+    }
+
+    // Graveyard activated self-return abilities (e.g. The Falcon, Airship Restored)
+    for (const gyId of state.zones.graveyards[playerId] ?? []) {
+      const gyCard = state.cards[gyId];
+      if (!gyCard) continue;
+      const gyCompiled = compileCard(gyCard.card);
+      const gyAct = gyCompiled.effects.find(
+        (e) =>
+          e.timing === 'activated' &&
+          e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId.startsWith('return_self_from_gy:'))
+      );
+      if (!gyAct) continue;
+      if (/\bactivate\s+only\s+as\s+a\s+sorcery\b/i.test(gyAct.description ?? '') && !sorceryTiming) continue;
+      if (gyAct.activationCost?.discard && (state.zones.hands[playerId]?.length ?? 0) < gyAct.activationCost.discard) {
+        continue;
+      }
+      if (gyAct.activationCost?.mana) {
+        const plan = computeAutoTapPlan(
+          state,
+          playerId,
+          parseManaCost(gyAct.activationCost.mana),
+          0,
+          0,
+          boardLayerMap,
+          highTideCount,
+          sortedManaSources
+        );
+        if (!plan) continue;
+      }
+      activatablePermanentIds.push(gyId);
+    }
+
+    // Satoru Umezawa: Each creature card in your hand has Ninjutsu {2}{U}{B} (during declare_blockers after blockers declared with an unblocked attacker!)
+    if (
+      state.combat.active &&
+      state.step === 'declare_blockers' &&
+      state.combat.attackers.some((a) => {
+        const ac = state.cards[a.attackerId];
+        return Boolean(
+          ac &&
+            ac.controllerId === playerId &&
+            !a.blocked &&
+            a.blockerIds.length === 0 &&
+            hasDefenderDeclaredBlockers(state, a.defendingPlayerId)
+        );
+      })
+    ) {
+      const hasSatoru = state.zones.battlefield.some((bid) => {
+        const bp = state.cards[bid];
+        return Boolean(
+          bp &&
+            !isPhasedOut(bp) &&
+            !bp.faceDown &&
+            !boardLayerMap?.[bid]?.abilitiesRemoved &&
+            bp.controllerId === playerId &&
+            bp.card.name.trim().toLowerCase() === 'satoru umezawa'
+        );
+      });
+      if (hasSatoru) {
+        const ninjaCost = parseManaCost('{2}{U}{B}');
+        if (computeAutoTapPlan(state, playerId, ninjaCost, 0, 0, boardLayerMap, highTideCount, sortedManaSources)) {
+          for (const hId of state.zones.hands[playerId] ?? []) {
+            const hc = state.cards[hId];
+            if (hc && isCreature(hc.card) && !activatablePermanentIds.includes(hId)) {
+              activatablePermanentIds.push(hId);
+            }
+          }
+        }
       }
     }
   }
@@ -5525,7 +5733,11 @@ function beginNewTurn(state: GameState, events: string[]): void {
       if (hasSmoke && id !== smokeChosenCreatureId) continue;
     }
     if (!fullManual && doesNotUntapNormally(inst)) continue;
+    const wasTapped = inst.tapped;
     inst.tapped = false;
+    if (!fullManual && wasTapped) {
+      pushKeyToTheCityUntapTrigger(state, inst);
+    }
   }
 
   // Static untap-on-other-players'-untap-step effects (Drumbellower, Seedborn Muse, Quest for Renewal, Prophet of Kruphix, Murkfiend Liege, Awakening)
@@ -5607,6 +5819,7 @@ function beginNewTurn(state: GameState, events: string[]): void {
             (gbCrea && isGreenOrBlueCrea);
           if (!eligible) continue;
           inst.tapped = false;
+          pushKeyToTheCityUntapTrigger(state, inst);
           untappedCount++;
         }
         if (untappedCount > 0) {
@@ -5624,6 +5837,9 @@ function beginNewTurn(state: GameState, events: string[]): void {
   // CR 702.40 (Storm), First-Spell-Each-Turn (Radagast), & per-turn telemetry: Reset all turn counters cleanly!
   resetTurnStats(state);
   const turnLandAnchor = getStablePlayerTagAnchor(state, active.id);
+  if (turnLandAnchor) {
+    setInternalTag(turnLandAnchor, `upkeep_index_t${state.turnNumber}`, '1');
+  }
   if (turnLandAnchor) {
     setInternalTag(turnLandAnchor, `board_extra_lands_t${state.turnNumber}`, String(extraLands));
   }
@@ -5848,6 +6064,20 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     if (state.status === 'finished') return;
   }
 
+  // Trouble in Pairs: "If an opponent would begin an extra turn, that player skips that turn instead."
+  const isExtraTurnSkippedByTroubleInPairs = (candidatePlayerId: string): boolean => {
+    if (fullManual) return false;
+    const lm = boardMayHaveAbilityRemoval(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
+    return state.zones.battlefield.some((bid) => {
+      const bp = state.cards[bid];
+      if (!bp || isPhasedOut(bp) || bp.faceDown || bp.controllerId === candidatePlayerId) return false;
+      if (lm?.[bid]?.abilitiesRemoved) return false;
+      return (lm?.[bid]?.activeName ?? bp.card.name).trim().toLowerCase() === 'trouble in pairs';
+    });
+  };
+
   // Check manual extraTurnQueue first (FIFO), then granted auto extra turns
   let extraTurnPlayerIdx = -1;
   if (state.extraTurnQueue && state.extraTurnQueue.length > 0) {
@@ -5855,8 +6085,14 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
       const queuedId = state.extraTurnQueue.shift()!;
       const idx = state.players.findIndex((pl) => pl.id === queuedId && !pl.eliminated);
       if (idx !== -1) {
-        extraTurnPlayerIdx = idx;
         const p = state.players[idx];
+        if (isExtraTurnSkippedByTroubleInPairs(p.id)) {
+          const skipMsg = `Trouble in Pairs causes ${p.name} to skip their extra turn!`;
+          events.push(skipMsg);
+          appendLog(state, 'ability', skipMsg, { actorPlayerId: p.id, cardName: 'Trouble in Pairs' });
+          continue;
+        }
+        extraTurnPlayerIdx = idx;
         const msg = `${p.name} takes an extra turn!`;
         events.push(msg);
         appendLog(state, 'system', msg, { actorPlayerId: p.id });
@@ -5894,6 +6130,12 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
             setInternalTag(extraTurnCard, 'player_extra_turns', String(remaining));
           } else {
             removeInternalTag(extraTurnCard, 'player_extra_turns');
+          }
+          if (isExtraTurnSkippedByTroubleInPairs(p.id)) {
+            const skipMsg = `Trouble in Pairs causes ${p.name} to skip their extra turn!`;
+            events.push(skipMsg);
+            appendLog(state, 'ability', skipMsg, { actorPlayerId: p.id, cardName: 'Trouble in Pairs' });
+            continue;
           }
           extraTurnPlayerIdx = state.players.findIndex((pl) => pl.id === p.id);
           const msg = `${p.name} takes an extra turn!`;
@@ -5937,6 +6179,26 @@ function advanceToNextStep(state: GameState, events: string[]): void {
     }
 
     case 'upkeep': {
+      // Paradox Haze: additional upkeep step(s) before advancing to draw step!
+      if (!fullManual && active && !active.eliminated) {
+        const upkAnchor = getStablePlayerTagAnchor(state, active.id);
+        const extraUpkKey = `extra_upkeeps_t${state.turnNumber}`;
+        const extraUpk = upkAnchor ? parseInt(getInternalTagValue(upkAnchor, extraUpkKey) ?? '0', 10) || 0 : 0;
+        if (upkAnchor && extraUpk > 0) {
+          setInternalTag(upkAnchor, extraUpkKey, String(extraUpk - 1));
+          const upkIdxKey = `upkeep_index_t${state.turnNumber}`;
+          const curUpkIdx = parseInt(getInternalTagValue(upkAnchor, upkIdxKey) ?? '1', 10) || 1;
+          setInternalTag(upkAnchor, upkIdxKey, String(curUpkIdx + 1));
+          setStep(state, 'upkeep');
+          state.priorityPlayerIndex = state.activePlayerIndex;
+          const msg = `${active.name} begins an additional upkeep step (Paradox Haze).`;
+          events.push(msg);
+          appendLog(state, 'turn', msg, { actorPlayerId: active.id, cardName: 'Paradox Haze' });
+          pushVanishingUpkeepTriggers(state, active.id, events);
+          fireTriggers(state, 'upkeep', { actorPlayerId: active.id }, events);
+          break;
+        }
+      }
       setStep(state, 'draw');
       state.priorityPlayerIndex = state.activePlayerIndex;
       if (!fullManual) {
@@ -6053,6 +6315,27 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       setStep(state, 'beginning_of_combat');
       state.priorityPlayerIndex = state.activePlayerIndex;
       if (!fullManual && active && !active.eliminated) {
+        // Legion's Initiative delayed return: return creatures exiled by Legion's Initiative at the beginning of the next combat!
+        for (const exId of [...state.zones.exile]) {
+          const exCard = state.cards[exId];
+          if (!exCard) continue;
+          const retOwner = getInternalTagValue(exCard, 'legions_return_next_combat');
+          if (!retOwner) continue;
+          removeInternalTag(exCard, 'legions_return_next_combat');
+          exCard.controllerId = retOwner;
+          const enterTapped = evaluateEnteredTapped(state, exId).entersTapped;
+          moveCardToZone(state, exId, 'battlefield', {
+            toOwnerId: retOwner,
+            tapped: enterTapped,
+            events,
+            onEnteredBattlefield: (enteredId) =>
+              fireTriggers(state, 'etb', { sourceInstanceId: enteredId, actorPlayerId: retOwner }, events),
+          });
+          exCard.tempGrantedKeywords = Array.from(new Set([...(exCard.tempGrantedKeywords ?? []), 'Haste']));
+          const retMsg = `Legion's Initiative returns ${exCard.card.name} to the battlefield with haste.`;
+          events.push(retMsg);
+          appendLog(state, 'zone', retMsg, { actorPlayerId: retOwner, cardName: exCard.card.name });
+        }
         fireTriggers(state, 'beginning_of_combat', { actorPlayerId: active.id }, events);
       }
       break;
@@ -6835,7 +7118,11 @@ function executeAutoTap(
   for (const tap of taps) {
     const src = state.cards[tap.instanceId];
     if (!src) continue;
+    const wasUntapped = !src.tapped;
     src.tapped = true;
+    if (wasUntapped && !isFullManualMode(state) && isActiveCreature(src, state.turnNumber)) {
+      fireTapOpponentCreatureTriggers(state, player.id, src.instanceId, events);
+    }
     if (tap.consumedColors && tap.consumedColors.length > 0) {
       for (const c of tap.consumedColors) {
         if (player.manaPool[c] > 0) {
@@ -7786,6 +8073,23 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         const validOptionIds = new Set(choice.options.map((o) => o.id));
         if (selected.some((sid) => !validOptionIds.has(sid))) {
           return fail('Selected mode option is invalid.');
+        }
+
+        // Pip-Boy 3000 attack triggered modal choice
+        if (choice.id.startsWith('choice_pipboy_')) {
+          const picked = selected[0];
+          const modeIdx = picked === 'mode_0' ? 0 : picked === 'mode_1' ? 1 : 2;
+          const srcPip = choice.sourceInstanceId ? next.cards[choice.sourceInstanceId] : undefined;
+          next.pendingChoice = null;
+          executePipBoyMode(next, choice.playerId, srcPip, modeIdx, events, {
+            drawCards: drawCardsForPlayer,
+            fireTrigger: (st, cond, ctx, evs) => fireTriggers(st, cond, ctx, evs),
+            onTapOpponentCreature: fireTapOpponentCreatureTriggers,
+            onNineLivesPrevent: applyNineLivesPreventCounter,
+            onSpiritLinkDamage: fireSpiritLinkDamageTriggers,
+            onSunDropletDamage: fireSunDropletDamageTriggers,
+          });
+          break;
         }
 
         // Hylda of the Icy Crown triggered modal choice (pay {1} -> 4/4 Elemental / +1/+1 counters / scry 2 + draw 1 / decline)
@@ -8923,6 +9227,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         player.manaPool = poolAfterSignetInput;
       }
       perm.tapped = true;
+      if (
+        !isFullManualMode(next) &&
+        (tapLayerMap?.[perm.instanceId]?.isCreature ?? isActiveCreature(perm, next.turnNumber))
+      ) {
+        fireTapOpponentCreatureTriggers(next, player.id, perm.instanceId, events);
+      }
       if (usedOnceManaEffId) {
         const onceKey = `act_once_${usedOnceManaEffId.replace(/[^a-z0-9_]/gi, '')}`;
         setInternalTag(perm, onceKey, String(next.turnNumber));
@@ -9750,6 +10060,29 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
+      // Sword of Wealth and Power delayed spell copy: copy the next instant or sorcery spell cast this turn!
+      if (isInstant(cardInst.card) || isSorcery(cardInst.card)) {
+        const swordAnchor = getStablePlayerTagAnchor(next, player.id);
+        const swordKey = `sword_copy_inst_sorc_t${next.turnNumber}`;
+        const swordCopies = swordAnchor ? parseInt(getInternalTagValue(swordAnchor, swordKey) ?? '0', 10) || 0 : 0;
+        if (swordAnchor && swordCopies > 0) {
+          removeInternalTag(swordAnchor, swordKey);
+          const copyResolutionEffects = effectiveEffects.filter((e) => e.timing === 'spell_resolution');
+          for (let si = 0; si < swordCopies; si++) {
+            next.stack.push({
+              ...stackItem,
+              id: `${stackItem.id}_unbound_copy_sword_${si + 1}`,
+              sourceInstanceId: '',
+              isCopy: true,
+              abilityText: `Sword of Wealth and Power copy of ${cardInst.card.name}`,
+              targets: targets.map((t) => ({ ...t })),
+              compiledEffects: copyResolutionEffects.length > 0 ? copyResolutionEffects : undefined,
+            });
+          }
+          events.push(`Sword of Wealth and Power copies ${cardInst.card.name} ${swordCopies} time(s).`);
+        }
+      }
+
       // Track casts for pod stats & first-spell-each-turn rules (Radagast of Rhosgobel, etc.)
       player.cardsCastThisGame[cardInst.card.name] =
         (player.cardsCastThisGame[cardInst.card.name] ?? 0) + 1;
@@ -9974,6 +10307,166 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         return finish();
       }
 
+      // Support Satoru Umezawa Ninjutsu {2}{U}{B} from hand during declare_blockers after blockers are declared!
+      if (
+        perm.zone === 'hand' &&
+        perm.ownerId === player.id &&
+        isCreature(perm.card) &&
+        next.combat.active &&
+        next.step === 'declare_blockers'
+      ) {
+        const satoruLm =
+          hasActiveLayerEffects(next) || boardMayHaveAbilityRemoval(next)
+            ? evaluateContinuousEffects(next, { battlefieldOnly: true })
+            : null;
+        const satoruPerms = next.zones.battlefield
+          .map((bid) => next.cards[bid])
+          .filter((bp): bp is CardInstance =>
+            Boolean(
+              bp &&
+                !isPhasedOut(bp) &&
+                !bp.faceDown &&
+                !satoruLm?.[bp.instanceId]?.abilitiesRemoved &&
+                bp.controllerId === player.id &&
+                bp.card.name.trim().toLowerCase() === 'satoru umezawa'
+            )
+          );
+        const unblockedEntry = next.combat.attackers.find((a) => {
+          const ac = next.cards[a.attackerId];
+          return Boolean(
+            ac &&
+              ac.controllerId === player.id &&
+              !a.blocked &&
+              a.blockerIds.length === 0 &&
+              hasDefenderDeclaredBlockers(next, a.defendingPlayerId)
+          );
+        });
+        if (satoruPerms.length > 0 && unblockedEntry) {
+          const ninjaCost = parseManaCost('{2}{U}{B}');
+          const ninjaPlan = computeAutoTapPlan(next, player.id, ninjaCost, 0, 0, satoruLm);
+          if (!ninjaPlan) return fail('Not enough mana to activate Ninjutsu {2}{U}{B} (Satoru Umezawa).');
+          recordUndoSnapshot(next, `${player.name} activates Ninjutsu for ${perm.card.name}`);
+          next.actionSequence += 1;
+          executeAutoTap(next, player, ninjaPlan.taps, events);
+          const remNinja = payManaFromPoolForContext(next, player, ninjaCost, 0, 0);
+          if (!remNinja) return fail('Failed to pay Ninjutsu mana cost.');
+          player.manaPool = remNinja;
+          const bouncedId = unblockedEntry.attackerId;
+          const defPid = unblockedEntry.defendingPlayerId;
+          const defPwId = unblockedEntry.defendingPlaneswalkerId;
+          removePermanentFromCombat(next, bouncedId);
+          moveCardToZone(next, bouncedId, 'hand', { events });
+          perm.controllerId = player.id;
+          moveCardToZone(next, perm.instanceId, 'battlefield', {
+            toOwnerId: player.id,
+            tapped: true,
+            events,
+            onEnteredBattlefield: (enteredId) =>
+              fireTriggers(next, 'etb', { sourceInstanceId: enteredId, actorPlayerId: player.id }, events),
+          });
+          next.combat.attackers.push({
+            attackerId: perm.instanceId,
+            defendingPlayerId: defPid,
+            defendingPlaneswalkerId: defPwId,
+            blockerIds: [],
+            blocked: false,
+          });
+          // Fire Satoru Umezawa's once-per-turn Ninjutsu trigger!
+          for (const sat of satoruPerms) {
+            const satKey = `satoru_ninjutsu_used_t${next.turnNumber}`;
+            if (getInternalTagValue(sat, satKey) === '1') continue;
+            setInternalTag(sat, satKey, '1');
+            next.stack.push({
+              id: `stk_satoru_${next.actionSequence}_${next.stack.length + 1}_${sat.instanceId}`,
+              kind: 'triggered_ability',
+              sourceInstanceId: sat.instanceId,
+              controllerId: player.id,
+              cardName: sat.card.name,
+              card: sat.card,
+              abilityText: 'Whenever you activate a ninjutsu ability, look at the top three cards of your library. Put one into your hand and the rest on the bottom.',
+              targets: [],
+              automationTier: 'scripted',
+              compiledEffects: [
+                {
+                  id: 'satoru_ninjutsu_trig',
+                  timing: 'triggered',
+                  actions: [{ type: 'scripted_handler', scriptId: 'v4:satoru_ninjutsu_look' }],
+                  description: 'Look at the top three cards of your library, put one into hand and the rest on bottom.',
+                  tier: 'scripted',
+                },
+              ],
+              createdAtTurn: next.turnNumber,
+            });
+          }
+          next.passedPriorityPlayerIds = [];
+          const nMsg = `${player.name} activates Ninjutsu {2}{U}{B} (Satoru Umezawa): puts ${perm.card.name} onto the battlefield tapped and attacking.`;
+          events.push(nMsg);
+          appendLog(next, 'ability', nMsg, { actorPlayerId: player.id, cardName: perm.card.name });
+          runStateBasedActions(next, events, (deadId, deadCtrl) =>
+            fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+          );
+          return finish();
+        }
+      }
+
+      // Support graveyard activated self-return abilities (e.g. The Falcon, Airship Restored)
+      if (perm.zone === 'graveyard' && perm.ownerId === player.id) {
+        const gyCompiled = compileCard(perm.card);
+        const gyEffs = gyCompiled.effects.filter(
+          (e) =>
+            e.timing === 'activated' &&
+            e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId.startsWith('return_self_from_gy:'))
+        );
+        const chosenGy = action.effectId
+          ? gyEffs.find((e) => e.id === action.effectId)
+          : gyEffs[action.abilityIndex ?? 0] ?? gyEffs[0];
+        if (!chosenGy) return fail('You do not control that permanent on the battlefield.');
+        if (/\bactivate\s+only\s+as\s+a\s+sorcery\b/i.test(chosenGy.description ?? '') && (!isActive || !isMainPhase || next.stack.length > 0)) {
+          return fail(`${perm.card.name}'s graveyard ability can only be activated as a sorcery.`);
+        }
+        const gyDiscard = chosenGy.activationCost?.discard ?? 0;
+        if (gyDiscard > 0 && (next.zones.hands[player.id]?.length ?? 0) < gyDiscard) {
+          return fail(`Requires discarding ${gyDiscard} card(s) from hand.`);
+        }
+        const gyMana = chosenGy.activationCost?.mana ? parseManaCost(chosenGy.activationCost.mana) : null;
+        const gyPlan = gyMana ? computeAutoTapPlan(next, player.id, gyMana, 0, 0) : { taps: [], resultingPool: player.manaPool };
+        if (gyMana && !gyPlan) return fail(`Not enough mana to activate ${perm.card.name} from graveyard.`);
+        recordUndoSnapshot(next, `${player.name} activates ${perm.card.name} from graveyard`);
+        next.actionSequence += 1;
+        if (gyMana && gyPlan) {
+          executeAutoTap(next, player, gyPlan.taps, events);
+          const remGy = payManaFromPoolForContext(next, player, gyMana, 0, 0);
+          if (!remGy) return fail('Failed to pay activation mana cost.');
+          player.manaPool = remGy;
+        }
+        for (let di = 0; di < gyDiscard; di++) {
+          const hand = next.zones.hands[player.id] ?? [];
+          const dId = hand[hand.length - 1];
+          if (dId) {
+            moveCardToZone(next, dId, 'graveyard', { events });
+            fireTriggers(next, 'discard', { sourceInstanceId: dId, actorPlayerId: player.id }, events);
+          }
+        }
+        next.stack.push({
+          id: `stk_${next.actionSequence}_${perm.instanceId}`,
+          kind: 'activated_ability',
+          sourceInstanceId: perm.instanceId,
+          controllerId: player.id,
+          cardName: perm.card.name,
+          card: perm.card,
+          abilityText: chosenGy.description,
+          targets: [],
+          automationTier: chosenGy.tier,
+          compiledEffects: [chosenGy],
+          createdAtTurn: next.turnNumber,
+        });
+        next.passedPriorityPlayerIds = [];
+        const gyMsg = `${player.name} activates ${perm.card.name} from graveyard: ${chosenGy.description}`;
+        events.push(gyMsg);
+        appendLog(next, 'ability', gyMsg, { actorPlayerId: player.id, cardName: perm.card.name });
+        return finish();
+      }
+
       if (perm.zone !== 'battlefield' || perm.controllerId !== player.id || isPhasedOut(perm)) {
         return fail('You do not control that permanent on the battlefield.');
       }
@@ -10101,6 +10594,34 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           ],
         });
       }
+      // Animal Boneyard & Underworld Connections granted land abilities
+      if (activeLayerForGrant?.[perm.instanceId]?.isLand ?? isActiveLand(perm)) {
+        for (const bid of next.zones.battlefield) {
+          const att = next.cards[bid];
+          if (!att || isPhasedOut(att) || att.faceDown || att.attachedTo !== perm.instanceId) continue;
+          if (activeLayerForGrant?.[bid]?.abilitiesRemoved) continue;
+          const an = (activeLayerForGrant?.[bid]?.activeName ?? att.card.name).trim().toLowerCase();
+          if (an === 'animal boneyard') {
+            activatable.push({
+              id: 'granted_animal_boneyard',
+              timing: 'activated',
+              tier: 'scripted',
+              description: "{T}, Sacrifice a creature: You gain life equal to the sacrificed creature's toughness. (Animal Boneyard)",
+              activationCost: { tap: true },
+              actions: [{ type: 'scripted_handler', scriptId: 'v4:f1_animal_boneyard_act' }],
+            });
+          } else if (an === 'underworld connections') {
+            activatable.push({
+              id: 'granted_underworld_connections',
+              timing: 'activated',
+              tier: 'scripted',
+              description: '{T}, Pay 1 life: Draw a card. (Underworld Connections)',
+              activationCost: { tap: true, life: 1 },
+              actions: [{ type: 'draw', amount: 1, target: 'self' }],
+            });
+          }
+        }
+      }
       let chosen: CompiledCardEffect | undefined;
       if (action.effectId) {
         chosen = activatable.find((e) => e.id === action.effectId);
@@ -10177,6 +10698,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           appendLog(next, 'ability', m, { actorPlayerId: player.id, cardName: perm.card.name, instanceId: perm.instanceId });
         } else if (specialManaKind === 'hazel') {
           perm.tapped = true;
+          if (
+            !isFullManualMode(next) &&
+            (activeLayerForGrant?.[perm.instanceId]?.isCreature ?? isActiveCreature(perm, next.turnNumber))
+          ) {
+            fireTapOpponentCreatureTriggers(next, player.id, perm.instanceId, events);
+          }
           const lifeRep = applyLifeChangeReplacements(next, player.id, -2);
           if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
             player.life += lifeRep.finalDelta;
@@ -10457,6 +10984,53 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
+      // Room door unlock validation (Spiked Corridor // Torture Pit): sorcery speed & door must be locked
+      const roomDoorActVal = chosen.actions.find(
+        (a): a is { type: 'scripted_handler'; scriptId: string } =>
+          a.type === 'scripted_handler' && a.scriptId.startsWith('v4:f1_unlock_room_door:')
+      );
+      if (roomDoorActVal) {
+        if (!isActive || !isMainPhase || next.stack.length > 0) {
+          return fail('Unlocking a Room door can only be done as a sorcery.');
+        }
+        const dIdx = roomDoorActVal.scriptId.endsWith(':1') ? '1' : '0';
+        if (getInternalTagValue(perm, `room_door_${dIdx}`) === '1') {
+          return fail(`That Room door on ${perm.card.name} is already unlocked.`);
+        }
+      }
+
+      // Isochron Scepter: requires an imprinted instant card in exile
+      if (chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_isochron_copy_cast')) {
+        const impId = getInternalTagValue(perm, 'imprinted_card_id');
+        if (!impId || next.cards[impId]?.zone !== 'exile') {
+          return fail('Isochron Scepter has no imprinted card in exile.');
+        }
+      }
+
+      // Rhys the Exiled: requires sacrificing another Elf
+      if (chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_rhys_regen')) {
+        const hasOtherElf = next.zones.battlefield.some((bid) => {
+          if (bid === perm.instanceId) return false;
+          const e = next.cards[bid];
+          return Boolean(e && !isPhasedOut(e) && e.controllerId === player.id && hasInstanceSubtype(next, e, 'elf'));
+        });
+        if (!hasOtherElf) {
+          return fail('Rhys the Exiled requires sacrificing another Elf.');
+        }
+      }
+
+      // Animal Boneyard: requires sacrificing a creature
+      if (chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_animal_boneyard_act')) {
+        const hasSacCrea = next.zones.battlefield.some((bid) => {
+          const e = next.cards[bid];
+          if (!e || isPhasedOut(e) || e.controllerId !== player.id) return false;
+          return activeLayerForGrant?.[bid] ? activeLayerForGrant[bid].isCreature : isActiveCreature(e, next.turnNumber);
+        });
+        if (!hasSacCrea) {
+          return fail('Animal Boneyard requires sacrificing a creature.');
+        }
+      }
+
       // Wick, the Whorled Mind: "{U}{B}{R}, Sacrifice a Snail" requires controlling a Snail
       if (chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:wick_sac_snail')) {
         const hasOwnSnail = next.zones.battlefield.some((bid) => {
@@ -10610,12 +11184,26 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
       if (cost?.life && cost.life > 0) {
-        if (player.life < cost.life) {
-          return fail('Not enough life to activate ability.');
-        }
-        // CR 119.4: A player whose life total can't change cannot pay life > 0!
-        if (applyLifeChangeReplacements(next, player.id, -cost.life).blocked) {
-          return fail("Cannot pay life cost while your life total can't change.");
+        const hasOwnAshiok = next.zones.battlefield.some((bid) => {
+          const bp = next.cards[bid];
+          return Boolean(
+            bp &&
+              !isPhasedOut(bp) &&
+              !bp.faceDown &&
+              !activeLayerForGrant?.[bid]?.abilitiesRemoved &&
+              bp.controllerId === player.id &&
+              bp.card.name.trim().toLowerCase() === 'ashiok, wicked manipulator'
+          );
+        });
+        const canPayViaAshiok = hasOwnAshiok && (next.zones.libraries[player.id]?.length ?? 0) >= cost.life;
+        if (!canPayViaAshiok) {
+          if (player.life < cost.life) {
+            return fail('Not enough life to activate ability.');
+          }
+          // CR 119.4: A player whose life total can't change cannot pay life > 0!
+          if (applyLifeChangeReplacements(next, player.id, -cost.life).blocked) {
+            return fail("Cannot pay life cost while your life total can't change.");
+          }
         }
       }
       if (cost?.discard && (next.zones.hands[player.id]?.length ?? 0) < cost.discard) {
@@ -10684,6 +11272,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       const reducedAct = effectiveActMana
         ? applyActivatedAbilityCostReduction(next, perm, effectiveActMana, activeLayerForGrant, {
             targetsOwnCreature: targetsOwnCreatureForHojo,
+            effectId: chosen.id,
           })
         : { cost: null, usedHojoId: undefined };
       const manaCost = reducedAct.cost;
@@ -10912,6 +11501,35 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           createdAtTurn: next.turnNumber,
         };
         next.stack.push(stackItem);
+        // Illusionist's Bracers: Whenever an ability of equipped creature is activated, if it isn't a mana ability, copy it!
+        if (chosen.timing !== 'mana_ability') {
+          const permIsCreaForBracers = activeLayerForGrant?.[perm.instanceId]
+            ? activeLayerForGrant[perm.instanceId].isCreature
+            : isActiveCreature(perm, next.turnNumber);
+          if (permIsCreaForBracers) {
+            let bracersCount = 0;
+            for (const bid of next.zones.battlefield) {
+              const eq = next.cards[bid];
+              if (!eq || isPhasedOut(eq) || eq.faceDown || eq.attachedTo !== perm.instanceId) continue;
+              if (activeLayerForGrant?.[bid]?.abilitiesRemoved) continue;
+              if ((activeLayerForGrant?.[bid]?.activeName ?? eq.card.name).trim().toLowerCase() === "illusionist's bracers") {
+                bracersCount++;
+              }
+            }
+            for (let bi = 0; bi < bracersCount; bi++) {
+              next.stack.push({
+                ...stackItem,
+                id: `${stackItem.id}_bracers_copy_${bi + 1}`,
+                isCopy: true,
+                targets: actTargets.map((t) => ({ ...t })),
+                abilityText: `Illusionist's Bracers copy: ${chosen.description}`,
+              });
+            }
+            if (bracersCount > 0) {
+              events.push(`Illusionist's Bracers copies ${perm.card.name}'s activated ability ${bracersCount} time(s).`);
+            }
+          }
+        }
         next.passedPriorityPlayerIds = [];
       }
 
@@ -10966,7 +11584,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           events.push(`Professor Hojo triggers: ${next.players.find((pl) => pl.id === targetCtrlId)?.name ?? targetCtrlId} draws a card.`);
         }
       }
-      if (cost?.tap) perm.tapped = true;
+      if (cost?.tap) {
+        perm.tapped = true;
+        if (activeLayerForGrant?.[perm.instanceId]?.isCreature ?? isActiveCreature(perm, next.turnNumber)) {
+          fireTapOpponentCreatureTriggers(next, player.id, perm.instanceId, events);
+        }
+      }
       // CR 702.171a: Tap Saddle riders at activation time (not resolution!) and mark cost paid
       if (saddleTapIds.length > 0) {
         for (const sid of saddleTapIds) {
@@ -11013,18 +11636,15 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
       if (cost?.life) {
-        const lifeRep = applyLifeChangeReplacements(next, player.id, -cost.life);
-        if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
-          player.life += lifeRep.finalDelta;
-          recordTurnLifeChange(next, player.id, lifeRep.finalDelta);
-          if (lifeRep.finalDelta < 0) {
-            fireTriggers(
-              next,
-              'lose_life',
-              { actorPlayerId: player.id, xValue: Math.abs(lifeRep.finalDelta) },
-              events
-            );
-          }
+        const lifeBeforePay = player.life;
+        payLifeWithAshiokReplacement(next, player.id, cost.life, events);
+        if (player.life < lifeBeforePay) {
+          fireTriggers(
+            next,
+            'lose_life',
+            { actorPlayerId: player.id, xValue: lifeBeforePay - player.life },
+            events
+          );
         }
       }
       if (cost?.discard && cost.discard > 0) {
