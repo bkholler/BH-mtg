@@ -3629,4 +3629,96 @@ describe('Wave 2C-2 Round 1 Adversarial Review Fixes (Items #1–#24)', () => {
     expect(getAutoTapPreviewForCard(stM, 'p1', handOpt)).toEqual([]);
     expect(getAutoTapPreviewForCard(stM, 'p1', exileOpt)).toContain(clueId);
   });
+
+  it('P0 Cleanup Crash Regression: drawing a Miracle card (Terminus) as sole notes tag and passing through end_step -> cleanup clears tag without throwing', () => {
+    const st = setupMainPhase();
+    // Trim p2 hand to 6 cards so drawing Terminus on Turn 2 stays at 7 (no discard prompt at cleanup)
+    while ((st.zones.hands.p2?.length ?? 0) > 6) {
+      const extraId = st.zones.hands.p2[0];
+      moveCardToZone(st, extraId, 'library');
+    }
+
+    const terminus = makeCard({
+      name: 'Terminus',
+      manaCost: '{4}{W}{W}',
+      cmc: 6,
+      typeLine: 'Sorcery',
+      colors: ['W'],
+      oracleText:
+        "Put all creatures on the bottom of their owners' libraries.\nMiracle {W} (You may cast this card for its miracle cost when you draw it if it's the first card you drew this turn.)",
+    });
+    const terminusId = addCard(st, terminus, 'library', 'p2');
+    expect(st.cards[terminusId].notes).toBeUndefined();
+
+    // Advance from Turn 1 into Turn 2 precombat_main so p2 draws Terminus as their first draw of Turn 2
+    let cur = advanceTurnPastCleanup(st);
+    expect(cur.turnNumber).toBe(2);
+    cur = advanceToStep(cur, 'precombat_main', 2);
+
+    // Terminus was drawn as the 1st draw of Turn 2 and carries ONLY __miracle_eligible_turn:2 in notes
+    expect(cur.cards[terminusId].zone).toBe('hand');
+    expect(getInternalTagValue(cur.cards[terminusId], 'miracle_eligible_turn')).toBe('2');
+    expect(cur.cards[terminusId].notes).toBe('__miracle_eligible_turn:2');
+
+    // Advance to Turn 2 end_step, then pass priority with both players to cross cleanup into Turn 3
+    cur = advanceToStep(cur, 'end_step', 2);
+    expect(cur.step).toBe('end_step');
+
+    const p2Pass = applyAction(cur, { type: 'PASS_PRIORITY', playerId: cur.players[cur.priorityPlayerIndex].id });
+    expect(p2Pass.ok).toBe(true);
+    const p1Pass = applyAction(p2Pass.state, {
+      type: 'PASS_PRIORITY',
+      playerId: p2Pass.state.players[p2Pass.state.priorityPlayerIndex].id,
+    });
+    expect(p1Pass.ok).toBe(true);
+
+    const afterCleanup = p1Pass.state;
+    expect(afterCleanup.turnNumber).toBe(3);
+    expect(afterCleanup.cards[terminusId].zone).toBe('hand');
+    expect(getInternalTagValue(afterCleanup.cards[terminusId], 'miracle_eligible_turn')).toBeNull();
+    expect(afterCleanup.cards[terminusId].notes).toBeUndefined();
+  });
+
+  it('P0 Cleanup Crash Regression: sole turn-scoped & mana-retention notes tags (__galadhrim_ambush_turn, __next_spell_uncounterable_turn, __mirri_single_blocker_turn, __keep_mana_eot) clear cleanly during cleanup', () => {
+    const st = setupMainPhase();
+    // Ensure p1 has <= 7 cards in hand so cleanup crosses directly into Turn 2 with zero discard prompts
+    while ((st.zones.hands.p1?.length ?? 0) > 6) {
+      const extraId = st.zones.hands.p1[0];
+      moveCardToZone(st, extraId, 'library');
+    }
+
+    const galadhrimAnchor = addCard(st, BEAR, 'exile', 'p1');
+    const uncounterableAnchor = addCard(st, BEAR, 'exile', 'p1');
+    const mirriAnchor = addCard(st, BEAR, 'exile', 'p1');
+    const keepManaEotAnchor = addCard(st, BEAR, 'exile', 'p1');
+
+    setInternalTag(st.cards[galadhrimAnchor], 'galadhrim_ambush_turn', String(st.turnNumber));
+    setInternalTag(st.cards[uncounterableAnchor], 'next_spell_uncounterable_turn', `p1@${st.turnNumber}`);
+    setInternalTag(st.cards[mirriAnchor], 'mirri_single_blocker_turn', String(st.turnNumber));
+    setInternalTag(st.cards[keepManaEotAnchor], 'keep_mana_eot', 'p1@ALL');
+
+    expect(st.cards[galadhrimAnchor].notes).toBe(`__galadhrim_ambush_turn:${st.turnNumber}`);
+    expect(st.cards[uncounterableAnchor].notes).toBe(`__next_spell_uncounterable_turn:p1@${st.turnNumber}`);
+    expect(st.cards[mirriAnchor].notes).toBe(`__mirri_single_blocker_turn:${st.turnNumber}`);
+    expect(st.cards[keepManaEotAnchor].notes).toBe('__keep_mana_eot:p1@ALL');
+
+    let cur = advanceToStep(st, 'end_step', st.turnNumber);
+    const pass1 = applyAction(cur, { type: 'PASS_PRIORITY', playerId: cur.players[cur.priorityPlayerIndex].id });
+    expect(pass1.ok).toBe(true);
+    const pass2 = applyAction(pass1.state, {
+      type: 'PASS_PRIORITY',
+      playerId: pass1.state.players[pass1.state.priorityPlayerIndex].id,
+    });
+    expect(pass2.ok).toBe(true);
+
+    const after = pass2.state;
+    expect(after.turnNumber).toBe(st.turnNumber + 1);
+    for (const id of [galadhrimAnchor, uncounterableAnchor, mirriAnchor, keepManaEotAnchor]) {
+      expect(after.cards[id].notes).toBeUndefined();
+    }
+    expect(getInternalTagValue(after.cards[galadhrimAnchor], 'galadhrim_ambush_turn')).toBeNull();
+    expect(getInternalTagValue(after.cards[uncounterableAnchor], 'next_spell_uncounterable_turn')).toBeNull();
+    expect(getInternalTagValue(after.cards[mirriAnchor], 'mirri_single_blocker_turn')).toBeNull();
+    expect(getInternalTagValue(after.cards[keepManaEotAnchor], 'keep_mana_eot')).toBeNull();
+  });
 });

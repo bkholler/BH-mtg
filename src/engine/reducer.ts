@@ -2846,10 +2846,10 @@ function emptyAllManaPools(
     for (const id in state.cards) {
       const c = state.cards[id];
       if (!c?.notes) continue;
-      if (options.isCleanup && c.notes.includes('__keep_mana_eot:')) {
+      if (options.isCleanup && c.notes?.includes('__keep_mana_eot:')) {
         removeInternalTag(c, 'keep_mana_eot');
       }
-      if ((options.isCleanup || options.isEndOfCombat) && c.notes.includes('__keep_mana_eoc:')) {
+      if ((options.isCleanup || options.isEndOfCombat) && c.notes?.includes('__keep_mana_eoc:')) {
         removeInternalTag(c, 'keep_mana_eoc');
       }
     }
@@ -5254,22 +5254,21 @@ function beginNewTurn(state: GameState, events: string[]): void {
     // Expire "until your next turn" player protections (Teferi's Protection & The One Ring)
     for (const id in state.cards) {
       const inst = state.cards[id];
-      if (!inst.notes) continue;
+      if (!inst?.notes) continue;
       if (inst.ownerId === active.id || inst.controllerId === active.id) {
-        if (inst.notes.includes('teferis_protection:')) {
+        if (inst.notes?.includes('teferis_protection:')) {
           removeInternalTag(inst, '__teferis_protection');
           removeInternalTag(inst, 'teferis_protection');
         }
       }
       if (
-        inst.notes &&
-        inst.notes.includes('__protection_from_everything_until_next_turn:') &&
+        inst.notes?.includes('__protection_from_everything_until_next_turn:') &&
         getInternalTagValue(inst, 'protection_from_everything_until_next_turn') === active.id
       ) {
         removeInternalTag(inst, 'protection_from_everything_until_next_turn');
       }
       // Expire Lightning, Army of One Stagger entries cast by `active` at the start of caster's next turn
-      if (inst.notes && inst.notes.includes(`__stagger_double_dmg:`)) {
+      if (inst.notes?.includes(`__stagger_double_dmg:`)) {
         const stagVal = getInternalTagValue(inst, 'stagger_double_dmg') ?? '';
         const remainingEntries = stagVal
           .split(',')
@@ -5282,7 +5281,7 @@ function beginNewTurn(state: GameState, events: string[]): void {
         }
       }
       // Expire Cone of Cold roll-20 "until your next turn, creatures your opponents control enter tapped"
-      if (inst.notes && inst.notes.includes('__cone_of_cold_tapped_until:')) {
+      if (inst.notes?.includes('__cone_of_cold_tapped_until:')) {
         if (getInternalTagValue(inst, 'cone_of_cold_tapped_until') === active.id) {
           removeInternalTag(inst, 'cone_of_cold_tapped_until');
         }
@@ -5667,17 +5666,17 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
   const endingActivePlayer = state.players[state.activePlayerIndex];
   for (const cid in state.cards) {
     const cInst = state.cards[cid];
-    if (!cInst.notes) continue;
-    if (cInst.notes.includes('__galadhrim_ambush_turn:')) removeInternalTag(cInst, 'galadhrim_ambush_turn');
-    if (cInst.notes.includes('__comeuppance_turn:')) removeInternalTag(cInst, 'comeuppance_turn');
-    if (cInst.notes.includes('__judgment_of_alexander_turn:')) removeInternalTag(cInst, 'judgment_of_alexander_turn');
-    if (cInst.notes.includes('__obscuring_haze_turn:')) removeInternalTag(cInst, 'obscuring_haze_turn');
-    if (cInst.notes.includes('__opps_cant_cast_turn:')) removeInternalTag(cInst, 'opps_cant_cast_turn');
-    if (cInst.notes.includes('__mirror_strike_turn:')) removeInternalTag(cInst, 'mirror_strike_turn');
-    if (cInst.notes.includes('__next_spell_uncounterable_turn:')) removeInternalTag(cInst, 'next_spell_uncounterable_turn');
-    if (cInst.notes.includes('__miracle_eligible_turn:')) removeInternalTag(cInst, 'miracle_eligible_turn');
-    if (cInst.notes.includes('__mirri_single_blocker_turn:')) removeInternalTag(cInst, 'mirri_single_blocker_turn');
-    if (endingActivePlayer && cInst.notes.includes('__cant_cast_creature_pw_until:')) {
+    if (!cInst?.notes) continue;
+    if (cInst.notes?.includes('__galadhrim_ambush_turn:')) removeInternalTag(cInst, 'galadhrim_ambush_turn');
+    if (cInst.notes?.includes('__comeuppance_turn:')) removeInternalTag(cInst, 'comeuppance_turn');
+    if (cInst.notes?.includes('__judgment_of_alexander_turn:')) removeInternalTag(cInst, 'judgment_of_alexander_turn');
+    if (cInst.notes?.includes('__obscuring_haze_turn:')) removeInternalTag(cInst, 'obscuring_haze_turn');
+    if (cInst.notes?.includes('__opps_cant_cast_turn:')) removeInternalTag(cInst, 'opps_cant_cast_turn');
+    if (cInst.notes?.includes('__mirror_strike_turn:')) removeInternalTag(cInst, 'mirror_strike_turn');
+    if (cInst.notes?.includes('__next_spell_uncounterable_turn:')) removeInternalTag(cInst, 'next_spell_uncounterable_turn');
+    if (cInst.notes?.includes('__miracle_eligible_turn:')) removeInternalTag(cInst, 'miracle_eligible_turn');
+    if (cInst.notes?.includes('__mirri_single_blocker_turn:')) removeInternalTag(cInst, 'mirri_single_blocker_turn');
+    if (endingActivePlayer && cInst.notes?.includes('__cant_cast_creature_pw_until:')) {
       const scVal = getInternalTagValue(cInst, 'cant_cast_creature_pw_until') ?? '';
       const [scCaster, scTurnStr] = scVal.includes('@') ? scVal.split('@') : [scVal, '0'];
       const scCastTurn = parseInt(scTurnStr ?? '0', 10) || 0;
