@@ -415,7 +415,8 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Forbidden Orchard',
     () => [
-      manaEff('t2k_forbidden_orchard_mana', [{ type: 'add_mana', colors: ALL_COLORS, amount: 1, anyColor: true }], '{T}: Add one mana of any color. Target opponent creates a 1/1 Spirit token.'),
+      manaEff('t2k_forbidden_orchard_mana', [{ type: 'add_mana', colors: ALL_COLORS, amount: 1, anyColor: true }], '{T}: Add one mana of any color.'),
+      trigEff('t2k_forbidden_orchard_trig', 'tap_for_mana', [sh('v4:tokens_opp:Spirit:1/1:C:1')], 'Whenever you tap Forbidden Orchard for mana, target opponent creates a 1/1 colorless Spirit creature token.'),
     ],
   ],
   [
@@ -691,7 +692,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Dark Depths',
     () => [
-      manualStaticEff('t2k_dark_depths_ice', 'Enters with ten ice counters. When it has none, sacrifice it to create Marit Lage (20/20 flying indestructible).'),
+      staticEff('t2k_dark_depths_ice', [sh('v4:static:ability:enters_counters')], 'Dark Depths enters with ten ice counters on it. When Dark Depths has no ice counters on it, sacrifice it and create Marit Lage (20/20 flying indestructible).'),
       actEff('t2k_dark_depths_remove', { mana: '{3}' }, [sh('v4:counters:self:ice:-1')], '{3}: Remove an ice counter from Dark Depths.'),
     ],
   ],
@@ -1867,7 +1868,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Conduit of Worlds',
     () => [
-      manualStaticEff('t2k_conduit_worlds_lands', 'You may play lands from your graveyard.'),
+      staticEff('t2k_conduit_worlds_lands', [sh('static_engine:play_lands_from_graveyard')], 'You may play lands from your graveyard.'),
       actEff('t2k_conduit_worlds_cast', { tap: true }, [sh('v4:reanimate:permanent:any:untapped:battlefield')], '{T}: Cast target nonland permanent card from your graveyard if you havent cast a spell this turn.'),
     ],
   ],
@@ -1884,7 +1885,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Strionic Resonator',
-    () => [actEff('t2k_strionic_resonator_copy', { mana: '{2}', tap: true }, [sh('v4:spell_copy:top_spell:1')], '{2}, {T}: Copy target triggered ability you control.')],
+    () => [actEff('t2k_strionic_resonator_copy', { mana: '{2}', tap: true }, [sh('v4:spell_copy:target_triggered_ability:1')], '{2}, {T}: Copy target triggered ability you control.')],
   ],
   [
     'Banner of Kinship',
@@ -2085,7 +2086,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Manifold Key',
     () => [
-      actEff('t2k_manifold_key_untap', { mana: '{1}', tap: true }, [sh('v4:untap:own_artifacts:1')], '{1}, {T}: Untap another target artifact.'),
+      actEff('t2k_manifold_key_untap', { mana: '{1}', tap: true }, [sh('v4:untap:other_artifacts:1')], '{1}, {T}: Untap another target artifact.'),
       actEff('t2k_manifold_key_unblock', { mana: '{3}', tap: true }, [sh('cant_be_blocked_eot')], "{3}, {T}: Target creature can't be blocked this turn."),
     ],
   ],
@@ -2282,6 +2283,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Embercleave',
     () => [
+      trigEff('t2k_embercleave_etb', 'etb', [sh('v4:attach_self_to_target:own_creature')], 'When Embercleave enters, attach it to target creature you control.'),
       staticEff('t2k_embercleave_static', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 1, keywords: ['Double strike', 'Trample'], scope: 'equipped_or_enchanted' }], 'Flash. Costs {1} less per attacking creature. Equipped creature gets +1/+1, double strike, trample.'),
       actEff('t2k_embercleave_equip', { mana: '{3}' }, [{ type: 'equip', cost: '{3}', powerMod: 1, toughnessMod: 1, keywords: ['Double strike', 'Trample'] }], 'Equip {3}'),
     ],
@@ -2443,7 +2445,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Lithoform Engine',
     () => [
-      actEff('t2k_lithoform_ability', { mana: '{2}', tap: true }, [sh('v4:spell_copy:top_spell:1')], '{2}, {T}: Copy target activated or triggered ability you control.'),
+      actEff('t2k_lithoform_ability', { mana: '{2}', tap: true }, [sh('v4:spell_copy:target_ability:1')], '{2}, {T}: Copy target activated or triggered ability you control.'),
       actEff('t2k_lithoform_spell', { mana: '{3}', tap: true }, [sh('v4:spell_copy:target_inst_sorc:1')], '{3}, {T}: Copy target instant or sorcery spell you control.'),
       actEff('t2k_lithoform_perm', { mana: '{4}', tap: true }, [sh('v4:token_copy:target_permanent')], '{4}, {T}: Copy target permanent spell you control.'),
     ],
@@ -2458,7 +2460,8 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Silver Shroud Costume',
     () => [
-      staticEff('t2k_silver_shroud_static', [{ type: 'static_anthem', powerMod: 0, toughnessMod: 0, keywords: ['Unblockable'], scope: 'equipped_or_enchanted' }], "Flash. ETB attach and grant shroud EOT. Equipped creature can't be blocked."),
+      trigEff('t2k_silver_shroud_etb', 'etb', [sh('v4:attach_self_to_target:own_creature:Shroud')], 'When Silver Shroud Costume enters, attach it to target creature you control. That creature gains shroud until end of turn.'),
+      staticEff('t2k_silver_shroud_static', [{ type: 'static_anthem', powerMod: 0, toughnessMod: 0, keywords: ['Unblockable'], scope: 'equipped_or_enchanted' }], "Flash. Equipped creature can't be blocked."),
       actEff('t2k_silver_shroud_equip', { mana: '{3}' }, [{ type: 'equip', cost: '{3}', keywords: ['Unblockable'] }], 'Equip {3}'),
     ],
   ],
@@ -2469,7 +2472,8 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     "Hero's Blade",
     () => [
-      staticEff('t2k_heros_blade_static', [{ type: 'static_anthem', powerMod: 3, toughnessMod: 2, scope: 'equipped_or_enchanted' }], 'Equipped creature gets +3/+2. Auto-attaches to entering legendary creatures.'),
+      trigEff('t2k_heros_blade_etb', 'etb', [sh('v4:attach_self_to_entering')], "Whenever a legendary creature you control enters, you may attach Hero's Blade to it."),
+      staticEff('t2k_heros_blade_static', [{ type: 'static_anthem', powerMod: 3, toughnessMod: 2, scope: 'equipped_or_enchanted' }], 'Equipped creature gets +3/+2.'),
       actEff('t2k_heros_blade_equip', { mana: '{4}' }, [{ type: 'equip', cost: '{4}', powerMod: 3, toughnessMod: 2 }], 'Equip {4}'),
     ],
   ],
@@ -2635,8 +2639,9 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Wizard Class',
     () => [
       staticEff('t2k_wizard_class_l1', [sh('v4:static:ability:no_max_hand')], 'Level 1 — You have no maximum hand size.'),
-      actEff('t2k_wizard_class_l2', { mana: '{2}{U}' }, [{ type: 'draw', amount: 2, target: 'self' }], '{2}{U}: Level 2 — Draw two cards.'),
-      actEff('t2k_wizard_class_l3', { mana: '{4}{U}' }, [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }], '{4}{U}: Level 3 — Whenever you draw a card, put a +1/+1 counter on target creature you control.'),
+      actEff('t2k_wizard_class_l2', { mana: '{2}{U}' }, [sh('v4:wizard_class_l2')], '{2}{U}: Level 2 — When this Class becomes level 2, draw two cards.'),
+      actEff('t2k_wizard_class_l3', { mana: '{4}{U}' }, [sh('v4:class_level_up:3')], '{4}{U}: Level 3 — Whenever you draw a card, put a +1/+1 counter on target creature you control.'),
+      trigEff('t2k_wizard_class_l3_draw', 'draw_card', [sh('v4:counters:target_creature_you_control:+1/+1:1')], 'Level 3 — Whenever you draw a card, put a +1/+1 counter on target creature you control.'),
     ],
   ],
   [
@@ -2668,7 +2673,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Terrasymbiosis',
-    () => [trigEff('t2k_terrasymbiosis_draw', 'etb', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever you put +1/+1 counters on a creature you control, draw that many cards once each turn.')],
+    () => [trigEff('t2k_terrasymbiosis_draw', 'counters_put', [sh('v4:terrasymbiosis_draw')], 'Whenever you put one or more +1/+1 counters on a creature you control, you may draw that many cards. Do this only once each turn.')],
   ],
   [
     'Sphere of Safety',
@@ -2684,7 +2689,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     "Innkeeper's Talent",
     () => [
-      trigEff('t2k_innkeepers_talent_l1', 'beginning_of_combat', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }], 'At the beginning of combat on your turn, put a +1/+1 counter on target creature you control.'),
+      trigEff('t2k_innkeepers_talent_l1', 'beginning_of_combat', [sh('v4:counters:target_creature_you_control:+1/+1:1')], 'At the beginning of combat on your turn, put a +1/+1 counter on target creature you control.'),
       manualStaticEff('t2k_innkeepers_talent_l2', '{G}: Level 2 — Permanents you control with counters on them have ward {1}.'),
       manualStaticEff('t2k_innkeepers_talent_l3', '{3}{G}: Level 3 — Double all counters you place on permanents or players.'),
     ],
@@ -2722,7 +2727,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Bloodchief Ascension',
     () => [
       trigEff('t2k_bloodchief_asc_end', 'end_step', [sh('v4:counters:self:quest:1')], 'At each end step, if an opponent lost 2+ life this turn, put a quest counter on Bloodchief Ascension.'),
-      trigEff('t2k_bloodchief_asc_drain', 'dies', [{ type: 'lose_life', amount: 2, target: 'target_player' }, { type: 'gain_life', amount: 2, target: 'self' }], 'With 3+ quest counters, whenever a card hits an opponents graveyard, drain 2 life.'),
+      trigEff('t2k_bloodchief_asc_drain', 'dies', [{ type: 'lose_life', amount: 2, target: 'target_player' }, { type: 'gain_life', amount: 2, target: 'self' }], "Whenever a card is put into an opponent's graveyard from anywhere, if Bloodchief Ascension has three or more quest counters on it, that player loses 2 life and you gain 2 life."),
     ],
   ],
   [
@@ -2934,8 +2939,9 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Simic Ascendancy',
     () => [
-      actEff('t2k_simic_ascendancy_act', { mana: '{1}{G}{U}' }, [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'target_creature' }], '{1}{G}{U}: Put a +1/+1 counter on target creature you control.'),
-      trigEff('t2k_simic_ascendancy_upkeep', 'upkeep', [sh('v4:counters:self:growth:1')], 'Gains growth counters whenever +1/+1 counters are placed; win at upkeep with 20+ growth counters.'),
+      actEff('t2k_simic_ascendancy_act', { mana: '{1}{G}{U}' }, [sh('v4:counters:target_creature_you_control:+1/+1:1')], '{1}{G}{U}: Put a +1/+1 counter on target creature you control.'),
+      trigEff('t2k_simic_ascendancy_growth', 'counters_put', [sh('v4:simic_ascendancy_growth')], 'Whenever one or more +1/+1 counters are put on a creature you control, put that many growth counters on Simic Ascendancy.'),
+      trigEff('t2k_simic_ascendancy_upkeep', 'upkeep', [sh('v4:simic_ascendancy_upkeep')], 'At the beginning of your upkeep, if Simic Ascendancy has twenty or more growth counters on it, you win the game.'),
     ],
   ],
   [
@@ -3387,7 +3393,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Ancient Copper Dragon',
-    () => [trigEff('t2k_ancient_copper_dmg', 'deals_combat_damage_to_player', [{ type: 'create_token', count: 10, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }], 'Flying. On combat damage to player, roll a d20 and create that many Treasure tokens.')],
+    () => [trigEff('t2k_ancient_copper_dmg', 'deals_combat_damage_to_player', [{ type: 'create_token', count: 10, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }], 'Flying. Whenever Ancient Copper Dragon deals combat damage to a player, roll a d20 and create that many Treasure tokens.')],
   ],
   [
     'Gravecrawler',
@@ -3407,7 +3413,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Ancient Greenwarden',
     () => [
-      manualStaticEff('t2k_ancient_greenwarden_gy', 'Reach. You may play lands from your graveyard.'),
+      staticEff('t2k_ancient_greenwarden_gy', [sh('static_engine:play_lands_from_graveyard')], 'Reach. You may play lands from your graveyard.'),
       manualStaticEff('t2k_ancient_greenwarden_dbl', 'Landfall triggers of permanents you control trigger an additional time.'),
     ],
   ],
@@ -3455,8 +3461,8 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Hellkite Tyrant',
     () => [
-      trigEff('t2k_hellkite_tyrant_dmg', 'deals_combat_damage_to_player', [sh('v4:gain_control:target_artifact')], 'Flying, trample. On combat damage to player, gain control of all artifacts that player controls.'),
-      manualStaticEff('t2k_hellkite_tyrant_upkeep', 'At your upkeep, if you control twenty or more artifacts, you win the game.'),
+      trigEff('t2k_hellkite_tyrant_dmg', 'deals_combat_damage_to_player', [sh('v4:hellkite_tyrant_steal')], 'Flying, trample. Whenever Hellkite Tyrant deals combat damage to a player, gain control of all artifacts that player controls.'),
+      trigEff('t2k_hellkite_tyrant_upkeep', 'upkeep', [sh('v4:hellkite_tyrant_upkeep')], 'At the beginning of your upkeep, if you control twenty or more artifacts, you win the game.'),
     ],
   ],
   [
@@ -3871,7 +3877,10 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Vigor',
-    () => [staticEff('t2k_vigor', [sh('v4:static:ability:vigor_damage_to_counters')], 'Trample. Prevent damage to other creatures you control and add that many +1/+1 counters; shuffle into library from graveyard.')],
+    () => [
+      staticEff('t2k_vigor', [sh('v4:static:ability:vigor_damage_to_counters')], 'Trample. Prevent damage to other creatures you control and add that many +1/+1 counters.'),
+      trigEff('t2k_vigor_dies', 'dies', [sh('v4:shuffle_into_library:self')], "When Vigor is put into a graveyard from anywhere, shuffle it into its owner's library."),
+    ],
   ],
   [
     'Tendershoot Dryad',
@@ -4252,7 +4261,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Runaway Steam-Kin',
     () => [
       trigEff('t2k_runaway_steam_kin_cast', 'cast_spell', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }], 'Whenever you cast a red spell with <3 +1/+1 counters, add a +1/+1 counter.'),
-      manaEff('t2k_runaway_steam_kin_mana', [sh('v4:counters:self:+1/+1:-3'), { type: 'add_mana', colors: ['R'], amount: 3 }], 'Remove three +1/+1 counters: Add {R}{R}{R}.', undefined),
+      manaEff('t2k_runaway_steam_kin_mana', [{ type: 'add_mana', colors: ['R'], amount: 3 }], 'Remove three +1/+1 counters from Runaway Steam-Kin: Add {R}{R}{R}.', {}),
     ],
   ],
   [
@@ -4288,7 +4297,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Murderous Rider // Swift End',
     () => [
-      trigEff('t2k_murderous_rider_dies', 'dies', [sh('v4:noop:shuffle')], 'Lifelink. When Murderous Rider dies, put it on bottom of library.'),
+      trigEff('t2k_murderous_rider_dies', 'dies', [sh('v4:put_bottom_library:self')], 'Lifelink. When Murderous Rider dies, put it on bottom of library.'),
       spellEff('t2k_swift_end', [sh('destroy_bonus:creature_or_pw:none'), { type: 'lose_life', amount: 2, target: 'self' }], 'Swift End — Destroy target creature or planeswalker. You lose 2 life.'),
     ],
   ],
@@ -4809,7 +4818,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Ramunap Excavator',
-    () => [manualStaticEff('t2k_ramunap_excavator', 'You may play lands from your graveyard.')],
+    () => [staticEff('t2k_ramunap_excavator', [sh('static_engine:play_lands_from_graveyard')], 'You may play lands from your graveyard.')],
   ],
   // -------------------------------------------------------------------------
   // SECTION 9: bkholler Commander Pod Staples (Radagast, Volo, Chatterfang)

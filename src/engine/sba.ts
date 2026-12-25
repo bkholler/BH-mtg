@@ -410,6 +410,137 @@ function applyEntersWithCountersAndAsEntersReplacements(
     setInternalTag(card, 'whacker_t', String(step2.value + 1));
   }
 
+  // CR 614.1c: "As <this> enters, choose a creature type / basic land type / color" (Kindred Discovery,
+  // Vanquisher's Banner, Reflections of Littjara, Door of Destinies, Patchwork Banner, Multiversal Passage, Caged Sun, etc.)
+  const CHOOSE_CREATURE_TYPE_NAMES = new Set([
+    'kindred discovery',
+    "vanquisher's banner",
+    'reflections of littjara',
+    'door of destinies',
+    'patchwork banner',
+    "herald's horn",
+    "urza's incubator",
+    'morophon, the boundless',
+    'realmwalker',
+    'adaptive automaton',
+    'chronicle of victory',
+    'banner of kinship',
+    'bloodline pretender',
+    'lifecraft engine',
+    'three tree city',
+    'cavern of souls',
+  ]);
+  if (
+    !getInternalTagValue(card, 'chosen_type') &&
+    (CHOOSE_CREATURE_TYPE_NAMES.has(nameLow) ||
+      /as\s+[^.\n]+\benters(?:\s+the\s+battlefield)?,\s*choose\s+a\s+creature\s+type/i.test(cleanOracle))
+  ) {
+    const NON_CREA_SUBS = new Set([
+      'plains', 'island', 'swamp', 'mountain', 'forest', 'desert', 'gate', 'cave', 'locus', 'sphere', 'town', 'urza',
+      'aura', 'equipment', 'vehicle', 'treasure', 'clue', 'food', 'blood', 'map', 'powerstone', 'saga', 'class', 'shrine',
+      'curse', 'role', 'room', 'background', 'shard', 'junk', 'gold', 'incubator', 'adventure', 'arcane', 'lesson', 'trap',
+    ]);
+    const tallySubs = (ids: string[], ownOnly: boolean): Map<string, number> => {
+      const counts = new Map<string, number>();
+      for (const id of ids) {
+        const inst = state.cards[id];
+        if (!inst || inst.instanceId === instanceId) continue;
+        if (ownOnly && inst.controllerId !== controllerId) continue;
+        const tl = getActiveFaceTypeLine(inst).split('//')[0];
+        if (!tl.toLowerCase().includes('creature')) continue;
+        const dash = tl.indexOf('—');
+        if (dash === -1) continue;
+        for (const rawSub of tl.slice(dash + 1).trim().split(/\s+/)) {
+          const s = rawSub.trim();
+          if (!s || NON_CREA_SUBS.has(s.toLowerCase())) continue;
+          counts.set(s, (counts.get(s) ?? 0) + 1);
+        }
+      }
+      return counts;
+    };
+    const pickBest = (m: Map<string, number>): string | null => {
+      let best: string | null = null;
+      let bestN = 0;
+      for (const [sub, cnt] of m) {
+        if (cnt > bestN || (cnt === bestN && best !== null && sub < best)) {
+          best = sub;
+          bestN = cnt;
+        }
+      }
+      return best;
+    };
+    const chosenTribe =
+      pickBest(tallySubs(state.zones.battlefield, true)) ??
+      pickBest(tallySubs(state.zones.hands[controllerId] ?? [], false)) ??
+      pickBest(tallySubs(state.zones.libraries[controllerId] ?? [], false)) ??
+      'Human';
+    setInternalTag(card, 'chosen_type', chosenTribe);
+  }
+  if (
+    !getInternalTagValue(card, 'chosen_land_type') &&
+    (nameLow === 'multiversal passage' ||
+      /as\s+[^.\n]+\benters(?:\s+the\s+battlefield)?,\s*choose\s+a\s+basic\s+land\s+type/i.test(cleanOracle))
+  ) {
+    const colorToLand: Record<ManaColor, string> = {
+      W: 'Plains',
+      U: 'Island',
+      B: 'Swamp',
+      R: 'Mountain',
+      G: 'Forest',
+      C: 'Forest',
+    };
+    const ctrlPlayer = state.players.find((p) => p.id === controllerId);
+    let chosenLand = 'Forest';
+    for (const cid of ctrlPlayer?.commanders ?? []) {
+      const cmdCol = state.cards[cid]?.card.colorIdentity.find((c) => c !== 'C');
+      if (cmdCol) {
+        chosenLand = colorToLand[cmdCol];
+        break;
+      }
+    }
+    setInternalTag(card, 'chosen_land_type', chosenLand);
+  }
+  if (
+    !getInternalTagValue(card, 'chosen_color') &&
+    (nameLow === 'caged sun' ||
+      /as\s+[^.\n]+\benters(?:\s+the\s+battlefield)?,\s*choose\s+a\s+color\b/i.test(cleanOracle))
+  ) {
+    const ctrlPlayer = state.players.find((p) => p.id === controllerId);
+    const colorWeights: Record<ManaColor, number> = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    const basicToCol: Array<[string, ManaColor]> = [
+      ['plains', 'W'],
+      ['island', 'U'],
+      ['swamp', 'B'],
+      ['mountain', 'R'],
+      ['forest', 'G'],
+    ];
+    for (const bfId of state.zones.battlefield) {
+      const p = state.cards[bfId];
+      if (!p || bfId === card.instanceId || isPhasedOut(p) || p.controllerId !== controllerId) continue;
+      for (const col of p.card.colors) {
+        if (col !== 'C') colorWeights[col] += 2;
+      }
+      const tlLow = p.card.typeLine.toLowerCase();
+      for (const [bName, bCol] of basicToCol) {
+        if (tlLow.includes(bName)) colorWeights[bCol] += 1;
+      }
+    }
+    for (const cid of ctrlPlayer?.commanders ?? []) {
+      for (const col of state.cards[cid]?.card.colorIdentity ?? []) {
+        if (col !== 'C') colorWeights[col] += 3;
+      }
+    }
+    let chosenCol: ManaColor = 'G';
+    let bestWeight = 0;
+    for (const col of ['W', 'U', 'B', 'R', 'G'] as ManaColor[]) {
+      if (colorWeights[col] > bestWeight) {
+        bestWeight = colorWeights[col];
+        chosenCol = col;
+      }
+    }
+    setInternalTag(card, 'chosen_color', chosenCol);
+  }
+
   // 2. Dynamic Planeswalker ability-based starting loyalty (Jeska Thrice Reborn, Dakkon Shadow Slayer)
   if (isActivePlaneswalker(card) && !(card.counters['loyalty'] > 0)) {
     if (
@@ -440,9 +571,13 @@ function applyEntersWithCountersAndAsEntersReplacements(
     }
   }
 
-  // Synthetic card fallback (when tests instantiate Hydroid Krasis without oracleText)
+  // Synthetic card fallback (when tests instantiate Hydroid Krasis or Dark Depths without oracleText)
   if (!cleanOracle && nameLow === 'hydroid krasis') {
     addEtbCounters('+1/+1', xVal);
+    return;
+  }
+  if (!cleanOracle && nameLow === 'dark depths') {
+    addEtbCounters('ice', 10);
     return;
   }
   // The Goose Mother (2/2) applies its X +1/+1 counters inside its scripted ETB handler (avoid double-counting!)
@@ -506,29 +641,29 @@ function applyEntersWithCountersAndAsEntersReplacements(
   const devourMatch = matchStandaloneKeywordParam('devour', 'x|\\d+');
   if (devourMatch) {
     const baseTgh = parseStatNumber(face.toughness ?? card.card.toughness);
-    if (baseTgh <= 0) {
-      // Devour on a 0/0 creature (e.g. Thromok): sacrifice up to 1 smallest non-commander other creature you control so it survives if fodder exists!
-      const fodder = state.zones.battlefield
-        .map((id) => state.cards[id])
-        .filter(
-          (c): c is CardInstance =>
-            Boolean(
-              c &&
-                c.instanceId !== instanceId &&
-                !isPhasedOut(c) &&
-                c.controllerId === controllerId &&
-                !c.isCommander &&
-                isActiveCreature(c, state.turnNumber)
-            )
-        )
-        .sort((a, b) => (a.isToken ? 0 : 1) - (b.isToken ? 0 : 1) || (a.card.cmc ?? 0) - (b.card.cmc ?? 0));
-      if (fodder.length > 0) {
-        const sac = fodder[0];
-        moveCardToZone(state, sac.instanceId, 'graveyard', { events: options.events });
-        const devoured = 1;
-        const mult = devourMatch[1].toLowerCase() === 'x' ? devoured : parseInt(devourMatch[1], 10) || 1;
-        addEtbCounters('+1/+1', devoured * mult);
-      }
+    // CR 702.82a Devour N: sacrifice up to 1 non-commander fodder creature you control
+    // (any smallest non-commander for 0/0 Devour creatures like Thromok, or tokens / cheap cmc<=2 fodder for non-0/0 like Mycoloth / Fell Beast of Mordor).
+    const fodder = state.zones.battlefield
+      .map((id) => state.cards[id])
+      .filter(
+        (c): c is CardInstance =>
+          Boolean(
+            c &&
+              c.instanceId !== instanceId &&
+              !isPhasedOut(c) &&
+              c.controllerId === controllerId &&
+              !c.isCommander &&
+              isActiveCreature(c, state.turnNumber) &&
+              (baseTgh <= 0 || c.isToken || (c.card.cmc ?? 0) <= 2)
+          )
+      )
+      .sort((a, b) => (a.isToken ? 0 : 1) - (b.isToken ? 0 : 1) || (a.card.cmc ?? 0) - (b.card.cmc ?? 0));
+    if (fodder.length > 0) {
+      const sac = fodder[0];
+      moveCardToZone(state, sac.instanceId, 'graveyard', { events: options.events });
+      const devoured = 1;
+      const mult = devourMatch[1].toLowerCase() === 'x' ? devoured : parseInt(devourMatch[1], 10) || 1;
+      addEtbCounters('+1/+1', devoured * mult);
     }
   }
 
@@ -683,7 +818,7 @@ function applyEntersWithCountersAndAsEntersReplacements(
       } else if (expr.includes('total life lost by your opponents this turn')) {
         for (const p of state.players) {
           if (p.id !== controllerId && !p.eliminated) {
-            dynVal += state.turnStats?.lifeLostByPlayer[p.id] ?? 0;
+            dynVal += Math.max(state.turnStats?.lifeLostByPlayer[p.id] ?? 0, p.lifeLostThisTurn ?? 0);
           }
         }
       } else if (expr.includes('one plus the number of other creatures you control')) {

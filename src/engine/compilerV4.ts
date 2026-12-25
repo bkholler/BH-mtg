@@ -1648,6 +1648,46 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
         rawHeader: working,
       };
     }
+    // Eerie ("Whenever an enchantment you control enters and whenever you fully unlock a Room") -> enchantment ETB!
+    if (
+      /^whenever\s+an\s+enchantment\s+you\s+control\s+enters(?:\s+the\s+battlefield)?\s+and\s+whenever\s+you\s+fully\s+unlock\s+a\s+room$/i.test(
+        lower
+      )
+    ) {
+      return {
+        kind: 'v4_own_typed_etb',
+        baseTrigger: 'etb',
+        actorScope: 'you',
+        subjectFilter: 'enchantment',
+        conditionSlug,
+        abilityWord,
+        rawHeader: working,
+      };
+    }
+    // Tribe and/or Artifact ETB (e.g. HYDRA Assault Robot: "Whenever another Villain and/or artifact you control enters")
+    const tribeOrArtEtb = working.match(
+      new RegExp(
+        `^when(?:ever)?\\s+(?:${selfPat}\\s+or\\s+another|another|a|an|one\\s+or\\s+more)\\s+([A-Z][a-z]+)\\s+(?:and\\/or|or)\\s+(artifact|enchantment)s?\\s+(?:you\\s+control\\s+enters?|enters?(?:\\s+the\\s+battlefield)?(?:\\s+under\\s+your\\s+control)?)$`,
+        'i'
+      )
+    );
+    if (tribeOrArtEtb) {
+      const tribes = extractValidCapitalizedTribes(tribeOrArtEtb[1]);
+      if (tribes && tribes.length > 0) {
+        const key = `${tribes.join('|')}|${tribeOrArtEtb[2].toLowerCase()}`;
+        return {
+          kind: `v4_tribe_etb_${key}`,
+          baseTrigger: 'etb',
+          actorScope: /you\s+control|under\s+your\s+control/i.test(lower) ? 'you' : 'any',
+          subjectFilter: key,
+          excludeSelf: /^whenever\s+another\b/i.test(lower),
+          nontokenOnly: /\bnontoken\b/i.test(lower),
+          conditionSlug,
+          abilityWord,
+          rawHeader: working,
+        };
+      }
+    }
     // Tribal ETB (supports multi-tribe "Elf or Faerie", strictly case-sensitive capitalized tribes!):
     const tribeEtb = working.match(
       new RegExp(
@@ -3517,7 +3557,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   // -------------------------------------------------------------------------
   const selfDmgV4 = optSelfLower.includes('damage')
     ? text.match(
-        new RegExp(`^${selfPat}\\s+deals\\s+(\\d+|x)\\s+damage\\s+to\\s+(that\\s+player|its\\s+controller|defending\\s+player|each\\s+opponent|each\\s+player|any\\s+target|target\\s+creature|target\\s+opponent|target\\s+player|each\\s+creature\\s+your\\s+opponents\\s+control|each\\s+other\\s+creature|you)$`, 'i')
+        new RegExp(`^(?:${selfPat}|he|she|they)\\s+deals?\\s+(\\d+|x)\\s+damage\\s+to\\s+(that\\s+player|its\\s+controller|defending\\s+player|each\\s+opponent|each\\s+player|any\\s+target|target\\s+creature|target\\s+opponent|target\\s+player|each\\s+creature\\s+your\\s+opponents\\s+control|each\\s+other\\s+creature|you)$`, 'i')
       )
     : null;
   if (selfDmgV4) {

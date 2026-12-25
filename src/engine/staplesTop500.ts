@@ -387,6 +387,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Chrome Mox',
     () => [
+      trigEff('t5_chrome_mox_etb', 'etb', [sh('v4:chrome_mox_imprint')], 'Imprint — When Chrome Mox enters, you may exile a nonartifact, nonland card from your hand.'),
       manaEff('t5_chrome_mox_mana', [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }], 'Imprint. {T}: Add one mana of any of the exiled card\'s colors.'),
     ],
   ],
@@ -518,6 +519,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Mithril Coat',
     () => [
+      trigEff('t5_mithril_coat_etb', 'etb', [sh('v4:attach_self_to_target:own_legendary_creature')], 'When Mithril Coat enters, attach it to target legendary creature you control.'),
       staticEff('t5_mithril_coat_static', [{ type: 'static_anthem', powerMod: 0, toughnessMod: 0, keywords: ['Indestructible'], scope: 'equipped_or_enchanted' }], 'Flash. Indestructible. Equipped creature has indestructible.'),
       actEff('t5_mithril_coat_equip', { mana: '{3}' }, [{ type: 'equip', cost: '{3}', keywords: ['Indestructible'] }], 'Equip {3}'),
     ],

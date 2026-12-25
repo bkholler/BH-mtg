@@ -10,6 +10,7 @@ import type {
   PendingDamageAssignment,
 } from '@/types';
 import {
+  getActiveFaceOracleText,
   getEffectiveKeywords,
   getEffectivePowerToughness,
   hasActiveLayerEffects,
@@ -19,11 +20,12 @@ import {
   isArtifact,
   isCreature,
   isEnchantment,
+  isEquipment,
   isLand,
   isPlaneswalker,
 } from './cardUtils';
 import { hasInstanceSubtype } from './dynamicRuntime';
-import { applyNoMercyAndDissipationField, fireTriggers } from './effects';
+import { applyNoMercyAndDissipationField, drawCardsForPlayer, fireTriggers } from './effects';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import {
   computeAutoTapPlan,
@@ -359,6 +361,16 @@ export function getEligibleAttackers(
       ? evaluateContinuousEffects(state, { battlefieldOnly: true })
       : null;
   }
+  const defendersCanAttack = state.zones.battlefield.some((bid) => {
+    const p = state.cards[bid];
+    if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== playerId) return false;
+    if (layerMap?.[bid]?.abilitiesRemoved) return false;
+    const nLow = p.card.name.trim().toLowerCase();
+    if (nLow === 'high alert' || nLow === 'arcades, the strategist') return true;
+    const oLow = getActiveFaceOracleText(p).toLowerCase();
+    return /creatures?\s+you\s+control\s+with\s+defender\s+can\s+attack\s+as\s+though\s+they\s+didn't\s+have\s+defender/.test(oLow);
+  });
+
   const eligible: string[] = [];
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
@@ -368,7 +380,7 @@ export function getEligibleAttackers(
     if (inst.tapped) continue;
 
     const kws = getEffectiveKeywords(state, id, layerMap);
-    if (hasKeyword(kws, 'defender')) continue;
+    if (hasKeyword(kws, 'defender') && !defendersCanAttack) continue;
     if (inst.summoningSick && !hasKeyword(kws, 'haste')) continue;
     if (isCreaturePreventedFromAttacking(state, inst, layerMap)) continue;
 
@@ -1585,6 +1597,134 @@ function computeBlockerLethalNeeded(
  * Pure engine helper computing a legal MTG CR 510.1c / 702.2 / 702.19 default combat damage
  * assignment for `attackerId` (optionally using a custom `blockerOrder` permutation).
  */
+/** CR 510.1a: Determine whether `inst` assigns combat damage equal to its toughness instead of its power
+ * (Assault Formation, High Alert, Huatli the Sun's Heart, Doran the Siege Tower, Arcades the Strategist). */
+function getCreatureCombatDamageValue(
+  state: GameState,
+  inst: CardInstance,
+  pt: { power: number; toughness: number } | null,
+  kws: readonly string[],
+  layerMap?: Record<string, ComputedCardCharacteristics> | null
+): number {
+  if (!pt) return 0;
+  let usesToughness = false;
+  for (const bid of state.zones.battlefield) {
+    const p = state.cards[bid];
+    if (!p || isPhasedOut(p) || p.faceDown) continue;
+    if (layerMap?.[bid]?.abilitiesRemoved) continue;
+    const nLow = p.card.name.trim().toLowerCase();
+    if (nLow === 'doran, the siege tower') {
+      usesToughness = true;
+      break;
+    }
+    if (p.controllerId !== inst.controllerId) continue;
+    if (nLow === 'assault formation' || nLow === 'high alert' || nLow === "huatli, the sun's heart") {
+      usesToughness = true;
+      break;
+    }
+    if (nLow === 'arcades, the strategist' && hasKeyword([...kws], 'defender')) {
+      usesToughness = true;
+      break;
+    }
+    const oLow = getActiveFaceOracleText(p).toLowerCase();
+    if (/each\s+creature\s+you\s+control\s+assigns\s+combat\s+damage\s+equal\s+to\s+its\s+toughness/.test(oLow)) {
+      usesToughness = true;
+      break;
+    }
+    if (
+      hasKeyword([...kws], 'defender') &&
+      /each\s+creature\s+you\s+control\s+with\s+defender\s+assigns\s+combat\s+damage\s+equal\s+to\s+its\s+toughness/.test(oLow)
+    ) {
+      usesToughness = true;
+      break;
+    }
+  }
+  return Math.max(0, usesToughness ? pt.toughness : pt.power);
+}
+
+/** CR 702.112a: Renown N — When this creature deals combat damage to a player, if it isn't renowned,
+ * put N +1/+1 counters on it and it becomes renowned. Also fires renowned triggers (Relic Seeker, Valeron Wardens). */
+function applyRenownOnPlayerCombatDamage(
+  state: GameState,
+  sourceInstanceId: string,
+  events: string[],
+  layerMap?: Record<string, ComputedCardCharacteristics> | null
+): void {
+  const src = state.cards[sourceInstanceId];
+  if (!src || src.zone !== 'battlefield' || isPhasedOut(src) || src.faceDown) return;
+  if (layerMap?.[sourceInstanceId]?.abilitiesRemoved) return;
+  if (hasInternalTag(src, 'renowned')) return;
+
+  let renownN = 0;
+  const oracle = getActiveFaceOracleText(src);
+  const renownMatch = oracle.match(/(?:^|\n|,)\s*renown\s+(\d+)\b/i);
+  if (renownMatch) {
+    renownN = Math.max(renownN, parseInt(renownMatch[1], 10) || 0);
+  }
+  // Aragorn, Hornburg Hero: "Attacking creatures you control have first strike and renown 1."
+  for (const bid of state.zones.battlefield) {
+    const p = state.cards[bid];
+    if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== src.controllerId) continue;
+    if (layerMap?.[bid]?.abilitiesRemoved) continue;
+    if (p.card.name.trim().toLowerCase() === 'aragorn, hornburg hero') {
+      renownN = Math.max(renownN, 1);
+    }
+  }
+  if (renownN <= 0) return;
+
+  setInternalTag(src, 'renowned', '1');
+  const rep = applyCounterReplacements(state, src.instanceId, '+1/+1', renownN, 'effect', {
+    actingPlayerId: src.controllerId,
+  });
+  if (rep.finalAmount > 0) {
+    src.counters['+1/+1'] = (src.counters['+1/+1'] ?? 0) + rep.finalAmount;
+    const msg = `${src.card.name} becomes renowned (+${rep.finalAmount} +1/+1 counter${rep.finalAmount === 1 ? '' : 's'}).`;
+    events.push(msg);
+    appendLog(state, 'ability', msg, { actorPlayerId: src.controllerId, cardName: src.card.name, instanceId: src.instanceId });
+    fireTriggers(
+      state,
+      'counters_put',
+      {
+        sourceInstanceId: src.instanceId,
+        actorPlayerId: src.controllerId,
+        counterType: '+1/+1',
+        counterAmount: rep.finalAmount,
+        xValue: rep.finalAmount,
+      },
+      events
+    );
+  }
+
+  // Relic Seeker: "When this creature becomes renowned, you may search your library for an Equipment card, reveal it, put it into your hand, then shuffle."
+  if (src.card.name.trim().toLowerCase() === 'relic seeker') {
+    const lib = state.zones.libraries[src.controllerId] ?? [];
+    const equipId = lib.find((cid) => {
+      const c = state.cards[cid];
+      return Boolean(c && isEquipment(c.card));
+    });
+    if (equipId) {
+      const equipCard = state.cards[equipId];
+      moveCardToZone(state, equipId, 'hand', { toOwnerId: src.controllerId, events });
+      const msg = `Relic Seeker becomes renowned and tutors ${equipCard.card.name} to hand.`;
+      events.push(msg);
+      appendLog(state, 'ability', msg, { actorPlayerId: src.controllerId, cardName: src.card.name });
+    }
+  }
+
+  // Valeron Wardens: "Whenever a creature you control becomes renowned, draw a card."
+  for (const bid of state.zones.battlefield) {
+    const p = state.cards[bid];
+    if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== src.controllerId) continue;
+    if (layerMap?.[bid]?.abilitiesRemoved) continue;
+    if (p.card.name.trim().toLowerCase() === 'valeron wardens') {
+      drawCardsForPlayer(state, src.controllerId, 1, events);
+      const msg = `Valeron Wardens triggers as ${src.card.name} becomes renowned (draw 1).`;
+      events.push(msg);
+      appendLog(state, 'ability', msg, { actorPlayerId: src.controllerId, cardName: p.card.name });
+    }
+  }
+}
+
 export function computeDefaultDamageAssignment(
   state: GameState,
   attackerId: string,
@@ -1627,7 +1767,7 @@ export function computeDefaultDamageAssignment(
     }
   }
 
-  let remainingPower = Math.max(0, atkPt?.power ?? 0);
+  let remainingPower = getCreatureCombatDamageValue(state, atkCard, atkPt, atkKws, layerMap);
   const blockerDamage: Record<string, number> = {};
   for (const bid of blockerOrder) {
     blockerDamage[bid] = 0;
@@ -1691,7 +1831,9 @@ export function buildPendingDamageAssignment(
     if (!attackerDealsDamageInStep(state, atk.attackerId, isFirstStrikeStep, damageLayerMap)) continue;
 
     const atkPt = getEffectivePowerToughness(state, atk.attackerId, damageLayerMap);
-    if (!atkPt || atkPt.power <= 0) continue;
+    const atkKwsForCheck = getEffectiveKeywords(state, atk.attackerId, damageLayerMap);
+    const atkDmgPower = getCreatureCombatDamageValue(state, atkCard, atkPt, atkKwsForCheck, damageLayerMap);
+    if (!atkPt || atkDmgPower <= 0) continue;
 
     const activeBlockerIds = atk.blockerIds.filter((id) => {
       const b = state.cards[id];
@@ -2128,8 +2270,9 @@ export function resolveCombatDamage(
     };
 
     // Attacker deals damage
-    if (atkDealsNow && atkPt && atkPt.power > 0) {
-      let remainingPower = atkPt.power;
+    const atkCombatDmg = getCreatureCombatDamageValue(state, atkCard, atkPt, atkKws, combatLayerMap);
+    if (atkDealsNow && atkPt && atkCombatDmg > 0) {
+      let remainingPower = atkCombatDmg;
       let totalDealtByAtk = 0;
 
       if (!atk.blocked) {
@@ -2212,10 +2355,11 @@ export function resolveCombatDamage(
         setInternalTag(blkCard, 'dealt_first_strike_damage', '1');
       }
 
-      if (blkDealsNow && blkPt && blkPt.power > 0) {
+      const blkCombatDmg = getCreatureCombatDamageValue(state, blkCard, blkPt, blkKws, combatLayerMap);
+      if (blkDealsNow && blkPt && blkCombatDmg > 0) {
         const blkHasDeathtouch = hasKeyword(blkKws, 'deathtouch');
         const blkHasLifelink = hasKeyword(blkKws, 'lifelink');
-        const actualDealt = addCreatureDamage(atk.attackerId, blkPt.power, blkHasDeathtouch, blkId);
+        const actualDealt = addCreatureDamage(atk.attackerId, blkCombatDmg, blkHasDeathtouch, blkId);
         if (blkHasLifelink && actualDealt > 0) {
           addLifelink(blkCard.controllerId, actualDealt);
         }
@@ -2473,6 +2617,7 @@ export function resolveCombatDamage(
   const combatDamageBatchKeys = new Set<string>();
   for (const pd of actuallyDamagedPlayers) {
     handleMonarchCombatTransfer(state, pd.sourceControllerId, pd.playerId, events);
+    applyRenownOnPlayerCombatDamage(state, pd.sourceInstanceId, events, combatLayerMap);
     fireTriggers(
       state,
       'deals_combat_damage_to_player',

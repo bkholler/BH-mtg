@@ -615,7 +615,8 @@ function isPositiveTargetSpell(card: CardData, compiledEffects: CompiledCardEffe
             a.scriptId === 'cant_be_blocked_eot' ||
             a.scriptId.startsWith('pump_eot:') ||
             a.scriptId.startsWith('grant_keywords_eot:') ||
-            a.scriptId.startsWith('v4:grant_eot:')))
+            a.scriptId.startsWith('v4:grant_eot:') ||
+            (a.scriptId.startsWith('v4:counters:') && a.scriptId.includes(':+1/+1:'))))
     )
   );
 }
@@ -3635,6 +3636,9 @@ function tryMainPhaseActivatedAbilities(
           a.type === 'scry' ||
           a.type === 'surveil' ||
           (a.type === 'add_counters' && a.counterType === '+1/+1') ||
+          (a.type === 'scripted_handler' &&
+            a.scriptId.startsWith('v4:counters:') &&
+            a.scriptId.includes(':+1/+1:')) ||
           (a.type === 'pump_until_eot' && state.step === 'precombat_main')
       );
       if (!isValueAbility) continue;

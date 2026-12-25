@@ -418,6 +418,9 @@ export const IMPLEMENTED_STATIC_ENGINE_IDS: ReadonlySet<string> = new Set<string
   'static_engine:lantern_of_insight',
   'static_engine:professor_hojo',
   'static_engine:clan_crafter',
+  'static_engine:play_lands_from_graveyard',
+  'static_engine:renown',
+  'static_engine:fabricate',
   'static_engine:esix_fractal_bloom',
   'static_engine:edgar_gy_artifact',
   'static_engine:banon_gy_creature',
@@ -629,11 +632,12 @@ function countMetric(
     }).length;
   }
   if (m === 'islands_you_control') {
+    const lm = hasActiveLayerEffects(state) ? evaluateContinuousEffects(state, { battlefieldOnly: true }) : null;
     return state.zones.battlefield.filter((id) => {
       const c = state.cards[id];
-      return Boolean(
-        c && !isPhasedOut(c) && c.controllerId === controllerId && c.card.typeLine.toLowerCase().includes('island')
-      );
+      if (!c || isPhasedOut(c) || c.controllerId !== controllerId) return false;
+      const tl = (lm?.[id]?.typeLine ?? c.card.typeLine).toLowerCase();
+      return tl.includes('island');
     }).length;
   }
   if (m === 'artifacts_you_control') {
@@ -925,6 +929,51 @@ export function getExtendedSpellCostReduction(
         }
       }
       continue;
+    }
+
+    // Generic granted-affinity permanents ("<spell-filter> spells you cast have affinity for <perm-type>" —
+    // Tezzeret, Master of the Bridge; Mycosynth Golem; Sami, Wildcat Captain; etc.)
+    const rawAffOracle = getActiveFaceOracleText(perm).toLowerCase().replace(/\([^)]*\)/g, '');
+    if (rawAffOracle.includes('have affinity for')) {
+      for (const affLine of rawAffOracle.split(/\r?\n/)) {
+        const grantMatch = affLine.match(/^([^.\n]*?)\bspells?\s+you\s+cast\s+have\s+affinity\s+for\s+([a-z\s]+?)(?:\.|$)/i);
+        if (!grantMatch) continue;
+        const spellFilter = grantMatch[1].trim();
+        const affTarget = grantMatch[2].trim();
+        let spellOk = false;
+        if (!spellFilter || spellFilter === 'all') {
+          spellOk = true;
+        } else if (spellFilter.includes('creature') && spellFilter.includes('planeswalker')) {
+          spellOk = isCreature(cardInst.card) || isPlaneswalker(cardInst.card);
+        } else if (spellFilter.includes('artifact creature')) {
+          spellOk = isArtifact(cardInst.card) && isCreature(cardInst.card);
+        } else if (spellFilter.includes('creature')) {
+          spellOk = isCreature(cardInst.card);
+        } else if (spellFilter.includes('artifact')) {
+          spellOk = isArtifact(cardInst.card);
+        } else if (spellFilter.includes('enchantment')) {
+          spellOk = isEnchantment(cardInst.card);
+        } else if (spellFilter.includes('instant') && spellFilter.includes('sorcery')) {
+          spellOk = isInstant(cardInst.card) || isSorcery(cardInst.card);
+        }
+        if (!spellOk) continue;
+        for (const bid of state.zones.battlefield) {
+          const b = state.cards[bid];
+          if (!b || isPhasedOut(b) || b.controllerId !== player.id) continue;
+          const bChars = evalMap?.[bid];
+          const bIsArt = bChars ? bChars.isArtifact : (!b.faceDown && isArtifact(b.card));
+          const bIsEnch = bChars ? bChars.isEnchantment : (!b.faceDown && isEnchantment(b.card));
+          const bIsCrea = bChars ? bChars.isCreature : isActiveCreature(b, state.turnNumber);
+          const bTl = (bChars?.typeLine ?? b.card.typeLine).toLowerCase();
+          if (affTarget === 'artifacts' && bIsArt) reduction += 1;
+          else if (affTarget === 'enchantments' && bIsEnch) reduction += 1;
+          else if (affTarget === 'creatures' && bIsCrea) reduction += 1;
+          else if (affTarget === 'auras' && bTl.includes('aura')) reduction += 1;
+          else if (affTarget === 'equipment' && bTl.includes('equipment')) reduction += 1;
+          else if (affTarget === 'tokens' && b.isToken) reduction += 1;
+        }
+      }
+      if (!rawAffOracle.includes('less')) continue;
     }
     if (pName === 'momo, friendly flier') {
       // "The first non-Lemur creature spell with flying you cast during each of your turns costs {1} less to cast."
@@ -3976,30 +4025,45 @@ export function executeExtendedScriptedHandler(
       }
     } else if (slug === 'bolas_citadel_drain') {
       // {T}, Sacrifice ten nonland permanents: Each opponent loses 10 life.
-      const nonlands = state.zones.battlefield
-        .map((id) => state.cards[id])
-        .filter((c): c is CardInstance => Boolean(c && !isPhasedOut(c) && c.controllerId === controllerId && !isLand(c.card)));
-      if (nonlands.length < 10) {
-        events.push(`Bolas's Citadel requires sacrificing 10 nonland permanents (only ${nonlands.length} available).`);
-        return true;
-      }
-      const ordered = [
-        ...nonlands.filter((c) => c.instanceId !== stackItem.sourceInstanceId && c.isToken),
-        ...nonlands.filter((c) => c.instanceId !== stackItem.sourceInstanceId && !c.isToken),
-        ...nonlands.filter((c) => c.instanceId === stackItem.sourceInstanceId),
-      ].slice(0, 10);
-      for (const perm of ordered) {
-        moveCardToZone(state, perm.instanceId, 'graveyard', {
-          events,
-          onDied: (deadId, deadCtrl, prevFace) =>
-            cb.fireTrigger(
-              state,
-              'dies',
-              { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
-              events
-            ),
-        });
-        emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: perm.instanceId, actorPlayerId: controllerId }, events);
+      // CR 602.2b: If ACTIVATE_ABILITY already paid the 10-nonland sacrifice cost upfront, skip double-sacrificing!
+      const safeId = stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_');
+      const paidAnchor =
+        state.cards[stackItem.sourceInstanceId] ??
+        state.zones.battlefield.map((id) => state.cards[id]).find((c) => c && c.controllerId === controllerId) ??
+        Object.values(state.cards).find((c) => c.ownerId === controllerId);
+      const alreadyPaidUpfront = Boolean(
+        paidAnchor && getInternalTagValue(paidAnchor, `bolas_citadel_paid_${safeId}`) === '1'
+      ) || Boolean(
+        Object.values(state.cards).some(
+          (c) => c.ownerId === controllerId && getInternalTagValue(c, `bolas_citadel_paid_${safeId}`) === '1'
+        )
+      );
+      if (!alreadyPaidUpfront) {
+        const nonlands = state.zones.battlefield
+          .map((id) => state.cards[id])
+          .filter((c): c is CardInstance => Boolean(c && !isPhasedOut(c) && c.controllerId === controllerId && !isLand(c.card)));
+        if (nonlands.length < 10) {
+          events.push(`Bolas's Citadel requires sacrificing 10 nonland permanents (only ${nonlands.length} available).`);
+          return true;
+        }
+        const ordered = [
+          ...nonlands.filter((c) => c.instanceId !== stackItem.sourceInstanceId && c.isToken),
+          ...nonlands.filter((c) => c.instanceId !== stackItem.sourceInstanceId && !c.isToken),
+          ...nonlands.filter((c) => c.instanceId === stackItem.sourceInstanceId),
+        ].slice(0, 10);
+        for (const perm of ordered) {
+          moveCardToZone(state, perm.instanceId, 'graveyard', {
+            events,
+            onDied: (deadId, deadCtrl, prevFace) =>
+              cb.fireTrigger(
+                state,
+                'dies',
+                { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+                events
+              ),
+          });
+          emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: perm.instanceId, actorPlayerId: controllerId }, events);
+        }
       }
       for (const opp of state.players) {
         if (opp.id !== controllerId && !opp.eliminated) {

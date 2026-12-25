@@ -382,8 +382,11 @@ interface ManaBoardContext {
   hasRagost: boolean;
   hasNightOfTheSweetsRevenge: boolean;
   hasCreatureAnyColorGrantor: boolean;
+  hasCreatureGreenGrantor: boolean;
   hasSpringleafParade: boolean;
   hasGalazethPrismari: boolean;
+  hasMmmenon: boolean;
+  hasLandAnyColorGrantor: boolean;
   hasOppDranaAndLinvala: boolean;
   hasActiveOppGrandAbolisher: boolean;
   esikaFrontInstanceId: string | null;
@@ -400,8 +403,11 @@ function buildManaBoardContext(
   let hasRagost = false;
   let hasNightOfTheSweetsRevenge = false;
   let hasCreatureAnyColorGrantor = false;
+  let hasCreatureGreenGrantor = false;
   let hasSpringleafParade = false;
   let hasGalazethPrismari = false;
+  let hasMmmenon = false;
+  let hasLandAnyColorGrantor = false;
   let hasOppDranaAndLinvala = false;
   let hasActiveOppGrandAbolisher = false;
   let esikaFrontInstanceId: string | null = null;
@@ -422,17 +428,38 @@ function buildManaBoardContext(
       else if (cn === 'jaheira, friend of the forest') hasJaheira = true;
       else if (cn === 'ragost, deft gastronaut') hasRagost = true;
       else if (cn === "night of the sweets' revenge") hasNightOfTheSweetsRevenge = true;
-      else if (cn === 'cryptolith rite' || cn === 'enduring vitality' || cn === 'elven chorus') {
+      else if (
+        cn === 'cryptolith rite' ||
+        cn === 'enduring vitality' ||
+        cn === 'elven chorus' ||
+        cn === 'inga and esika'
+      ) {
         hasCreatureAnyColorGrantor = true;
-      } else if (cn === 'springleaf parade') {
+      } else if (cn === 'citanul hierophants') {
+        hasCreatureGreenGrantor = true;
+      } else if (cn === 'springleaf parade' || cn === 'insidious roots') {
         hasSpringleafParade = true;
       } else if (cn === 'galazeth prismari') {
         hasGalazethPrismari = true;
+      } else if (cn === "mm'menon, the right hand") {
+        hasMmmenon = true;
+      } else if (cn === 'wrenn and realmbreaker' || cn === 'dune chanter' || cn === 'chromatic lantern') {
+        hasLandAnyColorGrantor = true;
       } else if (
         (cn === 'esika, god of the tree' || cn.startsWith('esika, god of the tree //')) &&
         (c.activeFaceIndex ?? 0) === 0
       ) {
         esikaFrontInstanceId = id;
+      } else {
+        // Generic `v4:static:ability:grant_mana_ability` permanent check
+        const oLow = getActiveFaceOracleText(c).toLowerCase();
+        if (oLow.includes('have "{t}: add one mana of any color')) {
+          if (oLow.includes('lands you control have')) hasLandAnyColorGrantor = true;
+          else if (oLow.includes('creature tokens you control have')) hasSpringleafParade = true;
+          else if (oLow.includes('creatures you control have')) hasCreatureAnyColorGrantor = true;
+        } else if (oLow.includes('creatures you control have "{t}: add {g}')) {
+          hasCreatureGreenGrantor = true;
+        }
       }
     } else {
       if (activeNameLow === 'drana and linvala') {
@@ -467,8 +494,11 @@ function buildManaBoardContext(
     hasRagost,
     hasNightOfTheSweetsRevenge,
     hasCreatureAnyColorGrantor,
+    hasCreatureGreenGrantor,
     hasSpringleafParade,
     hasGalazethPrismari,
+    hasMmmenon,
+    hasLandAnyColorGrantor,
     hasOppDranaAndLinvala,
     hasActiveOppGrandAbolisher,
     esikaFrontInstanceId,
@@ -716,15 +746,18 @@ export function getManaSourceInfo(
   // Reuse the resolved board layer map computed above so Jaheira/Enduring Vitality/Chromatic Lantern stay Layer-6-accurate!
   const getBoardLayerMap = () => resolvedBoardLayerMap;
 
-  // Chromatic Lantern grants lands "{T}: Add one mana of any color" WITHOUT overriding native multi-mana (Ancient Tomb / Gaea's Cradle / Cabal Coffers)!
+  // Chromatic Lantern / Wrenn and Realmbreaker / Dune Chanter grant lands "{T}: Add one mana of any color"
   if (isLandCard) {
     const hasChromaticLantern = precomputedManaBoardCtx
-      ? precomputedManaBoardCtx.hasChromaticLantern
+      ? precomputedManaBoardCtx.hasChromaticLantern || precomputedManaBoardCtx.hasLandAnyColorGrantor
       : state.zones.battlefield.some((id) => {
           const c = state.cards[id];
           if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) return false;
-          if (c.card.name.trim().toLowerCase() !== 'chromatic lantern') return false;
-          return !getBoardLayerMap()?.[id]?.abilitiesRemoved;
+          if (getBoardLayerMap()?.[id]?.abilitiesRemoved) return false;
+          const cn = c.card.name.trim().toLowerCase();
+          if (cn === 'chromatic lantern' || cn === 'wrenn and realmbreaker' || cn === 'dune chanter') return true;
+          const oLow = getActiveFaceOracleText(c).toLowerCase();
+          return oLow.includes('lands you control have "{t}: add one mana of any color');
         });
     if (hasChromaticLantern) {
       if (!afterLayer) {
@@ -752,9 +785,10 @@ export function getManaSourceInfo(
     }
   }
 
-  // Creature mana-granting permanents (Springleaf Parade for creature tokens; Cryptolith Rite / Enduring Vitality / Elven Chorus for all creatures; Esika front face for other legendary creatures)
+  // Creature mana-granting permanents (Springleaf Parade / Insidious Roots for creature tokens; Cryptolith Rite / Enduring Vitality / Elven Chorus / Inga and Esika for all creatures; Paradise Mantle for equipped creature; Esika front face for other legendary creatures)
   if (isCreatureCard) {
     let grantsAnyColorToCreature = false;
+    let grantsGreenToCreature = false;
     const isLegCreature = isActiveLegendary(instance);
     if (precomputedManaBoardCtx) {
       grantsAnyColorToCreature =
@@ -765,29 +799,62 @@ export function getManaSourceInfo(
             precomputedManaBoardCtx.esikaFrontInstanceId &&
             precomputedManaBoardCtx.esikaFrontInstanceId !== instance.instanceId
         );
+      grantsGreenToCreature = precomputedManaBoardCtx.hasCreatureGreenGrantor;
     } else {
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) continue;
+        if (getBoardLayerMap()?.[id]?.abilitiesRemoved) continue;
         const cn = c.card.name.trim().toLowerCase();
-        if (cn === 'cryptolith rite' || cn === 'enduring vitality' || cn === 'elven chorus') {
-          if (!getBoardLayerMap()?.[id]?.abilitiesRemoved) {
-            grantsAnyColorToCreature = true;
-            break;
-          }
+        if (
+          cn === 'cryptolith rite' ||
+          cn === 'enduring vitality' ||
+          cn === 'elven chorus' ||
+          cn === 'inga and esika'
+        ) {
+          grantsAnyColorToCreature = true;
+          break;
         }
-        if (cn === 'springleaf parade' && instance.isToken) {
-          if (!getBoardLayerMap()?.[id]?.abilitiesRemoved) {
-            grantsAnyColorToCreature = true;
-            break;
-          }
+        if (cn === 'citanul hierophants') {
+          grantsGreenToCreature = true;
+        }
+        if ((cn === 'springleaf parade' || cn === 'insidious roots') && instance.isToken) {
+          grantsAnyColorToCreature = true;
+          break;
         }
         if (
           isLegCreature &&
           id !== instance.instanceId &&
           (cn === 'esika, god of the tree' || cn.startsWith('esika, god of the tree //')) &&
-          (c.activeFaceIndex ?? 0) === 0 &&
-          !getBoardLayerMap()?.[id]?.abilitiesRemoved
+          (c.activeFaceIndex ?? 0) === 0
+        ) {
+          grantsAnyColorToCreature = true;
+          break;
+        }
+        const oLow = getActiveFaceOracleText(c).toLowerCase();
+        if (oLow.includes('creatures you control have "{t}: add one mana of any color')) {
+          grantsAnyColorToCreature = true;
+          break;
+        }
+        if (instance.isToken && oLow.includes('creature tokens you control have "{t}: add one mana of any color')) {
+          grantsAnyColorToCreature = true;
+          break;
+        }
+        if (oLow.includes('creatures you control have "{t}: add {g}')) {
+          grantsGreenToCreature = true;
+        }
+      }
+    }
+    // Equipment/Aura granting mana to attached creature (Paradise Mantle, Multiclass Baldric, etc.)
+    if (!grantsAnyColorToCreature) {
+      for (const id of state.zones.battlefield) {
+        const eq = state.cards[id];
+        if (!eq || isPhasedOut(eq) || eq.faceDown || eq.attachedTo !== instance.instanceId) continue;
+        if (getBoardLayerMap()?.[id]?.abilitiesRemoved) continue;
+        const eqName = eq.card.name.trim().toLowerCase();
+        if (
+          eqName === 'paradise mantle' ||
+          getActiveFaceOracleText(eq).toLowerCase().includes('equipped creature has "{t}: add one mana of any color')
         ) {
           grantsAnyColorToCreature = true;
           break;
@@ -815,6 +882,20 @@ export function getManaSourceInfo(
         baseColors: preserveBase,
         anyColor: true,
       });
+    }
+    if (grantsGreenToCreature) {
+      if (!afterLayer) {
+        afterLayer = {
+          instanceId: instance.instanceId,
+          colors: ['G'],
+          amount: 1,
+          anyColor: false,
+          requiresGenericInput: 0,
+          priority: 36,
+        };
+      } else if (!afterLayer.colors.includes('G')) {
+        afterLayer = { ...afterLayer, colors: Array.from(new Set([...afterLayer.colors, 'G'])) };
+      }
     }
   }
 
@@ -891,7 +972,7 @@ export function getManaSourceInfo(
     }
   }
 
-  // Galazeth Prismari: Artifacts you control have "{T}: Add one mana of any color."
+  // Galazeth Prismari ("Artifacts you control have '{T}: Add one mana of any color.'") & Mm'menon ("Artifacts you control have '{T}: Add {U}.'")
   const isArtifactCard = layerChars ? layerChars.isArtifact : isActiveArtifact(instance);
   if (isArtifactCard) {
     const hasGalazeth = precomputedManaBoardCtx
@@ -930,6 +1011,34 @@ export function getManaSourceInfo(
         baseColors: preserveBase,
         anyColor: true,
       });
+    }
+    const hasMmmenon = precomputedManaBoardCtx
+      ? precomputedManaBoardCtx.hasMmmenon
+      : state.zones.battlefield.some((id) => {
+          const c = state.cards[id];
+          return Boolean(
+            c &&
+              !isPhasedOut(c) &&
+              !c.faceDown &&
+              c.controllerId === playerId &&
+              !resolvedBoardLayerMap?.[id]?.abilitiesRemoved &&
+              c.card.name.toLowerCase() === "mm'menon, the right hand"
+          );
+        });
+    if (hasMmmenon) {
+      if (!afterLayer) {
+        return applyHighTideIfIsland({
+          instanceId: instance.instanceId,
+          colors: ['U'],
+          amount: 1,
+          anyColor: false,
+          requiresGenericInput: 0,
+          priority: 37,
+        });
+      }
+      if (!afterLayer.colors.includes('U')) {
+        afterLayer = { ...afterLayer, colors: Array.from(new Set([...afterLayer.colors, 'U'])) };
+      }
     }
   }
 
@@ -1496,7 +1605,7 @@ function getPrintedManaSourceInfo(
       priority: 19,
     };
   }
-  if (nameLower === 'cabal coffers') {
+  if (nameLower === 'cabal coffers' || nameLower === 'magus of the coffers') {
     const coffersLayerMap =
       precomputedLayerMap !== undefined
         ? precomputedLayerMap
@@ -1519,6 +1628,128 @@ function getPrintedManaSourceInfo(
       anyColor: false,
       requiresGenericInput: 2,
       priority: swamps >= 3 ? 46 : 60,
+    };
+  }
+
+  // Nyx Lotus: "{T}: Choose a color. Add an amount of mana of that color equal to your devotion to that color."
+  if (nameLower === 'nyx lotus') {
+    const devByColor: Record<ManaColor, number> = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) continue;
+      const parsed = parseManaCost(c.card.manaCost ?? '');
+      for (const col of WUBRG_COLORS) {
+        devByColor[col] += parsed[col];
+      }
+    }
+    let bestDev = 0;
+    for (const col of WUBRG_COLORS) {
+      if (devByColor[col] > bestDev) bestDev = devByColor[col];
+    }
+    if (bestDev <= 0) return null;
+    const bestCols = WUBRG_COLORS.filter((col) => devByColor[col] === bestDev);
+    return {
+      instanceId: instance.instanceId,
+      colors: bestCols,
+      amount: bestDev,
+      anyColor: bestCols.length >= 5,
+      requiresGenericInput: 0,
+      priority: 31,
+    };
+  }
+
+  // Multiversal Passage: "As this land enters, choose a basic land type... This land is the chosen type."
+  if (nameLower === 'multiversal passage') {
+    const chosenLand = (getInternalTagValue(instance, 'chosen_land_type') ?? '').toLowerCase();
+    const landToColor: Record<string, ManaColor> = {
+      plains: 'W',
+      island: 'U',
+      swamp: 'B',
+      mountain: 'R',
+      forest: 'G',
+    };
+    const col: ManaColor =
+      landToColor[chosenLand] ??
+      getPlayerCommanderColorIdentity(state, playerId).find((c) => c !== 'C') ??
+      'G';
+    return {
+      instanceId: instance.instanceId,
+      colors: [col],
+      amount: 1,
+      anyColor: false,
+      requiresGenericInput: 0,
+      priority: 12,
+    };
+  }
+
+  // Chrome Mox: produces imprinted card's colors (falls back to commander colors only if never imprinted via ETB)
+  if (nameLower === 'chrome mox') {
+    const imprintedTag = getInternalTagValue(instance, 'imprinted_colors');
+    if (imprintedTag !== null) {
+      const cols = imprintedTag
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter((s): s is ManaColor => (WUBRG_COLORS as readonly string[]).includes(s));
+      if (cols.length === 0) return null;
+      return {
+        instanceId: instance.instanceId,
+        colors: cols,
+        amount: 1,
+        anyColor: cols.length >= 5,
+        requiresGenericInput: 0,
+        priority: 32,
+      };
+    }
+  }
+
+  // Jenson Carthalion, Druid Exile ("{5}, {T}: Add {W}{U}{B}{R}{G}") & Codie, Vociferous Codex ("{4}, {T}: Add {W}{U}{B}{R}{G}")
+  if (nameLower === 'jenson carthalion, druid exile' || nameLower === 'codie, vociferous codex') {
+    const genericIn = nameLower.startsWith('codie') ? 4 : 5;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      amount: 5,
+      anyColor: false,
+      requiresGenericInput: genericIn,
+      producesMultiBundle: ['W', 'U', 'B', 'R', 'G'],
+      priority: 52,
+    };
+  }
+
+  // Loot, the Pathfinder: "Exhaust — {G}, {T}: Add three mana of any one color."
+  if (nameLower === 'loot, the pathfinder') {
+    if (getInternalTagValue(instance, 'exhaust_mana_used') === '1') return null;
+    return {
+      instanceId: instance.instanceId,
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      amount: 3,
+      anyColor: true,
+      requiresGenericInput: 0,
+      requiresColoredInput: ['G'],
+      priority: 45,
+    };
+  }
+
+  // Arcum's Astrolabe ("{1}, {T}: Add one mana of any color.") & Orb of Dragonkind ("{1}, {T}: Add two mana in any combination of colors.")
+  if (nameLower === "arcum's astrolabe") {
+    return {
+      instanceId: instance.instanceId,
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      amount: 1,
+      anyColor: true,
+      requiresGenericInput: 1,
+      priority: 48,
+    };
+  }
+  if (nameLower === 'orb of dragonkind') {
+    return {
+      instanceId: instance.instanceId,
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      amount: 2,
+      anyColor: true,
+      anyCombination: true,
+      requiresGenericInput: 1,
+      priority: 46,
     };
   }
 

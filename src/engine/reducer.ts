@@ -48,6 +48,7 @@ import {
   isInstant,
   isLand,
   isLegendary,
+  isPermanentCard,
   isPlaneswalker,
   isSorcery,
   parseStatNumber,
@@ -190,17 +191,23 @@ registerMechanicsEffectHooks({ resolveEvokeSacrifice, exileIfFlashback });
 // ============================================================================
 
 type ParsedExtActCost =
-  | { kind: 'sac'; other: boolean; filter: string; count: number }
+  | { kind: 'sac'; other: boolean; filter: string; count: number | 'x'; allowMore?: boolean }
   | {
       kind: 'remove_counter';
-      count: number;
+      count: number | 'x';
       counterType: string;
       fromSelf: boolean;
       targetFilter: 'creature' | 'permanent';
       singlePermanent: boolean;
+      exileSelfAfter?: boolean;
     }
-  | { kind: 'tap'; count: number; filter: string }
+  | { kind: 'tap'; count: number | 'x'; filter: string; other?: boolean }
+  | { kind: 'tap_total_power'; minPower: number; other: boolean }
   | { kind: 'exile_gy'; filter: string; count: number }
+  | { kind: 'exile_self' }
+  | { kind: 'exile_perm'; other: boolean; filter: string; count: number | 'x'; plusOneMvX?: boolean; sumMvX?: boolean }
+  | { kind: 'mill'; count: number }
+  | { kind: 'forage' }
   | { kind: 'discard_filter'; filter: string; count: number }
   | { kind: 'discard_hand' }
   | { kind: 'energy'; amount: number }
@@ -245,8 +252,7 @@ function parseScriptedDescriptionCosts(
           a.scriptId === 'v4:jitte_activate' ||
           a.scriptId === 'v4:koma_sac_serpent' ||
           a.scriptId === 'koma_sac_serpent' ||
-          a.scriptId === 'v4:sivriss_activate' ||
-          a.scriptId === 'commander_effect:bolas_citadel_drain')
+          a.scriptId === 'v4:sivriss_activate')
     )
   ) {
     return [];
@@ -324,6 +330,25 @@ function parseScriptedDescriptionCosts(
         targetFilter,
         singlePermanent: !tgt.includes('among'),
       });
+      continue;
+    }
+
+    // Tap untapped permanent(s) cost ("Tap two untapped Foods you control", "Tap an untapped artifact you control")
+    const tapMatch = part.match(/^tap\s+(another|a|an|one|two|three|four|five|\d+)\s+untapped\s+(.+)$/i);
+    if (tapMatch) {
+      const cntTok = tapMatch[1].toLowerCase();
+      const other = cntTok === 'another';
+      const count = other ? 1 : (parseExtWordCount(cntTok) ?? 1);
+      const filter = tapMatch[2]
+        .trim()
+        .toLowerCase()
+        .replace(/^other\s+/, '')
+        .replace(/\s+you\s+control$/, '')
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_|_$/g, '');
+      if (filter && filter !== 'x') {
+        parsed.push({ kind: 'tap', count, filter, other });
+      }
     }
   }
 
@@ -374,8 +399,39 @@ function parseExtendedActCostTags(
       continue;
     }
 
-    // 3. Sacrifice permanent (`sac_(other_)?<filter>_<N>` OR v4 `sac_(another_|a_|an_|two_|three_...)?<filter>`)
+    // 3. Sacrifice permanent (`sac_(other_)?<filter>_<N|x>`, `sac_or_more_<filter>_1`, `sac_<filter>_with_mana_value_x...`)
     if (tag.startsWith('sac_')) {
+      const sacXMatch = tag.match(/^sac_(other_)?(.+?)_x$/);
+      if (sacXMatch) {
+        parsed.push({
+          kind: 'sac',
+          other: Boolean(sacXMatch[1]),
+          filter: sacXMatch[2].replace(/_you_control$/, ''),
+          count: 'x',
+        });
+        continue;
+      }
+      const sacOrMoreMatch = tag.match(/^sac_or_more_(other_)?(.+?)_\d+$/);
+      if (sacOrMoreMatch) {
+        parsed.push({
+          kind: 'sac',
+          other: Boolean(sacOrMoreMatch[1]),
+          filter: sacOrMoreMatch[2].replace(/_you_control$/, ''),
+          count: 'x',
+          allowMore: true,
+        });
+        continue;
+      }
+      const sacMvXMatch = tag.match(/^sac_([a-z_]+?)_(?:you_control_)?with_mana_value_x(?:_(other)_than_[a-z0-9_]+)?_\d+$/);
+      if (sacMvXMatch) {
+        parsed.push({
+          kind: 'sac',
+          other: Boolean(sacMvXMatch[2]) || tag.includes('other_than'),
+          filter: sacMvXMatch[1].replace(/^an?_/, '').replace(/_you_control$/, ''),
+          count: 1,
+        });
+        continue;
+      }
       if (/(?:^|_)x(?:_|$)|or_more/.test(tag)) return null;
       const fmtA = tag.match(/^sac_(other_)?(.+?)_(\d+)$/);
       if (fmtA) {
@@ -398,9 +454,50 @@ function parseExtendedActCostTags(
       continue;
     }
 
-    // 4. Remove counter(s) (`rem_<N>_<counterType>(_self)?` OR v4 `rem_remove_<cnt>_<counter>_counters?_from_<target>`)
+    // 4. Remove counter(s) (`rem_<N|x>_<counterType>(_self)?`, `rem_remove_<cnt|x|any_number_of>_<counter?>_counters?_from_<target>`)
     if (tag.startsWith('rem_')) {
-      if (/^rem_x_|_x_counters?/.test(tag)) return null;
+      const exileSelfAfter = /\band\s+exile\s+(?:it|this\s+\w+)/.test(costPortion);
+      const fmtX = tag.match(/^rem_x_(.+?)(_self)?$/);
+      if (fmtX) {
+        const fromSelf = Boolean(fmtX[2]) || /\bfrom\s+(?:this\s+\w+|it)\b/.test(costPortion);
+        const targetFilter: 'creature' | 'permanent' =
+          !fromSelf && /\b(?:permanent|artifact|enchantment|planeswalker)s?\b/.test(costPortion) && !/\bcreatures?\b/.test(costPortion)
+            ? 'permanent'
+            : 'creature';
+        const singlePermanent = fromSelf || !/\bamong\b/.test(costPortion);
+        parsed.push({
+          kind: 'remove_counter',
+          count: 'x',
+          counterType: fmtX[1].replace(/_/g, ' '),
+          fromSelf,
+          targetFilter,
+          singlePermanent,
+          exileSelfAfter,
+        });
+        continue;
+      }
+      const fmtXLong = tag.match(/^rem_remove_(?:x|any_number_of)_(?:(.+?)_)?counters?_from_(.+)$/);
+      if (fmtXLong) {
+        let cType = fmtXLong[1] ? fmtXLong[1].replace(/_/g, ' ') : 'any';
+        if (cType === '1 1') cType = costPortion.includes('-1/-1') ? '-1/-1' : '+1/+1';
+        const tgtSlug = fmtXLong[2];
+        const fromSelf =
+          tgtSlug.startsWith('this_') ||
+          tgtSlug === 'it' ||
+          (!tgtSlug.includes('creature') && !tgtSlug.includes('permanent') && !tgtSlug.includes('among'));
+        const targetFilter: 'creature' | 'permanent' =
+          tgtSlug.includes('permanent') && !tgtSlug.includes('creature') ? 'permanent' : 'creature';
+        parsed.push({
+          kind: 'remove_counter',
+          count: 'x',
+          counterType: cType,
+          fromSelf,
+          targetFilter,
+          singlePermanent: fromSelf || !tgtSlug.includes('among'),
+          exileSelfAfter,
+        });
+        continue;
+      }
       const fmtA = tag.match(/^rem_(\d+)_(.+?)(_self)?$/);
       if (fmtA) {
         const fromSelf = Boolean(fmtA[3]);
@@ -416,14 +513,15 @@ function parseExtendedActCostTags(
           fromSelf,
           targetFilter,
           singlePermanent,
+          exileSelfAfter,
         });
         continue;
       }
-      const fmtB = tag.match(/^rem_remove_(a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)_(.+?)_counters?_from_(.+)$/);
+      const fmtB = tag.match(/^rem_remove_(a|an|one|two|three|four|five|six|seven|eight|nine|ten|\d+)_(?:(.+?)_)?counters?_from_(.+)$/);
       if (fmtB) {
         const cnt = parseExtWordCount(fmtB[1]);
         if (!cnt) return null;
-        let cType = fmtB[2].replace(/_/g, ' ');
+        let cType = fmtB[2] ? fmtB[2].replace(/_/g, ' ') : 'any';
         if (cType === '1 1') {
           cType = costPortion.includes('-1/-1') ? '-1/-1' : '+1/+1';
         }
@@ -431,6 +529,8 @@ function parseExtendedActCostTags(
         const fromSelf =
           tgtSlug === 'this_creature' ||
           tgtSlug === 'this_permanent' ||
+          tgtSlug === 'this_artifact' ||
+          tgtSlug === 'this_land' ||
           tgtSlug === 'it' ||
           (!tgtSlug.includes('a_creature') &&
             !tgtSlug.includes('a_permanent') &&
@@ -440,14 +540,43 @@ function parseExtendedActCostTags(
         const targetFilter: 'creature' | 'permanent' =
           tgtSlug.includes('permanent') && !tgtSlug.includes('creature') ? 'permanent' : 'creature';
         const singlePermanent = !tgtSlug.includes('among_') && !/\bamong\b/.test(costPortion);
-        parsed.push({ kind: 'remove_counter', count: cnt, counterType: cType, fromSelf, targetFilter, singlePermanent });
+        parsed.push({ kind: 'remove_counter', count: cnt, counterType: cType, fromSelf, targetFilter, singlePermanent, exileSelfAfter });
         continue;
       }
       return null;
     }
 
-    // 5. Tap untapped permanents (`tap_<N>_<filter>` OR v4 `tap_<cnt>_untapped_<filter>`)
+    // 5. Tap untapped permanents (`tap_<N|x>_<filter>`, `tap_another_untapped_<filter>`, `tap_any_number_..._total_power_<N>_or_greater`)
     if (tag.startsWith('tap_')) {
+      const tapTotalPow = tag.match(/total_power_(\d+)_or_greater/);
+      if (tapTotalPow) {
+        parsed.push({
+          kind: 'tap_total_power',
+          minPower: Math.max(1, parseInt(tapTotalPow[1], 10)),
+          other: tag.includes('other_than'),
+        });
+        continue;
+      }
+      const tapXMatch = tag.match(/^tap_x_(?:untapped_)?(.+)$/);
+      if (tapXMatch) {
+        parsed.push({
+          kind: 'tap',
+          count: 'x',
+          filter: tapXMatch[1].replace(/_you_control$/, ''),
+          other: tag.includes('other_'),
+        });
+        continue;
+      }
+      const tapAnother = tag.match(/^tap_another_untapped_(.+)$/);
+      if (tapAnother) {
+        parsed.push({
+          kind: 'tap',
+          count: 1,
+          filter: tapAnother[1].replace(/_you_control$/, ''),
+          other: true,
+        });
+        continue;
+      }
       if (/^tap_x_|_x_untapped/.test(tag)) return null;
       const fmtA = tag.match(/^tap_(\d+)_(.+)$/);
       if (fmtA) {
@@ -472,7 +601,35 @@ function parseExtendedActCostTags(
       return null;
     }
 
-    // 6. Exile card(s) from your graveyard (`exile_gy_<filter>_<N>` OR v4 `exile_gy_<cnt>_<filter>`)
+    // 6. Exile card(s) from graveyard, exile self, or exile permanent(s) you control
+    if (tag === 'exile_this_creature' || tag === 'exile_this_permanent' || tag === 'exile_this_artifact' || tag === 'exile_this_enchantment' || tag === 'exile_it') {
+      parsed.push({ kind: 'exile_self' });
+      continue;
+    }
+    if (tag === 'exile_the_top_creature_card_of_your_graveyard') {
+      parsed.push({ kind: 'exile_gy', filter: 'creature', count: 1 });
+      continue;
+    }
+    if (tag === 'exile_a_creature_you_control') {
+      parsed.push({
+        kind: 'exile_perm',
+        other: false,
+        filter: 'creature',
+        count: 1,
+        plusOneMvX: /\b1\s+plus\s+the\s+exiled\s+creature's\s+mana\s+value\b/.test(descLow),
+      });
+      continue;
+    }
+    if (tag === 'exile_one_or_more_other_artifacts_you_control_with_total_mana_value_x') {
+      parsed.push({
+        kind: 'exile_perm',
+        other: true,
+        filter: 'artifact',
+        count: 'x',
+        sumMvX: true,
+      });
+      continue;
+    }
     if (tag.startsWith('exile_gy_') && tag !== 'exile_gy_self') {
       if (/(?:^|_)x(?:_|$)/.test(tag)) return null;
       const fmtA = tag.match(/^exile_gy_(.+?)_(\d+)$/);
@@ -489,6 +646,24 @@ function parseExtendedActCostTags(
       const cnt = lead ? (parseExtWordCount(lead[1]) ?? 1) : 1;
       const filt = (lead ? lead[2] : rest).replace(/_cards?$/, '') || 'card';
       parsed.push({ kind: 'exile_gy', filter: filt, count: cnt });
+      continue;
+    }
+
+    // 6b. Mill / Forage activation costs (Deranged Assistant, Thornvault Forager)
+    if (tag === 'mill_a_card' || tag === 'mill_1') {
+      parsed.push({ kind: 'mill', count: 1 });
+      continue;
+    }
+    const millNum = tag.match(/^mill_(a|an|one|two|three|four|five|\d+)(?:_cards?)?$/);
+    if (millNum) {
+      const cnt = parseExtWordCount(millNum[1]);
+      if (cnt && cnt > 0) {
+        parsed.push({ kind: 'mill', count: cnt });
+        continue;
+      }
+    }
+    if (tag === 'forage') {
+      parsed.push({ kind: 'forage' });
       continue;
     }
 
@@ -674,29 +849,38 @@ function selectExtendedActCostResources(
   eff: CompiledCardEffect,
   costs: ParsedExtActCost[],
   excludedTapIds?: ReadonlySet<string>,
-  layerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+  layerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
+  requestedX?: number
 ): {
   ok: boolean;
   error?: string;
   sacIds: string[];
   tapIds: string[];
   exileGyIds: string[];
+  exilePermIds: string[];
+  exileSelf: boolean;
+  millCount: number;
   discardIds: string[];
   bounceIds: string[];
   counterRemovals: Array<{ instanceId: string; counterType: string; count: number }>;
   energyCost: number;
   untapSelf: boolean;
+  paidExtX?: number;
 } {
   const empty = {
     ok: false,
     sacIds: [] as string[],
     tapIds: [] as string[],
     exileGyIds: [] as string[],
+    exilePermIds: [] as string[],
+    exileSelf: false,
+    millCount: 0,
     discardIds: [] as string[],
     bounceIds: [] as string[],
     counterRemovals: [] as Array<{ instanceId: string; counterType: string; count: number }>,
     energyCost: 0,
     untapSelf: false,
+    paidExtX: undefined as number | undefined,
   };
   const reservedSac = new Set<string>();
   const reservedTap = new Set<string>(excludedTapIds ?? []);
@@ -726,6 +910,89 @@ function selectExtendedActCostResources(
         }
         break;
       }
+      case 'mill': {
+        const lib = state.zones.libraries[player.id] ?? [];
+        if (lib.length < empty.millCount + c.count) {
+          return { ...empty, error: `Requires milling ${c.count} card(s) from library.` };
+        }
+        empty.millCount += c.count;
+        break;
+      }
+      case 'forage': {
+        // CR 701.61a Forage: exile three cards from your graveyard OR sacrifice a Food.
+        const foodCand = state.zones.battlefield
+          .map((id) => state.cards[id])
+          .find(
+            (inst): inst is CardInstance =>
+              Boolean(
+                inst &&
+                  !isPhasedOut(inst) &&
+                  inst.controllerId === player.id &&
+                  !reservedSac.has(inst.instanceId) &&
+                  cardMatchesExtFilter(state, inst, 'food', true, layerMap)
+              )
+          );
+        if (foodCand) {
+          reservedSac.add(foodCand.instanceId);
+          empty.sacIds.push(foodCand.instanceId);
+        } else {
+          const gy = (state.zones.graveyards[player.id] ?? []).filter((id) => !reservedGy.has(id));
+          if (gy.length < 3) {
+            return { ...empty, error: 'Forage requires sacrificing a Food or exiling three cards from your graveyard.' };
+          }
+          for (let i = 0; i < 3; i++) {
+            reservedGy.add(gy[i]);
+            empty.exileGyIds.push(gy[i]);
+          }
+        }
+        break;
+      }
+      case 'exile_self': {
+        if (perm.zone !== 'battlefield') return { ...empty, error: `${perm.card.name} must be on the battlefield.` };
+        empty.exileSelf = true;
+        break;
+      }
+      case 'exile_perm': {
+        const exLayerMap =
+          layerMap !== undefined
+            ? layerMap
+            : hasActiveLayerEffects(state)
+              ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+              : null;
+        const candidates = state.zones.battlefield
+          .map((id) => state.cards[id])
+          .filter((inst): inst is CardInstance => {
+            if (!inst || isPhasedOut(inst) || inst.controllerId !== player.id) return false;
+            if (reservedSac.has(inst.instanceId)) return false;
+            if (c.other && inst.instanceId === perm.instanceId) return false;
+            return cardMatchesExtFilter(state, inst, c.filter, true, exLayerMap);
+          })
+          .sort((a, b) => {
+            const rank = (x: CardInstance) =>
+              x.isCommander ? 4 : x.instanceId === perm.instanceId ? 3 : x.isToken ? 0 : 1;
+            const rDiff = rank(a) - rank(b);
+            if (rDiff !== 0) return rDiff;
+            return (c.plusOneMvX || c.sumMvX) ? (b.card.cmc ?? 0) - (a.card.cmc ?? 0) : (a.card.cmc ?? 0) - (b.card.cmc ?? 0);
+          });
+        const needCount = c.count === 'x'
+          ? (requestedX !== undefined && requestedX > 0 ? Math.min(requestedX, candidates.length) : Math.min(1, candidates.length))
+          : c.count;
+        if (candidates.length < Math.max(1, needCount)) {
+          return { ...empty, error: `Requires exiling ${c.count} ${c.filter.replace(/_/g, ' ')}(s).` };
+        }
+        let mvSum = 0;
+        for (let i = 0; i < needCount; i++) {
+          reservedSac.add(candidates[i].instanceId);
+          empty.exilePermIds.push(candidates[i].instanceId);
+          mvSum += Math.max(0, candidates[i].card.cmc ?? 0);
+        }
+        if (c.plusOneMvX) {
+          empty.paidExtX = 1 + mvSum;
+        } else if (c.sumMvX) {
+          empty.paidExtX = mvSum;
+        }
+        break;
+      }
       case 'sac': {
         // Hoist continuous-layer evaluation ONCE for both filter checks and O(N log N) sorting on large token boards!
         const sacLayerMap =
@@ -742,8 +1009,14 @@ function selectExtendedActCostResources(
             if (c.other && inst.instanceId === perm.instanceId) return false;
             return cardMatchesExtFilter(state, inst, c.filter, true, sacLayerMap);
           });
-        if (candidates.length < c.count) {
-          return { ...empty, error: `Requires sacrificing ${c.count} ${c.filter.replace(/_/g, ' ')}(s).` };
+        const wantCount =
+          c.count === 'x'
+            ? requestedX !== undefined && requestedX > 0
+              ? requestedX
+              : Math.min(candidates.length, c.allowMore ? candidates.length : Math.max(1, Math.min(candidates.length, 3)))
+            : c.count;
+        if (wantCount <= 0 || candidates.length < wantCount) {
+          return { ...empty, error: `Requires sacrificing ${wantCount || 1} ${c.filter.replace(/_/g, ' ')}(s).` };
         }
         const sacPowerById = new Map<string, number>();
         for (const inst of candidates) {
@@ -765,9 +1038,12 @@ function selectExtendedActCostResources(
           if (cmcDiff !== 0) return cmcDiff;
           return (sacPowerById.get(a.instanceId) ?? 0) - (sacPowerById.get(b.instanceId) ?? 0);
         });
-        for (let i = 0; i < c.count; i++) {
+        for (let i = 0; i < wantCount; i++) {
           reservedSac.add(candidates[i].instanceId);
           empty.sacIds.push(candidates[i].instanceId);
+        }
+        if (c.count === 'x') {
+          empty.paidExtX = wantCount;
         }
         break;
       }
@@ -800,12 +1076,11 @@ function selectExtendedActCostResources(
                 return true;
               })
               .sort((a, b) => {
-                // Prefer non-commanders with counters, breaking ties by highest available counters
                 const rA = a.isCommander ? 1 : 0;
                 const rB = b.isCommander ? 1 : 0;
                 const availA = getAvailForCounter(a, c.counterType).avail;
                 const availB = getAvailForCounter(b, c.counterType).avail;
-                if (c.singlePermanent) {
+                if (c.singlePermanent && typeof c.count === 'number') {
                   const okA = availA >= c.count ? 0 : 1;
                   const okB = availB >= c.count ? 0 : 1;
                   if (okA !== okB) return okA - okB;
@@ -813,24 +1088,34 @@ function selectExtendedActCostResources(
                 if (rA !== rB) return rA - rB;
                 return availB - availA;
               });
+        const totalAvailInPool = pool.reduce((s, inst) => s + getAvailForCounter(inst, c.counterType).avail, 0);
+        const wantRemove =
+          c.count === 'x'
+            ? requestedX !== undefined && requestedX > 0
+              ? requestedX
+              : totalAvailInPool
+            : c.count;
+        if (wantRemove <= 0) {
+          return { ...empty, error: `Requires removing at least 1 ${c.counterType} counter.` };
+        }
         if (c.singlePermanent) {
           let chosenType = c.counterType;
           const singleHolder = pool.find((inst) => {
             const info = getAvailForCounter(inst, c.counterType);
-            if (info.avail >= c.count) {
+            if (info.avail >= wantRemove) {
               chosenType = info.type;
               return true;
             }
             return false;
           });
           if (!singleHolder) {
-            return { ...empty, error: `Requires removing ${c.count} ${c.counterType} counter(s).` };
+            return { ...empty, error: `Requires removing ${wantRemove} ${c.counterType} counter(s).` };
           }
           const key = `${singleHolder.instanceId}::${chosenType}`;
-          counterDeductions.set(key, (counterDeductions.get(key) ?? 0) + c.count);
-          empty.counterRemovals.push({ instanceId: singleHolder.instanceId, counterType: chosenType, count: c.count });
+          counterDeductions.set(key, (counterDeductions.get(key) ?? 0) + wantRemove);
+          empty.counterRemovals.push({ instanceId: singleHolder.instanceId, counterType: chosenType, count: wantRemove });
         } else {
-          let remaining = c.count;
+          let remaining = wantRemove;
           for (const inst of pool) {
             if (remaining <= 0) break;
             const info = getAvailForCounter(inst, c.counterType);
@@ -843,8 +1128,54 @@ function selectExtendedActCostResources(
             remaining -= take;
           }
           if (remaining > 0) {
-            return { ...empty, error: `Requires removing ${c.count} ${c.counterType} counter(s).` };
+            return { ...empty, error: `Requires removing ${wantRemove} ${c.counterType} counter(s).` };
           }
+        }
+        if (c.count === 'x') {
+          empty.paidExtX = wantRemove;
+        }
+        if (c.exileSelfAfter) {
+          empty.exileSelf = true;
+        }
+        break;
+      }
+      case 'tap_total_power': {
+        const tapLayerMap =
+          layerMap !== undefined
+            ? layerMap
+            : hasActiveLayerEffects(state)
+              ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+              : null;
+        const candidates = state.zones.battlefield
+          .map((id) => state.cards[id])
+          .filter((inst): inst is CardInstance => {
+            if (!inst || isPhasedOut(inst) || inst.controllerId !== player.id || inst.tapped) return false;
+            if (reservedTap.has(inst.instanceId) || reservedSac.has(inst.instanceId)) return false;
+            if (c.other && inst.instanceId === perm.instanceId) return false;
+            const isCrea = tapLayerMap?.[inst.instanceId]
+              ? tapLayerMap[inst.instanceId].isCreature
+              : isActiveCreature(inst, state.turnNumber);
+            return isCrea;
+          })
+          .map((inst) => ({
+            inst,
+            power: Math.max(0, getEffectivePowerToughness(state, inst.instanceId, tapLayerMap)?.power ?? 0),
+          }))
+          .filter((entry) => entry.power > 0)
+          .sort((a, b) => b.power - a.power);
+        let powerSum = 0;
+        const picked: string[] = [];
+        for (const entry of candidates) {
+          if (powerSum >= c.minPower) break;
+          picked.push(entry.inst.instanceId);
+          powerSum += entry.power;
+        }
+        if (powerSum < c.minPower) {
+          return { ...empty, error: `Requires tapping creatures with total power ${c.minPower} or greater.` };
+        }
+        for (const tid of picked) {
+          reservedTap.add(tid);
+          empty.tapIds.push(tid);
         }
         break;
       }
@@ -855,6 +1186,7 @@ function selectExtendedActCostResources(
           .filter((inst): inst is CardInstance => {
             if (!inst || isPhasedOut(inst) || inst.controllerId !== player.id || inst.tapped) return false;
             if (reservedTap.has(inst.instanceId) || reservedSac.has(inst.instanceId)) return false;
+            if (c.other && inst.instanceId === perm.instanceId) return false;
             return cardMatchesExtFilter(state, inst, c.filter, true, layerMap);
           })
           .sort((a, b) => {
@@ -864,12 +1196,21 @@ function selectExtendedActCostResources(
             if (rDiff !== 0) return rDiff;
             return (a.card.cmc ?? 0) - (b.card.cmc ?? 0);
           });
-        if (candidates.length < c.count) {
-          return { ...empty, error: `Requires tapping ${c.count} untapped ${c.filter.replace(/_/g, ' ')}(s).` };
+        const wantTap =
+          c.count === 'x'
+            ? requestedX !== undefined && requestedX > 0
+              ? requestedX
+              : Math.min(candidates.length, 3)
+            : c.count;
+        if (wantTap <= 0 || candidates.length < wantTap) {
+          return { ...empty, error: `Requires tapping ${wantTap || 1} untapped ${c.filter.replace(/_/g, ' ')}(s).` };
         }
-        for (let i = 0; i < c.count; i++) {
+        for (let i = 0; i < wantTap; i++) {
           reservedTap.add(candidates[i].instanceId);
           empty.tapIds.push(candidates[i].instanceId);
+        }
+        if (c.count === 'x') {
+          empty.paidExtX = wantTap;
         }
         break;
       }
@@ -989,15 +1330,129 @@ export function checkActivationRestrictions(
   return null;
 }
 
-/** Detect pure mana abilities on extended-cost `ext_act:<tag>:<n>` effects (CR 605.3b — resolve immediately without using the stack!). */
+/** Detect pure mana abilities on extended-cost `ext_act:` or scripted `mana_ability` effects (CR 605.3b — resolve immediately without using the stack!). */
 function isPureExtendedManaAbility(eff: CompiledCardEffect, hasExtCosts: boolean): boolean {
-  if (!hasExtCosts || !eff.id.startsWith('ext_act:') || eff.actions.length === 0) return false;
+  if (!hasExtCosts || eff.actions.length === 0) return false;
+  if (!eff.id.startsWith('ext_act:') && eff.timing !== 'mana_ability') return false;
   return eff.actions.every(
     (a) =>
       a.type === 'add_mana' ||
       (a.type === 'scripted_handler' &&
-        (a.scriptId.startsWith('v4:mana_add:') || a.scriptId.startsWith('v4:mana_scaled:')))
+        (a.scriptId.startsWith('v4:mana_add:') ||
+          a.scriptId.startsWith('v4:mana_scaled:') ||
+          a.scriptId.startsWith('dynamic:add_mana:')))
   );
+}
+
+/** CR 702.21a Ward enforcement when an opponent targets a permanent with Ward.
+ * Attempts to pay the Ward cost (mana, life, discard, or creature sacrifice); if unpaid and the spell/ability
+ * can be countered, counters the targeting stack item! */
+function enforceWardOnTargets(
+  state: GameState,
+  actorPlayer: PlayerState,
+  targets: TargetRef[],
+  stackItem: StackItem | null,
+  events: string[],
+  layerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+): void {
+  if (!stackItem) return;
+  const idxNow = state.stack.findIndex((s) => s.id === stackItem.id);
+  if (idxNow === -1) return;
+
+  const spellCard = stackItem.kind === 'spell' ? stackItem.card : undefined;
+  const cantBeCountered =
+    Boolean(spellCard && /this\s+spell\s+can't\s+be\s+countered/i.test(spellCard.oracleText ?? ''));
+
+  for (const ref of targets) {
+    if (ref.type !== 'card') continue;
+    const tgt = state.cards[ref.instanceId];
+    if (!tgt || tgt.zone !== 'battlefield' || isPhasedOut(tgt) || tgt.faceDown) continue;
+    if (tgt.controllerId === actorPlayer.id) continue; // CR 702.21a: Ward only triggers for OPPONENTS!
+    if (layerMap?.[tgt.instanceId]?.abilitiesRemoved) continue;
+
+    // Parse Ward cost from active face oracle text (ignore reminder text inside parentheses)
+    const faceOracle = getActiveFaceOracleText(tgt).replace(/\([^)]*\)/g, '');
+    const wardMatch = faceOracle.match(/\bward(?:\s*—\s*|\s+)(\{[^.,\n]+\}|pay\s+\d+\s+life|discard\s+a\s+card|sacrifice\s+a\s+creature)/i);
+    if (!wardMatch) continue;
+
+    if (cantBeCountered) {
+      events.push(`Ward triggers on ${tgt.card.name}, but ${stackItem.cardName} can't be countered.`);
+      continue;
+    }
+
+    const wardCostRaw = wardMatch[1].trim();
+    const wardLow = wardCostRaw.toLowerCase();
+    let paid = false;
+
+    if (wardCostRaw.startsWith('{')) {
+      const parsedWardMana = parseManaCost(wardCostRaw);
+      const tapPlan = computeAutoTapPlan(state, actorPlayer.id, parsedWardMana, 0, 0);
+      if (tapPlan) {
+        executeAutoTap(state, actorPlayer, tapPlan.taps, events);
+        const rem = payManaCost(actorPlayer.manaPool, parsedWardMana, 0, 0);
+        if (rem) {
+          actorPlayer.manaPool = rem;
+          paid = true;
+          events.push(`${actorPlayer.name} pays ${wardCostRaw} for ${tgt.card.name}'s Ward.`);
+        }
+      }
+    } else if (/^pay\s+(\d+)\s+life$/.test(wardLow)) {
+      const lifeAmt = parseInt(wardLow.match(/^pay\s+(\d+)\s+life$/)![1], 10);
+      if (actorPlayer.life > lifeAmt) {
+        const rep = applyLifeChangeReplacements(state, actorPlayer.id, -lifeAmt);
+        if (!rep.blocked && rep.finalDelta !== 0) {
+          actorPlayer.life += rep.finalDelta;
+          recordTurnLifeChange(state, actorPlayer.id, rep.finalDelta);
+          if (rep.finalDelta < 0) {
+            fireTriggers(state, 'lose_life', { actorPlayerId: actorPlayer.id, xValue: Math.abs(rep.finalDelta) }, events);
+          }
+        }
+        paid = true;
+        events.push(`${actorPlayer.name} pays ${lifeAmt} life for ${tgt.card.name}'s Ward.`);
+      }
+    } else if (wardLow === 'discard a card') {
+      const hand = state.zones.hands[actorPlayer.id] ?? [];
+      if (hand.length > 0) {
+        const discId = hand[hand.length - 1];
+        moveCardToZone(state, discId, 'graveyard', { events });
+        fireTriggers(state, 'discard', { sourceInstanceId: discId, actorPlayerId: actorPlayer.id }, events);
+        paid = true;
+        events.push(`${actorPlayer.name} discards a card for ${tgt.card.name}'s Ward.`);
+      }
+    } else if (wardLow === 'sacrifice a creature') {
+      const sacCrea = state.zones.battlefield
+        .map((id) => state.cards[id])
+        .filter(
+          (c): c is CardInstance =>
+            Boolean(c && !isPhasedOut(c) && c.controllerId === actorPlayer.id && isActiveCreature(c, state.turnNumber))
+        )
+        .sort((a, b) => (a.isCommander ? 2 : a.isToken ? 0 : 1) - (b.isCommander ? 2 : b.isToken ? 0 : 1))[0];
+      if (sacCrea) {
+        moveCardToZone(state, sacCrea.instanceId, 'graveyard', {
+          events,
+          onDied: (deadId, deadCtrl, prevFace) =>
+            fireTriggers(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace }, events),
+        });
+        fireTriggers(state, 'sacrifice', { sourceInstanceId: sacCrea.instanceId, actorPlayerId: actorPlayer.id }, events);
+        paid = true;
+        events.push(`${actorPlayer.name} sacrifices ${sacCrea.card.name} for ${tgt.card.name}'s Ward.`);
+      }
+    }
+
+    if (!paid) {
+      const curIdx = state.stack.findIndex((s) => s.id === stackItem.id);
+      if (curIdx !== -1) {
+        state.stack.splice(curIdx, 1);
+        if (stackItem.kind === 'spell' && !stackItem.isCopy && state.cards[stackItem.sourceInstanceId]?.zone === 'stack') {
+          moveCardToZone(state, stackItem.sourceInstanceId, 'graveyard', { events });
+        }
+        const msg = `${tgt.card.name}'s Ward (${wardCostRaw}) counters ${stackItem.cardName}.`;
+        events.push(msg);
+        appendLog(state, 'ability', msg, { actorPlayerId: tgt.controllerId, cardName: tgt.card.name });
+      }
+      return;
+    }
+  }
 }
 
 /** Detect special non-tap or token/artifact-tapping `mana_ability` entries handled directly in ACTIVATE_ABILITY (Vivi, Baylen, Urza LHA, Hazel). */
@@ -6975,8 +7430,28 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       events.push(msg);
       appendLog(next, 'system', msg, { actorPlayerId: player.id });
 
-      // If all players have kept, begin Turn 1!
+      // If all players have kept, apply CR 103.6 opening-hand Leylines & begin Turn 1!
       if (next.players.every((p) => p.hasKeptHand || p.eliminated)) {
+        for (const p of next.players) {
+          if (p.eliminated) continue;
+          const handCopy = [...(next.zones.hands[p.id] ?? [])];
+          for (const hid of handCopy) {
+            const hc = next.cards[hid];
+            if (!hc || !isPermanentCard(hc.card)) continue;
+            const oLow = (hc.card.oracleText ?? '').toLowerCase();
+            if (
+              /if\s+[^.\n]+\bis\s+in\s+your\s+opening\s+hand,\s*you\s+may\s+begin\s+the\s+game\s+with\s+it\s+on\s+the\s+battlefield/.test(
+                oLow
+              ) &&
+              !/not\s+the\s+starting\s+player/.test(oLow)
+            ) {
+              moveCardToZone(next, hid, 'battlefield', { toOwnerId: p.id, events });
+              const leyMsg = `${p.name} begins the game with ${hc.card.name} on the battlefield.`;
+              events.push(leyMsg);
+              appendLog(next, 'zone', leyMsg, { actorPlayerId: p.id, cardName: hc.card.name, instanceId: hid });
+            }
+          }
+        }
         next.status = 'playing';
         next.activePlayerIndex = 0;
         beginNewTurn(next, events);
@@ -7600,11 +8075,50 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         castSacCreature = ownCreas[0];
       }
 
+      // CR 601.2h: Validate cast-time "As an additional cost to cast this spell, blight X." (Soul Immolation)
+      const needsBlightXCost =
+        effectiveEffects.some(
+          (e) =>
+            e.timing === 'spell_resolution' &&
+            e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId.startsWith('additional_cost:blight'))
+        ) || /^as\s+an\s+additional\s+cost\s+to\s+cast\s+this\s+spell,\s*blight\s+x\b/im.test(cardInst.card.oracleText ?? '');
+      let castBlightCreature: CardInstance | null = null;
+      let castBlightX = 0;
+      if (needsBlightXCost) {
+        const ownCreas = next.zones.battlefield
+          .map((bid) => next.cards[bid])
+          .filter((b): b is CardInstance =>
+            Boolean(
+              b &&
+                !isPhasedOut(b) &&
+                b.controllerId === player.id &&
+                (castBoardLayerMap?.[b.instanceId]?.isCreature ?? isActiveCreature(b, next.turnNumber))
+            )
+          )
+          .sort(
+            (a, b) =>
+              (getEffectivePowerToughness(next, b.instanceId, castBoardLayerMap)?.toughness ?? 0) -
+              (getEffectivePowerToughness(next, a.instanceId, castBoardLayerMap)?.toughness ?? 0)
+          );
+        const maxTgh = ownCreas.length > 0
+          ? Math.max(0, getEffectivePowerToughness(next, ownCreas[0].instanceId, castBoardLayerMap)?.toughness ?? 0)
+          : 0;
+        const reqBlightX = action.xValue !== undefined ? Math.max(0, action.xValue) : maxTgh;
+        if (reqBlightX > maxTgh) {
+          return fail(`Blight X (${reqBlightX}) exceeds greatest toughness among creatures you control (${maxTgh}).`);
+        }
+        if (reqBlightX > 0 && ownCreas.length === 0) {
+          return fail(`${cardInst.card.name} requires a creature you control to blight ${reqBlightX}.`);
+        }
+        castBlightCreature = ownCreas[0] ?? null;
+        castBlightX = reqBlightX;
+      }
+
       const overloadCostStr = getOverloadCostString(cardInst.card);
       // CR 702.96: Casting an Overload spell (Vandalblast, Cyclonic Rift, Mizzium Mortars) with no targets casts it for its Overload cost!
       const isOverloadCast = Boolean(overloadCostStr && !reqTarget && targets.length === 0);
 
-      const xValue = Math.max(0, action.xValue ?? 0);
+      const xValue = needsBlightXCost ? castBlightX : Math.max(0, action.xValue ?? 0);
       const { cost: rawCost, additionalGeneric } = computeEffectiveSpellCost(next, player, cardInst, undefined, {
         overload: isOverloadCast,
       });
@@ -7702,7 +8216,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         targets,
         chosenModes: action.chosenModes,
         xValue:
-          rawCost.xCount > 0 || action.xValue !== undefined
+          rawCost.xCount > 0 || action.xValue !== undefined || needsBlightXCost
             ? xValue
             : undefined,
         automationTier: compiled.tier,
@@ -7736,6 +8250,34 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         });
         fireTriggers(next, 'sacrifice', { sourceInstanceId: castSacCreature.instanceId, actorPlayerId: player.id }, events);
         events.push(`${player.name} sacrifices ${castSacCreature.card.name} (power ${sacPow}) to cast ${cardInst.card.name}.`);
+      }
+
+      // CR 601.2h: Pay cast-time Blight X additional cost (Soul Immolation)
+      if (needsBlightXCost && castBlightX > 0 && castBlightCreature && castBlightCreature.zone === 'battlefield') {
+        const rep = applyCounterReplacements(next, castBlightCreature.instanceId, '-1/-1', castBlightX, 'effect', {
+          actingPlayerId: player.id,
+        });
+        if (rep.finalAmount > 0) {
+          castBlightCreature.counters['-1/-1'] = (castBlightCreature.counters['-1/-1'] ?? 0) + rep.finalAmount;
+          fireTriggers(
+            next,
+            'counters_put',
+            {
+              sourceInstanceId: castBlightCreature.instanceId,
+              actorPlayerId: player.id,
+              counterType: '-1/-1',
+              counterAmount: rep.finalAmount,
+              xValue: rep.finalAmount,
+            },
+            events
+          );
+        }
+        const safeId = stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_');
+        const lkiAnchor = getStablePlayerTagAnchor(next, player.id) ?? cardInst;
+        if (lkiAnchor) {
+          setInternalTag(lkiAnchor, `blight_paid_${safeId}`, String(castBlightX));
+        }
+        events.push(`${player.name} blights ${castBlightX} on ${castBlightCreature.card.name} to cast ${cardInst.card.name}.`);
       }
 
       // Unbound Flourishing: Double X on permanent X spells; copy instant/sorcery X spells
@@ -7876,6 +8418,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
       fireVadmirCrimeTriggers(next, player.id, targets, events);
+      enforceWardOnTargets(next, player, targets, stackItem, events, castBoardLayerMap);
 
       // Trigger Storm (CR 702.40) and Cascade (CR 702.85 — including multiple Cascade instances like Maelstrom Wanderer!)
       if (hasStorm(cardInst.card)) {
@@ -8179,8 +8722,8 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         );
       }
 
-      // Route pure tap mana abilities to TAP_FOR_MANA cleanly
-      if (chosen.timing === 'mana_ability') {
+      // Route pure tap mana abilities (with NO extended activation costs) to TAP_FOR_MANA cleanly
+      if (chosen.timing === 'mana_ability' && parsedExtCosts.length === 0) {
         return applyAction(state, {
           type: 'TAP_FOR_MANA',
           playerId: action.playerId,
@@ -8656,7 +9199,8 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
               chosen,
               parsedExtCosts,
               tapPlan ? new Set(tapPlan.taps.map((t) => t.instanceId)) : undefined,
-              activeLayerForGrant
+              activeLayerForGrant,
+              rawActX
             )
           : null;
       if (extRes && !extRes.ok) {
@@ -8866,6 +9410,21 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           const tInst = next.cards[tid];
           if (tInst) tInst.tapped = true;
         }
+        if (extRes.millCount > 0) {
+          const lib = next.zones.libraries[player.id] ?? [];
+          for (let mi = 0; mi < extRes.millCount && lib.length > 0; mi++) {
+            const topId = lib[0];
+            if (topId) moveCardToZone(next, topId, 'graveyard', { events });
+          }
+        }
+        if (extRes.exileSelf && perm.zone === 'battlefield') {
+          moveCardToZone(next, perm.instanceId, 'exile', { events });
+        }
+        for (const eid of extRes.exilePermIds) {
+          if (next.cards[eid]?.zone === 'battlefield') {
+            moveCardToZone(next, eid, 'exile', { events });
+          }
+        }
         for (const bid of extRes.bounceIds) {
           if (next.cards[bid]?.zone === 'battlefield') {
             moveCardToZone(next, bid, 'hand', { events });
@@ -8909,6 +9468,20 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
             events
           );
         }
+        if (stackItem && extRes.sacIds.length > 0) {
+          const lkiAnchor = getStablePlayerTagAnchor(next, player.id) ?? next.cards[perm.instanceId];
+          if (lkiAnchor) {
+            const safeId = stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_');
+            setInternalTag(lkiAnchor, `sac_paid_ids_${safeId}`, extRes.sacIds.join(','));
+            if (
+              chosen.actions.some(
+                (a) => a.type === 'scripted_handler' && a.scriptId === 'commander_effect:bolas_citadel_drain'
+              )
+            ) {
+              setInternalTag(lkiAnchor, `bolas_citadel_paid_${safeId}`, '1');
+            }
+          }
+        }
         if (
           stackItem &&
           (sacrificedPower !== undefined || sacrificedToughness !== undefined || sacrificedManaValue !== undefined)
@@ -8926,7 +9499,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       if (stackItem) {
         const descLow = (chosen.description ?? '').toLowerCase();
-        if (sacrificedToughness !== undefined && descLow.includes('toughness') && !descLow.includes('power')) {
+        if (extRes?.paidExtX !== undefined) {
+          stackItem.xValue = extRes.paidExtX;
+        } else if (sacrificedToughness !== undefined && descLow.includes('toughness') && !descLow.includes('power')) {
           stackItem.xValue = sacrificedToughness;
         } else if (sacrificedManaValue !== undefined && descLow.includes('mana value')) {
           stackItem.xValue = sacrificedManaValue;
@@ -8935,8 +9510,14 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
-      // CR 605.3b: Pure extended-cost mana abilities (Kykar, Ramos, Meria) resolve IMMEDIATELY without using the stack!
+      // CR 605.3b: Pure extended-cost mana abilities (Kykar, Ramos, Meria, Runaway Steam-Kin, Illuminor Szeras, Food Chain, Deranged Assistant, Thornvault Forager, Haruspex) resolve IMMEDIATELY without using the stack!
       if (isImmediateMana) {
+        const immediateX =
+          extRes?.paidExtX !== undefined
+            ? extRes.paidExtX
+            : sacrificedManaValue !== undefined && (chosen.description ?? '').toLowerCase().includes('mana value')
+              ? sacrificedManaValue
+              : sacrificedPower;
         for (const act of chosen.actions) {
           if (act.type === 'add_mana') {
             if (act.anyColor) {
@@ -8982,10 +9563,13 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
                   : (validCols[0] ?? 'C');
               player.manaPool[col] += parsedAmt;
             }
-          } else if (act.type === 'scripted_handler' && act.scriptId.startsWith('v4:mana_scaled:')) {
+          } else if (
+            act.type === 'scripted_handler' &&
+            (act.scriptId.startsWith('v4:mana_scaled:') || act.scriptId.startsWith('dynamic:add_mana:'))
+          ) {
             const mParts = act.scriptId.split(':');
             const colsRaw = (mParts[2] ?? 'G').toUpperCase();
-            const metricSpec = mParts[3] ?? '1';
+            const metricSpec = mParts[3] ?? 'x';
             const probeItem: StackItem = {
               id: `stk_mana_${next.actionSequence}_${perm.instanceId}`,
               kind: 'activated_ability',
@@ -8995,12 +9579,17 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
               card: perm.card,
               abilityText: chosen.description,
               targets: actTargets,
-              xValue: sacrificedPower,
+              xValue: immediateX,
               automationTier: chosen.tier,
               compiledEffects: [chosen],
               createdAtTurn: next.turnNumber,
             };
-            const amt = Math.max(0, evaluateDynamicMetric(next, player.id, metricSpec, probeItem));
+            const amt =
+              metricSpec.toLowerCase() === 'sac_mv' && sacrificedManaValue !== undefined
+                ? sacrificedManaValue
+                : metricSpec.toLowerCase().includes('for_each') && extRes?.paidExtX !== undefined
+                  ? extRes.paidExtX * (/\bthree\s+mana\b/i.test(chosen.description ?? '') ? 3 : 1)
+                  : Math.max(0, evaluateDynamicMetric(next, player.id, metricSpec, probeItem));
             if (amt > 0) {
               const validCols = colsRaw
                 .split('')
@@ -9058,6 +9647,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
       fireVadmirCrimeTriggers(next, player.id, actTargets, events);
+      enforceWardOnTargets(next, player, actTargets, stackItem, events, activeLayerForGrant);
 
       if (reqActTarget && actTargets.length === 0 && stackItem) {
         const legalActTargets = getLegalTargetsForKind(next, player.id, reqActTarget);

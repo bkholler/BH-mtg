@@ -241,7 +241,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
       manaEff('field_of_the_dead_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], 'Field of the Dead enters tapped. {T}: Add {C}.'),
       trigEff(
         'field_of_the_dead_landfall',
-        'landfall',
+        'etb',
         [sh('field_of_the_dead_trigger')],
         'Whenever Field of the Dead or another land you control enters, if you control seven or more lands with different names, create a 2/2 black Zombie creature token.'
       ),
