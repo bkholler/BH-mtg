@@ -255,7 +255,12 @@ function checkPhasedOut(instance: CardInstance): boolean {
     if ((instance.counters['phased_out'] ?? 0) > 0) return true;
   }
   const notes = instance.notes;
-  if (typeof notes === 'string' && notes.length > 0 && LAYER_PHASED_OUT_RE.test(notes)) {
+  if (
+    typeof notes === 'string' &&
+    notes.length > 0 &&
+    (notes.indexOf('p') !== -1 || notes.indexOf('P') !== -1) &&
+    LAYER_PHASED_OUT_RE.test(notes)
+  ) {
     const tokens = notes
       .split(/[|;,\s]+/)
       .map((t) => t.trim().toLowerCase())
@@ -786,6 +791,7 @@ function collectLayer4Effects(
           addUnique(w.cardTypes, 'Enchantment');
           const enchSubtypes = new Set(['Aura', 'Saga', 'Shrine', 'Class', 'Case', 'Room', 'Background', 'Curse', 'Role']);
           w.subtypes = w.subtypes.filter((s) => enchSubtypes.has(s));
+          w.canonicalTypeLine = null;
           w.layer4StrippedCreature = true;
           w.power = null;
           w.toughness = null;
@@ -823,6 +829,7 @@ function collectLayer4Effects(
           if (!w || w.phasedOut) return;
           w.subtypes = ['Frog'];
           addUnique(w.cardTypes, 'Creature');
+          w.canonicalTypeLine = null;
           if (recordLog) {
             w.appliedEffects.push({
               layer: '4',
@@ -850,6 +857,7 @@ function collectLayer4Effects(
           const w = wMap.get(bfId);
           if (!w || w.phasedOut) return;
           addUnique(w.cardTypes, 'Artifact');
+          w.canonicalTypeLine = null;
           if (recordLog) {
             w.appliedEffects.push({
               layer: '4',
@@ -877,6 +885,7 @@ function collectLayer4Effects(
           const w = wMap.get(bfId);
           if (!w || w.phasedOut) return;
           addUnique(w.subtypes, 'Zombie');
+          w.canonicalTypeLine = null;
         },
       });
     }
@@ -895,6 +904,7 @@ function collectLayer4Effects(
           const w = wMap.get(bfId);
           if (!w || w.phasedOut) return;
           addUnique(w.subtypes, 'Spirit');
+          w.canonicalTypeLine = null;
         },
       });
     }
@@ -924,6 +934,7 @@ function collectLayer4Effects(
             const w = wMap.get(id);
             if (!w || w.phasedOut || !((w.instance.counters['ice'] ?? 0) > 0)) continue;
             addUnique(w.supertypes, 'Snow');
+            w.canonicalTypeLine = null;
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -971,6 +982,7 @@ function collectLayer4Effects(
               continue;
             }
             addUnique(w.subtypes, 'Swamp');
+            w.canonicalTypeLine = null;
             addUnique(w.producedMana, 'B');
             addUnique(w.layerGrantedMana, 'B');
             w.producedManaDirty = true;
@@ -1011,6 +1023,7 @@ function collectLayer4Effects(
             // CR 205.3d & 305.7: Replace land subtypes ONLY; preserve non-land subtypes (e.g. Elf Druid from Ashaya)
             w.subtypes = w.subtypes.filter((sub) => !ALL_LAND_SUBTYPES.has(sub));
             addUnique(w.subtypes, 'Mountain');
+            w.canonicalTypeLine = null;
             // CR 305.7: Setting a land's subtype to a basic land type removes rules text abilities
             w.abilitiesRemoved = true;
             w.keywords.clear();
@@ -1053,6 +1066,7 @@ function collectLayer4Effects(
             if (!w || w.phasedOut || !isWorkingLand(w) || isWorkingBasicLand(w)) continue;
             w.subtypes = w.subtypes.filter((sub) => !ALL_LAND_SUBTYPES.has(sub));
             addUnique(w.subtypes, 'Island');
+            w.canonicalTypeLine = null;
             w.abilitiesRemoved = true;
             w.keywords.clear();
             w.producedMana = ['U'];
@@ -1082,7 +1096,8 @@ function collectLayer4Effects(
         description: 'Each land is a Swamp in addition to its other land types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
-        canCauseDependency: true,
+        // Pure additive basic land subtype granter: never removes abilities, never changes cardTypes or basic status.
+        canCauseDependency: false,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -1093,6 +1108,7 @@ function collectLayer4Effects(
             const w = wMap.get(id);
             if (!w || w.phasedOut || !isWorkingLand(w)) continue;
             addUnique(w.subtypes, 'Swamp');
+            w.canonicalTypeLine = null;
             addUnique(w.producedMana, 'B');
             addUnique(w.layerGrantedMana, 'B');
             w.producedManaDirty = true;
@@ -1121,7 +1137,8 @@ function collectLayer4Effects(
         description: 'Each land is a Forest in addition to its other land types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
-        canCauseDependency: true,
+        // Pure additive basic land subtype granter: never removes abilities, never changes cardTypes or basic status.
+        canCauseDependency: false,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -1132,6 +1149,7 @@ function collectLayer4Effects(
             const w = wMap.get(id);
             if (!w || w.phasedOut || !isWorkingLand(w)) continue;
             addUnique(w.subtypes, 'Forest');
+            w.canonicalTypeLine = null;
             addUnique(w.producedMana, 'G');
             addUnique(w.layerGrantedMana, 'G');
             w.producedManaDirty = true;
@@ -1160,7 +1178,8 @@ function collectLayer4Effects(
         description: 'Lands you control are every basic land type in addition to their other types.',
         timestamp: src.timestamp,
         requiresSourceAbilities: true,
-        canCauseDependency: true,
+        // Pure additive basic land subtype granter: never removes abilities, never changes cardTypes or basic status.
+        canCauseDependency: false,
         getAffectedIds: (wMap) =>
           state.zones.battlefield.filter((id) => {
             const w = wMap.get(id);
@@ -1187,6 +1206,7 @@ function collectLayer4Effects(
               addUnique(w.producedMana, BASIC_SUBTYPE_TO_MANA[basicSub]);
               addUnique(w.layerGrantedMana, BASIC_SUBTYPE_TO_MANA[basicSub]);
             }
+            w.canonicalTypeLine = null;
             w.producedManaDirty = true;
             if (recordLog) {
               w.appliedEffects.push({
@@ -1239,6 +1259,7 @@ function collectLayer4Effects(
             }
             addUnique(w.cardTypes, 'Land');
             addUnique(w.subtypes, 'Forest');
+            w.canonicalTypeLine = null;
             addUnique(w.producedMana, 'G');
             addUnique(w.layerGrantedMana, 'G');
             w.producedManaDirty = true;
@@ -1278,6 +1299,7 @@ function collectLayer4Effects(
             const w = wMap.get(id);
             if (!w || w.phasedOut) continue;
             addUnique(w.cardTypes, 'Artifact');
+            w.canonicalTypeLine = null;
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -1317,6 +1339,7 @@ function collectLayer4Effects(
             if (!w || w.phasedOut || w.instance.controllerId !== src.instance.controllerId) continue;
             if (!w.cardTypes.includes('Artifact')) continue;
             addUnique(w.subtypes, 'Food');
+            w.canonicalTypeLine = null;
           }
         },
       });
@@ -1343,6 +1366,7 @@ function collectLayer4Effects(
             const w = wMap.get(id);
             if (!w || w.phasedOut) continue;
             addUnique(w.cardTypes, 'Enchantment');
+            w.canonicalTypeLine = null;
             if (recordLog) {
               w.appliedEffects.push({
                 layer: '4',
@@ -1489,6 +1513,7 @@ function collectLayer4Effects(
           if (!w || w.phasedOut || w.instance.zone !== 'battlefield') return;
           w.cardTypes = ['Land'];
           w.subtypes = isSong ? ['Forest'] : [];
+          w.canonicalTypeLine = null;
           w.colors = [];
           w.abilitiesRemoved = true;
           w.layer4StrippedCreature = true;
@@ -1500,7 +1525,6 @@ function collectLayer4Effects(
           w.toughness = null;
           w.basePower = null;
           w.baseToughness = null;
-          w.canonicalTypeLine = null;
           if (recordLog) {
             w.appliedEffects.push({
               layer: '4',
@@ -1566,6 +1590,7 @@ function collectLayer4Effects(
             const w = wMap.get(bfId);
             if (!w || w.phasedOut) return;
             w.cardTypes = w.cardTypes.filter((t) => t !== 'Creature');
+            w.canonicalTypeLine = null;
             w.layer4StrippedCreature = true;
             if (recordLog) {
               w.appliedEffects.push({
@@ -1584,6 +1609,7 @@ function collectLayer4Effects(
   }
 
   // Instance-local Layer 4 effects: Enduring Vitality returned as Enchantment-only, Beorn's Bear subtype grant, animated creature lands
+  let animLandL4Re: RegExp | null = null;
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
     if (!w || w.phasedOut || !w.instance.notes) continue;
@@ -1669,9 +1695,13 @@ function collectLayer4Effects(
       });
     }
 
-    const animMatch = notes.match(
-      new RegExp(`__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`)
-    );
+    const animMatch = notes.includes('__animated_land_eot:')
+      ? notes.match(
+          (animLandL4Re ??= new RegExp(
+            `__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`
+          ))
+        )
+      : null;
     if (animMatch) {
       const animSub = animMatch[4];
       effects.push({
@@ -1775,38 +1805,50 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
     }
   }
 
-  // Animated creature lands color (Layer 5)
-  for (const bfId of state.zones.battlefield) {
-    const w = working.get(bfId);
-    if (!w || w.phasedOut || !w.instance.notes) continue;
-    const animMatch = w.instance.notes.match(
-      new RegExp(`__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`)
-    );
-    if (animMatch && animMatch[3] !== 'C') {
-      w.colors = [animMatch[3] as ManaColor];
-    }
-  }
-
-  // Imprisoned in the Moon (colorless), Polymorphist's Jest (blue), Distorting Lens / Touch of Darkness (EOT color override)
+  // Animated creature lands color, Imprisoned in the Moon (colorless), Polymorphist's Jest (blue),
+  // Grave Betrayal (black), and Distorting Lens / Touch of Darkness (EOT color override) — single O(B) pass!
+  const polyJestTag = `polymorphists_jest_turn:${state.turnNumber}`;
+  let animLandL5Re: RegExp | null = null;
+  let colorOverrideL5Re: RegExp | null = null;
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
     if (!src || src.phasedOut) continue;
-    if (!src.abilitiesRemoved && !src.instance.faceDown && src.activeName.trim().toLowerCase() === 'imprisoned in the moon' && src.instance.attachedTo) {
+    if (
+      !src.abilitiesRemoved &&
+      !src.instance.faceDown &&
+      src.instance.attachedTo &&
+      src.activeName.trim().toLowerCase() === 'imprisoned in the moon'
+    ) {
       const host = working.get(src.instance.attachedTo);
       if (host && !host.phasedOut) {
         host.colors = [];
       }
     }
-    const notes = src.instance.notes ?? '';
-    if (notes.includes(`polymorphists_jest_turn:${state.turnNumber}`)) {
+    const notes = src.instance.notes;
+    if (!notes) continue;
+    if (notes.includes('__animated_land_eot:')) {
+      const animMatch = notes.match(
+        (animLandL5Re ??= new RegExp(
+          `__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`
+        ))
+      );
+      if (animMatch && animMatch[3] !== 'C') {
+        src.colors = [animMatch[3] as ManaColor];
+      }
+    }
+    if (notes.includes(polyJestTag)) {
       src.colors = ['U'];
     }
-    if (notes.includes('__grave_betrayal_zombie:1') || notes.includes('grave_betrayal_zombie:1')) {
+    if (notes.includes('grave_betrayal_zombie:1')) {
       addUnique(src.colors, 'B');
     }
-    const colorMatch = notes.match(new RegExp(`color_override_eot:([WUBRG])[@:]${state.turnNumber}\\b`));
-    if (colorMatch) {
-      src.colors = [colorMatch[1] as ManaColor];
+    if (notes.includes('color_override_eot:')) {
+      const colorMatch = notes.match(
+        (colorOverrideL5Re ??= new RegExp(`color_override_eot:([WUBRG])[@:]${state.turnNumber}\\b`))
+      );
+      if (colorMatch) {
+        src.colors = [colorMatch[1] as ManaColor];
+      }
     }
   }
 }
@@ -3614,11 +3656,14 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
   }
 
   // Animated creature lands Layer 7b base P/T
+  let animLandL7bRe: RegExp | null = null;
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
-    if (!w || w.phasedOut || !w.instance.notes) continue;
+    if (!w || w.phasedOut || !w.instance.notes || !w.instance.notes.includes('__animated_land_eot:')) continue;
     const animMatch = w.instance.notes.match(
-      new RegExp(`__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`)
+      (animLandL7bRe ??= new RegExp(
+        `__animated_land_eot:${state.turnNumber}:(\\d+)/(\\d+):([WUBRGC]):([A-Za-z]+)`
+      ))
     );
     if (animMatch) {
       const pVal = parseInt(animMatch[1], 10);
@@ -4529,7 +4574,6 @@ export function evaluateContinuousEffects(
 
   // Layer 4: Type-changing effects (CR 613.8 dependency + CR 613.7 timestamp)
   const layer4Effects = collectLayer4Effects(state, working);
-  const hadLayer4Effects = layer4Effects.length > 0;
   resolveLayerEffectsWithDependencies(layer4Effects, working);
 
   // CR 702.122: Crewed Vehicles, Manual Base P/T Overrides, and per-instance granted subtypes (e.g. Excava Spirit reanimation) in Layer 4
@@ -4654,7 +4698,7 @@ export function evaluateContinuousEffects(
       instanceId,
       activeName: w.activeName,
       typeLine:
-        !hadLayer4Effects && w.canonicalTypeLine !== null
+        w.canonicalTypeLine !== null
           ? w.canonicalTypeLine
           : buildTypeLine(w.isTokenPrefix, w.supertypes, w.cardTypes, w.subtypes),
       supertypes: w.supertypes,

@@ -379,9 +379,13 @@ function getAttachedLandAuraBonusMana(
 interface ManaBoardContext {
   hasChromaticLantern: boolean;
   hasJaheira: boolean;
+  hasRagost: boolean;
+  hasNightOfTheSweetsRevenge: boolean;
   hasCreatureAnyColorGrantor: boolean;
   hasSpringleafParade: boolean;
   hasGalazethPrismari: boolean;
+  hasOppDranaAndLinvala: boolean;
+  hasActiveOppGrandAbolisher: boolean;
   esikaFrontInstanceId: string | null;
   attachedLandBonusByHost: Map<string, ManaColor[]> | null;
 }
@@ -393,12 +397,17 @@ function buildManaBoardContext(
 ): ManaBoardContext {
   let hasChromaticLantern = false;
   let hasJaheira = false;
+  let hasRagost = false;
+  let hasNightOfTheSweetsRevenge = false;
   let hasCreatureAnyColorGrantor = false;
   let hasSpringleafParade = false;
   let hasGalazethPrismari = false;
+  let hasOppDranaAndLinvala = false;
+  let hasActiveOppGrandAbolisher = false;
   let esikaFrontInstanceId: string | null = null;
   let attachedLandBonusByHost: Map<string, ManaColor[]> | null = null;
 
+  const activeTurnPlayerId = state.players[state.activePlayerIndex]?.id;
   const bf = state.zones.battlefield;
   const cards = state.cards;
   for (let i = 0; i < bf.length; i++) {
@@ -407,9 +416,12 @@ function buildManaBoardContext(
     if (!c || isPhasedOut(c) || c.faceDown) continue;
     if (layerMap?.[id]?.abilitiesRemoved) continue;
     const cn = c.card.name.trim().toLowerCase();
+    const activeNameLow = layerMap?.[id]?.activeName ? layerMap[id].activeName.trim().toLowerCase() : cn;
     if (c.controllerId === playerId) {
       if (cn === 'chromatic lantern') hasChromaticLantern = true;
       else if (cn === 'jaheira, friend of the forest') hasJaheira = true;
+      else if (cn === 'ragost, deft gastronaut') hasRagost = true;
+      else if (cn === "night of the sweets' revenge") hasNightOfTheSweetsRevenge = true;
       else if (cn === 'cryptolith rite' || cn === 'enduring vitality' || cn === 'elven chorus') {
         hasCreatureAnyColorGrantor = true;
       } else if (cn === 'springleaf parade') {
@@ -421,6 +433,12 @@ function buildManaBoardContext(
         (c.activeFaceIndex ?? 0) === 0
       ) {
         esikaFrontInstanceId = id;
+      }
+    } else {
+      if (activeNameLow === 'drana and linvala') {
+        hasOppDranaAndLinvala = true;
+      } else if (activeNameLow === 'grand abolisher' && activeTurnPlayerId === c.controllerId) {
+        hasActiveOppGrandAbolisher = true;
       }
     }
     if (c.attachedTo) {
@@ -446,9 +464,13 @@ function buildManaBoardContext(
   return {
     hasChromaticLantern,
     hasJaheira,
+    hasRagost,
+    hasNightOfTheSweetsRevenge,
     hasCreatureAnyColorGrantor,
     hasSpringleafParade,
     hasGalazethPrismari,
+    hasOppDranaAndLinvala,
+    hasActiveOppGrandAbolisher,
     esikaFrontInstanceId,
     attachedLandBonusByHost,
   };
@@ -510,17 +532,26 @@ export function getManaSourceInfo(
   // Enforce Drana and Linvala ("Activated abilities of creatures your opponents control can't be activated" — INCLUDES mana abilities!)
   // and Grand Abolisher ("During your turn, opponents can't activate abilities of artifacts, creatures, or enchantments" — INCLUDES mana abilities!)
   if (isCreatureCardEarly || isArtifactCardEarly || isEnchantmentCardEarly) {
-    const activeTurnPlayerId = state.players[state.activePlayerIndex]?.id;
-    for (const bfId of state.zones.battlefield) {
-      const p = state.cards[bfId];
-      if (!p || isPhasedOut(p) || p.faceDown || p.controllerId === playerId) continue;
-      if (resolvedBoardLayerMap?.[bfId]?.abilitiesRemoved) continue;
-      const pName = (resolvedBoardLayerMap?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase();
-      if (pName === 'drana and linvala' && isCreatureCardEarly) {
+    if (precomputedManaBoardCtx) {
+      if (precomputedManaBoardCtx.hasOppDranaAndLinvala && isCreatureCardEarly) {
         return null;
       }
-      if (pName === 'grand abolisher' && activeTurnPlayerId === p.controllerId) {
+      if (precomputedManaBoardCtx.hasActiveOppGrandAbolisher) {
         return null;
+      }
+    } else {
+      const activeTurnPlayerId = state.players[state.activePlayerIndex]?.id;
+      for (const bfId of state.zones.battlefield) {
+        const p = state.cards[bfId];
+        if (!p || isPhasedOut(p) || p.faceDown || p.controllerId === playerId) continue;
+        if (resolvedBoardLayerMap?.[bfId]?.abilitiesRemoved) continue;
+        const pName = (resolvedBoardLayerMap?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase();
+        if (pName === 'drana and linvala' && isCreatureCardEarly) {
+          return null;
+        }
+        if (pName === 'grand abolisher' && activeTurnPlayerId === p.controllerId) {
+          return null;
+        }
       }
     }
   }
@@ -790,36 +821,48 @@ export function getManaSourceInfo(
   // Jaheira, Friend of the Forest ("Tokens you control have '{T}: Add {G}.'")
   // Night of the Sweets' Revenge ("Foods you control have '{T}: Add {G}.'")
   let grantsGreenToPermanent = false;
-  const instTypeLowerForGrant = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
-  const isFoodArtifact =
-    instTypeLowerForGrant.includes('food') ||
-    (instTypeLowerForGrant.includes('artifact') &&
-      state.zones.battlefield.some((id) => {
-        const c = state.cards[id];
-        return Boolean(
-          c &&
-            !isPhasedOut(c) &&
-            !c.faceDown &&
-            !resolvedBoardLayerMap?.[id]?.abilitiesRemoved &&
-            c.controllerId === playerId &&
-            c.card.name.toLowerCase() === 'ragost, deft gastronaut'
-        );
-      }));
-  if (instance.isToken && precomputedManaBoardCtx?.hasJaheira) {
-    grantsGreenToPermanent = true;
-  } else if (instance.isToken || isFoodArtifact) {
-    for (const id of state.zones.battlefield) {
-      const c = state.cards[id];
-      if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) continue;
-      if (resolvedBoardLayerMap?.[id]?.abilitiesRemoved) continue;
-      const cn = c.card.name.trim().toLowerCase();
-      if (instance.isToken && cn === 'jaheira, friend of the forest') {
+  if (precomputedManaBoardCtx) {
+    if (instance.isToken && precomputedManaBoardCtx.hasJaheira) {
+      grantsGreenToPermanent = true;
+    } else if (precomputedManaBoardCtx.hasNightOfTheSweetsRevenge) {
+      const instTypeLowerForGrant = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
+      if (
+        instTypeLowerForGrant.includes('food') ||
+        (precomputedManaBoardCtx.hasRagost && instTypeLowerForGrant.includes('artifact'))
+      ) {
         grantsGreenToPermanent = true;
-        break;
       }
-      if (isFoodArtifact && cn === "night of the sweets' revenge") {
-        grantsGreenToPermanent = true;
-        break;
+    }
+  } else {
+    const instTypeLowerForGrant = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
+    const isFoodArtifact =
+      instTypeLowerForGrant.includes('food') ||
+      (instTypeLowerForGrant.includes('artifact') &&
+        state.zones.battlefield.some((id) => {
+          const c = state.cards[id];
+          return Boolean(
+            c &&
+              !isPhasedOut(c) &&
+              !c.faceDown &&
+              !resolvedBoardLayerMap?.[id]?.abilitiesRemoved &&
+              c.controllerId === playerId &&
+              c.card.name.toLowerCase() === 'ragost, deft gastronaut'
+          );
+        }));
+    if (instance.isToken || isFoodArtifact) {
+      for (const id of state.zones.battlefield) {
+        const c = state.cards[id];
+        if (!c || isPhasedOut(c) || c.faceDown || c.controllerId !== playerId) continue;
+        if (resolvedBoardLayerMap?.[id]?.abilitiesRemoved) continue;
+        const cn = c.card.name.trim().toLowerCase();
+        if (instance.isToken && cn === 'jaheira, friend of the forest') {
+          grantsGreenToPermanent = true;
+          break;
+        }
+        if (isFoodArtifact && cn === "night of the sweets' revenge") {
+          grantsGreenToPermanent = true;
+          break;
+        }
       }
     }
   }

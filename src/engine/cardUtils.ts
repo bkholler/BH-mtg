@@ -271,6 +271,49 @@ function effectHasTransformSelf(eff: CompiledCardEffect): boolean {
 }
 
 /**
+ * Strip ONLY destination face names from imperative/past-participle transform clauses
+ * (e.g. `"transform Nissa into Nissa, Sage Animist"`, `"transformed as Reflection of Kiki-Jiki"`,
+ * `"transform Ravager of the Fells into Huntmaster of the Fells"`) while:
+ * - Preserving the subject BEFORE `into`/`as` (so Face 1 back-to-front abilities keep their owning subject).
+ * - Preserving `"when(ever)/as ... transforms into <BackFace>"` trigger headers (which name the owning back face).
+ * - Matching exact known face names (even with internal commas) or stopping strictly at `,`/`.`/`;`.
+ */
+export function stripTransformDestinationNames(text: string, faceNames: readonly string[]): string {
+  const sortedFaces = faceNames
+    .map((n) => n.trim().replace(/[’‘]/g, "'").toLowerCase())
+    .filter((n) => n.length >= 2)
+    .sort((a, b) => b.length - a.length);
+  const re =
+    /\b((?:transformed|converted)(?:\s+[^.,;]{1,40}?)?\s+(?:as|into)|(?:transform|convert)(?:\s+[^.,;]{1,50}?)?\s+into)\s+/gi;
+  let out = '';
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    out += text.slice(lastIdx, m.index) + m[1] + ' ';
+    const afterStart = m.index + m[0].length;
+    const rest = text.slice(afterStart);
+    const restLower = rest.toLowerCase();
+    let matchedLen = 0;
+    for (const fn of sortedFaces) {
+      if (restLower.startsWith(fn)) {
+        const nextCh = restLower[fn.length];
+        if (!nextCh || !/[a-z0-9']/i.test(nextCh)) {
+          matchedLen = fn.length;
+          break;
+        }
+      }
+    }
+    if (matchedLen === 0) {
+      const fallback = rest.match(/^[^.,;]+/);
+      matchedLen = fallback ? fallback[0].length : 0;
+    }
+    lastIdx = afterStart + matchedLen;
+    re.lastIndex = lastIdx;
+  }
+  return lastIdx === 0 ? text : out + text.slice(lastIdx);
+}
+
+/**
  * Determine whether `eff` belongs to the currently active face of a DFC/MDFC permanent (`activeFaceIndex`: 0 or 1).
  * Single-faced, split, and adventure cards return `true` in O(1) with zero allocation.
  */
@@ -288,6 +331,13 @@ export function effectBelongsToActiveFace(
   if (!isDfc) return true;
 
   const activeIdx: 0 | 1 = (instance.activeFaceIndex ?? 0) === 1 ? 1 : 0;
+
+  // 0. Authoritative compiler-tagged face index (O(1))
+  const taggedFace = (eff as CompiledCardEffect & { faceIndex?: 0 | 1 }).faceIndex;
+  if (taggedFace === 0 || taggedFace === 1) {
+    return activeIdx === taggedFace;
+  }
+
   const desc = (eff.description ?? '').trim();
   const descLower = desc.toLowerCase();
 
@@ -379,12 +429,16 @@ export function effectBelongsToActiveFace(
     const f1ShortUnique = f1Short.length >= 4 && !f0Full.includes(f1Short);
     const f0ShortUnique = f0Short.length >= 4 && !f1Full.includes(f0Short);
 
+    // Strip destination face names in imperative/past-participle transform clauses without swallowing owning subjects
+    // or `"when(ever)/as ... transforms into <BackFace>"` trigger headers.
+    const descForFaceOwner = stripTransformDestinationNames(descLower, [f0Full, f1Full]);
+
     const mentionsBack =
-      (f1FullUnique && descLower.includes(f1Full)) ||
-      (f1ShortUnique && new RegExp(`\\b${f1Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descLower));
+      (f1FullUnique && descForFaceOwner.includes(f1Full)) ||
+      (f1ShortUnique && new RegExp(`\\b${f1Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descForFaceOwner));
     const mentionsFront =
-      (f0FullUnique && descLower.includes(f0Full)) ||
-      (f0ShortUnique && new RegExp(`\\b${f0Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descLower));
+      (f0FullUnique && descForFaceOwner.includes(f0Full)) ||
+      (f0ShortUnique && new RegExp(`\\b${f0Short.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(descForFaceOwner));
 
     if (mentionsBack && !mentionsFront) return activeIdx === 1;
     if (mentionsFront && !mentionsBack) return activeIdx === 0;
@@ -421,6 +475,7 @@ export function isLand(card: CardData): boolean {
 }
 
 export function isActiveLand(instance: CardInstance): boolean {
+  if (instance.faceDown) return false;
   if (instance.activeFaceIndex === undefined) {
     return (getCardTypeFlags(instance.card).bits & BIT_LAND) !== 0;
   }
@@ -679,7 +734,6 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   'chromatic lantern',
   'levitation',
   'darksteel mutation',
-  'imprisoned in the moon',
   'honest work',
   'bad moon',
   'favorable winds',
@@ -839,6 +893,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             inst.notes.includes('clone_is_') ||
             inst.notes.includes('enduring_noncreature_enchantment') ||
             inst.notes.includes('grave_betrayal_zombie') ||
+            inst.notes.includes('storm_of_souls_spirit') ||
             inst.notes.includes('__corrupted_shape') ||
             inst.notes.includes('__whacker_p') ||
             inst.notes.includes('__granted_subtypes:')))
@@ -897,6 +952,136 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
     }
   }
   return false;
+}
+
+const PURE_LAND_SUBTYPE_LAYER_NAMES = new Set([
+  'urborg, tomb of yawgmoth',
+  'yavimaya, cradle of growth',
+  'dryad of the ilysian grove',
+]);
+
+/**
+ * Variant of `hasActiveLayerEffects` tailored for State-Based Actions (CR 704):
+ * Pure additive land-subtype granters (Urborg, Yavimaya, Dryad) only matter to SBAs if an Aura
+ * is on the battlefield (e.g. Enchant Forest / Enchant Swamp host legality); otherwise they never
+ * affect creature toughness, damage, indestructible, deathtouch, planeswalker loyalty, or abilities!
+ */
+export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
+  const bf = state.zones.battlefield;
+  const cards = state.cards;
+  let hasPureLandSubtypeSource = false;
+  let hasNonSbaAttachedAnthem = false;
+  let hasAnyAura = false;
+  for (let i = 0; i < bf.length; i++) {
+    const perm = cards[bf[i]];
+    if (!perm) continue;
+    if (isActiveAura(perm)) hasAnyAura = true;
+    if (
+      perm.faceDown ||
+      perm.basePowerOverride !== undefined ||
+      perm.baseToughnessOverride !== undefined ||
+      (perm.removedKeywords && perm.removedKeywords.length > 0) ||
+      (perm.counters['__switch_pt'] ?? 0) > 0 ||
+      (perm.counters['__sakashima_clone_active'] ?? 0) > 0 ||
+      Boolean(
+        perm.notes &&
+          (perm.notes.includes('__switch_pt') ||
+            perm.notes.includes('polymorphists_jest_turn:') ||
+            perm.notes.includes('liquimetal_artifact_turn:') ||
+            perm.notes.includes('color_override_eot:') ||
+            perm.notes.includes('clone_card_types:') ||
+            perm.notes.includes('clone_is_') ||
+            perm.notes.includes('enduring_noncreature_enchantment') ||
+            perm.notes.includes('__enduring_enchantment_only') ||
+            perm.notes.includes('__added_subtype_bear') ||
+            perm.notes.includes('__animated_land_eot') ||
+            perm.notes.includes('grave_betrayal_zombie') ||
+            perm.notes.includes('storm_of_souls_spirit') ||
+            perm.notes.includes('__not_a_creature') ||
+            perm.notes.includes('__corrupted_shape') ||
+            perm.notes.includes('__whacker_p') ||
+            perm.notes.includes('__granted_subtypes:') ||
+            perm.notes.includes('abilities_removed') ||
+            perm.notes.includes('dress_down') ||
+            perm.notes.includes('elk'))
+      )
+    ) {
+      return true;
+    }
+    // DFC / MDFC active-face inspection: catch back-face */* CDAs, static anthems (Wedding Festivity),
+    // ability removal (Poppet Factory), and Disturb Aura buffs while keeping simple MDFC Lands fast!
+    if (perm.activeFaceIndex !== undefined && perm.card.cardFaces?.[perm.activeFaceIndex]) {
+      const face = perm.card.cardFaces[perm.activeFaceIndex];
+      if (face.power?.includes('*') || face.toughness?.includes('*')) return true;
+      const faceNameLow = face.name.trim().toLowerCase();
+      if (GLOBAL_LAYER_EFFECT_NAMES.has(faceNameLow)) {
+        if (PURE_LAND_SUBTYPE_LAYER_NAMES.has(faceNameLow)) {
+          hasPureLandSubtypeSource = true;
+        } else {
+          return true;
+        }
+      }
+      if (ABILITY_REMOVAL_SOURCE_NAMES.has(faceNameLow)) return true;
+      const faceOracle = face.oracleText ?? '';
+      if (faceOracle.length > 0) {
+        if (LAYER_ORACLE_PATTERN.test(faceOracle)) return true;
+        const foLow = faceOracle.toLowerCase();
+        if (foLow.includes('loses all abilities') || foLow.includes('lose all abilities')) return true;
+        if (
+          /\b(?:(?:other\s+)?creatures?\s+you\s+control|all\s+creatures|creatures?\s+your\s+opponents\s+control)\s+(?:get\s+[+-]\d+\/[+-]\d+|have\s+[^.\n]*(?:indestructible|deathtouch|protection))/i.test(
+            faceOracle
+          )
+        ) {
+          return true;
+        }
+        if (
+          Boolean(perm.attachedTo) &&
+          (/\b(?:enchanted|equipped)\s+creature\s+(?:gets\s+[+-]\d+\/[+-]\d+|has\s+base\s+power|loses\s+all\s+abilities|has\s+[^.\n]*(?:indestructible|deathtouch|protection))/i.test(
+            faceOracle
+          ) ||
+            /switch (?:enchanted|equipped) creature's power and toughness/i.test(faceOracle))
+        ) {
+          return true;
+        }
+      }
+    }
+    const flags = getCardStaticFlags(perm.card);
+    if (flags.isGlobalLayerName && PURE_LAND_SUBTYPE_LAYER_NAMES.has(perm.card.name.trim().toLowerCase())) {
+      hasPureLandSubtypeSource = true;
+      if (flags.hasUnattachedStaticAnthem || flags.hasStarStat) return true;
+      continue;
+    }
+    const hasAttachedAnthem = flags.hasAttachedStaticAnthem && Boolean(perm.attachedTo);
+    const hasSbaAttachedAnthem =
+      hasAttachedAnthem &&
+      flags.staticAnthems.some(
+        (a) =>
+          a.scope === 'equipped_or_enchanted' &&
+          (a.powerMod !== 0 ||
+            a.toughnessMod !== 0 ||
+            Boolean(
+              a.keywords?.some((k) => {
+                const kl = k.toLowerCase();
+                return kl === 'indestructible' || kl === 'deathtouch' || kl.startsWith('protection');
+              })
+            ))
+      );
+    if (hasAttachedAnthem && !hasSbaAttachedAnthem) {
+      hasNonSbaAttachedAnthem = true;
+    }
+    if (
+      flags.isGlobalLayerName ||
+      flags.isAbilityRemovalSource ||
+      flags.hasLayerOraclePattern ||
+      flags.hasUnattachedStaticAnthem ||
+      flags.hasStarStat ||
+      hasSbaAttachedAnthem ||
+      (flags.isAttachmentPtSwitcher && Boolean(perm.attachedTo))
+    ) {
+      return true;
+    }
+  }
+  return (hasPureLandSubtypeSource || hasNonSbaAttachedAnthem) && hasAnyAura;
 }
 
 const ABILITY_REMOVAL_SOURCE_NAMES = new Set([
@@ -999,8 +1184,6 @@ function getBatchAnthemSources(state: GameState, batchKey?: object | null): Card
  * `dynamicStaticPTResolver` / `dynamicStaticKeywordsResolver` never apply buffs from
  * ability-less creatures (like Kaheera or a transformed DFC anthem under Humility) while preserving types/subtypes.
  */
-const filteredStateByLayerMap = new WeakMap<object, { baseCards: GameState['cards']; filtered: GameState }>();
-
 function buildAbilitiesFilteredState(
   state: GameState,
   precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
@@ -1039,9 +1222,6 @@ function buildAbilitiesFilteredState(
     return aux.filteredCards ? { ...state, cards: aux.filteredCards } : state;
   }
   if ((!layerBatchResolver && !layerCharacteristicsResolver) || !boardMayHaveAbilityRemoval(state)) {
-    if (precomputedLayerMap) {
-      filteredStateByLayerMap.set(precomputedLayerMap, { baseCards: state.cards, filtered: state });
-    }
     return state;
   }
   const batchMap =
@@ -1071,11 +1251,7 @@ function buildAbilitiesFilteredState(
       mutated = true;
     }
   }
-  const result = mutated && nextCards ? { ...state, cards: nextCards } : state;
-  if (precomputedLayerMap) {
-    filteredStateByLayerMap.set(precomputedLayerMap, { baseCards: state.cards, filtered: result });
-  }
-  return result;
+  return mutated && nextCards ? { ...state, cards: nextCards } : state;
 }
 
 function formatStaticKeywordName(raw: string): string {
@@ -1788,7 +1964,9 @@ export function createFallbackCardData(entry: DeckCardEntry): CardData {
   };
 }
 
-/** Create a token CardInstance on the battlefield. */
+const tokenCardDataCache = new Map<string, CardData>();
+
+/** Create a token CardInstance on the battlefield (interns immutable token CardData templates for WeakMap cache reuse). */
 export function createTokenCardInstance(params: {
   instanceId: string;
   controllerId: string;
@@ -1804,30 +1982,44 @@ export function createTokenCardInstance(params: {
 }): CardInstance {
   const typeLine = params.typeLine ?? 'Token Creature';
   const isCreatureToken = typeLine.toLowerCase().includes('creature');
-  const card: CardData = {
-    id: `token-${params.instanceId}`,
-    oracleId: `token-${params.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-    name: params.name,
-    manaCost: '',
-    cmc: 0,
-    typeLine,
-    oracleText:
-      params.oracleText !== undefined
-        ? params.oracleText
-        : params.name.toLowerCase() === 'treasure'
-          ? '{T}, Sacrifice this artifact: Add one mana of any color.'
-          : (params.keywords ?? []).join(', '),
-    colors: [...params.colors],
-    colorIdentity: [...params.colors],
-    keywords: [...(params.keywords ?? [])],
-    power: isCreatureToken ? String(params.power) : undefined,
-    toughness: isCreatureToken ? String(params.toughness) : undefined,
-    legalities: { commander: 'legal' },
-    set: 'tok',
-    collectorNumber: '0',
-    layout: 'token',
-    producedMana: params.name.toLowerCase() === 'treasure' ? ['W', 'U', 'B', 'R', 'G'] : undefined,
-  };
+  const kwList = params.keywords ?? [];
+  const isTreasure = params.name.toLowerCase() === 'treasure';
+  const resolvedOracleText =
+    params.oracleText ??
+    (isTreasure
+      ? '{T}, Sacrifice this artifact: Add one mana of any color.'
+      : kwList.join(', '));
+  const cacheKey = `${params.name}|${typeLine}|${isCreatureToken ? `${params.power}/${params.toughness}` : 'nc'}|${params.colors.join(',')}|${kwList.join(',')}|${resolvedOracleText}`;
+  let card = tokenCardDataCache.get(cacheKey);
+  if (!card) {
+    const slug = params.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const frozenColors = Object.freeze([...params.colors]) as ManaColor[];
+    const frozenKeywords = Object.freeze([...kwList]) as string[];
+    const frozenProduced = isTreasure
+      ? (Object.freeze(['W', 'U', 'B', 'R', 'G']) as ManaColor[])
+      : undefined;
+    card = Object.freeze({
+      id: `token-${slug}`,
+      oracleId: `token-${slug}`,
+      name: params.name,
+      manaCost: '',
+      cmc: 0,
+      typeLine,
+      oracleText: resolvedOracleText,
+      colors: frozenColors,
+      colorIdentity: frozenColors,
+      keywords: frozenKeywords,
+      power: isCreatureToken ? String(params.power) : undefined,
+      toughness: isCreatureToken ? String(params.toughness) : undefined,
+      legalities: Object.freeze({ commander: 'legal' }),
+      set: 'tok',
+      collectorNumber: '0',
+      layout: 'token',
+      producedMana: frozenProduced,
+    });
+    if (tokenCardDataCache.size > 4096) tokenCardDataCache.clear();
+    tokenCardDataCache.set(cacheKey, card);
+  }
 
   return {
     instanceId: params.instanceId,
@@ -1847,7 +2039,6 @@ export function createTokenCardInstance(params: {
     isToken: true,
     automationTier: 'compiled',
     grantedKeywords: [],
-    tempGrantedKeywords: [],
     enteredBattlefieldTurn: params.turnNumber,
   };
 }

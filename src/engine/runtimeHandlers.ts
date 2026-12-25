@@ -50,6 +50,7 @@ import {
   recordSpellCopyCreatedThisTurn,
   recordTokensCreatedThisTurn,
   recordTurnLifeChange,
+  removeInternalTag,
   removePermanentFromCombat,
   setInternalTag,
   shufflePlayerLibrary,
@@ -437,11 +438,12 @@ export const IMPLEMENTED_STATIC_ENGINE_IDS: ReadonlySet<string> = new Set<string
 ]);
 
 function nextDetId(state: GameState, prefix: string, salt = 0): string {
+  const bfLen = state.zones.battlefield.length;
   let n = salt;
-  let id = `${prefix}_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${n}`;
+  let id = `${prefix}_${state.actionSequence}_${state.turnNumber}_${bfLen}_${n}`;
   while (state.cards[id]) {
     n += 1;
-    id = `${prefix}_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${n}`;
+    id = `${prefix}_${state.actionSequence}_${state.turnNumber}_${bfLen}_${n}`;
   }
   return id;
 }
@@ -522,17 +524,22 @@ function findTargetPermanent(
   controllerId: string,
   predicate?: (c: CardInstance) => boolean
 ): CardInstance | null {
+  const layerMap = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
   for (const ref of targets) {
     if (ref.type !== 'card') continue;
     const c = state.cards[ref.instanceId];
     if (!c || c.zone !== 'battlefield') continue;
-    if (!canTargetPermanent(state, c.instanceId, controllerId)) continue;
-    if (!predicate || predicate(c)) return c;
+    if (predicate && !predicate(c)) continue;
+    if (!canTargetPermanent(state, c.instanceId, controllerId, layerMap)) continue;
+    return c;
   }
   for (const id of state.zones.battlefield) {
     const c = state.cards[id];
-    if (!c || !canTargetPermanent(state, id, controllerId)) continue;
+    if (!c) continue;
     if (predicate && !predicate(c)) continue;
+    if (!canTargetPermanent(state, id, controllerId, layerMap)) continue;
     return c;
   }
   return null;
@@ -2417,17 +2424,20 @@ export function executeExtendedScriptedHandler(
             const wantOwn = isBen && origC.controllerId !== controllerId;
             const wantOpp = !isBen && origC.controllerId === controllerId;
             if (!wantOwn && !wantOpp) return orig;
+            const copyLayerMap = hasActiveLayerEffects(state)
+              ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+              : null;
             const alt = state.zones.battlefield
               .map((id) => state.cards[id])
               .find((c) => {
                 if (!c || c.instanceId === origC.instanceId || isPhasedOut(c)) return false;
-                if (!canTargetPermanent(state, c.instanceId, controllerId)) return false;
                 if (wantOwn && c.controllerId !== controllerId) return false;
                 if (wantOpp && c.controllerId === controllerId) return false;
                 if (isCreature(origC.card) && !isCreature(c.card)) return false;
                 if (isArtifact(origC.card) && !isCreature(origC.card) && !isArtifact(c.card)) return false;
                 if (isEnchantment(origC.card) && !isCreature(origC.card) && !isEnchantment(c.card)) return false;
                 if (isLand(origC.card) && !isLand(c.card)) return false;
+                if (!canTargetPermanent(state, c.instanceId, controllerId, copyLayerMap)) return false;
                 return true;
               });
             return alt ? { type: 'card', instanceId: alt.instanceId } : orig;
@@ -2531,11 +2541,14 @@ export function executeExtendedScriptedHandler(
         return true;
       };
 
+      const swatLayerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
       const isLegalPermanentCandidate = (cand: CardInstance, origCard: CardInstance): boolean => {
         if (cand.zone !== 'battlefield' || isPhasedOut(cand)) return false;
-        if (!canTargetPermanent(state, cand.instanceId, targetItem!.controllerId)) return false;
         if (reqOppControl && cand.controllerId === targetItem!.controllerId) return false;
         if (reqSelfControl && cand.controllerId !== targetItem!.controllerId) return false;
+        if (!canTargetPermanent(state, cand.instanceId, targetItem!.controllerId, swatLayerMap)) return false;
 
         // Check targetItem's stated permanent type constraints (NEVER fall back to `!isLand && !isLand`!)
         const targetClauseMatch = textLower.match(/\b(?:any\s+target|target\s+([^.,;]+))/);
@@ -3134,6 +3147,72 @@ export function executeExtendedScriptedHandler(
       recordTurnLifeChange(state, controllerId, rep.finalDelta);
       emitLoseLifeIfNegative(cb, state, controllerId, rep.finalDelta, events);
     }
+    return true;
+  }
+
+  if (scriptId === 'charismatic_conqueror_etb') {
+    const tagKey = `etb_enter_${stackItem.id}`;
+    let enteredId: string | null = null;
+    for (const c of Object.values(state.cards)) {
+      const val = getInternalTagValue(c, tagKey);
+      if (val) {
+        enteredId = val;
+        removeInternalTag(c, tagKey);
+        break;
+      }
+    }
+    if (!enteredId) {
+      const cardRef = stackItem.targets.find((t) => t.type === 'card');
+      if (cardRef && cardRef.type === 'card') enteredId = cardRef.instanceId;
+    }
+    const enteredPerm = enteredId ? state.cards[enteredId] : undefined;
+    // CR 608.2d: Opponent may tap the entering permanent ONLY if it is still on the battlefield & untapped.
+    // Tap tokens & summoning-sick non-haste creatures (also breaks Conqueror mirror ping-pong loops cleanly!).
+    if (
+      enteredPerm &&
+      enteredPerm.zone === 'battlefield' &&
+      !isPhasedOut(enteredPerm) &&
+      !enteredPerm.tapped &&
+      enteredPerm.controllerId !== controllerId
+    ) {
+      const enteredLayerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+      const enteredIsCrea = enteredLayerMap?.[enteredPerm.instanceId]
+        ? enteredLayerMap[enteredPerm.instanceId].isCreature
+        : isActiveCreature(enteredPerm, state.turnNumber);
+      const isSummoningSickNoHaste =
+        enteredIsCrea &&
+        enteredPerm.summoningSick &&
+        !hasKeyword(getEffectiveKeywords(state, enteredPerm.instanceId, enteredLayerMap), 'haste');
+      if (isSummoningSickNoHaste || enteredPerm.isToken) {
+        enteredPerm.tapped = true;
+        const oppPlayer = state.players.find((p) => p.id === enteredPerm.controllerId);
+        const msg = `${oppPlayer?.name ?? enteredPerm.controllerId} taps ${enteredPerm.card.name} for Charismatic Conqueror.`;
+        events.push(msg);
+        appendLog(state, 'ability', msg, {
+          actorPlayerId: enteredPerm.controllerId,
+          cardName: stackItem.cardName,
+          instanceId: enteredPerm.instanceId,
+        });
+        return true;
+      }
+    }
+    spawnTokens(
+      state,
+      controllerId,
+      {
+        count: 1,
+        name: 'Vampire',
+        power: 1,
+        toughness: 1,
+        colors: ['W'],
+        typeLine: 'Token Creature — Vampire',
+        keywords: ['Lifelink'],
+      },
+      events,
+      cb
+    );
     return true;
   }
 

@@ -16,6 +16,7 @@ import { compileCard } from '../compiler';
 import { executeDynamicScriptedHandler, IMPLEMENTED_V4_STATIC_ABILITIES } from '../dynamicRuntime';
 import { drawCardsForPlayer, fireTriggers, resolveTopOfStack } from '../effects';
 import { getManaSourceInfo } from '../mana';
+import { goadCreature } from '../mechanics';
 import {
   applyAction,
   computeEffectiveSpellCost,
@@ -1667,7 +1668,7 @@ describe('Wave 2B Round 2 Adversarial Audit Fixes (Items 1–14)', () => {
         "Vigilance\nWhenever an artifact or creature an opponent controls enters untapped, they may tap that permanent. If they don't, you create a 1/1 white Vampire creature token with lifelink.",
     });
 
-    // 2a. Mirror match (BOTH p1 & p2 control Conqueror) terminates in 1 iteration with ZERO loop!
+    // 2a. Mirror match (BOTH p1 & p2 control Conqueror): p2 keeps Sol Ring untapped -> p1 creates 1 Vampire -> p2's Conqueror triggers -> p1 taps Vampire token -> ZERO ping-pong loop!
     const sMirror = makeWave2bGame(2);
     placeCard(sMirror, 'p1', CONQ, 'battlefield');
     placeCard(sMirror, 'p2', CONQ, 'battlefield');
@@ -1676,7 +1677,11 @@ describe('Wave 2B Round 2 Adversarial Audit Fixes (Items 1–14)', () => {
     const iters = drainStack(sMirror, 20);
     expect(iters).toBeLessThanOrEqual(2);
     expect(sMirror.stack).toHaveLength(0);
-    expect(sMirror.cards[oppRock].tapped).toBe(true);
+    const mirrorVamps = sMirror.zones.battlefield
+      .map((id) => sMirror.cards[id])
+      .filter((c) => c.isToken && c.card.name === 'Vampire');
+    expect(mirrorVamps).toHaveLength(1);
+    expect(mirrorVamps[0].tapped).toBe(true);
 
     // 2b. Summoning-sick creature entering for opponent -> opponent taps it (no free Vampire)
     const sSick = makeWave2bGame(2);
@@ -2456,5 +2461,256 @@ describe('Wave 2B Round 2 Adversarial Audit Fixes (Items 1–14)', () => {
     drainStack(sChain);
     expect(sChain.players[1].life).toBe(39);
     expect(sChain.cards[oppPw].counters['loyalty']).toBe(2);
+  });
+});
+
+// ============================================================================
+// ROUND 3 ADVERSARIAL AUDIT FIXES (5 BLOCKING + 3 POLISH)
+// ============================================================================
+
+describe('Wave 2B Round 3 Adversarial Audit Fixes (Goad Deadlock, Silent Arbiter Cap, Double Reduction, LTB Tag Cleanup, Waterbender CAST_SPELL X=0, Conditional Enters Counters, Face-Down Colors)', () => {
+  it('Round 3 Item 1: Goaded Juggernaut vs Ghostly Prison never deadlocks (human + all 3 AI bot tiers) and Silent Arbiter maximizes must-attack requirements', () => {
+    const JUGGERNAUT = makeCard({
+      name: 'Juggernaut',
+      typeLine: 'Artifact Creature — Juggernaut',
+      power: '5',
+      toughness: '3',
+      oracleText: "This creature attacks each combat if able.\nThis creature can't be blocked by Walls.",
+    });
+    const GHOSTLY_PRISON = makeCard({
+      name: 'Ghostly Prison',
+      typeLine: 'Enchantment',
+      oracleText: "Creatures can't attack you unless their controller pays {2} for each creature they control that's attacking you.",
+    });
+
+    // 1a. 3-player pod: p1 (0 mana) has Juggernaut goaded by p2 (tax-free), while p3 has Ghostly Prison -> ZERO deadlock!
+    let sGoad = makeWave2bGame(3);
+    sGoad.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    const jugId = placeCard(sGoad, 'p1', JUGGERNAUT, 'battlefield');
+    placeCard(sGoad, 'p3', GHOSTLY_PRISON, 'battlefield');
+    goadCreature(sGoad, jugId, 'p2');
+    sGoad = advanceToStep(sGoad, 'declare_attackers');
+    expect(getMustAttackEachCombatIds(sGoad, 'p1')).toHaveLength(0);
+    expect(applyAction(sGoad, { type: 'DECLARE_ATTACKERS', playerId: 'p1', attackers: [] }).ok).toBe(true);
+    expect(applyAction(sGoad, { type: 'PASS_PRIORITY', playerId: 'p1' }).ok).toBe(true);
+
+    // All 3 AI bot difficulties resolve cleanly with zero deadlock!
+    for (const diff of ['casual', 'standard', 'competitive'] as const) {
+      let sBot = makeWave2bGame(3);
+      sBot.players[0].isBot = true;
+      sBot.players[0].botDifficulty = diff;
+      sBot.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+      const bJug = placeCard(sBot, 'p1', JUGGERNAUT, 'battlefield');
+      placeCard(sBot, 'p3', GHOSTLY_PRISON, 'battlefield');
+      goadCreature(sBot, bJug, 'p2');
+      sBot = advanceToStep(sBot, 'declare_attackers');
+      const act = computeBotAction(sBot, 'p1');
+      expect(act).not.toBeNull();
+      expect(applyAction(sBot, act!).ok, `Bot (${diff}) must not deadlock on goaded Juggernaut + Ghostly Prison`).toBe(true);
+    }
+
+    // 1b. CR 508.1d Silent Arbiter (globalMax = 1) + Juggernaut + vanilla Bear:
+    // Declaring ONLY Bear is REJECTED; declaring Juggernaut is ACCEPTED; bots commit Juggernaut!
+    let sArb = makeWave2bGame(2);
+    const arbJug = placeCard(sArb, 'p1', JUGGERNAUT, 'battlefield');
+    const arbBear = placeCard(sArb, 'p1', makeCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    placeCard(sArb, 'p2', makeCard({
+      name: 'Silent Arbiter',
+      typeLine: 'Artifact Creature — Construct',
+      power: '1',
+      toughness: '5',
+      oracleText: 'No more than one creature can attack each combat.\nNo more than one creature can block each combat.',
+    }), 'battlefield');
+    sArb = advanceToStep(sArb, 'declare_attackers');
+    const onlyBear = applyAction(sArb, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: arbBear, defendingPlayerId: 'p2' }],
+    });
+    expect(onlyBear.ok).toBe(false);
+    expect(onlyBear.error).toContain('must attack');
+    const onlyJug = applyAction(sArb, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: arbJug, defendingPlayerId: 'p2' }],
+    });
+    expect(onlyJug.ok).toBe(true);
+
+    for (const diff of ['casual', 'standard', 'competitive'] as const) {
+      let sBotArb = makeWave2bGame(2);
+      sBotArb.players[0].isBot = true;
+      sBotArb.players[0].botDifficulty = diff;
+      const bJug = placeCard(sBotArb, 'p1', JUGGERNAUT, 'battlefield');
+      placeCard(sBotArb, 'p1', makeCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+      placeCard(sBotArb, 'p2', makeCard({
+        name: 'Silent Arbiter',
+        typeLine: 'Artifact Creature — Construct',
+        power: '1',
+        toughness: '5',
+        oracleText: 'No more than one creature can attack each combat.\nNo more than one creature can block each combat.',
+      }), 'battlefield');
+      sBotArb = advanceToStep(sBotArb, 'declare_attackers');
+      const act = computeBotAction(sBotArb, 'p1');
+      expect(act).not.toBeNull();
+      const res = applyAction(sBotArb, act!);
+      expect(res.ok, `Bot (${diff}) under Silent Arbiter must pick Juggernaut`).toBe(true);
+      expect(res.state.combat.attackers.map((a) => a.attackerId)).toEqual([bJug]);
+    }
+  });
+
+  it('Round 3 Item 2: Hagra Mauling, Ancient Stone Idol, and Cyan, Vengeful Samurai apply single-counted cost reductions (no double-reduction)', () => {
+    const state = makeWave2bGame(2);
+    const hagra = placeCard(state, 'p1', makeCard({
+      name: 'Hagra Mauling // Hagra Broodpit',
+      manaCost: '{2}{B}{B}',
+      cmc: 4,
+      typeLine: 'Instant // Land',
+      colors: ['B'],
+      oracleText: 'This spell costs {1} less to cast if an opponent controls no basic lands.\nDestroy target creature.',
+    }), 'hand');
+    // Opponent has 0 basic lands -> generic {2} reduced ONCE to {1} (NEVER 0!)
+    expect(computeEffectiveSpellCost(state, state.players[0], state.cards[hagra]).cost.generic).toBe(1);
+
+    const idol = placeCard(state, 'p1', makeCard({
+      name: 'Ancient Stone Idol',
+      manaCost: '{10}',
+      cmc: 10,
+      typeLine: 'Artifact Creature — Golem',
+      power: '12',
+      toughness: '12',
+      oracleText: 'Flash\nThis spell costs {1} less to cast for each attacking creature.\nTrample',
+    }), 'hand');
+    const a1 = placeCard(state, 'p1', makeCard({ name: 'Atk 1', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    const a2 = placeCard(state, 'p1', makeCard({ name: 'Atk 2', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    state.combat.active = true;
+    state.combat.attackers = [
+      { attackerId: a1, defendingPlayerId: 'p2', blocked: false, blockerIds: [] },
+      { attackerId: a2, defendingPlayerId: 'p2', blocked: false, blockerIds: [] },
+    ];
+    // 2 attackers -> {10} reduced ONCE by 2 to {8} (NEVER 6!)
+    expect(computeEffectiveSpellCost(state, state.players[0], state.cards[idol]).cost.generic).toBe(8);
+
+    const cyan = placeCard(state, 'p1', makeCard({
+      name: 'Cyan, Vengeful Samurai',
+      manaCost: '{6}{W}',
+      cmc: 7,
+      typeLine: 'Legendary Creature — Human Samurai',
+      colors: ['W'],
+      power: '4',
+      toughness: '4',
+      oracleText: 'This spell costs {1} less to cast for each creature card in your graveyard.',
+    }), 'hand');
+    placeCard(state, 'p1', makeCard({ name: 'GY Bear 1', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'graveyard');
+    placeCard(state, 'p1', makeCard({ name: 'GY Bear 2', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'graveyard');
+    // 2 GY creatures -> {6} reduced ONCE by 2 to {4} (NEVER 2!)
+    expect(computeEffectiveSpellCost(state, state.players[0], state.cards[cyan]).cost.generic).toBe(4);
+  });
+
+  it('Round 3 Item 3: CR 400.7 LTB strips sac_at_end_step / exile_at_end_step / exile_at_end_of_combat so reanimated permanents survive later end steps', () => {
+    let state = makeWave2bGame(2);
+    const reanimId = placeCard(state, 'p1', makeCard({ name: 'Phoenix Bear', typeLine: 'Creature — Bear', power: '3', toughness: '3' }), 'battlefield');
+    const eocId = placeCard(state, 'p1', makeCard({ name: 'Combat Ghost', typeLine: 'Creature — Spirit', power: '2', toughness: '2' }), 'battlefield');
+    setInternalTag(state.cards[reanimId], 'sac_at_end_step', String(state.turnNumber));
+    setInternalTag(state.cards[eocId], 'exile_at_end_of_combat', String(state.turnNumber));
+
+    // Turn 4 end_of_combat exiles Combat Ghost (stripping its tag); end_step sacrifices Phoenix Bear (stripping its tag)
+    state = advanceToStep(state, 'end_step');
+    expect(state.cards[eocId].zone).toBe('exile');
+    expect(getInternalTagValue(state.cards[eocId], 'exile_at_end_of_combat')).toBeNull();
+    expect(state.cards[reanimId].zone).toBe('graveyard');
+    expect(getInternalTagValue(state.cards[reanimId], 'sac_at_end_step')).toBeNull();
+
+    // Advance to Turn 5, reanimate both normally, and reach Turn 5 end_step -> BOTH MUST survive on battlefield!
+    state = advanceToStep(state, 'precombat_main');
+    moveCardToZone(state, reanimId, 'battlefield', { toOwnerId: 'p1' });
+    moveCardToZone(state, eocId, 'battlefield', { toOwnerId: 'p1' });
+    state = advanceToStep(state, 'end_step');
+    expect(state.cards[reanimId].zone).toBe('battlefield');
+    expect(state.cards[eocId].zone).toBe('battlefield');
+  });
+
+  it("Round 3 Item 4: Real CAST_SPELL of Waterbender's Restoration ({U}{U}) with xValue: 0 AND omitted xValue exiles 0 creatures", () => {
+    const WATERBENDER = makeCard({
+      name: "Waterbender's Restoration",
+      manaCost: '{U}{U}',
+      cmc: 2,
+      typeLine: 'Instant',
+      colors: ['U'],
+      oracleText: "As an additional cost to cast this spell, waterbend {X}.\nExile X target creatures you control. Return those cards to the battlefield tapped under their owners' control at the beginning of the next end step.",
+    });
+
+    // 4a. Explicit xValue: 0
+    let s0 = makeWave2bGame(2);
+    const bear0 = placeCard(s0, 'p1', makeCard({ name: 'Safe Bear 0', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    const wb0 = placeCard(s0, 'p1', WATERBENDER, 'hand');
+    const res0 = applyAction(s0, { type: 'CAST_SPELL', playerId: 'p1', instanceId: wb0, xValue: 0 });
+    expect(res0.ok).toBe(true);
+    s0 = res0.state;
+    drainStack(s0);
+    expect(s0.cards[bear0].zone).toBe('battlefield');
+
+    // 4b. Omitted xValue (CR 107.3b/f: defaults to 0, never 1!)
+    let sOmit = makeWave2bGame(2);
+    const bearOmit = placeCard(sOmit, 'p1', makeCard({ name: 'Safe Bear Omit', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    const wbOmit = placeCard(sOmit, 'p1', WATERBENDER, 'hand');
+    const resOmit = applyAction(sOmit, { type: 'CAST_SPELL', playerId: 'p1', instanceId: wbOmit });
+    expect(resOmit.ok).toBe(true);
+    sOmit = resOmit.state;
+    drainStack(sOmit);
+    expect(sOmit.cards[bearOmit].zone).toBe('battlefield');
+  });
+
+  it('Round 3 Item 5 & Item 6: Conditional enters_counters ("another" + CR 614.12 non-self-count) and Conqueror\'s Flail CR 708.2a faceDown exclusion', () => {
+    // 5a. "if you control an Elf" on an Elf entering an EMPTY board -> 0 counters (CR 614.12 — NEVER self-counts!)
+    const sCnt = makeWave2bGame(2);
+    const selfElf = placeCard(sCnt, 'p1', makeCard({
+      name: 'Self-Check Elf',
+      typeLine: 'Creature — Elf',
+      power: '1',
+      toughness: '1',
+      oracleText: 'This creature enters with two +1/+1 counters on it if you control an Elf.',
+    }), 'hand');
+    moveCardToZone(sCnt, selfElf, 'battlefield', { toOwnerId: 'p1' });
+    expect(sCnt.cards[selfElf].counters['+1/+1'] ?? 0).toBe(0);
+
+    // 5b. "if you control another Elf" compiles cleanly AND enters with 2 counters when another Elf is on board!
+    const anotherElfCard = makeCard({
+      name: 'Packmate Elf',
+      typeLine: 'Creature — Elf Warrior',
+      power: '2',
+      toughness: '2',
+      oracleText: 'This creature enters with two +1/+1 counters on it if you control another Elf.',
+    });
+    expect(
+      compileCard(anotherElfCard).effects.some((e) =>
+        e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId.startsWith('v4:static:ability:enters_counters:'))
+      )
+    ).toBe(true);
+    const anotherElfId = placeCard(sCnt, 'p1', anotherElfCard, 'hand');
+    moveCardToZone(sCnt, anotherElfId, 'battlefield', { toOwnerId: 'p1' });
+    expect(sCnt.cards[anotherElfId].counters['+1/+1']).toBe(2);
+
+    // 6. CR 708.2a: Face-down WUBRG Morph contributes 0 colors to Conqueror's Flail!
+    const sFlail = makeWave2bGame(2);
+    const colorlessGolem = placeCard(sFlail, 'p1', makeCard({
+      name: 'Colorless Golem',
+      typeLine: 'Artifact Creature — Golem',
+      colors: [],
+      power: '2',
+      toughness: '2',
+    }), 'battlefield');
+    placeCard(sFlail, 'p1', makeCard({
+      name: 'WUBRG Morph',
+      typeLine: 'Creature — Avatar',
+      colors: ['W', 'U', 'B', 'R', 'G'],
+      power: '5',
+      toughness: '5',
+    }), 'battlefield', { faceDown: true });
+    placeCard(sFlail, 'p1', makeCard({
+      name: "Conqueror's Flail",
+      typeLine: 'Artifact — Equipment',
+      oracleText: "Equipped creature gets +1/+1 for each color among permanents you control.\nEquip {2}",
+    }), 'battlefield', { attachedTo: colorlessGolem });
+    expect(getEffectivePowerToughness(sFlail, colorlessGolem)).toMatchObject({ power: 2, toughness: 2 });
   });
 });

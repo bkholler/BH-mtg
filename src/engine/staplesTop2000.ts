@@ -3685,7 +3685,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Charismatic Conqueror',
-    () => [trigEff('t2k_charismatic_conqueror_etb', 'etb', [sh('v4:charismatic_conqueror')], "Vigilance. Whenever an artifact or creature an opponent controls enters untapped, they may tap that permanent. If they don't, you create a 1/1 white Vampire creature token with lifelink.")],
+    () => [trigEff('t2k_charismatic_conqueror_etb', 'etb', [sh('charismatic_conqueror_etb')], "Vigilance. Whenever an artifact or creature an opponent controls enters untapped, they may tap that permanent. If they don't, you create a 1/1 white Vampire creature token with lifelink.")],
   ],
   [
     'Ocelot Pride',

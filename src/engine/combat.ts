@@ -31,6 +31,7 @@ import {
   payManaCost,
 } from './mana';
 import {
+  getGoadConstraints,
   handleMonarchCombatTransfer,
   validateGoadAttackDeclarations,
 } from './mechanics';
@@ -276,11 +277,17 @@ export function getMustAttackEachCombatIds(
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
 
-  // CR 508.1d: A player is never required to pay a cost (Propaganda/Ghostly Prison/etc.) to satisfy a must-attack requirement!
-  const hasTaxFreeOpponent = livingOpponents.some(
-    (opp) => !hasAttackTaxAgainstPlayer(state, opp.id, layerMap)
+  // CR 508.1d: A player is never required to pay a cost (Propaganda/Ghostly Prison/etc.) to satisfy a must-attack requirement,
+  // nor violate Silent Arbiter/Crawlspace/Mirri caps or CR 701.38 Goad restrictions!
+  const globalLim = getCombatAttackerLimits(state, undefined, layerMap);
+  if (globalLim.globalMax === 0) return [];
+
+  const taxFreeOpenOpponents = livingOpponents.filter(
+    (opp) =>
+      !hasAttackTaxAgainstPlayer(state, opp.id, layerMap) &&
+      getCombatAttackerLimits(state, opp.id, layerMap).perDefenderMax !== 0
   );
-  if (!hasTaxFreeOpponent) return [];
+  if (taxFreeOpenOpponents.length === 0) return [];
 
   const eligible = getEligibleAttackers(state, playerId, layerMap);
   if (eligible.length === 0) return [];
@@ -317,7 +324,15 @@ export function getMustAttackEachCombatIds(
       }
     }
     if (mustAttack) {
-      mustIds.push(eligId);
+      // Intersect per-creature CR 701.38 Goad allowed opponents with tax-free open opponents so Goad + Ghostly Prison never deadlocks!
+      const goad = getGoadConstraints(state, eligId, layerMap);
+      const hasLegalFreeTarget =
+        goad.isGoaded && goad.requiredDefendingPlayerIds.length > 0
+          ? taxFreeOpenOpponents.some((opp) => goad.requiredDefendingPlayerIds.includes(opp.id))
+          : true;
+      if (hasLegalFreeTarget) {
+        mustIds.push(eligId);
+      }
     }
   }
   return mustIds;
@@ -1111,26 +1126,59 @@ export function executeDeclareAttackers(
     return { ok: false, error: goadCheck.error ?? 'Goaded creature must attack a legal opponent.' };
   }
 
-  // Enforce CR 508.1d "attacks each combat if able" static requirement (respecting taxes, Silent Arbiter/Crawlspace caps, Pacifism, summoning sickness, defender, tapped, faceDown, abilitiesRemoved!)
-  const globalCapReached = limits.globalMax !== null && combatAttackers.length >= limits.globalMax;
-  if (!globalCapReached) {
-    const hasOpenTaxFreeOpponent = state.players.some((opp) => {
-      if (opp.id === playerId || opp.eliminated) return false;
-      if (hasAttackTaxAgainstPlayer(state, opp.id, atkLayerMap)) return false;
-      const defLim = getCombatAttackerLimits(state, opp.id, atkLayerMap);
-      const curCnt = perDefenderAttackCounts.get(opp.id) ?? 0;
-      return defLim.perDefenderMax === null || curCnt < defLim.perDefenderMax;
-    });
-    if (hasOpenTaxFreeOpponent) {
-      const mustAttackIds = getMustAttackEachCombatIds(state, playerId, atkLayerMap);
-      for (const mustId of mustAttackIds) {
-        if (!seenAttackers.has(mustId)) {
-          const mustInst = state.cards[mustId];
-          return {
-            ok: false,
-            error: `${mustInst?.card.name ?? mustId} must attack each combat if able.`,
-          };
+  // Enforce CR 508.1d "attacks each combat if able" requirement maximization (respecting taxes, Goad restrictions,
+  // Silent Arbiter/Crawlspace/Mirri caps, Pacifism, summoning sickness, defender, tapped, faceDown, abilitiesRemoved!)
+  const mustAttackIds = getMustAttackEachCombatIds(state, playerId, atkLayerMap);
+  if (mustAttackIds.length > 0) {
+    const mustAttackSet = new Set(mustAttackIds);
+    const livingOpps = state.players.filter((p) => p.id !== playerId && !p.eliminated);
+    const isMandatoryDeclared = (attackerId: string): boolean =>
+      mustAttackSet.has(attackerId) || getGoadConstraints(state, attackerId, atkLayerMap).mustAttack;
+    const voluntaryDeclared = combatAttackers.filter((ca) => !isMandatoryDeclared(ca.attackerId));
+    const globalCapReached = limits.globalMax !== null && combatAttackers.length >= limits.globalMax;
+
+    for (const mustId of mustAttackIds) {
+      if (seenAttackers.has(mustId)) continue;
+      const goad = getGoadConstraints(state, mustId, atkLayerMap);
+      const validTaxFreeOpps = livingOpps.filter((opp) => {
+        if (hasAttackTaxAgainstPlayer(state, opp.id, atkLayerMap)) return false;
+        if (getCombatAttackerLimits(state, opp.id, atkLayerMap).perDefenderMax === 0) return false;
+        if (goad.isGoaded && goad.requiredDefendingPlayerIds.length > 0) {
+          return goad.requiredDefendingPlayerIds.includes(opp.id);
         }
+        return true;
+      });
+      if (validTaxFreeOpps.length === 0) continue;
+
+      let canSatisfyMoreRequirements = false;
+      if (globalCapReached) {
+        // Under Silent Arbiter (globalMax = 1), declaring a voluntary Bear instead of Juggernaut violates CR 508.1d!
+        canSatisfyMoreRequirements = voluntaryDeclared.some((vol) =>
+          validTaxFreeOpps.some((opp) => {
+            const defMax = getCombatAttackerLimits(state, opp.id, atkLayerMap).perDefenderMax;
+            if (defMax === null) return true;
+            const curCnt = perDefenderAttackCounts.get(opp.id) ?? 0;
+            const freed = !vol.defendingPlaneswalkerId && vol.defendingPlayerId === opp.id ? 1 : 0;
+            return curCnt - freed < defMax;
+          })
+        );
+      } else {
+        canSatisfyMoreRequirements = validTaxFreeOpps.some((opp) => {
+          const defMax = getCombatAttackerLimits(state, opp.id, atkLayerMap).perDefenderMax;
+          if (defMax === null) return true;
+          const curCnt = perDefenderAttackCounts.get(opp.id) ?? 0;
+          if (curCnt < defMax) return true;
+          // At Crawlspace/Mirri cap on `opp`: still illegal if a voluntary attacker took `opp`'s slot over `mustId`!
+          return voluntaryDeclared.some((vol) => !vol.defendingPlaneswalkerId && vol.defendingPlayerId === opp.id);
+        });
+      }
+
+      if (canSatisfyMoreRequirements) {
+        const mustInst = state.cards[mustId];
+        return {
+          ok: false,
+          error: `${mustInst?.card.name ?? mustId} must attack each combat if able.`,
+        };
       }
     }
   }

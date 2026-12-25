@@ -38,6 +38,7 @@ import {
   parseStatNumber,
   registerDynamicStaticResolvers,
   registerLayerBatchResolver,
+  stripTransformDestinationNames,
 } from './cardUtils';
 import { compileCard } from './compiler';
 import { parseTriggerHeader } from './compilerPatterns';
@@ -2171,18 +2172,6 @@ export function matchesScriptedTrigger(
       if (isSelf || !isCreature(entered.card) || entered.controllerId !== perm.controllerId) return false;
       return (getEffectivePowerToughness(state, entered.instanceId, getLayerMap ? getLayerMap() : undefined)?.power ?? 99) <= 2;
     }
-    if (nameLower === 'charismatic conqueror') {
-      // CR: Triggers ONLY when an OPPONENT's artifact or creature enters UNTAPPED — NEVER on controller's own Vampire tokens!
-      const enteredIsArt = enteredLm?.[entered.instanceId]
-        ? enteredLm[entered.instanceId].isArtifact
-        : isArtifact(entered.card);
-      return (
-        !isSelf &&
-        entered.controllerId !== perm.controllerId &&
-        !entered.tapped &&
-        (enteredIsArt || enteredIsCrea)
-      );
-    }
     if (/^evolve\b/.test(desc.trim()) || /\bevolve\s*[—.]/.test(desc)) {
       // CR 702.100a: Whenever another creature enters under your control, if it has greater power or toughness than this creature
       if (isSelf || !enteredIsCrea || entered.controllerId !== perm.controllerId) return false;
@@ -2201,6 +2190,17 @@ export function matchesScriptedTrigger(
     }
     if (nameLower === 'authority of the consuls') {
       return !isSelf && isCreature(entered.card) && entered.controllerId !== perm.controllerId;
+    }
+    if (nameLower === 'charismatic conqueror') {
+      const enteredIsArt = enteredLm?.[entered.instanceId]
+        ? enteredLm[entered.instanceId].isArtifact
+        : !entered.faceDown && getActiveFaceTypeLine(entered).toLowerCase().includes('artifact');
+      return (
+        !isSelf &&
+        entered.controllerId !== perm.controllerId &&
+        !entered.tapped &&
+        (enteredIsArt || enteredIsCrea)
+      );
     }
     if (nameLower === 'terror of the peaks') {
       return !isSelf && isCreature(entered.card) && entered.controllerId === perm.controllerId;
@@ -2317,9 +2317,6 @@ export function matchesScriptedTrigger(
         cardHasSubtypeOrChangeling(state, entered, 'squirrel') ||
         entered.card.typeLine.toLowerCase().includes('food')
       );
-    }
-    if (nameLower === 'scurry oak' && eff.id.includes('_evolve')) {
-      return !isSelf && isCreature(entered.card) && entered.controllerId === perm.controllerId;
     }
     if (nameLower === 'soul of the harvest') {
       return !isSelf && !entered.isToken && isCreature(entered.card) && entered.controllerId === perm.controllerId;
@@ -3107,7 +3104,7 @@ export function matchesScriptedTrigger(
         /\bwhenever\s+(?:a|an|another)\s+[^.,;]*\benters(?:\s+the\s+battlefield)?\s+tapped\b/.test(desc)
       ) {
         if (/\bwhenever\s+another\b/.test(desc) && isSelf) return false;
-        if (/\bopponent\b/.test(desc)) {
+        if (/\b(?:opponents?|opposing)\b/.test(desc)) {
           if (entered.controllerId === perm.controllerId) return false;
         } else if (entered.controllerId !== perm.controllerId) {
           return false;
@@ -3125,7 +3122,7 @@ export function matchesScriptedTrigger(
         .toLowerCase()
         .replace(/^[a-z0-9'\s!-]{2,32}\s+—\s+/i, '');
       const verbClauseMatch = cleanDesc.match(
-        /^([^.\n]+?\benters?(?:\s+the\s+battlefield)?(?:\s+or\s+attacks)?(?:\s+(?:under|from)\s+[^,.\n]+)?(?:\s+with\s+[^,.\n]+)?)(?:,|$)/
+        /^([^.\n]+?\benters?(?:\s+the\s+battlefield)?(?:\s+(?:un)?tapped)?(?:\s+or\s+attacks)?(?:\s+(?:under|from)\s+[^,.\n]+)?(?:\s+with\s+[^,.\n]+)?(?:\s+(?:un)?tapped)?)(?:,|$)/
       );
       const commaIdx = cleanDesc.indexOf(',');
       const headerDesc = verbClauseMatch
@@ -3209,27 +3206,30 @@ export function matchesScriptedTrigger(
         if (/\byou\s+control\b|\bunder\s+your\s+control\b/.test(headerDesc) && entered.controllerId !== perm.controllerId) {
           return false;
         }
-        if (/\b(?:opponent|opposing)\b/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
+        if (/\b(?:opponents?|opposing)\b/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
+        if (/\benters(?:\s+the\s+battlefield)?\s+untapped\b/.test(headerDesc) && entered.tapped) return false;
         return checkHeaderTypeAndStats();
       }
       if (/\bwhenever\s+another\b/.test(headerDesc)) {
         if (isSelf) return false;
-        if (/\b(?:opponent|opposing)\b/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
+        if (/\b(?:opponents?|opposing)\b/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
         if (/\byou\s+control\b|\bunder\s+your\s+control\b/.test(headerDesc) && entered.controllerId !== perm.controllerId) {
           return false;
         }
+        if (/\benters(?:\s+the\s+battlefield)?\s+untapped\b/.test(headerDesc) && entered.tapped) return false;
         return checkHeaderTypeAndStats();
       }
       if (/\bwhenever\s+(?:a|an|one\s+or\s+more)\s+/.test(headerDesc)) {
-        if (/\b(?:opponent|opposing)\b/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
+        if (/\b(?:opponents?|opposing)\b/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
         if (/\byou\s+control\b|\bunder\s+your\s+control\b/.test(headerDesc) && entered.controllerId !== perm.controllerId) {
           return false;
         }
+        if (/\benters(?:\s+the\s+battlefield)?\s+untapped\b/.test(headerDesc) && entered.tapped) return false;
         return checkHeaderTypeAndStats();
       }
       if (/\bentering\b/.test(headerDesc) && !isSelf) {
-        if (/\bopponent/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
-        if (!/\bopponent/.test(headerDesc) && entered.controllerId !== perm.controllerId) return false;
+        if (/\b(?:opponents?|opposing)\b/.test(headerDesc) && entered.controllerId === perm.controllerId) return false;
+        if (!/\b(?:opponents?|opposing)\b/.test(headerDesc) && entered.controllerId !== perm.controllerId) return false;
         if (/\bdragons?\b/.test(headerDesc) && cardHasSubtypeOrChangeling(state, entered, 'dragon', getLayerMap)) {
           return true;
         }
@@ -4196,8 +4196,9 @@ function isEffectOnActiveFace(
     if (inActive && !inInactive) return true;
   }
 
-  // 3. Fallback: non-prefix face name mention check (avoid false rejection on "transform into <BackFaceName>"!)
-  const withoutTransformInto = descNorm.replace(/\b(?:transform|convert)(?:s|ed|ing)?\s+(?:it\s+|this\s+\w+\s+)?into\s+[^.,;]+/g, '');
+  // 3. Fallback: non-prefix face name mention check (strip ONLY destination face names in imperative/past-participle
+  // transform clauses while preserving owning subjects and `"when(ever)/as ... transforms into <BackFace>"` headers!)
+  const withoutTransformInto = stripTransformDestinationNames(descNorm, faceNames);
   const mentionsInactiveClean = inactiveKeys.some((k) => {
     const esc = k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return new RegExp(`\\b${esc}\\b`, 'i').test(withoutTransformInto);
@@ -4752,7 +4753,7 @@ export function fireTriggers(
                   eff.actions.some(
                     (a) =>
                       a.type === 'scripted_handler' &&
-                      (a.scriptId.startsWith('v4:evolve_resolve') || a.scriptId === 'v4:charismatic_conqueror')
+                      (a.scriptId.startsWith('v4:evolve_resolve') || a.scriptId === 'charismatic_conqueror_etb')
                   );
                 if (isEvolveOrConq) {
                   trackEnteringCreatureId = entInst.instanceId;
@@ -4981,14 +4982,13 @@ export function fireTriggers(
               const isNonland = eff.actions.some(
                 (a) => a.type === 'scripted_handler' && a.scriptId === 'gain_control_nonland_permanent'
               );
+              const stealLayerMap = getTriggerLayerMap();
               const legalIds = state.zones.battlefield.filter((id) => {
                 const c = state.cards[id];
-                if (!c || id === perm.instanceId || !canTargetPermanent(state, id, perm.controllerId)) {
-                  return false;
-                }
+                if (!c || id === perm.instanceId) return false;
                 if (isCreatureOnly && !isCreature(c.card)) return false;
                 if (isNonland && isLand(c.card)) return false;
-                return true;
+                return canTargetPermanent(state, id, perm.controllerId, stealLayerMap);
               });
               if (legalIds.length > 0) {
                 state.pendingChoice = {
@@ -6093,6 +6093,10 @@ function executeScriptedHandler(
           );
           const fallbackHost =
             !explicit && src?.attachedTo ? state.cards[src.attachedTo] : undefined;
+          const dblLayerMap =
+            !explicit && !fallbackHost && hasActiveLayerEffects(state)
+              ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+              : null;
           const fallbackOwn =
             !explicit && !fallbackHost
               ? state.zones.battlefield
@@ -6104,7 +6108,7 @@ function executeScriptedHandler(
                       c.controllerId === controllerId &&
                       isCreature(c.card) &&
                       (c.counters[counterType] ?? 0) > 0 &&
-                      canTargetPermanent(state, c.instanceId, controllerId)
+                      canTargetPermanent(state, c.instanceId, controllerId, dblLayerMap)
                   )
               : undefined;
           const chosen = explicit ?? fallbackHost ?? fallbackOwn;
@@ -6671,6 +6675,9 @@ function executeAction(
         ) {
           // Fallback for untargeted triggers (Underworld Dreams, Fate Unraveler, Razorkin Needlehead, Terror of the Peaks, Mayhem Devil)
           if (act.target === 'creature') {
+            const dmgLayerMap = hasActiveLayerEffects(state)
+              ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+              : null;
             const oppCreature = state.zones.battlefield
               .map((id) => state.cards[id])
               .find(
@@ -6679,7 +6686,7 @@ function executeAction(
                   !isPhasedOut(c) &&
                   c.controllerId !== controllerId &&
                   isDmgCreature(c) &&
-                  canTargetPermanent(state, c.instanceId, controllerId)
+                  canTargetPermanent(state, c.instanceId, controllerId, dmgLayerMap)
               );
             if (oppCreature) {
               applyNonCombatCreatureDmg(oppCreature);
@@ -7151,6 +7158,9 @@ function executeAction(
           isCreature(c.card)
         );
         if (!target && !stackItem.targets.some((t) => t.type === 'card') && stackItem.kind === 'triggered_ability') {
+          const ctrLayerMap = hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
           const isNegativeCounter = act.counterType.startsWith('-');
           const self = state.cards[stackItem.sourceInstanceId];
           if (isNegativeCounter) {
@@ -7163,7 +7173,7 @@ function executeAction(
                     c &&
                       !isPhasedOut(c) &&
                       isCreature(c.card) &&
-                      canTargetPermanent(state, c.instanceId, controllerId)
+                      canTargetPermanent(state, c.instanceId, controllerId, ctrLayerMap)
                   )
               );
             target =
@@ -7176,7 +7186,7 @@ function executeAction(
             self.zone === 'battlefield' &&
             self.controllerId === controllerId &&
             isCreature(self.card) &&
-            canTargetPermanent(state, self.instanceId, controllerId)
+            canTargetPermanent(state, self.instanceId, controllerId, ctrLayerMap)
           ) {
             target = self;
           } else {
@@ -7189,7 +7199,7 @@ function executeAction(
                     !isPhasedOut(c) &&
                     c.controllerId === controllerId &&
                     isCreature(c.card) &&
-                    canTargetPermanent(state, c.instanceId, controllerId)
+                    canTargetPermanent(state, c.instanceId, controllerId, ctrLayerMap)
                 ) ?? null;
           }
         }
@@ -7223,6 +7233,9 @@ function executeAction(
           isCreature(c.card)
         );
         if (!target && !stackItem.targets.some((t) => t.type === 'card') && stackItem.kind === 'triggered_ability') {
+          const pumpLayerMap = hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
           target =
             state.zones.battlefield
               .map((id) => state.cards[id])
@@ -7232,7 +7245,7 @@ function executeAction(
                   !isPhasedOut(c) &&
                   c.controllerId === controllerId &&
                   isCreature(c.card) &&
-                  canTargetPermanent(state, c.instanceId, controllerId)
+                  canTargetPermanent(state, c.instanceId, controllerId, pumpLayerMap)
               ) ?? null;
         }
         if (target) applyPump(target);

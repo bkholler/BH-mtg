@@ -89,7 +89,6 @@ const ALLOWED_SCRIPT_PREFIXES = [
   'v4:backup:',
   'v4:hideaway:',
   'v4:modular_move_counters',
-  'v4:charismatic_conqueror',
   'v4:evolve_resolve',
   'v4:it_that_betrays_steal',
   'optional_do:',

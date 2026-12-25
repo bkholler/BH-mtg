@@ -173,7 +173,7 @@ export function isPhasedOut(instance: CardInstance): boolean {
     if ((instance.counters['phased_out'] ?? 0) > 0) return true;
   }
   const notes = instance.notes;
-  if (!notes || !PHASED_OUT_RE.test(notes)) return false;
+  if (!notes || (notes.indexOf('p') === -1 && notes.indexOf('P') === -1) || !PHASED_OUT_RE.test(notes)) return false;
   return hasTruthyNoteFlag(notes, PHASED_OUT_FLAGS);
 }
 
