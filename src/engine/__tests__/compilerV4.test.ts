@@ -23,6 +23,8 @@ const ALLOWED_SCRIPT_PREFIXES = [
   'v4:static:scale_pt:',
   'v4:static:cost_reduce:',
   'v4:static:ability:',
+  'v4:static:cost_reduce_first:',
+  'v4:class_level_up:',
   'v4:token_copy:',
   'v4:spell_copy:',
   'v4:discover:',
@@ -458,7 +460,8 @@ describe('Oracle Compiler v4 — Positive Compilation Across Real Top-2,000 MTG 
     const cases: Array<[string, CardData, string]> = [
       ['Noncreature spells you cast cost {1} less to cast.', DUMMY, 'v4:static:cost_reduce:noncreature:1'],
       ['Dragon spells you cast cost {1} less to cast.', DUMMY, 'v4:static:cost_reduce:dragon:1'],
-      ['Green creature spells you cast cost {1} less to cast.', DUMMY, 'v4:static:cost_reduce:G:1'],
+      ['Green creature spells you cast cost {1} less to cast.', DUMMY, 'v4:static:cost_reduce:green_creature:1'],
+      ['The first Dragon spell you cast each turn costs {2} less to cast.', DUMMY, 'v4:static:cost_reduce_first:dragon:2'],
       ['Aura and Equipment spells you cast cost {1} less to cast.', DUMMY, 'v4:static:cost_reduce:aura:1'],
       ["Greensleeves, Maro-Sorcerer's power and toughness are each equal to the number of lands you control.", greensleeves, 'v4:static:scale_pt:self:own_lands'],
       ['Equipped creature gets +1/+1 for each land you control.', blackblade, 'v4:static:scale_pt:equipped:own_lands:+1/+1'],

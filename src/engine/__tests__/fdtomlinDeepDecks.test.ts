@@ -10,6 +10,7 @@ import {
   getEffectivePowerToughness,
   getLegalActions,
 } from '@/engine';
+import { hasFlash } from '@/engine/cardUtils';
 import { computeEffectiveSpellCost } from '@/engine/reducer';
 import { getManaSourceInfo } from '@/engine/mana';
 import { goadCreature } from '@/engine/mechanics';
@@ -1924,11 +1925,38 @@ describe('5. Round 2 Adversarial Audit Regressions — All 29 Reviewer Items', (
       ],
     }).state;
     sMs.priorityPlayerIndex = 0;
-    sMs = resolveAllStack(applyAction(sMs, { type: 'CAST_SPELL', playerId: 'p1', instanceId: msSpell }).state);
-    sMs = advanceToStep(sMs, 'postcombat_main', 1);
-    expect(sMs.players[0].life).toBe(40); // p1 protected!
-    expect(sMs.players[1].life).toBe(36); // 4 reflected to p2!
-    expect(sMs.players[2].life).toBe(37); // p3 still took 3 normally!
+    // Target msAtk1 (attacking P1): redirected to P2!
+    const sMs1 = advanceToStep(
+      resolveAllStack(
+        applyAction(sMs, {
+          type: 'CAST_SPELL',
+          playerId: 'p1',
+          instanceId: msSpell,
+          targets: [{ type: 'card', instanceId: msAtk1 }],
+        }).state
+      ),
+      'postcombat_main',
+      1
+    );
+    expect(sMs1.players[0].life).toBe(40); // p1 protected!
+    expect(sMs1.players[1].life).toBe(36); // 4 reflected to p2!
+    expect(sMs1.players[2].life).toBe(37); // p3 still took 3 normally!
+    // Target msAtk2 (attacking P3): P1's Mirror Strike MUST NOT redirect damage dealt to P3!
+    const sMs2 = advanceToStep(
+      resolveAllStack(
+        applyAction(sMs, {
+          type: 'CAST_SPELL',
+          playerId: 'p1',
+          instanceId: msSpell,
+          targets: [{ type: 'card', instanceId: msAtk2 }],
+        }).state
+      ),
+      'postcombat_main',
+      1
+    );
+    expect(sMs2.players[0].life).toBe(36); // p1 took 4 from untargeted msAtk1
+    expect(sMs2.players[1].life).toBe(40); // p2 took 0 (msAtk2 was NOT attacking p1!)
+    expect(sMs2.players[2].life).toBe(37); // p3 still took 3 from msAtk2!
 
     // Mirri, Weatherlight Duelist under Humility does NOT restrict blockers to 1!
     const stMir = setupMainPhase();
@@ -2001,7 +2029,7 @@ describe('5. Round 2 Adversarial Audit Regressions — All 29 Reviewer Items', (
     // Cone of Cold roll-20 tag causes opponent creatures to enter tapped until caster's next turn
     const stCoc20 = setupMainPhase();
     const cocAnchor = addCard(stCoc20, mkCard({ name: 'Sol Ring', typeLine: 'Artifact' }), 'battlefield', 'p1');
-    setInternalTag(stCoc20.cards[cocAnchor], 'cone_of_cold_tapped_until', 'p1@1');
+    setInternalTag(stCoc20.cards[cocAnchor], 'cone_of_cold_tapped_until', 'p1');
     const oppBearIn = addCard(stCoc20, mkCard({ name: 'Opp Bear', manaCost: '{1}{G}', cmc: 2, power: '2', toughness: '2' }), 'hand', 'p2');
     stCoc20.activePlayerIndex = 1;
     stCoc20.priorityPlayerIndex = 1;
@@ -2359,5 +2387,486 @@ describe('5. Round 2 Adversarial Audit Regressions — All 29 Reviewer Items', (
     const sPt = resolveAllStack(pt1.state);
     expect(resolveTopOfStack).toBeDefined();
     expect(sPt.zones.hands.p1.length).toBe(stPt.zones.hands.p1.length + 1);
+  });
+
+  it('Round 3 Fixes #1-#7: Sakashima Legend Rule + Humility, Esix + Academy Manufactor CR 616.1, Layer-1 Clones in damage spells/abilities, Layer-4 Polymorphists Jest/Sleep/Make an Example, Valkmira Ancient Tomb pain, Timely Ward strict hasFlash', () => {
+    // Fix #1: Sakashima of a Thousand Faces copying Legendary Sheoldred keeps Legend Rule exemption (and loses it under Humility!)
+    const stSak = setupMainPhase();
+    const sheolId = addCard(
+      stSak,
+      mkCard({
+        name: 'Sheoldred, the Apocalypse',
+        manaCost: '{2}{B}{B}',
+        cmc: 4,
+        typeLine: 'Legendary Creature — Phyrexian Praetor',
+        power: '4',
+        toughness: '5',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const sakId = addCard(
+      stSak,
+      mkCard({
+        name: 'Sakashima of a Thousand Faces',
+        manaCost: '{3}{U}',
+        cmc: 4,
+        typeLine: 'Legendary Creature — Human Rogue',
+        oracleText:
+          'You may have Sakashima of a Thousand Faces enter as a copy of another creature you control, except it has Sakashima of a Thousand Faces\'s other abilities.\nThe "legend rule" doesn\'t apply to permanents you control.',
+        power: '3',
+        toughness: '1',
+      }),
+      'hand',
+      'p1'
+    );
+    const sSak = resolveAllStack(applyAction(stSak, { type: 'CAST_SPELL', playerId: 'p1', instanceId: sakId }).state);
+    // Both original Sheoldred and Sakashima-copying-Sheoldred survive Legend Rule!
+    expect(sSak.cards[sheolId].zone).toBe('battlefield');
+    expect(sSak.cards[sakId].zone).toBe('battlefield');
+    expect(getInternalTagValue(sSak.cards[sakId], 'sakashima_copy_name')).toBe('Sheoldred, the Apocalypse');
+    // Under Humility, Sakashima loses its Legend-Rule exemption -> Legend Rule kills one Sheoldred!
+    const stSakHum = structuredClone(sSak);
+    addCard(
+      stSakHum,
+      mkCard({
+        name: 'Humility',
+        typeLine: 'Enchantment',
+        oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.',
+      }),
+      'battlefield',
+      'p2'
+    );
+    runStateBasedActions(stSakHum, []);
+    const survivingSheols = [sheolId, sakId].filter((id) => stSakHum.cards[id].zone === 'battlefield');
+    expect(survivingSheols.length).toBe(1);
+
+    // Fix #2: Esix, Fractal Bloom + Academy Manufactor CR 616.1 (1 Treasure -> 3 Colossal Dreadmaws, 0 Clues/Foods/Treasures!)
+    const stEsix = setupMainPhase();
+    addCard(
+      stEsix,
+      mkCard({
+        name: 'Esix, Fractal Bloom',
+        typeLine: 'Legendary Creature — Fractal',
+        power: '4',
+        toughness: '4',
+      }),
+      'battlefield',
+      'p1'
+    );
+    addCard(
+      stEsix,
+      mkCard({
+        name: 'Academy Manufactor',
+        typeLine: 'Artifact Creature — Assembly-Worker',
+        power: '1',
+        toughness: '3',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const dreadId = addCard(
+      stEsix,
+      mkCard({
+        name: 'Colossal Dreadmaw',
+        manaCost: '{4}{G}{G}',
+        cmc: 6,
+        typeLine: 'Creature — Dinosaur',
+        colors: ['G'],
+        keywords: ['Trample'],
+        power: '6',
+        toughness: '6',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const treasureSpell = addCard(
+      stEsix,
+      mkCard({
+        name: 'Strike It Rich',
+        manaCost: '{R}',
+        cmc: 1,
+        typeLine: 'Sorcery',
+        oracleText: 'Create a Treasure token.',
+        colors: ['R'],
+      }),
+      'hand',
+      'p1'
+    );
+    const sEsix = resolveAllStack(applyAction(stEsix, { type: 'CAST_SPELL', playerId: 'p1', instanceId: treasureSpell }).state);
+    const tokensCreated = sEsix.zones.battlefield
+      .map((id) => sEsix.cards[id])
+      .filter((c) => c.isToken && c.controllerId === 'p1');
+    const dreadTokens = tokensCreated.filter((c) => c.card.name === 'Colossal Dreadmaw');
+    const cftTokens = tokensCreated.filter((c) => ['Clue', 'Food', 'Treasure'].includes(c.card.name));
+    expect(dreadTokens.length).toBe(3);
+    expect(cftTokens.length).toBe(0);
+    expect(sEsix.cards[dreadId].zone).toBe('battlefield');
+
+    // Fix #3: Type-changing Layer-1 Clones in damage spells/abilities (Spark Double -> Jace & Sculpting Steel -> Solemn Simulacrum)
+    const stDmgClone = setupMainPhase();
+    addCard(
+      stDmgClone,
+      mkCard({
+        name: 'Jace Beleren',
+        manaCost: '{1}{U}{U}',
+        cmc: 3,
+        typeLine: 'Legendary Planeswalker — Jace',
+        loyalty: '3',
+      }),
+      'battlefield',
+      'p2',
+      { counters: { loyalty: 3 } }
+    );
+    const sdJaceId = addCard(
+      stDmgClone,
+      mkCard({
+        name: 'Spark Double',
+        manaCost: '{3}{U}',
+        cmc: 4,
+        typeLine: 'Creature — Illusion',
+        power: '0',
+        toughness: '0',
+      }),
+      'hand',
+      'p2'
+    );
+    stDmgClone.activePlayerIndex = 1;
+    stDmgClone.priorityPlayerIndex = 1;
+    let sDmg = resolveAllStack(applyAction(stDmgClone, { type: 'CAST_SPELL', playerId: 'p2', instanceId: sdJaceId }).state);
+    expect(sDmg.cards[sdJaceId].zone).toBe('battlefield');
+    expect(sDmg.cards[sdJaceId].counters['loyalty']).toBe(4); // 3 printed + 1 Spark Double!
+
+    // P1 casts Lightning Bolt targeting Spark Double -> Jace (4 -> 1 loyalty!)
+    const boltPw = addCard(
+      sDmg,
+      mkCard({
+        name: 'Lightning Bolt',
+        manaCost: '{R}',
+        cmc: 1,
+        typeLine: 'Instant',
+        oracleText: 'Lightning Bolt deals 3 damage to any target.',
+        colors: ['R'],
+      }),
+      'hand',
+      'p1'
+    );
+    const timId = addCard(
+      sDmg,
+      mkCard({
+        name: 'Prodigal Sorcerer',
+        manaCost: '{2}{U}',
+        cmc: 3,
+        typeLine: 'Creature — Human Wizard',
+        oracleText: '{T}: Prodigal Sorcerer deals 1 damage to any target.',
+        power: '1',
+        toughness: '1',
+      }),
+      'battlefield',
+      'p1'
+    );
+    sDmg.activePlayerIndex = 0;
+    sDmg.priorityPlayerIndex = 0;
+    sDmg = resolveAllStack(
+      applyAction(sDmg, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: boltPw,
+        targets: [{ type: 'card', instanceId: sdJaceId }],
+      }).state
+    );
+    expect(sDmg.cards[sdJaceId].zone).toBe('battlefield');
+    expect(sDmg.cards[sdJaceId].counters['loyalty']).toBe(1);
+    // Prodigal Sorcerer pings Spark Double -> Jace for 1 -> loyalty 0 -> dies to PW SBA!
+    sDmg = resolveAllStack(
+      applyAction(sDmg, {
+        type: 'ACTIVATE_ABILITY',
+        playerId: 'p1',
+        instanceId: timId,
+        targets: [{ type: 'card', instanceId: sdJaceId }],
+      }).state
+    );
+    expect(sDmg.cards[sdJaceId].zone).toBe('graveyard');
+
+    // Sculpting Steel copying Solemn Simulacrum (2/2 Artifact Creature) -> killed by Lightning Bolt AND by Pyroclasm!
+    const stSteel = setupMainPhase();
+    addCard(
+      stSteel,
+      mkCard({
+        name: 'Solemn Simulacrum',
+        manaCost: '{4}',
+        cmc: 4,
+        typeLine: 'Artifact Creature — Golem',
+        power: '2',
+        toughness: '2',
+      }),
+      'battlefield',
+      'p2'
+    );
+    const steel1 = addCard(
+      stSteel,
+      mkCard({ name: 'Sculpting Steel', manaCost: '{3}', cmc: 3, typeLine: 'Artifact' }),
+      'hand',
+      'p2'
+    );
+    const steel2 = addCard(
+      stSteel,
+      mkCard({ name: 'Sculpting Steel', manaCost: '{3}', cmc: 3, typeLine: 'Artifact' }),
+      'hand',
+      'p2'
+    );
+    stSteel.activePlayerIndex = 1;
+    stSteel.priorityPlayerIndex = 1;
+    let sSteel = resolveAllStack(applyAction(stSteel, { type: 'CAST_SPELL', playerId: 'p2', instanceId: steel1 }).state);
+    sSteel = resolveAllStack(applyAction(sSteel, { type: 'CAST_SPELL', playerId: 'p2', instanceId: steel2 }).state);
+    expect(sSteel.cards[steel1].zone).toBe('battlefield');
+    expect(sSteel.cards[steel2].zone).toBe('battlefield');
+    const boltSteel = addCard(
+      sSteel,
+      mkCard({
+        name: 'Lightning Bolt',
+        manaCost: '{R}',
+        cmc: 1,
+        typeLine: 'Instant',
+        oracleText: 'Lightning Bolt deals 3 damage to any target.',
+        colors: ['R'],
+      }),
+      'hand',
+      'p1'
+    );
+    const pyroSteel = addCard(
+      sSteel,
+      mkCard({
+        name: 'Pyroclasm',
+        manaCost: '{1}{R}',
+        cmc: 2,
+        typeLine: 'Sorcery',
+        oracleText: 'Pyroclasm deals 2 damage to each creature.',
+        colors: ['R'],
+      }),
+      'hand',
+      'p1'
+    );
+    sSteel.activePlayerIndex = 0;
+    sSteel.priorityPlayerIndex = 0;
+    sSteel = resolveAllStack(
+      applyAction(sSteel, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: boltSteel,
+        targets: [{ type: 'card', instanceId: steel1 }],
+      }).state
+    );
+    expect(sSteel.cards[steel1].zone).toBe('graveyard'); // Lightning Bolt killed Sculpting Steel -> Solemn!
+    expect(sSteel.cards[steel2].zone).toBe('battlefield');
+    sSteel = resolveAllStack(applyAction(sSteel, { type: 'CAST_SPELL', playerId: 'p1', instanceId: pyroSteel }).state);
+    expect(sSteel.cards[steel2].zone).toBe('graveyard'); // Pyroclasm (each_creature) killed Sculpting Steel #2 -> Solemn!
+
+    // Fix #4: Polymorphist's Jest, Sleep, and Make an Example use Layer-4 creature status (skip Imprisoned in the Moon Land & noncreature Warring Triad; affect face-down Forest!)
+    const mkL4Board = () => {
+      const st = setupMainPhase();
+      const moonedBear = addCard(st, mkCard({ name: 'Mooned Bear', power: '3', toughness: '3' }), 'battlefield', 'p2');
+      addCard(
+        st,
+        mkCard({ name: 'Imprisoned in the Moon', typeLine: 'Enchantment — Aura' }),
+        'battlefield',
+        'p1',
+        { attachedTo: moonedBear }
+      );
+      const wtId = addCard(
+        st,
+        mkCard({
+          name: 'The Warring Triad',
+          typeLine: 'Legendary Artifact Creature — God',
+          power: '5',
+          toughness: '5',
+          oracleText: "As long as there are fewer than eight cards in your graveyard, The Warring Triad isn't a creature.",
+        }),
+        'battlefield',
+        'p2'
+      );
+      const fdForest = addCard(st, mkLand('Forest', 'G'), 'battlefield', 'p2');
+      st.cards[fdForest].faceDown = true;
+      return { st, moonedBear, wtId, fdForest };
+    };
+
+    // 4a. Polymorphist's Jest
+    const bPj = mkL4Board();
+    const pjCard = addCard(
+      bPj.st,
+      mkCard({ name: "Polymorphist's Jest", manaCost: '{1}{U}{U}', cmc: 3, typeLine: 'Instant', colors: ['U'] }),
+      'hand',
+      'p1'
+    );
+    const sPj4 = resolveAllStack(
+      applyAction(bPj.st, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: pjCard,
+        targets: [{ type: 'player', playerId: 'p2' }],
+      }).state
+    );
+    expect(getInternalTagValue(sPj4.cards[bPj.fdForest], 'polymorphists_jest_turn')).toBe(String(sPj4.turnNumber));
+    expect(getInternalTagValue(sPj4.cards[bPj.moonedBear], 'polymorphists_jest_turn')).toBeNull();
+    expect(getInternalTagValue(sPj4.cards[bPj.wtId], 'polymorphists_jest_turn')).toBeNull();
+
+    // 4b. Sleep
+    const bSl = mkL4Board();
+    const slCard = addCard(
+      bSl.st,
+      mkCard({ name: 'Sleep', manaCost: '{2}{U}{U}', cmc: 4, typeLine: 'Sorcery', colors: ['U'] }),
+      'hand',
+      'p1'
+    );
+    const sSl4 = resolveAllStack(
+      applyAction(bSl.st, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: slCard,
+        targets: [{ type: 'player', playerId: 'p2' }],
+      }).state
+    );
+    expect(sSl4.cards[bSl.fdForest].tapped).toBe(true);
+    expect(sSl4.cards[bSl.moonedBear].tapped).toBe(false);
+    expect(sSl4.cards[bSl.wtId].tapped).toBe(false);
+
+    // 4c. Make an Example
+    const bMe = mkL4Board();
+    const meCard = addCard(
+      bMe.st,
+      mkCard({ name: 'Make an Example', manaCost: '{3}{B}', cmc: 4, typeLine: 'Sorcery', colors: ['B'] }),
+      'hand',
+      'p1'
+    );
+    const sMe4 = resolveAllStack(applyAction(bMe.st, { type: 'CAST_SPELL', playerId: 'p1', instanceId: meCard }).state);
+    expect(sMe4.cards[bMe.fdForest].zone).toBe('graveyard');
+    expect(sMe4.cards[bMe.moonedBear].zone).toBe('battlefield');
+    expect(sMe4.cards[bMe.wtId].zone).toBe('battlefield');
+
+    // Fix #5: Valkmira, Protector's Shield auto-tapping Ancient Tomb deals 2 pain damage!
+    const stValk = setupMainPhase();
+    const reidaneValk = addCard(
+      stValk,
+      mkCard({
+        name: "Reidane, God of the Worthy // Valkmira, Protector's Shield",
+        manaCost: '{2}{W}',
+        cmc: 3,
+        typeLine: 'Legendary Creature — God // Legendary Artifact',
+        layout: 'modal_dfc',
+        cardFaces: [
+          {
+            name: 'Reidane, God of the Worthy',
+            manaCost: '{2}{W}',
+            typeLine: 'Legendary Creature — God',
+            oracleText: 'Flying, vigilance\nSnow lands your opponents control enter tapped.',
+            colors: ['W'],
+            power: '2',
+            toughness: '3',
+          },
+          {
+            name: "Valkmira, Protector's Shield",
+            manaCost: '{3}{W}',
+            typeLine: 'Legendary Artifact',
+            oracleText:
+              "If a source an opponent controls would deal damage to you or a permanent you control, prevent 1 of that damage.\nWhenever you or a permanent you control becomes the target of a spell or ability an opponent controls, counter that spell or ability unless its controller pays {1}.",
+            colors: ['W'],
+          },
+        ],
+      }),
+      'battlefield',
+      'p1',
+      { activeFaceIndex: 1 }
+    );
+    const p1BearValk = addCard(stValk, mkCard({ name: 'Grizzly Bears', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    const tombId = addCard(
+      stValk,
+      mkCard({
+        name: 'Ancient Tomb',
+        manaCost: '',
+        cmc: 0,
+        typeLine: 'Land',
+        oracleText: '{T}: Add {C}{C}. Ancient Tomb deals 2 damage to you.',
+      }),
+      'battlefield',
+      'p2'
+    );
+    const boltValk = addCard(
+      stValk,
+      mkCard({
+        name: 'Lightning Bolt',
+        manaCost: '{R}',
+        cmc: 1,
+        typeLine: 'Instant',
+        oracleText: 'Lightning Bolt deals 3 damage to any target.',
+        colors: ['R'],
+      }),
+      'hand',
+      'p2'
+    );
+    stValk.players[1].manaPool = { W: 0, U: 0, B: 0, R: 1, G: 0, C: 0 };
+    stValk.activePlayerIndex = 1;
+    stValk.priorityPlayerIndex = 1;
+    const sValk = resolveAllStack(
+      applyAction(stValk, {
+        type: 'CAST_SPELL',
+        playerId: 'p2',
+        instanceId: boltValk,
+        targets: [{ type: 'card', instanceId: p1BearValk }],
+      }).state
+    );
+    expect(sValk.cards[reidaneValk].zone).toBe('battlefield');
+    expect(sValk.cards[tombId].tapped).toBe(true); // Auto-tapped Ancient Tomb to pay {1}!
+    expect(sValk.players[1].life).toBe(38); // Ancient Tomb dealt 2 pain damage!
+    expect(sValk.cards[p1BearValk].zone).toBe('graveyard'); // Bolt resolved (3 - 1 Valkmira prevention = 2 lethal damage to 2/2 Bear)!
+
+    // Fix #7: hasFlash() strict standalone keyword line + Timely Ward real Scryfall text (0 commanders & Shroud commander -> NOT castable at instant speed!)
+    const timelyWardData = mkCard({
+      name: 'Timely Ward',
+      manaCost: '{2}{W}',
+      cmc: 3,
+      typeLine: 'Enchantment — Aura',
+      oracleText:
+        'You may cast this spell as though it had flash if it targets a commander.\nEnchant creature\nEnchanted creature has indestructible.',
+    });
+    expect(hasFlash(timelyWardData)).toBe(false);
+
+    // 7a: 0 commanders on battlefield (only a plain creature) on opponent's turn -> NOT castable at instant speed!
+    const stTwNoCmd = setupMainPhase();
+    addCard(stTwNoCmd, mkCard({ name: 'Plain Bear', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    const twNoCmdId = addCard(stTwNoCmd, timelyWardData, 'hand', 'p1');
+    stTwNoCmd.activePlayerIndex = 1;
+    stTwNoCmd.priorityPlayerIndex = 0;
+    const legalNoCmd = getLegalActions(stTwNoCmd, 'p1');
+    expect(legalNoCmd.castableSpellIds.includes(twNoCmdId)).toBe(false);
+    expect(applyAction(stTwNoCmd, { type: 'CAST_SPELL', playerId: 'p1', instanceId: twNoCmdId }).ok).toBe(false);
+
+    // 7b: ONLY a Shroud commander on battlefield on opponent's turn -> NOT castable at instant speed!
+    const stTwShroud = setupMainPhase();
+    const shroudCmd = addCard(
+      stTwShroud,
+      mkCard({
+        name: 'Shroud Cmd',
+        typeLine: 'Legendary Creature — Wizard',
+        keywords: ['Shroud'],
+        oracleText: 'Shroud',
+        power: '2',
+        toughness: '2',
+      }),
+      'battlefield',
+      'p1',
+      { isCommander: true }
+    );
+    const twShroudId = addCard(stTwShroud, timelyWardData, 'hand', 'p1');
+    stTwShroud.activePlayerIndex = 1;
+    stTwShroud.priorityPlayerIndex = 0;
+    expect(getLegalActions(stTwShroud, 'p1').castableSpellIds.includes(twShroudId)).toBe(false);
+    expect(
+      applyAction(stTwShroud, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: twShroudId,
+        targets: [{ type: 'card', instanceId: shroudCmd }],
+      }).ok
+    ).toBe(false);
   });
 });

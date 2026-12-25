@@ -2357,6 +2357,52 @@ export function parseV4StaticLine(
     };
   }
 
+  const firstSpellCostRed = cleaned.match(
+    /^the\s+first\s+([a-z\s]+?)\s+spell\s+you\s+cast\s+each\s+turn\s+costs\s+\{(\d+)\}\s+less\s+to\s+cast(?:\s+and\s+can\s+be\s+cast\s+as\s+though\s+it\s+had\s+flash)?\.?$/i
+  );
+  if (firstSpellCostRed) {
+    const rawCat = firstSpellCostRed[1].toLowerCase().trim();
+    const amt = firstSpellCostRed[2];
+    const grantsFlash = /as\s+though\s+it\s+had\s+flash/i.test(cleaned);
+    const catMap: Record<string, string> = {
+      noncreature: 'noncreature',
+      legendary: 'legendary',
+      equipment: 'equipment',
+      aura: 'aura',
+      commander: 'commander',
+      multicolored: 'multicolored',
+      instant: 'instant',
+      sorcery: 'sorcery',
+      'instant or sorcery': 'instant_sorcery',
+      creature: 'creature',
+      'creature spell with flying': 'flying_creature',
+      'creature with flying': 'flying_creature',
+      artifact: 'artifact',
+      enchantment: 'enchantment',
+      historic: 'historic',
+      white: 'W',
+      blue: 'U',
+      black: 'B',
+      red: 'R',
+      green: 'G',
+      colorless: 'colorless',
+    };
+    const cat = catMap[rawCat] ?? singularizeTribe(rawCat.replace(/\s+creature$/, ''));
+    const acts: CompiledEffectAction[] = [
+      { type: 'scripted_handler', scriptId: `v4:static:cost_reduce_first:${cat}:${amt}` },
+    ];
+    if (grantsFlash) {
+      acts.push({ type: 'scripted_handler', scriptId: 'v4:static:ability:first_creature_flash' });
+    }
+    return {
+      id: `v4_static_${++effectIdxRef.n}`,
+      timing: 'static',
+      actions: acts,
+      description: cleaned,
+      tier: 'compiled',
+    };
+  }
+
   const costRedSimple = cleaned.match(
     /^(noncreature|legendary|equipment|aura|commander|multicolored|instant|sorcery|creature|artifact|enchantment|historic|white|blue|black|red|green|colorless|[A-Z][a-z]+(?:\s+creature)?)\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast\.?$/i
   );
@@ -2381,12 +2427,12 @@ export function parseV4StaticLine(
       black: 'B',
       red: 'R',
       green: 'G',
-      'white creature': 'W',
-      'blue creature': 'U',
-      'black creature': 'B',
-      'red creature': 'R',
-      'green creature': 'G',
-      colorless: 'any',
+      'white creature': 'white_creature',
+      'blue creature': 'blue_creature',
+      'black creature': 'black_creature',
+      'red creature': 'red_creature',
+      'green creature': 'green_creature',
+      colorless: 'colorless',
     };
     const cat = catMap[rawCat] ?? singularizeTribe(rawCat.replace(/\s+creature$/, ''));
     return {
@@ -2934,7 +2980,12 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   // Regenerate
   const regenMatch = optSelf.match(/^regenerate\s+(.+)$/i);
   if (regenMatch) {
-    const tgt = isSelfRef(regenMatch[1], card) ? 'self' : 'target_creature';
+    const rawTgt = regenMatch[1].trim();
+    const tgt = isSelfRef(rawTgt, card)
+      ? 'self'
+      : /^(?:each|all)\s+creatures?\s+you\s+control$/i.test(rawTgt)
+      ? 'own_creatures'
+      : 'target_creature';
     return [{ type: 'scripted_handler', scriptId: `v4:grant_eot:${tgt}:indestructible:+0/+0` }];
   }
 
@@ -3108,7 +3159,17 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   // "Put a land/creature card from your hand onto the battlefield [tapped]"
   if (/^put\s+(?:a|an|up\s+to\s+two|any\s+number\s+of)\s+(land|creature)\s+cards?\s+from\s+your\s+hand\s+onto\s+the\s+battlefield(?:\s+tapped)?$/i.test(optSelf)) {
     const isLandCard = /\bland\b/i.test(optSelf);
-    return [{ type: 'scripted_handler', scriptId: isLandCard ? 'additional_land_drop:1' : 'v4:static:ability:put_from_hand' }];
+    const isAnyNumber = /any\s+number\s+of/i.test(optSelf);
+    return [
+      {
+        type: 'scripted_handler',
+        scriptId: isLandCard
+          ? 'additional_land_drop:1'
+          : isAnyNumber
+          ? 'v4:put_from_hand:all_creatures'
+          : 'v4:put_from_hand:creature',
+      },
+    ];
   }
   if (/^return\s+it\s+to\s+its\s+owner's\s+hand$/i.test(optSelf)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:bounce:self' }];
@@ -3118,7 +3179,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
     return [{ type: 'scripted_handler', scriptId: `v4:reanimate:any:any:${tapped}:battlefield` }];
   }
   if (/^you\s+may\s+cast\s+spells\s+this\s+turn\s+as\s+though\s+they\s+had\s+flash$/i.test(text)) {
-    return [{ type: 'scripted_handler', scriptId: 'v4:static:ability:grant_flash' }];
+    return [{ type: 'scripted_handler', scriptId: 'v4:alchemists_refuge_flash' }];
   }
   if (/^you\s+have\s+no\s+maximum\s+hand\s+size\s+for\s+the\s+rest\s+of\s+the\s+game$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:static:ability:no_max_hand_size' }];
@@ -3830,7 +3891,7 @@ export function parseV4FullLine(
           id: `v4_class_lvl_${classUpgrade[2]}_${++effectIdxRef.n}`,
           timing: 'activated',
           activationCost: { mana: classUpgrade[1] },
-          actions: [{ type: 'scripted_handler', scriptId: `v4:static:ability:class_level_${classUpgrade[2]}` }],
+          actions: [{ type: 'scripted_handler', scriptId: `v4:class_level_up:${classUpgrade[2]}` }],
           description: cleaned,
           tier: 'compiled',
         },

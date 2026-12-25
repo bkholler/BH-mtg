@@ -83,7 +83,7 @@ function getCardTypeFlags(card: CardData): CardTypeFlags {
   if (fullLower.includes('planeswalker')) bits |= BIT_PLANESWALKER;
   if (fullLower.includes('legendary')) bits |= BIT_LEGENDARY;
   if (fullLower.includes('equipment')) bits |= BIT_EQUIPMENT;
-  if (fullLower.includes('aura')) bits |= BIT_AURA;
+  if (frontLower.includes('aura')) bits |= BIT_AURA;
   if (fullLower.includes('vehicle')) bits |= BIT_VEHICLE;
 
   let landBackFace = false;
@@ -457,7 +457,8 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
     instance.zone === 'battlefield' &&
     instance.notes &&
     (instance.notes.includes('__not_a_creature:1') ||
-      instance.notes.includes('__enduring_noncreature_enchantment:1'))
+      instance.notes.includes('__enduring_noncreature_enchantment:1') ||
+      instance.notes.includes('__enduring_enchantment_only:1'))
   ) {
     return false;
   }
@@ -484,13 +485,35 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
   ) {
     return true;
   }
-  if (instance.activeFaceIndex !== undefined) {
-    return (
-      getActiveFaceTypeLine(instance).toLowerCase().includes('creature') ||
-      isCrewedVehicle(instance, turnNumber)
-    );
+  if (instance.zone === 'battlefield' && instance.notes?.includes(`__animated_land_eot:${turnNumber}:`)) {
+    return true;
   }
-  return isCreature(instance.card) || isCrewedVehicle(instance, turnNumber);
+  if (instance.zone === 'battlefield' && (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 && instance.notes) {
+    const m = instance.notes.match(/__sakashima_copy_type:([^|]+)/);
+    if (m) {
+      return m[1].toLowerCase().includes('creature');
+    }
+  }
+  if (isCrewedVehicle(instance, turnNumber)) return true;
+  if (instance.activeFaceIndex !== undefined) {
+    return getActiveFaceTypeLine(instance).toLowerCase().includes('creature');
+  }
+  return isCreature(instance.card);
+}
+
+/** Return true when `instance`'s currently active face (or active Clone copy type) is an Aura (handles DFCs & Clones). */
+export function isActiveAura(instance: CardInstance): boolean {
+  if (instance.zone === 'battlefield' && instance.faceDown) return false;
+  if (instance.zone === 'battlefield' && (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 && instance.notes) {
+    const m = instance.notes.match(/__sakashima_copy_type:([^|]+)/);
+    if (m) {
+      return m[1].toLowerCase().includes('aura');
+    }
+  }
+  if (instance.activeFaceIndex !== undefined) {
+    return getActiveFaceTypeLine(instance).toLowerCase().includes('aura');
+  }
+  return isAura(instance.card);
 }
 
 export function isInstant(card: CardData): boolean {
@@ -550,7 +573,9 @@ export function hasKeyword(keywords: readonly string[], target: string): boolean
 export function hasFlash(card: CardData, effectiveKeywords?: readonly string[]): boolean {
   if (effectiveKeywords && hasKeyword(effectiveKeywords, 'flash')) return true;
   if (hasKeyword(card.keywords, 'flash')) return true;
-  return /\bflash\b/i.test(card.oracleText ?? '');
+  const oracle = card.cardFaces?.[0]?.oracleText ?? card.oracleText ?? '';
+  // Match ONLY standalone Flash keyword line/token — NEVER match "as though it/they had flash" (Radagast, Vedalken Orrery, Vivien)!
+  return /(?:^|\n|,)\s*flash(?:\s*(?:\(|,|$|\n))/i.test(oracle);
 }
 
 /**
@@ -800,9 +825,13 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
         (inst.counters['__switch_pt'] ?? 0) > 0 ||
         (inst.counters['__sakashima_clone_active'] ?? 0) > 0 ||
         (inst.counters['__phased_out'] ?? 0) > 0 ||
+        (inst.counters['__sakashima_clone_active'] ?? 0) > 0 ||
         (inst.notes &&
           (inst.notes.includes('__switch_pt') ||
             inst.notes.includes('phased_out') ||
+            inst.notes.includes('__enduring_enchantment_only') ||
+            inst.notes.includes('__added_subtype_bear') ||
+            inst.notes.includes('__animated_land_eot') ||
             inst.notes.includes('__not_a_creature') ||
             inst.notes.includes('polymorphists_jest_turn:') ||
             inst.notes.includes('liquimetal_artifact_turn:') ||
@@ -841,6 +870,9 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             perm.notes.includes('clone_card_types:') ||
             perm.notes.includes('clone_is_') ||
             perm.notes.includes('enduring_noncreature_enchantment') ||
+            perm.notes.includes('__enduring_enchantment_only') ||
+            perm.notes.includes('__added_subtype_bear') ||
+            perm.notes.includes('__animated_land_eot') ||
             perm.notes.includes('grave_betrayal_zombie') ||
             perm.notes.includes('storm_of_souls_spirit') ||
             perm.notes.includes('__not_a_creature') ||
@@ -855,6 +887,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
     const flags = getCardStaticFlags(perm.card);
     if (
       flags.isGlobalLayerName ||
+      flags.isAbilityRemovalSource ||
       flags.hasLayerOraclePattern ||
       flags.hasUnattachedStaticAnthem ||
       flags.hasStarStat ||
@@ -967,6 +1000,8 @@ function getBatchAnthemSources(state: GameState, batchKey?: object | null): Card
  * `dynamicStaticPTResolver` / `dynamicStaticKeywordsResolver` never apply buffs from
  * ability-less creatures (like Kaheera or a transformed DFC anthem under Humility) while preserving types/subtypes.
  */
+const filteredStateByLayerMap = new WeakMap<object, { baseCards: GameState['cards']; filtered: GameState }>();
+
 function buildAbilitiesFilteredState(
   state: GameState,
   precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
@@ -987,14 +1022,7 @@ function buildAbilitiesFilteredState(
       const chars = precomputedLayerMap[bfId];
       if (!chars?.abilitiesRemoved) continue;
       const perm = cards[bfId];
-      if (
-        !perm ||
-        (!perm.card.oracleText &&
-          perm.card.keywords.length === 0 &&
-          !(perm.card.cardFaces && perm.card.cardFaces.length > 0))
-      ) {
-        continue;
-      }
+      if (!perm) continue;
       if (!nextCards) nextCards = { ...cards };
       nextCards[bfId] = {
         ...perm,
@@ -1011,8 +1039,10 @@ function buildAbilitiesFilteredState(
     aux.filteredCards = mutated && nextCards ? nextCards : null;
     return aux.filteredCards ? { ...state, cards: aux.filteredCards } : state;
   }
-
   if ((!layerBatchResolver && !layerCharacteristicsResolver) || !boardMayHaveAbilityRemoval(state)) {
+    if (precomputedLayerMap) {
+      filteredStateByLayerMap.set(precomputedLayerMap, { baseCards: state.cards, filtered: state });
+    }
     return state;
   }
   const batchMap =
@@ -1026,13 +1056,6 @@ function buildAbilitiesFilteredState(
   for (const bfId of state.zones.battlefield) {
     const bf = state.cards[bfId];
     if (!bf) continue;
-    if (
-      !bf.card.oracleText &&
-      bf.card.keywords.length === 0 &&
-      !(bf.card.cardFaces && bf.card.cardFaces.length > 0)
-    ) {
-      continue;
-    }
     const chars = batchMap ? batchMap[bfId] : layerCharacteristicsResolver?.(state, bfId);
     if (chars?.abilitiesRemoved) {
       if (!nextCards) nextCards = { ...state.cards };
@@ -1049,7 +1072,11 @@ function buildAbilitiesFilteredState(
       mutated = true;
     }
   }
-  return mutated && nextCards ? { ...state, cards: nextCards } : state;
+  const result = mutated && nextCards ? { ...state, cards: nextCards } : state;
+  if (precomputedLayerMap) {
+    filteredStateByLayerMap.set(precomputedLayerMap, { baseCards: state.cards, filtered: result });
+  }
+  return result;
 }
 
 function formatStaticKeywordName(raw: string): string {

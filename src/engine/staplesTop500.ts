@@ -961,7 +961,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Phyrexian Metamorph',
-    () => [staticEff('t5_phyrexian_metamorph', [sh('static_engine:clone_on_etb')], 'You may have Phyrexian Metamorph enter as a copy of any artifact or creature on the battlefield.')],
+    () => [staticEff('t5_phyrexian_metamorph', [sh('static_engine:clone_on_etb')], 'You may have Phyrexian Metamorph enter as a copy of any artifact or creature on the battlefield, except it is an artifact in addition to its other types.')],
   ],
   [
     'Lotus Cobra',
@@ -997,8 +997,8 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Selvala, Heart of the Wilds',
     () => [
-      trigEff('t5_selvala_etb', 'etb', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever another creature with greatest power enters, its controller draws a card.'),
-      manaEff('t5_selvala_mana', [sh('dynamic_mana:gaeas_cradle')], '{G}, {T}: Add X mana in any combination of colors, where X is greatest power.', { mana: '{G}', tap: true }),
+      trigEff('t5_selvala_etb', 'etb', [sh('v4:selvala_etb')], 'Whenever another creature with greatest power enters, its controller draws a card.'),
+      manaEff('t5_selvala_mana', [sh('dynamic_mana:selvala')], '{G}, {T}: Add X mana in any combination of colors, where X is greatest power.', { mana: '{G}', tap: true }),
     ],
   ],
   [
