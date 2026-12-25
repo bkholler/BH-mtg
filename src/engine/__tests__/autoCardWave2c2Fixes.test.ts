@@ -3388,7 +3388,7 @@ describe('Wave 2C-2 Round 1 Adversarial Review Fixes (Items #1–#24)', () => {
       'battlefield',
       'p1'
     );
-    const optCard = makeCard({ name: 'Opt', manaCost: '{U}', cmc: 1, typeLine: 'Instant', colors: ['U'], oracleText: 'Draw a card.' });
+    const optCard = makeCard({ name: 'Blue Cantrip', manaCost: '{U}', cmc: 1, typeLine: 'Instant', colors: ['U'], oracleText: 'Draw a card.' });
     const opt1 = addCard(stSorc, optCard, 'hand', 'p1');
     // On opponent's turn -> CANNOT auto-tap Sorcery Lotus!
     stSorc.activePlayerIndex = 1;
@@ -3419,11 +3419,22 @@ describe('Wave 2C-2 Round 1 Adversarial Review Fixes (Items #1–#24)', () => {
     const c1 = applyAction(stOnce, { type: 'CAST_SPELL', playerId: 'p1', instanceId: o1 });
     expect(c1.ok).toBe(true);
     const after1 = resolveAllStack(c1.state);
+    expect(after1.pendingChoice).toBeNull();
     // Untap Once Conduit (like Voltaic Key) -> MUST NOT auto-tap a 2nd time this turn!
     after1.cards[rockId].tapped = false;
     expect(getManaSourceInfo(after1, after1.cards[rockId], 'p1')).toBeNull();
     expect(applyAction(after1, { type: 'CAST_SPELL', playerId: 'p1', instanceId: o2 }).ok).toBe(false);
     expect(applyAction(after1, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: rockId }).ok).toBe(false);
+
+    // CR 400.7: Blinking Once Conduit (bf -> exile -> bf) on the SAME turn creates a new object, resetting act_once_* & mana_once_used_turn!
+    moveCardToZone(after1, rockId, 'exile', { events: [] });
+    moveCardToZone(after1, rockId, 'battlefield', { events: [] });
+    expect(getManaSourceInfo(after1, after1.cards[rockId], 'p1')).not.toBeNull();
+    const afterBlinkTap = applyAction(after1, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: rockId });
+    expect(afterBlinkTap.ok).toBe(true);
+    expect(afterBlinkTap.state.players[0].manaPool.U).toBe(1);
+    const afterBlinkCast = applyAction(after1, { type: 'CAST_SPELL', playerId: 'p1', instanceId: o2 });
+    expect(afterBlinkCast.ok).toBe(true);
   });
 
   it('R2-3: dual-mode {C} + restricted WUBRG lands (Plaza of Heroes) can pay {C} pips for matching legendary spells while keeping {C} fallback for non-legendaries', () => {

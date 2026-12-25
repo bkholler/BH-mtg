@@ -179,6 +179,7 @@ import {
   recordTurnLifeChange,
   recordTurnSpellCast,
   removeInternalTag,
+  removeInternalTagsByPrefix,
   removePermanentFromCombat,
   resetTurnStats,
   runStateBasedActions,
@@ -5619,6 +5620,7 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     removeInternalTag(inst, 'saddled_turn');
     removeInternalTag(inst, 'mirri_single_blocker_turn');
     removeInternalTag(inst, 'mana_once_used_turn');
+    removeInternalTagsByPrefix(inst, 'act_once_');
     // Revert temporary Shifting Woodland copy at cleanup
     if (getInternalTagValue(inst, 'shifting_woodland_eot_turn') !== null) {
       delete inst.counters['__sakashima_clone_active'];
