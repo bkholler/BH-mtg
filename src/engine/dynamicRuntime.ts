@@ -3831,8 +3831,7 @@ export function evaluateDynamicStaticKeywords(
   const bfIndex = getDynamicBatchStaticSourceIndex(state, batchCacheKey);
   const kwSourceList = bfIndex ? bfIndex.kwSources : null;
   const kwLoopLen = kwSourceList ? kwSourceList.length : bf.length;
-  const targetIsCreature =
-    kwLoopLen > 0 ? isInstanceEffectiveCreature(state, target, bfIndex?.songOfTheDryadsHostIds) : false;
+  const targetIsCreature = isInstanceEffectiveCreature(state, target, bfIndex?.songOfTheDryadsHostIds);
   for (let bi = 0; bi < kwLoopLen; bi++) {
     const src = kwSourceList ? kwSourceList[bi] : cards[bf[bi]];
     if (!src || isPhasedOutFast(src) || src.faceDown) continue;

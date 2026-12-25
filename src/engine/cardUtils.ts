@@ -734,7 +734,6 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   'chromatic lantern',
   'levitation',
   'darksteel mutation',
-  'imprisoned in the moon',
   'honest work',
   'bad moon',
   'favorable winds',
@@ -1185,8 +1184,6 @@ function getBatchAnthemSources(state: GameState, batchKey?: object | null): Card
  * `dynamicStaticPTResolver` / `dynamicStaticKeywordsResolver` never apply buffs from
  * ability-less creatures (like Kaheera or a transformed DFC anthem under Humility) while preserving types/subtypes.
  */
-const filteredStateByLayerMap = new WeakMap<object, { baseCards: GameState['cards']; filtered: GameState }>();
-
 function buildAbilitiesFilteredState(
   state: GameState,
   precomputedLayerMap?: Record<string, LayerCharacteristicsView> | null
@@ -1225,9 +1222,6 @@ function buildAbilitiesFilteredState(
     return aux.filteredCards ? { ...state, cards: aux.filteredCards } : state;
   }
   if ((!layerBatchResolver && !layerCharacteristicsResolver) || !boardMayHaveAbilityRemoval(state)) {
-    if (precomputedLayerMap) {
-      filteredStateByLayerMap.set(precomputedLayerMap, { baseCards: state.cards, filtered: state });
-    }
     return state;
   }
   const batchMap =
@@ -1257,11 +1251,7 @@ function buildAbilitiesFilteredState(
       mutated = true;
     }
   }
-  const result = mutated && nextCards ? { ...state, cards: nextCards } : state;
-  if (precomputedLayerMap) {
-    filteredStateByLayerMap.set(precomputedLayerMap, { baseCards: state.cards, filtered: result });
-  }
-  return result;
+  return mutated && nextCards ? { ...state, cards: nextCards } : state;
 }
 
 function formatStaticKeywordName(raw: string): string {

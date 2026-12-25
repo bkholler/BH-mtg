@@ -4,6 +4,7 @@ import { computeBotAction } from '../bot';
 import {
   createTokenCardInstance,
   effectBelongsToActiveFace,
+  getEffectiveKeywords,
   hasActiveSbaRelevantLayerEffects,
   isActiveLand,
   stripTransformDestinationNames,
@@ -1748,5 +1749,170 @@ describe('Marathon CP2 Round 2 Review Hardening — Layer-4 Conqueror, DFC Attri
     const lTop = lState.zones.libraries.p1[0];
     const lr = redactGameStateForPublic(lState);
     expect(mergePrivateView(lr.publicState, lr.privateViews.p1).cards[lTop]?.card.name).toBe(lState.cards[lTop].card.name);
+  });
+
+  it('evaluates Elspeth Indestructible emblem and Anger graveyard Haste even when battlefield kwSources is empty (batchCacheKey)', () => {
+    // 1. Elspeth, Knight-Errant emblem grants Indestructible on a board with ZERO battlefield keyword sources
+    const elspethState = makePodSandbox([{ card: CARDS.grizzlyBears, zone: 'battlefield' }]);
+    const p1Anchor = elspethState.cards[elspethState.players[0].commanders[0]];
+    setInternalTag(p1Anchor, 'player_emblems', 'elspeth_knight_errant');
+    const bear = findInstances(elspethState, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'battlefield')[0];
+    expect(getEffectiveKeywords(elspethState, bear.instanceId, null, {})).toContain('Indestructible');
+    // SBA with 5 lethal damage marked on 2/2 Bear MUST leave Bear alive on battlefield!
+    bear.damageMarked = 5;
+    runStateBasedActions(elspethState, []);
+    expect(elspethState.zones.battlefield).toContain(bear.instanceId);
+    expect(bear.zone).toBe('battlefield');
+
+    // 2. Anger in graveyard + Mountain on battlefield grants Haste even when batchCacheKey has 0 kwSources
+    const angerCard = makeCard({
+      name: 'Anger',
+      manaCost: '{3}{R}',
+      cmc: 4,
+      typeLine: 'Creature — Incarnation',
+      oracleText: 'Haste\nAs long as Anger is in your graveyard and you control a Mountain, creatures you control have haste.',
+      power: '2',
+      toughness: '2',
+      colors: ['R'],
+      keywords: ['Haste'],
+    });
+    const angerState = makePodSandbox([
+      { card: angerCard, zone: 'graveyard' },
+      { card: CARDS.mountain, zone: 'battlefield' },
+      { card: CARDS.grizzlyBears, zone: 'battlefield' },
+    ]);
+    const angerBear = findInstances(angerState, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'battlefield')[0];
+    expect(getEffectiveKeywords(angerState, angerBear.instanceId, null, {})).toContain('Haste');
+  });
+
+  it('guards targeted-only Overload spells like Damn in getLegalActions and bot decisions (never advertises unpayable Overload)', () => {
+    const damn = makeCard({
+      name: 'Damn',
+      manaCost: '{B}{B}',
+      cmc: 2,
+      typeLine: 'Sorcery',
+      oracleText: "Destroy target creature. It can't be regenerated.\nOverload {2}{W}{W}",
+      colors: ['B'],
+      colorIdentity: ['W', 'B'],
+    });
+
+    // 4 Plains & 0 Swamps + opponent creature -> Damn MUST NOT be in castableSpellIds and bot MUST NOT emit illegal cast
+    const plainsOnly = makePodSandbox(
+      [
+        { card: damn, zone: 'hand' },
+        { card: CARDS.plains, zone: 'battlefield', count: 4 },
+      ],
+      [{ card: CARDS.grizzlyBears, zone: 'battlefield' }],
+      { p1Bot: true }
+    );
+    const damnId = findInstances(plainsOnly, (c) => c.card.name === 'Damn')[0].instanceId;
+    expect(getLegalActions(plainsOnly, 'p1').castableSpellIds).not.toContain(damnId);
+    const botAct = computeBotAction(plainsOnly, 'p1');
+    expect(botAct?.type === 'CAST_SPELL' && botAct.instanceId === damnId).toBe(false);
+
+    // 2 Swamps + opponent creature -> Damn IS castable for its base {B}{B} cost
+    const swampsOk = makePodSandbox(
+      [
+        { card: damn, zone: 'hand' },
+        { card: CARDS.swamp, zone: 'battlefield', count: 2 },
+      ],
+      [{ card: CARDS.grizzlyBears, zone: 'battlefield' }]
+    );
+    const damnOkId = findInstances(swampsOk, (c) => c.card.name === 'Damn')[0].instanceId;
+    expect(getLegalActions(swampsOk, 'p1').castableSpellIds).toContain(damnOkId);
+  });
+
+  it('enforces CR 601.2c single-target legality for base-only Overload spells (Cyclonic Rift & Vandalblast) while allowing targetless Overload', () => {
+    const hexproofBear = makeCard({
+      name: 'Gladecover Scout',
+      manaCost: '{G}',
+      cmc: 1,
+      typeLine: 'Creature — Elf Scout',
+      oracleText: 'Hexproof',
+      power: '1',
+      toughness: '1',
+      colors: ['G'],
+      keywords: ['Hexproof'],
+    });
+
+    // 1a. Base-only Cyclonic Rift (2 Islands) vs opponent with ONLY basic Forest -> NOT castable!
+    const riftNoTgt = makePodSandbox(
+      [
+        { card: CYCLONIC_RIFT, zone: 'hand' },
+        { card: CARDS.island, zone: 'battlefield', count: 2 },
+      ],
+      [{ card: CARDS.forest, zone: 'battlefield' }]
+    );
+    const riftNoTgtId = findInstances(riftNoTgt, (c) => c.card.name === 'Cyclonic Rift')[0].instanceId;
+    expect(getLegalActions(riftNoTgt, 'p1').castableSpellIds).not.toContain(riftNoTgtId);
+
+    // 1b. Base-only Cyclonic Rift (2 Islands) vs opponent with Hexproof creature + Forest -> NOT castable!
+    const riftHex = makePodSandbox(
+      [
+        { card: CYCLONIC_RIFT, zone: 'hand' },
+        { card: CARDS.island, zone: 'battlefield', count: 2 },
+      ],
+      [
+        { card: CARDS.forest, zone: 'battlefield' },
+        { card: hexproofBear, zone: 'battlefield' },
+      ]
+    );
+    const riftHexId = findInstances(riftHex, (c) => c.card.name === 'Cyclonic Rift')[0].instanceId;
+    expect(getLegalActions(riftHex, 'p1').castableSpellIds).not.toContain(riftHexId);
+
+    // 1c. Base-only Cyclonic Rift (2 Islands) vs opponent with targetable Grizzly Bears -> IS castable!
+    const riftWithTgt = makePodSandbox(
+      [
+        { card: CYCLONIC_RIFT, zone: 'hand' },
+        { card: CARDS.island, zone: 'battlefield', count: 2 },
+      ],
+      [{ card: CARDS.grizzlyBears, zone: 'battlefield' }]
+    );
+    const riftWithTgtId = findInstances(riftWithTgt, (c) => c.card.name === 'Cyclonic Rift')[0].instanceId;
+    expect(getLegalActions(riftWithTgt, 'p1').castableSpellIds).toContain(riftWithTgtId);
+
+    // 1d. Overloaded Cyclonic Rift (7 Islands) vs opponent with ONLY Forest -> IS castable (CR 702.96a: 0 targets needed)!
+    const riftOverload = makePodSandbox(
+      [
+        { card: CYCLONIC_RIFT, zone: 'hand' },
+        { card: CARDS.island, zone: 'battlefield', count: 7 },
+      ],
+      [{ card: CARDS.forest, zone: 'battlefield' }]
+    );
+    const riftOvId = findInstances(riftOverload, (c) => c.card.name === 'Cyclonic Rift')[0].instanceId;
+    expect(getLegalActions(riftOverload, 'p1').castableSpellIds).toContain(riftOvId);
+
+    // 2a. Base-only Vandalblast (1 Mountain) vs opponent with ONLY Forest -> NOT castable!
+    const vbNoTgt = makePodSandbox(
+      [
+        { card: VANDALBLAST, zone: 'hand' },
+        { card: CARDS.mountain, zone: 'battlefield', count: 1 },
+      ],
+      [{ card: CARDS.forest, zone: 'battlefield' }]
+    );
+    const vbNoTgtId = findInstances(vbNoTgt, (c) => c.card.name === 'Vandalblast')[0].instanceId;
+    expect(getLegalActions(vbNoTgt, 'p1').castableSpellIds).not.toContain(vbNoTgtId);
+
+    // 2b. Base-only Vandalblast (1 Mountain) vs opponent with Sol Ring -> IS castable!
+    const vbWithTgt = makePodSandbox(
+      [
+        { card: VANDALBLAST, zone: 'hand' },
+        { card: CARDS.mountain, zone: 'battlefield', count: 1 },
+      ],
+      [{ card: CARDS.solRing, zone: 'battlefield' }]
+    );
+    const vbWithTgtId = findInstances(vbWithTgt, (c) => c.card.name === 'Vandalblast')[0].instanceId;
+    expect(getLegalActions(vbWithTgt, 'p1').castableSpellIds).toContain(vbWithTgtId);
+
+    // 2c. Overloaded Vandalblast (5 Mountains) vs opponent with ONLY Forest -> IS castable!
+    const vbOverload = makePodSandbox(
+      [
+        { card: VANDALBLAST, zone: 'hand' },
+        { card: CARDS.mountain, zone: 'battlefield', count: 5 },
+      ],
+      [{ card: CARDS.forest, zone: 'battlefield' }]
+    );
+    const vbOvId = findInstances(vbOverload, (c) => c.card.name === 'Vandalblast')[0].instanceId;
+    expect(getLegalActions(vbOverload, 'p1').castableSpellIds).toContain(vbOvId);
   });
 });
