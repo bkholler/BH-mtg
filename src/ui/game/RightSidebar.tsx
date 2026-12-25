@@ -35,7 +35,12 @@ import {
   OracleTextView,
   STEP_LABELS,
 } from './helpers';
-import { getActiveCardFaceDisplay, isPermanentPhasedOutDisplay } from './manualPresets';
+import {
+  getActiveCardFaceDisplay,
+  getEffectiveCardTypeLineDisplay,
+  getManualCharacteristicSummaryDisplay,
+  isPermanentPhasedOutDisplay,
+} from './manualPresets';
 
 export type MobileSidebarTab = 'stack' | 'inspector' | 'log';
 
@@ -710,25 +715,28 @@ export function RightSidebar({
                     </p>
                   )}
 
-                  {/* Prominent Tabletop Assist action for manual / partial top-of-stack items */}
-                  {!isSpectator && isTop && (needsAssist || gameState.settings.rulesMode === 'full_manual') && (
-                    <div className="flex items-center gap-1 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenTabletopAssist();
-                        }}
-                        className="flex-1 inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-[10px] font-semibold cursor-pointer"
-                        style={{
-                          backgroundColor: 'rgba(251, 191, 36, 0.18)',
-                          color: 'var(--status-warning)',
-                          border: '1px solid rgba(251, 191, 36, 0.45)',
-                        }}
-                      >
-                        <Wrench className="w-3 h-3" />
-                        Resolve with Tabletop Assist
-                      </button>
+                  {/* Tabletop Assist & Stack Copy actions (available on ANY stack item in full_manual or top assist item!) */}
+                  {!isSpectator &&
+                    (gameState.settings.rulesMode === 'full_manual' || (isTop && needsAssist)) && (
+                    <div className="flex flex-wrap items-center gap-1 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                      {isTop && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenTabletopAssist();
+                          }}
+                          className="flex-1 inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-[10px] font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor: 'rgba(251, 191, 36, 0.18)',
+                            color: 'var(--status-warning)',
+                            border: '1px solid rgba(251, 191, 36, 0.45)',
+                          }}
+                        >
+                          <Wrench className="w-3 h-3" />
+                          Resolve with Tabletop Assist
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={(e) => {
@@ -759,6 +767,7 @@ export function RightSidebar({
                             type: 'MANUAL_RESOLVE_TOP_STACK',
                             playerId: myPlayerId,
                             mode: 'resolve',
+                            stackItemId: item.id,
                           });
                         }}
                         className="rounded px-2 py-1 text-[10px] font-medium cursor-pointer"
@@ -767,10 +776,56 @@ export function RightSidebar({
                           color: 'var(--status-success)',
                           border: '1px solid var(--border-subtle)',
                         }}
-                        title="Force-resolve top item off stack"
+                        title="Force-resolve this item off stack"
                       >
                         Done
                       </button>
+                      {gameState.settings.rulesMode === 'full_manual' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDispatchAction({
+                                type: 'MANUAL_RESOLVE_TOP_STACK',
+                                playerId: myPlayerId,
+                                mode: 'counter',
+                                stackItemId: item.id,
+                              });
+                            }}
+                            className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              color: 'var(--status-damage)',
+                              border: '1px solid var(--border-subtle)',
+                            }}
+                            title="Counter this item (put into graveyard)"
+                          >
+                            Counter
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDispatchAction({
+                                type: 'MANUAL_RESOLVE_TOP_STACK',
+                                playerId: myPlayerId,
+                                mode: 'to_hand',
+                                stackItemId: item.id,
+                              });
+                            }}
+                            className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                            style={{
+                              backgroundColor: 'var(--bg-surface)',
+                              color: 'var(--text-secondary)',
+                              border: '1px solid var(--border-subtle)',
+                            }}
+                            title="Return this spell to owner's hand (Narset's Reversal / Remand)"
+                          >
+                            Hand
+                          </button>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -875,6 +930,11 @@ export function RightSidebar({
                 : gameState.players.find((p) => p.id === inspectedInstance.attachedTo)?.name ?? null
               : null;
             const isPhasedOut = isPermanentPhasedOutDisplay(inspectedInstance);
+            const effTypeLine = getEffectiveCardTypeLineDisplay(inspectedInstance, gameState.turnNumber);
+            const charSummary = getManualCharacteristicSummaryDisplay(inspectedInstance, gameState.turnNumber);
+            const isStolen = inspectedInstance.ownerId !== inspectedInstance.controllerId;
+            const ownerName = gameState.players.find((p) => p.id === inspectedInstance.ownerId)?.name;
+            const controllerName = gameState.players.find((p) => p.id === inspectedInstance.controllerId)?.name;
 
             return (
             <div className="space-y-2.5">
@@ -902,20 +962,42 @@ export function RightSidebar({
 
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                    {isHiddenFaceDown ? 'Creature — Face-Down' : face.typeLine}
+                    {isHiddenFaceDown ? 'Creature — Face-Down' : effTypeLine}
                   </span>
                   <AutomationBadge tier={inspectedInstance.automationTier} />
                 </div>
 
                 <div className="text-[11px] font-mono flex flex-wrap gap-x-1.5 gap-y-0.5" style={{ color: 'var(--text-muted)' }}>
                   <span>Zone: {inspectedInstance.zone}</span>
+                  {isStolen && ownerName && controllerName && (
+                    <span style={{ color: '#c4b5fd' }}>
+                      · Owner: {ownerName} (Ctrl: {controllerName})
+                    </span>
+                  )}
                   {inspectedInstance.isCommander && <span>· Commander</span>}
                   {inspectedInstance.isToken && <span>· Token</span>}
                   {inspectedInstance.faceDown && <span style={{ color: '#c4b5fd' }}>· Face-Down (2/2)</span>}
                   {isPhasedOut && <span style={{ color: '#7dd3fc' }}>· Phased Out</span>}
                   {inspectedInstance.cantUntapNextUntap && <span style={{ color: '#7dd3fc' }}>· Doesn&apos;t Untap</span>}
                   {attachedLabel && <span style={{ color: '#93c5fd' }}>· Attached to {attachedLabel}</span>}
+                  {charSummary.colorBadge && (
+                    <span style={{ color: '#fbcfe8' }}>· {charSummary.colorBadge}</span>
+                  )}
                 </div>
+
+                {charSummary.abilitiesRemoved && (
+                  <div
+                    className="rounded px-2 py-1 text-[11px] font-semibold"
+                    style={{
+                      backgroundColor: 'rgba(248, 113, 113, 0.16)',
+                      color: '#fecdd3',
+                      border: '1px solid rgba(248, 113, 113, 0.4)',
+                    }}
+                  >
+                    Loses all abilities
+                    {charSummary.abilitiesRemovedUntilEot ? ' (until end of turn)' : ''}
+                  </div>
+                )}
 
                 {inspectedInstance.note && (
                   <div
@@ -984,7 +1066,9 @@ export function RightSidebar({
                     Face-down 2/2 creature with no abilities.
                   </span>
                 ) : face.oracleText ? (
-                  <OracleTextView text={face.oracleText} />
+                  <div className={charSummary.abilitiesRemoved ? 'opacity-45 line-through' : ''}>
+                    <OracleTextView text={face.oracleText} />
+                  </div>
                 ) : (
                   <span style={{ color: 'var(--text-muted)' }}>No rules text.</span>
                 )}

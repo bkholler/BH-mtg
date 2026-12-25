@@ -1363,6 +1363,25 @@ export function ManualTabletopToolbar({
               >
                 Peek Hand
               </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onDispatchAction({
+                    type: 'MANUAL_PEEK_LIBRARY',
+                    playerId: myPlayerId,
+                    targetPlayerId: targetPlayer.id,
+                    zone: 'exile',
+                    count: 'all',
+                    revealToAll: peekRevealAll,
+                  });
+                  setOpenPopover(null);
+                }}
+                className="col-span-2 rounded py-1.5 text-[11px] font-medium cursor-pointer"
+                style={{ backgroundColor: 'rgba(139, 92, 246, 0.14)', color: '#c4b5fd', border: '1px solid rgba(139, 92, 246, 0.35)' }}
+                title="Privately peek at target player's exiled cards (including face-down exile like Gonti / Evelyn / Thief of Sanity)"
+              >
+                Peek Exile (Incl. Face-Down)
+              </button>
             </div>
           </div>
 
@@ -1537,6 +1556,25 @@ export function ManualTabletopToolbar({
               style={{ backgroundColor: 'rgba(251, 191, 36, 0.18)', color: 'var(--status-warning)', border: '1px solid rgba(251, 191, 36, 0.4)' }}
             >
               Take Extra Turn
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onDispatchAction({
+                  type: 'MANUAL_PASS_TURN',
+                  playerId: myPlayerId,
+                  nextActivePlayerId: targetPlayer.id,
+                  queueExtraTurnOnly: true,
+                })
+              }
+              className="col-span-2 rounded py-1 text-[11px] font-medium cursor-pointer"
+              style={{ backgroundColor: 'var(--bg-elevated)', color: 'var(--status-warning)', border: '1px solid rgba(251, 191, 36, 0.3)' }}
+              title="Queue an extra turn for the selected player without ending the current turn"
+            >
+              Queue Extra Turn for {targetPlayer.name}
+              {gameState.extraTurnQueue && gameState.extraTurnQueue.length > 0
+                ? ` (${gameState.extraTurnQueue.length} queued)`
+                : ''}
             </button>
             <button
               type="button"

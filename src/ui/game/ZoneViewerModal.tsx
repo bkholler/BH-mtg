@@ -251,6 +251,32 @@ export function ZoneViewerModal({
                     ? 'Library order is hidden for multiplayer privacy.'
                     : 'Library order is hidden for multiplayer privacy. Peek Top N or Search Full Library below to inspect cards privately (logged transparently to the table).'}
               </p>
+              {!isSpectator && zone === 'exile' && isFullManual && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDispatchAction({
+                        type: 'MANUAL_PEEK_LIBRARY',
+                        playerId: myPlayerId,
+                        targetPlayerId: playerId,
+                        zone: 'exile',
+                        count: 'all',
+                      });
+                      onClose();
+                    }}
+                    className="inline-flex items-center gap-1 rounded px-3 py-1.5 text-xs font-semibold cursor-pointer"
+                    style={{
+                      backgroundColor: 'rgba(139, 92, 246, 0.2)',
+                      color: '#e9d5ff',
+                      border: '1px solid rgba(167, 139, 250, 0.45)',
+                    }}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    Peek Face-Down Exile
+                  </button>
+                </div>
+              )}
               {!isSpectator && zone === 'library' && (
                 <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                   <button
@@ -303,7 +329,7 @@ export function ZoneViewerModal({
               {!isSpectator && zone === 'exile' && (
                 <div className="flex flex-wrap items-center justify-start sm:justify-end gap-1.5 text-[10px] pb-1">
                   <span style={{ color: 'var(--text-muted)' }}>Quick Exile Counter:</span>
-                  {['time', 'collection', 'void', 'cage', 'hit'].map((ctr) => (
+                  {['time', 'collection', 'void', 'cage', 'hit', 'fellowship', 'page', 'quest', 'airbent'].map((ctr) => (
                     <button
                       key={ctr}
                       type="button"

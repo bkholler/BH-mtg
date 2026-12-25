@@ -13,7 +13,9 @@ import type {
 } from '@/types';
 import {
   createTokenCardInstance,
+  getEffectiveColors,
   getEffectiveKeywords,
+  getManualTypeOverride,
   hasKeyword,
   isActiveCreature,
   isCreature,
@@ -36,6 +38,7 @@ import {
   recordTurnLifeChange,
   recordTurnSpellCast,
   removeInternalTag,
+  removeInternalTagsByPrefix,
   removePermanentFromCombat,
   resetTurnStats,
   setInternalTag,
@@ -142,17 +145,33 @@ function getActiveFaceName(cardInst: CardInstance): string {
   return cardInst.card.name;
 }
 
-/** Privacy-safe display label for public log/event messages (masks face-down cards!). */
+/** True when a card's identity must stay masked in public game logs (face-down OR unrevealed hand/library). */
+function isCardIdentityHiddenPublicly(card: CardInstance): boolean {
+  if (card.faceDown) return true;
+  if (
+    (card.zone === 'hand' || card.zone === 'library') &&
+    !card.revealedToAll &&
+    !card.revealedTo?.includes('all')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Privacy-safe display label for public log/event messages (masks face-down AND unrevealed hand/library cards!). */
 function getPublicCardLabel(card: CardInstance): string {
   if (card.faceDown) {
     return card.zone === 'battlefield' ? 'Face-down permanent' : 'Face-down card';
   }
+  if (isCardIdentityHiddenPublicly(card)) {
+    return card.zone === 'hand' ? 'a card in hand' : 'a card in library';
+  }
   return getActiveFaceName(card);
 }
 
-/** Privacy-safe `cardName` metadata for public GameLogEntry (undefined when face-down). */
+/** Privacy-safe `cardName` metadata for public GameLogEntry (undefined when face-down or unrevealed hidden zone). */
 function getPublicLogCardName(card: CardInstance): string | undefined {
-  return card.faceDown ? undefined : getActiveFaceName(card);
+  return isCardIdentityHiddenPublicly(card) ? undefined : getActiveFaceName(card);
 }
 
 /** Remove `instanceId` from any open `activePeeks` once the card leaves that peeked zone (privacy safeguard). */
@@ -1396,14 +1415,15 @@ export function executeManualTabletopAction(
           ? Math.max(0, Math.min(faceCount - 1, safeInt(action.faceIndex, 0)))
           : (current + 1) % faceCount;
       card.activeFaceIndex = nextIndex;
-      const msg = card.faceDown
+      const hidden = isCardIdentityHiddenPublicly(card);
+      const msg = hidden
         ? `[Tabletop Assist] ${getPublicCardLabel(card)} toggled face.`
         : `[Tabletop Assist] ${card.card.name} flipped/transformed to face ${nextIndex + 1} (${getActiveFaceName(card)}).`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
         cardName: getPublicLogCardName(card),
-        instanceId: card.instanceId,
+        instanceId: hidden ? undefined : card.instanceId,
         isManualOverride: true,
       });
       return { ok: true };
@@ -1430,17 +1450,20 @@ export function executeManualTabletopAction(
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
           cardName: hideName ? undefined : card.card.name,
-          instanceId: card.instanceId,
+          instanceId: hideName ? undefined : card.instanceId,
           isManualOverride: true,
         });
       } else {
         card.visibleToPlayerIds = undefined;
-        const msg = `[Tabletop Assist] ${card.card.name} turned face-up.`;
+        const hiddenAfter = isCardIdentityHiddenPublicly(card);
+        const msg = hiddenAfter
+          ? `[Tabletop Assist] Turned ${getPublicCardLabel(card)} face-up.`
+          : `[Tabletop Assist] ${card.card.name} turned face-up.`;
         events.push(msg);
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
-          cardName: card.card.name,
-          instanceId: card.instanceId,
+          cardName: hiddenAfter ? undefined : card.card.name,
+          instanceId: hiddenAfter ? undefined : card.instanceId,
           isManualOverride: true,
         });
       }
@@ -1453,6 +1476,8 @@ export function executeManualTabletopAction(
       const cardLabel = getPublicCardLabel(card);
       if (action.targetId === null) {
         card.attachedTo = undefined;
+        removeInternalTag(card, 'attached_turn');
+        removeInternalTag(card, 'attached_seq');
         const msg = `[Tabletop Assist] Detached ${cardLabel}.`;
         events.push(msg);
         appendLog(next, 'manual', msg, {
@@ -1474,6 +1499,8 @@ export function executeManualTabletopAction(
       }
 
       card.attachedTo = action.targetId;
+      setInternalTag(card, 'attached_turn', String(next.turnNumber));
+      setInternalTag(card, 'attached_seq', String(next.actionSequence));
       const targetLabel = targetCard ? getPublicCardLabel(targetCard) : targetPlayer!.name;
       const msg = `[Tabletop Assist] Attached ${cardLabel} to ${targetLabel}.`;
       events.push(msg);
@@ -1741,7 +1768,7 @@ export function executeManualTabletopAction(
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
           cardName: logCardName,
-          instanceId: card.instanceId,
+          instanceId: logCardName ? card.instanceId : undefined,
           isManualOverride: true,
         });
         return { ok: true };
@@ -1767,7 +1794,7 @@ export function executeManualTabletopAction(
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
           cardName: logCardName,
-          instanceId: card.instanceId,
+          instanceId: logCardName ? card.instanceId : undefined,
           isManualOverride: true,
         });
         return { ok: true };
@@ -1789,7 +1816,7 @@ export function executeManualTabletopAction(
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
           cardName: logCardName,
-          instanceId: card.instanceId,
+          instanceId: logCardName ? card.instanceId : undefined,
           isManualOverride: true,
         });
         return { ok: true };
@@ -1811,7 +1838,7 @@ export function executeManualTabletopAction(
         appendLog(next, 'manual', msg, {
           actorPlayerId: action.playerId,
           cardName: logCardName,
-          instanceId: card.instanceId,
+          instanceId: logCardName ? card.instanceId : undefined,
           isManualOverride: true,
         });
         return { ok: true };
@@ -1829,7 +1856,211 @@ export function executeManualTabletopAction(
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
         cardName: logCardName,
-        instanceId: card.instanceId,
+        instanceId: logCardName ? card.instanceId : undefined,
+        isManualOverride: true,
+      });
+      return { ok: true };
+    }
+
+    case 'MANUAL_MODIFY_CHARACTERISTICS': {
+      const card = next.cards[action.instanceId];
+      if (!card) return { ok: false, error: 'Card not found.' };
+      const cardLabel = getPublicCardLabel(card);
+      const logCardName = getPublicLogCardName(card);
+      const parts: string[] = [];
+      const wubrg: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G'];
+      const sanitizeColors = (arr: readonly ManaColor[]): ManaColor[] =>
+        wubrg.filter((c) => arr.includes(c));
+      const sanitizeLine = (raw: string): string =>
+        raw.replace(/[\u0000-\u001f\u007f|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const sanitizeToken = (raw: string): string =>
+        raw.replace(/[\u0000-\u001f\u007f|,]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+
+      if (action.reset) {
+        removeInternalTagsByPrefix(card, 'manual_');
+        parts.push('characteristics reset');
+      }
+
+      if (action.colors === null) {
+        removeInternalTag(card, 'manual_colors');
+        removeInternalTag(card, 'manual_colors_exp');
+        parts.push('color override cleared');
+      } else if (action.colors !== undefined) {
+        const cleaned = sanitizeColors(action.colors);
+        setInternalTag(card, 'manual_colors', cleaned.length > 0 ? cleaned.join(',') : 'NONE');
+        if (action.untilEndOfTurn) {
+          setInternalTag(card, 'manual_colors_exp', String(next.turnNumber));
+        } else {
+          removeInternalTag(card, 'manual_colors_exp');
+        }
+        parts.push(
+          `colors set to ${cleaned.length > 0 ? cleaned.join('') : 'Colorless'}${
+            action.untilEndOfTurn ? ' until EOT' : ''
+          }`
+        );
+      } else if (action.addColors && action.addColors.length > 0) {
+        const base = getEffectiveColors(card, next.turnNumber);
+        const merged = sanitizeColors([...base, ...action.addColors]);
+        setInternalTag(card, 'manual_colors', merged.length > 0 ? merged.join(',') : 'NONE');
+        if (action.untilEndOfTurn) {
+          setInternalTag(card, 'manual_colors_exp', String(next.turnNumber));
+        } else {
+          removeInternalTag(card, 'manual_colors_exp');
+        }
+        parts.push(
+          `colors now ${merged.length > 0 ? merged.join('') : 'Colorless'}${
+            action.untilEndOfTurn ? ' until EOT' : ''
+          }`
+        );
+      }
+
+      if (action.typeLineOverride === null) {
+        removeInternalTag(card, 'manual_typeline');
+        const remAfter = getManualTypeOverride(card, next.turnNumber);
+        if (!remAfter) {
+          removeInternalTag(card, 'manual_type_exp');
+        }
+        parts.push('type line override cleared');
+      } else if (action.typeLineOverride !== undefined) {
+        const cleaned = sanitizeLine(action.typeLineOverride);
+        if (!cleaned) {
+          removeInternalTag(card, 'manual_typeline');
+        } else {
+          setInternalTag(card, 'manual_typeline', cleaned);
+          removeInternalTag(card, 'manual_add_types');
+          removeInternalTag(card, 'manual_rem_types');
+          if (action.untilEndOfTurn) {
+            setInternalTag(card, 'manual_type_exp', String(next.turnNumber));
+          } else {
+            removeInternalTag(card, 'manual_type_exp');
+          }
+          parts.push(`type line set to "${cleaned}"${action.untilEndOfTurn ? ' until EOT' : ''}`);
+        }
+      }
+
+      if (action.addTypes && action.addTypes.length > 0) {
+        const current = getManualTypeOverride(card, next.turnNumber);
+        const existingAdded = [...(current?.addedTypes ?? [])];
+        let existingRemoved = [...(current?.removedTypes ?? [])];
+        const addedLabels: string[] = [];
+        for (const raw of action.addTypes) {
+          const tok = sanitizeToken(raw);
+          if (!tok) continue;
+          const low = tok.toLowerCase();
+          existingRemoved = existingRemoved.filter((r) => r.toLowerCase() !== low);
+          if (!existingAdded.some((a) => a.toLowerCase() === low)) {
+            existingAdded.push(tok);
+          }
+          addedLabels.push(tok);
+        }
+        if (addedLabels.length > 0) {
+          setInternalTag(card, 'manual_add_types', existingAdded.join(','));
+          if (existingRemoved.length > 0) {
+            setInternalTag(card, 'manual_rem_types', existingRemoved.join(','));
+          } else {
+            removeInternalTag(card, 'manual_rem_types');
+          }
+          if (action.untilEndOfTurn) {
+            setInternalTag(card, 'manual_type_exp', String(next.turnNumber));
+          } else {
+            removeInternalTag(card, 'manual_type_exp');
+          }
+          parts.push(`added type(s) ${addedLabels.join(', ')}${action.untilEndOfTurn ? ' until EOT' : ''}`);
+        }
+      }
+
+      if (action.removeTypes && action.removeTypes.length > 0) {
+        const current = getManualTypeOverride(card, next.turnNumber);
+        let existingAdded = [...(current?.addedTypes ?? [])];
+        const existingRemoved = [...(current?.removedTypes ?? [])];
+        const removedLabels: string[] = [];
+        for (const raw of action.removeTypes) {
+          const tok = sanitizeToken(raw);
+          if (!tok) continue;
+          const low = tok.toLowerCase();
+          existingAdded = existingAdded.filter((a) => a.toLowerCase() !== low);
+          if (!existingRemoved.some((r) => r.toLowerCase() === low)) {
+            existingRemoved.push(tok);
+          }
+          removedLabels.push(tok);
+        }
+        if (removedLabels.length > 0) {
+          if (existingAdded.length > 0) {
+            setInternalTag(card, 'manual_add_types', existingAdded.join(','));
+          } else {
+            removeInternalTag(card, 'manual_add_types');
+          }
+          setInternalTag(card, 'manual_rem_types', existingRemoved.join(','));
+          if (action.untilEndOfTurn) {
+            setInternalTag(card, 'manual_type_exp', String(next.turnNumber));
+          } else {
+            removeInternalTag(card, 'manual_type_exp');
+          }
+          parts.push(`removed type(s) ${removedLabels.join(', ')}${action.untilEndOfTurn ? ' until EOT' : ''}`);
+        }
+      }
+
+      if (action.abilitiesRemoved === true) {
+        setInternalTag(card, 'manual_no_abilities', '1');
+        if (action.untilEndOfTurn) {
+          setInternalTag(card, 'manual_no_abilities_exp', String(next.turnNumber));
+        } else {
+          removeInternalTag(card, 'manual_no_abilities_exp');
+        }
+        parts.push(`loses all abilities${action.untilEndOfTurn ? ' until EOT' : ''}`);
+      } else if (action.abilitiesRemoved === false || action.abilitiesRemoved === null) {
+        removeInternalTag(card, 'manual_no_abilities');
+        removeInternalTag(card, 'manual_no_abilities_exp');
+        parts.push('abilities restored');
+      }
+
+      if (action.basePower !== undefined || action.baseToughness !== undefined) {
+        if (action.basePower === null) {
+          card.basePowerOverride = undefined;
+        } else if (action.basePower !== undefined && Number.isFinite(action.basePower)) {
+          card.basePowerOverride = Math.trunc(action.basePower);
+        }
+        if (action.baseToughness === null) {
+          card.baseToughnessOverride = undefined;
+        } else if (action.baseToughness !== undefined && Number.isFinite(action.baseToughness)) {
+          card.baseToughnessOverride = Math.trunc(action.baseToughness);
+        }
+        if (card.basePowerOverride === undefined && card.baseToughnessOverride === undefined) {
+          parts.push('base P/T reset');
+        } else {
+          parts.push(`base P/T ${card.basePowerOverride ?? '?'}/${card.baseToughnessOverride ?? '?'}`);
+        }
+      }
+
+      if (action.grantKeywords && action.grantKeywords.length > 0) {
+        const addedKws: string[] = [];
+        for (const rawKw of action.grantKeywords) {
+          const kw = sanitizeToken(rawKw);
+          if (!kw) continue;
+          const kwLower = kw.toLowerCase();
+          if (card.removedKeywords) {
+            const kept = card.removedKeywords.filter((k) => k.trim().toLowerCase() !== kwLower);
+            card.removedKeywords = kept.length > 0 ? kept : undefined;
+          }
+          const targetArr = action.untilEndOfTurn
+            ? (card.tempGrantedKeywords ??= [])
+            : card.grantedKeywords;
+          if (!targetArr.some((k) => k.trim().toLowerCase() === kwLower)) {
+            targetArr.push(kw);
+          }
+          addedKws.push(kw);
+        }
+        if (addedKws.length > 0) {
+          parts.push(`gained ${addedKws.join(', ')}${action.untilEndOfTurn ? ' until EOT' : ''}`);
+        }
+      }
+
+      const msg = `[Tabletop Assist] ${cardLabel}: ${parts.join('; ') || 'characteristics updated'}.`;
+      events.push(msg);
+      appendLog(next, 'manual', msg, {
+        actorPlayerId: action.playerId,
+        cardName: logCardName,
+        instanceId: logCardName ? card.instanceId : undefined,
         isManualOverride: true,
       });
       return { ok: true };
@@ -1868,14 +2099,18 @@ export function executeManualTabletopAction(
           : action.note.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 120);
       card.note = cleaned ? cleaned : undefined;
       const cardLabel = getPublicCardLabel(card);
+      const logCardName = getPublicLogCardName(card);
+      const hidden = isCardIdentityHiddenPublicly(card);
       const msg = card.note
-        ? `[Tabletop Assist] Note set on ${cardLabel}: "${card.note}".`
+        ? hidden
+          ? `[Tabletop Assist] Note updated on ${cardLabel}.`
+          : `[Tabletop Assist] Note set on ${cardLabel}: "${card.note}".`
         : `[Tabletop Assist] Cleared note on ${cardLabel}.`;
       events.push(msg);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: getPublicLogCardName(card),
-        instanceId: card.instanceId,
+        cardName: logCardName,
+        instanceId: hidden ? undefined : card.instanceId,
         isManualOverride: true,
       });
       return { ok: true };
@@ -2425,6 +2660,23 @@ export function executeManualTabletopAction(
         inst.tempPowerMod = 0;
         inst.tempToughnessMod = 0;
         inst.tempGrantedKeywords = [];
+        const colorExp = Number.parseInt(getInternalTagValue(inst, 'manual_colors_exp') ?? '', 10);
+        if (Number.isFinite(colorExp) && colorExp <= next.turnNumber) {
+          removeInternalTag(inst, 'manual_colors');
+          removeInternalTag(inst, 'manual_colors_exp');
+        }
+        const typeExp = Number.parseInt(getInternalTagValue(inst, 'manual_type_exp') ?? '', 10);
+        if (Number.isFinite(typeExp) && typeExp <= next.turnNumber) {
+          removeInternalTag(inst, 'manual_typeline');
+          removeInternalTag(inst, 'manual_add_types');
+          removeInternalTag(inst, 'manual_rem_types');
+          removeInternalTag(inst, 'manual_type_exp');
+        }
+        const abExp = Number.parseInt(getInternalTagValue(inst, 'manual_no_abilities_exp') ?? '', 10);
+        if (Number.isFinite(abExp) && abExp <= next.turnNumber) {
+          removeInternalTag(inst, 'manual_no_abilities');
+          removeInternalTag(inst, 'manual_no_abilities_exp');
+        }
         removeInternalTag(inst, 'deathtouch_damaged');
         removeInternalTag(inst, 'unblockable_eot');
       }
@@ -2532,10 +2784,11 @@ export function executeManualTabletopAction(
         card.cantUntapNextUntap ? "won't untap during next untap step" : 'will untap normally'
       }.`;
       events.push(msg);
+      const logCardName = getPublicLogCardName(card);
       appendLog(next, 'manual', msg, {
         actorPlayerId: action.playerId,
-        cardName: getPublicLogCardName(card),
-        instanceId: card.instanceId,
+        cardName: logCardName,
+        instanceId: logCardName ? card.instanceId : undefined,
         isManualOverride: true,
       });
       return { ok: true };

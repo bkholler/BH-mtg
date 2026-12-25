@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRightLeft,
+  Ban,
   BookOpen,
   Coins,
   Copy,
@@ -14,6 +15,7 @@ import {
   Layers,
   Link2,
   Loader2,
+  Palette,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -39,10 +41,16 @@ import {
   EXPANDED_TOKEN_PRESETS,
   getActiveCardFaceDisplay,
   getCardDisplayLabel,
+  getEffectiveCardColorsDisplay,
+  getEffectiveCardTypeLineDisplay,
+  getManualTypeLineOverrideDisplay,
+  isManualAbilitiesRemovedDisplay,
   isPermanentPhasedOutDisplay,
   QUICK_CARD_COUNTERS,
   QUICK_CARD_NOTES,
+  QUICK_CHARACTERISTIC_PRESETS,
   QUICK_KEYWORDS,
+  QUICK_MANUAL_TYPES,
   QUICK_PLAYER_COUNTERS,
 } from './manualPresets';
 
@@ -184,6 +192,8 @@ export function TabletopAssistDrawer({
   const [baseToughnessInput, setBaseToughnessInput] = useState(1);
   const [keywordInput, setKeywordInput] = useState('Flying');
   const [keywordUntilEot, setKeywordUntilEot] = useState(false);
+  const [charTypeLineInput, setCharTypeLineInput] = useState('');
+  const [charUntilEot, setCharUntilEot] = useState(false);
   const [attachTargetId, setAttachTargetId] = useState<string>('');
   const [noteInput, setNoteInput] = useState<string>('');
   const [customGroupName, setCustomGroupName] = useState('');
@@ -259,10 +269,15 @@ export function TabletopAssistDrawer({
     ? gameState.cards[activeCardId]
     : undefined;
 
+  const activeManualTypeLine = activeCard
+    ? getManualTypeLineOverrideDisplay(activeCard, gameState.turnNumber)
+    : '';
+
   useEffect(() => {
     setNoteInput(activeCard?.note ?? '');
     setAttachTargetId(activeCard?.attachedTo ?? '');
-  }, [activeCardId, activeCard?.note, activeCard?.attachedTo]);
+    setCharTypeLineInput(activeManualTypeLine);
+  }, [activeCardId, activeCard?.note, activeCard?.attachedTo, activeManualTypeLine]);
 
   if (!open) return null;
 
@@ -1576,6 +1591,7 @@ export function TabletopAssistDrawer({
                 Selected Card / Permanent
               </label>
               <select
+                aria-label="Selected card or permanent"
                 value={activeCardId ?? ''}
                 onChange={(e) => setOverrideCardId(e.target.value)}
                 className="w-full rounded-[var(--radius-sm)] px-2.5 py-1.5 text-xs outline-none"
@@ -2150,6 +2166,260 @@ export function TabletopAssistDrawer({
                   </div>
                 </div>
 
+                {/* Color, Type & Ability-Loss Overrides (Scuttlemutt, Liquimetal, Oko, Darksteel Mutation, Imprisoned in the Moon, Final Showdown, Enduring) */}
+                {activeCard.zone === 'battlefield' && (() => {
+                  const effColors = getEffectiveCardColorsDisplay(activeCard, gameState.turnNumber);
+                  const effTypeLine = getEffectiveCardTypeLineDisplay(activeCard, gameState.turnNumber);
+                  const abilitiesLost = isManualAbilitiesRemovedDisplay(activeCard, gameState.turnNumber);
+                  return (
+                    <div
+                      className="rounded-[var(--radius-md)] border p-3 space-y-2.5"
+                      style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold flex items-center gap-1" style={{ color: 'var(--text-primary)' }}>
+                          <Palette className="w-3.5 h-3.5" style={{ color: '#f472b6' }} />
+                          Color, Type &amp; Abilities
+                        </span>
+                        <label className="inline-flex items-center gap-1 text-[10px] cursor-pointer" style={{ color: 'var(--text-secondary)' }}>
+                          <input
+                            type="checkbox"
+                            checked={charUntilEot}
+                            onChange={(e) => setCharUntilEot(e.target.checked)}
+                          />
+                          Until EOT
+                        </label>
+                      </div>
+
+                      <div className="text-[10px] truncate" style={{ color: 'var(--text-muted)' }}>
+                        Current: <strong style={{ color: 'var(--text-secondary)' }}>{effTypeLine}</strong>
+                        {abilitiesLost ? ' · No Abilities' : ''}
+                      </div>
+
+                      {/* Color Toggles */}
+                      <div className="space-y-1">
+                        <span className="text-[10px] uppercase font-semibold block" style={{ color: 'var(--text-muted)' }}>
+                          Colors (Click to toggle)
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {(['W', 'U', 'B', 'R', 'G'] as ManaColor[]).map((c) => {
+                            const active = effColors.includes(c);
+                            return (
+                              <button
+                                key={c}
+                                type="button"
+                                onClick={() => {
+                                  const nextColors = active
+                                    ? effColors.filter((x) => x !== c)
+                                    : [...effColors, c];
+                                  onDispatchAction({
+                                    type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                                    playerId: myPlayerId,
+                                    instanceId: activeCard.instanceId,
+                                    colors: nextColors,
+                                    untilEndOfTurn: charUntilEot,
+                                  });
+                                }}
+                                className="w-6 h-6 rounded-full font-mono text-[10px] font-bold cursor-pointer"
+                                style={{
+                                  backgroundColor: active ? MANA_TOKEN_VAR[c] : 'var(--bg-canvas)',
+                                  color: active ? MANA_TEXT_COLOR[c] : 'var(--text-muted)',
+                                  border: `1px solid ${active ? 'transparent' : 'var(--border-strong)'}`,
+                                }}
+                                title={`Toggle ${c} color`}
+                              >
+                                {c}
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDispatchAction({
+                                type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                                playerId: myPlayerId,
+                                instanceId: activeCard.instanceId,
+                                colors: [],
+                                untilEndOfTurn: charUntilEot,
+                              })
+                            }
+                            className="rounded px-2 py-1 text-[10px] font-medium cursor-pointer"
+                            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}
+                          >
+                            Colorless
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDispatchAction({
+                                type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                                playerId: myPlayerId,
+                                instanceId: activeCard.instanceId,
+                                colors: null,
+                              })
+                            }
+                            className="rounded px-1.5 py-1 text-[10px] cursor-pointer"
+                            style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-muted)', border: '1px solid var(--border-subtle)' }}
+                          >
+                            Clr
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Type Line Override & Quick Type Chips */}
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap gap-1">
+                          {QUICK_MANUAL_TYPES.map((tp) => (
+                            <button
+                              key={tp}
+                              type="button"
+                              onClick={() =>
+                                onDispatchAction({
+                                  type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                                  playerId: myPlayerId,
+                                  instanceId: activeCard.instanceId,
+                                  addTypes: [tp],
+                                  untilEndOfTurn: charUntilEot,
+                                })
+                              }
+                              className="rounded px-1.5 py-0.5 text-[10px] cursor-pointer"
+                              style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-buff)', border: '1px solid var(--border-subtle)' }}
+                              title={`Add ${tp} in addition to its other types`}
+                            >
+                              +{tp}
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onDispatchAction({
+                                type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                                playerId: myPlayerId,
+                                instanceId: activeCard.instanceId,
+                                removeTypes: ['Creature'],
+                                untilEndOfTurn: charUntilEot,
+                              })
+                            }
+                            className="rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer"
+                            style={{ backgroundColor: 'rgba(248, 113, 113, 0.16)', color: 'var(--status-damage)', border: '1px solid rgba(248, 113, 113, 0.35)' }}
+                            title="Remove Creature type (Enduring Glimmers / Devotion Gods)"
+                          >
+                            -Creature
+                          </button>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="Type line override"
+                            value={charTypeLineInput}
+                            onChange={(e) => setCharTypeLineInput(e.target.value)}
+                            placeholder="Replace type line (e.g. Creature — Elk)..."
+                            className="flex-1 min-w-0 rounded px-2 py-1 text-xs outline-none"
+                            style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                          />
+                          <button
+                            type="button"
+                            disabled={!charTypeLineInput.trim()}
+                            onClick={() => {
+                              if (!charTypeLineInput.trim()) return;
+                              onDispatchAction({
+                                type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                                playerId: myPlayerId,
+                                instanceId: activeCard.instanceId,
+                                typeLineOverride: charTypeLineInput.trim(),
+                                untilEndOfTurn: charUntilEot,
+                              });
+                            }}
+                            className="rounded px-2.5 py-1 text-xs font-semibold cursor-pointer disabled:opacity-40"
+                            style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                          >
+                            Set Type
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Lose All Abilities + Reset */}
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onDispatchAction({
+                              type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                              playerId: myPlayerId,
+                              instanceId: activeCard.instanceId,
+                              abilitiesRemoved: !abilitiesLost,
+                              untilEndOfTurn: charUntilEot,
+                            })
+                          }
+                          className="inline-flex items-center justify-center gap-1 rounded py-1.5 text-[11px] font-semibold cursor-pointer"
+                          style={{
+                            backgroundColor: abilitiesLost
+                              ? 'rgba(52, 211, 153, 0.16)'
+                              : 'rgba(248, 113, 113, 0.16)',
+                            color: abilitiesLost ? 'var(--status-buff)' : 'var(--status-damage)',
+                            border: `1px solid ${abilitiesLost ? 'rgba(52, 211, 153, 0.35)' : 'rgba(248, 113, 113, 0.35)'}`,
+                          }}
+                        >
+                          <Ban className="w-3 h-3" />
+                          {abilitiesLost ? 'Restore Abilities' : 'Loses All Abilities'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCharTypeLineInput('');
+                            onDispatchAction({
+                              type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                              playerId: myPlayerId,
+                              instanceId: activeCard.instanceId,
+                              reset: true,
+                            });
+                          }}
+                          className="rounded py-1.5 text-[11px] font-medium cursor-pointer"
+                          style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-muted)', border: '1px solid var(--border-subtle)' }}
+                        >
+                          Reset Characteristics
+                        </button>
+                      </div>
+
+                      {/* 1-Click Common Transformation Presets */}
+                      <div className="space-y-1 pt-1 border-t" style={{ borderColor: 'var(--border-subtle)' }}>
+                        <span className="text-[10px] uppercase font-semibold block" style={{ color: 'var(--text-muted)' }}>
+                          Quick Transform Presets
+                        </span>
+                        <div className="flex flex-wrap gap-1">
+                          {QUICK_CHARACTERISTIC_PRESETS.map((preset) => (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              title={preset.title}
+                              onClick={() => {
+                                onDispatchAction({
+                                  type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                                  playerId: myPlayerId,
+                                  instanceId: activeCard.instanceId,
+                                  colors: preset.colors,
+                                  typeLineOverride: preset.typeLineOverride,
+                                  addTypes: preset.addTypes,
+                                  removeTypes: preset.removeTypes,
+                                  abilitiesRemoved: preset.abilitiesRemoved,
+                                  basePower: preset.basePower,
+                                  baseToughness: preset.baseToughness,
+                                  grantKeywords: preset.grantKeyword ? [preset.grantKeyword] : undefined,
+                                  untilEndOfTurn: preset.untilEndOfTurn ?? charUntilEot,
+                                });
+                              }}
+                              className="rounded px-1.5 py-0.5 text-[10px] cursor-pointer hover:brightness-110"
+                              style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Attach / Detach (Aura / Equipment / Curse to Permanent OR Player) */}
                 {activeCard.zone === 'battlefield' && (
                   <div
@@ -2311,11 +2581,20 @@ export function TabletopAssistDrawer({
                       Steal / Change Controller
                     </span>
                     <p className="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
-                      Current controller:{' '}
+                      Controller:{' '}
                       <strong>
                         {gameState.players.find((p) => p.id === activeCard.controllerId)?.name ??
                           activeCard.controllerId}
                       </strong>
+                      {activeCard.controllerId !== activeCard.ownerId && (
+                        <>
+                          {' · '}Owner:{' '}
+                          <strong style={{ color: '#c4b5fd' }}>
+                            {gameState.players.find((p) => p.id === activeCard.ownerId)?.name ??
+                              activeCard.ownerId}
+                          </strong>
+                        </>
+                      )}
                     </p>
                     <div className="flex flex-wrap sm:flex-nowrap gap-1.5">
                       <select
@@ -2332,6 +2611,9 @@ export function TabletopAssistDrawer({
                         {gameState.players.map((p) => (
                           <option key={p.id} value={p.id}>
                             {p.name} {p.id === myPlayerId ? '(You)' : ''}
+                            {activeCard.controllerId !== activeCard.ownerId && p.id === activeCard.ownerId
+                              ? ' (Owner)'
+                              : ''}
                           </option>
                         ))}
                       </select>
@@ -2352,6 +2634,31 @@ export function TabletopAssistDrawer({
                         Steal / Transfer
                       </button>
                     </div>
+                    {activeCard.controllerId !== activeCard.ownerId && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onDispatchAction({
+                            type: 'MANUAL_MOVE_CARD',
+                            playerId: myPlayerId,
+                            instanceId: activeCard.instanceId,
+                            toZone: 'battlefield',
+                            toOwnerId: activeCard.ownerId,
+                          })
+                        }
+                        className="w-full rounded py-1 text-[11px] font-semibold cursor-pointer"
+                        style={{
+                          backgroundColor: 'rgba(167, 139, 250, 0.16)',
+                          color: '#c4b5fd',
+                          border: '1px solid rgba(167, 139, 250, 0.35)',
+                        }}
+                      >
+                        Return Control to Owner (
+                        {gameState.players.find((p) => p.id === activeCard.ownerId)?.name ??
+                          activeCard.ownerId}
+                        )
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -2687,6 +2994,7 @@ export function TabletopAssistDrawer({
                 Card to Move
               </label>
               <select
+                aria-label="Selected card or permanent"
                 value={activeCardId ?? ''}
                 onChange={(e) => setOverrideCardId(e.target.value)}
                 className="w-full rounded-[var(--radius-sm)] px-2.5 py-1.5 text-xs outline-none"

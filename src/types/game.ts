@@ -839,6 +839,33 @@ export type GameAction =
       toughness: number | null;
     }
   | {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS';
+      playerId: string;
+      instanceId: string;
+      /** Set explicit colors (`[]` = colorless), or `null` to clear color override. */
+      colors?: ManaColor[] | null;
+      /** Add color(s) in addition to the permanent's current effective colors. */
+      addColors?: ManaColor[];
+      /** Set full replacement type line, or `null` to clear. */
+      typeLineOverride?: string | null;
+      /** Add card type(s) or subtype(s) in addition to existing types (e.g. ["Artifact"], ["Pirate"], ["Food"]). */
+      addTypes?: string[];
+      /** Remove card type(s) or subtype(s) (e.g. ["Creature"]). */
+      removeTypes?: string[];
+      /** Set/clear "loses all abilities" override (`true` = loses all abilities, `false`/`null` = clear). */
+      abilitiesRemoved?: boolean | null;
+      /** Optional atomic base power override (e.g. Darksteel Mutation 0/1, Oko 3/3 Elk). Pass `null` to clear. */
+      basePower?: number | null;
+      /** Optional atomic base toughness override. Pass `null` to clear. */
+      baseToughness?: number | null;
+      /** Optional atomic keywords to grant alongside this transformation (e.g. ["Indestructible"]). */
+      grantKeywords?: string[];
+      /** When true, overrides applied by this action expire automatically after the current turn. */
+      untilEndOfTurn?: boolean;
+      /** Clear all manual color, type, and ability-loss overrides on this permanent. */
+      reset?: boolean;
+    }
+  | {
       type: 'MANUAL_SET_DAMAGE';
       playerId: string;
       instanceId: string;

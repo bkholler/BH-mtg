@@ -1,6 +1,7 @@
 import React from 'react';
-import { Compass, Crown, Flame, Radiation, ScrollText, Shield, Sparkles, Zap } from 'lucide-react';
-import type { GameState, PlayerState } from '@/types';
+import { Compass, Crown, Flame, Link2, Radiation, ScrollText, Shield, Sparkles, Zap } from 'lucide-react';
+import type { CardInstance, GameState, PlayerState } from '@/types';
+import { getCardDisplayLabel, isPermanentPhasedOutDisplay } from './manualPresets';
 
 export interface PlayerMarkersBarProps {
   gameState: GameState;
@@ -24,6 +25,12 @@ export function PlayerMarkersBar({
   const ringLevel = markers?.ringLevelByPlayer?.[player.id] ?? 0;
   const hasCitysBlessing = Boolean(markers?.citysBlessingByPlayer?.[player.id]);
   const emblems = player.emblems ?? [];
+  const attachedCurses = gameState.zones.battlefield
+    .map((id) => gameState.cards[id])
+    .filter(
+      (c): c is CardInstance =>
+        Boolean(c && c.attachedTo === player.id && !isPermanentPhasedOutDisplay(c)),
+    );
   const counterEntries = Object.entries(player.playerCounters ?? {}).filter(
     ([key, val]) => val !== 0 && key !== 'poison',
   );
@@ -35,6 +42,7 @@ export function PlayerMarkersBar({
     ringLevel > 0 ||
     hasCitysBlessing ||
     emblems.length > 0 ||
+    attachedCurses.length > 0 ||
     counterEntries.length > 0;
 
   if (!hasAny) return null;
@@ -191,6 +199,30 @@ export function PlayerMarkersBar({
           <span className="truncate">Emblem: {emblem.name}</span>
         </span>
       ))}
+
+      {attachedCurses.map((curse) => {
+        const ctrlName =
+          gameState.players.find((p) => p.id === curse.controllerId)?.name ?? curse.controllerId;
+        const label = getCardDisplayLabel(curse);
+        return (
+          <span
+            key={curse.instanceId}
+            data-testid={`player-curse-${player.id}-${curse.instanceId}`}
+            className={`inline-flex items-center gap-0.5 rounded font-semibold leading-none max-w-[170px] truncate ${chipPad}`}
+            style={{
+              backgroundColor: 'rgba(168, 85, 247, 0.18)',
+              color: '#e9d5ff',
+              border: '1px solid rgba(192, 132, 252, 0.45)',
+            }}
+            title={`Enchanted by ${label} (controlled by ${ctrlName})${
+              curse.card.oracleText ? ` — ${curse.card.oracleText}` : ''
+            }`}
+          >
+            <Link2 className="w-2.5 h-2.5 shrink-0" />
+            <span className="truncate">{label}</span>
+          </span>
+        );
+      })}
     </div>
   );
 }

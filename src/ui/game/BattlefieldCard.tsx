@@ -44,7 +44,14 @@ import {
   MANA_TOKEN_VAR,
   ManaPips,
 } from './helpers';
-import { getActiveCardFaceDisplay, isPermanentPhasedOutDisplay } from './manualPresets';
+import {
+  getActiveCardFaceDisplay,
+  getEffectiveCardColorsDisplay,
+  getEffectiveCardTypeLineDisplay,
+  getManualCharacteristicSummaryDisplay,
+  hasActiveColorOverrideDisplay,
+  isPermanentPhasedOutDisplay,
+} from './manualPresets';
 
 export interface BattlefieldCardProps {
   gameState: GameState;
@@ -375,7 +382,9 @@ export function BattlefieldCard({
   const isFaceDown = Boolean(instance.faceDown);
   const canPrivatelyPeekFaceDown = isFaceDown && instance.card.name !== 'Hidden Card';
   const displayName = isFaceDown ? 'Face-Down Creature (2/2)' : faceDisplay.name;
-  const displayTypeLine = isFaceDown ? 'Creature (Face-Down 2/2)' : faceDisplay.typeLine;
+  const effTypeLine = getEffectiveCardTypeLineDisplay(instance, gameState.turnNumber);
+  const displayTypeLine = isFaceDown ? 'Creature (Face-Down 2/2)' : effTypeLine;
+  const charSummary = getManualCharacteristicSummaryDisplay(instance, gameState.turnNumber);
   const isPhasedOut = isPermanentPhasedOutDisplay(instance);
   const hasBasePtOverride =
     instance.basePowerOverride !== undefined || instance.baseToughnessOverride !== undefined;
@@ -396,7 +405,16 @@ export function BattlefieldCard({
 
   const artCropUrl = isFaceDown ? undefined : getCardArtUrl(instance.card, faceDisplay.faceIndex);
   const fullImgUrl = isFaceDown ? undefined : getCardFullImageUrl(instance.card, faceDisplay.faceIndex);
-  const accentColor = isFaceDown ? 'var(--mana-c)' : getCardAccentColor(instance.card);
+  const effectiveColors = getEffectiveCardColorsDisplay(instance, gameState.turnNumber);
+  const accentColor = isFaceDown
+    ? 'var(--mana-c)'
+    : hasActiveColorOverrideDisplay(instance, gameState.turnNumber)
+      ? effectiveColors.length === 0
+        ? 'var(--mana-c)'
+        : effectiveColors.length === 1
+          ? MANA_TOKEN_VAR[effectiveColors[0]]
+          : 'var(--status-warning)'
+      : getCardAccentColor(instance.card);
   const showCreatureStats =
     isFaceDown || hasBasePtOverride || pt !== null || isCreatureType(displayTypeLine);
   const loyaltyCount = instance.counters.loyalty;
@@ -934,6 +952,45 @@ export function BattlefieldCard({
                 >
                   <StickyNote className="w-2.5 h-2.5 shrink-0" />
                   <span className="truncate">{instance.note}</span>
+                </span>
+              )}
+              {charSummary.abilitiesRemoved && (
+                <span
+                  className="rounded px-1 py-0.5 text-[8px] font-bold uppercase leading-none"
+                  style={{
+                    backgroundColor: 'rgba(127, 29, 29, 0.94)',
+                    color: '#fecdd3',
+                    border: '1px solid rgba(248, 113, 113, 0.55)',
+                  }}
+                  title="Loses all abilities (manual override)"
+                >
+                  No Abilities
+                </span>
+              )}
+              {charSummary.colorBadge && (
+                <span
+                  className="rounded px-1 py-0.5 text-[8px] font-semibold leading-none"
+                  style={{
+                    backgroundColor: 'rgba(83, 24, 62, 0.92)',
+                    color: '#fbcfe8',
+                    border: '1px solid rgba(244, 114, 182, 0.5)',
+                  }}
+                  title={`Color override: ${charSummary.colorBadge}`}
+                >
+                  {charSummary.colorBadge}
+                </span>
+              )}
+              {charSummary.typeBadge && (
+                <span
+                  className="rounded px-1 py-0.5 text-[8px] font-semibold leading-none truncate max-w-[92px]"
+                  style={{
+                    backgroundColor: 'rgba(15, 23, 42, 0.94)',
+                    color: '#a5f3fc',
+                    border: '1px solid rgba(34, 211, 238, 0.45)',
+                  }}
+                  title={`Type override: ${effTypeLine}`}
+                >
+                  {charSummary.typeBadge}
                 </span>
               )}
               {goadInfo?.isGoaded && (
@@ -1833,6 +1890,42 @@ export function BattlefieldCard({
                 >
                   <StickyNote className="w-2.5 h-2.5 shrink-0" />
                   <span className="truncate">{instance.note}</span>
+                </span>
+              )}
+              {charSummary.abilitiesRemoved && (
+                <span
+                  className="rounded px-1 py-0.5 text-[9px] font-bold uppercase leading-none"
+                  style={{
+                    backgroundColor: 'rgba(248, 113, 113, 0.18)',
+                    color: '#fecdd3',
+                  }}
+                  title="Loses all abilities (manual override)"
+                >
+                  No Abilities
+                </span>
+              )}
+              {charSummary.colorBadge && (
+                <span
+                  className="rounded px-1 py-0.5 text-[9px] font-semibold leading-none"
+                  style={{
+                    backgroundColor: 'rgba(244, 114, 182, 0.18)',
+                    color: '#fbcfe8',
+                  }}
+                  title={`Color override: ${charSummary.colorBadge}`}
+                >
+                  {charSummary.colorBadge}
+                </span>
+              )}
+              {charSummary.typeBadge && (
+                <span
+                  className="rounded px-1 py-0.5 text-[9px] font-semibold leading-none truncate max-w-[116px]"
+                  style={{
+                    backgroundColor: 'rgba(34, 211, 238, 0.16)',
+                    color: '#a5f3fc',
+                  }}
+                  title={`Type override: ${effTypeLine}`}
+                >
+                  {charSummary.typeBadge}
                 </span>
               )}
               {instance.customGroup && (

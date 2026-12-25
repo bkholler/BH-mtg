@@ -1,5 +1,11 @@
 import type { CardData, CardInstance, GameState, ManaColor } from '@/types';
-import { effectBelongsToActiveFace, isCrewedVehicle } from './cardUtils';
+import {
+  effectBelongsToActiveFace,
+  getManualColorOverride,
+  getManualTypeOverride,
+  hasManualAbilitiesRemoved,
+  isCrewedVehicle,
+} from './cardUtils';
 import { compileCard } from './compiler';
 
 /**
@@ -4847,14 +4853,92 @@ export function evaluateContinuousEffects(
         }
       }
     }
+    // Manual Tabletop Layer 4 Type/Subtype Overrides (`__manual_typeline`, `__manual_add_types`, `__manual_rem_types`)
+    const manualType = getManualTypeOverride(w.instance, state.turnNumber);
+    if (manualType) {
+      if (manualType.typeLineOverride !== undefined) {
+        const parsed = parseTypeLine(manualType.typeLineOverride);
+        w.isTokenPrefix = parsed.isTokenPrefix;
+        w.supertypes = parsed.supertypes;
+        w.cardTypes = parsed.cardTypes;
+        w.subtypes = parsed.subtypes;
+        w.canonicalTypeLine = null;
+      }
+      for (const rawAdd of manualType.addedTypes) {
+        const tok = rawAdd.trim();
+        if (!tok) continue;
+        const titled = tok.charAt(0).toUpperCase() + tok.slice(1).toLowerCase();
+        if (KNOWN_SUPERTYPES.has(titled)) {
+          addUnique(w.supertypes, titled);
+        } else if (KNOWN_CARD_TYPES.has(titled)) {
+          addUnique(w.cardTypes, titled);
+        } else if (!w.subtypes.some((s) => s.toLowerCase() === tok.toLowerCase())) {
+          w.subtypes.push(tok);
+        }
+        w.canonicalTypeLine = null;
+      }
+      if (manualType.removedTypes.length > 0) {
+        const remSet = new Set(manualType.removedTypes.map((r) => r.trim().toLowerCase()).filter(Boolean));
+        w.supertypes = w.supertypes.filter((s) => !remSet.has(s.toLowerCase()));
+        w.cardTypes = w.cardTypes.filter((c) => !remSet.has(c.toLowerCase()));
+        w.subtypes = w.subtypes.filter((s) => !remSet.has(s.toLowerCase()));
+        w.canonicalTypeLine = null;
+      }
+      if (!w.cardTypes.includes('Creature')) {
+        w.layer4StrippedCreature = true;
+        w.power = null;
+        w.toughness = null;
+        w.basePower = null;
+        w.baseToughness = null;
+      }
+      w.appliedEffects.push({
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: 'Manual Type Override',
+        description: `Manual type override applied (${buildTypeLine(w.isTokenPrefix, w.supertypes, w.cardTypes, w.subtypes)}).`,
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 2 },
+      });
+    }
   }
 
   // Layer 5: Color-changing effects
   applyLayer5Effects(state, working);
 
+  // Manual Tabletop Layer 5 Color Overrides
+  for (const [instanceId, w] of working) {
+    if (w.phasedOut) continue;
+    const manualColors = getManualColorOverride(w.instance, state.turnNumber);
+    if (manualColors === null) continue;
+    w.colors = sortManaColors(manualColors, false);
+    w.appliedEffects.push({
+      layer: '5',
+      sourceInstanceId: instanceId,
+      sourceName: 'Manual Color Override',
+      description:
+        w.colors.length > 0 ? `Manual color override: ${w.colors.join('')}.` : 'Manual color override: Colorless.',
+      timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 2 },
+    });
+  }
+
   // Layer 6: Ability-adding and ability-removing effects (CR 613.8 dependency + CR 613.7 timestamp)
   const layer6Effects = collectLayer6Effects(state, working);
   resolveLayerEffectsWithDependencies(layer6Effects, working);
+
+  // Manual Tabletop Layer 6 "Loses All Abilities" Overrides
+  for (const [instanceId, w] of working) {
+    if (w.phasedOut || !hasManualAbilitiesRemoved(w.instance, state.turnNumber)) continue;
+    w.abilitiesRemoved = true;
+    w.keywords.clear();
+    for (const kw of w.instance.grantedKeywords) addKeywordToWorking(w, kw);
+    for (const kw of w.instance.tempGrantedKeywords ?? []) addKeywordToWorking(w, kw);
+    w.appliedEffects.push({
+      layer: '6',
+      sourceInstanceId: instanceId,
+      sourceName: 'Manual Ability Removal',
+      description: 'Loses all abilities (manual override).',
+      timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
+    });
+  }
 
   // Manual keyword removals (`removedKeywords`) strip printed, granted, and static keywords cleanly
   for (const [instanceId, w] of working) {

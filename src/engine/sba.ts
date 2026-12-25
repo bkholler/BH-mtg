@@ -2012,6 +2012,7 @@ export function moveCardToZone(
     card.removedKeywords = undefined;
     card.basePowerOverride = undefined;
     card.baseToughnessOverride = undefined;
+    removeInternalTagsByPrefix(card, 'manual_');
     card.phasedOut = undefined;
     card.cantUntapNextUntap = undefined;
     // Defer clearing `card.activeFaceIndex = undefined` until AFTER `onLeftBattlefield` / `onDied` hooks complete

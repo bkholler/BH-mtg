@@ -172,7 +172,8 @@ export function OpponentBoardModal({
     return (
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 sm:gap-3">
         {cards.map((inst) => {
-          const fullImg = getCardFullImageUrl(inst.card);
+          const isHiddenCard = inst.card.name === 'Hidden Card';
+          const fullImg = isHiddenCard ? undefined : getCardFullImageUrl(inst.card);
           const targetable = isCardTargetable(inst);
           return (
             <button
@@ -188,25 +189,33 @@ export function OpponentBoardModal({
               }}
               onMouseEnter={() => onInspectHover(inst.instanceId)}
               onMouseLeave={() => onInspectHover(null)}
-              onContextMenu={(e) => onCardContextMenu?.(e, inst)}
-              className="w-full rounded-[7px] border overflow-hidden text-left mtg-table-card cursor-pointer"
+              onContextMenu={(e) => !isHiddenCard && onCardContextMenu?.(e, inst)}
+              className="relative w-full rounded-[7px] border overflow-hidden text-left mtg-table-card cursor-pointer"
               style={{
                 backgroundColor: '#141821',
                 borderColor: targetable ? 'var(--accent-hover)' : 'rgba(255,255,255,0.1)',
               }}
             >
+              {inst.faceDown && (
+                <span
+                  className="absolute top-1.5 left-1.5 z-10 rounded px-1.5 py-0.5 text-[9px] font-bold uppercase"
+                  style={{ backgroundColor: 'rgba(88, 28, 135, 0.9)', color: '#e9d5ff' }}
+                >
+                  Face-Down
+                </span>
+              )}
               {fullImg ? (
                 <img src={fullImg} alt={inst.card.name} className="w-full aspect-[5/7] object-cover" />
               ) : (
                 <div className="aspect-[5/7] p-2.5 flex flex-col justify-between">
                   <div className="space-y-1">
                     <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
-                      {inst.card.name}
+                      {isHiddenCard ? 'Face-Down Card (Hidden)' : inst.card.name}
                     </div>
-                    <ManaPips manaCost={inst.card.manaCost} size="xs" />
+                    {!isHiddenCard && <ManaPips manaCost={inst.card.manaCost} size="xs" />}
                   </div>
                   <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                    {inst.card.typeLine}
+                    {isHiddenCard ? 'Private face-down card' : inst.card.typeLine}
                   </div>
                 </div>
               )}

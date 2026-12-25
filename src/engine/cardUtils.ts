@@ -192,8 +192,212 @@ export function getActiveFaceLoyalty(instance: CardInstance): string | undefined
   return card.loyalty;
 }
 
-/** True when `instance` is currently a Planeswalker on its active face (respecting clones, DFC `activeFaceIndex` & face-down). */
-export function isActivePlaneswalker(instance: CardInstance): boolean {
+const MANUAL_KNOWN_SUPERTYPES = new Set(['Basic', 'Legendary', 'Snow', 'World', 'Ongoing']);
+const MANUAL_KNOWN_CARD_TYPES = new Set([
+  'Artifact',
+  'Battle',
+  'Creature',
+  'Enchantment',
+  'Instant',
+  'Kindred',
+  'Land',
+  'Planeswalker',
+  'Sorcery',
+  'Tribal',
+]);
+const MANUAL_WUBRG_ORDER: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G'];
+
+const MANUAL_TAG_SEP = ' | ';
+
+/** Pure boundary-safe internal tag reader matching `sba.ts`'s `getInternalTagValue` without introducing a circular import. */
+function readManualNoteTag(notes: string | undefined, key: string): string | null {
+  if (!notes || notes.indexOf(key) === -1) return null;
+  const prefix = `__${key}:`;
+  let searchFrom = 0;
+  while (searchFrom < notes.length) {
+    const idx = notes.indexOf(prefix, searchFrom);
+    if (idx === -1) return null;
+    const atBoundary =
+      idx === 0 || (idx >= MANUAL_TAG_SEP.length && notes.slice(idx - MANUAL_TAG_SEP.length, idx) === MANUAL_TAG_SEP);
+    if (atBoundary) {
+      const start = idx + prefix.length;
+      const end = notes.indexOf(MANUAL_TAG_SEP, start);
+      return (end === -1 ? notes.slice(start) : notes.slice(start, end)).trim();
+    }
+    searchFrom = idx + 1;
+  }
+  return null;
+}
+
+function isManualTagExpired(notes: string | undefined, expKey: string, turnNumber?: number): boolean {
+  if (turnNumber === undefined) return false;
+  const raw = readManualNoteTag(notes, expKey);
+  if (raw === null) return false;
+  const exp = Number.parseInt(raw, 10);
+  return Number.isFinite(exp) && turnNumber > exp;
+}
+
+/** Return active manual Layer 5 color override (`[]` = colorless), or `null` when absent/expired. */
+export function getManualColorOverride(instance: CardInstance, turnNumber?: number): ManaColor[] | null {
+  const raw = readManualNoteTag(instance.notes, 'manual_colors');
+  if (raw === null) return null;
+  if (isManualTagExpired(instance.notes, 'manual_colors_exp', turnNumber)) return null;
+  if (raw === 'NONE' || raw === '') return [];
+  const tokens = raw.split(',').map((t) => t.trim());
+  return MANUAL_WUBRG_ORDER.filter((c) => tokens.includes(c));
+}
+
+/** Return true when `instance` has an active manual Layer 5 color override (respecting optional EOT turn expiry). */
+export function isManualColorOverrideActive(instance: CardInstance, turnNumber?: number): boolean {
+  return getManualColorOverride(instance, turnNumber) !== null;
+}
+
+export interface ManualTypeOverrideState {
+  typeLineOverride?: string;
+  addedTypes: string[];
+  removedTypes: string[];
+}
+
+/** Return active manual Layer 4 type/subtype override state, or `null` when absent/expired. */
+export function getManualTypeOverride(instance: CardInstance, turnNumber?: number): ManualTypeOverrideState | null {
+  const rawLine = readManualNoteTag(instance.notes, 'manual_typeline');
+  const rawAdd = readManualNoteTag(instance.notes, 'manual_add_types');
+  const rawRem = readManualNoteTag(instance.notes, 'manual_rem_types');
+  const addedTypes = rawAdd ? rawAdd.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  const removedTypes = rawRem ? rawRem.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  if (rawLine === null && addedTypes.length === 0 && removedTypes.length === 0) return null;
+  if (isManualTagExpired(instance.notes, 'manual_type_exp', turnNumber)) return null;
+  return {
+    typeLineOverride: rawLine ?? undefined,
+    addedTypes,
+    removedTypes,
+  };
+}
+
+/** Return true when `instance` has any active manual Layer 4 type/subtype override (respecting optional EOT turn expiry). */
+export function isManualTypeOverrideActive(instance: CardInstance, turnNumber?: number): boolean {
+  return getManualTypeOverride(instance, turnNumber) !== null;
+}
+
+/** Return true when `instance` has an active manual Layer 6 "loses all abilities" override (respecting optional EOT turn expiry). */
+export function hasManualAbilitiesRemoved(instance: CardInstance, turnNumber?: number): boolean {
+  if (readManualNoteTag(instance.notes, 'manual_no_abilities') !== '1') return false;
+  if (isManualTagExpired(instance.notes, 'manual_no_abilities_exp', turnNumber)) return false;
+  return true;
+}
+
+/** Return the permanent's effective colors in WUBRG order (honoring manual color overrides, face-down, and active DFC face). */
+export function getEffectiveColors(instance: CardInstance, turnNumber?: number): ManaColor[] {
+  const manualColors = getManualColorOverride(instance, turnNumber);
+  if (manualColors !== null) {
+    return manualColors;
+  }
+  if (instance.zone === 'battlefield' && instance.faceDown) return [];
+  const faceIdx = instance.activeFaceIndex ?? 0;
+  const faceColors =
+    instance.card.cardFaces && instance.card.cardFaces.length > 0
+      ? instance.card.cardFaces[faceIdx]?.colors ?? instance.card.colors
+      : instance.card.colors;
+  return MANUAL_WUBRG_ORDER.filter((c) => faceColors.includes(c));
+}
+
+function normalizeManualTypeToken(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const titled = trimmed.charAt(0).toUpperCase() + trimmed.slice(1).toLowerCase();
+  if (MANUAL_KNOWN_SUPERTYPES.has(titled) || MANUAL_KNOWN_CARD_TYPES.has(titled)) {
+    return titled;
+  }
+  return trimmed;
+}
+
+/** Return the permanent's effective type line (honoring manual Layer 4 type/subtype overrides, face-down, and active DFC face). */
+export function getEffectiveTypeLine(instance: CardInstance, turnNumber?: number): string {
+  const manualOverride = getManualTypeOverride(instance, turnNumber);
+  const baseLine =
+    manualOverride?.typeLineOverride !== undefined
+      ? manualOverride.typeLineOverride
+      : instance.zone === 'battlefield' && instance.faceDown
+        ? 'Creature'
+        : getActiveFaceTypeLine(instance);
+
+  if (
+    !manualOverride ||
+    (manualOverride.addedTypes.length === 0 && manualOverride.removedTypes.length === 0)
+  ) {
+    return baseLine;
+  }
+
+  const slashIdx = baseLine.indexOf('//');
+  const primary = (slashIdx >= 0 ? baseLine.slice(0, slashIdx) : baseLine).trim();
+  const parts = primary.split(/\s+[—–-]\s+/);
+  const leftRaw = (parts[0] ?? '').trim();
+  const rightRaw = (parts[1] ?? '').trim();
+
+  let isTokenPrefix = false;
+  const supertypes: string[] = [];
+  const cardTypes: string[] = [];
+  const subtypes: string[] = [];
+
+  for (const w of leftRaw.split(/\s+/)) {
+    if (!w) continue;
+    const norm = normalizeManualTypeToken(w);
+    if (norm.toLowerCase() === 'token') {
+      isTokenPrefix = true;
+    } else if (MANUAL_KNOWN_SUPERTYPES.has(norm)) {
+      if (!supertypes.some((s) => s.toLowerCase() === norm.toLowerCase())) supertypes.push(norm);
+    } else if (MANUAL_KNOWN_CARD_TYPES.has(norm)) {
+      if (!cardTypes.some((c) => c.toLowerCase() === norm.toLowerCase())) cardTypes.push(norm);
+    } else if (!cardTypes.some((c) => c.toLowerCase() === w.toLowerCase())) {
+      cardTypes.push(w);
+    }
+  }
+
+  if (rightRaw) {
+    const replaced = /\bTime\s+Lord\b/i.test(rightRaw)
+      ? rightRaw.replace(/\bTime\s+Lord\b/gi, 'Time_Lord')
+      : rightRaw;
+    for (const s of replaced.split(/\s+/)) {
+      if (!s) continue;
+      const sub = s === 'Time_Lord' ? 'Time Lord' : s;
+      if (!subtypes.some((e) => e.toLowerCase() === sub.toLowerCase())) subtypes.push(sub);
+    }
+  }
+
+  for (const rawAdd of manualOverride.addedTypes) {
+    const tok = normalizeManualTypeToken(rawAdd);
+    if (!tok) continue;
+    if (MANUAL_KNOWN_SUPERTYPES.has(tok)) {
+      if (!supertypes.some((s) => s.toLowerCase() === tok.toLowerCase())) supertypes.push(tok);
+    } else if (MANUAL_KNOWN_CARD_TYPES.has(tok)) {
+      if (!cardTypes.some((c) => c.toLowerCase() === tok.toLowerCase())) cardTypes.push(tok);
+    } else if (!subtypes.some((s) => s.toLowerCase() === tok.toLowerCase())) {
+      subtypes.push(tok);
+    }
+  }
+
+  if (manualOverride.removedTypes.length > 0) {
+    const remSet = new Set(manualOverride.removedTypes.map((r) => r.trim().toLowerCase()).filter(Boolean));
+    for (let i = supertypes.length - 1; i >= 0; i--) {
+      if (remSet.has(supertypes[i].toLowerCase())) supertypes.splice(i, 1);
+    }
+    for (let i = cardTypes.length - 1; i >= 0; i--) {
+      if (remSet.has(cardTypes[i].toLowerCase())) cardTypes.splice(i, 1);
+    }
+    for (let i = subtypes.length - 1; i >= 0; i--) {
+      if (remSet.has(subtypes[i].toLowerCase())) subtypes.splice(i, 1);
+    }
+  }
+
+  const leftOut = [...(isTokenPrefix ? ['Token'] : []), ...supertypes, ...cardTypes].join(' ');
+  return subtypes.length > 0 ? `${leftOut} — ${subtypes.join(' ')}` : leftOut;
+}
+
+/** True when `instance` is currently a Planeswalker on its active face (respecting manual overrides, clones, DFC `activeFaceIndex` & face-down). */
+export function isActivePlaneswalker(instance: CardInstance, turnNumber?: number): boolean {
+  if (isManualTypeOverrideActive(instance, turnNumber)) {
+    return /\bplaneswalker\b/i.test(getEffectiveTypeLine(instance, turnNumber));
+  }
   if (instance.faceDown) return false;
   if (
     instance.zone === 'battlefield' &&
@@ -210,20 +414,29 @@ export function isActivePlaneswalker(instance: CardInstance): boolean {
   return getActiveFaceTypeLine(instance).toLowerCase().includes('planeswalker');
 }
 
-/** True when `instance` is currently an Artifact on its active face. */
-export function isActiveArtifact(instance: CardInstance): boolean {
+/** True when `instance` is currently an Artifact on its active face (respecting manual type overrides). */
+export function isActiveArtifact(instance: CardInstance, turnNumber?: number): boolean {
+  if (isManualTypeOverrideActive(instance, turnNumber)) {
+    return /\bartifact\b/i.test(getEffectiveTypeLine(instance, turnNumber));
+  }
   if (instance.faceDown) return false;
   return getActiveFaceTypeLine(instance).toLowerCase().includes('artifact');
 }
 
-/** True when `instance` is currently an Enchantment on its active face. */
-export function isActiveEnchantment(instance: CardInstance): boolean {
+/** True when `instance` is currently an Enchantment on its active face (respecting manual type overrides). */
+export function isActiveEnchantment(instance: CardInstance, turnNumber?: number): boolean {
+  if (isManualTypeOverrideActive(instance, turnNumber)) {
+    return /\benchantment\b/i.test(getEffectiveTypeLine(instance, turnNumber));
+  }
   if (instance.faceDown) return false;
   return getActiveFaceTypeLine(instance).toLowerCase().includes('enchantment');
 }
 
-/** True when `instance` is currently Legendary on its active face. */
-export function isActiveLegendary(instance: CardInstance): boolean {
+/** True when `instance` is currently Legendary on its active face (respecting manual type overrides). */
+export function isActiveLegendary(instance: CardInstance, turnNumber?: number): boolean {
+  if (isManualTypeOverrideActive(instance, turnNumber)) {
+    return /\blegendary\b/i.test(getEffectiveTypeLine(instance, turnNumber));
+  }
   if (instance.faceDown) return false;
   return getActiveFaceTypeLine(instance).toLowerCase().includes('legendary');
 }
@@ -474,7 +687,10 @@ export function isLand(card: CardData): boolean {
   return (getCardTypeFlags(card).bits & BIT_LAND) !== 0;
 }
 
-export function isActiveLand(instance: CardInstance): boolean {
+export function isActiveLand(instance: CardInstance, turnNumber?: number): boolean {
+  if (isManualTypeOverrideActive(instance, turnNumber)) {
+    return /\bland\b/i.test(getEffectiveTypeLine(instance, turnNumber));
+  }
   if (instance.faceDown) return false;
   if (instance.activeFaceIndex === undefined) {
     return (getCardTypeFlags(instance.card).bits & BIT_LAND) !== 0;
@@ -505,8 +721,17 @@ export function isCrewedVehicle(instance: CardInstance, turnNumber: number): boo
   return false;
 }
 
-/** Return true when `instance` is currently a creature on the battlefield (including clones, crewed Vehicles, face-down creatures, base P/T animated permanents & transformed back faces). */
+/** Return true when `instance` is currently a creature on the battlefield (including manual type overrides, clones, crewed Vehicles, face-down creatures, base P/T animated permanents & transformed back faces). */
 export function isActiveCreature(instance: CardInstance, turnNumber: number): boolean {
+  const manualType = instance.zone === 'battlefield' ? getManualTypeOverride(instance, turnNumber) : null;
+  if (manualType) {
+    const effType = getEffectiveTypeLine(instance, turnNumber);
+    if (/\bcreature\b/i.test(effType)) return true;
+    const explicitlyRemovedCrea = manualType.removedTypes.some((t) => t.trim().toLowerCase() === 'creature');
+    if (explicitlyRemovedCrea || manualType.typeLineOverride !== undefined) {
+      return false;
+    }
+  }
   if (instance.zone === 'battlefield' && instance.faceDown) return true;
   if (
     instance.zone === 'battlefield' &&
@@ -877,6 +1102,9 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
         inst.activeFaceIndex !== undefined ||
         inst.basePowerOverride !== undefined ||
         inst.baseToughnessOverride !== undefined ||
+        isManualColorOverrideActive(inst, state.turnNumber) ||
+        isManualTypeOverrideActive(inst, state.turnNumber) ||
+        hasManualAbilitiesRemoved(inst, state.turnNumber) ||
         (inst.removedKeywords && inst.removedKeywords.length > 0) ||
         inst.card.power?.includes('*') ||
         inst.card.toughness?.includes('*') ||
@@ -918,6 +1146,9 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
       perm.activeFaceIndex !== undefined ||
       perm.basePowerOverride !== undefined ||
       perm.baseToughnessOverride !== undefined ||
+      isManualColorOverrideActive(perm, state.turnNumber) ||
+      isManualTypeOverrideActive(perm, state.turnNumber) ||
+      hasManualAbilitiesRemoved(perm, state.turnNumber) ||
       (perm.removedKeywords && perm.removedKeywords.length > 0) ||
       (perm.counters['__switch_pt'] ?? 0) > 0 ||
       (perm.counters['__sakashima_clone_active'] ?? 0) > 0 ||
@@ -988,6 +1219,8 @@ export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
       perm.faceDown ||
       perm.basePowerOverride !== undefined ||
       perm.baseToughnessOverride !== undefined ||
+      isManualTypeOverrideActive(perm, state.turnNumber) ||
+      hasManualAbilitiesRemoved(perm, state.turnNumber) ||
       (perm.removedKeywords && perm.removedKeywords.length > 0) ||
       (perm.counters['__switch_pt'] ?? 0) > 0 ||
       (perm.counters['__sakashima_clone_active'] ?? 0) > 0 ||
@@ -1595,6 +1828,14 @@ export function getEffectivePowerToughness(
     instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined;
   const isFaceDownOnBf = instance.zone === 'battlefield' && Boolean(instance.faceDown);
 
+  if (
+    instance.zone === 'battlefield' &&
+    isManualTypeOverrideActive(instance, state.turnNumber) &&
+    !isActiveCreature(instance, state.turnNumber)
+  ) {
+    return null;
+  }
+
   const isVehicleCard =
     !isCreature(instance.card) && instance.card.typeLine.toLowerCase().includes('vehicle');
   if (isVehicleCard && !isCrewedVehicle(instance, state.turnNumber) && !hasBaseOverride && !isFaceDownOnBf) {
@@ -1890,7 +2131,9 @@ export function getEffectiveKeywords(
     }
   };
 
-  if (!isFaceDownOnBf) {
+  const manualAbilitiesRemoved = hasManualAbilitiesRemoved(instance, state.turnNumber);
+
+  if (!isFaceDownOnBf && !manualAbilitiesRemoved) {
     for (const kw of instance.card.keywords) addKw(kw);
     for (const kw of activeFaceKeywords) addKw(kw);
   }
@@ -1949,10 +2192,12 @@ export function getPlayerBoardPower(state: GameState, playerId: string): number 
   let total = 0;
   let boardLayerMap: Record<string, LayerCharacteristicsView> | null | undefined;
   const boardReadBatch = {};
+  const isFullManual = state.settings.rulesMode === 'full_manual';
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || inst.controllerId !== playerId || !isCreature(inst.card)) continue;
+    if (!inst || inst.controllerId !== playerId) continue;
     if (
+      inst.phasedOut ||
       (inst.notes && inst.notes.includes('__phased_out:')) ||
       (inst.counters['__phased_out'] ?? 0) > 0 ||
       (inst.counters['phased_out'] ?? 0) > 0
@@ -1961,8 +2206,14 @@ export function getPlayerBoardPower(state: GameState, playerId: string): number 
     }
     if (boardLayerMap === undefined) {
       boardLayerMap =
-        layerBatchResolver && hasActiveLayerEffects(state) ? layerBatchResolver(state) : null;
+        !isFullManual && layerBatchResolver && hasActiveLayerEffects(state)
+          ? layerBatchResolver(state)
+          : null;
     }
+    const isCrea = boardLayerMap?.[id]
+      ? boardLayerMap[id].isCreature
+      : isActiveCreature(inst, state.turnNumber);
+    if (!isCrea) continue;
     const pt = getEffectivePowerToughness(state, id, boardLayerMap, boardReadBatch);
     if (pt) {
       total += Math.max(0, pt.power);

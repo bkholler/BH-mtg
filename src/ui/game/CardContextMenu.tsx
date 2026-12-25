@@ -2,12 +2,14 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRightLeft,
   ArrowUpRight,
+  Ban,
   ChevronRight,
   Copy,
   Eye,
   EyeOff,
   Ghost,
   Link2,
+  Palette,
   Plus,
   RefreshCw,
   RotateCw,
@@ -20,9 +22,12 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { CardInstance, GameAction, GameState, ZoneType } from '@/types';
+import type { CardInstance, GameAction, GameState, ManaColor, ZoneType } from '@/types';
+import { MANA_TEXT_COLOR, MANA_TOKEN_VAR } from './helpers';
 import {
   getActiveCardFaceDisplay,
+  getEffectiveCardColorsDisplay,
+  isManualAbilitiesRemovedDisplay,
   isPermanentPhasedOutDisplay,
   QUICK_CARD_COUNTERS,
   QUICK_CARD_NOTES,
@@ -45,7 +50,17 @@ export interface CardContextMenuProps {
   onDispatchAction: (action: GameAction) => void;
 }
 
-type SubPanel = 'none' | 'counters' | 'pt' | 'keywords' | 'attach' | 'control' | 'note' | 'move';
+type SubPanel =
+  | 'none'
+  | 'counters'
+  | 'pt'
+  | 'keywords'
+  | 'characteristics'
+  | 'clone'
+  | 'attach'
+  | 'control'
+  | 'note'
+  | 'move';
 
 /**
  * Cockatrice-style right-click context menu for ANY card in ANY zone
@@ -67,6 +82,8 @@ export function CardContextMenu({
   const [baseT, setBaseT] = useState(1);
   const [kwText, setKwText] = useState('Flying');
   const [noteText, setNoteText] = useState(instance?.note ?? '');
+  const [typeInput, setTypeInput] = useState('');
+  const [charEot, setCharEot] = useState(false);
   const [libDepth, setLibDepth] = useState(1);
   const [viewport, setViewport] = useState(() => ({
     w: typeof window !== 'undefined' ? window.innerWidth : 1280,
@@ -117,6 +134,13 @@ export function CardContextMenu({
     : face.name;
   const isPhasedOut = isPermanentPhasedOutDisplay(instance);
   const isBattlefield = instance.zone === 'battlefield';
+  const backFaceName = face.hasMultipleFaces
+    ? instance.card.cardFaces?.[1]?.name ?? 'Back Face'
+    : null;
+  const activeColors = getEffectiveCardColorsDisplay(instance, gameState.turnNumber);
+  const abilitiesRemoved = isManualAbilitiesRemovedDisplay(instance, gameState.turnNumber);
+  const isStolen = instance.ownerId !== instance.controllerId;
+  const ownerName = gameState.players.find((p) => p.id === instance.ownerId)?.name ?? instance.ownerId;
 
   // Clamp coordinates cleanly inside viewport (safe even on narrow windows)
   const vw = viewport.w || 1280;
@@ -138,7 +162,13 @@ export function CardContextMenu({
 
   const moveTo = (
     toZone: ZoneType,
-    opts?: { toOwnerId?: string; position?: 'top' | 'bottom' | number; tapped?: boolean; faceDown?: boolean },
+    opts?: {
+      toOwnerId?: string;
+      position?: 'top' | 'bottom' | number;
+      tapped?: boolean;
+      faceDown?: boolean;
+      activeFaceIndex?: number;
+    },
   ) => {
     dispatchAndClose({
       type: 'MANUAL_MOVE_CARD',
@@ -149,6 +179,7 @@ export function CardContextMenu({
       position: opts?.position,
       tapped: opts?.tapped,
       faceDown: opts?.faceDown,
+      activeFaceIndex: opts?.activeFaceIndex,
     });
   };
 
@@ -258,6 +289,34 @@ export function CardContextMenu({
               <RotateCw className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: 'var(--text-secondary)' }} />
               Play to Battlefield (Tapped)
             </button>
+            {backFaceName && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    moveTo('battlefield', { toOwnerId: myPlayerId, activeFaceIndex: 1 })
+                  }
+                  className={rowBtnClass}
+                  style={{ color: 'var(--status-warning)' }}
+                >
+                  <RefreshCw className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
+                  <span className="truncate">Play Back Face ({backFaceName})</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() =>
+                    moveTo('battlefield', { toOwnerId: myPlayerId, activeFaceIndex: 1, tapped: true })
+                  }
+                  className={rowBtnClass}
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  <RefreshCw className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
+                  <span className="truncate">Play Back Face Tapped ({backFaceName})</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               role="menuitem"
@@ -402,6 +461,88 @@ export function CardContextMenu({
               <Copy className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" />
               Clone (Token Copy)
             </button>
+            <button
+              type="button"
+              onClick={() => toggleSub('clone')}
+              className={subToggleBtnClass}
+            >
+              <span className="inline-flex items-center gap-2">
+                <Copy className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: 'var(--accent-hover)' }} />
+                Clone Variants (1/1, Non-Leg)...
+              </span>
+              <ChevronRight className={`w-4 h-4 md:w-3.5 md:h-3.5 shrink-0 transition-transform ${subPanel === 'clone' ? 'rotate-90' : ''}`} />
+            </button>
+            {subPanel === 'clone' && (
+              <div className="mx-1 my-1 rounded p-2 md:p-1.5 space-y-1 border text-xs md:text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                <button
+                  type="button"
+                  onClick={() =>
+                    dispatchAndClose({
+                      type: 'MANUAL_CLONE_PERMANENT',
+                      playerId: myPlayerId,
+                      instanceId: instance.instanceId,
+                      controllerId: myPlayerId,
+                      count: 1,
+                      basePowerOverride: 1,
+                      baseToughnessOverride: 1,
+                    })
+                  }
+                  className="w-full rounded px-2 py-1.5 md:py-1 text-left hover:bg-white/10 cursor-pointer"
+                >
+                  1/1 Token Copy (Offspring / Zinnia)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    dispatchAndClose({
+                      type: 'MANUAL_CLONE_PERMANENT',
+                      playerId: myPlayerId,
+                      instanceId: instance.instanceId,
+                      controllerId: myPlayerId,
+                      count: 1,
+                      makeNonLegendary: true,
+                    })
+                  }
+                  className="w-full rounded px-2 py-1.5 md:py-1 text-left hover:bg-white/10 cursor-pointer"
+                >
+                  Non-Legendary Copy (Sakashima / Spark Double)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    dispatchAndClose({
+                      type: 'MANUAL_CLONE_PERMANENT',
+                      playerId: myPlayerId,
+                      instanceId: instance.instanceId,
+                      controllerId: myPlayerId,
+                      count: 1,
+                      basePowerOverride: 1,
+                      baseToughnessOverride: 1,
+                      makeNonLegendary: true,
+                    })
+                  }
+                  className="w-full rounded px-2 py-1.5 md:py-1 text-left hover:bg-white/10 cursor-pointer"
+                >
+                  1/1 Non-Legendary Copy (Delina)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    dispatchAndClose({
+                      type: 'MANUAL_CLONE_PERMANENT',
+                      playerId: myPlayerId,
+                      instanceId: instance.instanceId,
+                      controllerId: myPlayerId,
+                      count: 3,
+                      tapped: true,
+                    })
+                  }
+                  className="w-full rounded px-2 py-1.5 md:py-1 text-left hover:bg-white/10 cursor-pointer"
+                >
+                  3x Tapped Copies (Myriad / Blade of Selves)
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -733,6 +874,184 @@ export function CardContextMenu({
                 </div>
               )}
 
+              {/* Color, Type & Abilities Overrides */}
+              <button
+                type="button"
+                onClick={() => toggleSub('characteristics')}
+                className={subToggleBtnClass}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Palette className="w-4 h-4 md:w-3.5 md:h-3.5 shrink-0" style={{ color: '#f472b6' }} />
+                  Color, Type &amp; Abilities
+                </span>
+                <ChevronRight className={`w-4 h-4 md:w-3.5 md:h-3.5 shrink-0 transition-transform ${subPanel === 'characteristics' ? 'rotate-90' : ''}`} />
+              </button>
+              {subPanel === 'characteristics' && (
+                <div className="mx-1 my-1 rounded p-2.5 md:p-2 space-y-2 md:space-y-1.5 border text-xs md:text-[10px]" style={{ backgroundColor: 'var(--bg-elevated)', borderColor: 'var(--border-subtle)' }}>
+                  <div className="flex items-center justify-between gap-1">
+                    <span style={{ color: 'var(--text-muted)' }}>Set Color:</span>
+                    <label className="inline-flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={charEot}
+                        onChange={(e) => setCharEot(e.target.checked)}
+                      />
+                      Until EOT
+                    </label>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(['W', 'U', 'B', 'R', 'G'] as ManaColor[]).map((c) => {
+                      const active = activeColors.includes(c);
+                      return (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() =>
+                            onDispatchAction({
+                              type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                              playerId: myPlayerId,
+                              instanceId: instance.instanceId,
+                              colors: [c],
+                              untilEndOfTurn: charEot,
+                            })
+                          }
+                          className="w-6 h-6 md:w-5 md:h-5 rounded-full font-mono text-[10px] font-bold cursor-pointer"
+                          style={{
+                            backgroundColor: active ? MANA_TOKEN_VAR[c] : 'var(--bg-surface)',
+                            color: active ? MANA_TEXT_COLOR[c] : 'var(--text-secondary)',
+                            border: `1px solid ${active ? 'var(--text-primary)' : 'var(--border-subtle)'}`,
+                          }}
+                          title={`Set color to ${c}`}
+                        >
+                          {c}
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                          playerId: myPlayerId,
+                          instanceId: instance.instanceId,
+                          colors: [],
+                          untilEndOfTurn: charEot,
+                        })
+                      }
+                      className="rounded px-1.5 py-0.5 cursor-pointer"
+                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-secondary)' }}
+                    >
+                      Colorless
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {(['Artifact', 'Enchantment', 'Creature', 'Pirate', 'Food'] as const).map((tp) => (
+                      <button
+                        key={tp}
+                        type="button"
+                        onClick={() =>
+                          onDispatchAction({
+                            type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                            playerId: myPlayerId,
+                            instanceId: instance.instanceId,
+                            addTypes: [tp],
+                            untilEndOfTurn: charEot,
+                          })
+                        }
+                        className="rounded px-1.5 py-0.5 cursor-pointer"
+                        style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-buff)' }}
+                      >
+                        +{tp}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onDispatchAction({
+                          type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                          playerId: myPlayerId,
+                          instanceId: instance.instanceId,
+                          removeTypes: ['Creature'],
+                          untilEndOfTurn: charEot,
+                        })
+                      }
+                      className="rounded px-1.5 py-0.5 cursor-pointer"
+                      style={{ backgroundColor: 'rgba(248, 113, 113, 0.16)', color: 'var(--status-damage)' }}
+                    >
+                      -Creature
+                    </button>
+                  </div>
+                  <div className="flex gap-1">
+                    <input
+                      type="text"
+                      aria-label="Context type or subtype override"
+                      value={typeInput}
+                      onChange={(e) => setTypeInput(e.target.value)}
+                      placeholder="Type line or subtype..."
+                      className="flex-1 min-w-0 rounded px-2 md:px-1.5 py-1 md:py-0.5 outline-none"
+                      style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
+                    />
+                    <button
+                      type="button"
+                      disabled={!typeInput.trim()}
+                      onClick={() => {
+                        if (!typeInput.trim()) return;
+                        dispatchAndClose({
+                          type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                          playerId: myPlayerId,
+                          instanceId: instance.instanceId,
+                          typeLineOverride: typeInput.trim(),
+                          untilEndOfTurn: charEot,
+                        });
+                      }}
+                      className="rounded px-2 py-1 md:py-0.5 font-semibold cursor-pointer disabled:opacity-40"
+                      style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                    >
+                      Set
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        dispatchAndClose({
+                          type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                          playerId: myPlayerId,
+                          instanceId: instance.instanceId,
+                          abilitiesRemoved: !abilitiesRemoved,
+                          untilEndOfTurn: charEot,
+                        })
+                      }
+                      className="inline-flex items-center justify-center gap-1 rounded py-1 font-semibold cursor-pointer"
+                      style={{
+                        backgroundColor: abilitiesRemoved
+                          ? 'rgba(52, 211, 153, 0.16)'
+                          : 'rgba(248, 113, 113, 0.18)',
+                        color: abilitiesRemoved ? 'var(--status-buff)' : 'var(--status-damage)',
+                      }}
+                    >
+                      <Ban className="w-3 h-3 shrink-0" />
+                      {abilitiesRemoved ? 'Restore Abilities' : 'Lose Abilities'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        dispatchAndClose({
+                          type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                          playerId: myPlayerId,
+                          instanceId: instance.instanceId,
+                          reset: true,
+                        })
+                      }
+                      className="rounded py-1 cursor-pointer"
+                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--text-muted)' }}
+                    >
+                      Reset All
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Attach / Detach */}
               <button
                 type="button"
@@ -777,8 +1096,13 @@ export function CardContextMenu({
                         })
                       }
                       className="w-full rounded px-2.5 md:px-2 py-1.5 md:py-0.5 text-left hover:bg-white/10 cursor-pointer truncate"
+                      style={
+                        instance.attachedTo === p.id
+                          ? { color: '#e9d5ff', fontWeight: 600 }
+                          : undefined
+                      }
                     >
-                      Player: {p.name}
+                      {instance.attachedTo === p.id ? '✓ ' : ''}Player (Curse): {p.name}
                     </button>
                   ))}
                   {battlefieldTargets.map((perm) => {
@@ -800,7 +1124,13 @@ export function CardContextMenu({
                           })
                         }
                         className="w-full rounded px-2.5 md:px-2 py-1.5 md:py-0.5 text-left hover:bg-white/10 cursor-pointer truncate"
+                        style={
+                          instance.attachedTo === perm.instanceId
+                            ? { color: '#93c5fd', fontWeight: 600 }
+                            : undefined
+                        }
                       >
+                        {instance.attachedTo === perm.instanceId ? '✓ ' : ''}
                         {permLabel}
                       </button>
                     );
@@ -829,7 +1159,9 @@ export function CardContextMenu({
                       onClick={() => moveTo('battlefield', { toOwnerId: p.id })}
                       className="w-full rounded px-2.5 md:px-2 py-2 md:py-1 text-left hover:bg-white/10 cursor-pointer"
                     >
-                      {p.name} {p.id === instance.controllerId ? '(Current)' : ''}
+                      {p.name}
+                      {p.id === instance.controllerId ? ' (Current)' : ''}
+                      {isStolen && p.id === instance.ownerId ? ' (Owner)' : ''}
                     </button>
                   ))}
                 </div>
@@ -927,11 +1259,11 @@ export function CardContextMenu({
                 <button type="button" onClick={() => moveTo('stack')} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--accent-hover)' }}>
                   Stack
                 </button>
-                <button type="button" onClick={() => moveTo('hand')} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
-                  Hand
+                <button type="button" onClick={() => moveTo('hand')} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer truncate" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                  {isStolen ? `Hand (${ownerName})` : 'Hand'}
                 </button>
-                <button type="button" onClick={() => moveTo('graveyard')} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)' }}>
-                  Graveyard
+                <button type="button" onClick={() => moveTo('graveyard')} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer truncate" style={{ backgroundColor: 'var(--bg-surface)' }}>
+                  {isStolen ? `GY (${ownerName})` : 'Graveyard'}
                 </button>
                 <button type="button" onClick={() => moveTo('exile')} className="rounded px-2 md:px-1.5 py-2 md:py-1 text-left cursor-pointer" style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-warning)' }}>
                   Exile

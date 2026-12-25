@@ -900,8 +900,10 @@ describe('Full Manual Tabletop UI & Controls', () => {
           myPlayerId="p1"
           isHost
           onDispatchAction={(action) => {
-            const res = applyAction(gs, action);
-            if (res.ok) setGs(res.state);
+            setGs((prev) => {
+              const res = applyAction(prev, action);
+              return res.ok ? res.state : prev;
+            });
           }}
           onExitGame={vi.fn()}
         />
@@ -1250,5 +1252,299 @@ describe('Full Manual Tabletop UI & Controls', () => {
     expect(screen.getByText(/Hidden Exile \(1 cards\)/i)).toBeInTheDocument();
     expect(screen.getByText(/exiled cards are face-down and hidden/i)).toBeInTheDocument();
     expect(screen.queryByText(/Library order is hidden/i)).not.toBeInTheDocument();
+  });
+
+  it('supports fdtomlin Full Manual UI controls: Curse chips on PlayerMarkersBar, MDFC Play Back Face, Clone Variants, Color/Type/Abilities presets, Return Control to Owner, non-top Stack Copy/Bounce, Peek Exile & Queue Extra Turn', () => {
+    const state = buildManualState();
+
+    // 1. Add a Curse attached to opponent p2, a stolen permanent owned by p2 controlled by p1, and an MDFC (Valki // Tibalt) in hand
+    const curseCard = makeCard({
+      name: 'Curse of Exhaustion',
+      manaCost: '{2}{W}{W}',
+      cmc: 4,
+      typeLine: 'Enchantment — Aura Curse',
+      oracleText: 'Enchant player\nEnchanted player can’t cast more than one spell each turn.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+    });
+    const valkiCard = makeCard({
+      name: 'Valki, God of Lies // Tibalt, Cosmic Impostor',
+      manaCost: '{1}{B}',
+      cmc: 2,
+      typeLine: 'Legendary Creature — God // Legendary Planeswalker — Tibalt',
+      oracleText: '',
+      colors: ['B'],
+      colorIdentity: ['B', 'R'],
+      layout: 'modal_dfc',
+      cardFaces: [
+        {
+          name: 'Valki, God of Lies',
+          manaCost: '{1}{B}',
+          typeLine: 'Legendary Creature — God',
+          oracleText: 'When Valki enters, each opponent reveals their hand.',
+          power: '2',
+          toughness: '1',
+          colors: ['B'],
+        },
+        {
+          name: 'Tibalt, Cosmic Impostor',
+          manaCost: '{5}{B}{R}',
+          typeLine: 'Legendary Planeswalker — Tibalt',
+          oracleText: 'As Tibalt enters, you get an emblem.',
+          loyalty: '5',
+          colors: ['B', 'R'],
+        },
+      ],
+    });
+    const stolenCard = makeCard({
+      name: 'Smothering Tithe',
+      manaCost: '{3}{W}',
+      cmc: 4,
+      typeLine: 'Enchantment',
+      oracleText: 'Whenever an opponent draws a card, that player may pay {2}.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+    });
+
+    state.cards['c-curse-ex'] = makeInstance('c-curse-ex', curseCard, 'p1', 'battlefield', {
+      attachedTo: 'p2',
+    });
+    state.cards['c-stolen-tithe'] = makeInstance('c-stolen-tithe', stolenCard, 'p2', 'battlefield', {
+      controllerId: 'p1',
+    });
+    state.cards['c-hand-valki'] = makeInstance('c-hand-valki', valkiCard, 'p1', 'hand');
+    state.zones.battlefield.push('c-curse-ex', 'c-stolen-tithe');
+    state.zones.hands.p1.push('c-hand-valki');
+
+    // Add 2 spells on the stack so we can verify NON-TOP stack item Copy & Hand bounce buttons!
+    state.stack = [
+      {
+        id: 'stk-bottom-1',
+        kind: 'spell',
+        sourceInstanceId: 'c-hand-sprite',
+        controllerId: 'p1',
+        cardName: 'Cyclonic Rift',
+        targets: [],
+        automationTier: 'manual',
+        compiledEffects: [],
+        requiresManualResolution: true,
+        createdAtTurn: 3,
+      },
+      {
+        id: 'stk-top-2',
+        kind: 'spell',
+        sourceInstanceId: 'c-maralen',
+        controllerId: 'p2',
+        cardName: 'Counterspell',
+        targets: [],
+        automationTier: 'manual',
+        compiledEffects: [],
+        requiresManualResolution: true,
+        createdAtTurn: 3,
+      },
+    ];
+
+    const onDispatch = vi.fn<(action: GameAction) => void>();
+    render(
+      <GameTableView
+        room={buildManualRoom('full_manual')}
+        gameState={state}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    // A. Curse attached to player p2 renders visibly in PlayerMarkersBar!
+    const curseChip = screen.getByTestId('player-curse-p2-c-curse-ex');
+    expect(curseChip).toHaveTextContent('Curse of Exhaustion');
+
+    // B. Right-click Valki // Tibalt in Hand -> 1-click Play Back Face (Tibalt, Cosmic Impostor) dispatches activeFaceIndex: 1
+    const handDock = screen.getByLabelText('Mana Pool and Hand');
+    fireEvent.contextMenu(within(handDock).getByText('Valki, God of Lies // Tibalt, Cosmic Impostor'));
+    const valkiMenu = screen.getByTestId('card-context-menu');
+    fireEvent.click(within(valkiMenu).getByRole('menuitem', { name: /^Play Back Face \(Tibalt, Cosmic Impostor\)$/i }));
+    expect(onDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'MANUAL_MOVE_CARD',
+        playerId: 'p1',
+        instanceId: 'c-hand-valki',
+        toZone: 'battlefield',
+        toOwnerId: 'p1',
+        activeFaceIndex: 1,
+      }),
+    );
+
+    // C. Right-click battlefield permanent -> Clone Variants -> 1/1 Token Copy (Offspring / Zinnia)
+    const yourBoard = screen.getByLabelText('Your Battlefield');
+    fireEvent.contextMenu(within(yourBoard).getByTitle(/^Maralen, Fae Ascendant/i));
+    let ctxMenu = screen.getByTestId('card-context-menu');
+    fireEvent.click(within(ctxMenu).getByRole('button', { name: /Clone Variants/i }));
+    fireEvent.click(within(ctxMenu).getByRole('button', { name: /1\/1 Token Copy \(Offspring \/ Zinnia\)/i }));
+    expect(onDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'MANUAL_CLONE_PERMANENT',
+        playerId: 'p1',
+        instanceId: 'c-maralen',
+        basePowerOverride: 1,
+        baseToughnessOverride: 1,
+      }),
+    );
+
+    // D. Right-click battlefield permanent -> Color, Type & Abilities -> +Artifact & Lose Abilities
+    fireEvent.contextMenu(within(yourBoard).getByTitle(/^Maralen, Fae Ascendant/i));
+    ctxMenu = screen.getByTestId('card-context-menu');
+    fireEvent.click(within(ctxMenu).getByRole('button', { name: /Color, Type & Abilities/i }));
+    fireEvent.click(within(ctxMenu).getByRole('button', { name: /^\+Artifact$/i }));
+    expect(onDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'MANUAL_MODIFY_CHARACTERISTICS',
+        playerId: 'p1',
+        instanceId: 'c-maralen',
+        addTypes: ['Artifact'],
+      }),
+    );
+    fireEvent.click(within(ctxMenu).getByRole('button', { name: /Lose Abilities/i }));
+    expect(onDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'MANUAL_MODIFY_CHARACTERISTICS',
+        playerId: 'p1',
+        instanceId: 'c-maralen',
+        abilitiesRemoved: true,
+      }),
+    );
+
+    // E. Non-top stack item (#1 Cyclonic Rift) exposes Copy & Hand buttons with explicit stackItemId!
+    const bottomStackCard = document.querySelector('[data-stack-id="stk-bottom-1"]') as HTMLElement;
+    expect(bottomStackCard).toBeTruthy();
+    fireEvent.click(within(bottomStackCard).getByRole('button', { name: /^Copy$/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'MANUAL_CLONE_PERMANENT',
+      playerId: 'p1',
+      stackItemId: 'stk-bottom-1',
+      controllerId: 'p1',
+    });
+    fireEvent.click(within(bottomStackCard).getByRole('button', { name: /^Hand$/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'MANUAL_RESOLVE_TOP_STACK',
+      playerId: 'p1',
+      mode: 'to_hand',
+      stackItemId: 'stk-bottom-1',
+    });
+
+    // F. TabletopAssistDrawer -> Card Mods -> select stolen Smothering Tithe -> Return Control to Owner + Darksteel Insect preset
+    fireEvent.click(screen.getByTitle(/Open Tabletop Assist manual controls/i));
+    const drawer = screen.getByLabelText('Tabletop Assist Controls');
+    fireEvent.click(within(drawer).getByRole('button', { name: /Card Mods/i }));
+    fireEvent.change(within(drawer).getByLabelText(/Selected card or permanent/i), {
+      target: { value: 'c-stolen-tithe' },
+    });
+    fireEvent.click(within(drawer).getByRole('button', { name: /Return Control to Owner \(Forest\)/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: 'c-stolen-tithe',
+      toZone: 'battlefield',
+      toOwnerId: 'p2',
+    });
+
+    fireEvent.click(within(drawer).getByRole('button', { name: /^Darksteel Insect$/i }));
+    expect(onDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'MANUAL_MODIFY_CHARACTERISTICS',
+        playerId: 'p1',
+        instanceId: 'c-stolen-tithe',
+        colors: [],
+        typeLineOverride: 'Artifact Creature — Insect',
+        abilitiesRemoved: true,
+        basePower: 0,
+        baseToughness: 1,
+        grantKeywords: ['Indestructible'],
+      }),
+    );
+
+    // G. ManualTabletopToolbar: Peek Exile (Incl. Face-Down) & Queue Extra Turn
+    const toolbar = screen.getByTestId('manual-tabletop-toolbar');
+    fireEvent.click(within(toolbar).getByRole('button', { name: /Library & Hand/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Peek Exile \(Incl\. Face-Down\)/i }));
+    expect(onDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'MANUAL_PEEK_LIBRARY',
+        playerId: 'p1',
+        zone: 'exile',
+        count: 'all',
+      }),
+    );
+
+    fireEvent.click(within(toolbar).getByRole('button', { name: /Phase \/ Turn/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Queue Extra Turn/i }));
+    expect(onDispatch).toHaveBeenCalledWith({
+      type: 'MANUAL_PASS_TURN',
+      playerId: 'p1',
+      nextActivePlayerId: 'p1',
+      queueExtraTurnOnly: true,
+    });
+  });
+
+  it('renders live manual Color/Type/Ability-Loss badges on BattlefieldCard and RightSidebar Card Inspector against the real reducer', () => {
+    const deck = makeTestDeck();
+    let initial = createSandboxGame({
+      roomId: 'live-char-overrides',
+      players: [
+        { id: 'p1', uid: 'p1', name: 'Ben', isBot: false, deck, clearOpeningHand: false },
+        { id: 'p2', uid: 'p2', name: 'Forest', isBot: false, deck, clearOpeningHand: false },
+      ],
+      settings: { ...DEFAULT_GAME_SETTINGS, rulesMode: 'full_manual' },
+    });
+    const cmdId = initial.players[0].commanders[0];
+    const moveRes = applyAction(initial, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p1',
+      instanceId: cmdId,
+      toZone: 'battlefield',
+      toOwnerId: 'p1',
+    });
+    expect(moveRes.ok).toBe(true);
+    if (!moveRes.ok) return;
+    initial = moveRes.state;
+
+    function LiveOverrideHarness() {
+      const [gs, setGs] = useState<GameState>(initial);
+      return (
+        <GameTableView
+          room={buildManualRoom('full_manual')}
+          gameState={gs}
+          myPlayerId="p1"
+          isHost
+          onDispatchAction={(action) => {
+            setGs((prev) => {
+              const res = applyAction(prev, action);
+              return res.ok ? res.state : prev;
+            });
+          }}
+          onExitGame={vi.fn()}
+        />
+      );
+    }
+
+    render(<LiveOverrideHarness />);
+
+    // Open Tabletop Assist -> Card Mods -> apply Darksteel Insect preset to Maralen via real engine!
+    fireEvent.click(screen.getByTitle(/Open Tabletop Assist manual controls/i));
+    const drawer = screen.getByLabelText('Tabletop Assist Controls');
+    fireEvent.click(within(drawer).getByRole('button', { name: /Card Mods/i }));
+    fireEvent.click(within(drawer).getByRole('button', { name: /^Darksteel Insect$/i }));
+
+    // Verify BattlefieldCard live badges (No Abilities, Colorless, Artifact Creature — Insect) persist cleanly!
+    const yourBoard = screen.getByLabelText('Your Battlefield');
+    expect(within(yourBoard).getByText('No Abilities')).toBeInTheDocument();
+    expect(within(yourBoard).getByText('Colorless')).toBeInTheDocument();
+    expect(within(yourBoard).getAllByText('Artifact Creature — Insect').length).toBeGreaterThanOrEqual(1);
+
+    // Close drawer, click card to inspect -> Card Inspector renders "Loses all abilities" banner & overridden type line!
+    fireEvent.click(within(drawer).getByRole('button', { name: /Close Tabletop Assist/i }));
+    fireEvent.click(within(yourBoard).getByTitle(/^Maralen, Fae Ascendant/i));
+    expect(screen.getAllByText(/^Loses all abilities$/i).length).toBeGreaterThanOrEqual(1);
   });
 });
