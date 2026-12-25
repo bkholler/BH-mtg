@@ -2343,40 +2343,88 @@ export function parseV4StaticLine(
     };
   }
 
-  // First-spell-each-turn cost reduction (e.g. Melek, Reforged Researcher: "The first instant or sorcery spell you cast each turn costs {3} less to cast.")
+  // First-spell-each-turn cost reduction (e.g. Melek, Radagast: "The first [category] spell you cast each turn costs {N} less to cast [and can be cast as though it had flash].")
   const firstSpellCostRed = costCleaned.match(
-    /^the\s+first\s+(?:(instant\s+or\s+sorcery|noncreature|creature|artifact|enchantment|legendary|historic|[A-Z][a-z]+)\s+)?spell\s+you\s+cast\s+each\s+turn\s+costs\s+\{(\d+)\}\s+less\s+to\s+cast\.?$/i
+    /^the\s+first\s+(?:([a-z\s]+?)\s+)?spell\s+you\s+cast\s+each\s+turn\s+costs\s+\{(\d+)\}\s+less\s+to\s+cast(?:\s+and\s+can\s+be\s+cast\s+as\s+though\s+it\s+had\s+flash)?\.?$/i
   );
   if (firstSpellCostRed) {
     const rawCat = (firstSpellCostRed[1] ?? 'any').toLowerCase().trim();
-    const cat =
-      rawCat === 'instant or sorcery'
-        ? 'instant_sorcery'
-        : rawCat === 'any'
-          ? 'any'
-          : singularizeTribe(rawCat);
+    const amt = firstSpellCostRed[2];
+    const grantsFlash = /as\s+though\s+it\s+had\s+flash/i.test(costCleaned);
+    const catMap: Record<string, string> = {
+      any: 'any',
+      noncreature: 'noncreature',
+      legendary: 'legendary',
+      equipment: 'equipment',
+      aura: 'aura',
+      commander: 'commander',
+      multicolored: 'multicolored',
+      instant: 'instant',
+      sorcery: 'sorcery',
+      'instant or sorcery': 'instant_sorcery',
+      creature: 'creature',
+      'creature spell with flying': 'flying_creature',
+      'creature with flying': 'flying_creature',
+      artifact: 'artifact',
+      enchantment: 'enchantment',
+      historic: 'historic',
+      white: 'W',
+      blue: 'U',
+      black: 'B',
+      red: 'R',
+      green: 'G',
+      colorless: 'colorless',
+    };
+    const cat = catMap[rawCat] ?? singularizeTribe(rawCat.replace(/\s+creature$/, ''));
+    const acts: CompiledEffectAction[] = [
+      { type: 'scripted_handler', scriptId: `v4:static:cost_reduce_first:${cat}:${amt}` },
+    ];
+    if (grantsFlash) {
+      acts.push({ type: 'scripted_handler', scriptId: 'v4:static:ability:first_creature_flash' });
+    }
     return {
       id: `v4_static_${++effectIdxRef.n}`,
       timing: 'static',
-      actions: [{ type: 'scripted_handler', scriptId: `v4:static:cost_reduce:first_${cat}:${firstSpellCostRed[2]}` }],
+      actions: acts,
       description: cleaned,
       tier: 'compiled',
     };
   }
 
-  // Dual-tribe cost reduction (e.g. Gagh Slinger: "Klingon spells and Warrior spells you cast cost {1} less to cast.")
+  // Dual-tribe / dual-color cost reduction (e.g. Gagh Slinger, Bannerets, Familiars: "X spells and Y spells you cast cost {N} less to cast.")
+  // Emit a SINGLE OR-joined rule (`c1|c2`) so dual-tribe/dual-color spells are reduced ONCE (not double-counted!).
   const dualTribeCostRed = costCleaned.match(
-    /^([A-Z][a-z]+)\s+spells\s+and\s+([A-Z][a-z]+)\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast\.?$/i
+    /^([A-Za-z]+)\s+spells\s+and\s+([A-Za-z]+)\s+spells\s+you\s+cast\s+cost\s+\{(\d+)\}\s+less\s+to\s+cast\.?$/i
   );
   if (dualTribeCostRed) {
-    const c1 = singularizeTribe(dualTribeCostRed[1].toLowerCase());
-    const c2 = singularizeTribe(dualTribeCostRed[2].toLowerCase());
+    const mapSingle = (raw: string): string => {
+      const r = raw.toLowerCase().trim();
+      const map: Record<string, string> = {
+        white: 'W',
+        blue: 'U',
+        black: 'B',
+        red: 'R',
+        green: 'G',
+        artifact: 'artifact',
+        enchantment: 'enchantment',
+        creature: 'creature',
+        instant: 'instant',
+        sorcery: 'sorcery',
+        noncreature: 'noncreature',
+        legendary: 'legendary',
+        historic: 'historic',
+        equipment: 'equipment',
+        aura: 'aura',
+      };
+      return map[r] ?? singularizeTribe(r);
+    };
+    const c1 = mapSingle(dualTribeCostRed[1]);
+    const c2 = mapSingle(dualTribeCostRed[2]);
     return {
       id: `v4_static_${++effectIdxRef.n}`,
       timing: 'static',
       actions: [
-        { type: 'scripted_handler', scriptId: `v4:static:cost_reduce:${c1}:${dualTribeCostRed[3]}` },
-        { type: 'scripted_handler', scriptId: `v4:static:cost_reduce:${c2}:${dualTribeCostRed[3]}` },
+        { type: 'scripted_handler', scriptId: `v4:static:cost_reduce:${c1}|${c2}:${dualTribeCostRed[3]}` },
       ],
       description: cleaned,
       tier: 'compiled',
@@ -2418,12 +2466,12 @@ export function parseV4StaticLine(
       black: 'B',
       red: 'R',
       green: 'G',
-      'white creature': 'W',
-      'blue creature': 'U',
-      'black creature': 'B',
-      'red creature': 'R',
-      'green creature': 'G',
-      colorless: 'any',
+      'white creature': 'white_creature',
+      'blue creature': 'blue_creature',
+      'black creature': 'black_creature',
+      'red creature': 'red_creature',
+      'green creature': 'green_creature',
+      colorless: 'colorless',
     };
     const cat = catMap[rawCat] ?? singularizeTribe(rawCat.replace(/\s+creature$/, ''));
     return {
@@ -2981,7 +3029,12 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   // Regenerate
   const regenMatch = optSelf.match(/^regenerate\s+(.+)$/i);
   if (regenMatch) {
-    const tgt = isSelfRef(regenMatch[1], card) ? 'self' : 'target_creature';
+    const rawTgt = regenMatch[1].trim();
+    const tgt = isSelfRef(rawTgt, card)
+      ? 'self'
+      : /^(?:each|all)\s+creatures?\s+you\s+control$/i.test(rawTgt)
+      ? 'own_creatures'
+      : 'target_creature';
     return [{ type: 'scripted_handler', scriptId: `v4:grant_eot:${tgt}:indestructible:+0/+0` }];
   }
 
@@ -3155,7 +3208,17 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   // "Put a land/creature card from your hand onto the battlefield [tapped]"
   if (/^put\s+(?:a|an|up\s+to\s+two|any\s+number\s+of)\s+(land|creature)\s+cards?\s+from\s+your\s+hand\s+onto\s+the\s+battlefield(?:\s+tapped)?$/i.test(optSelf)) {
     const isLandCard = /\bland\b/i.test(optSelf);
-    return [{ type: 'scripted_handler', scriptId: isLandCard ? 'additional_land_drop:1' : 'v4:static:ability:put_from_hand' }];
+    const isAnyNumber = /any\s+number\s+of/i.test(optSelf);
+    return [
+      {
+        type: 'scripted_handler',
+        scriptId: isLandCard
+          ? 'additional_land_drop:1'
+          : isAnyNumber
+          ? 'v4:put_from_hand:all_creatures'
+          : 'v4:put_from_hand:creature',
+      },
+    ];
   }
   if (/^return\s+it\s+to\s+its\s+owner's\s+hand$/i.test(optSelf)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:bounce:self' }];
@@ -3165,7 +3228,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
     return [{ type: 'scripted_handler', scriptId: `v4:reanimate:any:any:${tapped}:battlefield` }];
   }
   if (/^you\s+may\s+cast\s+spells\s+this\s+turn\s+as\s+though\s+they\s+had\s+flash$/i.test(text)) {
-    return [{ type: 'scripted_handler', scriptId: 'v4:static:ability:grant_flash' }];
+    return [{ type: 'scripted_handler', scriptId: 'v4:alchemists_refuge_flash' }];
   }
   if (/^you\s+have\s+no\s+maximum\s+hand\s+size\s+for\s+the\s+rest\s+of\s+the\s+game$/i.test(text)) {
     return [{ type: 'scripted_handler', scriptId: 'v4:static:ability:no_max_hand_size' }];
@@ -3905,7 +3968,7 @@ export function parseV4FullLine(
           id: `v4_class_lvl_${classUpgrade[2]}_${++effectIdxRef.n}`,
           timing: 'activated',
           activationCost: { mana: classUpgrade[1] },
-          actions: [{ type: 'scripted_handler', scriptId: `v4:static:ability:class_level_${classUpgrade[2]}` }],
+          actions: [{ type: 'scripted_handler', scriptId: `v4:class_level_up:${classUpgrade[2]}` }],
           description: cleaned,
           tier: 'compiled',
         },

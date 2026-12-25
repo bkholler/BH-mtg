@@ -488,7 +488,8 @@ export const MEDIUM_PUZZLES: PuzzleDefinition[] = [
           { attackerId: 'p1_llanowar', defendingPlayerId: P3 },
         ],
       },
-      pass(), // -> declare_blockers (both opps block optimally)
+      pass(), // -> declare_blockers (both opps block optimally; Elder Gargaroth block trigger goes on stack)
+      pass(), // -> Elder Gargaroth CR 509.4 block trigger resolves
       pass(), // -> combat_damage -> BOTH OPPS ELIMINATED!
     ],
     maxStepsHint: 4,

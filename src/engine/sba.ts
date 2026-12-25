@@ -1,4 +1,5 @@
 import type {
+  CardData,
   CardInstance,
   CardLastKnownInfo,
   GameLogCategory,
@@ -18,12 +19,12 @@ import {
   getEffectivePowerToughness,
   hasActiveLayerEffects,
   hasKeyword,
+  isActiveAura,
   isActiveCreature,
   isActiveLand,
   isActiveLegendary,
   isActivePlaneswalker,
   isArtifact,
-  isAura,
   isCreature,
   isEnchantment,
   isLand,
@@ -120,6 +121,13 @@ export interface ZoneTriggerHooks {
     controllerId: string,
     events: string[]
   ) => void;
+}
+
+const deletedTokenSnapshotsByState = new WeakMap<GameState, Map<string, CardData>>();
+
+/** Retrieve the LKI `CardData` of a token deleted during the current state mutation (CR 603.10a). */
+export function getDeletedTokenCardSnapshot(state: GameState, instanceId: string): CardData | undefined {
+  return deletedTokenSnapshotsByState.get(state)?.get(instanceId);
 }
 
 let zoneTriggerHooks: ZoneTriggerHooks | null = null;
@@ -779,8 +787,10 @@ export function ensureTurnStats(state: GameState): TurnStats {
 /** Reset all per-turn counters cleanly at the start of every turn. */
 export function resetTurnStats(state: GameState): void {
   state.turnStats = createEmptyTurnStats();
+  state.creaturesDiedThisTurn = 0;
   for (const p of state.players) {
     p.cardsCastThisTurn = 0;
+    p.castSpellIdsThisTurn = [];
     p.spellsCastThisTurn = 0;
     p.creaturesDiedThisTurn = 0;
     p.lifeGainedThisTurn = 0;
@@ -853,6 +863,7 @@ export function flushTriggerQueueAPNAP(
 export function recordTurnCreatureDied(state: GameState, controllerId: string): void {
   const stats = ensureTurnStats(state);
   stats.creaturesDiedThisTurn += 1;
+  state.creaturesDiedThisTurn = stats.creaturesDiedThisTurn;
   stats.creaturesDiedByPlayer[controllerId] = (stats.creaturesDiedByPlayer[controllerId] ?? 0) + 1;
   const player = state.players.find((p) => p.id === controllerId);
   if (player) {
@@ -1408,14 +1419,36 @@ export function moveCardToZone(
   // Remove from all zone arrays so a card can NEVER appear in two zones
   removeCardFromAllZones(state, instanceId);
 
+  // Track creatures dying this turn for Morbid / Purple Worm
+  if (fromZone === 'battlefield' && replacedZone === 'graveyard' && isActiveCreature(card, state.turnNumber)) {
+    state.creaturesDiedThisTurn = (state.creaturesDiedThisTurn ?? 0) + 1;
+  }
+
   let ltbExileReturns: string[] = [];
   let ltbReanimateSacHostId: string | undefined;
 
+  // If moving off the battlefield, clear transient battlefield state and detach any equipment/auras
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield') {
     if (!isLand(card.card) && !options.isManualOverride) {
       recordNonlandLeftThisTurn(state);
     }
     const prevAttachedTo = card.attachedTo;
+    // Return control of any permanent stolen "for as long as you control this creature" (e.g. Mind Flayer)
+    const stealPrefix = `__control_while_source_controlled:${instanceId}:`;
+    for (const bfId of state.zones.battlefield) {
+      const stolen = state.cards[bfId];
+      if (!stolen || !stolen.notes || !stolen.notes.includes(stealPrefix)) continue;
+      const tagVal = getInternalTagValue(stolen, 'control_while_source_controlled');
+      if (tagVal && tagVal.startsWith(`${instanceId}:`)) {
+        const origCtrl = tagVal.slice(instanceId.length + 1);
+        removeInternalTag(stolen, 'control_while_source_controlled');
+        if (origCtrl && stolen.controllerId !== origCtrl) {
+          stolen.controllerId = origCtrl;
+          stolen.summoningSick = isCreature(stolen.card);
+          removePermanentFromCombat(state, stolen.instanceId);
+        }
+      }
+    }
     // If this was a control-changing Aura leaving the battlefield, return host control to owner (CR 302.6 / 506.4)
     if (
       prevAttachedTo &&
@@ -1488,9 +1521,33 @@ export function moveCardToZone(
     removeInternalTag(card, 'sakashima_copy_tgh');
     removeInternalTag(card, 'sakashima_copy_kws');
     removeInternalTag(card, 'sakashima_copy_name');
-    removeInternalTag(card, 'not_a_creature');
+    removeInternalTag(card, 'sakashima_copy_source_id');
+    removeInternalTag(card, 'sakashima_copy_type');
+    removeInternalTag(card, 'sakashima_copy_legendary');
+    removeInternalTag(card, 'nonlegendary_clone');
+    removeInternalTag(card, 'etb_seq');
+    removeInternalTag(card, 'attached_turn');
+    removeInternalTag(card, 'attached_seq');
+    removeInternalTag(card, 'kodama_placed');
+    // Preserve whether Enduring Vitality died while already an enchantment-only (ONLY when going to graveyard!)
+    if (
+      replacedZone === 'graveyard' &&
+      card.card.name.trim().toLowerCase() === 'enduring vitality' &&
+      getInternalTagValue(card, 'enduring_enchantment_only') === '1'
+    ) {
+      setInternalTag(card, 'died_as_enchantment_only', '1');
+    } else if (replacedZone !== 'graveyard') {
+      removeInternalTag(card, 'died_as_enchantment_only');
+    }
+    removeInternalTag(card, 'enduring_enchantment_only');
+    removeInternalTag(card, 'added_subtype_bear');
     removeInternalTag(card, 'chosen_player');
     removeInternalTag(card, 'chosen_color');
+    removeInternalTag(card, 'animated_land_eot');
+    removeInternalTag(card, 'noted_types');
+    removeInternalTag(card, 'echo_pending');
+    removeInternalTag(card, 'control_while_source_controlled');
+    removeInternalTag(card, 'not_a_creature');
     removeInternalTag(card, 'corrupted_shape');
     removeInternalTag(card, 'whacker_p');
     removeInternalTag(card, 'whacker_t');
@@ -1632,6 +1689,12 @@ export function moveCardToZone(
   // CR 111.7 & 603.10a: Tokens leaving battlefield briefly enter destination (firing `dies` & `leaves_battlefield`) BEFORE ceasing to exist.
   // Keep LKI entry in `state.cards` while still referenced by a live stack ability / pending choice (pruned cleanly by SBA step 5 once resolved).
   if (card.isToken && replacedZone !== 'battlefield') {
+    let snapMap = deletedTokenSnapshotsByState.get(state);
+    if (!snapMap) {
+      snapMap = new Map<string, CardData>();
+      deletedTokenSnapshotsByState.set(state, snapMap);
+    }
+    snapMap.set(instanceId, card.card);
     card.zone = replacedZone;
     if (fromZone === 'stack') {
       removeInternalTag(card, 'cast_mana_spent');
@@ -1810,6 +1873,7 @@ export function moveCardToZone(
         card.summoningSick = isCreature(card.card);
         card.damageMarked = 0;
         card.enteredBattlefieldTurn = state.turnNumber;
+        setInternalTag(card, 'etb_seq', String(state.actionSequence));
         if (card.controllerId !== card.ownerId) {
           // Track direct entry under non-owner's control (e.g. reanimating opponent's creature -> CR 800.4a exile on leave)
           setInternalTag(card, 'entered_under_non_owner', '1');
@@ -2381,15 +2445,23 @@ export function runStateBasedActions(
       }
     }
 
-    // 3. Legend rule (CR 704.5j): keep newest duplicate legendary permanent
+    // 3. Legend rule (CR 704.5j): keep newest duplicate legendary permanent (honoring Clone copied names & Spark Double nonlegendary!)
     let legendsByControllerAndName: Map<string, string | string[]> | null = null;
     let hasDuplicateLegend = false;
     const bfForLegends = state.zones.battlefield;
     for (let i = 0; i < bfForLegends.length; i++) {
       const id = bfForLegends[i];
       const inst = state.cards[id];
-      if (!inst || isPhasedOut(inst) || !isLegendary(inst.card)) continue;
-      const key = `${inst.controllerId}::${inst.card.name.trim().toLowerCase()}`;
+      if (!inst || isPhasedOut(inst) || inst.faceDown) continue;
+      if (getInternalTagValue(inst, 'nonlegendary_clone') === '1') continue;
+      const isCloneActive = (inst.counters?.['__sakashima_clone_active'] ?? 0) > 0;
+      const copyLegTag = isCloneActive ? getInternalTagValue(inst, 'sakashima_copy_legendary') : null;
+      const effLegendary =
+        copyLegTag !== null ? copyLegTag === '1' : isLegendary(inst.card);
+      if (!effLegendary) continue;
+      const copyName = isCloneActive ? getInternalTagValue(inst, 'sakashima_copy_name') : null;
+      const effName = (copyName && copyName.trim() ? copyName : inst.card.name).trim().toLowerCase();
+      const key = `${inst.controllerId}::${effName}`;
       if (!legendsByControllerAndName) {
         legendsByControllerAndName = new Map();
         legendsByControllerAndName.set(key, id);
@@ -2436,12 +2508,17 @@ export function runStateBasedActions(
       const id = bfForAuras[i];
       const inst = state.cards[id];
       if (!inst || isPhasedOut(inst)) continue;
-      if (isAura(inst.card)) {
+      if (isActiveAura(inst)) {
+        const activeAuraTypeLine = getActiveFaceTypeLine(inst).toLowerCase();
+        const activeAuraOracle =
+          inst.activeFaceIndex !== undefined && inst.card.cardFaces?.[inst.activeFaceIndex]
+            ? inst.card.cardFaces[inst.activeFaceIndex].oracleText ?? ''
+            : inst.card.oracleText ?? '';
         const isAttachedToAlivePlayer = Boolean(
           inst.attachedTo &&
             state.players.some((p) => p.id === inst.attachedTo && !p.eliminated) &&
-            (/enchant\s+(?:target\s+)?(?:player|opponent)/i.test(inst.card.oracleText ?? '') ||
-              inst.card.typeLine.toLowerCase().includes('curse'))
+            (/enchant\s+(?:target\s+)?(?:player|opponent)/i.test(activeAuraOracle) ||
+              activeAuraTypeLine.includes('curse'))
         );
         if (isAttachedToAlivePlayer) {
           continue;

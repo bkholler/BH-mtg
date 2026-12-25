@@ -48,6 +48,11 @@ export interface DamageReplacementResult {
   finalAmount: number;
   prevented: boolean;
   appliedSources: string[];
+  /** If set (e.g. Ancient Adamantoise), damage is redirected to this creature on the battlefield. */
+  redirectToCreatureId?: string;
+  /** If set (Vigor), prevented damage is converted into this many +1/+1 counters on `vigorTargetId`. */
+  vigorTargetId?: string;
+  vigorCounterCount?: number;
   /** Populated when Deflecting Palm prevents damage and reflects that much damage to the source's controller. */
   reflectedDamage?: {
     amount: number;
@@ -362,7 +367,8 @@ export function getActiveCombatFogSource(state: GameState): string | null {
  */
 function isDamageUnpreventable(
   state: GameState,
-  computed: Record<string, ComputedCardCharacteristics>
+  computed: Record<string, ComputedCardCharacteristics>,
+  isCombat = false
 ): boolean {
   const extended = state as GameState & { damageCantBePreventedThisTurn?: boolean };
   if (extended.damageCantBePreventedThisTurn === true) return true;
@@ -373,6 +379,7 @@ function isDamageUnpreventable(
     if (!inst || !c || inst.faceDown || isPhasedOut(inst) || c.abilitiesRemoved) continue;
     const lower = (c.activeName !== undefined ? c.activeName : inst.card.name).trim().toLowerCase();
     if (lower === 'leyline of punishment') return true;
+    if (isCombat && (lower === 'frenzied baloth' || lower === 'questing beast')) return true;
   }
   return false;
 }
@@ -443,6 +450,8 @@ const ZONE_REPLACEMENT_BF_NAMES = new Set([
 
 const DAMAGE_REPLACEMENT_BF_NAMES = new Set([
   'leyline of punishment',
+  'frenzied baloth',
+  'questing beast',
   'glacial chasm',
   'solitary confinement',
   'fiery emancipation',
@@ -452,6 +461,8 @@ const DAMAGE_REPLACEMENT_BF_NAMES = new Set([
   'gratuitous violence',
   'solphim, mayhem dominus',
   'torbran, thane of red fell',
+  'ancient adamantoise',
+  'vigor',
 ]);
 
 const LIFE_REPLACEMENT_BF_NAMES = new Set([
@@ -892,6 +903,7 @@ const ELDRAZI_GRAVEYARD_SHUFFLERS = new Set([
   'emrakul, the aeons torn',
   'kozilek, butcher of truth',
   'ulamog, the infinite gyre',
+  'vigor',
 ]);
 
 /**
@@ -1165,9 +1177,11 @@ export function applyDamageReplacements(
     includeInstanceIds: sourceInstanceId ? [sourceInstanceId] : undefined,
   });
   const activePerms = getActiveBattlefieldPermanents(state, computed);
-  const unpreventable = isDamageUnpreventable(state, computed);
+  const unpreventable = isDamageUnpreventable(state, computed, isCombat);
 
-  // 1. Prevention effects (CR 615) — skipped only if damage can't be prevented
+  // 1. Prevention effects on original target (CR 615 & CR 616.1: affected player chooses prevention
+  //    like Teferi's Protection / The One Ring / Glacial Chasm / Solitary Confinement / Fog BEFORE
+  //    redirecting damage onto Ancient Adamantoise!) — skipped only if damage can't be prevented.
   if (!unpreventable) {
     if (target.kind === 'player') {
       const prot = hasProtectionFromEverything(state, target.id);
@@ -1211,6 +1225,25 @@ export function applyDamageReplacements(
     }
   }
 
+  // 1b. Ancient Adamantoise: "All damage that would be dealt to you and other permanents you control is dealt to this creature instead."
+  let effectiveTarget = target;
+  let redirectToCreatureId: string | undefined;
+  const origAffectedPlayerId =
+    target.kind === 'player' ? target.id : state.cards[target.id]?.controllerId ?? null;
+  if (origAffectedPlayerId) {
+    const adamantoise = activePerms.find(
+      ({ inst, comp, lowerName }) =>
+        lowerName === 'ancient adamantoise' &&
+        inst.controllerId === origAffectedPlayerId &&
+        comp.isCreature &&
+        !(target.kind === 'creature' && target.id === inst.instanceId)
+    );
+    if (adamantoise) {
+      redirectToCreatureId = adamantoise.inst.instanceId;
+      effectiveTarget = { kind: 'creature', id: adamantoise.inst.instanceId };
+    }
+  }
+
   // 2. Collect applicable damage multipliers and additive modifiers
   const sourceInst = sourceInstanceId ? state.cards[sourceInstanceId] ?? null : null;
   const sourceComp = sourceInstanceId ? computed[sourceInstanceId] ?? null : null;
@@ -1223,7 +1256,7 @@ export function applyDamageReplacements(
     : Boolean(sourceInst && parseCardTypeLine(sourceInst.card).cardTypes.includes('Creature'));
 
   const affectedPlayerId =
-    target.kind === 'player' ? target.id : state.cards[target.id]?.controllerId ?? null;
+    effectiveTarget.kind === 'player' ? effectiveTarget.id : state.cards[effectiveTarget.id]?.controllerId ?? null;
 
   const multipliers: Array<{ factor: number; source: string }> = [];
   const additives: Array<{ bonus: number; source: string }> = [];
@@ -1285,10 +1318,42 @@ export function applyDamageReplacements(
     appliedSources.push(a.source);
   }
 
+  if (redirectToCreatureId) {
+    appliedSources.push('Ancient Adamantoise');
+  }
+
+  // Vigor (CR 615): "If damage would be dealt to another creature you control, prevent that damage.
+  // Put a +1/+1 counter on that creature for each 1 damage prevented this way."
+  if (!unpreventable && effectiveTarget.kind === 'creature' && finalAmount > 0 && affectedPlayerId) {
+    const targetComp = computed[effectiveTarget.id];
+    const targetIsActualCreature =
+      targetComp ? targetComp.isCreature : Boolean(state.cards[effectiveTarget.id] && parseCardTypeLine(state.cards[effectiveTarget.id].card).cardTypes.includes('Creature'));
+    if (targetIsActualCreature) {
+      const vigor = activePerms.find(
+        ({ inst, lowerName }) =>
+          lowerName === 'vigor' &&
+          inst.controllerId === affectedPlayerId &&
+          inst.instanceId !== effectiveTarget.id
+      );
+      if (vigor) {
+        appliedSources.push(vigor.inst.card.name);
+        return {
+          finalAmount: 0,
+          prevented: true,
+          appliedSources,
+          redirectToCreatureId,
+          vigorTargetId: effectiveTarget.id,
+          vigorCounterCount: finalAmount,
+        };
+      }
+    }
+  }
+
   return {
     finalAmount,
     prevented: false,
     appliedSources,
+    redirectToCreatureId,
   };
 }
 
@@ -1382,6 +1447,7 @@ type SelfEntersTappedRule =
   | { kind: 'checkland'; subA: string; subB: string }
   | { kind: 'crowdland' }
   | { kind: 'fastland' }
+  | { kind: 'dnd_fastland' }
   | { kind: 'slowland' }
   | { kind: 'tangoland' }
   | { kind: 'revealland'; subA: string; subB: string }
@@ -1472,6 +1538,10 @@ function getSelfEntersTappedRule(card: CardData, activeFaceIndex?: number): Self
         `^(?:${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+fewer\\s+other\\s+lands|if\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands,\\s*${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped)`,
         'i'
       );
+      const dndFastlandRegex = new RegExp(
+        `^if\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands,\\s*${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped`,
+        'i'
+      );
       const slowlandRegex = new RegExp(
         `^${selfSubject}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+you\\s+control\\s+two\\s+or\\s+more\\s+other\\s+lands`,
         'i'
@@ -1531,6 +1601,10 @@ function getSelfEntersTappedRule(card: CardData, activeFaceIndex?: number): Self
         }
         if (fastlandRegex.test(line)) {
           rule = { kind: 'fastland' };
+          break;
+        }
+        if (dndFastlandRegex.test(line)) {
+          rule = { kind: 'dnd_fastland' };
           break;
         }
         if (slowlandRegex.test(line)) {
@@ -1617,6 +1691,7 @@ export function evaluateEnteredTapped(
     selfRule !== null &&
     (selfRule.kind === 'checkland' ||
       selfRule.kind === 'fastland' ||
+      selfRule.kind === 'dnd_fastland' ||
       selfRule.kind === 'slowland' ||
       selfRule.kind === 'tangoland' ||
       selfRule.kind === 'opp_lands_gte' ||
@@ -1773,6 +1848,22 @@ export function evaluateEnteredTapped(
           if (otherIsLand) otherLands += 1;
         }
         if (otherLands > 2) {
+          appliedSources.push(inst.card.name);
+        }
+        break;
+      }
+      case 'dnd_fastland': {
+        let otherLands = 0;
+        for (const bfId of state.zones.battlefield) {
+          if (bfId === instanceId) continue;
+          const other = state.cards[bfId];
+          if (!other || isPhasedOut(other) || other.controllerId !== inst.controllerId) continue;
+          const otherIsLand = computed
+            ? Boolean(computed[bfId]?.isLand)
+            : parseCardTypeLine(other.card).cardTypes.includes('Land');
+          if (otherIsLand) otherLands += 1;
+        }
+        if (otherLands >= 2) {
           appliedSources.push(inst.card.name);
         }
         break;

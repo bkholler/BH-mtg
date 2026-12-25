@@ -344,7 +344,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Growing Rites of Itlimoc // Itlimoc, Cradle of the Sun',
     () => [
       trigEff('t2k_growing_rites_etb', 'etb', [sh('v4:look_top:4:1:creature:hand')], 'When Growing Rites of Itlimoc enters, look at top 4 cards and put a creature card into your hand.'),
-      trigEff('t2k_growing_rites_end', 'end_step', [sh('v4:cond:creatures_gte_4:v4:transform_self')], 'At the beginning of your end step, if you control four or more creatures, transform Growing Rites of Itlimoc.'),
+      trigEff('t2k_growing_rites_end', 'end_step', [sh('v4:cond:not_is_transformed:v4:cond:creatures_gte_4:v4:transform_self')], 'At the beginning of your end step, if you control four or more creatures, transform Growing Rites of Itlimoc.'),
       manaEff('t2k_itlimoc_g', [{ type: 'add_mana', colors: ['G'], amount: 1 }], '{T}: Add {G}.'),
       manaEff('t2k_itlimoc_cradle', [sh('v4:mana_scaled:G:own_creatures')], '{T}: Add {G} for each creature you control.'),
     ],
@@ -536,7 +536,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Swarmyard',
     () => [
       manaEff('t2k_swarmyard_c', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
-      actEff('t2k_swarmyard_regen', { tap: true }, [sh('v4:grant_eot:target_creature:Indestructible:+0/+0')], '{T}: Regenerate target Insect, Rat, Spider, or Squirrel.'),
+      actEff('t2k_swarmyard_regen', { tap: true }, [sh('v4:swarmyard_regen')], '{T}: Regenerate target Insect, Rat, Spider, or Squirrel.'),
     ],
   ],
   [
@@ -1136,7 +1136,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Pest Infestation',
-    () => [spellEff('t2k_pest_infestation', [sh('v4:multi:v4:destroy:target_artifact_or_enchantment;;v4:tokens:Pest:1/1:BG:2x')], 'Destroy up to X target artifacts/enchantments; create 2X 1/1 Pest tokens.')],
+    () => [spellEff('t2k_pest_infestation', [sh('v4:pest_infestation')], 'Destroy up to X target artifacts/enchantments; create 2X 1/1 Pest tokens with "When this token dies, you gain 1 life."')],
   ],
   [
     'Decimate',
@@ -1549,7 +1549,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Ram Through',
-    () => [spellEff('t2k_ram_through', [sh('v4:bite')], "Target creature you control deals damage equal to its power to target creature you don't control.")],
+    () => [spellEff('t2k_ram_through', [sh('v4:ram_through')], "Target creature you control deals damage equal to its power to target creature you don't control. If it has trample, excess damage is dealt to that creature's controller.")],
   ],
   [
     "Hunter's Insight",
@@ -2301,7 +2301,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Eldrazi Monument',
     () => [
       staticEff('t2k_eldrazi_monument_anthem', [{ type: 'static_anthem', powerMod: 1, toughnessMod: 1, keywords: ['Flying', 'Indestructible'], scope: 'own_creatures' }], 'Creatures you control get +1/+1, flying, and indestructible.'),
-      trigEff('t2k_eldrazi_monument_upkeep', 'upkeep', [{ type: 'sacrifice', cardType: 'creature', count: 1, target: 'self' }], 'At your upkeep, sacrifice a creature (or sacrifice Eldrazi Monument).'),
+      trigEff('t2k_eldrazi_monument_upkeep', 'upkeep', [sh('v4:eldrazi_monument_upkeep')], 'At your upkeep, sacrifice a creature. If you cannot, sacrifice Eldrazi Monument.'),
     ],
   ],
   [
@@ -2372,7 +2372,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Twinning Staff',
     () => [
-      manualStaticEff('t2k_twinning_staff_static', 'Whenever you copy a spell, copy it an additional time.'),
+      staticEff('t2k_twinning_staff_static', [sh('v4:static:ability:twinning_staff_extra_copy')], 'Whenever you copy a spell, copy it an additional time.'),
       actEff('t2k_twinning_staff_copy', { mana: '{7}', tap: true }, [sh('v4:spell_copy:target_inst_sorc:1')], '{7}, {T}: Copy target instant or sorcery spell you control.'),
     ],
   ],
@@ -2595,7 +2595,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Beastmaster Ascension',
     () => [
       trigEff('t2k_beastmaster_asc_atk', 'attacks', [sh('v4:counters:self:quest:1')], 'Whenever a creature you control attacks, put a quest counter on Beastmaster Ascension.'),
-      manualStaticEff('t2k_beastmaster_asc_buff', 'As long as Beastmaster Ascension has 7+ quest counters, creatures you control get +5/+5.'),
+      staticEff('t2k_beastmaster_asc_buff', [sh('v4:static:ability:beastmaster_ascension_anthem')], 'As long as Beastmaster Ascension has 7+ quest counters, creatures you control get +5/+5.'),
     ],
   ],
   [
@@ -2615,7 +2615,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Tribute to the World Tree',
-    () => [trigEff('t2k_tribute_world_tree_etb', 'etb', [sh('v4:multi:v4:draw:self:1;;v4:counters:own_creatures:+1/+1:2')], 'Whenever a creature you control enters, draw a card if power >= 3, else put two +1/+1 counters on it.')],
+    () => [trigEff('t2k_tribute_world_tree_etb', 'etb', [sh('v4:tribute_to_world_tree')], 'Whenever a creature you control enters, draw a card if its power is 3 or greater. Otherwise, put two +1/+1 counters on it.')],
   ],
   [
     'Cryptolith Rite',
@@ -2710,7 +2710,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     "Kenrith's Transformation",
     () => [
       trigEff('t2k_kenriths_transform_etb', 'etb', [{ type: 'draw', amount: 1, target: 'self' }], "When Kenrith's Transformation enters, draw a card."),
-      manualStaticEff('t2k_kenriths_transform_elk', 'Enchanted creature loses all abilities and is a 3/3 green Elk.'),
+      staticEff('t2k_kenriths_transform_elk', [sh('v4:static:ability:kenriths_transformation_aura')], 'Enchanted creature loses all abilities and is a 3/3 green Elk.'),
     ],
   ],
   [
@@ -3184,7 +3184,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Song of the Dryads',
-    () => [manualStaticEff('t2k_song_of_dryads', 'Enchanted permanent is a colorless Forest land.')],
+    () => [staticEff('t2k_song_of_dryads', [sh('v4:static:ability:song_of_the_dryads_aura')], 'Enchanted permanent is a colorless Forest land and loses all other card types and abilities.')],
   ],
   [
     'Mana Reflection',
@@ -3357,7 +3357,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Champion of Lambholt',
     () => [
-      manualStaticEff('t2k_champion_lambholt_evade', 'Creatures with power less than Champion of Lambholt cant block your creatures.'),
+      staticEff('t2k_champion_lambholt_evade', [sh('v4:static:ability:champion_lambholt_evasion')], "Creatures with power less than Champion of Lambholt's power can't block creatures you control."),
       trigEff('t2k_champion_lambholt_etb', 'etb', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }], 'Whenever another creature you control enters, put a +1/+1 counter on Champion of Lambholt.'),
     ],
   ],
@@ -3783,7 +3783,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Clever Impersonator',
-    () => [manualStaticEff('t2k_clever_impersonator', 'May enter as a copy of any nonland permanent on the battlefield.')],
+    () => [staticEff('t2k_clever_impersonator', [sh('v4:static:ability:clone_enter_as_copy')], 'May enter as a copy of any nonland permanent on the battlefield.')],
   ],
   [
     'Weftstalker Ardent',
@@ -3869,13 +3869,13 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Vigor',
-    () => [manualStaticEff('t2k_vigor', 'Trample. Prevent damage to other creatures you control and add that many +1/+1 counters; shuffle from GY.')],
+    () => [staticEff('t2k_vigor', [sh('v4:static:ability:vigor_damage_to_counters')], 'Trample. Prevent damage to other creatures you control and add that many +1/+1 counters; shuffle into library from graveyard.')],
   ],
   [
     'Tendershoot Dryad',
     () => [
       trigEff('t2k_tendershoot_dryad_upkeep', 'upkeep', [{ type: 'create_token', count: 1, name: 'Saproling', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Saproling' }], 'Ascend. At each upkeep, create a 1/1 green Saproling token.'),
-      staticEff('t2k_tendershoot_dryad_lord', [sh('v4:static:tribal_pt:saproling:own:+2/+2')], "Saprolings you control get +2/+2 with city's blessing."),
+      staticEff('t2k_tendershoot_dryad_lord', [sh('v4:static:ability:tendershoot_dryad_lord')], "Saprolings you control get +2/+2 with city's blessing."),
     ],
   ],
   [
@@ -4041,7 +4041,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Ancient Silver Dragon',
-    () => [trigEff('t2k_ancient_silver_dmg', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 10, target: 'self' }], 'Flying. On combat damage to player, roll a d20 and draw that many cards; no max hand size.')],
+    () => [trigEff('t2k_ancient_silver_dmg', 'deals_combat_damage_to_player', [sh('v4:ancient_silver_dragon_dmg')], 'Flying. On combat damage to player, roll a d20 and draw that many cards; no max hand size.')],
   ],
   [
     'Disciple of Bolas',
@@ -4764,7 +4764,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Elder Gargaroth',
-    () => [trigEff('t2k_elder_gargaroth_atk', 'attacks', [{ type: 'create_token', count: 1, name: 'Beast', power: 3, toughness: 3, colors: ['G'], typeLine: 'Token Creature — Beast' }, { type: 'draw', amount: 1, target: 'self' }], 'Reach, vigilance, trample. Attacks or blocks: choose 3/3 Beast, gain 3 life, or draw a card.')],
+    () => [trigEff('t2k_elder_gargaroth_atk', 'attacks', [sh('v4:elder_gargaroth_choice')], 'Reach, vigilance, trample. Whenever Elder Gargaroth attacks or blocks, choose one — create a 3/3 Beast, gain 3 life, or draw a card.')],
   ],
   [
     'Cityscape Leveler',
@@ -4787,7 +4787,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Frenzied Baloth',
-    () => [manualStaticEff('t2k_frenzied_baloth', "Trample, haste. Can't be countered; creature spells you control can't be countered; combat damage can't be prevented.")],
+    () => [staticEff('t2k_frenzied_baloth', [sh('v4:static:ability:frenzied_baloth_static')], "Trample, haste. Can't be countered; creature spells you control can't be countered; combat damage can't be prevented.")],
   ],
   [
     'Volatile Stormdrake',
@@ -4804,6 +4804,230 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Ramunap Excavator',
     () => [manualStaticEff('t2k_ramunap_excavator', 'You may play lands from your graveyard.')],
+  ],
+  // -------------------------------------------------------------------------
+  // SECTION 9: bkholler Commander Pod Staples (Radagast, Volo, Chatterfang)
+  // -------------------------------------------------------------------------
+  [
+    'Glademuse',
+    () => [
+      trigEff('t2k_glademuse_cast', 'cast_spell', [sh('v4:glademuse_draw')], "Whenever a player casts a spell, if it isn't their turn, that player draws a card."),
+    ],
+  ],
+  [
+    'Ancient Adamantoise',
+    () => [
+      staticEff('t2k_adamantoise_redirect', [sh('v4:static:ability:ancient_adamantoise_redirect')], 'Ward {2}. All damage that would be dealt to you and other permanents you control is dealt to Ancient Adamantoise instead; damage is not removed during cleanup.'),
+      trigEff('t2k_adamantoise_dies', 'dies', [sh('v4:ancient_adamantoise_dies')], 'When Ancient Adamantoise dies, exile it and create ten tapped Treasure tokens.'),
+    ],
+  ],
+  [
+    'Pathbreaker Ibex',
+    () => [
+      trigEff('t2k_pathbreaker_ibex_atk', 'attacks', [sh('overwhelming_stampede')], 'Whenever Pathbreaker Ibex attacks, creatures you control gain trample and get +X/+X until end of turn, where X is the greatest power among creatures you control.'),
+    ],
+  ],
+  [
+    'Silverback Elder',
+    () => [
+      trigEff('t2k_silverback_elder_cast', 'cast_spell', [sh('v4:silverback_elder_cast')], 'Whenever you cast a creature spell, choose one — Destroy target artifact or enchantment; Look at the top five cards and put a land onto the battlefield tapped; or You gain 4 life.'),
+    ],
+  ],
+  [
+    'Lignify',
+    () => [
+      staticEff('t2k_lignify_aura', [sh('v4:static:ability:lignify_aura')], 'Enchant creature. Enchanted creature is a Treefolk with base power and toughness 0/4 and loses all abilities.'),
+    ],
+  ],
+  [
+    'Tail Swipe',
+    () => [
+      spellEff('t2k_tail_swipe', [sh('v4:tail_swipe')], "Choose target creature you control and target creature you don't control. If cast during your main phase, the creature you control gets +1/+1 until end of turn. Then those creatures fight."),
+    ],
+  ],
+  [
+    'Dancing from Dark to Dawn',
+    () => [
+      trigEff('t2k_dancing_dark_dawn_cast', 'cast_spell', [sh('v4:dancing_dark_to_dawn_cast')], "Whenever you cast a spell during an opponent's turn, put X +1/+1 counters on target creature you control, where X is that spell's mana value."),
+      trigEff('t2k_dancing_dark_dawn_landfall', 'landfall', [{ type: 'create_token', count: 1, name: 'Bear', power: 2, toughness: 2, colors: ['G'], typeLine: 'Token Creature — Bear' }], 'Landfall — Whenever a land you control enters, create a 2/2 green Bear creature token.'),
+    ],
+  ],
+  [
+    'Ancient Bronze Dragon',
+    () => [
+      trigEff('t2k_ancient_bronze_dragon_dmg', 'deals_combat_damage_to_player', [sh('v4:ancient_bronze_dragon_dmg')], 'Flying. Whenever Ancient Bronze Dragon deals combat damage to a player, roll a d20 and put X +1/+1 counters on each of up to two target creatures.'),
+    ],
+  ],
+  [
+    'Stuffy Doll',
+    () => [
+      staticEff('t2k_stuffy_doll_redirect', [sh('v4:static:ability:stuffy_doll_redirect')], 'Indestructible. As Stuffy Doll enters, choose a player. Whenever Stuffy Doll is dealt damage, it deals that much damage to the chosen player.'),
+      actEff('t2k_stuffy_doll_tap', { tap: true }, [sh('v4:stuffy_doll_tap')], '{T}: Stuffy Doll deals 1 damage to itself.'),
+    ],
+  ],
+  [
+    'Purple Worm',
+    () => [
+      staticEff('t2k_purple_worm_morbid', [sh('v4:static:ability:purple_worm_morbid_cost')], 'This spell costs {2} less to cast if a creature died this turn. Ward {2}.'),
+    ],
+  ],
+  [
+    'Undercellar Myconid',
+    () => [
+      trigEff('t2k_undercellar_myconid_etb', 'etb', [{ type: 'create_token', count: 1, name: 'Saproling', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Saproling' }], 'When Undercellar Myconid enters, create a 1/1 green Saproling creature token.'),
+      trigEff('t2k_undercellar_myconid_dies', 'dies', [{ type: 'create_token', count: 1, name: 'Saproling', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Saproling' }], 'When Undercellar Myconid dies, create a 1/1 green Saproling creature token.'),
+      manaEff('t2k_undercellar_myconid_mana', [{ type: 'add_mana', colors: ALL_COLORS, amount: 1, anyColor: true }], '{T}: Add one mana of any color.'),
+    ],
+  ],
+  [
+    'Bramble Sovereign',
+    () => [
+      trigEff('t2k_bramble_sovereign_etb', 'etb', [sh('v4:bramble_sovereign_copy')], "Whenever another nontoken creature enters, you may pay {1}{G}. If you do, that creature's controller creates a token that's a copy of that creature."),
+    ],
+  ],
+  [
+    'Vesuvan Doppelganger',
+    () => [
+      staticEff('t2k_vesuvan_doppelganger_clone', [sh('v4:static:ability:clone_enter_as_copy')], 'You may have Vesuvan Doppelganger enter as a copy of any creature on the battlefield, except it retains its upkeep copy ability.'),
+      trigEff('t2k_vesuvan_doppelganger_upkeep', 'upkeep', [sh('v4:vesuvan_doppelganger_upkeep')], 'At the beginning of your upkeep, you may have Vesuvan Doppelganger become a copy of target creature.'),
+    ],
+  ],
+  [
+    'Progenitor Mimic',
+    () => [
+      staticEff('t2k_progenitor_mimic_clone', [sh('v4:static:ability:clone_enter_as_copy')], 'You may have Progenitor Mimic enter as a copy of any creature on the battlefield, except it has the upkeep token-copy ability.'),
+      trigEff('t2k_progenitor_mimic_upkeep', 'upkeep', [sh('v4:progenitor_mimic_upkeep')], "At the beginning of your upkeep, if this creature isn't a token, create a token that's a copy of this creature."),
+    ],
+  ],
+  [
+    'Mirrorhall Mimic // Ghastly Mimicry',
+    () => [
+      staticEff('t2k_mirrorhall_mimic_clone', [sh('v4:static:ability:clone_enter_as_copy')], "You may have Mirrorhall Mimic enter as a copy of any creature on the battlefield, except it's a Spirit in addition to its other types."),
+      trigEff('t2k_ghastly_mimicry_upkeep', 'upkeep', [sh('v4:cond:is_transformed:v4:token_copy:enchanted_creature')], "Ghastly Mimicry — At the beginning of your upkeep, create a token that's a copy of enchanted creature."),
+      manualStaticEff('t2k_mirrorhall_mimic_disturb', 'Disturb {3}{U}{U}: Cast from your graveyard transformed as Ghastly Mimicry.'),
+    ],
+  ],
+  [
+    'Amphin Mutineer',
+    () => [
+      trigEff('t2k_amphin_mutineer_etb', 'etb', [sh('v4:amphin_mutineer_etb')], "When Amphin Mutineer enters, exile up to one target non-Salamander creature. That creature's controller creates a 4/3 blue Salamander Warrior creature token."),
+      staticEff('t2k_amphin_mutineer_encore', [sh('encore:{4}{U}{U}')], 'Encore {4}{U}{U}.'),
+    ],
+  ],
+  [
+    'Mind Flayer',
+    () => [
+      trigEff('t2k_mind_flayer_etb', 'etb', [sh('v4:mind_flayer_etb')], 'Dominate Monster — When Mind Flayer enters, gain control of target creature for as long as you control Mind Flayer.'),
+    ],
+  ],
+  [
+    'Neverwinter Hydra',
+    () => [
+      staticEff('t2k_neverwinter_hydra_etb', [sh('v4:static:ability:neverwinter_hydra_etb')], 'Ward {4}, trample. As Neverwinter Hydra enters, roll X d6 and it enters with that many +1/+1 counters.'),
+    ],
+  ],
+  [
+    'Brazen Borrower // Petty Theft',
+    () => [
+      staticEff('t2k_brazen_borrower_blocks', [sh('v4:static:ability:brazen_borrower_blocks_fliers')], 'Flash, flying. Brazen Borrower can block only creatures with flying.'),
+      manualStaticEff('t2k_petty_theft_adventure', "Adventure ({1}{U}): Petty Theft — Return target nonland permanent an opponent controls to its owner's hand."),
+    ],
+  ],
+  [
+    'Lair of the Hydra',
+    () => [
+      manaEff('t2k_lair_of_the_hydra_mana', [{ type: 'add_mana', colors: ['G'], amount: 1 }], '{T}: Add {G}.'),
+      actEff('t2k_lair_of_the_hydra_anim', { mana: '{X}{G}' }, [sh('v4:animate_land:G:Hydra:X')], "{X}{G}: Until end of turn, Lair of the Hydra becomes an X/X green Hydra creature. It's still a land."),
+    ],
+  ],
+  [
+    'Hall of Storm Giants',
+    () => [
+      manaEff('t2k_hall_storm_giants_mana', [{ type: 'add_mana', colors: ['U'], amount: 1 }], '{T}: Add {U}.'),
+      actEff('t2k_hall_storm_giants_anim', { mana: '{5}{U}' }, [sh('v4:animate_land:U:Giant:7/7:ward3')], "{5}{U}: Until end of turn, Hall of Storm Giants becomes a 7/7 blue Giant creature with ward {3}. It's still a land."),
+    ],
+  ],
+  [
+    'Scavenger Grounds',
+    () => [
+      manaEff('t2k_scavenger_grounds_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
+      actEff('t2k_scavenger_grounds_exile', { mana: '{2}', tap: true }, [sh('v4:scavenger_grounds_exile')], '{2}, {T}, Sacrifice a Desert: Exile all cards from all graveyards.'),
+    ],
+  ],
+  [
+    'Chitterspitter',
+    () => [
+      trigEff('t2k_chitterspitter_upkeep', 'upkeep', [sh('v4:chitterspitter_upkeep')], 'At the beginning of your upkeep, you may sacrifice a token. If you do, put an acorn counter on Chitterspitter.'),
+      staticEff('t2k_chitterspitter_anthem', [sh('v4:static:ability:chitterspitter_anthem')], 'Squirrels you control get +1/+1 for each acorn counter on Chitterspitter.'),
+      actEff('t2k_chitterspitter_tok', { mana: '{G}', tap: true }, [{ type: 'create_token', count: 1, name: 'Squirrel', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Squirrel' }], '{G}, {T}: Create a 1/1 green Squirrel creature token.'),
+    ],
+  ],
+  [
+    'Deep Forest Hermit',
+    () => [
+      trigEff('t2k_deep_forest_hermit_etb', 'etb', [{ type: 'create_token', count: 4, name: 'Squirrel', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Squirrel' }], 'When Deep Forest Hermit enters, create four 1/1 green Squirrel creature tokens.'),
+      trigEff('t2k_deep_forest_hermit_vanish', 'upkeep', [sh('v4:vanishing_upkeep')], 'Vanishing 3 — At the beginning of your upkeep, remove a time counter; when the last is removed, sacrifice it.'),
+      staticEff('t2k_deep_forest_hermit_anthem', [sh('v4:static:tribal_pt:squirrel:own:+1/+1')], 'Squirrels you control get +1/+1.'),
+    ],
+  ],
+  [
+    'Deranged Hermit',
+    () => [
+      trigEff('t2k_deranged_hermit_etb', 'etb', [{ type: 'create_token', count: 4, name: 'Squirrel', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Squirrel' }], 'When Deranged Hermit enters, create four 1/1 green Squirrel creature tokens.'),
+      trigEff('t2k_deranged_hermit_echo', 'upkeep', [sh('v4:echo_upkeep:{3}{G}{G}')], 'Echo {3}{G}{G} — At the beginning of your upkeep, if Deranged Hermit came under your control since your last upkeep, sacrifice it unless you pay {3}{G}{G}.'),
+      staticEff('t2k_deranged_hermit_anthem', [sh('v4:static:tribal_pt:squirrel:all:+1/+1')], 'Squirrel creatures get +1/+1.'),
+    ],
+  ],
+  [
+    'Honored Dreyleader',
+    () => [
+      trigEff('t2k_honored_dreyleader_self_etb', 'etb', [sh('v4:honored_dreyleader_etb')], 'Trample. When Honored Dreyleader enters, put a +1/+1 counter on it for each other Squirrel and/or Food you control.'),
+      trigEff('t2k_honored_dreyleader_other_etb', 'etb', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }], 'Whenever another Squirrel or Food you control enters, put a +1/+1 counter on Honored Dreyleader.'),
+    ],
+  ],
+  [
+    'Maelstrom Pulse',
+    () => [
+      spellEff('t2k_maelstrom_pulse', [sh('v4:maelstrom_pulse')], 'Destroy target nonland permanent and all other permanents with the same name as that permanent.'),
+    ],
+  ],
+  [
+    'Ravenous Squirrel',
+    () => [
+      trigEff('t2k_ravenous_squirrel_sac', 'sacrifice', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }], 'Whenever you sacrifice an artifact or creature, put a +1/+1 counter on Ravenous Squirrel.'),
+      actEff('t2k_ravenous_squirrel_act', { mana: '{1}{B}{G}' }, [sh('v4:ravenous_squirrel_sac')], '{1}{B}{G}, Sacrifice an artifact or creature: You gain 1 life and draw a card.'),
+    ],
+  ],
+  [
+    'Scurry Oak',
+    () => [
+      trigEff('t2k_scurry_oak_evolve', 'etb', [sh('v4:scurry_oak_evolve')], 'Evolve — Whenever another creature enters under your control with greater power or toughness, put a +1/+1 counter on Scurry Oak.'),
+      trigEff('t2k_scurry_oak_tok', 'counters_put', [{ type: 'create_token', count: 1, name: 'Squirrel', power: 1, toughness: 1, colors: ['G'], typeLine: 'Token Creature — Squirrel' }], 'Whenever one or more +1/+1 counters are put on Scurry Oak, you may create a 1/1 green Squirrel creature token.'),
+    ],
+  ],
+  [
+    'Squirrel Mob',
+    () => [
+      staticEff('t2k_squirrel_mob_scale', [sh('v4:static:scale_pt:self:other_all_squirrels')], 'Squirrel Mob gets +1/+1 for each other Squirrel on the battlefield.'),
+    ],
+  ],
+  [
+    'Squirrel Nest',
+    () => [
+      actEff('t2k_squirrel_nest_token', undefined, [sh('v4:squirrel_nest_token')], 'Enchant land. Enchanted land has "{T}: Create a 1/1 green Squirrel creature token."'),
+    ],
+  ],
+  [
+    'Swarmyard Massacre',
+    () => [
+      spellEff('t2k_swarmyard_massacre', [sh('v4:swarmyard_massacre')], "Create two 1/1 green Squirrel tokens. Each creature that isn't an Insect, Rat, Spider, or Squirrel gets -X/-X until end of turn, where X is the number of Insects, Rats, Spiders, and Squirrels you control."),
+    ],
+  ],
+  [
+    'Valley Rotcaller',
+    () => [
+      trigEff('t2k_valley_rotcaller_atk', 'attacks', [sh('v4:valley_rotcaller_attack')], 'Menace. Whenever Valley Rotcaller attacks, each opponent loses X life and you gain X life, where X is the number of other Squirrels, Bats, Lizards, and Rats you control.'),
+    ],
   ],
   [
     'Blasting Station',
