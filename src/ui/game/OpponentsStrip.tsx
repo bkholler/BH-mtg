@@ -327,11 +327,11 @@ export function OpponentsStrip({
     const lifeDelta = playerLifeDeltas[opp.id];
 
     const permanents = getPlayerBattlefield(opp.id);
-    const creatures = permanents.filter((c) => getDedicatedZoneCategory(c) === 'creatures');
-    const lands = permanents.filter((c) => getDedicatedZoneCategory(c) === 'lands');
-    const artifacts = permanents.filter((c) => getDedicatedZoneCategory(c) === 'artifacts');
-    const enchantments = permanents.filter((c) => getDedicatedZoneCategory(c) === 'enchantments');
-    const otherPerms = permanents.filter((c) => getDedicatedZoneCategory(c) === 'other');
+    const creatures = permanents.filter((c) => getDedicatedZoneCategory(c, gameState.turnNumber) === 'creatures');
+    const lands = permanents.filter((c) => getDedicatedZoneCategory(c, gameState.turnNumber) === 'lands');
+    const artifacts = permanents.filter((c) => getDedicatedZoneCategory(c, gameState.turnNumber) === 'artifacts');
+    const enchantments = permanents.filter((c) => getDedicatedZoneCategory(c, gameState.turnNumber) === 'enchantments');
+    const otherPerms = permanents.filter((c) => getDedicatedZoneCategory(c, gameState.turnNumber) === 'other');
     const boardPower = getPlayerBoardPower(gameState, opp.id);
     const untappedLands = lands.filter((l) => !l.tapped).length;
 
@@ -947,7 +947,13 @@ export function OpponentsStrip({
               </span>
             )}
 
-            <PlayerMarkersBar gameState={gameState} player={opp} compact />
+            <PlayerMarkersBar
+              gameState={gameState}
+              player={opp}
+              compact
+              onInspectHover={onInspectHover}
+              onInspectPin={onInspectPin}
+            />
           </div>
         </div>
 
@@ -1095,11 +1101,11 @@ export function OpponentsStrip({
       {focusedOpponent && (() => {
         const opp = focusedOpponent;
         const perms = getPlayerBattlefield(opp.id);
-        const creatures = perms.filter((c) => getDedicatedZoneCategory(c) === 'creatures');
-        const lands = perms.filter((c) => getDedicatedZoneCategory(c) === 'lands');
-        const artifacts = perms.filter((c) => getDedicatedZoneCategory(c) === 'artifacts');
-        const enchantments = perms.filter((c) => getDedicatedZoneCategory(c) === 'enchantments');
-        const other = perms.filter((c) => getDedicatedZoneCategory(c) === 'other');
+        const creatures = perms.filter((c) => getDedicatedZoneCategory(c, gameState.turnNumber) === 'creatures');
+        const lands = perms.filter((c) => getDedicatedZoneCategory(c, gameState.turnNumber) === 'lands');
+        const artifacts = perms.filter((c) => getDedicatedZoneCategory(c, gameState.turnNumber) === 'artifacts');
+        const enchantments = perms.filter((c) => getDedicatedZoneCategory(c, gameState.turnNumber) === 'enchantments');
+        const other = perms.filter((c) => getDedicatedZoneCategory(c, gameState.turnNumber) === 'other');
         const untappedLands = lands.filter((l) => !l.tapped).length;
         const gyCount = gameState.zones.graveyards[opp.id]?.length ?? 0;
         const exileCount = gameState.zones.exile.filter((id) => gameState.cards[id]?.ownerId === opp.id).length;

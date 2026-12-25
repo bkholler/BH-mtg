@@ -24,6 +24,17 @@ export {
   getEffectivePowerToughness,
   getEffectiveKeywords,
   getPlayerBoardPower,
+  getEffectiveColors,
+  getEffectiveTypeLine,
+  getEffectiveManualBasePT,
+  getManualColorOverride,
+  getManualTypeOverride,
+  getManualCharacteristicsSummary,
+  isManualColorOverrideActive,
+  isManualTypeOverrideActive,
+  hasManualAbilitiesRemoved,
+  type ManualCharacteristicsSummary,
+  type ManualTypeOverrideState,
 } from './cardUtils';
 
 export {

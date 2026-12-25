@@ -768,6 +768,7 @@ export function redactGameStateForPublic(state: GameState): {
     } else if (inst.faceDown) {
       publicState.cards[cid] = {
         ...inst,
+        note: undefined,
         card: { ...HIDDEN_CARD_DATA, colors: [], colorIdentity: [], keywords: [], legalities: {} },
       };
     }

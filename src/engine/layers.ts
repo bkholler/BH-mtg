@@ -1,6 +1,7 @@
 import type { CardData, CardInstance, GameState, ManaColor } from '@/types';
 import {
   effectBelongsToActiveFace,
+  getEffectiveManualBasePT,
   getManualColorOverride,
   getManualTypeOverride,
   hasManualAbilitiesRemoved,
@@ -911,6 +912,41 @@ function collectLayer4Effects(
           if (!w || w.phasedOut) return;
           addUnique(w.subtypes, 'Spirit');
           w.canonicalTypeLine = null;
+        },
+      });
+    }
+
+    // Manual Tabletop Layer 6 "Loses All Abilities" override MUST participate in Layer 6 dependency resolution
+    // so stripping abilities from static granters (e.g. Avacyn, Angel of Hope) suppresses their grants!
+    if (hasManualAbilitiesRemoved(src.instance, state.turnNumber)) {
+      effects.push({
+        id: `L6_manual_remove_abilities_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: 'Manual Ability Removal',
+        description: 'Loses all abilities (manual override).',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 2 },
+        requiresSourceAbilities: false,
+        canCauseDependency: true,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          w.abilitiesRemoved = true;
+          w.keywords.clear();
+          w.producedMana = [];
+          w.layerGrantedMana = [];
+          for (const kw of w.instance.grantedKeywords) addKeywordToWorking(w, kw);
+          for (const kw of w.instance.tempGrantedKeywords ?? []) addKeywordToWorking(w, kw);
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: 'Manual Ability Removal',
+              description: 'Loses all abilities (manual override).',
+              timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 2 },
+            });
+          }
         },
       });
     }
@@ -2182,6 +2218,41 @@ function collectLayer6Effects(
           w.keywords.clear();
           w.producedMana = [];
           w.layerGrantedMana = [];
+        },
+      });
+    }
+
+    // Manual Tabletop Layer 6 "Loses All Abilities" override MUST participate in Layer 6 dependency resolution
+    // so stripping abilities from static granters (e.g. Avacyn, Angel of Hope) suppresses their grants!
+    if (hasManualAbilitiesRemoved(src.instance, state.turnNumber)) {
+      effects.push({
+        id: `L6_manual_remove_abilities_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: 'Manual Ability Removal',
+        description: 'Loses all abilities (manual override).',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 2 },
+        requiresSourceAbilities: false,
+        canCauseDependency: true,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          w.abilitiesRemoved = true;
+          w.keywords.clear();
+          w.producedMana = [];
+          w.layerGrantedMana = [];
+          for (const kw of w.instance.grantedKeywords) addKeywordToWorking(w, kw);
+          for (const kw of w.instance.tempGrantedKeywords ?? []) addKeywordToWorking(w, kw);
+          if (recordLog) {
+            w.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: 'Manual Ability Removal',
+              description: 'Loses all abilities (manual override).',
+              timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 2 },
+            });
+          }
         },
       });
     }
@@ -3888,8 +3959,7 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
   // Manual Tabletop Base P/T Overrides apply as the latest Layer 7b setter so user overrides always take precedence
   for (const [instanceId, target] of working) {
     if (target.phasedOut) continue;
-    const bp = target.instance.basePowerOverride;
-    const bt = target.instance.baseToughnessOverride;
+    const { basePower: bp, baseToughness: bt } = getEffectiveManualBasePT(target.instance, state.turnNumber);
     if (bp === undefined && bt === undefined) continue;
     if (bp !== undefined) {
       target.power = bp;
@@ -4720,11 +4790,12 @@ export function evaluateContinuousEffects(
         timestamp: getPermanentTimestamp(instance, bfIndex),
       });
     }
-    // CR 702.122: Crewed Vehicles & base-P/T-animated permanents are Creatures prior to Layer 4 overrides (e.g. Song of the Dryads).
+    // CR 702.122: Crewed Vehicles & active base-P/T-animated permanents are Creatures prior to Layer 4 overrides (e.g. Song of the Dryads).
+    const initManualBase = getEffectiveManualBasePT(instance, state.turnNumber);
     if (
       instance.zone === 'battlefield' &&
       !cardTypes.includes('Creature') &&
-      ((instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined) ||
+      ((initManualBase.basePower !== undefined && initManualBase.baseToughness !== undefined) ||
         isCrewedVehicle(instance, state.turnNumber))
     ) {
       cardTypes.push('Creature');
@@ -4816,8 +4887,10 @@ export function evaluateContinuousEffects(
         timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
       });
     } else if (
-      w.instance.basePowerOverride !== undefined &&
-      w.instance.baseToughnessOverride !== undefined &&
+      (() => {
+        const mb = getEffectiveManualBasePT(w.instance, state.turnNumber);
+        return mb.basePower !== undefined && mb.baseToughness !== undefined;
+      })() &&
       !w.cardTypes.includes('Creature') &&
       !w.layer4StrippedCreature
     ) {
@@ -4924,22 +4997,6 @@ export function evaluateContinuousEffects(
   const layer6Effects = collectLayer6Effects(state, working);
   resolveLayerEffectsWithDependencies(layer6Effects, working);
 
-  // Manual Tabletop Layer 6 "Loses All Abilities" Overrides
-  for (const [instanceId, w] of working) {
-    if (w.phasedOut || !hasManualAbilitiesRemoved(w.instance, state.turnNumber)) continue;
-    w.abilitiesRemoved = true;
-    w.keywords.clear();
-    for (const kw of w.instance.grantedKeywords) addKeywordToWorking(w, kw);
-    for (const kw of w.instance.tempGrantedKeywords ?? []) addKeywordToWorking(w, kw);
-    w.appliedEffects.push({
-      layer: '6',
-      sourceInstanceId: instanceId,
-      sourceName: 'Manual Ability Removal',
-      description: 'Loses all abilities (manual override).',
-      timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + Math.max(0, w.bfIndex) + 1 },
-    });
-  }
-
   // Manual keyword removals (`removedKeywords`) strip printed, granted, and static keywords cleanly
   for (const [instanceId, w] of working) {
     if (w.phasedOut || !w.instance.removedKeywords || w.instance.removedKeywords.length === 0) continue;
@@ -4989,7 +5046,7 @@ export function evaluateContinuousEffects(
       : isCrea ||
         w.powerSpec.fixedValue !== null ||
         w.powerSpec.hasStar ||
-        w.instance.basePowerOverride !== undefined;
+        getEffectiveManualBasePT(w.instance, state.turnNumber).basePower !== undefined;
     const finalPower = hasPt ? w.power : null;
     const finalToughness = hasPt ? w.toughness : null;
 

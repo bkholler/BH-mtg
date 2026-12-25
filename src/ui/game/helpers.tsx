@@ -1,5 +1,5 @@
 import React from 'react';
-import { compileCard, parseManaCost } from '@/engine';
+import { compileCard, getEffectiveTypeLine, parseManaCost } from '@/engine';
 import type {
   AutomationTier,
   CardData,
@@ -225,9 +225,13 @@ export function isEnchantmentType(typeLine: string): boolean {
 /** Categorizes a permanent for clean visual grouping on the battlefield (display only). */
 export type BattlefieldCategory = 'creatures' | 'lands' | 'permanents';
 
-export function getBattlefieldCategory(instance: CardInstance): BattlefieldCategory {
-  if (isCreatureType(instance.card.typeLine)) return 'creatures';
-  if (isLandType(instance.card.typeLine)) return 'lands';
+export function getBattlefieldCategory(
+  instance: CardInstance,
+  turnNumber?: number,
+): BattlefieldCategory {
+  const tl = getEffectiveTypeLine(instance, turnNumber);
+  if (isCreatureType(tl)) return 'creatures';
+  if (isLandType(tl)) return 'lands';
   return 'permanents';
 }
 
@@ -239,8 +243,11 @@ export type DedicatedZoneCategory =
   | 'enchantments'
   | 'other';
 
-export function getDedicatedZoneCategory(instance: CardInstance): DedicatedZoneCategory {
-  const tl = instance.card.typeLine;
+export function getDedicatedZoneCategory(
+  instance: CardInstance,
+  turnNumber?: number,
+): DedicatedZoneCategory {
+  const tl = getEffectiveTypeLine(instance, turnNumber);
   if (isCreatureType(tl)) return 'creatures';
   if (isLandType(tl)) return 'lands';
   if (isArtifactType(tl)) return 'artifacts';

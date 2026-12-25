@@ -22,13 +22,16 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import {
+  getEffectiveColors,
+  hasManualAbilitiesRemoved,
+  isCardPermanentFace,
+  isPhasedOut as isPermanentPhasedOut,
+} from '@/engine';
 import type { CardInstance, GameAction, GameState, ManaColor, ZoneType } from '@/types';
 import { MANA_TEXT_COLOR, MANA_TOKEN_VAR } from './helpers';
 import {
   getActiveCardFaceDisplay,
-  getEffectiveCardColorsDisplay,
-  isManualAbilitiesRemovedDisplay,
-  isPermanentPhasedOutDisplay,
   QUICK_CARD_COUNTERS,
   QUICK_CARD_NOTES,
   QUICK_KEYWORDS,
@@ -101,6 +104,8 @@ export function CardContextMenu({
   useEffect(() => {
     setNoteText(instance?.note ?? '');
     setSubPanel('none');
+    setTypeInput('');
+    setCharEot(false);
   }, [menu.instanceId, instance?.note]);
 
   useEffect(() => {
@@ -132,13 +137,17 @@ export function CardContextMenu({
       ? 'Face-Down Card (2/2)'
       : `Face-Down (${face.name})`
     : face.name;
-  const isPhasedOut = isPermanentPhasedOutDisplay(instance);
+  const isPhasedOut = isPermanentPhasedOut(instance);
   const isBattlefield = instance.zone === 'battlefield';
-  const backFaceName = face.hasMultipleFaces
+  const canPlayBackFace =
+    instance.card.layout === 'modal_dfc' &&
+    (instance.card.cardFaces?.length ?? 0) >= 2 &&
+    isCardPermanentFace(instance.card, 1);
+  const backFaceName = canPlayBackFace
     ? instance.card.cardFaces?.[1]?.name ?? 'Back Face'
     : null;
-  const activeColors = getEffectiveCardColorsDisplay(instance, gameState.turnNumber);
-  const abilitiesRemoved = isManualAbilitiesRemovedDisplay(instance, gameState.turnNumber);
+  const activeColors = getEffectiveColors(instance, gameState.turnNumber);
+  const abilitiesRemoved = hasManualAbilitiesRemoved(instance, gameState.turnNumber);
   const isStolen = instance.ownerId !== instance.controllerId;
   const ownerName = gameState.players.find((p) => p.id === instance.ownerId)?.name ?? instance.ownerId;
 
@@ -987,10 +996,29 @@ export function CardContextMenu({
                       aria-label="Context type or subtype override"
                       value={typeInput}
                       onChange={(e) => setTypeInput(e.target.value)}
-                      placeholder="Type line or subtype..."
+                      placeholder="Replace type line..."
                       className="flex-1 min-w-0 rounded px-2 md:px-1.5 py-1 md:py-0.5 outline-none"
                       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
                     />
+                    <button
+                      type="button"
+                      disabled={!typeInput.trim()}
+                      onClick={() => {
+                        if (!typeInput.trim()) return;
+                        dispatchAndClose({
+                          type: 'MANUAL_MODIFY_CHARACTERISTICS',
+                          playerId: myPlayerId,
+                          instanceId: instance.instanceId,
+                          addTypes: [typeInput.trim()],
+                          untilEndOfTurn: charEot,
+                        });
+                      }}
+                      className="rounded px-1.5 py-1 md:py-0.5 font-semibold cursor-pointer disabled:opacity-40"
+                      style={{ backgroundColor: 'var(--bg-surface)', color: 'var(--status-buff)' }}
+                      title="Add this type or subtype in addition to existing types"
+                    >
+                      +Add
+                    </button>
                     <button
                       type="button"
                       disabled={!typeInput.trim()}
@@ -1006,6 +1034,7 @@ export function CardContextMenu({
                       }}
                       className="rounded px-2 py-1 md:py-0.5 font-semibold cursor-pointer disabled:opacity-40"
                       style={{ backgroundColor: 'var(--accent-primary)', color: '#fff' }}
+                      title="Replace the entire type line"
                     >
                       Set
                     </button>

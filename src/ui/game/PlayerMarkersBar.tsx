@@ -1,12 +1,15 @@
 import React from 'react';
 import { Compass, Crown, Flame, Link2, Radiation, ScrollText, Shield, Sparkles, Zap } from 'lucide-react';
+import { isPhasedOut } from '@/engine';
 import type { CardInstance, GameState, PlayerState } from '@/types';
-import { getCardDisplayLabel, isPermanentPhasedOutDisplay } from './manualPresets';
+import { getActiveCardFaceDisplay } from './manualPresets';
 
 export interface PlayerMarkersBarProps {
   gameState: GameState;
   player: PlayerState;
   compact?: boolean;
+  onInspectHover?: (instanceId: string | null) => void;
+  onInspectPin?: (instanceId: string) => void;
 }
 
 /**
@@ -17,6 +20,8 @@ export function PlayerMarkersBar({
   gameState,
   player,
   compact = false,
+  onInspectHover,
+  onInspectPin,
 }: PlayerMarkersBarProps): React.JSX.Element | null {
   const markers = gameState.markers;
   const isMonarch = (markers?.monarchPlayerId ?? gameState.monarchPlayerId) === player.id;
@@ -29,7 +34,7 @@ export function PlayerMarkersBar({
     .map((id) => gameState.cards[id])
     .filter(
       (c): c is CardInstance =>
-        Boolean(c && c.attachedTo === player.id && !isPermanentPhasedOutDisplay(c)),
+        Boolean(c && c.attachedTo === player.id && !isPhasedOut(c)),
     );
   const counterEntries = Object.entries(player.playerCounters ?? {}).filter(
     ([key, val]) => val !== 0 && key !== 'poison',
@@ -203,24 +208,34 @@ export function PlayerMarkersBar({
       {attachedCurses.map((curse) => {
         const ctrlName =
           gameState.players.find((p) => p.id === curse.controllerId)?.name ?? curse.controllerId;
-        const label = getCardDisplayLabel(curse);
+        const isFaceDownCurse = Boolean(curse.faceDown);
+        const face = isFaceDownCurse ? null : getActiveCardFaceDisplay(curse);
+        const label = isFaceDownCurse ? 'Face-Down Permanent' : face!.name;
+        const oracleText = isFaceDownCurse ? '' : face!.oracleText;
         return (
-          <span
+          <button
             key={curse.instanceId}
+            type="button"
             data-testid={`player-curse-${player.id}-${curse.instanceId}`}
-            className={`inline-flex items-center gap-0.5 rounded font-semibold leading-none max-w-[170px] truncate ${chipPad}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onInspectPin?.(curse.instanceId);
+            }}
+            onMouseEnter={() => onInspectHover?.(curse.instanceId)}
+            onMouseLeave={() => onInspectHover?.(null)}
+            className={`inline-flex items-center gap-0.5 rounded font-semibold leading-none max-w-[170px] truncate cursor-pointer hover:brightness-115 ${chipPad}`}
             style={{
               backgroundColor: 'rgba(168, 85, 247, 0.18)',
               color: '#e9d5ff',
               border: '1px solid rgba(192, 132, 252, 0.45)',
             }}
             title={`Enchanted by ${label} (controlled by ${ctrlName})${
-              curse.card.oracleText ? ` — ${curse.card.oracleText}` : ''
+              oracleText ? ` — ${oracleText}` : ''
             }`}
           >
             <Link2 className="w-2.5 h-2.5 shrink-0" />
             <span className="truncate">{label}</span>
-          </span>
+          </button>
         );
       })}
     </div>

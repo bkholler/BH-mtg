@@ -14,6 +14,7 @@ import {
   getKnownHandCardsForViewer,
   getKnownTopLibraryCardForViewer,
   getPlayerBoardPower,
+  isCardRevealedToPlayer,
 } from '@/engine';
 import type { CardVfxPulse } from '@/ui/vfx';
 import type { BotDifficulty, CardInstance, GameAction, GameState } from '@/types';
@@ -88,7 +89,7 @@ export function OpponentBoardModal({
     const other: CardInstance[] = [];
     const lands: CardInstance[] = [];
     for (const p of permanents) {
-      const cat = getDedicatedZoneCategory(p);
+      const cat = getDedicatedZoneCategory(p, gameState.turnNumber);
       if (cat === 'creatures') creatures.push(p);
       else if (cat === 'artifacts') artifacts.push(p);
       else if (cat === 'enchantments') enchantments.push(p);
@@ -96,7 +97,7 @@ export function OpponentBoardModal({
       else other.push(p);
     }
     return { creatures, artifacts, enchantments, other, lands };
-  }, [permanents]);
+  }, [permanents, gameState.turnNumber]);
 
   const graveyardCards = useMemo(
     () =>
@@ -172,7 +173,9 @@ export function OpponentBoardModal({
     return (
       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 sm:gap-3">
         {cards.map((inst) => {
-          const isHiddenCard = inst.card.name === 'Hidden Card';
+          const isHiddenCard =
+            inst.card.name === 'Hidden Card' ||
+            (Boolean(inst.faceDown) && !isCardRevealedToPlayer(gameState, inst, myPlayerId));
           const fullImg = isHiddenCard ? undefined : getCardFullImageUrl(inst.card);
           const targetable = isCardTargetable(inst);
           return (
@@ -207,7 +210,7 @@ export function OpponentBoardModal({
               {fullImg ? (
                 <img src={fullImg} alt={inst.card.name} className="w-full aspect-[5/7] object-cover" />
               ) : (
-                <div className="aspect-[5/7] p-2.5 flex flex-col justify-between">
+                <div className={`aspect-[5/7] p-2.5 flex flex-col justify-between ${inst.faceDown ? 'pt-7' : ''}`}>
                   <div className="space-y-1">
                     <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
                       {isHiddenCard ? 'Face-Down Card (Hidden)' : inst.card.name}
@@ -308,7 +311,12 @@ export function OpponentBoardModal({
             <span className="font-mono text-xs" style={{ color: 'var(--text-muted)' }}>
               Hand {handCount} · Library {libCount}
             </span>
-            <PlayerMarkersBar gameState={gameState} player={opp} />
+            <PlayerMarkersBar
+              gameState={gameState}
+              player={opp}
+              onInspectHover={onInspectHover}
+              onInspectPin={onInspectPin}
+            />
           </div>
 
           <div className="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-end">

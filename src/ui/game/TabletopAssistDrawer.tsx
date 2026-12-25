@@ -32,7 +32,15 @@ import {
 } from 'lucide-react';
 import type { CardData, CardInstance, GameAction, GameState, ManaColor, Step, ZoneType } from '@/types';
 import { SAMPLE_CARDS_BY_NAME } from '@/data';
-import { getCardAutomationTier } from '@/engine';
+import {
+  getCardAutomationTier,
+  getEffectiveColors,
+  getEffectiveTypeLine,
+  getManualTypeOverride,
+  hasManualAbilitiesRemoved,
+  isCardPermanentFace,
+  isPhasedOut as isPermanentPhasedOut,
+} from '@/engine';
 import { scryfallService } from '@/services';
 import { AutomationTierBadge, getCardImageUrl, ManaCostDisplay } from '@/ui/shared/ManaPips';
 import { MANA_COLORS, MANA_TEXT_COLOR, MANA_TOKEN_VAR } from './helpers';
@@ -41,11 +49,6 @@ import {
   EXPANDED_TOKEN_PRESETS,
   getActiveCardFaceDisplay,
   getCardDisplayLabel,
-  getEffectiveCardColorsDisplay,
-  getEffectiveCardTypeLineDisplay,
-  getManualTypeLineOverrideDisplay,
-  isManualAbilitiesRemovedDisplay,
-  isPermanentPhasedOutDisplay,
   QUICK_CARD_COUNTERS,
   QUICK_CARD_NOTES,
   QUICK_CHARACTERISTIC_PRESETS,
@@ -270,13 +273,20 @@ export function TabletopAssistDrawer({
     : undefined;
 
   const activeManualTypeLine = activeCard
-    ? getManualTypeLineOverrideDisplay(activeCard, gameState.turnNumber)
+    ? getManualTypeOverride(activeCard, gameState.turnNumber)?.typeLineOverride ?? ''
     : '';
+  const activeCanPlayBackFace = Boolean(
+    activeCard &&
+      activeCard.card.layout === 'modal_dfc' &&
+      (activeCard.card.cardFaces?.length ?? 0) >= 2 &&
+      isCardPermanentFace(activeCard.card, 1),
+  );
 
   useEffect(() => {
     setNoteInput(activeCard?.note ?? '');
     setAttachTargetId(activeCard?.attachedTo ?? '');
     setCharTypeLineInput(activeManualTypeLine);
+    setMoveBackFace(false);
   }, [activeCardId, activeCard?.note, activeCard?.attachedTo, activeManualTypeLine]);
 
   if (!open) return null;
@@ -1685,15 +1695,15 @@ export function TabletopAssistDrawer({
                     }
                     className="inline-flex items-center justify-center gap-1 rounded py-1.5 text-xs font-medium cursor-pointer"
                     style={{
-                      backgroundColor: isPermanentPhasedOutDisplay(activeCard)
+                      backgroundColor: isPermanentPhasedOut(activeCard)
                         ? 'rgba(56, 189, 248, 0.2)'
                         : 'var(--bg-elevated)',
-                      color: isPermanentPhasedOutDisplay(activeCard) ? '#bae6fd' : 'var(--text-primary)',
+                      color: isPermanentPhasedOut(activeCard) ? '#bae6fd' : 'var(--text-primary)',
                       border: '1px solid var(--border-subtle)',
                     }}
                   >
                     <Ghost className="w-3 h-3" />
-                    {isPermanentPhasedOutDisplay(activeCard) ? 'Phase In' : 'Phase Out'}
+                    {isPermanentPhasedOut(activeCard) ? 'Phase In' : 'Phase Out'}
                   </button>
                   <button
                     type="button"
@@ -2168,9 +2178,9 @@ export function TabletopAssistDrawer({
 
                 {/* Color, Type & Ability-Loss Overrides (Scuttlemutt, Liquimetal, Oko, Darksteel Mutation, Imprisoned in the Moon, Final Showdown, Enduring) */}
                 {activeCard.zone === 'battlefield' && (() => {
-                  const effColors = getEffectiveCardColorsDisplay(activeCard, gameState.turnNumber);
-                  const effTypeLine = getEffectiveCardTypeLineDisplay(activeCard, gameState.turnNumber);
-                  const abilitiesLost = isManualAbilitiesRemovedDisplay(activeCard, gameState.turnNumber);
+                  const effColors = getEffectiveColors(activeCard, gameState.turnNumber);
+                  const effTypeLine = getEffectiveTypeLine(activeCard, gameState.turnNumber);
+                  const abilitiesLost = hasManualAbilitiesRemoved(activeCard, gameState.turnNumber);
                   return (
                     <div
                       className="rounded-[var(--radius-md)] border p-3 space-y-2.5"
@@ -2208,6 +2218,7 @@ export function TabletopAssistDrawer({
                               <button
                                 key={c}
                                 type="button"
+                                aria-pressed={active}
                                 onClick={() => {
                                   const nextColors = active
                                     ? effColors.filter((x) => x !== c)
@@ -3121,7 +3132,7 @@ export function TabletopAssistDrawer({
                     />
                     Face-Down
                   </label>
-                  {activeCard && getActiveCardFaceDisplay(activeCard).hasMultipleFaces && moveToZone === 'battlefield' && (
+                  {activeCanPlayBackFace && moveToZone === 'battlefield' && (
                     <label className="inline-flex items-center gap-1.5 cursor-pointer">
                       <input
                         type="checkbox"
@@ -3171,7 +3182,9 @@ export function TabletopAssistDrawer({
                       : undefined,
                   keepCounters: moveKeepCounters || undefined,
                   activeFaceIndex:
-                    moveToZone === 'battlefield' && moveBackFace ? 1 : undefined,
+                    moveToZone === 'battlefield' && activeCanPlayBackFace && moveBackFace
+                      ? 1
+                      : undefined,
                 });
               }}
               className="w-full inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] py-2.5 sm:py-2 min-h-[40px] sm:min-h-0 text-xs font-semibold disabled:opacity-40 cursor-pointer"

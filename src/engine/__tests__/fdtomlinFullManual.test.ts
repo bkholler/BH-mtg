@@ -1,51 +1,34 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { CardData, Deck, GameState } from '@/types';
 import {
   applyAction,
   createGame,
+  createSandboxGame,
   evaluateCardCharacteristics,
+  evaluateContinuousEffects,
+  getEffectiveColors,
   getEffectiveKeywords,
   getEffectivePowerToughness,
+  getEffectiveTypeLine,
   getFullManualLegalActions,
   getMonarch,
   getPlayerBoardPower,
+  hasManualAbilitiesRemoved,
   isFullManualMode,
+  isManualColorOverrideActive,
+  isManualTypeOverrideActive,
   isPhasedOut,
   mergePrivateView,
   redactGameStateForPublic,
 } from '../index';
 import {
-  getEffectiveColors,
-  getEffectiveTypeLine,
-  hasManualAbilitiesRemoved,
   isActiveArtifact,
   isActiveCreature,
   isActiveEnchantment,
   isActiveLand,
-  isManualColorOverrideActive,
-  isManualTypeOverrideActive,
+  isActivePlaneswalker,
 } from '../cardUtils';
 import { CARDS, keepAllHands, makeCard, makeSimpleDeck, mustApply } from './testHelpers';
-
-const SCRATCH_AUDIT_DIR = path.resolve(
-  'C:/Users/Ben/.gemini/antigravity/brain/71a68f18-a7eb-4868-a6c6-2f8ba48facb3/scratch/fdtomlin_deep_audit'
-);
-const FDTOMLIN_DECKS_PATH = path.join(SCRATCH_AUDIT_DIR, 'fdtomlin_decks.json');
-const FDTOMLIN_CARDS_PATH = path.join(SCRATCH_AUDIT_DIR, 'fdtomlin_scryfall_cards.json');
-
-interface RawFdtomlinDeck {
-  id: number;
-  name: string;
-  commanders: string[];
-  entries: Array<{
-    name: string;
-    qty: number;
-    cats: string[];
-    isCommander: boolean;
-  }>;
-}
 
 const ZEDRUU = makeCard({
   name: 'Zedruu the Greathearted',
@@ -197,6 +180,7 @@ function buildThreePlayerManualGame(seed = 2026): GameState {
     { card: NOTORIOUS_THRONG, quantity: 2 },
     { card: ZINNIA, quantity: 2 },
     { card: CARDS.lightningGreaves, quantity: 2 },
+    { card: CARDS.solRing, quantity: 2 },
     { card: SECRET_COMBO_CARD, quantity: 2 },
   ]);
   const deck2 = makeSimpleDeck('EvelynManual', CARDS.aesi, [
@@ -785,227 +769,738 @@ describe('fdtomlin Full Manual Mode — Complete Mechanic & Privacy Audit', () =
     expect(state.players[0].life).toBe(lifeBeforeUndo);
   });
 
-  it('7. Exhaustive programmatic audit over ALL 24 fdtomlin decks and ALL 1,312 unique cards in Full Manual Mode', () => {
-    const hasLiveAuditData =
-      fs.existsSync(FDTOMLIN_DECKS_PATH) && fs.existsSync(FDTOMLIN_CARDS_PATH);
-
-    const cardMap: Record<string, CardData> = hasLiveAuditData
-      ? (JSON.parse(fs.readFileSync(FDTOMLIN_CARDS_PATH, 'utf8')) as Record<string, CardData>)
-      : {
-          'zedruu the greathearted': ZEDRUU,
-          'curse of exhaustion': CURSE_OF_EXHAUSTION,
-          'enduring curiosity': ENDURING_CURIOSITY,
-          'valki, god of lies // tibalt, cosmic impostor': VALKI_TIBALT,
-          "zinnia, valley's voice": ZINNIA,
-          'notorious throng': NOTORIOUS_THRONG,
-        };
-
-    const rawDecks: RawFdtomlinDeck[] = hasLiveAuditData
-      ? (JSON.parse(fs.readFileSync(FDTOMLIN_DECKS_PATH, 'utf8')) as RawFdtomlinDeck[])
-      : [
-          {
-            id: 1,
-            name: 'Fallback Representative Deck',
-            commanders: [ZEDRUU.name],
-            entries: [
-              { name: ZEDRUU.name, qty: 1, cats: ['Commander'], isCommander: true },
-              { name: CURSE_OF_EXHAUSTION.name, qty: 1, cats: ['Curse'], isCommander: false },
-              { name: ENDURING_CURIOSITY.name, qty: 1, cats: ['Draw'], isCommander: false },
-              { name: VALKI_TIBALT.name, qty: 1, cats: ['MDFC'], isCommander: false },
-              { name: ZINNIA.name, qty: 1, cats: ['Clone'], isCommander: false },
-              { name: NOTORIOUS_THRONG.name, qty: 1, cats: ['ExtraTurn'], isCommander: false },
-            ],
-          },
-        ];
-
-    const allCards = Object.values(cardMap);
-    if (hasLiveAuditData) {
-      expect(rawDecks).toHaveLength(24);
-      expect(allCards).toHaveLength(1312);
-    }
-
-    // Part A: Verify ALL 24 real fdtomlin Commander decks boot cleanly in Full Manual Mode!
-    const fallbackOpponentDeck = makeSimpleDeck('OppDeck', CARDS.aesi, [
-      { card: CARDS.island, quantity: 10 },
-      { card: CARDS.forest, quantity: 10 },
-      { card: CARDS.grizzlyBears, quantity: 10 },
-    ]);
-
-    for (const rawDeck of rawDecks) {
-      const commanders: Deck['commanders'] = [];
-      const mainCards: Deck['cards'] = [];
-      for (const entry of rawDeck.entries) {
-        const cardData = cardMap[entry.name.toLowerCase()] ?? makeCard({ name: entry.name });
-        if (entry.isCommander) {
-          commanders.push({
-            cardName: cardData.name,
-            quantity: 1,
-            categories: entry.cats,
-            isCommander: true,
-            card: cardData,
-          });
-        } else {
-          mainCards.push({
-            cardName: cardData.name,
-            quantity: Math.max(1, entry.qty || 1),
-            categories: entry.cats,
-            card: cardData,
-          });
-        }
-      }
-      const deck: Deck = {
-        id: `fdtomlin-${rawDeck.id}`,
-        name: rawDeck.name,
-        ownerUid: 'u1',
-        ownerName: 'fdtomlin',
-        format: 'commander',
-        commanders,
-        cards: mainCards,
-        customCategories: [],
+  it('7. Deterministic self-contained MTG layout & archetype matrix in Full Manual Mode (all layouts, partner/background, CDA, MDFCs, Curses, Clones)', () => {
+    const matrixCards: CardData[] = [
+      // MDFC Spell // Land
+      makeCard({
+        name: 'Malakir Rebirth // Malakir Mire',
+        manaCost: '{B}',
+        cmc: 1,
+        typeLine: 'Instant // Land',
+        colors: ['B'],
+        colorIdentity: ['B'],
+        layout: 'modal_dfc',
+        cardFaces: [
+          { name: 'Malakir Rebirth', manaCost: '{B}', typeLine: 'Instant', oracleText: 'Choose target creature.', colors: ['B'] },
+          { name: 'Malakir Mire', manaCost: '', typeLine: 'Land', oracleText: 'Malakir Mire enters tapped.', colors: [] },
+        ],
+      }),
+      // MDFC Creature // Planeswalker
+      VALKI_TIBALT,
+      // Transform DFC
+      makeCard({
+        name: 'Delver of Secrets // Insectile Aberration',
+        manaCost: '{U}',
+        cmc: 1,
+        typeLine: 'Creature — Human Wizard // Creature — Human Insect',
+        colors: ['U'],
+        colorIdentity: ['U'],
+        power: '1',
+        toughness: '1',
+        layout: 'transform',
+        cardFaces: [
+          { name: 'Delver of Secrets', manaCost: '{U}', typeLine: 'Creature — Human Wizard', oracleText: 'Look at top card.', power: '1', toughness: '1', colors: ['U'] },
+          { name: 'Insectile Aberration', manaCost: '', typeLine: 'Creature — Human Insect', oracleText: 'Flying', power: '3', toughness: '2', colors: ['U'] },
+        ],
+      }),
+      // Adventure
+      makeCard({
+        name: 'Brazen Borrower // Petty Theft',
+        manaCost: '{1}{U}{U}',
+        cmc: 3,
+        typeLine: 'Creature — Faerie Rogue // Instant — Adventure',
+        colors: ['U'],
+        colorIdentity: ['U'],
+        power: '3',
+        toughness: '1',
+        layout: 'adventure',
+        cardFaces: [
+          { name: 'Brazen Borrower', manaCost: '{1}{U}{U}', typeLine: 'Creature — Faerie Rogue', oracleText: 'Flash, Flying', power: '3', toughness: '1', colors: ['U'] },
+          { name: 'Petty Theft', manaCost: '{1}{U}', typeLine: 'Instant — Adventure', oracleText: 'Return target nonland permanent an opponent controls to its owner’s hand.', colors: ['U'] },
+        ],
+      }),
+      // Split / Aftermath
+      makeCard({
+        name: 'Fire // Ice',
+        manaCost: '{1}{R} // {1}{U}',
+        cmc: 4,
+        typeLine: 'Instant // Instant',
+        colors: ['R', 'U'],
+        colorIdentity: ['R', 'U'],
+        layout: 'split',
+        cardFaces: [
+          { name: 'Fire', manaCost: '{1}{R}', typeLine: 'Instant', oracleText: 'Fire deals 2 damage divided as you choose.', colors: ['R'] },
+          { name: 'Ice', manaCost: '{1}{U}', typeLine: 'Instant', oracleText: 'Tap target permanent. Draw a card.', colors: ['U'] },
+        ],
+      }),
+      // Saga
+      makeCard({
+        name: "Urza's Saga",
+        manaCost: '',
+        cmc: 0,
+        typeLine: 'Enchantment Land — Urza’s Saga',
+        oracleText: 'I — Urza’s Saga gains "{T}: Add {C}."',
+        colors: [],
         colorIdentity: [],
-        createdAt: '2026-01-01T00:00:00.000Z',
-        updatedAt: '2026-01-01T00:00:00.000Z',
-      };
+        layout: 'saga',
+      }),
+      // Class
+      makeCard({
+        name: 'Wizard Class',
+        manaCost: '{U}',
+        cmc: 1,
+        typeLine: 'Enchantment — Class',
+        oracleText: 'You have no maximum hand size. {2}{U}: Level 2',
+        colors: ['U'],
+        colorIdentity: ['U'],
+        layout: 'class',
+      }),
+      // Vehicle
+      makeCard({
+        name: "Smuggler's Copter",
+        manaCost: '{2}',
+        cmc: 2,
+        typeLine: 'Artifact — Vehicle',
+        oracleText: 'Flying. Crew 1',
+        colors: [],
+        colorIdentity: [],
+        keywords: ['Flying'],
+        power: '3',
+        toughness: '3',
+      }),
+      // Planeswalker
+      makeCard({
+        name: 'Jace, the Mind Sculptor',
+        manaCost: '{2}{U}{U}',
+        cmc: 4,
+        typeLine: 'Legendary Planeswalker — Jace',
+        oracleText: '+2: Look at the top card of target player’s library.',
+        colors: ['U'],
+        colorIdentity: ['U'],
+        loyalty: '3',
+      }),
+      // */* CDA Creature
+      makeCard({
+        name: 'Psychosis Crawler',
+        manaCost: '{5}',
+        cmc: 5,
+        typeLine: 'Artifact Creature — Phyrexian Horror',
+        oracleText: 'Psychosis Crawler’s power and toughness are each equal to the number of cards in your hand.',
+        colors: [],
+        colorIdentity: [],
+        power: '*',
+        toughness: '*',
+      }),
+      // 0-power creature
+      makeCard({
+        name: 'Ornithopter',
+        manaCost: '{0}',
+        cmc: 0,
+        typeLine: 'Artifact Creature — Thopter',
+        oracleText: 'Flying',
+        colors: [],
+        colorIdentity: [],
+        keywords: ['Flying'],
+        power: '0',
+        toughness: '2',
+      }),
+      // Colorless with 5C colorIdentity (Golos) & Devoid Eldrazi
+      makeCard({
+        name: 'Golos, Tireless Pilgrim',
+        manaCost: '{5}',
+        cmc: 5,
+        typeLine: 'Legendary Artifact Creature — Scout',
+        oracleText: '{2}{W}{U}{B}{R}{G}: Exile the top three cards of your library.',
+        colors: [],
+        colorIdentity: ['W', 'U', 'B', 'R', 'G'],
+        power: '3',
+        toughness: '5',
+      }),
+      makeCard({
+        name: 'Sire of Stagnation',
+        manaCost: '{4}{U}{B}',
+        cmc: 6,
+        typeLine: 'Creature — Eldrazi',
+        oracleText: 'Devoid',
+        colors: [],
+        colorIdentity: ['U', 'B'],
+        keywords: ['Devoid'],
+        power: '5',
+        toughness: '7',
+      }),
+      // Multi-word subtype (Time Lord)
+      makeCard({
+        name: 'The Tenth Doctor',
+        manaCost: '{3}{U}{R}',
+        cmc: 5,
+        typeLine: 'Legendary Creature — Time Lord Doctor',
+        oracleText: 'Allons-y!',
+        colors: ['U', 'R'],
+        colorIdentity: ['U', 'R'],
+        power: '3',
+        toughness: '5',
+      }),
+      // Curses, Control-stealers, Clones, Phase-Out, Enduring
+      CURSE_OF_EXHAUSTION,
+      PARADOX_HAZE,
+      ZEDRUU,
+      ZINNIA,
+      ENDURING_CURIOSITY,
+      NOTORIOUS_THRONG,
+      makeCard({
+        name: "Teferi's Protection",
+        manaCost: '{2}{W}',
+        cmc: 3,
+        typeLine: 'Instant',
+        oracleText: 'Until your next turn, your life total can’t change and all permanents you control phase out.',
+        colors: ['W'],
+        colorIdentity: ['W'],
+      }),
+      makeCard({
+        name: 'Sakashima of a Thousand Faces',
+        manaCost: '{3}{U}',
+        cmc: 4,
+        typeLine: 'Legendary Creature — Human Rogue',
+        oracleText: 'The "legend rule" doesn’t apply to permanents you control. Partner',
+        colors: ['U'],
+        colorIdentity: ['U'],
+        power: '3',
+        toughness: '1',
+      }),
+    ];
 
-      let g = createGame({
-        players: [
-          { id: 'p1', uid: 'u1', name: 'fdtomlin', deck },
-          { id: 'p2', uid: 'u2', name: 'Opponent', deck: fallbackOpponentDeck },
-        ],
-        settings: { rulesMode: 'full_manual', allowUndo: true },
-        rngSeed: rawDeck.id || 1,
-      });
-      g = keepAllHands(g);
-      expect(isFullManualMode(g)).toBe(true);
-      expect(g.players[0].commanders.length).toBeGreaterThanOrEqual(1);
-      const legal = getFullManualLegalActions(g, 'p1');
-      expect(legal.hasPriority).toBe(true);
-      expect(legal.canPassPriority).toBe(true);
+    // Part A: Partner & Background Commander pairing decks boot cleanly in Full Manual mode
+    const partnerA = makeCard({
+      name: 'Tymna the Weaver',
+      manaCost: '{1}{W}{B}',
+      cmc: 3,
+      typeLine: 'Legendary Creature — Human Cleric',
+      oracleText: 'Lifelink\nPartner',
+      colors: ['W', 'B'],
+      colorIdentity: ['W', 'B'],
+      power: '2',
+      toughness: '2',
+      canBeCommander: true,
+    });
+    const partnerB = makeCard({
+      name: "Kraum, Ludevic's Opus",
+      manaCost: '{3}{U}{R}',
+      cmc: 5,
+      typeLine: 'Legendary Creature — Zombie Horror',
+      oracleText: 'Flying, haste\nPartner',
+      colors: ['U', 'R'],
+      colorIdentity: ['U', 'R'],
+      power: '4',
+      toughness: '4',
+      canBeCommander: true,
+    });
+    const bgCmd = makeCard({
+      name: 'Wilson, Refined Grizzly',
+      manaCost: '{1}{G}',
+      cmc: 2,
+      typeLine: 'Legendary Creature — Bear Warrior',
+      oracleText: 'Choose a Background',
+      colors: ['G'],
+      colorIdentity: ['G'],
+      power: '2',
+      toughness: '2',
+      canBeCommander: true,
+    });
+    const bgEnchant = makeCard({
+      name: 'Raised by Giants',
+      manaCost: '{5}{G}',
+      cmc: 6,
+      typeLine: 'Legendary Enchantment — Background',
+      oracleText: 'Commander creatures you own have base power and toughness 10/10.',
+      colors: ['G'],
+      colorIdentity: ['G'],
+      canBeCommander: true,
+    });
 
-      // Cast commander freely from Command Zone with 0 mana and resolve cleanly onto battlefield
-      const cmdId = g.players[0].commanders[0];
-      g = mustApply(g, { type: 'CAST_SPELL', playerId: 'p1', instanceId: cmdId });
-      expect(g.players[0].commanderTax[cmdId]).toBe(2);
-      g = mustApply(g, { type: 'MANUAL_RESOLVE_TOP_STACK', playerId: 'p1', mode: 'resolve' });
-      expect(g.cards[cmdId].zone).toBe('battlefield');
+    const partnerDeck: Deck = {
+      id: 'matrix-partner',
+      name: 'Partner Pod Deck',
+      ownerUid: 'u1',
+      ownerName: 'Alice',
+      format: 'commander',
+      commanders: [
+        { cardName: partnerA.name, quantity: 1, categories: ['Commander'], isCommander: true, card: partnerA },
+        { cardName: partnerB.name, quantity: 1, categories: ['Commander'], isCommander: true, card: partnerB },
+      ],
+      cards: [
+        ...matrixCards.map((c) => ({ cardName: c.name, quantity: 1, categories: ['Matrix'], card: c })),
+        { cardName: CARDS.island.name, quantity: 10, categories: ['Lands'], card: CARDS.island },
+      ],
+      customCategories: [],
+      colorIdentity: ['W', 'U', 'B', 'R'],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const backgroundDeck: Deck = {
+      id: 'matrix-bg',
+      name: 'Background Pod Deck',
+      ownerUid: 'u2',
+      ownerName: 'Bob',
+      format: 'commander',
+      commanders: [
+        { cardName: bgCmd.name, quantity: 1, categories: ['Commander'], isCommander: true, card: bgCmd },
+        { cardName: bgEnchant.name, quantity: 1, categories: ['Commander'], isCommander: true, card: bgEnchant },
+      ],
+      cards: [
+        { cardName: CARDS.forest.name, quantity: 15, categories: ['Lands'], card: CARDS.forest },
+        { cardName: CARDS.grizzlyBears.name, quantity: 5, categories: ['Creatures'], card: CARDS.grizzlyBears },
+      ],
+      customCategories: [],
+      colorIdentity: ['G'],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    let state = createGame({
+      players: [
+        { id: 'p1', uid: 'u1', name: 'Alice', deck: partnerDeck },
+        { id: 'p2', uid: 'u2', name: 'Bob', deck: backgroundDeck },
+      ],
+      settings: { rulesMode: 'full_manual', allowUndo: true },
+      rngSeed: 2026,
+    });
+    state = keepAllHands(state);
+    expect(isFullManualMode(state)).toBe(true);
+    expect(state.players[0].commanders).toHaveLength(2);
+    expect(state.players[1].commanders).toHaveLength(2);
+
+    const legal = getFullManualLegalActions(state, 'p1');
+    expect(legal.hasPriority).toBe(true);
+    expect(legal.canPassPriority).toBe(true);
+
+    // Cast BOTH Partner commanders freely & resolve cleanly
+    for (const cmdId of state.players[0].commanders) {
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: cmdId });
+      expect(state.players[0].commanderTax[cmdId]).toBe(2);
+      state = mustApply(state, { type: 'MANUAL_RESOLVE_TOP_STACK', playerId: 'p1', mode: 'resolve' });
+      expect(state.cards[cmdId].zone).toBe('battlefield');
     }
 
-    // Part B: Programmatic audit over EVERY SINGLE ONE of the 1,312 unique cards!
-    // Batch cards cleanly across a reusable Full Manual table to execute in <2s while verifying EVERY card!
-    const failures: string[] = [];
-    const CHUNK_SIZE = 100;
-
-    for (let start = 0; start < allCards.length; start += CHUNK_SIZE) {
-      const chunk = allCards.slice(start, start + CHUNK_SIZE);
-      const chunkDeck = makeSimpleDeck(`AuditChunk_${start}`, ZEDRUU, [
-        ...chunk.map((c) => ({ card: c, quantity: 1 })),
-      ]);
-
-      let state = createGame({
-        players: [
-          { id: 'p1', uid: 'u1', name: 'fdtomlin', deck: chunkDeck },
-          { id: 'p2', uid: 'u2', name: 'Opponent', deck: fallbackOpponentDeck },
-        ],
-        settings: { rulesMode: 'full_manual', allowUndo: false },
-        rngSeed: 9001 + start,
-      });
-      state = keepAllHands(state);
-
-      // Index spawned instances by card.id (excluding the placeholder commander Zedruu unless Zedruu is in chunk)
-      const byCardName = new Map<string, string>();
-      for (const inst of Object.values(state.cards)) {
-        if (inst.ownerId !== 'p1' || inst.isCommander) continue;
-        if (!byCardName.has(inst.card.name)) {
-          byCardName.set(inst.card.name, inst.instanceId);
-        }
+    // Part B: Exercise EVERY layout & archetype card end-to-end
+    const byName = new Map<string, string>();
+    for (const inst of Object.values(state.cards)) {
+      if (inst.ownerId === 'p1' && !inst.isCommander && !byName.has(inst.card.name)) {
+        byName.set(inst.card.name, inst.instanceId);
       }
-
-      for (const card of chunk) {
-        const instanceId = byCardName.get(card.name);
-        if (!instanceId) {
-          failures.push(`${card.name}: missing instance`);
-          continue;
-        }
-        try {
-          // 1. Move to battlefield (or stack -> resolve)
-          const r1 = applyAction(state, {
-            type: 'MANUAL_MOVE_CARD',
-            playerId: 'p1',
-            instanceId,
-            toZone: 'battlefield',
-            toOwnerId: 'p1',
-          });
-          if (!r1.ok) throw new Error(`to battlefield failed: ${r1.error}`);
-          state = r1.state;
-
-          // 2. Tap, counter, characteristic override, DFC flip (if multi-face), clone, control transfer preserving ownerId
-          state = mustApply(state, { type: 'MANUAL_TOGGLE_TAP', playerId: 'p1', instanceId });
-          state = mustApply(state, {
-            type: 'MANUAL_ADD_COUNTER',
-            playerId: 'p1',
-            instanceId,
-            counterType: '+1/+1',
-            delta: 1,
-          });
-          if (card.cardFaces && card.cardFaces.length > 1) {
-            state = mustApply(state, { type: 'MANUAL_TOGGLE_DFC_FACE', playerId: 'p1', instanceId });
-            expect(state.cards[instanceId].activeFaceIndex).toBe(1);
-          }
-          state = mustApply(state, {
-            type: 'MANUAL_MODIFY_CHARACTERISTICS',
-            playerId: 'p1',
-            instanceId,
-            colors: ['U'],
-            addTypes: ['Artifact'],
-            abilitiesRemoved: true,
-          });
-          expect(getEffectiveColors(state.cards[instanceId], state.turnNumber)).toEqual(['U']);
-          expect(isActiveArtifact(state.cards[instanceId], state.turnNumber)).toBe(true);
-          expect(hasManualAbilitiesRemoved(state.cards[instanceId], state.turnNumber)).toBe(true);
-
-          // Transfer control to Opponent (p2) -> ownerId MUST stay 'p1'!
-          state = mustApply(state, {
-            type: 'MANUAL_MOVE_CARD',
-            playerId: 'p1',
-            instanceId,
-            toZone: 'battlefield',
-            toOwnerId: 'p2',
-          });
-          expect(state.cards[instanceId].ownerId).toBe('p1');
-          expect(state.cards[instanceId].controllerId).toBe('p2');
-
-          // Exile face-down privately visible to p1 -> ownerId stays 'p1', characteristics reset cleanly
-          state = mustApply(state, {
-            type: 'MANUAL_MOVE_CARD',
-            playerId: 'p1',
-            instanceId,
-            toZone: 'exile',
-            faceDown: true,
-          });
-          expect(state.cards[instanceId].ownerId).toBe('p1');
-          expect(state.cards[instanceId].faceDown).toBe(true);
-          expect(hasManualAbilitiesRemoved(state.cards[instanceId], state.turnNumber)).toBe(false);
-
-          // Return to owner's graveyard cleanly
-          state = mustApply(state, {
-            type: 'MANUAL_MOVE_CARD',
-            playerId: 'p2',
-            instanceId,
-            toZone: 'graveyard',
-          });
-          expect(state.zones.graveyards.p1).toContain(instanceId);
-          expect(state.cards[instanceId].ownerId).toBe('p1');
-          expect(state.cards[instanceId].controllerId).toBe('p1');
-        } catch (err) {
-          failures.push(`${card.name}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-
-      // Spot-check redaction on the chunk after processing
-      const { publicState } = redactGameStateForPublic(state);
-      expect(publicState.rngSeed).toBe(0);
     }
 
-    expect(failures).toEqual([]);
-  }, 30000);
+    for (const card of matrixCards) {
+      const instanceId = byName.get(card.name)!;
+      expect(instanceId).toBeTruthy();
+
+      // Move to battlefield
+      state = mustApply(state, {
+        type: 'MANUAL_MOVE_CARD',
+        playerId: 'p1',
+        instanceId,
+        toZone: 'battlefield',
+        toOwnerId: 'p1',
+      });
+
+      // Verify colorless-with-colorIdentity (Golos) & Devoid stay colorless (`[]`) BEFORE override!
+      if (card.name === 'Golos, Tireless Pilgrim' || card.name === 'Sire of Stagnation') {
+        expect(getEffectiveColors(state.cards[instanceId], state.turnNumber)).toEqual([]);
+      }
+
+      // Verify Time Lord multi-word subtype survives manual type addition intact!
+      if (card.name === 'The Tenth Doctor') {
+        state = mustApply(state, {
+          type: 'MANUAL_MODIFY_CHARACTERISTICS',
+          playerId: 'p1',
+          instanceId,
+          addTypes: ['Artifact'],
+        });
+        expect(getEffectiveTypeLine(state.cards[instanceId], state.turnNumber)).toBe(
+          'Legendary Creature Artifact — Time Lord Doctor'
+        );
+      }
+
+      // Verify Planeswalker & MDFC back-face Planeswalker handling
+      if (card.name === 'Valki, God of Lies // Tibalt, Cosmic Impostor') {
+        state = mustApply(state, { type: 'MANUAL_TOGGLE_DFC_FACE', playerId: 'p1', instanceId });
+        expect(isActivePlaneswalker(state.cards[instanceId], state.turnNumber)).toBe(true);
+      }
+
+      // Tap, counters, characteristic override, control transfer preserving ownerId
+      state = mustApply(state, { type: 'MANUAL_TOGGLE_TAP', playerId: 'p1', instanceId });
+      state = mustApply(state, { type: 'MANUAL_ADD_COUNTER', playerId: 'p1', instanceId, counterType: 'lore', delta: 1 });
+      state = mustApply(state, {
+        type: 'MANUAL_MODIFY_CHARACTERISTICS',
+        playerId: 'p1',
+        instanceId,
+        colors: ['U'],
+        addTypes: ['Artifact'],
+        abilitiesRemoved: true,
+      });
+      expect(getEffectiveColors(state.cards[instanceId], state.turnNumber)).toEqual(['U']);
+      expect(isActiveArtifact(state.cards[instanceId], state.turnNumber)).toBe(true);
+      expect(hasManualAbilitiesRemoved(state.cards[instanceId], state.turnNumber)).toBe(true);
+
+      // Steal to Bob -> ownerId remains p1
+      state = mustApply(state, {
+        type: 'MANUAL_MOVE_CARD',
+        playerId: 'p1',
+        instanceId,
+        toZone: 'battlefield',
+        toOwnerId: 'p2',
+      });
+      expect(state.cards[instanceId].ownerId).toBe('p1');
+      expect(state.cards[instanceId].controllerId).toBe('p2');
+
+      // Exile face-down -> CR 400.7 clears overrides, ownerId stays p1
+      state = mustApply(state, {
+        type: 'MANUAL_MOVE_CARD',
+        playerId: 'p1',
+        instanceId,
+        toZone: 'exile',
+        faceDown: true,
+      });
+      expect(state.cards[instanceId].ownerId).toBe('p1');
+      expect(state.cards[instanceId].faceDown).toBe(true);
+      expect(hasManualAbilitiesRemoved(state.cards[instanceId], state.turnNumber)).toBe(false);
+
+      // Return to owner's graveyard cleanly
+      state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p2', instanceId, toZone: 'graveyard' });
+      expect(state.zones.graveyards.p1).toContain(instanceId);
+      expect(state.cards[instanceId].ownerId).toBe('p1');
+      expect(state.cards[instanceId].controllerId).toBe('p1');
+    }
+  });
+
+  it('8. Security, Privacy, Sanitization, Validation, Layer 6 Ordering, Mixed/EOT Expiry & Undo Rollbacks', () => {
+    let state = buildThreePlayerManualGame();
+    const angelId = findCard(state, 'p1', 'Serra Angel');
+    const solRingId = findCard(state, 'p1', 'Sol Ring');
+    const bearId = findCard(state, 'p2', 'Grizzly Bears');
+    const curseId = findCard(state, 'p1', 'Curse of Exhaustion');
+    const handSecretId = findCard(state, 'p1', 'Cyclonic Rift');
+
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: angelId, toZone: 'battlefield', toOwnerId: 'p1' });
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: solRingId, toZone: 'battlefield', toOwnerId: 'p1' });
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p2', instanceId: bearId, toZone: 'battlefield', toOwnerId: 'p2' });
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: curseId, toZone: 'battlefield', toOwnerId: 'p1' });
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: handSecretId, toZone: 'hand' });
+
+    // A. Internal-tag injection sanitization: malicious payload CANNOT forge __phased_out / __whacker_p / __switch_pt / polymorphists_jest_turn!
+    state = mustApply(state, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p1',
+      instanceId: angelId,
+      typeLineOverride: 'Creature — __whacker_p:99 __phased_out:1 __switch_pt:1 polymorphists_jest_turn:1',
+    });
+    expect(isPhasedOut(state.cards[angelId])).toBe(false);
+    expect(state.cards[angelId].notes ?? '').not.toContain('__whacker_p:');
+    expect(state.cards[angelId].notes ?? '').not.toContain('__phased_out:');
+    expect(state.cards[angelId].notes ?? '').not.toContain('__switch_pt:');
+    expect(state.cards[angelId].notes ?? '').not.toContain('polymorphists_jest_turn:');
+    expect(getEffectivePowerToughness(state, angelId)).toMatchObject({ power: 4, toughness: 4 });
+    state = mustApply(state, { type: 'MANUAL_MODIFY_CHARACTERISTICS', playerId: 'p1', instanceId: angelId, reset: true });
+
+    // B. Privacy: face-down battlefield & exile `note` is redacted in publicState.cards while preserved in authorized privateViews!
+    state = mustApply(state, { type: 'MANUAL_TOGGLE_FACE_DOWN', playerId: 'p1', instanceId: angelId, faceDown: true });
+    state = mustApply(state, { type: 'MANUAL_SET_NOTE', playerId: 'p1', instanceId: angelId, note: 'Secret Serra' });
+    const redNote = redactGameStateForPublic(state);
+    expect(redNote.publicState.cards[angelId]?.note).toBeUndefined();
+    expect(redNote.publicState.cards[angelId]?.card.name).toBe('Hidden Card');
+    expect(mergePrivateView(redNote.publicState, redNote.privateViews.p1).cards[angelId]?.note).toBe('Secret Serra');
+    expect(mergePrivateView(redNote.publicState, redNote.privateViews.p2).cards[angelId]?.note).toBeUndefined();
+
+    // C. CR 708.5: Stealing a face-down permanent clears BOTH visibleToPlayerIds AND revealedTo for old controller!
+    state.cards[angelId].revealedTo = ['p1'];
+    state = mustApply(state, {
+      type: 'MANUAL_MOVE_CARD',
+      playerId: 'p2',
+      instanceId: angelId,
+      toZone: 'battlefield',
+      toOwnerId: 'p2',
+    });
+    expect(state.cards[angelId].visibleToPlayerIds).toEqual(['p2']);
+    expect(state.cards[angelId].revealedTo).toBeUndefined();
+    const redStolenFd = redactGameStateForPublic(state);
+    expect(mergePrivateView(redStolenFd.publicState, redStolenFd.privateViews.p1).cards[angelId]?.card.name).toBe('Hidden Card');
+    expect(mergePrivateView(redStolenFd.publicState, redStolenFd.privateViews.p2).cards[angelId]?.card.name).toBe('Serra Angel');
+    // Return face-up to p1
+    state = mustApply(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: angelId, toZone: 'battlefield', toOwnerId: 'p1' });
+    state = mustApply(state, { type: 'MANUAL_TOGGLE_FACE_DOWN', playerId: 'p1', instanceId: angelId, faceDown: false });
+
+    // D. Hidden instanceId & printed-color masking on hidden hand card across manual actions!
+    const logIdxBeforeHidden = state.log.length;
+    state = mustApply(state, { type: 'MANUAL_TOGGLE_TAP', playerId: 'p1', instanceId: handSecretId });
+    state = mustApply(state, { type: 'MANUAL_ADD_COUNTER', playerId: 'p1', instanceId: handSecretId, counterType: 'omen', delta: 1 });
+    state = mustApply(state, { type: 'MANUAL_MODIFY_PT', playerId: 'p1', instanceId: handSecretId, powerDelta: 1, toughnessDelta: 1 });
+    state = mustApply(state, { type: 'MANUAL_SET_DAMAGE', playerId: 'p1', instanceId: handSecretId, amount: 2 });
+    state = mustApply(state, { type: 'MANUAL_MODIFY_CHARACTERISTICS', playerId: 'p1', instanceId: handSecretId, addColors: ['R'] });
+    const hiddenEntries = state.log.slice(logIdxBeforeHidden);
+    for (const entry of hiddenEntries) {
+      expect(entry.instanceId).toBeUndefined();
+      expect(entry.cardName).toBeUndefined();
+      expect(entry.message).not.toContain('Cyclonic Rift');
+      expect(entry.message).not.toContain('UR'); // Must NOT leak Cyclonic Rift's printed Blue color!
+    }
+
+    // E. MANUAL_CLONE_PERMANENT rejects cloning unrevealed hand/library cards!
+    const cloneHandRes = applyAction(state, {
+      type: 'MANUAL_CLONE_PERMANENT',
+      playerId: 'p2',
+      instanceId: handSecretId,
+      controllerId: 'p2',
+    });
+    expect(cloneHandRes.ok).toBe(false);
+    const libTopId = state.zones.libraries.p1[0];
+    const cloneLibRes = applyAction(state, {
+      type: 'MANUAL_CLONE_PERMANENT',
+      playerId: 'p2',
+      instanceId: libTopId,
+      controllerId: 'p2',
+    });
+    expect(cloneLibRes.ok).toBe(false);
+
+    // F. MANUAL_ATTACH_CARD rejects non-battlefield sources AND eliminated player targets!
+    const attachHandRes = applyAction(state, {
+      type: 'MANUAL_ATTACH_CARD',
+      playerId: 'p1',
+      instanceId: handSecretId,
+      targetId: angelId,
+    });
+    expect(attachHandRes.ok).toBe(false);
+    state = mustApply(state, { type: 'CONCEDE', playerId: 'p3' });
+    const attachElimRes = applyAction(state, {
+      type: 'MANUAL_ATTACH_CARD',
+      playerId: 'p1',
+      instanceId: curseId,
+      targetId: 'p3',
+    });
+    expect(attachElimRes.ok).toBe(false);
+
+    // G. Darksteel Insect atomic preset on non-creature Sol Ring + `reset: true` fully restores non-creature Sol Ring!
+    state = mustApply(state, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p1',
+      instanceId: solRingId,
+      colors: [],
+      typeLineOverride: 'Artifact Creature — Insect',
+      abilitiesRemoved: true,
+      basePower: 0,
+      baseToughness: 1,
+      grantKeywords: ['Indestructible'],
+    });
+    expect(isActiveCreature(state.cards[solRingId], state.turnNumber)).toBe(true);
+    expect(getEffectivePowerToughness(state, solRingId)).toMatchObject({ power: 0, toughness: 1 });
+    expect(getEffectiveKeywords(state, solRingId)).toEqual(['Indestructible']);
+
+    state = mustApply(state, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p1',
+      instanceId: solRingId,
+      reset: true,
+    });
+    expect(isActiveCreature(state.cards[solRingId], state.turnNumber)).toBe(false);
+    expect(getEffectivePowerToughness(state, solRingId)).toBeNull();
+    expect(getEffectiveKeywords(state, solRingId)).toEqual([]);
+    expect(getEffectiveTypeLine(state.cards[solRingId], state.turnNumber)).toBe('Artifact');
+
+    // H. Mixed permanent + EOT type overrides: permanent `+Enchantment` survives when EOT `+Artifact` expires!
+    state = mustApply(state, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p1',
+      instanceId: angelId,
+      addTypes: ['Enchantment'],
+    });
+    state = mustApply(state, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p1',
+      instanceId: angelId,
+      addTypes: ['Artifact'],
+      untilEndOfTurn: true,
+    });
+    expect(isActiveEnchantment(state.cards[angelId], state.turnNumber)).toBe(true);
+    expect(isActiveArtifact(state.cards[angelId], state.turnNumber)).toBe(true);
+
+    // I. `1/1 Blue Frog (EOT)` expires COMPLETELY (color, type, abilities, AND base P/T!) on Turn 2 in Full Manual mode!
+    state = mustApply(state, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p2',
+      instanceId: bearId,
+      colors: ['U'],
+      typeLineOverride: 'Creature — Frog',
+      abilitiesRemoved: true,
+      basePower: 1,
+      baseToughness: 1,
+      untilEndOfTurn: true,
+    });
+    expect(getEffectivePowerToughness(state, bearId)).toMatchObject({ power: 1, toughness: 1 });
+    expect(getEffectiveColors(state.cards[bearId], state.turnNumber)).toEqual(['U']);
+    expect(getEffectiveTypeLine(state.cards[bearId], state.turnNumber)).toBe('Creature — Frog');
+
+    state = mustApply(state, { type: 'MANUAL_PASS_TURN', playerId: 'p1' });
+    expect(getEffectivePowerToughness(state, bearId)).toMatchObject({ power: 2, toughness: 2 });
+    expect(getEffectiveColors(state.cards[bearId], state.turnNumber)).toEqual(['G']);
+    expect(getEffectiveTypeLine(state.cards[bearId], state.turnNumber)).toBe('Creature — Bear');
+    expect(hasManualAbilitiesRemoved(state.cards[bearId], state.turnNumber)).toBe(false);
+    // And Angel's permanent `+Enchantment` persisted while EOT `+Artifact` expired cleanly!
+    expect(isActiveEnchantment(state.cards[angelId], state.turnNumber)).toBe(true);
+    expect(isActiveArtifact(state.cards[angelId], state.turnNumber)).toBe(false);
+
+    // J. Auto-mode cleanup ALSO expires `1/1 Blue Frog (EOT)` completely AND Layer 6 strips Avacyn's Indestructible grant!
+    const avacyn = makeCard({
+      name: 'Avacyn, Angel of Hope',
+      manaCost: '{5}{W}{W}{W}',
+      cmc: 8,
+      typeLine: 'Legendary Creature — Angel',
+      oracleText: 'Flying, vigilance, indestructible\nOther permanents you control have indestructible.',
+      colors: ['W'],
+      colorIdentity: ['W'],
+      keywords: ['Flying', 'Vigilance', 'Indestructible'],
+      power: '8',
+      toughness: '8',
+    });
+    const autoDeck = makeSimpleDeck('AutoLayerDeck', ZEDRUU, [
+      { card: avacyn, quantity: 1 },
+      { card: CARDS.grizzlyBears, quantity: 2 },
+      { card: CARDS.plains, quantity: 12 },
+    ]);
+    let autoState = createSandboxGame({
+      roomId: 'auto-layer-check',
+      players: [
+        { id: 'p1', uid: 'u1', name: 'Alice', isBot: false, deck: autoDeck },
+        { id: 'p2', uid: 'u2', name: 'Bob', isBot: false, deck: autoDeck },
+      ],
+      settings: { rulesMode: 'auto', allowUndo: true },
+    });
+    const avacynId = findCard(autoState, 'p1', 'Avacyn, Angel of Hope');
+    const p1BearId = findCard(autoState, 'p1', 'Grizzly Bears');
+    autoState = mustApply(autoState, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: avacynId, toZone: 'battlefield', toOwnerId: 'p1' });
+    autoState = mustApply(autoState, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: p1BearId, toZone: 'battlefield', toOwnerId: 'p1' });
+
+    // Before ability removal, Avacyn grants Indestructible to Grizzly Bears
+    expect(evaluateContinuousEffects(autoState, { battlefieldOnly: true })[p1BearId]?.keywords).toContain('Indestructible');
+    expect(getEffectiveKeywords(autoState, p1BearId)).toContain('Indestructible');
+
+    // Apply Imprisoned in the Moon / abilitiesRemoved to Avacyn -> Layer 6 dependency removes Indestructible from BOTH Avacyn AND Bear!
+    autoState = mustApply(autoState, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p2',
+      instanceId: avacynId,
+      colors: [],
+      typeLineOverride: 'Land',
+      abilitiesRemoved: true,
+    });
+    const layerAfter = evaluateContinuousEffects(autoState, { battlefieldOnly: true });
+    expect(layerAfter[avacynId]?.abilitiesRemoved).toBe(true);
+    expect(layerAfter[avacynId]?.keywords).not.toContain('Indestructible');
+    expect(layerAfter[p1BearId]?.keywords).not.toContain('Indestructible');
+    expect(getEffectiveKeywords(autoState, p1BearId)).not.toContain('Indestructible');
+
+    // Apply 1/1 Blue Frog (EOT) on Bear in Auto mode and pass turn through normal cleanup!
+    autoState = mustApply(autoState, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p2',
+      instanceId: p1BearId,
+      colors: ['U'],
+      typeLineOverride: 'Creature — Frog',
+      abilitiesRemoved: true,
+      basePower: 1,
+      baseToughness: 1,
+      untilEndOfTurn: true,
+    });
+    expect(getEffectivePowerToughness(autoState, p1BearId)).toMatchObject({ power: 1, toughness: 1 });
+    // Advance through End Step -> Cleanup -> Turn 2
+    autoState = mustApply(autoState, { type: 'MANUAL_SET_STEP', playerId: 'p1', step: 'end_step' });
+    for (let guard = 0; guard < 12 && autoState.turnNumber === 1; guard++) {
+      const prioPid = autoState.players[autoState.priorityPlayerIndex].id;
+      autoState = mustApply(autoState, { type: 'PASS_PRIORITY', playerId: prioPid });
+    }
+    expect(autoState.turnNumber).toBe(2);
+    expect(getEffectivePowerToughness(autoState, p1BearId)).toMatchObject({ power: 2, toughness: 2 });
+    expect(getEffectiveColors(autoState.cards[p1BearId], autoState.turnNumber)).toEqual(['G']);
+    expect(getEffectiveTypeLine(autoState.cards[p1BearId], autoState.turnNumber)).toBe('Creature — Bear');
+    expect(hasManualAbilitiesRemoved(autoState.cards[p1BearId], autoState.turnNumber)).toBe(false);
+
+    // K. Explicit REQUEST_UNDO / RESPOND_UNDO rollback across characteristics, control steal (face-down), Curse attach, permanent clone & stack copy!
+    const approveUndo = (s: GameState): GameState => {
+      let next = mustApply(s, { type: 'REQUEST_UNDO', playerId: 'p1', reason: 'Undo test' });
+      expect(next.pendingChoice?.kind).toBe('undo_approval');
+      next = mustApply(next, {
+        type: 'RESPOND_UNDO',
+        playerId: 'p1',
+        choiceId: next.pendingChoice!.id,
+        approved: true,
+      });
+      return next;
+    };
+
+    // Undo 1: MANUAL_MODIFY_CHARACTERISTICS
+    let undoState = buildThreePlayerManualGame();
+    const uAngel = findCard(undoState, 'p1', 'Serra Angel');
+    const uCurse = findCard(undoState, 'p1', 'Curse of Exhaustion');
+    const uSpell = findCard(undoState, 'p1', 'Cyclonic Rift');
+    undoState = mustApply(undoState, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: uAngel, toZone: 'battlefield', toOwnerId: 'p1' });
+    undoState = mustApply(undoState, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: uCurse, toZone: 'battlefield', toOwnerId: 'p1' });
+
+    undoState = mustApply(undoState, {
+      type: 'MANUAL_MODIFY_CHARACTERISTICS',
+      playerId: 'p1',
+      instanceId: uAngel,
+      colors: [],
+      typeLineOverride: 'Artifact Creature — Insect',
+      abilitiesRemoved: true,
+      basePower: 0,
+      baseToughness: 1,
+      grantKeywords: ['Indestructible'],
+    });
+    expect(getEffectivePowerToughness(undoState, uAngel)).toMatchObject({ power: 0, toughness: 1 });
+    undoState = approveUndo(undoState);
+    expect(getEffectivePowerToughness(undoState, uAngel)).toMatchObject({ power: 4, toughness: 4 });
+    expect(getEffectiveColors(undoState.cards[uAngel], undoState.turnNumber)).toEqual(['W']);
+    expect(hasManualAbilitiesRemoved(undoState.cards[uAngel], undoState.turnNumber)).toBe(false);
+
+    // Undo 2: Face-down control transfer rollback restores controllerId AND visibleToPlayerIds
+    undoState = mustApply(undoState, { type: 'MANUAL_TOGGLE_FACE_DOWN', playerId: 'p1', instanceId: uAngel, faceDown: true });
+    undoState = mustApply(undoState, { type: 'MANUAL_MOVE_CARD', playerId: 'p2', instanceId: uAngel, toZone: 'battlefield', toOwnerId: 'p2' });
+    expect(undoState.cards[uAngel].controllerId).toBe('p2');
+    expect(undoState.cards[uAngel].visibleToPlayerIds).toEqual(['p2']);
+    undoState = approveUndo(undoState);
+    expect(undoState.cards[uAngel].controllerId).toBe('p1');
+    expect(undoState.cards[uAngel].visibleToPlayerIds).toEqual(['p1']);
+    undoState = mustApply(undoState, { type: 'MANUAL_TOGGLE_FACE_DOWN', playerId: 'p1', instanceId: uAngel, faceDown: false });
+
+    // Undo 3: Curse-to-player attachment rollback
+    undoState = mustApply(undoState, { type: 'MANUAL_ATTACH_CARD', playerId: 'p1', instanceId: uCurse, targetId: 'p2' });
+    expect(undoState.cards[uCurse].attachedTo).toBe('p2');
+    undoState = approveUndo(undoState);
+    expect(undoState.cards[uCurse].attachedTo).toBeUndefined();
+
+    // Undo 4: Permanent clone rollback
+    const bfLenBeforeClone = undoState.zones.battlefield.length;
+    undoState = mustApply(undoState, {
+      type: 'MANUAL_CLONE_PERMANENT',
+      playerId: 'p1',
+      instanceId: uAngel,
+      controllerId: 'p1',
+      basePowerOverride: 1,
+      baseToughnessOverride: 1,
+    });
+    expect(undoState.zones.battlefield).toHaveLength(bfLenBeforeClone + 1);
+    undoState = approveUndo(undoState);
+    expect(undoState.zones.battlefield).toHaveLength(bfLenBeforeClone);
+
+    // Undo 5: Stack spell copy rollback
+    undoState = mustApply(undoState, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: uSpell, toZone: 'stack' });
+    expect(undoState.stack).toHaveLength(1);
+    undoState = mustApply(undoState, {
+      type: 'MANUAL_CLONE_PERMANENT',
+      playerId: 'p1',
+      stackItemId: undoState.stack[0].id,
+      controllerId: 'p1',
+    });
+    expect(undoState.stack).toHaveLength(2);
+    undoState = approveUndo(undoState);
+    expect(undoState.stack).toHaveLength(1);
+  });
 });

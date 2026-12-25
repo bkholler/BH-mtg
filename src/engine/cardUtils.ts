@@ -239,9 +239,11 @@ function isManualTagExpired(notes: string | undefined, expKey: string, turnNumbe
 
 /** Return active manual Layer 5 color override (`[]` = colorless), or `null` when absent/expired. */
 export function getManualColorOverride(instance: CardInstance, turnNumber?: number): ManaColor[] | null {
-  const raw = readManualNoteTag(instance.notes, 'manual_colors');
+  const rawEot = !isManualTagExpired(instance.notes, 'manual_colors_exp', turnNumber)
+    ? readManualNoteTag(instance.notes, 'manual_colors_eot')
+    : null;
+  const raw = rawEot ?? readManualNoteTag(instance.notes, 'manual_colors');
   if (raw === null) return null;
-  if (isManualTagExpired(instance.notes, 'manual_colors_exp', turnNumber)) return null;
   if (raw === 'NONE' || raw === '') return [];
   const tokens = raw.split(',').map((t) => t.trim());
   return MANUAL_WUBRG_ORDER.filter((c) => tokens.includes(c));
@@ -258,17 +260,52 @@ export interface ManualTypeOverrideState {
   removedTypes: string[];
 }
 
-/** Return active manual Layer 4 type/subtype override state, or `null` when absent/expired. */
+function splitManualCsv(raw: string | null): string[] {
+  return raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+}
+
+/** Return active manual Layer 4 type/subtype override state (combining permanent + active EOT layers), or `null` when absent/expired. */
 export function getManualTypeOverride(instance: CardInstance, turnNumber?: number): ManualTypeOverrideState | null {
-  const rawLine = readManualNoteTag(instance.notes, 'manual_typeline');
-  const rawAdd = readManualNoteTag(instance.notes, 'manual_add_types');
-  const rawRem = readManualNoteTag(instance.notes, 'manual_rem_types');
-  const addedTypes = rawAdd ? rawAdd.split(',').map((s) => s.trim()).filter(Boolean) : [];
-  const removedTypes = rawRem ? rawRem.split(',').map((s) => s.trim()).filter(Boolean) : [];
-  if (rawLine === null && addedTypes.length === 0 && removedTypes.length === 0) return null;
-  if (isManualTagExpired(instance.notes, 'manual_type_exp', turnNumber)) return null;
+  const permLine = readManualNoteTag(instance.notes, 'manual_typeline');
+  const permAdd = splitManualCsv(readManualNoteTag(instance.notes, 'manual_add_types'));
+  const permRem = splitManualCsv(readManualNoteTag(instance.notes, 'manual_rem_types'));
+
+  const eotLine = !isManualTagExpired(instance.notes, 'manual_typeline_exp', turnNumber)
+    ? readManualNoteTag(instance.notes, 'manual_typeline_eot')
+    : null;
+  const eotTypesActive = !isManualTagExpired(instance.notes, 'manual_type_eot_exp', turnNumber);
+  const eotAdd = eotTypesActive ? splitManualCsv(readManualNoteTag(instance.notes, 'manual_add_types_eot')) : [];
+  const eotRem = eotTypesActive ? splitManualCsv(readManualNoteTag(instance.notes, 'manual_rem_types_eot')) : [];
+
+  const typeLineOverride = eotLine ?? permLine ?? undefined;
+  let addedTypes: string[];
+  let removedTypes: string[];
+
+  if (eotLine !== null) {
+    addedTypes = eotAdd;
+    removedTypes = eotRem;
+  } else {
+    const eotRemLower = new Set(eotRem.map((r) => r.toLowerCase()));
+    const eotAddLower = new Set(eotAdd.map((a) => a.toLowerCase()));
+    addedTypes = permAdd.filter((a) => !eotRemLower.has(a.toLowerCase()));
+    for (const a of eotAdd) {
+      if (!addedTypes.some((x) => x.toLowerCase() === a.toLowerCase())) {
+        addedTypes.push(a);
+      }
+    }
+    removedTypes = permRem.filter((r) => !eotAddLower.has(r.toLowerCase()));
+    for (const r of eotRem) {
+      if (!removedTypes.some((x) => x.toLowerCase() === r.toLowerCase())) {
+        removedTypes.push(r);
+      }
+    }
+  }
+
+  if (typeLineOverride === undefined && addedTypes.length === 0 && removedTypes.length === 0) {
+    return null;
+  }
   return {
-    typeLineOverride: rawLine ?? undefined,
+    typeLineOverride,
     addedTypes,
     removedTypes,
   };
@@ -281,9 +318,71 @@ export function isManualTypeOverrideActive(instance: CardInstance, turnNumber?: 
 
 /** Return true when `instance` has an active manual Layer 6 "loses all abilities" override (respecting optional EOT turn expiry). */
 export function hasManualAbilitiesRemoved(instance: CardInstance, turnNumber?: number): boolean {
-  if (readManualNoteTag(instance.notes, 'manual_no_abilities') !== '1') return false;
-  if (isManualTagExpired(instance.notes, 'manual_no_abilities_exp', turnNumber)) return false;
-  return true;
+  if (readManualNoteTag(instance.notes, 'manual_no_abilities') === '1') return true;
+  if (
+    readManualNoteTag(instance.notes, 'manual_no_abilities_eot') === '1' &&
+    !isManualTagExpired(instance.notes, 'manual_no_abilities_exp', turnNumber)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Return effective manual Layer 7b base P/T overrides (treating expired EOT overrides as undefined). */
+export function getEffectiveManualBasePT(
+  instance: CardInstance,
+  turnNumber?: number,
+): { basePower: number | undefined; baseToughness: number | undefined } {
+  if (isManualTagExpired(instance.notes, 'manual_base_pt_exp', turnNumber)) {
+    return { basePower: undefined, baseToughness: undefined };
+  }
+  return {
+    basePower: instance.basePowerOverride,
+    baseToughness: instance.baseToughnessOverride,
+  };
+}
+
+export interface ManualCharacteristicsSummary {
+  colorBadge: string | null;
+  typeBadge: string | null;
+  abilitiesRemoved: boolean;
+  abilitiesRemovedUntilEot: boolean;
+}
+
+/** Canonical summary of active manual Layer 4/5/6 overrides for HUD badges & card inspector. */
+export function getManualCharacteristicsSummary(
+  instance: CardInstance,
+  turnNumber?: number,
+): ManualCharacteristicsSummary {
+  const manualColors = getManualColorOverride(instance, turnNumber);
+  const colorBadge =
+    manualColors !== null
+      ? manualColors.length > 0
+        ? `Color: ${manualColors.join('')}`
+        : 'Colorless'
+      : null;
+  const manualType = getManualTypeOverride(instance, turnNumber);
+  let typeBadge: string | null = null;
+  if (manualType) {
+    if (manualType.typeLineOverride) {
+      typeBadge = manualType.typeLineOverride;
+    } else {
+      const segs: string[] = [];
+      if (manualType.addedTypes.length) segs.push(...manualType.addedTypes.map((t) => `+${t}`));
+      if (manualType.removedTypes.length) segs.push(...manualType.removedTypes.map((t) => `-${t}`));
+      typeBadge = segs.join(' ');
+    }
+  }
+  const permNoAb = readManualNoteTag(instance.notes, 'manual_no_abilities') === '1';
+  const eotNoAb =
+    readManualNoteTag(instance.notes, 'manual_no_abilities_eot') === '1' &&
+    !isManualTagExpired(instance.notes, 'manual_no_abilities_exp', turnNumber);
+  return {
+    colorBadge,
+    typeBadge,
+    abilitiesRemoved: permNoAb || eotNoAb,
+    abilitiesRemovedUntilEot: !permNoAb && eotNoAb,
+  };
 }
 
 /** Return the permanent's effective colors in WUBRG order (honoring manual color overrides, face-down, and active DFC face). */
@@ -742,6 +841,7 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
   ) {
     return false;
   }
+  const effManualBase = getEffectiveManualBasePT(instance, turnNumber);
   if (
     instance.zone === 'battlefield' &&
     (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 &&
@@ -753,15 +853,15 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
         const hasCrea = t.slice('__clone_card_types:'.length).toLowerCase().includes('creature');
         return (
           hasCrea ||
-          (instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined)
+          (effManualBase.basePower !== undefined && effManualBase.baseToughness !== undefined)
         );
       }
     }
   }
   if (
     instance.zone === 'battlefield' &&
-    instance.basePowerOverride !== undefined &&
-    instance.baseToughnessOverride !== undefined
+    effManualBase.basePower !== undefined &&
+    effManualBase.baseToughness !== undefined
   ) {
     return true;
   }
@@ -1361,6 +1461,9 @@ export function boardMayHaveAbilityRemoval(state: GameState): boolean {
   for (let i = 0; i < bf.length; i++) {
     const perm = cards[bf[i]];
     if (!perm) continue;
+    if (hasManualAbilitiesRemoved(perm, state.turnNumber)) {
+      return true;
+    }
     if (
       perm.notes &&
       (perm.notes.includes('abilities_removed') ||
@@ -1824,8 +1927,9 @@ export function getEffectivePowerToughness(
     }
   }
 
+  const effManualBase = getEffectiveManualBasePT(instance, state.turnNumber);
   const hasBaseOverride =
-    instance.basePowerOverride !== undefined && instance.baseToughnessOverride !== undefined;
+    effManualBase.basePower !== undefined && effManualBase.baseToughness !== undefined;
   const isFaceDownOnBf = instance.zone === 'battlefield' && Boolean(instance.faceDown);
 
   if (
@@ -1852,8 +1956,8 @@ export function getEffectivePowerToughness(
   if (
     !isActiveCreature(instance, state.turnNumber) &&
     !hasBaseOverride &&
-    instance.basePowerOverride === undefined &&
-    instance.baseToughnessOverride === undefined &&
+    effManualBase.basePower === undefined &&
+    effManualBase.baseToughness === undefined &&
     rawPower === undefined &&
     rawToughness === undefined
   ) {
@@ -1861,10 +1965,10 @@ export function getEffectivePowerToughness(
   }
 
   const basePower =
-    instance.basePowerOverride !== undefined ? instance.basePowerOverride : parseStatNumber(rawPower);
+    effManualBase.basePower !== undefined ? effManualBase.basePower : parseStatNumber(rawPower);
   const baseToughness =
-    instance.baseToughnessOverride !== undefined
-      ? instance.baseToughnessOverride
+    effManualBase.baseToughness !== undefined
+      ? effManualBase.baseToughness
       : parseStatNumber(rawToughness);
 
   let counterP = 0;

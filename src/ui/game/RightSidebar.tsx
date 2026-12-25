@@ -23,6 +23,10 @@ import {
 import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
+  getEffectiveTypeLine,
+  getManualCharacteristicsSummary,
+  isManualTypeOverrideActive,
+  isPhasedOut as isPermanentPhasedOut,
   type PriorityFlowState,
 } from '@/engine';
 import { KeywordBadgeStrip } from '@/ui/vfx';
@@ -35,12 +39,7 @@ import {
   OracleTextView,
   STEP_LABELS,
 } from './helpers';
-import {
-  getActiveCardFaceDisplay,
-  getEffectiveCardTypeLineDisplay,
-  getManualCharacteristicSummaryDisplay,
-  isPermanentPhasedOutDisplay,
-} from './manualPresets';
+import { getActiveCardFaceDisplay } from './manualPresets';
 
 export type MobileSidebarTab = 'stack' | 'inspector' | 'log';
 
@@ -803,27 +802,29 @@ export function RightSidebar({
                           >
                             Counter
                           </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onDispatchAction({
-                                type: 'MANUAL_RESOLVE_TOP_STACK',
-                                playerId: myPlayerId,
-                                mode: 'to_hand',
-                                stackItemId: item.id,
-                              });
-                            }}
-                            className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
-                            style={{
-                              backgroundColor: 'var(--bg-surface)',
-                              color: 'var(--text-secondary)',
-                              border: '1px solid var(--border-subtle)',
-                            }}
-                            title="Return this spell to owner's hand (Narset's Reversal / Remand)"
-                          >
-                            Hand
-                          </button>
+                          {item.kind === 'spell' && !item.isCopy && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDispatchAction({
+                                  type: 'MANUAL_RESOLVE_TOP_STACK',
+                                  playerId: myPlayerId,
+                                  mode: 'to_hand',
+                                  stackItemId: item.id,
+                                });
+                              }}
+                              className="rounded px-1.5 py-1 text-[10px] font-medium cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--bg-surface)',
+                                color: 'var(--text-secondary)',
+                                border: '1px solid var(--border-subtle)',
+                              }}
+                              title="Return this spell to owner's hand (Narset's Reversal / Remand)"
+                            >
+                              Hand
+                            </button>
+                          )}
                         </>
                       )}
                     </div>
@@ -929,9 +930,10 @@ export function RightSidebar({
                   : getActiveCardFaceDisplay(attachedCard).name
                 : gameState.players.find((p) => p.id === inspectedInstance.attachedTo)?.name ?? null
               : null;
-            const isPhasedOut = isPermanentPhasedOutDisplay(inspectedInstance);
-            const effTypeLine = getEffectiveCardTypeLineDisplay(inspectedInstance, gameState.turnNumber);
-            const charSummary = getManualCharacteristicSummaryDisplay(inspectedInstance, gameState.turnNumber);
+            const isPhasedOut = isPermanentPhasedOut(inspectedInstance);
+            const effTypeLine = getEffectiveTypeLine(inspectedInstance, gameState.turnNumber);
+            const hasManualTypeOverride = isManualTypeOverrideActive(inspectedInstance, gameState.turnNumber);
+            const charSummary = getManualCharacteristicsSummary(inspectedInstance, gameState.turnNumber);
             const isStolen = inspectedInstance.ownerId !== inspectedInstance.controllerId;
             const ownerName = gameState.players.find((p) => p.id === inspectedInstance.ownerId)?.name;
             const controllerName = gameState.players.find((p) => p.id === inspectedInstance.controllerId)?.name;
@@ -962,7 +964,11 @@ export function RightSidebar({
 
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                    {isHiddenFaceDown ? 'Creature — Face-Down' : effTypeLine}
+                    {isHiddenFaceDown
+                      ? hasManualTypeOverride
+                        ? effTypeLine
+                        : 'Creature — Face-Down'
+                      : effTypeLine}
                   </span>
                   <AutomationBadge tier={inspectedInstance.automationTier} />
                 </div>

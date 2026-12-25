@@ -21,9 +21,15 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  getEffectiveColors,
   getEffectiveKeywords,
+  getEffectiveManualBasePT,
   getEffectivePowerToughness,
+  getEffectiveTypeLine,
   getGoadConstraints,
+  getManualCharacteristicsSummary,
+  isManualColorOverrideActive,
+  isPhasedOut as isPermanentPhasedOut,
 } from '@/engine';
 import { getCardVfxClass, KeywordBadgeStrip, type CardVfxPulse } from '@/ui/vfx';
 import type { CardInstance, GameAction, GameState, ManaColor } from '@/types';
@@ -44,14 +50,7 @@ import {
   MANA_TOKEN_VAR,
   ManaPips,
 } from './helpers';
-import {
-  getActiveCardFaceDisplay,
-  getEffectiveCardColorsDisplay,
-  getEffectiveCardTypeLineDisplay,
-  getManualCharacteristicSummaryDisplay,
-  hasActiveColorOverrideDisplay,
-  isPermanentPhasedOutDisplay,
-} from './manualPresets';
+import { getActiveCardFaceDisplay } from './manualPresets';
 
 export interface BattlefieldCardProps {
   gameState: GameState;
@@ -382,12 +381,13 @@ export function BattlefieldCard({
   const isFaceDown = Boolean(instance.faceDown);
   const canPrivatelyPeekFaceDown = isFaceDown && instance.card.name !== 'Hidden Card';
   const displayName = isFaceDown ? 'Face-Down Creature (2/2)' : faceDisplay.name;
-  const effTypeLine = getEffectiveCardTypeLineDisplay(instance, gameState.turnNumber);
+  const effTypeLine = getEffectiveTypeLine(instance, gameState.turnNumber);
   const displayTypeLine = isFaceDown ? 'Creature (Face-Down 2/2)' : effTypeLine;
-  const charSummary = getManualCharacteristicSummaryDisplay(instance, gameState.turnNumber);
-  const isPhasedOut = isPermanentPhasedOutDisplay(instance);
+  const charSummary = getManualCharacteristicsSummary(instance, gameState.turnNumber);
+  const isPhasedOut = isPermanentPhasedOut(instance);
+  const activeManualBase = getEffectiveManualBasePT(instance, gameState.turnNumber);
   const hasBasePtOverride =
-    instance.basePowerOverride !== undefined || instance.baseToughnessOverride !== undefined;
+    activeManualBase.basePower !== undefined || activeManualBase.baseToughness !== undefined;
   const attachedCard = instance.attachedTo ? gameState.cards[instance.attachedTo] : undefined;
   const attachedTargetLabel = instance.attachedTo
     ? attachedCard
@@ -405,10 +405,10 @@ export function BattlefieldCard({
 
   const artCropUrl = isFaceDown ? undefined : getCardArtUrl(instance.card, faceDisplay.faceIndex);
   const fullImgUrl = isFaceDown ? undefined : getCardFullImageUrl(instance.card, faceDisplay.faceIndex);
-  const effectiveColors = getEffectiveCardColorsDisplay(instance, gameState.turnNumber);
+  const effectiveColors = getEffectiveColors(instance, gameState.turnNumber);
   const accentColor = isFaceDown
     ? 'var(--mana-c)'
-    : hasActiveColorOverrideDisplay(instance, gameState.turnNumber)
+    : isManualColorOverrideActive(instance, gameState.turnNumber)
       ? effectiveColors.length === 0
         ? 'var(--mana-c)'
         : effectiveColors.length === 1
@@ -982,7 +982,7 @@ export function BattlefieldCard({
               )}
               {charSummary.typeBadge && (
                 <span
-                  className="rounded px-1 py-0.5 text-[8px] font-semibold leading-none truncate max-w-[92px]"
+                  className="rounded px-1 py-0.5 text-[8px] font-semibold leading-none truncate max-w-full"
                   style={{
                     backgroundColor: 'rgba(15, 23, 42, 0.94)',
                     color: '#a5f3fc',
@@ -1918,7 +1918,7 @@ export function BattlefieldCard({
               )}
               {charSummary.typeBadge && (
                 <span
-                  className="rounded px-1 py-0.5 text-[9px] font-semibold leading-none truncate max-w-[116px]"
+                  className="rounded px-1 py-0.5 text-[9px] font-semibold leading-none truncate max-w-full"
                   style={{
                     backgroundColor: 'rgba(34, 211, 238, 0.16)',
                     color: '#a5f3fc',

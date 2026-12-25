@@ -12,6 +12,7 @@ import {
   Shuffle,
   X,
 } from 'lucide-react';
+import { isCardRevealedToPlayer } from '@/engine';
 import type { CardInstance, GameAction, GameState, ZoneType } from '@/types';
 import { getCardArtUrl, ManaPips } from './helpers';
 
@@ -67,19 +68,27 @@ export function ZoneViewerModal({
       .filter((c): c is CardInstance => Boolean(c));
   }, [instanceIds, gameState.cards]);
 
-  const allRedacted =
-    cards.length > 0 && cards.every((c) => c.card.name === 'Hidden Card');
+  const isHiddenCardForMe = (c: CardInstance): boolean =>
+    c.card.name === 'Hidden Card' ||
+    (Boolean(c.faceDown) && !isCardRevealedToPlayer(gameState, c, myPlayerId));
+
+  const allRedacted = cards.length > 0 && cards.every(isHiddenCardForMe);
+  const hasAnyHiddenExile = zone === 'exile' && cards.some(isHiddenCardForMe);
 
   const filteredCards = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return cards;
-    return cards.filter(
-      (c) =>
+    return cards.filter((c) => {
+      if (isHiddenCardForMe(c)) {
+        return 'face-down card (hidden)'.includes(q);
+      }
+      return (
         c.card.name.toLowerCase().includes(q) ||
         c.card.typeLine.toLowerCase().includes(q) ||
-        c.card.oracleText.toLowerCase().includes(q),
-    );
-  }, [cards, query]);
+        c.card.oracleText.toLowerCase().includes(q)
+      );
+    });
+  }, [cards, query, gameState, myPlayerId]);
 
   const moveCard = (
     instanceId: string,
@@ -195,6 +204,30 @@ export function ZoneViewerModal({
                   Shuffle
                 </button>
               </>
+            )}
+            {!isSpectator && zone === 'exile' && isFullManual && hasAnyHiddenExile && (
+              <button
+                type="button"
+                onClick={() => {
+                  onDispatchAction({
+                    type: 'MANUAL_PEEK_LIBRARY',
+                    playerId: myPlayerId,
+                    targetPlayerId: playerId,
+                    zone: 'exile',
+                    count: 'all',
+                  });
+                  onClose();
+                }}
+                className="inline-flex items-center gap-1 rounded px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[34px] sm:min-h-0 text-xs font-semibold cursor-pointer"
+                style={{
+                  backgroundColor: 'rgba(139, 92, 246, 0.2)',
+                  color: '#e9d5ff',
+                  border: '1px solid rgba(167, 139, 250, 0.45)',
+                }}
+              >
+                <Eye className="w-3.5 h-3.5" />
+                Peek Face-Down Exile
+              </button>
             )}
             <button
               type="button"
@@ -348,7 +381,7 @@ export function ZoneViewerModal({
               )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {filteredCards.map((inst, idx) => {
-                const isHiddenCard = inst.card.name === 'Hidden Card';
+                const isHiddenCard = isHiddenCardForMe(inst);
                 const artUrl = isHiddenCard ? undefined : getCardArtUrl(inst.card);
                 const canTarget = isCardTargetable ? isCardTargetable(inst) : false;
                 const cardCounters = Object.entries(inst.counters).filter(

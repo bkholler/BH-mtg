@@ -79,6 +79,7 @@ export function clearCardDrag(): void {
 /** Resolves which visual tabletop area a battlefield permanent currently belongs to. */
 export function resolveBoardPlacement(
   instance: CardInstance,
+  turnNumber?: number,
 ): { kind: 'zone'; zone: BoardZoneTarget } | { kind: 'custom'; groupName: string } {
   const raw = instance.customGroup?.trim();
   if (raw) {
@@ -90,15 +91,16 @@ export function resolveBoardPlacement(
     }
     return { kind: 'custom', groupName: raw };
   }
-  return { kind: 'zone', zone: getDedicatedZoneCategory(instance) };
+  return { kind: 'zone', zone: getDedicatedZoneCategory(instance, turnNumber) };
 }
 
 /** Computes the `SET_CUSTOM_GROUP` value when dropping a battlefield permanent into a standard tray. */
 export function computeCustomGroupForZoneDrop(
   instance: CardInstance,
   targetZone: BoardZoneTarget,
+  turnNumber?: number,
 ): string | null {
-  const natural = getDedicatedZoneCategory(instance);
+  const natural = getDedicatedZoneCategory(instance, turnNumber);
   if (natural === targetZone) {
     return null;
   }

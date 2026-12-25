@@ -325,7 +325,7 @@ export function QuadTableLayout({
     const enchantments: CardInstance[] = [];
     const other: CardInstance[] = [];
     for (const c of perms) {
-      const placement = resolveBoardPlacement(c);
+      const placement = resolveBoardPlacement(c, gameState.turnNumber);
       if (placement.kind === 'zone') {
         if (placement.zone === 'creatures') creatures.push(c);
         else if (placement.zone === 'lands') lands.push(c);
@@ -403,7 +403,7 @@ export function QuadTableLayout({
       if (
         isControlledSeat &&
         canTapForManaIds.has(inst.instanceId) &&
-        getDedicatedZoneCategory(inst) === 'lands'
+        getDedicatedZoneCategory(inst, gameState.turnNumber) === 'lands'
       ) {
         onDispatchAction({ type: 'TAP_FOR_MANA', playerId: myPlayerId, instanceId: inst.instanceId });
         return;
@@ -442,7 +442,7 @@ export function QuadTableLayout({
                     type: 'SET_CUSTOM_GROUP',
                     playerId: myPlayerId,
                     instanceId: inst.instanceId,
-                    customGroup: computeCustomGroupForZoneDrop(inst, zone),
+                    customGroup: computeCustomGroupForZoneDrop(inst, zone, gameState.turnNumber),
                   });
                 }
               }
@@ -560,11 +560,11 @@ export function QuadTableLayout({
                   } else if (isControlledSeat && payload.source === 'battlefield') {
                     const dragged = gameState.cards[payload.instanceId];
                     if (!dragged || dragged.controllerId !== myPlayerId) return;
-                    const tp = resolveBoardPlacement(targetInst);
+                    const tp = resolveBoardPlacement(targetInst, gameState.turnNumber);
                     const nextGroup =
                       tp.kind === 'custom'
                         ? tp.groupName
-                        : computeCustomGroupForZoneDrop(dragged, tp.zone);
+                        : computeCustomGroupForZoneDrop(dragged, tp.zone, gameState.turnNumber);
                     onDispatchAction({
                       type: 'SET_CUSTOM_GROUP',
                       playerId: myPlayerId,
@@ -1080,7 +1080,13 @@ export function QuadTableLayout({
             </div>
 
             <div className="flex items-center gap-1 flex-wrap">
-              <PlayerMarkersBar gameState={gameState} player={player} compact />
+              <PlayerMarkersBar
+                gameState={gameState}
+                player={player}
+                compact
+                onInspectHover={onInspectHover}
+                onInspectPin={onInspectPin}
+              />
               {relevantCmdDamage.map((c) => {
                   const lethal = c.damage >= cmdThreshold;
                   const warn = c.damage >= Math.min(15, cmdThreshold - 6);

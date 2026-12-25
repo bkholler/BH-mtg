@@ -96,6 +96,7 @@ import {
 import { evaluateCardCharacteristics, evaluateContinuousEffects } from './layers';
 import {
   executeManualTabletopAction,
+  expireManualCharacteristicOverridesForTurn,
   getFullManualLegalActions,
   handleFullManualActivateAbility,
   handleFullManualCastSpell,
@@ -5718,6 +5719,7 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     inst.tempPowerMod = 0;
     inst.tempToughnessMod = 0;
     inst.tempGrantedKeywords = [];
+    expireManualCharacteristicOverridesForTurn(inst, state.turnNumber);
     removeInternalTag(inst, 'deathtouch_damaged');
     clearCreatureDamagedByTags(inst);
     const clearSubEot = getInternalTagValue(inst, 'clear_granted_subtypes_eot');

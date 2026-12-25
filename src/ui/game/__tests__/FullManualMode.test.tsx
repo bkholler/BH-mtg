@@ -23,6 +23,11 @@ import { roomService } from '@/services';
 import { LobbyView } from '@/ui/lobby/LobbyView';
 import { SandboxView, type SandboxLaunchConfig } from '@/ui/sandbox/SandboxView';
 import { GameTableView } from '../index';
+import { BattlefieldCard } from '../BattlefieldCard';
+import { getDedicatedZoneCategory } from '../helpers';
+import { OpponentBoardModal } from '../OpponentBoardModal';
+import { PlayerMarkersBar } from '../PlayerMarkersBar';
+import { ZoneViewerModal } from '../ZoneViewerModal';
 
 beforeEach(() => {
   try {
@@ -1546,5 +1551,404 @@ describe('Full Manual Tabletop UI & Controls', () => {
     fireEvent.click(within(drawer).getByRole('button', { name: /Close Tabletop Assist/i }));
     fireEvent.click(within(yourBoard).getByTitle(/^Maralen, Fae Ascendant/i));
     expect(screen.getAllByText(/^Loses all abilities$/i).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('enforces Round 1 UI regression invariants: strict MDFC-only Play Back Face, arena badges, auto-mode stack gating, host-unredacted face-down privacy, mixed Exile Peek, Golos/Forest colorless toggles, Frog EOT expiry & Reset Characteristics, and dedicated zone sorting', () => {
+    const state = buildManualState();
+
+    // Add single-faced, Adventure, Split, Transform DFC, and non-permanent-back MDFC to p1's hand
+    const adventureCard = makeCard({
+      name: 'Brazen Borrower // Petty Theft',
+      manaCost: '{1}{U}{U}',
+      cmc: 3,
+      typeLine: 'Creature — Faerie Rogue // Instant — Adventure',
+      layout: 'adventure',
+      cardFaces: [
+        { name: 'Brazen Borrower', manaCost: '{1}{U}{U}', typeLine: 'Creature — Faerie Rogue', oracleText: 'Flash', power: '3', toughness: '1' },
+        { name: 'Petty Theft', manaCost: '{1}{U}', typeLine: 'Instant — Adventure', oracleText: 'Bounce' },
+      ],
+    });
+    const splitCard = makeCard({
+      name: 'Fire // Ice',
+      manaCost: '{1}{R} // {1}{U}',
+      cmc: 4,
+      typeLine: 'Instant // Instant',
+      layout: 'split',
+      cardFaces: [
+        { name: 'Fire', manaCost: '{1}{R}', typeLine: 'Instant', oracleText: '2 damage' },
+        { name: 'Ice', manaCost: '{1}{U}', typeLine: 'Instant', oracleText: 'Tap' },
+      ],
+    });
+    const nonPermMdfc = makeCard({
+      name: 'Rowan, Scholar of Sparks // Will, Scholar of Frost',
+      manaCost: '{2}{R}',
+      cmc: 3,
+      typeLine: 'Instant // Sorcery',
+      layout: 'modal_dfc',
+      cardFaces: [
+        { name: 'Front Instant', manaCost: '{1}{R}', typeLine: 'Instant', oracleText: 'Deal 2' },
+        { name: 'Back Sorcery', manaCost: '{2}{U}', typeLine: 'Sorcery', oracleText: 'Draw 2' },
+      ],
+    });
+    const forestCard = makeCard({
+      name: 'Forest',
+      typeLine: 'Basic Land — Forest',
+      oracleText: '({T}: Add {G}.)',
+      colors: [],
+      colorIdentity: ['G'],
+    });
+    const solRingCard = makeCard({
+      name: 'Sol Ring',
+      manaCost: '{1}',
+      cmc: 1,
+      typeLine: 'Artifact',
+      oracleText: '{T}: Add {C}{C}.',
+      colors: [],
+      colorIdentity: [],
+    });
+    const stolenCard = makeCard({
+      name: 'Rhystic Study',
+      manaCost: '{2}{U}',
+      cmc: 3,
+      typeLine: 'Enchantment',
+      oracleText: 'Whenever an opponent casts a spell, you may draw a card.',
+      colors: ['U'],
+      colorIdentity: ['U'],
+    });
+
+    state.cards['c-hand-adv'] = makeInstance('c-hand-adv', adventureCard, 'p1', 'hand');
+    state.cards['c-hand-split'] = makeInstance('c-hand-split', splitCard, 'p1', 'hand');
+    state.cards['c-hand-nonperm-mdfc'] = makeInstance('c-hand-nonperm-mdfc', nonPermMdfc, 'p1', 'hand');
+    state.cards['c-bf-forest'] = makeInstance('c-bf-forest', forestCard, 'p1', 'battlefield');
+    state.cards['c-bf-sol'] = makeInstance('c-bf-sol', solRingCard, 'p1', 'battlefield');
+    state.cards['c-bf-stolen'] = makeInstance('c-bf-stolen', stolenCard, 'p2', 'battlefield', {
+      controllerId: 'p1',
+      notes: '__manual_no_abilities:1',
+    });
+    state.zones.hands.p1.push('c-hand-adv', 'c-hand-split', 'c-hand-nonperm-mdfc');
+    state.zones.battlefield.push('c-bf-forest', 'c-bf-sol', 'c-bf-stolen');
+
+    // Stack with 1 triggered ability + 1 spell copy + 1 real spell -> Hand button MUST ONLY show on real non-copy spell!
+    state.stack = [
+      {
+        id: 'stk-real-spell',
+        kind: 'spell',
+        sourceInstanceId: 'c-hand-sprite',
+        controllerId: 'p1',
+        cardName: 'Spellstutter Sprite',
+        targets: [],
+        automationTier: 'manual',
+        compiledEffects: [],
+        requiresManualResolution: true,
+        createdAtTurn: 3,
+      },
+      {
+        id: 'stk-spell-copy',
+        kind: 'spell',
+        sourceInstanceId: 'c-copy-src',
+        controllerId: 'p1',
+        cardName: 'Spellstutter Sprite Copy',
+        targets: [],
+        automationTier: 'manual',
+        compiledEffects: [],
+        requiresManualResolution: true,
+        isCopy: true,
+        createdAtTurn: 3,
+      },
+      {
+        id: 'stk-trigger',
+        kind: 'triggered_ability',
+        sourceInstanceId: 'c-maralen',
+        controllerId: 'p1',
+        cardName: 'Maralen Trigger',
+        abilityText: 'Draw a card.',
+        targets: [],
+        automationTier: 'manual',
+        compiledEffects: [],
+        requiresManualResolution: true,
+        createdAtTurn: 3,
+      },
+    ];
+
+    // 1. Verify strict MDFC-only Play Back Face (negative tests on single-faced, Adventure, Split, non-permanent MDFC)
+    const onDispatch = vi.fn();
+    const { rerender } = render(
+      <GameTableView
+        room={buildManualRoom('full_manual')}
+        gameState={state}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+
+    const handDock = screen.getByLabelText('Mana Pool and Hand');
+    for (const label of [
+      'Spellstutter Sprite',
+      'Brazen Borrower // Petty Theft',
+      'Fire // Ice',
+      'Rowan, Scholar of Sparks // Will, Scholar of Frost',
+    ]) {
+      fireEvent.contextMenu(within(handDock).getByText(label));
+      const menu = screen.getByTestId('card-context-menu');
+      expect(within(menu).queryByRole('menuitem', { name: /Play Back Face/i })).not.toBeInTheDocument();
+      fireEvent.click(within(menu).getByLabelText('Close card menu'));
+    }
+
+    // 2. Stack `Hand` button appears ONLY on real non-copy spell, NOT on spell copy or triggered ability!
+    const realSpellEl = document.querySelector('[data-stack-id="stk-real-spell"]') as HTMLElement;
+    const copySpellEl = document.querySelector('[data-stack-id="stk-spell-copy"]') as HTMLElement;
+    const triggerEl = document.querySelector('[data-stack-id="stk-trigger"]') as HTMLElement;
+    expect(within(realSpellEl).getByRole('button', { name: /^Hand$/i })).toBeInTheDocument();
+    expect(within(copySpellEl).queryByRole('button', { name: /^Hand$/i })).not.toBeInTheDocument();
+    expect(within(triggerEl).queryByRole('button', { name: /^Hand$/i })).not.toBeInTheDocument();
+
+    // 3. RightSidebar Card Inspector renders Owner/Ctrl AND struck-through Oracle text when abilities are removed!
+    const yourBoard = screen.getByLabelText('Your Battlefield');
+    fireEvent.click(within(yourBoard).getByTitle(/^Rhystic Study/i));
+    expect(screen.getByText(/Owner: Forest \(Ctrl: Ben\)/i)).toBeInTheDocument();
+    const oracleEl = screen.getByText(/Whenever an opponent casts a spell/i).closest('.line-through');
+    expect(oracleEl).toBeTruthy();
+
+    // 4. In `rulesMode: 'auto'`, non-top stack item does NOT render manual Copy/Hand/Counter buttons!
+    const autoState: GameState = {
+      ...state,
+      settings: { ...state.settings, rulesMode: 'auto' },
+    };
+    rerender(
+      <GameTableView
+        room={buildManualRoom('auto')}
+        gameState={autoState}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={onDispatch}
+        onExitGame={vi.fn()}
+      />,
+    );
+    const autoBottomStack = document.querySelector('[data-stack-id="stk-real-spell"]') as HTMLElement;
+    expect(within(autoBottomStack).queryByRole('button', { name: /^Copy$/i })).not.toBeInTheDocument();
+    expect(within(autoBottomStack).queryByRole('button', { name: /^Hand$/i })).not.toBeInTheDocument();
+    cleanup();
+
+    // 5. BattlefieldCard `cardStyle="arena"` renders No Abilities, Colorless & Type Override badges cleanly!
+    const arenaState = buildManualState();
+    arenaState.cards['c-maralen'] = {
+      ...arenaState.cards['c-maralen'],
+      notes: '__manual_colors:NONE | __manual_typeline:Artifact Creature — Insect | __manual_no_abilities:1',
+    };
+    render(
+      <BattlefieldCard
+        gameState={arenaState}
+        instance={arenaState.cards['c-maralen']}
+        myPlayerId="p1"
+        isOwnPermanent
+        cardStyle="arena"
+        onInspectHover={vi.fn()}
+        onInspectPin={vi.fn()}
+        onDispatchAction={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('No Abilities')).toBeInTheDocument();
+    expect(screen.getByText('Colorless')).toBeInTheDocument();
+    const arenaTypeBadges = screen.getAllByText('Artifact Creature — Insect');
+    expect(arenaTypeBadges.length).toBeGreaterThanOrEqual(1);
+    cleanup();
+
+    // 6. PlayerMarkersBar: host-unredacted face-down Curse NEVER leaks card name or oracleText, and chip is an interactive button!
+    const curseState = buildManualState();
+    const secretCurse = makeCard({
+      name: 'Secret Curse of Doom',
+      typeLine: 'Enchantment — Aura Curse',
+      oracleText: 'Super secret oracle text.',
+    });
+    curseState.cards['c-fd-curse'] = makeInstance('c-fd-curse', secretCurse, 'p2', 'battlefield', {
+      attachedTo: 'p1',
+      faceDown: true,
+    });
+    curseState.zones.battlefield.push('c-fd-curse');
+    const onPin = vi.fn();
+    render(
+      <PlayerMarkersBar
+        gameState={curseState}
+        player={curseState.players[0]}
+        onInspectPin={onPin}
+      />,
+    );
+    const fdCurseBtn = screen.getByTestId('player-curse-p1-c-fd-curse');
+    expect(fdCurseBtn.tagName).toBe('BUTTON');
+    expect(fdCurseBtn).toHaveTextContent('Face-Down Permanent');
+    expect(fdCurseBtn.textContent).not.toContain('Secret Curse of Doom');
+    expect(fdCurseBtn.getAttribute('title') ?? '').not.toContain('Secret Curse of Doom');
+    expect(fdCurseBtn.getAttribute('title') ?? '').not.toContain('Super secret oracle text');
+    fireEvent.click(fdCurseBtn);
+    expect(onPin).toHaveBeenCalledWith('c-fd-curse');
+    cleanup();
+
+    // 7. Host-unredacted OpponentBoardModal & ZoneViewerModal mask opponent private face-down exile + mixed Exile shows Peek button!
+    const exileState = buildManualState();
+    const oppPrivateExile = makeCard({
+      name: 'Demonic Tutor',
+      manaCost: '{1}{B}',
+      cmc: 2,
+      typeLine: 'Sorcery',
+      oracleText: 'Search your library for a card.',
+    });
+    const oppFaceUpExile = makeCard({
+      name: 'Swords to Plowshares',
+      manaCost: '{W}',
+      cmc: 1,
+      typeLine: 'Instant',
+      oracleText: 'Exile target creature.',
+    });
+    exileState.cards['c-opp-priv-ex'] = makeInstance('c-opp-priv-ex', oppPrivateExile, 'p2', 'exile', {
+      faceDown: true,
+      visibleToPlayerIds: ['p2'], // Private to p2 ONLY — host p1 must NOT see it!
+    });
+    exileState.cards['c-opp-pub-ex'] = makeInstance('c-opp-pub-ex', oppFaceUpExile, 'p2', 'exile');
+    exileState.zones.exile = ['c-opp-priv-ex', 'c-opp-pub-ex'];
+
+    const onExileDispatch = vi.fn();
+    render(
+      <ZoneViewerModal
+        gameState={exileState}
+        playerId="p2"
+        zone="exile"
+        myPlayerId="p1"
+        onInspectHover={vi.fn()}
+        onInspectPin={vi.fn()}
+        onDispatchAction={onExileDispatch}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Swords to Plowshares')).toBeInTheDocument();
+    expect(screen.getByText('Face-Down Card (Hidden)')).toBeInTheDocument();
+    expect(screen.queryByText('Demonic Tutor')).not.toBeInTheDocument();
+    // Mixed face-up + face-down Exile still exposes Peek Face-Down Exile in header!
+    fireEvent.click(screen.getByRole('button', { name: /Peek Face-Down Exile/i }));
+    expect(onExileDispatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'MANUAL_PEEK_LIBRARY',
+        playerId: 'p1',
+        targetPlayerId: 'p2',
+        zone: 'exile',
+        count: 'all',
+      }),
+    );
+    cleanup();
+
+    render(
+      <OpponentBoardModal
+        gameState={exileState}
+        opponentId="p2"
+        myPlayerId="p1"
+        cardStyle="full"
+        playmatTint="default"
+        vfxCardPulses={{}}
+        animationsEnabled={false}
+        isCardTargetable={() => false}
+        isCardTargeted={() => false}
+        onTargetCard={vi.fn()}
+        onInspectHover={vi.fn()}
+        onInspectPin={vi.fn()}
+        onDispatchAction={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Exile \(2\)/i }));
+    expect(screen.getByText('Swords to Plowshares')).toBeInTheDocument();
+    expect(screen.getByText('Face-Down Card (Hidden)')).toBeInTheDocument();
+    expect(screen.queryByText('Demonic Tutor')).not.toBeInTheDocument();
+    cleanup();
+
+    // 8. Live TabletopAssistDrawer: Forest/Golos starts colorless (NOT green!), 1/1 Blue Frog (EOT) expires on Pass Turn, Reset Characteristics fully restores Sol Ring!
+    const liveDeck: Deck = {
+      ...makeTestDeck(),
+      cards: [
+        { cardName: 'Forest', quantity: 10, categories: ['Lands'], card: forestCard },
+        { cardName: 'Sol Ring', quantity: 2, categories: ['Ramp'], card: solRingCard },
+      ],
+    };
+    let liveInit = createSandboxGame({
+      roomId: 'live-r1-regressions',
+      players: [
+        { id: 'p1', uid: 'p1', name: 'Ben', isBot: false, deck: liveDeck, clearOpeningHand: false },
+        { id: 'p2', uid: 'p2', name: 'Forest', isBot: false, deck: liveDeck, clearOpeningHand: false },
+      ],
+      settings: { ...DEFAULT_GAME_SETTINGS, rulesMode: 'full_manual' },
+    });
+    const fId = Object.values(liveInit.cards).find((c) => c.ownerId === 'p1' && c.card.name === 'Forest')!.instanceId;
+    const sId = Object.values(liveInit.cards).find((c) => c.ownerId === 'p1' && c.card.name === 'Sol Ring')!.instanceId;
+    const mId = liveInit.players[0].commanders[0];
+    for (const cid of [fId, sId, mId]) {
+      const r = applyAction(liveInit, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: cid, toZone: 'battlefield', toOwnerId: 'p1' });
+      if (r.ok) liveInit = r.state;
+    }
+
+    function LiveR1Harness() {
+      const [gs, setGs] = useState<GameState>(liveInit);
+      return (
+        <GameTableView
+          room={buildManualRoom('full_manual')}
+          gameState={gs}
+          myPlayerId="p1"
+          isHost
+          onDispatchAction={(action) => {
+            setGs((prev) => {
+              const res = applyAction(prev, action);
+              return res.ok ? res.state : prev;
+            });
+          }}
+          onExitGame={vi.fn()}
+        />
+      );
+    }
+
+    render(<LiveR1Harness />);
+    fireEvent.click(screen.getByTitle(/Open Tabletop Assist manual controls/i));
+    const drawer = screen.getByLabelText('Tabletop Assist Controls');
+    fireEvent.click(within(drawer).getByRole('button', { name: /Card Mods/i }));
+
+    // Select Forest -> Color toggle for G must NOT be pressed (Forest is colorless despite G colorIdentity!)
+    fireEvent.change(within(drawer).getByLabelText(/Selected card or permanent/i), { target: { value: fId } });
+    expect(within(drawer).getByTitle('Toggle G color')).toHaveAttribute('aria-pressed', 'false');
+
+    // Select Sol Ring -> Darksteel Insect -> Reset Characteristics -> back to non-creature Artifact!
+    fireEvent.change(within(drawer).getByLabelText(/Selected card or permanent/i), { target: { value: sId } });
+    fireEvent.click(within(drawer).getByRole('button', { name: /^Darksteel Insect$/i }));
+    expect(within(screen.getByLabelText('Your Battlefield')).getByText('No Abilities')).toBeInTheDocument();
+    fireEvent.click(within(drawer).getByRole('button', { name: /Reset Characteristics/i }));
+    expect(within(screen.getByLabelText('Your Battlefield')).queryByText('No Abilities')).not.toBeInTheDocument();
+
+    // Select Maralen -> 1/1 Blue Frog (EOT) -> Pass Turn via toolbar -> Frog expires cleanly!
+    fireEvent.change(within(drawer).getByLabelText(/Selected card or permanent/i), { target: { value: mId } });
+    fireEvent.click(within(drawer).getByRole('button', { name: /^1\/1 Blue Frog \(EOT\)$/i }));
+    expect(within(screen.getByLabelText('Your Battlefield')).getAllByText('Creature — Frog').length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(within(drawer).getByRole('button', { name: /Close Tabletop Assist/i }));
+    const toolbar = screen.getByTestId('manual-tabletop-toolbar');
+    fireEvent.click(within(toolbar).getByRole('button', { name: /Phase \/ Turn/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Pass Turn/i }));
+    expect(within(screen.getByLabelText('Your Battlefield')).queryByText('Creature — Frog')).not.toBeInTheDocument();
+    expect(within(screen.getByLabelText('Your Battlefield')).queryByText('No Abilities')).not.toBeInTheDocument();
+
+    // 9. getDedicatedZoneCategory respects effective type overrides & MDFC back face!
+    const moonAngel = makeInstance('z-moon', makeCard({ name: 'Serra Angel', typeLine: 'Creature — Angel' }), 'p1', 'battlefield', {
+      notes: '__manual_typeline:Land',
+    });
+    const enduringNonCrea = makeInstance('z-end', makeCard({ name: 'Enduring Curiosity', typeLine: 'Enchantment Creature — Cat Glimmer' }), 'p1', 'battlefield', {
+      notes: '__manual_rem_types:Creature',
+    });
+    const tibaltBack = makeInstance('z-tibalt', makeCard({
+      name: 'Valki, God of Lies // Tibalt, Cosmic Impostor',
+      typeLine: 'Legendary Creature — God // Legendary Planeswalker — Tibalt',
+      layout: 'modal_dfc',
+      cardFaces: [
+        { name: 'Valki, God of Lies', typeLine: 'Legendary Creature — God', oracleText: '' },
+        { name: 'Tibalt, Cosmic Impostor', typeLine: 'Legendary Planeswalker — Tibalt', oracleText: '' },
+      ],
+    }), 'p1', 'battlefield', { activeFaceIndex: 1 });
+    expect(getDedicatedZoneCategory(moonAngel, 1)).toBe('lands');
+    expect(getDedicatedZoneCategory(enduringNonCrea, 1)).toBe('enchantments');
+    expect(getDedicatedZoneCategory(tibaltBack, 1)).toBe('other');
   });
 });

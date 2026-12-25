@@ -348,7 +348,7 @@ export function YourBattlefield({
     const lands: CardInstance[] = [];
 
     for (const inst of orderedPermanents) {
-      const placement = resolveBoardPlacement(inst);
+      const placement = resolveBoardPlacement(inst, gameState.turnNumber);
       if (placement.kind === 'custom') {
         const arr = customGroups.get(placement.groupName) ?? [];
         arr.push(inst);
@@ -391,7 +391,7 @@ export function YourBattlefield({
       totalLands: lands.length,
       untappedLands: lands.filter((l) => !l.tapped).length,
     };
-  }, [myPermanents, stackBasicLands, cardOrder]);
+  }, [myPermanents, stackBasicLands, cardOrder, gameState.turnNumber]);
 
   const toggleZone = (key: string) =>
     setCollapsedZones((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -439,7 +439,7 @@ export function YourBattlefield({
     }
     if (
       canTapForManaIds.has(instance.instanceId) &&
-      getDedicatedZoneCategory(instance) === 'lands'
+      getDedicatedZoneCategory(instance, gameState.turnNumber) === 'lands'
     ) {
       onDispatchAction({
         type: 'TAP_FOR_MANA',
@@ -461,11 +461,11 @@ export function YourBattlefield({
       const draggedInst = gameState.cards[payload.instanceId];
       if (!draggedInst || draggedInst.controllerId !== myPlayerId) return;
       // Move dragged card into the target card's current visual tray AND reorder before target card!
-      const targetPlacement = resolveBoardPlacement(targetInst);
+      const targetPlacement = resolveBoardPlacement(targetInst, gameState.turnNumber);
       const nextGroup =
         targetPlacement.kind === 'custom'
           ? targetPlacement.groupName
-          : computeCustomGroupForZoneDrop(draggedInst, targetPlacement.zone);
+          : computeCustomGroupForZoneDrop(draggedInst, targetPlacement.zone, gameState.turnNumber);
       if ((draggedInst.customGroup ?? null) !== nextGroup) {
         onDispatchAction({
           type: 'SET_CUSTOM_GROUP',
@@ -527,7 +527,7 @@ export function YourBattlefield({
         if (!inst || inst.controllerId !== myPlayerId) return;
         let nextGroup: string | null = null;
         if (target.kind === 'zone') {
-          nextGroup = computeCustomGroupForZoneDrop(inst, target.zone);
+          nextGroup = computeCustomGroupForZoneDrop(inst, target.zone, gameState.turnNumber);
         } else if (target.kind === 'custom') {
           nextGroup = target.groupName;
         } else {
@@ -794,7 +794,12 @@ export function YourBattlefield({
               </button>
             )}
 
-            <PlayerMarkersBar gameState={gameState} player={myPlayer} />
+            <PlayerMarkersBar
+              gameState={gameState}
+              player={myPlayer}
+              onInspectHover={onInspectHover}
+              onInspectPin={onInspectPin}
+            />
 
             {opposingCommanders.some((c) => c.damage > 0) && (
               <div className="flex items-center gap-1 flex-wrap">
