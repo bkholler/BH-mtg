@@ -1451,10 +1451,19 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
   let conditionSlug: string | undefined;
   const ifSplit = working.match(/^(.+?)(?:,\s*if\s+|\s+while\s+)(.+)$/i);
   if (ifSplit) {
-    const cond = normalizeV4Condition(ifSplit[2]);
-    if (cond) {
-      conditionSlug = cond;
+    const rawIf = stripReminderText(ifSplit[2]).trim().toLowerCase().replace(/\.$/, '');
+    if (/^no\s+colored\s+mana\s+was\s+spent\s+to\s+cast\s+(?:it|that\s+spell)$/.test(rawIf)) {
+      conditionSlug = 'cast_no_colored_mana';
       working = ifSplit[1].trim();
+    } else if (/^no\s+mana\s+was\s+spent\s+to\s+cast\s+(?:it|that\s+spell)$/.test(rawIf)) {
+      conditionSlug = 'cast_no_mana';
+      working = ifSplit[1].trim();
+    } else {
+      const cond = normalizeV4Condition(ifSplit[2]);
+      if (cond) {
+        conditionSlug = cond;
+        working = ifSplit[1].trim();
+      }
     }
   }
   // Check ability word as implicit condition if none extracted
@@ -1915,6 +1924,27 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
         baseTrigger: 'cast_spell',
         actorScope: 'you',
         subjectFilter: 'instant_or_sorcery',
+        conditionSlug,
+        abilityWord,
+        rawHeader: working,
+      };
+    }
+    if (/^whenever\s+(you|a\s+player|an\s+opponent)\s+casts?\s+a\s+spell$/i.test(lower)) {
+      const actorScope = /^whenever\s+an\s+opponent/i.test(lower)
+        ? 'opponent'
+        : /^whenever\s+a\s+player/i.test(lower)
+        ? 'any'
+        : 'you';
+      const kind =
+        actorScope === 'opponent'
+          ? 'opponent_casts_spell'
+          : actorScope === 'any'
+          ? 'any_casts_spell'
+          : 'you_cast_spell';
+      return {
+        kind,
+        baseTrigger: 'cast_spell',
+        actorScope,
         conditionSlug,
         abilityWord,
         rawHeader: working,
@@ -3859,6 +3889,20 @@ function parseSimpleBodyToV4Actions(body: string, card: CardData): CompiledEffec
       }
       continue;
     }
+    if (/^counter\s+that\s+spell$/.test(low)) {
+      actions.push({ type: 'scripted_handler', scriptId: 'v4:counter:spell' });
+      continue;
+    }
+    const mDmgThatPlayer = s.match(
+      new RegExp(
+        `^(?:${getCardNameRegexPattern(card)}|this\\s+(?:artifact|creature|enchantment|permanent)|it)\\s+deals?\\s+(\\d+)\\s+damage\\s+to\\s+(?:that\\s+player|them|its\\s+controller)$`,
+        'i'
+      )
+    );
+    if (mDmgThatPlayer) {
+      actions.push({ type: 'scripted_handler', scriptId: `v4:damage:target_player:${mDmgThatPlayer[1]}` });
+      continue;
+    }
     const mExile = low.match(/^(?:you\s+may\s+)?exile\s+target\s+(creature|permanent|nonland\s+permanent|artifact|enchantment)$/);
     if (mExile) {
       const t = mExile[1];
@@ -4137,6 +4181,23 @@ export function parseV4FullLine(
     if (hdr && hdr.conditionSlug) {
       const bodyActs = parseSimpleBodyToV4Actions(condTrigMatch[2], card);
       if (bodyActs.length > 0) {
+        // Mana-spent intervening-if ("if no [colored] mana was spent to cast it") is enforced directly at trigger time
+        // by `matchesCastManaSpentGate` in `effects.ts` from `description`, so emit `bodyActs` directly!
+        if (hdr.conditionSlug === 'cast_no_mana' || hdr.conditionSlug === 'cast_no_colored_mana') {
+          return {
+            recognized: true,
+            effects: [
+              {
+                id: `ext_trig:${hdr.kind}:${++effectIdxRef.n}`,
+                timing: 'triggered',
+                trigger: hdr.baseTrigger,
+                actions: bodyActs,
+                description: cleaned,
+                tier: 'compiled',
+              },
+            ],
+          };
+        }
         const innerScript =
           bodyActs.length === 1 && bodyActs[0].type === 'scripted_handler'
             ? bodyActs[0].scriptId

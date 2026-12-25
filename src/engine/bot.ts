@@ -800,6 +800,57 @@ function isCounterspell(card: CardInstance): boolean {
   );
 }
 
+/** Fast O(1) static check for modal spells with a counterspell mode (Pyroblast, REB, Hydroblast, BEB, Archmage's Charm, etc.). */
+function isModalCounterspell(card: CardInstance): boolean {
+  const oracle = card.card.oracleText ?? '';
+  if (!/counter\s+target/i.test(oracle)) return false;
+  const modalSpec = parseModalChoices(oracle, card.card.typeLine);
+  if (!modalSpec) return false;
+  return modalSpec.modes.some((m) => /\bcounter\s+target\b/i.test(m.text));
+}
+
+/**
+ * Returns true if `card` is a modal spell with a counterspell mode (e.g. Pyroblast, Red Elemental Blast,
+ * Hydroblast, Blue Elemental Blast, Archmage's Charm, Cryptic Command) AND there is a legal, sensible
+ * opponent spell currently on the stack matching that mode's color / type requirement.
+ */
+function hasSensibleModalCounterspellTarget(
+  state: GameState,
+  botId: string,
+  card: CardInstance,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  if (state.stack.length === 0) return false;
+  const modalSpec = parseModalChoices(card.card.oracleText ?? '', card.card.typeLine);
+  if (!modalSpec) return false;
+  const batchKey = {};
+  for (const mode of modalSpec.modes) {
+    const modeEffects = compileModalModeClauses(card.card, [mode.text]);
+    const req = getRequiredTargetKind(modeEffects);
+    const isStackCounterReq =
+      req === 'spell' ||
+      req === 'spell_or_ability' ||
+      req === 'noncreature_spell' ||
+      req === 'instant_spell' ||
+      req === 'sorcery_spell';
+    if (!isStackCounterReq && !/\bcounter\s+target\b/i.test(mode.text)) continue;
+    const effectiveReq = isStackCounterReq ? req : 'spell';
+    const reqColor = getRequiredColorFromClause(mode.text);
+    const tlist = getLegalTargetsForKind(state, botId, effectiveReq, boardLayerMap, undefined, batchKey);
+    const hasMatch = tlist.some((ref) => {
+      if (ref.type !== 'stack') return false;
+      const item = state.stack.find((s) => s.id === ref.stackItemId);
+      if (!item || item.controllerId === botId) return false;
+      if (reqColor && !(item.card?.colors.includes(reqColor) ?? false)) return false;
+      const oracleLow = (item.card?.oracleText ?? '').toLowerCase();
+      if (/this\s+spell\s+can't\s+be\s+countered|can't\s+be\s+countered\b/.test(oracleLow)) return false;
+      return true;
+    });
+    if (hasMatch) return true;
+  }
+  return false;
+}
+
 /**
  * Inspect whether a removal spell can meaningfully remove `targetInst`
  * (e.g. don't cast a destroy-only spell at an Indestructible creature, or Lightning Bolt at a 5/5).
@@ -1844,7 +1895,8 @@ function simulateCombatBlock(
 function getEligibleAttackersFast(
   state: GameState,
   playerId: string,
-  ctx: BotCombatContext
+  ctx: BotCombatContext,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
 ): string[] {
   if (state.status !== 'playing' || state.step !== 'declare_attackers') return [];
   if (state.combat.attackers.length > 0) return [];
@@ -1859,7 +1911,7 @@ function getEligibleAttackersFast(
     const st = ctx.stats.get(id);
     if (!c || !st || st.defender) continue;
     if (c.summoningSick && !st.haste) continue;
-    if (isCreaturePreventedFromAttacking(state, c)) continue;
+    if (isCreaturePreventedFromAttacking(state, c, boardLayerMap)) continue;
     eligible.push(id);
   }
   return eligible;
@@ -2439,7 +2491,7 @@ function computeBotAttackers(
   if (opponents.length === 0) return [];
 
   const ctx = buildBotCombatContext(state, boardLayerMap);
-  const eligible = getEligibleAttackersFast(state, bot.id, ctx);
+  const eligible = getEligibleAttackersFast(state, bot.id, ctx, boardLayerMap);
   if (eligible.length === 0) return [];
   const countUntappedBlockers = (oppId: string) => ctx.untappedBlockersByPlayer.get(oppId)?.length ?? 0;
 
@@ -2572,6 +2624,92 @@ function computeBotAttackers(
     }
   }
 
+  // Compute maximum additional attackers legally & affordably declarable against `oppId`
+  // (respects Silent Arbiter, Crawlspace, tapped Mirri, Ghostly Prison, Propaganda, Sphere of Safety!)
+  const getMaxAdditionalAttackersAt = (oppId: string, candidatePool?: string[]): number => {
+    const remGlobal =
+      globalLimits.globalMax !== null ? Math.max(0, globalLimits.globalMax - declarations.length) : eligible.length;
+    const defMax = perDefenderMax.get(oppId) ?? null;
+    const remDef = defMax !== null ? Math.max(0, defMax - (perDefenderCount.get(oppId) ?? 0)) : eligible.length;
+    const cap = Math.min(remGlobal, remDef, candidatePool ? candidatePool.length : eligible.length);
+    if (cap <= 0) return 0;
+    const addTax = perDefenderTax.get(oppId) ?? 0;
+    if (addTax <= 0) return cap;
+
+    const excludedIds = new Set<string>();
+    for (const d of declarations) {
+      if (!ctx.stats.get(d.attackerId)?.vigilance) excludedIds.add(d.attackerId);
+    }
+    const availSources =
+      excludedIds.size > 0
+        ? cachedBotManaSources.filter((s) => !excludedIds.has(s.instanceId))
+        : cachedBotManaSources;
+    const poolMana = Object.values(bot.manaPool).reduce((sum, v) => sum + (v > 0 ? v : 0), 0);
+    const sourceMana = availSources.reduce((sum, s) => sum + Math.max(1, s.amount), 0);
+    const upperBound = Math.min(cap, Math.floor(Math.max(0, poolMana + sourceMana - totalAttackTaxCommitted) / addTax));
+    let affordable = 0;
+    for (let k = 1; k <= upperBound; k++) {
+      if (
+        computeAutoTapPlan(
+          state,
+          bot.id,
+          parseManaCost(`{${totalAttackTaxCommitted + k * addTax}}`),
+          0,
+          0,
+          boardLayerMap,
+          undefined,
+          availSources
+        ) !== null
+      ) {
+        affordable = k;
+      } else {
+        break;
+      }
+    }
+    return affordable;
+  };
+
+  const canCommitAllLethalAttackers = (oppId: string, attackerIds: string[]): boolean => {
+    if (attackerIds.length === 0) return false;
+    const maxAtOpp = getMaxAdditionalAttackersAt(oppId, attackerIds);
+    if (attackerIds.length > maxAtOpp) return false;
+    for (const atkId of attackerIds) {
+      const goad = getGoadConstraints(state, atkId);
+      if (goad.isGoaded && goad.requiredDefendingPlayerIds.length > 0 && !goad.requiredDefendingPlayerIds.includes(oppId)) {
+        return false;
+      }
+    }
+    const addTax = perDefenderTax.get(oppId) ?? 0;
+    if (addTax > 0) {
+      const excludedIds = new Set<string>();
+      for (const d of declarations) {
+        if (!ctx.stats.get(d.attackerId)?.vigilance) excludedIds.add(d.attackerId);
+      }
+      for (const atkId of attackerIds) {
+        if (!ctx.stats.get(atkId)?.vigilance) excludedIds.add(atkId);
+      }
+      const availSources =
+        excludedIds.size > 0
+          ? cachedBotManaSources.filter((s) => !excludedIds.has(s.instanceId))
+          : cachedBotManaSources;
+      if (
+        computeAutoTapPlan(
+          state,
+          bot.id,
+          parseManaCost(`{${totalAttackTaxCommitted + attackerIds.length * addTax}}`),
+          0,
+          0,
+          boardLayerMap,
+          undefined,
+          availSources
+        ) === null
+      ) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   // Step 2 (COMPETITIVE ONLY): Guaranteed lethal check + Archenemy targeting
   if (difficulty === 'competitive') {
     const remainingEligible = eligible.filter((id) => !committedAttackers.has(id));
@@ -2579,8 +2717,10 @@ function computeBotAttackers(
       if (!canAddAttackerAt(opp.id)) continue;
       const stillFree = remainingEligible.filter((id) => !committedAttackers.has(id));
       if (stillFree.length === 0) break;
+      const maxAtOpp = getMaxAdditionalAttackersAt(opp.id, stillFree);
+      if (maxAtOpp <= 0) continue;
       const lethal = checkGuaranteedLethalOnOpponent(state, stillFree, opp, ctx);
-      if (lethal.isLethal && lethal.attackerIds.length > 0) {
+      if (lethal.isLethal && canCommitAllLethalAttackers(opp.id, lethal.attackerIds)) {
         for (const atkId of lethal.attackerIds) {
           pushAttackDecl(atkId, opp.id);
         }
@@ -2594,7 +2734,7 @@ function computeBotAttackers(
 
       let chosenOppId: string | null = null;
       for (const opp of rankedOpponents) {
-        if (!canAddAttackerAt(opp.id)) continue;
+        if (!canAddAttackerAt(opp.id, atkId)) continue;
         const legalBlockers = getOppLegalBlockers(opp.id, atkId);
         const menaceUnblockable = st.menace && legalBlockers.length < 2;
         if (legalBlockers.length === 0 || menaceUnblockable || st.indestructible) {
@@ -2627,10 +2767,14 @@ function computeBotAttackers(
         }
 
         const oppTotalUntapped = countUntappedBlockers(opp.id);
+        const effectiveWidth = Math.min(
+          eligible.length,
+          (perDefenderCount.get(opp.id) ?? 0) + getMaxAdditionalAttackersAt(opp.id)
+        );
         if (
-          eligible.length >= oppTotalUntapped + 2 &&
+          effectiveWidth >= oppTotalUntapped + 2 &&
           !st.isCommander &&
-          (st.power >= 2 || (st.power >= 1 && eligible.length >= oppTotalUntapped + 4))
+          (st.power >= 2 || (st.power >= 1 && effectiveWidth >= oppTotalUntapped + 4))
         ) {
           chosenOppId = opp.id;
           break;
@@ -2646,15 +2790,18 @@ function computeBotAttackers(
   }
 
   // TIER 1 (CASUAL) & TIER 2 (STANDARD)
-  // Standard bots check guaranteed lethal first so go-wide token swarms (Scute Swarm, Homunculus Horde) close games cleanly!
+  // Standard bots check guaranteed lethal first so go-wide token swarms (Scute Swarm, Homunculus Horde) close games cleanly
+  // while strictly respecting Silent Arbiter / Crawlspace / Mirri / Ghostly Prison caps!
   if (difficulty === 'standard') {
     const remainingEligible = eligible.filter((id) => !committedAttackers.has(id));
     for (const opp of rankedOpponents) {
       if (!canAddAttackerAt(opp.id)) continue;
       const stillFree = remainingEligible.filter((id) => !committedAttackers.has(id));
       if (stillFree.length === 0) break;
+      const maxAtOpp = getMaxAdditionalAttackersAt(opp.id, stillFree);
+      if (maxAtOpp <= 0) continue;
       const lethal = checkGuaranteedLethalOnOpponent(state, stillFree, opp, ctx);
-      if (lethal.isLethal && lethal.attackerIds.length > 0) {
+      if (lethal.isLethal && canCommitAllLethalAttackers(opp.id, lethal.attackerIds)) {
         for (const atkId of lethal.attackerIds) {
           pushAttackDecl(atkId, opp.id);
         }
@@ -2668,7 +2815,11 @@ function computeBotAttackers(
     (max, id) => Math.max(max, ctx.stats.get(id)?.power ?? 0),
     0
   );
-  const hasGoWideSwarmAdvantage = eligible.length >= oppAllUntapped.length + 4;
+  const effectiveTargetWidth = Math.min(
+    eligible.length,
+    (perDefenderCount.get(targetOpp.id) ?? 0) + getMaxAdditionalAttackersAt(targetOpp.id)
+  );
+  const hasGoWideSwarmAdvantage = effectiveTargetWidth >= oppAllUntapped.length + 4;
 
   for (const atkId of eligible) {
     if (committedAttackers.has(atkId)) continue;
@@ -4011,8 +4162,15 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
                 if (reqColor && !(s.card?.colors.includes(reqColor) ?? false)) return false;
                 return true;
               });
-              // Strongly penalize hostile modes that ONLY have self-targets (prevents Abrade shooting own creature / Pyroblast hitting non-blue!)
-              return { opt, legal: true, score: hasOppTarget ? 100 : -50 };
+              // Strongly penalize hostile modes that ONLY have self-targets (prevents Abrade shooting own creature / Pyroblast hitting non-blue!),
+              // and prefer countering a live opponent stack spell (score 120) over battlefield removal (score 100) when responding on the stack!
+              const isStackCounterMode =
+                req === 'spell' ||
+                req === 'spell_or_ability' ||
+                req === 'noncreature_spell' ||
+                req === 'instant_spell' ||
+                req === 'sorcery_spell';
+              return { opt, legal: true, score: hasOppTarget ? (isStackCounterMode ? 120 : 100) : -50 };
             });
 
           const legalModes = scoredModes
@@ -4058,35 +4216,46 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
           if (o.target?.type === 'card') {
             const c = state.cards[o.target.instanceId];
             if (!c) {
-              sc = 0;
+              sc = -20000;
             } else {
               const isOwn = c.controllerId === botPlayerId;
-              const sideBonus = wantOwn ? (isOwn ? 100 : 0) : isOwn ? 0 : 100;
-              const colorBonus = targetingReqColor
-                ? permanentHasColor(c, targetingReqColor, boardLayerMap)
-                  ? 300
-                  : -300
-                : 0;
-              const archenemyBonus = !wantOwn && !isOwn && c.controllerId === archenemyId ? 10 : 0;
               const permScore = isPublicBattlefieldCreature(c, state.turnNumber, boardLayerMap)
                 ? scoreCreatureThreat(state, c.instanceId, boardLayerMap)
                 : getPublicCmc(c);
-              sc = sideBonus + colorBonus + archenemyBonus + permScore;
+              if ((!wantOwn && isOwn) || (wantOwn && !isOwn)) {
+                // Wrong-side targets MUST NEVER beat right-side targets regardless of P/T or color match;
+                // if forced to self-target with a hostile spell, hit own smallest permanent!
+                sc = -10000 - permScore;
+              } else {
+                const colorBonus = targetingReqColor
+                  ? permanentHasColor(c, targetingReqColor, boardLayerMap)
+                    ? 500
+                    : -500
+                  : 0;
+                const archenemyBonus = !wantOwn && !isOwn && c.controllerId === archenemyId ? 10 : 0;
+                sc = 1000 + colorBonus + archenemyBonus + permScore;
+              }
             }
           } else if (o.target?.type === 'player') {
-            if (o.target.playerId === botPlayerId) sc = 0;
+            if (o.target.playerId === botPlayerId) sc = -10000;
             else if (difficulty === 'competitive' && o.target.playerId === archenemyId) sc = 95;
             else sc = 80;
           } else if (o.target?.type === 'stack') {
             const stackItemId = o.target.stackItemId;
             const item = state.stack.find((s) => s.id === stackItemId);
-            const colorBonus =
-              item && targetingReqColor
-                ? item.card?.colors.includes(targetingReqColor)
-                  ? 300
-                  : -300
-                : 0;
-            sc = !item ? 0 : item.controllerId === botPlayerId ? 0 : 100 + colorBonus + (item.card?.cmc ?? 0);
+            if (!item) {
+              sc = -20000;
+            } else if (!wantOwn && item.controllerId === botPlayerId) {
+              sc = -10000 - (item.card?.cmc ?? 0);
+            } else {
+              const colorBonus =
+                targetingReqColor
+                  ? item.card?.colors.includes(targetingReqColor)
+                    ? 500
+                    : -500
+                  : 0;
+              sc = 1000 + colorBonus + (item.card?.cmc ?? 0);
+            }
           }
           optScores.set(o.id, sc);
         }
@@ -4270,8 +4439,11 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     let mayHaveCounterspell = false;
     const isStackReactive = (c: CardInstance): boolean =>
       isCounterspell(c) ||
+      isModalCounterspell(c) ||
       isTargetRedirectionSpell(c) ||
       c.card.name.trim().toLowerCase() === 'dualcaster mage';
+    const isOffHandReactive = (c: CardInstance): boolean =>
+      isCounterspell(c) || isModalCounterspell(c) || isTargetRedirectionSpell(c);
     const handIds = state.zones.hands[botPlayerId] ?? [];
     for (let i = 0; i < handIds.length; i++) {
       const c = state.cards[handIds[i]];
@@ -4284,7 +4456,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       const cmdIds = state.zones.command[botPlayerId] ?? [];
       for (let i = 0; i < cmdIds.length; i++) {
         const c = state.cards[cmdIds[i]];
-        if (c && !isLand(c.card) && (isCounterspell(c) || isTargetRedirectionSpell(c))) {
+        if (c && !isLand(c.card) && isOffHandReactive(c)) {
           mayHaveCounterspell = true;
           break;
         }
@@ -4294,7 +4466,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       const topLibId = state.zones.libraries[botPlayerId]?.[0];
       if (topLibId) {
         const topCard = state.cards[topLibId];
-        if (topCard && !isLand(topCard.card) && (isCounterspell(topCard) || isTargetRedirectionSpell(topCard))) {
+        if (topCard && !isLand(topCard.card) && isOffHandReactive(topCard)) {
           mayHaveCounterspell = true;
         }
       }
@@ -4302,7 +4474,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     if (!mayHaveCounterspell) {
       for (let i = 0; i < state.zones.exile.length; i++) {
         const c = state.cards[state.zones.exile[i]];
-        if (c && !isLand(c.card) && (isCounterspell(c) || isTargetRedirectionSpell(c))) {
+        if (c && !isLand(c.card) && isOffHandReactive(c)) {
           mayHaveCounterspell = true;
           break;
         }
@@ -4312,7 +4484,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       const gyIds = state.zones.graveyards[botPlayerId] ?? [];
       for (let i = 0; i < gyIds.length; i++) {
         const c = state.cards[gyIds[i]];
-        if (c && !isLand(c.card) && (isCounterspell(c) || isTargetRedirectionSpell(c))) {
+        if (c && !isLand(c.card) && isOffHandReactive(c)) {
           mayHaveCounterspell = true;
           break;
         }
@@ -4367,7 +4539,8 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
         }
         continue;
       }
-      if (!isCounterspell(card) && !isTargetRedirectionSpell(card)) continue;
+      const modalCounter = hasSensibleModalCounterspellTarget(state, botPlayerId, card, boardLayerMap);
+      if (!isCounterspell(card) && !isTargetRedirectionSpell(card) && !modalCounter) continue;
 
       const { cost } = computeEffectiveSpellCost(state, bot, card, boardLayerMap);
       let xValue: number | undefined;
@@ -4379,12 +4552,12 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       }
 
       const targets = chooseTargetForBotSpell(state, botPlayerId, card, difficulty, boardLayerMap);
-      if (targets && targets.length > 0) {
+      if (targets && (targets.length > 0 || modalCounter)) {
         return {
           type: 'CAST_SPELL',
           playerId: botPlayerId,
           instanceId: spellId,
-          targets,
+          ...(targets.length > 0 ? { targets } : {}),
           xValue,
         };
       }

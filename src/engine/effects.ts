@@ -22,6 +22,7 @@ import {
   isActiveAura,
   isActiveCreature,
   isActiveLand,
+  isActiveLegendary,
   isActivePlaneswalker,
   isArtifact,
   isAura,
@@ -73,6 +74,7 @@ import {
 import {
   appendLog,
   canTargetPermanent,
+  ensureTurnStats,
   getDeletedTokenCardSnapshot,
   getInstantSorceriesCastThisTurn,
   getInternalTagValue,
@@ -684,17 +686,49 @@ function cardHasSubtypeOrChangeling(
     return false;
   }
 
-  // CR 702.73a: Changeling applies in ALL zones and on non-creature Kindred cards (e.g. Firdoch Core), unless face-down!
+  // CR 613.3: Check whether a Layer-4 subtype-setting effect (Lignify, Kenrith's Transformation, Song of the Dryads,
+  // Darksteel Mutation, Imprisoned in the Moon, Polymorphist's Jest) overwrote this permanent's creature types —
+  // distinct from Layer-6-only ability removal (Humility / Dress Down), which does NOT overwrite Changeling in Layer 4!
+  // NOTE: Do NOT rely on `layerEntry.appliedEffects`, which is empty unless `evaluateContinuousEffects` ran with `recordLog: true`!
+  let subtypeOverwrittenInLayer4 = false;
+  if (inst.zone === 'battlefield' && !inst.faceDown) {
+    if (inst.notes && inst.notes.includes(`__polymorphists_jest_turn:${state.turnNumber}`)) {
+      subtypeOverwrittenInLayer4 = true;
+    } else {
+      for (const bfId of state.zones.battlefield) {
+        const aura = state.cards[bfId];
+        if (!aura || aura.attachedTo !== inst.instanceId || isPhasedOut(aura) || aura.faceDown) continue;
+        if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+        const aLow = aura.card.name.trim().toLowerCase();
+        if (
+          aLow === 'lignify' ||
+          aLow === "kenrith's transformation" ||
+          aLow === 'song of the dryads' ||
+          aLow === 'darksteel mutation' ||
+          aLow === 'imprisoned in the moon'
+        ) {
+          subtypeOverwrittenInLayer4 = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // CR 702.73a: Changeling applies in ALL zones and on non-creature Kindred cards (e.g. Firdoch Core), unless face-down
+  // OR overwritten by a Layer-4 subtype-setting effect!
   if (
     !inst.faceDown &&
+    !subtypeOverwrittenInLayer4 &&
     (hasKeyword(inst.card.keywords ?? [], 'changeling') ||
       (inst.card.oracleText ? /\bchangeling\b/i.test(inst.card.oracleText) : false))
   ) {
     return true;
   }
-  const kws = getEffectiveKeywords(state, inst.instanceId, layerMap);
-  if (hasKeyword(kws, 'changeling')) {
-    return true;
+  if (!subtypeOverwrittenInLayer4) {
+    const kws = getEffectiveKeywords(state, inst.instanceId, layerMap);
+    if (hasKeyword(kws, 'changeling')) {
+      return true;
+    }
   }
 
   // Maskwood Nexus: "Creatures you control are every creature type. The same is true for creature spells you control
@@ -1024,14 +1058,18 @@ function matchesCounterPutFilter(
   const targetIsLand = targetChars ? targetChars.isLand : (!targetPerm.faceDown && isLand(targetPerm.card));
 
   // Strictly enforce ALL negated qualifiers (`non-Hydra`, `non-Human`, `non-Elf`, `nontoken`, `nonlegendary`, etc.)
-  // using Layer-4 aware subtype checking (respects Changelings, Maskwood Nexus, face-down, type-changing effects!)
+  // using Layer-4/5 aware subtype, supertype, and color checking!
+  const targetColors = targetChars?.colors ?? (targetPerm.faceDown ? [] : targetPerm.card.colors);
+  const targetIsLeg = targetChars
+    ? targetChars.supertypes.includes('Legendary')
+    : !targetPerm.faceDown && isActiveLegendary(targetPerm);
   const nonMatches = text.matchAll(/\bnon-?([a-z]+)\b/g);
   for (const m of nonMatches) {
     const excluded = m[1].toLowerCase();
     if (excluded === 'token') {
       if (targetPerm.isToken) return false;
     } else if (excluded === 'legendary') {
-      if (isLegendary(targetPerm.card)) return false;
+      if (targetIsLeg) return false;
     } else if (excluded === 'creature') {
       if (targetIsCrea) return false;
     } else if (excluded === 'artifact') {
@@ -1041,15 +1079,15 @@ function matchesCounterPutFilter(
     } else if (excluded === 'land') {
       if (targetIsLand) return false;
     } else if (excluded === 'white') {
-      if (targetPerm.card.colors.includes('W')) return false;
+      if (targetColors.includes('W')) return false;
     } else if (excluded === 'blue') {
-      if (targetPerm.card.colors.includes('U')) return false;
+      if (targetColors.includes('U')) return false;
     } else if (excluded === 'black') {
-      if (targetPerm.card.colors.includes('B')) return false;
+      if (targetColors.includes('B')) return false;
     } else if (excluded === 'red') {
-      if (targetPerm.card.colors.includes('R')) return false;
+      if (targetColors.includes('R')) return false;
     } else if (excluded === 'green') {
-      if (targetPerm.card.colors.includes('G')) return false;
+      if (targetColors.includes('G')) return false;
     } else if (excluded.length >= 2) {
       if (cardHasSubtypeOrChangeling(state, targetPerm, excluded, getLayerMap)) return false;
     }
@@ -2280,7 +2318,8 @@ export function matchesScriptedTrigger(
       if (!isSelf && (!enteredIsCrea || entered.isToken || entered.controllerId !== perm.controllerId)) {
         return false;
       }
-      if (context.wasCast === false) return true;
+      const fromCast = Boolean(context.enteredFromCast || context.wasCast);
+      if (!fromCast) return true;
       if (context.manaSpent !== undefined) return context.manaSpent === 0;
       const rawSpent = getInternalTagValue(entered, 'cast_mana_spent');
       return rawSpent !== null && parseInt(rawSpent, 10) === 0;
@@ -4208,6 +4247,7 @@ function buildTriggeredTargets(
         actor === perm.controllerId &&
         (/\bthat\s+player\s+draws\b/.test(descLower) ||
           /\bits\s+controller\s+draws\b/.test(descLower) ||
+          /\bdeals?\s+\d+\s+damage\s+to\s+that\s+player\b/.test(descLower) ||
           eff.id.toLowerCase() === 't2k_dingus_staff' ||
           /\bthat\s+creature's\s+controller\b/.test(descLower))
       ) {
@@ -4881,6 +4921,19 @@ export function fireTriggers(
 
           for (let tc = 0; tc < triggerCopies; tc++) {
             if (state.stack.length > 40) break;
+
+            // Deterministic loop safety cap for mutual `counters_put` ping-pong (e.g. dual Enduring Scalelords via Clone/Sakashima/Helm)
+            if (condition === 'counters_put') {
+              const tStats = ensureTurnStats(state) as ReturnType<typeof ensureTurnStats> & {
+                countersPutTriggersByPerm?: Record<string, number>;
+              };
+              if (!tStats.countersPutTriggersByPerm) {
+                tStats.countersPutTriggersByPerm = {};
+              }
+              const prevCount = tStats.countersPutTriggersByPerm[perm.instanceId] ?? 0;
+              if (prevCount >= 10) break;
+              tStats.countersPutTriggersByPerm[perm.instanceId] = prevCount + 1;
+            }
 
             const inheritedTargets = buildTriggeredTargets(state, perm, eff, condition, context);
             if (isKaaliaAttackTrigger && context.targetPlayerId && inheritedTargets.length === 0) {
@@ -6220,7 +6273,12 @@ function executeScriptedHandler(
         if (!subParts.some((s) => s.toLowerCase() === 'pirate')) {
           subParts.push('Pirate');
           setInternalTag(target, 'granted_subtypes', subParts.join(','));
-          setInternalTag(target, 'clear_granted_subtypes_eot', 'Pirate');
+          const existingClear = getInternalTagValue(target, 'clear_granted_subtypes_eot');
+          const clearParts = existingClear ? existingClear.split(',').map((s) => s.trim()).filter(Boolean) : [];
+          if (!clearParts.some((s) => s.toLowerCase() === 'pirate')) {
+            clearParts.push('Pirate');
+          }
+          setInternalTag(target, 'clear_granted_subtypes_eot', clearParts.join(','));
         }
       }
       if (isTemporary && prevControllerId !== controllerId) {
@@ -7677,11 +7735,11 @@ function executeAction(
             candidates.find((c) => c.controllerId !== controllerId) ??
             null;
         } else {
+          const isOptionalUntap = /\byou\s+may\b/i.test(stackItem.abilityText ?? '');
           target =
             candidates.find((c) => c.controllerId === controllerId && c.tapped) ??
             candidates.find((c) => c.controllerId === controllerId) ??
-            candidates.find((c) => c.tapped) ??
-            null;
+            (isOptionalUntap ? null : candidates.find((c) => c.tapped) ?? null);
         }
       }
       if (target && target.zone === 'battlefield') {

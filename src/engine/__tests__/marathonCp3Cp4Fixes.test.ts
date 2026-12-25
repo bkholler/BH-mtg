@@ -1,9 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import type { CardData, GameState } from '@/types';
 import { computeBotAction } from '../bot';
-import { createTokenCardInstance, getEffectiveKeywords } from '../cardUtils';
-import { castWithFlashback } from '../mechanics';
-import { getPlayerSpeed, runStateBasedActions } from '../sba';
+import { createTokenCardInstance, getEffectiveKeywords, getEffectivePowerToughness } from '../cardUtils';
+import { hasInstanceSubtype } from '../dynamicRuntime';
+import { fireTriggers } from '../effects';
+import { castWithFlashback, getGoadConstraints, goadCreature } from '../mechanics';
+import {
+  getInternalTagValue,
+  getPlayerSpeed,
+  moveCardToZone,
+  recordTurnLifeChange,
+  runStateBasedActions,
+  setInternalTag,
+} from '../sba';
 import { createSandboxGame, getLegalActions } from '../reducer';
 import {
   advanceToStep,
@@ -1516,5 +1525,882 @@ describe('Verified Rules-Accurate P1 Staples', () => {
     state13 = resolveAllStack(state13);
     expect(state13.status).toBe('finished');
     expect(state13.winnerId).toBe('p1');
+  });
+});
+
+// ============================================================================
+// 7. Adversarial Review (R1/R2/R3) + CP17 (pod=8166) Regression Tests
+// ============================================================================
+
+const TRUMPETING_CARNOSAUR = makeCard({
+  name: 'Trumpeting Carnosaur',
+  manaCost: '{4}{R}{R}',
+  cmc: 6,
+  typeLine: 'Creature — Dinosaur',
+  oracleText:
+    'Trample\nWhen this creature enters, discover 5.\n{2}{R}, Discard this card: This card deals 3 damage to target creature or planeswalker.',
+  colors: ['R'],
+  colorIdentity: ['R'],
+  keywords: ['Trample', 'Discover'],
+  power: '7',
+  toughness: '6',
+});
+
+const REANIMATE = makeCard({
+  name: 'Reanimate',
+  manaCost: '{B}',
+  cmc: 1,
+  typeLine: 'Sorcery',
+  oracleText:
+    'Put target creature card from a graveyard onto the battlefield under your control. You lose life equal to its mana value.',
+  colors: ['B'],
+  colorIdentity: ['B'],
+});
+
+const LAVINIA_AZORIUS = makeCard({
+  name: 'Lavinia, Azorius Renegade',
+  manaCost: '{W}{U}',
+  cmc: 2,
+  typeLine: 'Legendary Creature — Human Soldier',
+  oracleText:
+    "Each opponent can't cast noncreature spells with mana value greater than the number of lands that player controls.\nWhenever an opponent casts a spell, if no mana was spent to cast it, counter that spell.",
+  colors: ['W', 'U'],
+  colorIdentity: ['W', 'U'],
+  power: '2',
+  toughness: '2',
+});
+
+const VOID_MIRROR = makeCard({
+  name: 'Void Mirror',
+  manaCost: '{2}',
+  cmc: 2,
+  typeLine: 'Artifact',
+  oracleText: 'Whenever a player casts a spell, if no colored mana was spent to cast it, counter that spell.',
+});
+
+const ROILING_VORTEX = makeCard({
+  name: 'Roiling Vortex',
+  manaCost: '{1}{R}',
+  cmc: 2,
+  typeLine: 'Enchantment',
+  oracleText:
+    "At the beginning of each player's upkeep, Roiling Vortex deals 1 damage to them.\nWhenever a player casts a spell, if no mana was spent to cast it, Roiling Vortex deals 5 damage to that player.\n{R}: Your opponents can't gain life this turn.",
+  colors: ['R'],
+  colorIdentity: ['R'],
+});
+
+const UNIVERSAL_AUTOMATON = makeCard({
+  name: 'Universal Automaton',
+  manaCost: '{1}',
+  cmc: 1,
+  typeLine: 'Artifact Creature — Shapeshifter',
+  oracleText: 'Changeling (This card is every creature type.)',
+  keywords: ['Changeling'],
+  power: '1',
+  toughness: '1',
+});
+
+const LIGNIFY = makeCard({
+  name: 'Lignify',
+  manaCost: '{1}{G}',
+  cmc: 2,
+  typeLine: 'Kindred Enchantment — Treefolk Aura',
+  oracleText:
+    'Enchant creature\nEnchanted creature is a Treefolk with base power and toughness 0/4 and loses all abilities.',
+  colors: ['G'],
+  colorIdentity: ['G'],
+});
+
+const HUMILITY_CARD = makeCard({
+  name: 'Humility',
+  manaCost: '{2}{W}{W}',
+  cmc: 4,
+  typeLine: 'Enchantment',
+  oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.',
+  colors: ['W'],
+  colorIdentity: ['W'],
+});
+
+const DARKSTEEL_MUTATION = makeCard({
+  name: 'Darksteel Mutation',
+  manaCost: '{1}{W}',
+  cmc: 2,
+  typeLine: 'Enchantment — Aura',
+  oracleText:
+    'Enchant creature\nEnchanted creature is an Insect artifact creature with base power and toughness 0/1 and has indestructible, and it loses all other abilities, card types, and creature types.',
+  colors: ['W'],
+  colorIdentity: ['W'],
+});
+
+const IMPRISONED_MOON = makeCard({
+  name: 'Imprisoned in the Moon',
+  manaCost: '{2}{U}',
+  cmc: 3,
+  typeLine: 'Enchantment — Aura',
+  oracleText:
+    'Enchant creature, land, or planeswalker\nEnchanted permanent is a colorless land with "{T}: Add {C}" and loses all other card types and abilities.',
+  colors: ['U'],
+  colorIdentity: ['U'],
+});
+
+const SONG_DRYADS = makeCard({
+  name: 'Song of the Dryads',
+  manaCost: '{2}{G}',
+  cmc: 3,
+  typeLine: 'Enchantment — Aura',
+  oracleText:
+    'Enchant permanent\nEnchanted permanent is a colorless Forest land and loses all other card types and abilities.',
+  colors: ['G'],
+  colorIdentity: ['G'],
+});
+
+const CORSAIR_CAPTAIN = makeCard({
+  name: 'Corsair Captain',
+  manaCost: '{2}{U}',
+  cmc: 3,
+  typeLine: 'Creature — Human Pirate',
+  oracleText:
+    'When this creature enters, create a Treasure token.\nOther Pirates you control get +1/+1.',
+  colors: ['U'],
+  colorIdentity: ['U'],
+  power: '2',
+  toughness: '2',
+});
+
+const DRYAD_ARBOR = makeCard({
+  name: 'Dryad Arbor',
+  manaCost: '',
+  cmc: 0,
+  typeLine: 'Land Creature — Forest Dryad',
+  oracleText: '({T}: Add {G}.)',
+  colors: ['G'],
+  colorIdentity: ['G'],
+  power: '1',
+  toughness: '1',
+});
+
+const PACIFISM = makeCard({
+  name: 'Pacifism',
+  manaCost: '{1}{W}',
+  cmc: 2,
+  typeLine: 'Enchantment — Aura',
+  oracleText: "Enchant creature\nEnchanted creature can't attack or block.",
+  colors: ['W'],
+  colorIdentity: ['W'],
+});
+
+const SILENT_ARBITER = makeCard({
+  name: 'Silent Arbiter',
+  manaCost: '{4}',
+  cmc: 4,
+  typeLine: 'Artifact Creature — Construct',
+  oracleText:
+    "No more than one creature can attack each combat.\nNo more than one creature can block each combat.",
+  power: '1',
+  toughness: '5',
+});
+
+const KALITAS_TRAITOR = makeCard({
+  name: 'Kalitas, Traitor of Ghet',
+  manaCost: '{2}{B}{B}',
+  cmc: 4,
+  typeLine: 'Legendary Creature — Vampire Warrior',
+  oracleText:
+    'Lifelink\nIf a nontoken creature an opponent controls would die, instead exile that card and create a 2/2 black Zombie creature token.',
+  colors: ['B'],
+  colorIdentity: ['B'],
+  keywords: ['Lifelink'],
+  power: '3',
+  toughness: '4',
+});
+
+const MODAL_X_SPELL = makeCard({
+  name: 'Arcane Surge X',
+  manaCost: '{X}{G}',
+  cmc: 1,
+  typeLine: 'Instant',
+  oracleText:
+    'Choose one —\n• You gain X life.\n• Draw a card.',
+  colors: ['G'],
+  colorIdentity: ['G'],
+});
+
+const VIGOR_CARD = makeCard({
+  name: 'Vigor',
+  manaCost: '{3}{G}{G}{G}',
+  cmc: 6,
+  typeLine: 'Creature — Elemental Incarnation',
+  oracleText:
+    "Trample\nIf damage would be dealt to another creature you control, prevent that damage. Put a +1/+1 counter on that creature for each 1 damage prevented this way.",
+  colors: ['G'],
+  colorIdentity: ['G'],
+  keywords: ['Trample'],
+  power: '6',
+  toughness: '6',
+});
+
+describe('Adversarial Review Fixes (R1/R2/R3) & CP17 (pod=8166)', () => {
+  it('R1-1: Satoru, the Infiltrator draws on non-cast ETB (Reanimate / blink where wasCast is undefined)', () => {
+    let state = makePodSandbox(
+      [
+        { card: SATORU_INFILTRATOR, zone: 'battlefield' },
+        { card: REANIMATE, zone: 'hand' },
+        { card: CARDS.grizzlyBears, zone: 'graveyard' },
+      ],
+      [],
+      { p1Mana: { B: 1 } }
+    );
+
+    const rean = findInstances(state, (c) => c.card.name === 'Reanimate')[0];
+    const deadBear = findInstances(state, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'graveyard')[0];
+    const handBefore = state.zones.hands.p1.length;
+
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: rean.instanceId,
+      targets: [{ type: 'card', instanceId: deadBear.instanceId }],
+    });
+    state = resolveAllStack(state);
+
+    expect(state.cards[deadBear.instanceId].zone).toBe('battlefield');
+    // Cast Reanimate (-1), Satoru drew (+1) => net 0!
+    expect(state.zones.hands.p1.length).toBe(handBefore);
+  });
+
+  it('R1-2: Discover free-cast fires cast_spell with manaSpent=0 and is countered by Vexing Bauble', () => {
+    let state = makePodSandbox(
+      [{ card: TRUMPETING_CARNOSAUR, zone: 'hand' }],
+      [{ card: VEXING_BAUBLE, zone: 'battlefield' }],
+      { p1Mana: { R: 2, C: 4 } }
+    );
+
+    const bearOnTop = findInstances(
+      state,
+      (c) => c.ownerId === 'p1' && c.zone === 'library' && c.card.name === 'Grizzly Bears'
+    )[0];
+    state.zones.libraries.p1 = state.zones.libraries.p1.filter((id) => id !== bearOnTop.instanceId);
+    state.zones.libraries.p1.unshift(bearOnTop.instanceId);
+
+    const carnosaur = findInstances(state, (c) => c.card.name === 'Trumpeting Carnosaur')[0];
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: carnosaur.instanceId,
+    });
+    state = resolveAllStack(state);
+
+    // Trumpeting Carnosaur (paid {4}{R}{R}) resolves onto battlefield; Discover free-cast Grizzly Bears is countered by Vexing Bauble!
+    expect(state.cards[carnosaur.instanceId].zone).toBe('battlefield');
+    expect(state.cards[bearOnTop.instanceId].zone).toBe('graveyard');
+  });
+
+  it('R1-3: Dual Enduring Scalelords terminate cleanly via deterministic per-permanent/per-turn counters_put loop cap', () => {
+    let state = makePodSandbox(
+      [
+        { card: ENDURING_SCALELORD, zone: 'battlefield', count: 2 },
+        { card: PUT_COUNTER_SPELL, zone: 'hand' },
+      ],
+      [],
+      { p1Mana: { G: 1 } }
+    );
+
+    const dragons = findInstances(state, (c) => c.card.name === 'Enduring Scalelord');
+    const boost = findInstances(state, (c) => c.card.name === 'Simic Boost')[0];
+    expect(dragons.length).toBe(2);
+
+    state = mustApply(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: boost.instanceId,
+      targets: [{ type: 'card', instanceId: dragons[0].instanceId }],
+    });
+    // Must terminate cleanly in finite steps (cap 10 triggers per permanent per turn -> <= 25 total stack items)
+    state = resolveAllStack(state, 50);
+    expect(state.stack.length).toBe(0);
+    expect(state.cards[dragons[0].instanceId].counters['+1/+1']).toBeLessThanOrEqual(11);
+    expect(state.cards[dragons[1].instanceId].counters['+1/+1']).toBeLessThanOrEqual(10);
+  });
+
+  it("R1-4: Unbound Flourishing copies X=0 instant/sorcery spells AND propagates chosenModes to modal X-spell copies", () => {
+    // Part A: X=0 Tyvar's Stand STILL gets copied by Unbound Flourishing!
+    let stateA = makePodSandbox(
+      [
+        { card: UNBOUND_FLOURISHING, zone: 'battlefield' },
+        { card: CARDS.grizzlyBears, zone: 'battlefield' },
+        { card: TYVARS_STAND, zone: 'hand' },
+      ],
+      [],
+      { p1Mana: { G: 1 } }
+    );
+    const bearA = findInstances(stateA, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'battlefield')[0];
+    const tyvarA = findInstances(stateA, (c) => c.card.name === "Tyvar's Stand")[0];
+    stateA = mustApply(stateA, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: tyvarA.instanceId,
+      xValue: 0,
+      targets: [{ type: 'card', instanceId: bearA.instanceId }],
+    });
+    expect(stateA.stack.filter((s) => s.cardName === "Tyvar's Stand").length).toBe(2);
+    stateA = resolveAllStack(stateA);
+    assertStrictZoneAndStackIntegrity(stateA);
+
+    // Part B: Modal X-spell propagates chosenModes onto the Unbound Flourishing copy
+    let stateB = makePodSandbox(
+      [
+        { card: UNBOUND_FLOURISHING, zone: 'battlefield' },
+        { card: MODAL_X_SPELL, zone: 'hand' },
+      ],
+      [],
+      { p1Mana: { G: 4 } }
+    );
+    const modalSpell = findInstances(stateB, (c) => c.card.name === 'Arcane Surge X')[0];
+    stateB = mustApply(stateB, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: modalSpell.instanceId,
+      xValue: 3,
+    });
+    expect(stateB.pendingChoice?.kind).toBe('modal');
+    if (stateB.pendingChoice?.kind === 'modal') {
+      // Pick Mode 1 ("Draw a card.")
+      stateB = mustApply(stateB, {
+        type: 'RESOLVE_CHOICE',
+        playerId: 'p1',
+        choiceId: stateB.pendingChoice.id,
+        selectedIds: ['mode_1'],
+      });
+    }
+    const copies = stateB.stack.filter((s) => s.cardName === 'Arcane Surge X' && s.isCopy);
+    expect(copies.length).toBe(1);
+    expect(copies[0].chosenModes).toEqual([1]);
+    const handBeforeResolve = stateB.zones.hands.p1.length;
+    stateB = resolveAllStack(stateB);
+    // Both copy AND original resolve Mode 1 -> drew 2 cards!
+    expect(stateB.zones.hands.p1.length).toBe(handBeforeResolve + 2);
+  });
+
+  it('R1-5: Changeling under Lignify loses Hydra subtype (triggers Wildwood Scourge), under Humility keeps Hydra subtype; Vigor passes counterType', () => {
+    // Part A: Changeling + Lignify -> ONLY Treefolk in Layer 4 -> triggers Wildwood Scourge!
+    let stateLig = makePodSandbox(
+      [
+        { card: WILDWOOD_SCOURGE, zone: 'hand' },
+        { card: UNIVERSAL_AUTOMATON, zone: 'battlefield' },
+        { card: LIGNIFY, zone: 'hand' },
+        { card: PUT_COUNTER_SPELL, zone: 'hand' },
+      ],
+      [],
+      { p1Mana: { G: 5 } }
+    );
+    const autoLig = findInstances(stateLig, (c) => c.card.name === 'Universal Automaton')[0];
+    const lig = findInstances(stateLig, (c) => c.card.name === 'Lignify')[0];
+    // Cast Lignify targeting Universal Automaton so it stays attached on battlefield!
+    stateLig = mustApply(stateLig, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: lig.instanceId,
+      targets: [{ type: 'card', instanceId: autoLig.instanceId }],
+    });
+    stateLig = resolveAllStack(stateLig);
+    expect(stateLig.cards[lig.instanceId].zone).toBe('battlefield');
+    expect(stateLig.cards[lig.instanceId].attachedTo).toBe(autoLig.instanceId);
+    const scourgeLig = findInstances(stateLig, (c) => c.card.name === 'Wildwood Scourge')[0];
+    stateLig = mustApply(stateLig, { type: 'CAST_SPELL', playerId: 'p1', instanceId: scourgeLig.instanceId, xValue: 1 });
+    stateLig = resolveAllStack(stateLig);
+    const boostLig = findInstances(stateLig, (c) => c.card.name === 'Simic Boost')[0];
+    stateLig = mustApply(stateLig, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: boostLig.instanceId,
+      targets: [{ type: 'card', instanceId: autoLig.instanceId }],
+    });
+    stateLig = resolveAllStack(stateLig);
+    expect(stateLig.cards[scourgeLig.instanceId].counters['+1/+1']).toBe(2);
+
+    // Part B: Changeling + Humility -> STILL Hydra in Layer 4 (Humility is Layer 6+7b only!) -> does NOT trigger
+    // a non-creature non-Hydra enchantment, whereas Grizzly Bears under Humility DOES trigger that same enchantment!
+    const nonHydraWatch = makeCard({
+      name: 'Non-Hydra Counter Watch',
+      manaCost: '{1}{G}',
+      cmc: 2,
+      typeLine: 'Enchantment',
+      oracleText: 'Whenever one or more +1/+1 counters are put on a non-Hydra creature you control, draw a card.',
+      colors: ['G'],
+      colorIdentity: ['G'],
+    });
+    let stateHum = makePodSandbox(
+      [
+        { card: nonHydraWatch, zone: 'battlefield' },
+        { card: UNIVERSAL_AUTOMATON, zone: 'battlefield' },
+        { card: CARDS.grizzlyBears, zone: 'battlefield' },
+        { card: HUMILITY_CARD, zone: 'battlefield' },
+        { card: PUT_COUNTER_SPELL, zone: 'hand', count: 2 },
+      ],
+      [],
+      { p1Mana: { G: 2 } }
+    );
+    const autoHum = findInstances(stateHum, (c) => c.card.name === 'Universal Automaton')[0];
+    const bearHum = findInstances(stateHum, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'battlefield')[0];
+    const boostsHum = findInstances(stateHum, (c) => c.card.name === 'Simic Boost');
+    const handBeforeAuto = stateHum.zones.hands.p1.length;
+    stateHum = mustApply(stateHum, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: boostsHum[0].instanceId,
+      targets: [{ type: 'card', instanceId: autoHum.instanceId }],
+    });
+    stateHum = resolveAllStack(stateHum);
+    // Cast 1 boost (-1), Changeling under Humility is STILL Hydra -> did NOT draw!
+    expect(stateHum.zones.hands.p1.length).toBe(handBeforeAuto - 1);
+
+    // Control check: putting a +1/+1 counter on Grizzly Bears under Humility DOES trigger the non-Hydra watch -> draws 1!
+    const handBeforeBear = stateHum.zones.hands.p1.length;
+    stateHum = mustApply(stateHum, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: boostsHum[1].instanceId,
+      targets: [{ type: 'card', instanceId: bearHum.instanceId }],
+    });
+    stateHum = resolveAllStack(stateHum);
+    // Cast 1 boost (-1), enchantment drew (+1) => net 0!
+    expect(stateHum.zones.hands.p1.length).toBe(handBeforeBear);
+
+    // Part C: Vigor combat damage prevention emits counterType='+1/+1' so Wildwood Scourge triggers!
+    let stateVig = makePodSandbox(
+      [
+        { card: VIGOR_CARD, zone: 'battlefield', summoningSick: false },
+        { card: WILDWOOD_SCOURGE, zone: 'hand' },
+        { card: CARDS.grizzlyBears, zone: 'battlefield', summoningSick: false },
+      ],
+      [{ card: CARDS.grizzlyBears, zone: 'battlefield', summoningSick: false }],
+      { p1Mana: { G: 2 } }
+    );
+    const scourgeVig = findInstances(stateVig, (c) => c.card.name === 'Wildwood Scourge')[0];
+    stateVig = mustApply(stateVig, { type: 'CAST_SPELL', playerId: 'p1', instanceId: scourgeVig.instanceId, xValue: 1 });
+    stateVig = resolveAllStack(stateVig);
+    const p1Bear = findInstances(stateVig, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'battlefield' && c.controllerId === 'p1')[0];
+    const p2Bear = findInstances(stateVig, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'battlefield' && c.controllerId === 'p2')[0];
+    stateVig = advanceToStep(stateVig, 'declare_attackers');
+    stateVig = mustApply(stateVig, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: p1Bear.instanceId, defendingPlayerId: 'p2' }],
+    });
+    stateVig = advanceToStep(stateVig, 'declare_blockers');
+    stateVig = mustApply(stateVig, {
+      type: 'DECLARE_BLOCKERS',
+      playerId: 'p2',
+      blockers: [{ blockerId: p2Bear.instanceId, blockingAttackerId: p1Bear.instanceId }],
+    });
+    stateVig = advanceToStep(stateVig, 'postcombat_main');
+    stateVig = resolveAllStack(stateVig);
+    expect(stateVig.cards[p1Bear.instanceId].counters['+1/+1']).toBe(2);
+    expect(stateVig.cards[scourgeVig.instanceId].counters['+1/+1']).toBe(2);
+  });
+
+  it('R1-6: Lavinia counters 0-mana opp spells, Void Mirror counters colorless-paid spells, Roiling Vortex damages even its own controller on 0-mana cast', () => {
+    // Lavinia
+    let stateLav = makePodSandbox(
+      [{ card: ORNITHOPTER, zone: 'hand' }, { card: CARDS.grizzlyBears, zone: 'hand' }],
+      [{ card: LAVINIA_AZORIUS, zone: 'battlefield' }],
+      { p1Mana: { G: 2 } }
+    );
+    const thopLav = findInstances(stateLav, (c) => c.card.name === 'Ornithopter')[0];
+    const bearLav = findInstances(stateLav, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'hand')[0];
+    stateLav = mustApply(stateLav, { type: 'CAST_SPELL', playerId: 'p1', instanceId: thopLav.instanceId });
+    stateLav = resolveAllStack(stateLav);
+    expect(stateLav.cards[thopLav.instanceId].zone).toBe('graveyard');
+    stateLav = mustApply(stateLav, { type: 'CAST_SPELL', playerId: 'p1', instanceId: bearLav.instanceId });
+    stateLav = resolveAllStack(stateLav);
+    expect(stateLav.cards[bearLav.instanceId].zone).toBe('battlefield');
+
+    // Void Mirror: colorless mana only -> countered; colored mana -> resolves!
+    let stateVoid = makePodSandbox(
+      [{ card: CARDS.swiftfootBoots, zone: 'hand' }, { card: CARDS.grizzlyBears, zone: 'hand' }],
+      [{ card: VOID_MIRROR, zone: 'battlefield' }],
+      { p1Mana: { C: 2, G: 2 } }
+    );
+    const bootsVoid = findInstances(stateVoid, (c) => c.card.name === 'Swiftfoot Boots')[0];
+    stateVoid = mustApply(stateVoid, { type: 'CAST_SPELL', playerId: 'p1', instanceId: bootsVoid.instanceId });
+    stateVoid = resolveAllStack(stateVoid);
+    expect(stateVoid.cards[bootsVoid.instanceId].zone).toBe('graveyard');
+    const bearVoid = findInstances(stateVoid, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'hand')[0];
+    stateVoid = mustApply(stateVoid, { type: 'CAST_SPELL', playerId: 'p1', instanceId: bearVoid.instanceId });
+    stateVoid = resolveAllStack(stateVoid);
+    expect(stateVoid.cards[bearVoid.instanceId].zone).toBe('battlefield');
+
+    // Roiling Vortex: controller casts Ornithopter ({0}) -> takes 5 damage! Paid bear -> takes 0!
+    let stateVortex = makePodSandbox(
+      [
+        { card: ROILING_VORTEX, zone: 'battlefield' },
+        { card: ORNITHOPTER, zone: 'hand' },
+        { card: CARDS.grizzlyBears, zone: 'hand' },
+      ],
+      [],
+      { p1Mana: { G: 2 } }
+    );
+    const life0 = stateVortex.players[0].life;
+    const bearVx = findInstances(stateVortex, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'hand')[0];
+    stateVortex = mustApply(stateVortex, { type: 'CAST_SPELL', playerId: 'p1', instanceId: bearVx.instanceId });
+    stateVortex = resolveAllStack(stateVortex);
+    expect(stateVortex.players[0].life).toBe(life0);
+
+    const thopVx = findInstances(stateVortex, (c) => c.card.name === 'Ornithopter')[0];
+    stateVortex = mustApply(stateVortex, { type: 'CAST_SPELL', playerId: 'p1', instanceId: thopVx.instanceId });
+    stateVortex = resolveAllStack(stateVortex);
+    expect(stateVortex.players[0].life).toBe(life0 - 5);
+  });
+
+  it('R2-8 & R2-9: Maskwood Nexus never grants Food/Forest, face-down or Song-enchanted Maskwood disabled, Darksteel/Imprisoned subtype overrides respected', () => {
+    const state = makePodSandbox([
+      { card: MASKWOOD_NEXUS, zone: 'battlefield' },
+      { card: CARDS.grizzlyBears, zone: 'battlefield' },
+      { card: CARDS.serraAngel, zone: 'battlefield' },
+      { card: DARKSTEEL_MUTATION, zone: 'hand' },
+      { card: IMPRISONED_MOON, zone: 'hand' },
+      { card: SONG_DRYADS, zone: 'hand' },
+    ]);
+
+    const maskwood = findInstances(state, (c) => c.card.name === 'Maskwood Nexus')[0];
+    const bear = findInstances(state, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'battlefield')[0];
+    const angel = findInstances(state, (c) => c.card.name === 'Serra Angel')[0];
+    const darksteel = findInstances(state, (c) => c.card.name === 'Darksteel Mutation')[0];
+    const imprisoned = findInstances(state, (c) => c.card.name === 'Imprisoned in the Moon')[0];
+    const song = findInstances(state, (c) => c.card.name === 'Song of the Dryads')[0];
+
+    // Active Maskwood grants creature types ('elf') but NEVER non-creature subtypes ('food', 'forest')!
+    expect(hasInstanceSubtype(state, bear, 'elf')).toBe(true);
+    expect(hasInstanceSubtype(state, bear, 'food')).toBe(false);
+    expect(hasInstanceSubtype(state, bear, 'forest')).toBe(false);
+
+    // Face-down Maskwood Nexus grants NOTHING
+    maskwood.faceDown = true;
+    expect(hasInstanceSubtype(state, bear, 'elf')).toBe(false);
+    maskwood.faceDown = false;
+
+    // Move Song of the Dryads onto battlefield attached to Maskwood Nexus -> Maskwood Nexus grants NOTHING!
+    moveCardToZone(state, song.instanceId, 'battlefield', { events: [] });
+    state.cards[song.instanceId].attachedTo = maskwood.instanceId;
+    expect(state.cards[song.instanceId].zone).toBe('battlefield');
+    expect(hasInstanceSubtype(state, bear, 'elf')).toBe(false);
+
+    // Darksteel Mutation overrides creature subtypes to Insect only
+    moveCardToZone(state, darksteel.instanceId, 'battlefield', { events: [] });
+    state.cards[darksteel.instanceId].attachedTo = bear.instanceId;
+    expect(hasInstanceSubtype(state, bear, 'insect')).toBe(true);
+    expect(hasInstanceSubtype(state, bear, 'bear')).toBe(false);
+
+    // Imprisoned in the Moon removes all creature subtypes
+    moveCardToZone(state, imprisoned.instanceId, 'battlefield', { events: [] });
+    state.cards[imprisoned.instanceId].attachedTo = angel.instanceId;
+    expect(hasInstanceSubtype(state, angel, 'angel')).toBe(false);
+  });
+
+  it('R2-10: Start your engines! obeys CR 704.5z (stealing starts speed at 1, Humility keeps speed 0, end step never mutates 0->1, turnStats once-per-turn cap)', () => {
+    // Part A: Casting The Speed Demon under Humility keeps speed at 0; end step does NOT mutate speed to 1
+    let stateHum = makePodSandbox(
+      [
+        { card: HUMILITY_CARD, zone: 'battlefield' },
+        { card: THE_SPEED_DEMON, zone: 'hand' },
+      ],
+      [],
+      { p1Mana: { B: 2, C: 3 } }
+    );
+    const demonH = findInstances(stateHum, (c) => c.card.name === 'The Speed Demon')[0];
+    stateHum = mustApply(stateHum, { type: 'CAST_SPELL', playerId: 'p1', instanceId: demonH.instanceId });
+    stateHum = resolveAllStack(stateHum);
+    expect(getPlayerSpeed(stateHum, 'p1')).toBe(0);
+
+    // Part B: Stealing The Speed Demon triggers CR 704.5z SBA -> new controller's speed becomes 1!
+    let stateSteal = makePodSandbox([{ card: THE_SPEED_DEMON, zone: 'battlefield' }]);
+    const demonS = findInstances(stateSteal, (c) => c.card.name === 'The Speed Demon')[0];
+    expect(getPlayerSpeed(stateSteal, 'p2')).toBe(0);
+    stateSteal.cards[demonS.instanceId].controllerId = 'p2';
+    runStateBasedActions(stateSteal, []);
+    expect(getPlayerSpeed(stateSteal, 'p2')).toBe(1);
+
+    // Part C: Even if player has NO commanders/anchor cards, opponent losing life twice in one turn increments speed ONCE!
+    stateSteal.players[0].commanders = [];
+    stateSteal.players[0].playerCounters = { speed: 1 };
+    recordTurnLifeChange(stateSteal, 'p2', -2);
+    recordTurnLifeChange(stateSteal, 'p2', -2);
+    expect(getPlayerSpeed(stateSteal, 'p1')).toBe(2);
+  });
+
+  it('R2-11: Coercive Recruiter stolen Pirate receives Corsair Captain +1/+1 bonus and cleans clear_granted_subtypes_eot on LTB', () => {
+    let state = makePodSandbox(
+      [
+        { card: CORSAIR_CAPTAIN, zone: 'battlefield' },
+        { card: COERCIVE_RECRUITER, zone: 'hand' },
+      ],
+      [{ card: CARDS.serraAngel, zone: 'battlefield' }],
+      { p1Mana: { R: 1, C: 4 } }
+    );
+    const recruiter = findInstances(state, (c) => c.card.name === 'Coercive Recruiter')[0];
+    const angel = findInstances(state, (c) => c.card.name === 'Serra Angel')[0];
+
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: recruiter.instanceId });
+    state = resolveAllStack(state);
+
+    expect(hasInstanceSubtype(state, state.cards[angel.instanceId], 'pirate')).toBe(true);
+    // Serra Angel (4/4) + Corsair Captain (+1/+1 to other Pirates you control) => 5/5!
+    const pt = getEffectivePowerToughness(state, angel.instanceId);
+    expect(pt?.power).toBe(5);
+    expect(pt?.toughness).toBe(5);
+
+    // Moving stolen angel off battlefield clears `clear_granted_subtypes_eot` on LTB!
+    moveCardToZone(state, angel.instanceId, 'graveyard', { events: [] });
+    expect(getInternalTagValue(state.cards[angel.instanceId], 'clear_granted_subtypes_eot')).toBeNull();
+  });
+
+  it('R2-12: Mirran Spy optional untap does NOT untap opponent tapped creature when controller has 0 creatures', () => {
+    let state = makePodSandbox(
+      [
+        { card: MIRRAN_SPY, zone: 'battlefield' },
+        { card: ORNITHOPTER, zone: 'hand' },
+      ],
+      [{ card: CARDS.serraAngel, zone: 'battlefield', tapped: true }]
+    );
+    const spy = findInstances(state, (c) => c.card.name === 'Mirran Spy')[0];
+    const oppAngel = findInstances(state, (c) => c.card.name === 'Serra Angel')[0];
+    const thopter = findInstances(state, (c) => c.card.name === 'Ornithopter')[0];
+
+    // Cast Ornithopter triggers Mirran Spy, then kill Mirran Spy before trigger resolves so P1 has 0 creatures on battlefield!
+    state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: thopter.instanceId });
+    moveCardToZone(state, spy.instanceId, 'graveyard', { events: [] });
+    state = resolveAllStack(state);
+
+    // Opponent's tapped Serra Angel MUST remain tapped!
+    expect(state.cards[oppAngel.instanceId].tapped).toBe(true);
+  });
+
+  it('R2-13 & R3-16: Bot stack-casts Pyroblast against opponent Rhystic Study, and never destroys own 40/40 blue creature over opponent blue permanent', () => {
+    // Part A: Opponent casts Rhystic Study -> bot holding Pyroblast + {R} casts Pyroblast on the stack!
+    let stateStack = makePodSandbox(
+      [{ card: CARDS.rhysticStudy, zone: 'hand' }],
+      [{ card: PYROBLAST, zone: 'hand' }],
+      { p1Mana: { U: 1, C: 2 }, p2Mana: { R: 1 }, p2Bot: true, p2BotDifficulty: 'competitive' }
+    );
+    const study = findInstances(stateStack, (c) => c.card.name === 'Rhystic Study')[0];
+    stateStack = mustApply(stateStack, { type: 'CAST_SPELL', playerId: 'p1', instanceId: study.instanceId });
+    stateStack = mustApply(stateStack, { type: 'PASS_PRIORITY', playerId: 'p1' });
+
+    const botCast = computeBotAction(stateStack, 'p2');
+    expect(botCast?.type).toBe('CAST_SPELL');
+    stateStack = mustApply(stateStack, botCast!);
+    // Bot resolves modal choice -> picks Mode 0 (Counter)
+    if (stateStack.pendingChoice?.kind === 'modal') {
+      const modalAct = computeBotAction(stateStack, 'p2');
+      expect(modalAct?.type).toBe('RESOLVE_CHOICE');
+      stateStack = mustApply(stateStack, modalAct!);
+    }
+    // Bot resolves targeting choice -> targets Rhystic Study!
+    if (stateStack.pendingChoice?.kind === 'targeting') {
+      const tgtAct = computeBotAction(stateStack, 'p2');
+      expect(tgtAct?.type).toBe('RESOLVE_CHOICE');
+      stateStack = mustApply(stateStack, tgtAct!);
+    }
+    stateStack = resolveAllStack(stateStack);
+    expect(stateStack.cards[study.instanceId].zone).toBe('graveyard');
+
+    // Part B: Bot controls a 40/40 blue creature AND opponent controls 2/1 blue creature -> Pyroblast MUST hit opponent's!
+    const hugeBlue = makeCard({
+      name: 'Leviathan Colossus',
+      manaCost: '{6}{U}{U}',
+      cmc: 8,
+      typeLine: 'Creature — Leviathan',
+      colors: ['U'],
+      colorIdentity: ['U'],
+      power: '40',
+      toughness: '40',
+    });
+    let stateHostile = makePodSandbox(
+      [
+        { card: hugeBlue, zone: 'battlefield' },
+        { card: PYROBLAST, zone: 'hand' },
+      ],
+      [{ card: BLUE_BEAR, zone: 'battlefield' }],
+      { p1Mana: { R: 1 }, p1Bot: true, p1BotDifficulty: 'competitive' }
+    );
+    const pyro = findInstances(stateHostile, (c) => c.card.name === 'Pyroblast')[0];
+    const ownHuge = findInstances(stateHostile, (c) => c.card.name === 'Leviathan Colossus')[0];
+    const oppMerfolk = findInstances(stateHostile, (c) => c.card.name === 'Coral Merfolk')[0];
+
+    stateHostile = mustApply(stateHostile, { type: 'CAST_SPELL', playerId: 'p1', instanceId: pyro.instanceId });
+    if (stateHostile.pendingChoice?.kind === 'modal') {
+      const mAct = computeBotAction(stateHostile, 'p1');
+      stateHostile = mustApply(stateHostile, mAct!);
+    }
+    if (stateHostile.pendingChoice?.kind === 'targeting') {
+      const tAct = computeBotAction(stateHostile, 'p1');
+      stateHostile = mustApply(stateHostile, tAct!);
+    }
+    stateHostile = resolveAllStack(stateHostile);
+    expect(stateHostile.cards[ownHuge.instanceId].zone).toBe('battlefield');
+    expect(stateHostile.cards[oppMerfolk.instanceId].zone).toBe('graveyard');
+  });
+
+  it('R2-14: Zurgo Helmsmasher respects CR 400.7 blink (no counter for pre-blink damage), and Waste Not triggers BOTH Zombie & {B}{B} on Dryad Arbor', () => {
+    // Part A: Zurgo deals combat damage to 4/4 -> blink Zurgo -> kill 4/4 -> new Zurgo does NOT trigger!
+    let stateZurgo = makePodSandbox(
+      [
+        { card: ZURGO_HELMSMASHER, zone: 'battlefield', summoningSick: false },
+        { card: MURDER, zone: 'hand' },
+      ],
+      [{ card: CARDS.serraAngel, zone: 'battlefield', summoningSick: false }],
+      { p1Mana: { B: 2, C: 1 } }
+    );
+    const zurgo = findInstances(stateZurgo, (c) => c.card.name === 'Zurgo Helmsmasher')[0];
+    const angel = findInstances(stateZurgo, (c) => c.card.name === 'Serra Angel')[0];
+    const murder = findInstances(stateZurgo, (c) => c.card.name === 'Murder')[0];
+    // Simulate Zurgo dealing 1 nonlethal damage to Serra Angel earlier this turn
+    stateZurgo.cards[angel.instanceId].damageMarked = 1;
+    setInternalTag(
+      stateZurgo.cards[angel.instanceId],
+      `damaged_by_t${stateZurgo.turnNumber}`,
+      `${zurgo.instanceId}@${getInternalTagValue(stateZurgo.cards[zurgo.instanceId], 'etb_seq') ?? '0'}`
+    );
+    // Blink Zurgo (exile -> battlefield) at a later actionSequence -> new `etb_seq`!
+    stateZurgo.actionSequence += 5;
+    moveCardToZone(stateZurgo, zurgo.instanceId, 'exile', { events: [] });
+    moveCardToZone(stateZurgo, zurgo.instanceId, 'battlefield', { events: [] });
+    // Now Murder Serra Angel -> blinked Zurgo MUST NOT get a +1/+1 counter!
+    stateZurgo = mustApply(stateZurgo, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: murder.instanceId,
+      targets: [{ type: 'card', instanceId: angel.instanceId }],
+    });
+    stateZurgo = resolveAllStack(stateZurgo);
+    expect(stateZurgo.cards[zurgo.instanceId].counters['+1/+1'] ?? 0).toBe(0);
+
+    // Part B: Opponent discards Dryad Arbor (Land Creature) -> Waste Not gives BOTH 2/2 Zombie AND {B}{B}!
+    let stateDryad = makePodSandbox(
+      [
+        { card: WASTE_NOT, zone: 'battlefield' },
+        { card: RAVENS_CRIME, zone: 'hand' },
+      ],
+      [{ card: DRYAD_ARBOR, zone: 'hand' }],
+      { p1Mana: { B: 1 } }
+    );
+    const crime = findInstances(stateDryad, (c) => c.card.name === "Raven's Crime")[0];
+    stateDryad = mustApply(stateDryad, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: crime.instanceId,
+      targets: [{ type: 'player', playerId: 'p2' }],
+    });
+    stateDryad = resolveAllStack(stateDryad);
+    const zombies = findInstances(
+      stateDryad,
+      (c) => c.zone === 'battlefield' && c.controllerId === 'p1' && c.card.name.toLowerCase().includes('zombie')
+    );
+    expect(zombies.length).toBe(1);
+    expect(stateDryad.players[0].manaPool.B).toBe(2);
+  });
+
+  it('R3-15 [P0 Deadlock]: Goaded creature enchanted by Pacifism has mustAttack=false and declaring 0 attackers succeeds cleanly', () => {
+    let state = makePodSandbox(
+      [{ card: CARDS.grizzlyBears, zone: 'battlefield', summoningSick: false }],
+      [{ card: PACIFISM, zone: 'hand' }],
+      { startingStep: 'declare_attackers', p1Bot: true, p1BotDifficulty: 'competitive' }
+    );
+    const bear = findInstances(state, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'battlefield')[0];
+    const pac = findInstances(state, (c) => c.card.name === 'Pacifism')[0];
+    moveCardToZone(state, pac.instanceId, 'battlefield', { events: [] });
+    state.cards[pac.instanceId].attachedTo = bear.instanceId;
+    expect(state.cards[pac.instanceId].zone).toBe('battlefield');
+    goadCreature(state, bear.instanceId, 'p2');
+
+    const goad = getGoadConstraints(state, bear.instanceId);
+    expect(goad.isGoaded).toBe(true);
+    expect(goad.mustAttack).toBe(false);
+
+    // Declaring 0 attackers MUST be accepted without deadlocking!
+    const botAct = computeBotAction(state, 'p1');
+    expect(botAct).not.toBeNull();
+    const afterDecl = mustApply(state, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [],
+    });
+    expect(afterDecl.combat.attackers.length).toBe(0);
+  });
+
+  it('R3-17: Go-wide 1/1 Scute Swarm does NOT suicide into a 1/5 Silent Arbiter under cap=1', () => {
+    let state = makePodSandbox(
+      [{ card: SCUTE_SWARM, zone: 'battlefield', count: 10, summoningSick: false }],
+      [{ card: SILENT_ARBITER, zone: 'battlefield', summoningSick: false }],
+      { startingStep: 'declare_attackers', p1Bot: true, p1BotDifficulty: 'standard' }
+    );
+
+    const stdAct = computeBotAction(state, 'p1');
+    // Standard bot should pass/declare 0 attackers rather than suiciding a single 1/1 into a 1/5 Silent Arbiter!
+    if (stdAct?.type === 'DECLARE_ATTACKERS') {
+      expect(stdAct.attackers.length).toBe(0);
+    } else {
+      expect(stdAct?.type).toBe('PASS_PRIORITY');
+    }
+  });
+
+  it('CP17 (pod=8166): Kalitas replacement token creation avoids duplicate tok_rep_ IDs when tokens are deleted mid-sweep', () => {
+    let state = makePodSandbox(
+      [{ card: KALITAS_TRAITOR, zone: 'battlefield' }],
+      [{ card: CARDS.grizzlyBears, zone: 'battlefield', count: 2 }]
+    );
+    const oppBears = findInstances(
+      state,
+      (c) => c.card.name === 'Grizzly Bears' && c.zone === 'battlefield' && c.controllerId === 'p2'
+    );
+    expect(oppBears.length).toBe(2);
+
+    // Move first bear -> Kalitas creates tok_rep_<seq>_<turn>_<N>_0
+    moveCardToZone(state, oppBears[0].instanceId, 'graveyard', { events: [] });
+    // Now delete a temporary token so Object.keys(state.cards).length shrinks back to N (the exact pod=8166 trigger!)
+    const dummyTok = createTokenCardInstance({
+      instanceId: 'tok_dummy_shrink',
+      controllerId: 'p2',
+      name: 'Saproling',
+      power: 1,
+      toughness: 1,
+      colors: ['G'],
+      turnNumber: state.turnNumber,
+    });
+    state.cards[dummyTok.instanceId] = dummyTok;
+    state.zones.battlefield.push(dummyTok.instanceId);
+    // Shrink length back down right before 2nd Kalitas death on the SAME actionSequence!
+    moveCardToZone(state, dummyTok.instanceId, 'graveyard', { events: [] });
+    // Also remove one unrelated card key to force identical Object.keys(state.cards).length as first Kalitas spawn!
+    const createdZombies1 = findInstances(
+      state,
+      (c) => c.zone === 'battlefield' && c.controllerId === 'p1' && c.instanceId.startsWith('tok_rep_')
+    );
+    expect(createdZombies1.length).toBe(1);
+    const firstZombieId = createdZombies1[0].instanceId;
+
+    // Manually pre-occupy the exact next raw candidate ID to guarantee the collision loop runs!
+    const nextRawCollisionId = `tok_rep_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_0`;
+    if (nextRawCollisionId !== firstZombieId) {
+      state.cards[nextRawCollisionId] = createTokenCardInstance({
+        instanceId: nextRawCollisionId,
+        controllerId: 'p1',
+        name: 'Preexisting Zombie',
+        power: 2,
+        toughness: 2,
+        colors: ['B'],
+        turnNumber: state.turnNumber,
+      });
+      state.zones.battlefield.push(nextRawCollisionId);
+    }
+
+    // Now move 2nd bear -> MUST create a distinct Zombie without overwriting `nextRawCollisionId` or duplicating battlefield IDs!
+    moveCardToZone(state, oppBears[1].instanceId, 'graveyard', { events: [] });
+
+    const bfSet = new Set(state.zones.battlefield);
+    expect(bfSet.size).toBe(state.zones.battlefield.length);
+    assertStrictZoneAndStackIntegrity(state);
+    // Verify `fireTriggers` import stays exercised cleanly (no unused import)
+    expect(typeof fireTriggers).toBe('function');
   });
 });

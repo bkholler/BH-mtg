@@ -2239,7 +2239,7 @@ export function resolveCombatDamage(
       const vMsg = `Vigor prevents ${count} combat damage to ${inst.card.name} and puts ${cRep.finalAmount} +1/+1 counter(s) on it.`;
       events.push(vMsg);
       appendLog(state, 'ability', vMsg, { actorPlayerId: inst.controllerId, cardName: inst.card.name, instanceId: id });
-      fireTriggers(state, 'counters_put', { sourceInstanceId: id, actorPlayerId: inst.controllerId }, events);
+      fireTriggers(state, 'counters_put', { sourceInstanceId: id, actorPlayerId: inst.controllerId, counterType: '+1/+1' }, events);
     }
   }
 

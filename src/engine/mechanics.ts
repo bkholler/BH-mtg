@@ -2406,11 +2406,58 @@ export function getGoadConstraints(
     .map((p) => p.id);
 
   const kws = getEffectiveKeywords(state, instanceId, layerMap);
+  // CR 508.1c / 508.1d: A creature prevented from attacking (Pacifism, Arrest, "~ can't attack") cannot satisfy Goad's
+  // "attacks each combat if able" requirement — never force an illegal attack or deadlock the combat step!
+  let preventedFromAttacking = false;
+  if (!inst.faceDown && !layerChar?.abilitiesRemoved) {
+    const face =
+      inst.card.cardFaces && inst.card.cardFaces.length > 0
+        ? inst.card.cardFaces[inst.activeFaceIndex ?? 0] ?? inst.card.cardFaces[0]
+        : null;
+    const activeOracle = (face?.oracleText ?? inst.card.oracleText ?? '').replace(/\([^)]*\)/g, '');
+    const activeName = (face?.name ?? inst.card.name).trim();
+    const shortName = activeName.includes(',') ? activeName.split(',')[0].trim() : '';
+    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const subjParts = [esc(activeName), 'this\\s+creature', 'this\\s+permanent', 'it', '~'];
+    if (shortName.length >= 3 && shortName !== activeName) subjParts.push(esc(shortName));
+    const selfCantAtkRe = new RegExp(`^(?:${subjParts.join('|')})\\s+can't\\s+attack(?:\\s+or\\s+block)?\\.?$`, 'i');
+    for (const rawLine of activeOracle.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || /\bunless\b|\balone\b|\bif\b|\bas\s+long\s+as\b/i.test(line)) continue;
+      if (selfCantAtkRe.test(line)) {
+        preventedFromAttacking = true;
+        break;
+      }
+    }
+  }
+  if (!preventedFromAttacking) {
+    for (const bfId of state.zones.battlefield) {
+      const att = state.cards[bfId];
+      if (!att || att.faceDown || isPhasedOut(att) || att.attachedTo !== inst.instanceId) continue;
+      if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+      const attFace =
+        att.card.cardFaces && att.card.cardFaces.length > 0
+          ? att.card.cardFaces[att.activeFaceIndex ?? 0] ?? att.card.cardFaces[0]
+          : null;
+      const attOracle = (attFace?.oracleText ?? att.card.oracleText ?? '').replace(/\([^)]*\)/g, '');
+      for (const rawLine of attOracle.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || /\bunless\b|\balone\b|\bif\b|\bas\s+long\s+as\b/i.test(line)) continue;
+        if (/(?:enchanted|equipped)\s+creature\s+can't\s+attack\b/i.test(line)) {
+          preventedFromAttacking = true;
+          break;
+        }
+      }
+      if (preventedFromAttacking) break;
+    }
+  }
+
   const ableToAttack =
     aliveOpponents.length > 0 &&
     !inst.tapped &&
     !hasKeyword(kws, 'defender') &&
-    (!inst.summoningSick || hasKeyword(kws, 'haste'));
+    (!inst.summoningSick || hasKeyword(kws, 'haste')) &&
+    !preventedFromAttacking;
 
   const goaderSet = new Set(goadedByPlayerIds);
   const nonGoaderOpponents = aliveOpponents.filter((pid) => !goaderSet.has(pid));

@@ -61,7 +61,6 @@ import {
 import {
   appendLog,
   canTargetPermanent,
-  ensureStartYourEnginesSpeed,
   getCardsDrawnThisTurn,
   getDescendedThisTurn,
   getInstantSorceriesCastThisTurn,
@@ -113,6 +112,10 @@ function emitTrigger(
     simultaneousDiedIds?: Set<string>;
     selfAbilitiesRemoved?: boolean;
     destroyedByPlayerId?: string;
+    spellCard?: CardInstance;
+    spellStackItemId?: string;
+    castFromZone?: 'hand' | 'graveyard' | 'exile' | 'command' | 'library';
+    manaSpent?: number;
   },
   events: string[]
 ): void {
@@ -132,6 +135,10 @@ function emitTrigger(
         extraObservers?: Array<{ instanceId: string; controllerId: string; activeFaceIndex?: number }>;
         simultaneousDiedIds?: Set<string>;
         selfAbilitiesRemoved?: boolean;
+        spellCard?: CardInstance;
+        spellStackItemId?: string;
+        castFromZone?: 'hand' | 'graveyard' | 'exile' | 'command' | 'library';
+        manaSpent?: number;
       },
       evs: string[]
     ) => void
@@ -1093,6 +1100,97 @@ function normalizeTribe(raw: string): string {
   return cleaned;
 }
 
+// CR 702.73a: Changeling and Maskwood Nexus grant ALL CREATURE TYPES only — never Food, Forest, Treasure, Equipment, etc.!
+const NON_CREATURE_SUBTYPES_DYN = new Set<string>([
+  'food', 'clue', 'treasure', 'blood', 'map', 'shard', 'powerstone', 'junk', 'gold', 'incubator',
+  'vehicle', 'equipment', 'fortification', 'aura', 'saga', 'shrine', 'curse', 'class', 'case',
+  'room', 'background', 'forest', 'plains', 'island', 'swamp', 'mountain', 'desert', 'gate',
+  'cave', 'locus', 'lair', 'sphere', 'town', 'mine', 'tower', 'power-plant', 'urza', 'siege',
+  'adventure', 'arcane', 'lesson', 'trap', 'omen', 'attraction', 'contraption', 'role', 'bobblehead',
+]);
+
+/** Recursion-free check whether a battlefield permanent's abilities are stripped by Song of the Dryads / Imprisoned in the Moon (or Humility/Dress Down/creature-stripping auras for creatures). */
+function isDirectStaticSourceStripped(
+  state: GameState,
+  perm: CardInstance,
+  isCreatureSource: boolean,
+  precomputedSongHosts?: Set<string>
+): boolean {
+  if (precomputedSongHosts?.has(perm.instanceId)) return true;
+  const bf = state.zones.battlefield;
+  const cards = state.cards;
+  for (let i = 0; i < bf.length; i++) {
+    const other = cards[bf[i]];
+    if (!other || other.faceDown || isPhasedOutFast(other)) continue;
+    const oLow = other.card.name.trim().toLowerCase();
+    if (other.attachedTo === perm.instanceId) {
+      if (oLow === 'song of the dryads' || oLow === 'imprisoned in the moon') return true;
+      if (
+        isCreatureSource &&
+        (oLow === 'lignify' || oLow === "kenrith's transformation" || oLow === 'darksteel mutation')
+      ) {
+        return true;
+      }
+    }
+    if (isCreatureSource && (oLow === 'humility' || oLow === 'dress down')) {
+      if (!precomputedSongHosts?.has(other.instanceId)) return true;
+    }
+  }
+  return false;
+}
+
+function hasActiveMaskwoodNexus(
+  state: GameState,
+  controllerId: string,
+  precomputedBfIndex?: DynamicBatchStaticSourceIndex | null
+): boolean {
+  if (precomputedBfIndex) {
+    return precomputedBfIndex.maskwoodControllers.has(controllerId);
+  }
+  const bf = state.zones.battlefield;
+  for (let i = 0; i < bf.length; i++) {
+    const c = state.cards[bf[i]];
+    if (
+      c &&
+      !c.isToken &&
+      !isPhasedOutFast(c) &&
+      !c.faceDown &&
+      c.controllerId === controllerId &&
+      c.card.name.trim().toLowerCase() === 'maskwood nexus' &&
+      !isDirectStaticSourceStripped(state, c, false)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasActiveRagost(
+  state: GameState,
+  controllerId: string,
+  precomputedBfIndex?: DynamicBatchStaticSourceIndex | null
+): boolean {
+  if (precomputedBfIndex) {
+    return precomputedBfIndex.ragostControllers.has(controllerId);
+  }
+  const bf = state.zones.battlefield;
+  for (let i = 0; i < bf.length; i++) {
+    const c = state.cards[bf[i]];
+    if (
+      c &&
+      !c.isToken &&
+      !isPhasedOutFast(c) &&
+      !c.faceDown &&
+      c.controllerId === controllerId &&
+      c.card.name.trim().toLowerCase() === 'ragost, deft gastronaut' &&
+      !isDirectStaticSourceStripped(state, c, true)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasSubtype(
   card: CardData,
   rawSubtype: string,
@@ -1110,44 +1208,21 @@ function hasSubtype(
   } else if (tl.includes(target) && new RegExp(`\\b${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(tl)) {
     return true;
   }
-  // CR 702.73a: Changeling grants every creature type to ALL card types (including Kindred artifacts/enchantments!)
+  // CR 702.73a: Changeling grants every CREATURE type to ALL card types (including Kindred artifacts/enchantments!)
   if (
-    card.keywords.some((k) => k.toLowerCase() === 'changeling') ||
-    (oracle.includes('changeling') && /\bchangeling\b/.test(oracle))
+    !NON_CREATURE_SUBTYPES_DYN.has(target) &&
+    (card.keywords.some((k) => k.toLowerCase() === 'changeling') ||
+      (oracle.includes('changeling') && /\bchangeling\b/.test(oracle)))
   ) {
     return true;
   }
   // Ragost, Deft Gastronaut: "Artifacts you control are Foods in addition to their other types."
   if (target === 'food' && state && controllerId && isArtifact(card)) {
-    const hasRagost = precomputedBfIndex
-      ? precomputedBfIndex.ragostControllers.has(controllerId)
-      : state.zones.battlefield.some((id) => {
-          const c = state.cards[id];
-          return Boolean(
-            c &&
-              !c.isToken &&
-              !isPhasedOutFast(c) &&
-              c.controllerId === controllerId &&
-              c.card.name.toLowerCase() === 'ragost, deft gastronaut'
-          );
-        });
-    if (hasRagost) return true;
+    if (hasActiveRagost(state, controllerId, precomputedBfIndex)) return true;
   }
-  // Maskwood Nexus: "Creatures you control are every creature type."
-  if (state && controllerId && tl.includes('creature')) {
-    const hasMaskwood = precomputedBfIndex
-      ? precomputedBfIndex.maskwoodControllers.has(controllerId)
-      : state.zones.battlefield.some((id) => {
-          const c = state.cards[id];
-          return Boolean(
-            c &&
-              !c.isToken &&
-              !isPhasedOutFast(c) &&
-              c.controllerId === controllerId &&
-              c.card.name.toLowerCase() === 'maskwood nexus'
-          );
-        });
-    if (hasMaskwood) return true;
+  // Maskwood Nexus: "Creatures you control are every creature type." (creature subtypes ONLY!)
+  if (state && controllerId && tl.includes('creature') && !NON_CREATURE_SUBTYPES_DYN.has(target)) {
+    if (hasActiveMaskwoodNexus(state, controllerId, precomputedBfIndex)) return true;
   }
   return false;
 }
@@ -1201,20 +1276,12 @@ export function hasInstanceSubtype(
   }
   if (inst.faceDown) {
     if (target === 'bear' && inst.notes && inst.notes.includes('__added_subtype_bear:')) return true;
-    if (precomputedBfIndex) {
-      return precomputedBfIndex.maskwoodControllers.has(inst.controllerId);
+    if (inst.notes && inst.notes.includes('__granted_subtypes:')) {
+      const granted = getInternalTagValue(inst, 'granted_subtypes');
+      if (granted && granted.split(',').some((s) => normalizeTribe(s) === target)) return true;
     }
-    return state.zones.battlefield.some((id) => {
-      const c = state.cards[id];
-      return Boolean(
-        c &&
-          !c.isToken &&
-          !isPhasedOutFast(c) &&
-          !c.faceDown &&
-          c.controllerId === inst.controllerId &&
-          c.card.name.trim().toLowerCase() === 'maskwood nexus'
-      );
-    });
+    if (NON_CREATURE_SUBTYPES_DYN.has(target)) return false;
+    return hasActiveMaskwoodNexus(state, inst.controllerId, precomputedBfIndex);
   }
 
   // Parse Beorn bear-grant timestamp if present (same `seq + 0.5` scale as layers.ts)
@@ -1238,8 +1305,8 @@ export function hasInstanceSubtype(
     }
   }
 
-  // Inspect attached type-overriding Auras (Lignify, Kenrith's Transformation, Song of the Dryads)
-  let latestOverrideKind: 'lignify' | 'kenrith' | 'song' | null = null;
+  // Inspect attached type-overriding Auras (Lignify, Kenrith's Transformation, Song of the Dryads, Darksteel Mutation, Imprisoned in the Moon)
+  let latestOverrideKind: 'lignify' | 'kenrith' | 'song' | 'darksteel' | 'imprisoned' | null = null;
   let latestOverrideTurn = -1;
   let latestOverrideOrder = -1;
   const bf = state.zones.battlefield;
@@ -1250,6 +1317,7 @@ export function hasInstanceSubtype(
     if (attachedOverrides) {
       for (let oi = 0; oi < attachedOverrides.length; oi++) {
         const { aura, kind, idx } = attachedOverrides[oi];
+        if (precomputedBfIndex.songOfTheDryadsHostIds.has(aura.instanceId)) continue;
         const attTurnRaw = getInternalTagValue(aura, 'attached_turn');
         const attSeqRaw = getInternalTagValue(aura, 'attached_seq');
         const etbSeqRaw = getInternalTagValue(aura, 'etb_seq');
@@ -1280,8 +1348,13 @@ export function hasInstanceSubtype(
             ? 'kenrith'
             : low === 'song of the dryads'
               ? 'song'
-              : null;
+              : low === 'darksteel mutation'
+                ? 'darksteel'
+                : low === 'imprisoned in the moon'
+                  ? 'imprisoned'
+                  : null;
       if (!kind) continue;
+      if (isDirectStaticSourceStripped(state, aura, false)) continue;
       const attTurnRaw = getInternalTagValue(aura, 'attached_turn');
       const attSeqRaw = getInternalTagValue(aura, 'attached_seq');
       const etbSeqRaw = getInternalTagValue(aura, 'etb_seq');
@@ -1304,10 +1377,14 @@ export function hasInstanceSubtype(
   if (latestOverrideKind === 'song') {
     return target === 'forest';
   }
-  if (latestOverrideKind === 'lignify' || latestOverrideKind === 'kenrith') {
-    const overrideSub = latestOverrideKind === 'lignify' ? 'treefolk' : 'elk';
+  if (latestOverrideKind === 'imprisoned') {
+    return false;
+  }
+  if (latestOverrideKind === 'lignify' || latestOverrideKind === 'kenrith' || latestOverrideKind === 'darksteel') {
+    const overrideSub =
+      latestOverrideKind === 'lignify' ? 'treefolk' : latestOverrideKind === 'kenrith' ? 'elk' : 'insect';
     if (target === overrideSub) return true;
-    // Beorn's Bear grant still applies ONLY if it resolved AFTER Lignify/Kenrith's Transformation (CR 613.7b/d)!
+    // Beorn's Bear grant still applies ONLY if it resolved AFTER Lignify/Kenrith/Darksteel (CR 613.7b/d)!
     if (
       target === 'bear' &&
       beornTurn >= 0 &&
@@ -1315,23 +1392,24 @@ export function hasInstanceSubtype(
     ) {
       return true;
     }
-    const hasMaskwood = precomputedBfIndex
-      ? precomputedBfIndex.maskwoodControllers.has(inst.controllerId)
-      : bf.some((id) => {
-          const c = state.cards[id];
-          return Boolean(
-            c &&
-              !c.isToken &&
-              !isPhasedOutFast(c) &&
-              !c.faceDown &&
-              c.controllerId === inst.controllerId &&
-              c.card.name.trim().toLowerCase() === 'maskwood nexus'
-          );
-        });
-    return hasMaskwood;
+    if (NON_CREATURE_SUBTYPES_DYN.has(target)) return false;
+    return hasActiveMaskwoodNexus(state, inst.controllerId, precomputedBfIndex);
   }
 
   if (target === 'bear' && beornTurn >= 0) return true;
+
+  // Per-instance granted subtypes (e.g. Coercive Recruiter EOT Pirate, Excava reanimated Spirit)
+  if (inst.notes && inst.notes.includes('__granted_subtypes:')) {
+    const granted = getInternalTagValue(inst, 'granted_subtypes');
+    if (granted) {
+      const grantedList = granted.split(',').map((s) => normalizeTribe(s));
+      if (target === 'outlaw') {
+        if (OUTLAW_TYPES.some((t) => grantedList.includes(t))) return true;
+      } else if (grantedList.includes(target)) {
+        return true;
+      }
+    }
+  }
 
   if (inst.notes && inst.notes.includes(`__animated_land_eot:${state.turnNumber}:`)) {
     const am = inst.notes.match(new RegExp(`__animated_land_eot:${state.turnNumber}:\\d+/\\d+:[WUBRGC]:([A-Za-z]+)`));
@@ -3827,7 +3905,10 @@ interface DynamicBatchStaticSourceIndex {
   songOfTheDryadsHostIds: Set<string>;
   maskwoodControllers: Set<string>;
   ragostControllers: Set<string>;
-  subtypeOverrideAurasByHost: Map<string, Array<{ aura: CardInstance; kind: 'lignify' | 'kenrith' | 'song'; idx: number }>>;
+  subtypeOverrideAurasByHost: Map<
+    string,
+    Array<{ aura: CardInstance; kind: 'lignify' | 'kenrith' | 'song' | 'darksteel' | 'imprisoned'; idx: number }>
+  >;
 }
 
 const dynamicBatchSourceIndexCache = new WeakMap<object, DynamicBatchStaticSourceIndex>();
@@ -3845,11 +3926,11 @@ function getDynamicBatchStaticSourceIndex(
   const ptSources: CardInstance[] = [];
   const kwSources: CardInstance[] = [];
   const songOfTheDryadsHostIds = new Set<string>();
-  const maskwoodControllers = new Set<string>();
-  const ragostControllers = new Set<string>();
+  const maskwoodCandidates: CardInstance[] = [];
+  const ragostCandidates: CardInstance[] = [];
   const subtypeOverrideAurasByHost = new Map<
     string,
-    Array<{ aura: CardInstance; kind: 'lignify' | 'kenrith' | 'song'; idx: number }>
+    Array<{ aura: CardInstance; kind: 'lignify' | 'kenrith' | 'song' | 'darksteel' | 'imprisoned'; idx: number }>
   >();
   const cards = state.cards;
   for (let i = 0; i < bf.length; i++) {
@@ -3858,8 +3939,8 @@ function getDynamicBatchStaticSourceIndex(
     if (!src.faceDown && !isPhasedOutFast(src)) {
       const srcLow = src.card.name.trim().toLowerCase();
       if (!src.isToken) {
-        if (srcLow === 'maskwood nexus') maskwoodControllers.add(src.controllerId);
-        else if (srcLow === 'ragost, deft gastronaut') ragostControllers.add(src.controllerId);
+        if (srcLow === 'maskwood nexus') maskwoodCandidates.push(src);
+        else if (srcLow === 'ragost, deft gastronaut') ragostCandidates.push(src);
       }
       if (src.attachedTo) {
         if (srcLow === 'song of the dryads' || srcLow === 'imprisoned in the moon') {
@@ -3872,7 +3953,11 @@ function getDynamicBatchStaticSourceIndex(
               ? 'kenrith'
               : srcLow === 'song of the dryads'
                 ? 'song'
-                : null;
+                : srcLow === 'darksteel mutation'
+                  ? 'darksteel'
+                  : srcLow === 'imprisoned in the moon'
+                    ? 'imprisoned'
+                    : null;
         if (ovKind) {
           let list = subtypeOverrideAurasByHost.get(src.attachedTo);
           if (!list) {
@@ -3886,6 +3971,20 @@ function getDynamicBatchStaticSourceIndex(
     const meta = getDynamicStaticSourceMeta(src);
     if (meta.ptRules.length > 0) ptSources.push(src);
     if (meta.kwRules.length > 0) kwSources.push(src);
+  }
+  const maskwoodControllers = new Set<string>();
+  for (let i = 0; i < maskwoodCandidates.length; i++) {
+    const m = maskwoodCandidates[i];
+    if (!isDirectStaticSourceStripped(state, m, false, songOfTheDryadsHostIds)) {
+      maskwoodControllers.add(m.controllerId);
+    }
+  }
+  const ragostControllers = new Set<string>();
+  for (let i = 0; i < ragostCandidates.length; i++) {
+    const r = ragostCandidates[i];
+    if (!isDirectStaticSourceStripped(state, r, true, songOfTheDryadsHostIds)) {
+      ragostControllers.add(r.controllerId);
+    }
   }
   const next: DynamicBatchStaticSourceIndex = {
     bfLen: bf.length,
@@ -5880,10 +5979,15 @@ function findTargetPermanentForFilter(
   if (preferTappedState) {
     const ownPref = candidates.find((c) => c.controllerId === controllerId && matchesTapPref(c));
     if (ownPref) return ownPref;
+  }
+  const ownAny = candidates.find((c) => c.controllerId === controllerId);
+  if (ownAny) return ownAny;
+  if (optionalNoSelfHarm) return null;
+  if (preferTappedState) {
     const anyPref = candidates.find(matchesTapPref);
     if (anyPref) return anyPref;
   }
-  return candidates.find((c) => c.controllerId === controllerId) ?? candidates[0];
+  return candidates[0];
 }
 
 function isMassSelector(filter: string): boolean {
@@ -6962,7 +7066,8 @@ function executeDiscover(
   controllerId: string,
   maxMv: number,
   stackItem: StackItem,
-  events: string[]
+  events: string[],
+  cb?: DynamicRuntimeCallbacks
 ): void {
   const player = state.players.find((p) => p.id === controllerId);
   if (!player || player.eliminated) return;
@@ -7030,6 +7135,22 @@ function executeDiscover(
       player.castSpellIdsThisTurn = [...(player.castSpellIdsThisTurn ?? []), hitCard.instanceId];
       player.cardsCastThisGame[hitCard.card.name] =
         (player.cardsCastThisGame[hitCard.card.name] ?? 0) + 1;
+      if (cb) {
+        emitTrigger(
+          cb,
+          state,
+          'cast_spell',
+          {
+            sourceInstanceId: hitCard.instanceId,
+            spellCard: hitCard,
+            spellStackItemId: castItem.id,
+            actorPlayerId: controllerId,
+            castFromZone: 'exile',
+            manaSpent: 0,
+          },
+          events
+        );
+      }
       hitOutcome = `casts ${hitCard.card.name} (MV ${hitCard.card.cmc}) without paying its mana cost`;
     }
   }
@@ -8679,7 +8800,7 @@ function executeDynamicInternal(
 
       case 'discover': {
         const n = Math.max(0, evaluateDynamicMetric(state, controllerId, parts[2] ?? '3', stackItem));
-        executeDiscover(state, controllerId, n, stackItem, events);
+        executeDiscover(state, controllerId, n, stackItem, events, cb);
         return true;
       }
 
@@ -9726,8 +9847,9 @@ function executeDynamicInternal(
           setInternalTag(c, 'cast_mana_spent', '0');
           setInternalTag(c, 'cast_colors_spent', '0');
           const compiled = compileCard(c.card);
+          const freeCastId = `stk_${state.actionSequence}_${state.stack.length + 1}_${c.instanceId}_free`;
           state.stack.push({
-            id: `stk_${state.actionSequence}_${state.stack.length + 1}_${c.instanceId}_free`,
+            id: freeCastId,
             kind: 'spell',
             sourceInstanceId: c.instanceId,
             controllerId,
@@ -9744,6 +9866,20 @@ function executeDynamicInternal(
             (controller.cardsCastThisGame[c.card.name] ?? 0) + 1;
           recordTurnSpellCast(state, controllerId);
           controller.castSpellIdsThisTurn = [...(controller.castSpellIdsThisTurn ?? []), c.instanceId];
+          emitTrigger(
+            cb,
+            state,
+            'cast_spell',
+            {
+              sourceInstanceId: c.instanceId,
+              spellCard: c,
+              spellStackItemId: freeCastId,
+              actorPlayerId: controllerId,
+              castFromZone: scope === 'exile' ? 'exile' : 'hand',
+              manaSpent: 0,
+            },
+            events
+          );
           events.push(`${controller.name} casts ${c.card.name} without paying its mana cost.`);
         }
         return true;
@@ -10935,7 +11071,9 @@ function executeDynamicInternal(
           if (gy && gy.length > 0) discCard = state.cards[gy[gy.length - 1]];
         }
         if (!discCard) return true;
-        if (isCreature(discCard.card)) {
+        const wasCrea = isCreature(discCard.card);
+        const wasLand = isLand(discCard.card);
+        if (wasCrea) {
           spawnDynamicTokens(
             state,
             controllerId,
@@ -10943,12 +11081,14 @@ function executeDynamicInternal(
             events,
             cb
           );
-        } else if (isLand(discCard.card)) {
+        }
+        if (wasLand) {
           controller.manaPool.B += 2;
           const msg = `Waste Not adds {B}{B} (${discCard.card.name} discarded).`;
           events.push(msg);
           appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: 'Waste Not' });
-        } else {
+        }
+        if (!wasCrea && !wasLand) {
           cb.drawCards(state, controllerId, 1, events);
         }
         return true;
@@ -11826,6 +11966,20 @@ function executeDynamicInternal(
             createdAtTurn: state.turnNumber,
           });
           recordTurnSpellCast(state, controllerId);
+          emitTrigger(
+            cb,
+            state,
+            'cast_spell',
+            {
+              sourceInstanceId: hit.instanceId,
+              spellCard: hit,
+              spellStackItemId: breStackId,
+              actorPlayerId: controllerId,
+              castFromZone: 'exile',
+              manaSpent: 0,
+            },
+            events
+          );
           events.push(`Bre of Clan Stoutarm casts ${hit.card.name} without paying its mana cost (MV ${hit.card.cmc} <= ${gained} life gained).`);
         } else {
           moveCardToZone(state, hit.instanceId, 'hand', { toOwnerId: controllerId, events });
@@ -13366,8 +13520,14 @@ function executeDynamicInternal(
             const oppPt = getEffectivePowerToughness(state, opp.instanceId);
             const ownPow = Math.max(0, ownPt2?.power ?? 0);
             const oppPow = Math.max(0, oppPt?.power ?? 0);
-            if (ownPow > 0) opp.damageMarked += ownPow;
-            if (oppPow > 0) own.damageMarked += oppPow;
+            if (ownPow > 0) {
+              opp.damageMarked += ownPow;
+              recordCreatureDamagedBySource(state, opp, own.instanceId);
+            }
+            if (oppPow > 0) {
+              own.damageMarked += oppPow;
+              recordCreatureDamagedBySource(state, own, opp.instanceId);
+            }
             events.push(`Dragonclaw Strike doubles ${own.card.name} and fights ${opp.card.name}.`);
           }
         }
@@ -13877,6 +14037,8 @@ function executeDynamicInternal(
             state.stack.splice(idx, 1);
             if (countered.kind === 'spell' && !countered.isCopy && state.cards[countered.sourceInstanceId]) {
               moveCardToZone(state, countered.sourceInstanceId, 'graveyard', { events });
+            } else if (countered.kind === 'spell' && countered.isCopy && state.cards[countered.sourceInstanceId]?.isToken) {
+              delete state.cards[countered.sourceInstanceId];
             }
             events.push(`Kira, Great Glass-Spinner counters ${countered.cardName}.`);
           }
@@ -13985,6 +14147,8 @@ function executeDynamicInternal(
           if (s.id === stackItem.id) continue;
           if (s.kind === 'spell' && !s.isCopy && s.sourceInstanceId && state.cards[s.sourceInstanceId]) {
             moveCardToZone(state, s.sourceInstanceId, 'exile', { events });
+          } else if (s.kind === 'spell' && s.isCopy && s.sourceInstanceId && state.cards[s.sourceInstanceId]?.isToken) {
+            delete state.cards[s.sourceInstanceId];
           }
         }
         state.stack = remainingStack;
@@ -14441,7 +14605,8 @@ function executeDynamicInternal(
 
       case 'speed_demon_end_step': {
         // The Speed Demon: Start your engines! — At the beginning of your end step, draw X cards and lose X life, where X is your speed.
-        const speed = ensureStartYourEnginesSpeed(state, controllerId);
+        // CR 702.179 / 704.5z: Speed is initialized by SBA/ETB, NEVER mutated during end-step resolution!
+        const speed = getPlayerSpeed(state, controllerId);
         if (speed > 0) {
           cb.drawCards(state, controllerId, speed, events);
           applyLifeDelta(state, controllerId, -speed, events, cb);
@@ -14478,6 +14643,8 @@ function executeDynamicInternal(
         state.stack.splice(idx, 1);
         if (countered.kind === 'spell' && !countered.isCopy && state.cards[countered.sourceInstanceId]) {
           moveCardToZone(state, countered.sourceInstanceId, 'graveyard', { events });
+        } else if (countered.kind === 'spell' && countered.isCopy && state.cards[countered.sourceInstanceId]?.isToken) {
+          delete state.cards[countered.sourceInstanceId];
         }
         events.push(`Valkmira, Protector's Shield counters ${countered.cardName} (unpaid {1}).`);
         return true;
@@ -14593,8 +14760,9 @@ function executeDynamicInternal(
           moveCardToZone(state, freeSpell.instanceId, 'stack', { skipCommanderReplacement: true, events });
           setInternalTag(freeSpell, 'cast_mana_spent', '0');
           setInternalTag(freeSpell, 'cast_colors_spent', '0');
+          const busterStackId = `stk_buster_${state.actionSequence}_${state.stack.length + 1}_${freeSpell.instanceId}`;
           state.stack.push({
-            id: `stk_buster_${state.actionSequence}_${state.stack.length + 1}_${freeSpell.instanceId}`,
+            id: busterStackId,
             kind: 'spell',
             sourceInstanceId: freeSpell.instanceId,
             controllerId,
@@ -14606,6 +14774,20 @@ function executeDynamicInternal(
             createdAtTurn: state.turnNumber,
           });
           recordTurnSpellCast(state, controllerId);
+          emitTrigger(
+            cb,
+            state,
+            'cast_spell',
+            {
+              sourceInstanceId: freeSpell.instanceId,
+              spellCard: freeSpell,
+              spellStackItemId: busterStackId,
+              actorPlayerId: controllerId,
+              castFromZone: 'hand',
+              manaSpent: 0,
+            },
+            events
+          );
           events.push(`Buster Sword casts ${freeSpell.card.name} from hand without paying its mana cost.`);
         }
         return true;
@@ -14659,8 +14841,9 @@ function executeDynamicInternal(
             moveCardToZone(state, discCard.instanceId, 'stack', { skipCommanderReplacement: true, events });
             setInternalTag(discCard, 'cast_mana_spent', '0');
             setInternalTag(discCard, 'cast_colors_spent', '0');
+            const malcolmStackId = `stk_malcolm_${state.actionSequence}_${state.stack.length + 1}_${discCard.instanceId}`;
             state.stack.push({
-              id: `stk_malcolm_${state.actionSequence}_${state.stack.length + 1}_${discCard.instanceId}`,
+              id: malcolmStackId,
               kind: 'spell',
               sourceInstanceId: discCard.instanceId,
               controllerId,
@@ -14672,6 +14855,20 @@ function executeDynamicInternal(
               createdAtTurn: state.turnNumber,
             });
             recordTurnSpellCast(state, controllerId);
+            emitTrigger(
+              cb,
+              state,
+              'cast_spell',
+              {
+                sourceInstanceId: discCard.instanceId,
+                spellCard: discCard,
+                spellStackItemId: malcolmStackId,
+                actorPlayerId: controllerId,
+                castFromZone: 'graveyard',
+                manaSpent: 0,
+              },
+              events
+            );
             events.push(`Malcolm casts ${discCard.card.name} without paying its mana cost (4+ chorus counters)!`);
           }
         }
@@ -15667,7 +15864,7 @@ function executeDynamicInternal(
         ? stackItem.xValue
         : (stackItem.card?.cmc ?? sourceInst?.card.cmc ?? 1);
     const mv = Math.max(0, baseMv - 1);
-    executeDiscover(state, controllerId, mv, stackItem, events);
+    executeDiscover(state, controllerId, mv, stackItem, events, cb);
     return true;
   }
   if (scriptId === 'storm') {
@@ -17036,6 +17233,8 @@ function executeRemoval(
       const [bounced] = state.stack.splice(idx, 1);
       if (!bounced.isCopy && bounced.sourceInstanceId && state.cards[bounced.sourceInstanceId]) {
         moveCardToZone(state, bounced.sourceInstanceId, 'hand', { events });
+      } else if (bounced.isCopy && bounced.sourceInstanceId && state.cards[bounced.sourceInstanceId]?.isToken) {
+        delete state.cards[bounced.sourceInstanceId];
       }
       events.push(`${stackItem.cardName} returns ${bounced.cardName} to its owner's hand.`);
     }

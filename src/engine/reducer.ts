@@ -1771,14 +1771,27 @@ function deepCloneState(state: GameState): GameState {
         }
       : undefined,
     turnStats: state.turnStats
-      ? {
-          spellsCastThisTurn: state.turnStats.spellsCastThisTurn,
-          creaturesDiedThisTurn: state.turnStats.creaturesDiedThisTurn,
-          creaturesDiedByPlayer: cloneFlatRecord(state.turnStats.creaturesDiedByPlayer),
-          lifeGainedByPlayer: cloneFlatRecord(state.turnStats.lifeGainedByPlayer),
-          lifeLostByPlayer: cloneFlatRecord(state.turnStats.lifeLostByPlayer),
-          landsPlayedByPlayer: cloneFlatRecord(state.turnStats.landsPlayedByPlayer),
-        }
+      ? (() => {
+          const ts = state.turnStats as typeof state.turnStats & {
+            speedIncrementedByPlayer?: Record<string, boolean>;
+            countersPutTriggersByPerm?: Record<string, number>;
+          };
+          const cloned: typeof ts = {
+            spellsCastThisTurn: ts.spellsCastThisTurn,
+            creaturesDiedThisTurn: ts.creaturesDiedThisTurn,
+            creaturesDiedByPlayer: cloneFlatRecord(ts.creaturesDiedByPlayer),
+            lifeGainedByPlayer: cloneFlatRecord(ts.lifeGainedByPlayer),
+            lifeLostByPlayer: cloneFlatRecord(ts.lifeLostByPlayer),
+            landsPlayedByPlayer: cloneFlatRecord(ts.landsPlayedByPlayer),
+          };
+          if (ts.speedIncrementedByPlayer) {
+            cloned.speedIncrementedByPlayer = { ...ts.speedIncrementedByPlayer };
+          }
+          if (ts.countersPutTriggersByPerm) {
+            cloned.countersPutTriggersByPerm = cloneFlatRecord(ts.countersPutTriggersByPerm);
+          }
+          return cloned;
+        })()
       : undefined,
     log: state.log.slice(),
     winnerIds: state.winnerIds ? state.winnerIds.slice() : undefined,
@@ -6415,7 +6428,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           const rem = payManaCost(pHylda.manaPool, oneMana, 0, 0);
           if (rem) pHylda.manaPool = rem;
           if (pickedMode === 'mode_0') {
-            const tokId = `tok_hylda_${next.actionSequence}_${Object.keys(next.cards).length}`;
+            let hyldaSalt = 0;
+            let tokId = `tok_hylda_${next.actionSequence}_${Object.keys(next.cards).length}`;
+            while (next.cards[tokId]) {
+              hyldaSalt += 1;
+              tokId = `tok_hylda_${next.actionSequence}_${Object.keys(next.cards).length}_${hyldaSalt}`;
+            }
             next.cards[tokId] = createTokenCardInstance({
               instanceId: tokId,
               controllerId: pHylda.id,
@@ -6544,6 +6562,19 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           stackItem.chosenModes = chosenIndices;
           if (nextCompiledEffects) {
             stackItem.compiledEffects = nextCompiledEffects;
+          }
+          // Propagate chosen modes & compiled effects to any Unbound Flourishing copies pushed alongside this spell!
+          const copyPrefix = `${stackItem.id}_unbound_copy_`;
+          const copyResEffects = nextCompiledEffects
+            ? nextCompiledEffects.filter((e) => e.timing === 'spell_resolution')
+            : undefined;
+          for (const s of next.stack) {
+            if (s.id.startsWith(copyPrefix)) {
+              s.chosenModes = [...chosenIndices];
+              if (copyResEffects && copyResEffects.length > 0) {
+                s.compiledEffects = copyResEffects;
+              }
+            }
           }
         }
         next.pendingChoice = null;
@@ -7820,41 +7851,44 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         events.push(`${player.name} sacrifices ${castSacCreature.card.name} (power ${sacPow}) to cast ${cardInst.card.name}.`);
       }
 
-      // Unbound Flourishing: Double X on permanent X spells; copy instant/sorcery X spells
-      if (rawCost.xCount > 0 && xValue > 0) {
-        const castLayerMap = hasActiveLayerEffects(next)
-          ? evaluateContinuousEffects(next, { battlefieldOnly: true })
-          : null;
-        const unboundCount = next.zones.battlefield.filter((bid) => {
-          const bp = next.cards[bid];
-          return Boolean(
-            bp &&
-              !isPhasedOut(bp) &&
-              !bp.faceDown &&
-              !castLayerMap?.[bid]?.abilitiesRemoved &&
-              bp.controllerId === player.id &&
-              bp.card.name.trim().toLowerCase() === 'unbound flourishing'
-          );
-        }).length;
-        if (unboundCount > 0) {
-          if (isInstant(cardInst.card) || isSorcery(cardInst.card)) {
-            const copyResolutionEffects = effectiveEffects.filter((e) => e.timing === 'spell_resolution');
-            for (let ui = 0; ui < unboundCount; ui++) {
-              next.stack.push({
-                ...stackItem,
-                id: `${stackItem.id}_unbound_copy_${ui + 1}`,
-                sourceInstanceId: '',
-                isCopy: true,
-                abilityText: `Unbound Flourishing copy of ${cardInst.card.name}`,
-                targets: targets.map((t) => ({ ...t })),
-                compiledEffects: copyResolutionEffects.length > 0 ? copyResolutionEffects : undefined,
-              });
+      // Unbound Flourishing: Double X on permanent X spells (when X > 0); copy instant/sorcery X spells even when X = 0!
+      if (rawCost.xCount > 0) {
+        const isInstOrSorc = isInstant(cardInst.card) || isSorcery(cardInst.card);
+        if (isInstOrSorc || xValue > 0) {
+          const castLayerMap = hasActiveLayerEffects(next)
+            ? evaluateContinuousEffects(next, { battlefieldOnly: true })
+            : null;
+          const unboundCount = next.zones.battlefield.filter((bid) => {
+            const bp = next.cards[bid];
+            return Boolean(
+              bp &&
+                !isPhasedOut(bp) &&
+                !bp.faceDown &&
+                !castLayerMap?.[bid]?.abilitiesRemoved &&
+                bp.controllerId === player.id &&
+                bp.card.name.trim().toLowerCase() === 'unbound flourishing'
+            );
+          }).length;
+          if (unboundCount > 0) {
+            if (isInstOrSorc) {
+              const copyResolutionEffects = effectiveEffects.filter((e) => e.timing === 'spell_resolution');
+              for (let ui = 0; ui < unboundCount; ui++) {
+                next.stack.push({
+                  ...stackItem,
+                  id: `${stackItem.id}_unbound_copy_${ui + 1}`,
+                  sourceInstanceId: '',
+                  isCopy: true,
+                  abilityText: `Unbound Flourishing copy of ${cardInst.card.name}`,
+                  targets: targets.map((t) => ({ ...t })),
+                  compiledEffects: copyResolutionEffects.length > 0 ? copyResolutionEffects : undefined,
+                });
+              }
+              events.push(`Unbound Flourishing copies ${cardInst.card.name} ${unboundCount} time(s).`);
+            } else {
+              const doubledX = xValue * Math.pow(2, unboundCount);
+              stackItem.xValue = doubledX;
+              events.push(`Unbound Flourishing doubles X for ${cardInst.card.name} (${xValue} -> ${doubledX}).`);
             }
-            events.push(`Unbound Flourishing copies ${cardInst.card.name} ${unboundCount} time(s).`);
-          } else {
-            const doubledX = xValue * Math.pow(2, unboundCount);
-            stackItem.xValue = doubledX;
-            events.push(`Unbound Flourishing doubles X for ${cardInst.card.name} (${xValue} -> ${doubledX}).`);
           }
         }
       }

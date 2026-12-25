@@ -47,6 +47,7 @@ import {
   getStablePlayerTagAnchor,
   hasNonlandLeftThisTurn,
   moveCardToZone,
+  recordCreatureDamagedBySource,
   recordSpellCopyCreatedThisTurn,
   recordTokensCreatedThisTurn,
   recordTurnLifeChange,
@@ -177,6 +178,9 @@ function applyExtCreatureDamage(
       ? state.cards[rep.redirectToCreatureId]
       : target;
   actual.damageMarked += rep.finalAmount;
+  if (sourceId) {
+    recordCreatureDamagedBySource(state, actual, sourceId);
+  }
   if (hasDeathtouch) {
     setInternalTag(actual, 'deathtouch_damaged', '1');
   }
@@ -224,6 +228,9 @@ function applyExtPlayerDamage(
   if (rep.redirectToCreatureId && state.cards[rep.redirectToCreatureId]?.zone === 'battlefield') {
     const redir = state.cards[rep.redirectToCreatureId];
     redir.damageMarked += rep.finalAmount;
+    if (sourceId) {
+      recordCreatureDamagedBySource(state, redir, sourceId);
+    }
     if (hasDeathtouch) {
       setInternalTag(redir, 'deathtouch_damaged', '1');
     }
