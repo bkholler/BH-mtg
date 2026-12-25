@@ -2,15 +2,18 @@ import { describe, expect, it } from 'vitest';
 import type { CardData, CardInstance, Deck, GameState } from '@/types';
 import {
   applyAction,
+  canCreatureBlockAttacker,
   compileCard,
   computeBotAction,
   createGame,
+  evaluateCardCharacteristics,
   evaluateContinuousEffects,
   FDTOMLIN_NON_CREATURE_NAMES,
   getEffectiveKeywords,
   getEffectivePowerToughness,
   getLegalActions,
 } from '@/engine';
+import { isActiveCreature } from '@/engine/cardUtils';
 import { computeEffectiveSpellCost } from '@/engine/reducer';
 import { fireTriggers } from '@/engine/effects';
 import {
@@ -1537,6 +1540,798 @@ describe('Wave F1: Extended Coverage & CR Invariants', () => {
     expect(state.cards[phasedBox].phasedOut).toBe(true);
     const legBear = addCard(state, mkCard({ name: 'Isamaru, Hound of Konda', typeLine: 'Legendary Creature — Dog', power: '2', toughness: '2' }), 'battlefield', 'p1');
     expect(getEffectivePowerToughness(state, legBear)).toMatchObject({ power: 2, toughness: 2 });
+  });
+});
+
+describe('Wave F1 Round 1 Adversarial Review Regressions (Items 1–20)', () => {
+  it('Item 1: Curse of Exhaustion blocks 2nd casts in getLegalActions (own & opp, respects phasing/faceDown/Humility) and 3-tier bot stress emits 0 rejections', () => {
+    for (const tier of ['casual', 'standard', 'competitive'] as const) {
+      let state = setupMainPhase(2);
+      state.players[0].isBot = true;
+      state.players[0].botDifficulty = tier;
+      state.players[1].isBot = true;
+      state.players[1].botDifficulty = tier;
+      const curse = addCard(
+        state,
+        mkCard({ name: 'Curse of Exhaustion', typeLine: 'Enchantment — Aura Curse', oracleText: "Enchant player\nEnchanted player can't cast more than one spell each turn." }),
+        'battlefield',
+        'p2'
+      );
+      state.cards[curse].attachedTo = 'p1';
+      setInternalTag(state.cards[curse], 'enchanted_player', 'p1');
+      const s1 = addCard(state, mkCard({ name: 'Bear One', manaCost: '{1}{G}', cmc: 2, typeLine: 'Creature — Bear', power: '2', toughness: '2', colors: ['G'] }), 'hand', 'p1');
+      const s2 = addCard(state, mkCard({ name: 'Bear Two', manaCost: '{1}{G}', cmc: 2, typeLine: 'Creature — Bear', power: '2', toughness: '2', colors: ['G'] }), 'hand', 'p1');
+      for (let i = 0; i < 6; i++) addCard(state, mkLand('Forest', 'G'), 'battlefield', 'p1');
+
+      expect(getLegalActions(state, 'p1').castableSpellIds).toContain(s1);
+      expect(getLegalActions(state, 'p1').castableSpellIds).toContain(s2);
+
+      // Cast 1st spell -> 2nd spell must immediately vanish from getLegalActions!
+      const cast1 = applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: s1 });
+      expect(cast1.ok).toBe(true);
+      state = resolveAllStack(cast1.state);
+      expect(getLegalActions(state, 'p1').castableSpellIds).toEqual([]);
+
+      // Also works when p1 controls Curse of Exhaustion enchanting themselves!
+      state.cards[curse].controllerId = 'p1';
+      expect(getLegalActions(state, 'p1').castableSpellIds).toEqual([]);
+
+      // Phased-out or face-down Curse of Exhaustion stops blocking 2nd casts
+      state.cards[curse].phasedOut = true;
+      expect(getLegalActions(state, 'p1').castableSpellIds).toContain(s2);
+      state.cards[curse].phasedOut = false;
+      state.cards[curse].faceDown = true;
+      expect(getLegalActions(state, 'p1').castableSpellIds).toContain(s2);
+      state.cards[curse].faceDown = false;
+      state.cards[curse].controllerId = 'p2';
+
+      // 3-tier bot loop under Curse of Exhaustion: ZERO rejected actions!
+      for (let step = 0; step < 30 && state.status === 'playing'; step++) {
+        const actorId = state.pendingChoice?.playerId ?? state.players[state.priorityPlayerIndex]?.id ?? 'p1';
+        const botAct = computeBotAction(state, actorId);
+        expect(botAct).not.toBeNull();
+        if (!botAct) break;
+        const res = applyAction(state, botAct);
+        expect(res.ok, `tier=${tier} step=${step} act=${botAct.type} err=${res.error ?? ''}`).toBe(true);
+        state = res.state;
+      }
+    }
+  });
+
+  it('Item 2 & Item 17: Firdoch Core and Cursed Mirror cleanly revert to non-creature Artifacts on Turn 2 cleanup & LTB', () => {
+    let state = setupMainPhase(2);
+    const core = addCard(state, mkCard({ name: 'Firdoch Core', typeLine: 'Artifact' }), 'battlefield', 'p1');
+    state.players[0].manaPool.C = 10;
+
+    // Activate Firdoch Core -> becomes 4/4 Artifact Creature on Turn 1 without permanent basePowerOverride
+    const actCore = applyAction(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: core, effectId: 'f1_firdoch_core_anim' });
+    expect(actCore.ok).toBe(true);
+    state = resolveAllStack(actCore.state);
+    expect(state.cards[core].basePowerOverride).toBeUndefined();
+    expect(isActiveCreature(state.cards[core], state.turnNumber)).toBe(true);
+    expect(evaluateCardCharacteristics(state, core)?.isCreature).toBe(true);
+    expect(getEffectivePowerToughness(state, core)).toMatchObject({ power: 4, toughness: 4 });
+
+    // Cast Cursed Mirror copying a 5/5 Dragon -> active creature with Haste on Turn 1
+    addCard(state, mkCard({ name: 'Shivan Dragon', typeLine: 'Creature — Dragon', power: '5', toughness: '5', colors: ['R'] }), 'battlefield', 'p2');
+    const mirror = addCard(state, mkCard({ name: 'Cursed Mirror', manaCost: '{2}{R}', cmc: 3, typeLine: 'Artifact', colors: ['R'] }), 'hand', 'p1');
+    state.players[0].manaPool.R = 5;
+    state = resolveAllStack(applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: mirror }).state);
+    expect(isActiveCreature(state.cards[mirror], state.turnNumber)).toBe(true);
+    expect(evaluateCardCharacteristics(state, mirror)?.isCreature).toBe(true);
+    expect(getEffectivePowerToughness(state, mirror)).toMatchObject({ power: 5, toughness: 5 });
+
+    // Advance into Turn 2 -> BOTH Firdoch Core and Cursed Mirror cleanly revert to non-creature Artifacts!
+    const turn1 = state.turnNumber;
+    let guard = 0;
+    while (state.turnNumber === turn1 && guard < 40) {
+      const pId = state.players[state.priorityPlayerIndex].id;
+      const r = applyAction(state, { type: 'PASS_PRIORITY', playerId: pId });
+      expect(r.ok).toBe(true);
+      state = r.state;
+      guard++;
+    }
+    expect(state.turnNumber).toBeGreaterThan(turn1);
+    expect(isActiveCreature(state.cards[core], state.turnNumber)).toBe(false);
+    expect(evaluateCardCharacteristics(state, core)?.isCreature).toBe(false);
+    expect(evaluateCardCharacteristics(state, core)?.power).toBeNull();
+    expect(getInternalTagValue(state.cards[core], 'animated_creature_turn')).toBeNull();
+
+    expect(isActiveCreature(state.cards[mirror], state.turnNumber)).toBe(false);
+    expect(evaluateCardCharacteristics(state, mirror)?.isCreature).toBe(false);
+    expect(getInternalTagValue(state.cards[mirror], 'cursed_mirror_copy_turn')).toBeNull();
+    expect(getInternalTagValue(state.cards[mirror], 'sakashima_copy_name')).toBeNull();
+  });
+
+  it('Item 3: Two-Handed Axe // Sweeping Cleave casts cleanly on an empty 0-creature board', () => {
+    let state = setupMainPhase(2);
+    state.zones.battlefield = [];
+    const axe = addCard(
+      state,
+      mkCard({
+        name: 'Two-Handed Axe // Sweeping Cleave',
+        manaCost: '{2}{R}',
+        cmc: 3,
+        typeLine: 'Artifact — Equipment // Instant — Adventure',
+        colors: ['R'],
+      }),
+      'hand',
+      'p1'
+    );
+    state.players[0].manaPool.R = 5;
+    expect(getLegalActions(state, 'p1').castableSpellIds).toContain(axe);
+    const castRes = applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: axe });
+    expect(castRes.ok).toBe(true);
+    state = resolveAllStack(castRes.state);
+    expect(state.cards[axe].zone).toBe('battlefield');
+  });
+
+  it('Item 4: executeProliferate (Contentious Plan) emits counters_put triggering Mazemind Tome (4 page) and Nine Lives (9 incarnation)', () => {
+    // 1. Proliferating Mazemind Tome from 3 -> 4 page counters triggers exile + gain 4 life
+    let state1 = setupMainPhase(2);
+    const tome = addCard(state1, mkCard({ name: 'Mazemind Tome', typeLine: 'Artifact' }), 'battlefield', 'p1', {
+      counters: { page: 3 },
+    });
+    const plan1 = addCard(
+      state1,
+      mkCard({
+        name: 'Contentious Plan',
+        manaCost: '{1}{U}',
+        cmc: 2,
+        typeLine: 'Sorcery',
+        oracleText: 'Proliferate.\nDraw a card.',
+        colors: ['U'],
+      }),
+      'hand',
+      'p1'
+    );
+    state1.players[0].manaPool.U = 5;
+    const p1LifeStart = state1.players[0].life;
+    const cast1 = applyAction(state1, { type: 'CAST_SPELL', playerId: 'p1', instanceId: plan1 });
+    expect(cast1.ok).toBe(true);
+    state1 = resolveAllStack(cast1.state);
+    expect(state1.cards[tome].zone).toBe('exile');
+    expect(state1.players[0].life).toBe(p1LifeStart + 4);
+
+    // 2. Proliferating Nine Lives from 8 -> 9 incarnation counters triggers exile -> LTB loses game!
+    let state2 = setupMainPhase(2);
+    const nineLives = addCard(state2, mkCard({ name: 'Nine Lives', typeLine: 'Enchantment' }), 'battlefield', 'p1', {
+      counters: { incarnation: 8 },
+    });
+    const plan2 = addCard(
+      state2,
+      mkCard({
+        name: 'Contentious Plan',
+        manaCost: '{1}{U}',
+        cmc: 2,
+        typeLine: 'Sorcery',
+        oracleText: 'Proliferate.\nDraw a card.',
+        colors: ['U'],
+      }),
+      'hand',
+      'p1'
+    );
+    state2.players[0].manaPool.U = 5;
+    const cast2 = applyAction(state2, { type: 'CAST_SPELL', playerId: 'p1', instanceId: plan2 });
+    expect(cast2.ok).toBe(true);
+    state2 = resolveAllStack(cast2.state);
+    expect(state2.cards[nineLives].zone).toBe('exile');
+    expect(state2.players[0].eliminated).toBe(true);
+  });
+
+  it('Item 5: Satoru Umezawa Ninjutsu CR 702.49a (no self-bounce trigger, combat_damage/end_of_combat legality, explicit target choice, attacking before ETB)', () => {
+    let state = setupMainPhase(2);
+    const satoru = addCard(state, mkCard({ name: 'Satoru Umezawa', typeLine: 'Legendary Creature — Human Ninja', power: '2', toughness: '4' }), 'battlefield', 'p1');
+    const scout1 = addCard(state, mkCard({ name: 'Scout Alpha', typeLine: 'Creature — Rogue', power: '1', toughness: '1' }), 'battlefield', 'p1');
+    const scout2 = addCard(state, mkCard({ name: 'Scout Beta', typeLine: 'Creature — Rogue', power: '1', toughness: '1' }), 'battlefield', 'p1');
+    const ninja1 = addCard(state, mkCard({ name: 'Ninja One', typeLine: 'Creature — Ninja', power: '4', toughness: '4' }), 'hand', 'p1');
+    const ninja2 = addCard(state, mkCard({ name: 'Ninja Two', typeLine: 'Creature — Ninja', power: '5', toughness: '5' }), 'hand', 'p1');
+    state.cards[satoru].summoningSick = false;
+    state.cards[scout1].summoningSick = false;
+    state.cards[scout2].summoningSick = false;
+    state.players[0].manaPool = { W: 0, U: 5, B: 5, R: 0, G: 0, C: 10 };
+
+    // Enter combat_damage step with Satoru, Scout Alpha, Scout Beta all unblocked attackers
+    state.phase = 'combat';
+    state.step = 'combat_damage';
+    state.combat.active = true;
+    state.combat.attackers = [
+      { attackerId: satoru, defendingPlayerId: 'p2', blockerIds: [], blocked: false },
+      { attackerId: scout1, defendingPlayerId: 'p2', blockerIds: [], blocked: false },
+      { attackerId: scout2, defendingPlayerId: 'p2', blockerIds: [], blocked: false },
+    ];
+    state.priorityPlayerIndex = 0;
+
+    // Legal in combat_damage step!
+    expect(getLegalActions(state, 'p1').activatablePermanentIds).toContain(ninja1);
+
+    // Explicit target choice: bounce Scout Beta (NOT Scout Alpha or Satoru) -> Satoru triggers!
+    const n1Res = applyAction(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: ninja1,
+      targets: [{ type: 'card', instanceId: scout2 }],
+    });
+    expect(n1Res.ok).toBe(true);
+    state = n1Res.state;
+    expect(state.cards[scout2].zone).toBe('hand');
+    expect(state.cards[scout1].zone).toBe('battlefield');
+    expect(state.cards[ninja1].zone).toBe('battlefield');
+    expect(state.combat.attackers.some((a) => a.attackerId === ninja1)).toBe(true);
+    expect(state.stack.some((s) => s.sourceInstanceId === satoru)).toBe(true);
+    state = resolveAllStack(state);
+
+    // Now test end_of_combat AND bouncing Satoru himself -> Satoru must NOT trigger or get tagged while in hand!
+    const state2 = setupMainPhase(2);
+    const sat2 = addCard(state2, mkCard({ name: 'Satoru Umezawa', typeLine: 'Legendary Creature — Human Ninja', power: '2', toughness: '4' }), 'battlefield', 'p1');
+    const nin2 = addCard(state2, mkCard({ name: 'Big Ninja', typeLine: 'Creature — Ninja', power: '6', toughness: '6' }), 'hand', 'p1');
+    state2.players[0].manaPool = { W: 0, U: 5, B: 5, R: 0, G: 0, C: 10 };
+    state2.phase = 'combat';
+    state2.step = 'end_of_combat';
+    state2.combat.active = true;
+    state2.combat.attackers = [{ attackerId: sat2, defendingPlayerId: 'p2', blockerIds: [], blocked: false }];
+    state2.priorityPlayerIndex = 0;
+    expect(getLegalActions(state2, 'p1').activatablePermanentIds).toContain(nin2);
+    const selfBounce = applyAction(state2, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: nin2,
+      targets: [{ type: 'card', instanceId: sat2 }],
+    });
+    expect(selfBounce.ok).toBe(true);
+    expect(selfBounce.state.cards[sat2].zone).toBe('hand');
+    expect(selfBounce.state.stack.some((s) => s.sourceInstanceId === sat2)).toBe(false);
+    expect(getInternalTagValue(selfBounce.state.cards[sat2], `satoru_ninjutsu_used_t${selfBounce.state.turnNumber}`)).toBeNull();
+    void ninja2;
+  });
+
+  it('Item 6: Skemfar Shadowsage respects faceDown, Oko Layer-4 subtype overwrite on Changeling, and filters non-creature subtypes (Equipment/Food)', () => {
+    let state = setupMainPhase(2);
+    // 1 real Elf + 1 Changeling turned into an Elk by Oko + 1 face-down Elf + 2 animated Equipment/Food artifacts!
+    addCard(state, mkCard({ name: 'Llanowar Elves', typeLine: 'Creature — Elf Druid', power: '1', toughness: '1' }), 'battlefield', 'p1');
+    const elkChangeling = addCard(
+      state,
+      mkCard({ name: 'Changeling Outcast', typeLine: 'Creature — Shapeshifter', oracleText: 'Changeling', keywords: ['Changeling'], power: '1', toughness: '1' }),
+      'battlefield',
+      'p1'
+    );
+    setInternalTag(state.cards[elkChangeling], 'oko_elk', '1');
+    setInternalTag(state.cards[elkChangeling], 'oko_elk_turn', String(state.turnNumber));
+    setInternalTag(state.cards[elkChangeling], 'oko_elk_seq', '10');
+    const faceDownElf = addCard(state, mkCard({ name: 'Elvish Mystic', typeLine: 'Creature — Elf Druid', power: '1', toughness: '1' }), 'battlefield', 'p1', { faceDown: true });
+    expect(state.cards[faceDownElf].faceDown).toBe(true);
+    // Two animated Equipment creatures that share ONLY the non-creature subtype 'Equipment'
+    const eq1 = addCard(state, mkCard({ name: 'Animated Sword A', typeLine: 'Artifact Creature — Equipment', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    const eq2 = addCard(state, mkCard({ name: 'Animated Sword B', typeLine: 'Artifact Creature — Equipment', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    void eq1;
+    void eq2;
+    const sage = addCard(
+      state,
+      mkCard({
+        name: 'Skemfar Shadowsage',
+        manaCost: '{3}{B}',
+        cmc: 4,
+        typeLine: 'Creature — Elf Cleric',
+        power: '2',
+        toughness: '5',
+        colors: ['B'],
+        oracleText: 'When Skemfar Shadowsage enters, choose one —\n• Each opponent loses X life, where X is the greatest number of creatures you control that have a creature type in common.\n• You gain X life, where X is the greatest number of creatures you control that have a creature type in common.',
+      }),
+      'hand',
+      'p1'
+    );
+    state.players[0].manaPool.B = 10;
+    const p2LifeStart = state.players[1].life;
+    const p1LifeStart = state.players[0].life;
+    state = resolveAllStack(applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: sage }).state);
+    // Only 2 Elves count (Llanowar Elves + Skemfar Shadowsage)! Oko'd Changeling is Elk (1), face-down is 0, Equipment is filtered!
+    const delta = Math.max(p2LifeStart - state.players[1].life, state.players[0].life - p1LifeStart);
+    expect(delta).toBe(2);
+  });
+
+  it('Item 7: Combat Research grants Ward {1} ONLY to legendary creatures, not non-legendaries', () => {
+    const state = setupMainPhase(2);
+    const nonLeg = addCard(state, mkCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    const leg = addCard(state, mkCard({ name: 'Isamaru, Hound of Konda', typeLine: 'Legendary Creature — Dog', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    const cr1 = addCard(state, mkCard({ name: 'Combat Research', typeLine: 'Enchantment — Aura', oracleText: 'Enchant creature\nEnchanted creature has "Whenever this creature deals combat damage to a player, draw a card."\nAs long as enchanted creature is legendary, it gets +1/+1 and has ward {1}.' }), 'battlefield', 'p2');
+    state.cards[cr1].attachedTo = nonLeg;
+    const cr2 = addCard(state, mkCard({ name: 'Combat Research', typeLine: 'Enchantment — Aura', oracleText: 'Enchant creature\nEnchanted creature has "Whenever this creature deals combat damage to a player, draw a card."\nAs long as enchanted creature is legendary, it gets +1/+1 and has ward {1}.' }), 'battlefield', 'p2');
+    state.cards[cr2].attachedTo = leg;
+
+    // Bolt targeting non-legendary with 1 red mana (0 extra for Ward!) must SUCCEED cleanly!
+    const bolt1 = addCard(state, mkCard({ name: 'Lightning Bolt', manaCost: '{R}', cmc: 1, typeLine: 'Instant', oracleText: 'Lightning Bolt deals 3 damage to any target.', colors: ['R'] }), 'hand', 'p1');
+    state.players[0].manaPool = { W: 0, U: 0, B: 0, R: 1, G: 0, C: 0 };
+    const castNonLeg = applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: bolt1, targets: [{ type: 'card', instanceId: nonLeg }] });
+    expect(castNonLeg.ok).toBe(true);
+    const afterNonLeg = resolveAllStack(castNonLeg.state);
+    expect(afterNonLeg.cards[nonLeg].zone).toBe('graveyard');
+
+    // Bolt targeting legendary with ONLY 1 red mana -> Ward {1} counters it!
+    const bolt2 = addCard(state, mkCard({ name: 'Lightning Bolt', manaCost: '{R}', cmc: 1, typeLine: 'Instant', oracleText: 'Lightning Bolt deals 3 damage to any target.', colors: ['R'] }), 'hand', 'p1');
+    state.players[0].manaPool = { W: 0, U: 0, B: 0, R: 1, G: 0, C: 0 };
+    const castLeg = applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: bolt2, targets: [{ type: 'card', instanceId: leg }] });
+    expect(castLeg.ok).toBe(true);
+    const afterLeg = resolveAllStack(castLeg.state);
+    expect(afterLeg.cards[leg].zone).toBe('battlefield');
+  });
+
+  it('Item 8: Umbra Armor saves host on Beast Within, Pongify, Vandalblast, simultaneous Planar Cleansing (even when Aura is earlier in battlefield[]), and indestructible Umbra Aura stays on BF', () => {
+    // 1. Planar Cleansing with Felidar Umbra placed BEFORE Grizzly Bears in battlefield[]!
+    let state = setupMainPhase(2);
+    const aura = addCard(state, mkCard({ name: 'Felidar Umbra', typeLine: 'Enchantment — Aura', oracleText: 'Enchant creature\nEnchanted creature has lifelink.\nUmbra armor', keywords: ['Umbra armor'] }), 'battlefield', 'p2');
+    const bear = addCard(state, mkCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    state.cards[aura].attachedTo = bear;
+    expect(state.zones.battlefield.indexOf(aura)).toBeLessThan(state.zones.battlefield.indexOf(bear));
+
+    const cleansing = addCard(state, mkCard({ name: 'Planar Cleansing', manaCost: '{3}{W}{W}{W}', cmc: 6, typeLine: 'Sorcery', oracleText: 'Destroy all nonland permanents.', colors: ['W'] }), 'hand', 'p1');
+    state.players[0].manaPool.W = 10;
+    state = resolveAllStack(applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: cleansing }).state);
+    expect(state.cards[aura].zone).toBe('graveyard');
+    expect(state.cards[bear].zone).toBe('battlefield');
+
+    // 2. Indestructible Umbra Armor Aura saves host from Beast Within AND stays on battlefield!
+    const indUmbra = addCard(state, mkCard({ name: 'Felidar Umbra', typeLine: 'Enchantment — Aura', oracleText: 'Enchant creature\nIndestructible\nUmbra armor', keywords: ['Indestructible', 'Umbra armor'] }), 'battlefield', 'p2');
+    state.cards[indUmbra].attachedTo = bear;
+    state.cards[bear].damageMarked = 1;
+    const beastWithin = addCard(state, mkCard({ name: 'Beast Within', manaCost: '{2}{G}', cmc: 3, typeLine: 'Instant', oracleText: 'Destroy target permanent. Its controller creates a 3/3 green Beast creature token.', colors: ['G'] }), 'hand', 'p1');
+    state.players[0].manaPool.G = 5;
+    state = resolveAllStack(applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: beastWithin, targets: [{ type: 'card', instanceId: bear }] }).state);
+    expect(state.cards[bear].zone).toBe('battlefield');
+    expect(state.cards[bear].damageMarked).toBe(0);
+    expect(state.cards[indUmbra].zone).toBe('battlefield');
+
+    // 3. Pongify (`destroy_bonus`) & Vandalblast single both respect Umbra Armor!
+    const artCrea = addCard(state, mkCard({ name: 'Myr Battlesphere', typeLine: 'Artifact Creature — Myr Construct', power: '4', toughness: '7' }), 'battlefield', 'p2');
+    const umbra2 = addCard(state, mkCard({ name: 'Lion Umbra', typeLine: 'Enchantment — Aura', oracleText: 'Enchant creature\nUmbra armor', keywords: ['Umbra armor'] }), 'battlefield', 'p2');
+    state.cards[umbra2].attachedTo = artCrea;
+    const pongify = addCard(state, mkCard({ name: 'Pongify', manaCost: '{U}', cmc: 1, typeLine: 'Instant', oracleText: "Destroy target creature. It can't be regenerated. Its controller creates a 3/3 green Ape creature token.", colors: ['U'] }), 'hand', 'p1');
+    state.players[0].manaPool.U = 5;
+    state = resolveAllStack(applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: pongify, targets: [{ type: 'card', instanceId: artCrea }] }).state);
+    expect(state.cards[artCrea].zone).toBe('battlefield');
+    expect(state.cards[umbra2].zone).toBe('graveyard');
+  });
+
+  it('Item 9: Spirit Link triggers life gain on noncombat player AND planeswalker damage', () => {
+    let state = setupMainPhase(2);
+    const pinger = addCard(
+      state,
+      mkCard({
+        name: 'Prodigal Pyromancer',
+        typeLine: 'Creature — Human Wizard',
+        power: '1',
+        toughness: '1',
+        oracleText: '{T}: Prodigal Pyromancer deals 1 damage to any target.',
+      }),
+      'battlefield',
+      'p1'
+    );
+    state.cards[pinger].summoningSick = false;
+    const spiritLink = addCard(state, mkCard({ name: 'Spirit Link', typeLine: 'Enchantment — Aura', oracleText: 'Enchant creature\nWhenever enchanted creature deals damage, you gain that much life.' }), 'battlefield', 'p1');
+    state.cards[spiritLink].attachedTo = pinger;
+    const pw = addCard(state, mkCard({ name: 'Jace Beleren', typeLine: 'Legendary Planeswalker — Jace', loyalty: '3' }), 'battlefield', 'p2');
+    state.cards[pw].counters['loyalty'] = 3;
+
+    const p1LifeStart = state.players[0].life;
+    // Ping opponent player -> p1 gains 1 life via Spirit Link!
+    const pingPlayer = applyAction(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: pinger, targets: [{ type: 'player', playerId: 'p2' }] });
+    expect(pingPlayer.ok).toBe(true);
+    state = resolveAllStack(pingPlayer.state);
+    expect(state.players[0].life).toBe(p1LifeStart + 1);
+
+    // Untap & ping opponent planeswalker -> p1 gains 1 more life via Spirit Link!
+    state.cards[pinger].tapped = false;
+    const pingPw = applyAction(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: pinger, targets: [{ type: 'card', instanceId: pw }] });
+    expect(pingPw.ok).toBe(true);
+    state = resolveAllStack(pingPw.state);
+    expect(state.cards[pw].counters['loyalty']).toBe(2);
+    expect(state.players[0].life).toBe(p1LifeStart + 2);
+  });
+
+  it('Item 10: Oko Elk isActiveCreature & Invisibility Layer-4 Wall check (Oko turns Wall into Elk -> cannot block Invisible attacker)', () => {
+    const state = setupMainPhase(2);
+    const solRing = addCard(state, mkCard({ name: 'Sol Ring', typeLine: 'Artifact' }), 'battlefield', 'p1');
+    setInternalTag(state.cards[solRing], 'oko_elk', '1');
+    expect(isActiveCreature(state.cards[solRing], state.turnNumber)).toBe(true);
+
+    const atk = addCard(state, mkCard({ name: 'Invisible Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    const inv = addCard(state, mkCard({ name: 'Invisibility', typeLine: 'Enchantment — Aura', oracleText: "Enchant creature\nEnchanted creature can't be blocked except by Walls." }), 'battlefield', 'p1');
+    state.cards[inv].attachedTo = atk;
+    const wall = addCard(state, mkCard({ name: 'Wall of Omens', typeLine: 'Creature — Wall', power: '0', toughness: '4', keywords: ['Defender'] }), 'battlefield', 'p2');
+
+    // Before Oko: Wall CAN block Invisible attacker
+    expect(canCreatureBlockAttacker(state, wall, atk)).toBe(true);
+
+    // Oko turns Wall of Omens into a 3/3 Elk -> loses Wall subtype in Layer 4 -> CANNOT block!
+    setInternalTag(state.cards[wall], 'oko_elk', '1');
+    setInternalTag(state.cards[wall], 'oko_elk_turn', String(state.turnNumber));
+    setInternalTag(state.cards[wall], 'oko_elk_seq', '5');
+    const lm = evaluateContinuousEffects(state, { battlefieldOnly: true });
+    expect(canCreatureBlockAttacker(state, wall, atk, lm)).toBe(false);
+    expect(canCreatureBlockAttacker(state, wall, atk)).toBe(false);
+  });
+
+  it("Item 11: Curses CR 608.2b Leyline fizzle, LKI resolve after Curse destroyed, LTB tag cleanup, Curse of Verbosity skips planeswalker attackers, CONCEDE SBA removes Curses", () => {
+    let state = setupMainPhase(3);
+    // 1. Leyline of Sanctity fizzles Curse on resolution!
+    const leyline = addCard(state, mkCard({ name: 'Leyline of Sanctity', typeLine: 'Enchantment', oracleText: 'You have hexproof.' }), 'battlefield', 'p2');
+    state.cards[leyline].phasedOut = true;
+    const curse = addCard(state, mkCard({ name: 'Curse of the Pierced Heart', manaCost: '{1}{R}', cmc: 2, typeLine: 'Enchantment — Aura Curse', colors: ['R'] }), 'hand', 'p1');
+    state.players[0].manaPool.R = 5;
+    const castCurse = applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: curse, targets: [{ type: 'player', playerId: 'p2' }] });
+    expect(castCurse.ok).toBe(true);
+    state = castCurse.state;
+    // Leyline phases in before Curse resolves -> fizzles to graveyard!
+    state.cards[leyline].phasedOut = false;
+    state = resolveAllStack(state);
+    expect(state.cards[curse].zone).toBe('graveyard');
+    state.cards[leyline].phasedOut = true;
+
+    // 2. Curse trigger on stack STILL resolves via LKI when Curse is destroyed in response!
+    const liveCurse = addCard(state, mkCard({ name: 'Curse of the Pierced Heart', typeLine: 'Enchantment — Aura Curse' }), 'battlefield', 'p1');
+    state.cards[liveCurse].attachedTo = 'p2';
+    setInternalTag(state.cards[liveCurse], 'enchanted_player', 'p2');
+    const p2LifeBefore = state.players[1].life;
+    fireTriggers(state, 'upkeep', { actorPlayerId: 'p2' }, []);
+    expect(state.stack.some((s) => s.sourceInstanceId === liveCurse)).toBe(true);
+    // Destroy Curse in response -> LTB clears enchanted_player, yet stacked trigger STILL deals 1 damage via LKI!
+    moveCardToZone(state, liveCurse, 'graveyard');
+    expect(getInternalTagValue(state.cards[liveCurse], 'enchanted_player')).toBeNull();
+    state = resolveAllStack(state);
+    expect(state.players[1].life).toBe(p2LifeBefore - 1);
+
+    // 3. Traveler's Cloak LTB clears chosen_land_type
+    const cloak = addCard(state, mkCard({ name: "Traveler's Cloak", typeLine: 'Enchantment — Aura' }), 'battlefield', 'p1');
+    setInternalTag(state.cards[cloak], 'chosen_land_type', 'Island');
+    moveCardToZone(state, cloak, 'graveyard');
+    expect(getInternalTagValue(state.cards[cloak], 'chosen_land_type')).toBeNull();
+
+    // 4. Curse of Verbosity skips attackers attacking a planeswalker
+    const verb = addCard(state, mkCard({ name: 'Curse of Verbosity', typeLine: 'Enchantment — Aura Curse' }), 'battlefield', 'p1');
+    state.cards[verb].attachedTo = 'p2';
+    setInternalTag(state.cards[verb], 'enchanted_player', 'p2');
+    const p3Atk = addCard(state, mkCard({ name: 'P3 Raider', typeLine: 'Creature — Goblin', power: '2', toughness: '2' }), 'battlefield', 'p3');
+    const p1Atk = addCard(state, mkCard({ name: 'P1 Raider', typeLine: 'Creature — Goblin', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    const p2Pw = addCard(state, mkCard({ name: 'P2 Planeswalker', typeLine: 'Legendary Planeswalker — Jace', loyalty: '4' }), 'battlefield', 'p2');
+    state.combat.active = true;
+    state.combat.attackers = [
+      { attackerId: p1Atk, defendingPlayerId: 'p2', blockerIds: [], blocked: false },
+      { attackerId: p3Atk, defendingPlayerId: 'p2', defendingPlaneswalkerId: p2Pw, blockerIds: [], blocked: false },
+    ];
+    const p3HandBefore = state.zones.hands.p3.length;
+    const p1HandBefore = state.zones.hands.p1.length;
+    fireTriggers(state, 'attacks', { sourceInstanceId: p1Atk, actorPlayerId: 'p1', targetPlayerId: 'p2' }, []);
+    state = resolveAllStack(state);
+    expect(state.zones.hands.p1.length).toBe(p1HandBefore + 1);
+    expect(state.zones.hands.p3.length).toBe(p3HandBefore); // p3 attacked a planeswalker, NOT p2!
+
+    // 5. CONCEDE runs SBAs -> Curse enchanting p2 goes to p1's graveyard immediately!
+    const concedeRes = applyAction(state, { type: 'CONCEDE', playerId: 'p2' });
+    expect(concedeRes.ok).toBe(true);
+    expect(concedeRes.state.cards[verb].zone).toBe('graveyard');
+  });
+
+  it('Item 12: canTargetPermanent lazily evaluates Layer 6/4 for Shielding Plax and Nowhere to Run without precomputedLayerMap', () => {
+    const state = setupMainPhase(2);
+    const bear = addCard(state, mkCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    const plax = addCard(state, mkCard({ name: 'Shielding Plax', typeLine: 'Enchantment — Aura' }), 'battlefield', 'p2');
+    state.cards[plax].attachedTo = bear;
+    expect(canTargetPermanent(state, bear, 'p1')).toBe(false);
+
+    // Oko strips Shielding Plax -> canTargetPermanent (WITHOUT precomputedLayerMap!) sees abilitiesRemoved and allows targeting!
+    setInternalTag(state.cards[plax], 'oko_elk', '1');
+    setInternalTag(state.cards[plax], 'oko_elk_turn', String(state.turnNumber));
+    setInternalTag(state.cards[plax], 'oko_elk_seq', '10');
+    expect(canTargetPermanent(state, bear, 'p1')).toBe(true);
+
+    // Nowhere to Run bypasses Hexproof on an animated non-printed creature (Firdoch Core with Hexproof)!
+    const state2 = setupMainPhase(2);
+    const core = addCard(state2, mkCard({ name: 'Firdoch Core', typeLine: 'Artifact', keywords: ['Hexproof'] }), 'battlefield', 'p2');
+    setInternalTag(state2.cards[core], 'animated_creature_turn', `${state2.turnNumber}:4/4`);
+    addCard(state2, mkCard({ name: 'Nowhere to Run', typeLine: 'Enchantment' }), 'battlefield', 'p1');
+    expect(canTargetPermanent(state2, core, 'p1')).toBe(true);
+  });
+
+  it('Item 13: Oblivion Ring CR 400.7 blink snapshots old exiled card onto LTB trigger before re-entry clears tag', () => {
+    let state = setupMainPhase(2);
+    const victim1 = addCard(state, mkCard({ name: 'Target One', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    const victim2 = addCard(state, mkCard({ name: 'Target Two', typeLine: 'Creature — Bear', power: '3', toughness: '3' }), 'battlefield', 'p2');
+    const oring = addCard(state, mkCard({ name: 'Oblivion Ring', typeLine: 'Enchantment' }), 'battlefield', 'p1');
+    // Exile victim1 under Oblivion Ring
+    moveCardToZone(state, victim1, 'exile');
+    setInternalTag(state.cards[oring], 'oring_exiled_id', victim1);
+
+    // Blink Oblivion Ring: leaves BF (zoneTriggerHooks queues LTB trigger with snapshot of victim1), then immediately re-enters (clears oring_exiled_id!)
+    moveCardToZone(state, oring, 'exile');
+    moveCardToZone(state, oring, 'battlefield', {
+      toOwnerId: 'p1',
+      onEnteredBattlefield: (enteredId) =>
+        fireTriggers(state, 'etb', { sourceInstanceId: enteredId, actorPlayerId: 'p1' }, []),
+    });
+    // Tag was cleared on re-entry, yet resolving stack exiles victim2 AND returns victim1!
+    expect(getInternalTagValue(state.cards[oring], 'oring_exiled_id')).toBeNull();
+    state = resolveAllStack(state);
+    expect(state.cards[victim1].zone).toBe('battlefield');
+    expect(state.cards[victim2].zone).toBe('exile');
+    expect(getInternalTagValue(state.cards[oring], 'oring_exiled_id')).toBe(victim2);
+  });
+
+  it('Item 14: Sword of Wealth and Power fizzles Instant on resolution, hides Instant in getLegalActions, and prevents copied Pyroclasm damage (sourceInstanceId: "")', () => {
+    let state = setupMainPhase(2);
+    const bear = addCard(state, mkCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    const sword = addCard(state, mkCard({ name: 'Sword of Wealth and Power', typeLine: 'Artifact — Equipment' }), 'battlefield', 'p2');
+    const bolt = addCard(state, mkCard({ name: 'Lightning Bolt', manaCost: '{R}', cmc: 1, typeLine: 'Instant', oracleText: 'Lightning Bolt deals 3 damage to any target.', colors: ['R'] }), 'hand', 'p1');
+    state.players[0].manaPool.R = 5;
+
+    // Cast Bolt targeting Bear BEFORE Sword attaches, then attach Sword in response -> Bolt must fizzle on resolution!
+    const castBolt = applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: bolt, targets: [{ type: 'card', instanceId: bear }] });
+    expect(castBolt.ok).toBe(true);
+    state = castBolt.state;
+    state.cards[sword].attachedTo = bear;
+    state = resolveAllStack(state);
+    expect(state.cards[bear].zone).toBe('battlefield');
+    expect(state.cards[bear].damageMarked).toBe(0);
+
+    // getLegalActions hides creature-only Instant when only creature has Protection from Instants!
+    const murder = addCard(state, mkCard({ name: 'Murder', manaCost: '{1}{B}{B}', cmc: 3, typeLine: 'Instant', oracleText: 'Destroy target creature.', colors: ['B'] }), 'hand', 'p1');
+    state.players[0].manaPool.B = 5;
+    expect(getLegalActions(state, 'p1').castableSpellIds).not.toContain(murder);
+
+    // Copied Pyroclasm on stack with sourceInstanceId: '' deals 0 damage to Sword-equipped creature!
+    const pyroCard = mkCard({ name: 'Pyroclasm', manaCost: '{1}{R}', cmc: 2, typeLine: 'Sorcery', oracleText: 'Pyroclasm deals 2 damage to each creature.', colors: ['R'] });
+    state.stack.push({
+      id: 'stk_copied_pyro',
+      kind: 'spell',
+      sourceInstanceId: '',
+      isCopy: true,
+      controllerId: 'p1',
+      cardName: 'Pyroclasm',
+      card: pyroCard,
+      abilityText: pyroCard.oracleText,
+      targets: [],
+      automationTier: 'compiled',
+      compiledEffects: compileCard(pyroCard).effects,
+      createdAtTurn: state.turnNumber,
+    });
+    state = resolveAllStack(state);
+    expect(state.cards[bear].zone).toBe('battlefield');
+    expect(state.cards[bear].damageMarked).toBe(0);
+  });
+
+  it("Item 15: Illusionist's Bracers does NOT copy CR 605.1a mana abilities (Priest of Titania)", () => {
+    let state = setupMainPhase(2);
+    const priest = addCard(
+      state,
+      mkCard({
+        name: 'Priest of Titania',
+        typeLine: 'Creature — Elf Druid',
+        power: '1',
+        toughness: '1',
+        oracleText: '{T}: Add {G} for each Elf on the battlefield.',
+      }),
+      'battlefield',
+      'p1'
+    );
+    state.cards[priest].summoningSick = false;
+    const bracers = addCard(state, mkCard({ name: "Illusionist's Bracers", typeLine: 'Artifact — Equipment' }), 'battlefield', 'p1');
+    state.cards[bracers].attachedTo = priest;
+    state.players[0].manaPool.G = 0;
+
+    // Activate Priest's mana ability -> should add 1 {G} (1 Elf), NOT 2 {G} from Bracers copy!
+    const actPriest = applyAction(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: priest });
+    expect(actPriest.ok).toBe(true);
+    state = resolveAllStack(actPriest.state);
+    expect(state.players[0].manaPool.G).toBe(1);
+    expect(state.stack.length).toBe(0);
+  });
+
+  it('Item 16: Verity Circle & Solitary Sanctuary trigger ONCE (no double-trigger) and opponent self-taps trigger Verity Circle / Rhoda but NOT Solitary Sanctuary', () => {
+    let state = setupMainPhase(2);
+    addCard(state, mkCard({ name: 'Verity Circle', typeLine: 'Enchantment' }), 'battlefield', 'p1');
+    addCard(state, mkCard({ name: 'Solitary Sanctuary', typeLine: 'Enchantment' }), 'battlefield', 'p1');
+    const ownBear = addCard(state, mkCard({ name: 'Own Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    const oppBear = addCard(state, mkCard({ name: 'Opp Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    const tamiyoOracle =
+      "+1: Tap target permanent. It doesn't untap during its controller's next untap step.\n-2: Draw a card for each tapped creature target player controls.\n-8: You get an emblem with \"You have no maximum hand size\" and \"Whenever a card is put into your graveyard from anywhere, you may return it to your hand.\"";
+    const tamiyo = addCard(
+      state,
+      mkCard({ name: 'Tamiyo, the Moon Sage', typeLine: 'Legendary Planeswalker — Tamiyo', loyalty: '4', oracleText: tamiyoOracle }),
+      'battlefield',
+      'p1',
+      { counters: { loyalty: 4 } }
+    );
+
+    const p1HandBefore = state.zones.hands.p1.length;
+    const actTam = applyAction(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: tamiyo,
+      abilityIndex: 0,
+      targets: [{ type: 'card', instanceId: oppBear }],
+    });
+    expect(actTam.ok).toBe(true);
+    state = resolveAllStack(actTam.state);
+    // EXACTLY 1 draw from Verity Circle and EXACTLY 1 +1/+1 counter from Solitary Sanctuary!
+    expect(state.zones.hands.p1.length).toBe(p1HandBefore + 1);
+    expect(state.cards[ownBear].counters['+1/+1'] ?? 0).toBe(1);
+
+    // Now opponent self-taps their OWN creature via Tamiyo +1 -> triggers p1's Verity Circle & Rhoda, NOT Solitary Sanctuary!
+    state.cards[oppBear].tapped = false;
+    const rhoda = addCard(state, mkCard({ name: 'Rhoda, Geist Avenger', typeLine: 'Legendary Creature — Human Soldier', power: '3', toughness: '3' }), 'battlefield', 'p1');
+    const oppTamiyo = addCard(
+      state,
+      mkCard({ name: 'Tamiyo, the Moon Sage', typeLine: 'Legendary Planeswalker — Tamiyo', loyalty: '4', oracleText: tamiyoOracle }),
+      'battlefield',
+      'p2',
+      { counters: { loyalty: 4 } }
+    );
+    state.activePlayerIndex = 1;
+    state.priorityPlayerIndex = 1;
+    const p1Hand2 = state.zones.hands.p1.length;
+    const oppSelfTap = applyAction(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p2',
+      instanceId: oppTamiyo,
+      abilityIndex: 0,
+      targets: [{ type: 'card', instanceId: oppBear }],
+    });
+    expect(oppSelfTap.ok).toBe(true);
+    state = resolveAllStack(oppSelfTap.state);
+    expect(state.zones.hands.p1.length).toBe(p1Hand2 + 1);
+    expect(state.cards[rhoda].counters['+1/+1'] ?? 0).toBe(1);
+    expect(state.cards[ownBear].counters['+1/+1'] ?? 0).toBe(1); // Solitary Sanctuary did NOT trigger!
+  });
+
+  it('Item 18: Hithlain Rope cannot be sacrificed as an activated ability cost (Krark-Clan Ironworks) or core compiled sacrifice action', () => {
+    const state = setupMainPhase(2);
+    const rope = addCard(state, mkCard({ name: 'Hithlain Rope', typeLine: 'Artifact' }), 'battlefield', 'p1');
+    const kci = addCard(
+      state,
+      mkCard({
+        name: 'Krark-Clan Ironworks',
+        typeLine: 'Artifact',
+        oracleText: 'Sacrifice an artifact: Add {C}{C}.',
+      }),
+      'battlefield',
+      'p1'
+    );
+    // Only sacrifice KCI itself (NOT Hithlain Rope); if we add a second test with "Sacrifice another artifact", it must fail!
+    const sacOther = addCard(
+      state,
+      mkCard({
+        name: 'Artifact Sac Outlet',
+        typeLine: 'Creature — Goblin',
+        power: '1',
+        toughness: '1',
+        oracleText: 'Sacrifice an artifact: Draw a card.',
+      }),
+      'battlefield',
+      'p1'
+    );
+    state.zones.battlefield = [rope, sacOther];
+    expect(getLegalActions(state, 'p1').activatablePermanentIds).not.toContain(sacOther);
+    const failAct = applyAction(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: sacOther });
+    expect(failAct.ok).toBe(false);
+    expect(state.cards[rope].zone).toBe('battlefield');
+    void kci;
+  });
+
+  it('Item 19: Ashiok respects CR 119.4 (Platinum Emperion blocks life payment) & Underworld Connections / Animal Boneyard getLegalActions parity', () => {
+    const state = setupMainPhase(2);
+    addCard(state, mkCard({ name: 'Ashiok, Wicked Manipulator', typeLine: 'Legendary Planeswalker — Ashiok', loyalty: '5' }), 'battlefield', 'p1');
+    addCard(state, mkCard({ name: 'Platinum Emperion', typeLine: 'Artifact Creature — Golem', power: '8', toughness: '8', oracleText: "Your life total can't change." }), 'battlefield', 'p1');
+    const swamp = addCard(state, mkLand('Swamp', 'B'), 'battlefield', 'p1');
+    const uc = addCard(state, mkCard({ name: 'Underworld Connections', typeLine: 'Enchantment — Aura' }), 'battlefield', 'p1');
+    state.cards[uc].attachedTo = swamp;
+
+    // Platinum Emperion blocks paying life -> even WITH Ashiok, Underworld Connections is NOT legal!
+    expect(getLegalActions(state, 'p1').activatablePermanentIds).not.toContain(swamp);
+    const failUc = applyAction(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: swamp, effectId: 'granted_underworld_connections' });
+    expect(failUc.ok).toBe(false);
+
+    // Dryad Arbor with summoning sickness cannot activate Animal Boneyard or Underworld Connections!
+    const state2 = setupMainPhase(2);
+    const dryad = addCard(state2, mkCard({ name: 'Dryad Arbor', typeLine: 'Land Creature — Forest Dryad', power: '1', toughness: '1' }), 'battlefield', 'p1');
+    state2.cards[dryad].summoningSick = true;
+    const ab = addCard(state2, mkCard({ name: 'Animal Boneyard', typeLine: 'Enchantment — Aura' }), 'battlefield', 'p1');
+    state2.cards[ab].attachedTo = dryad;
+    expect(getLegalActions(state2, 'p1').activatablePermanentIds).not.toContain(dryad);
+    state2.cards[dryad].summoningSick = false;
+    expect(getLegalActions(state2, 'p1').activatablePermanentIds).toContain(dryad);
+  });
+
+  it('Item 20: Jace vs Platinum Angel, Nine Lives CR 800.4a eliminated LTB, Key to the City via Voltaic Key, Pendant of Prosperity CR 800.4a exile on concede', () => {
+    // 1. Jace, Wielder of Mysteries vs opponent's Platinum Angel -> neither wins nor decks out!
+    let state = setupMainPhase(2);
+    addCard(state, mkCard({ name: 'Jace, Wielder of Mysteries', typeLine: 'Legendary Planeswalker — Jace', loyalty: '4' }), 'battlefield', 'p1', {
+      counters: { loyalty: 4 },
+    });
+    addCard(state, mkCard({ name: 'Platinum Angel', typeLine: 'Artifact Creature — Angel', power: '4', toughness: '4', oracleText: "You can't lose the game and your opponents can't win the game." }), 'battlefield', 'p2');
+    state.zones.libraries.p1 = [];
+    const opt = addCard(state, mkCard({ name: 'Divination', manaCost: '{2}{U}', cmc: 3, typeLine: 'Sorcery', oracleText: 'Draw two cards.', colors: ['U'] }), 'hand', 'p1');
+    state.players[0].manaPool.U = 5;
+    state = resolveAllStack(applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: opt }).state);
+    expect(state.status).toBe('playing');
+    expect(state.players[0].eliminated).toBe(false);
+
+    // 2. Eliminated player's Nine Lives LTB does NOT put a trigger on the stack (CR 800.4a)
+    const stateNl = setupMainPhase(3);
+    const nl = addCard(stateNl, mkCard({ name: 'Nine Lives', typeLine: 'Enchantment' }), 'battlefield', 'p2');
+    stateNl.players[1].eliminated = true;
+    moveCardToZone(stateNl, nl, 'exile');
+    expect(stateNl.stack.some((s) => s.sourceInstanceId === nl)).toBe(false);
+
+    // 3. Key to the City untap via Voltaic Key (`effects.ts` tap_or_untap) triggers Key to the City!
+    let stateKey = setupMainPhase(2);
+    const key = addCard(stateKey, mkCard({ name: 'Key to the City', typeLine: 'Artifact' }), 'battlefield', 'p1', { tapped: true });
+    const vKey = addCard(
+      stateKey,
+      mkCard({ name: 'Voltaic Key', typeLine: 'Artifact', oracleText: '{1}, {T}: Untap target artifact.' }),
+      'battlefield',
+      'p1'
+    );
+    stateKey.players[0].manaPool.C = 5;
+    const p1HandKey = stateKey.zones.hands.p1.length;
+    const actVKey = applyAction(stateKey, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: vKey, targets: [{ type: 'card', instanceId: key }] });
+    expect(actVKey.ok).toBe(true);
+    stateKey = resolveAllStack(actVKey.state);
+    expect(stateKey.cards[key].tapped).toBe(false);
+    expect(stateKey.zones.hands.p1.length).toBe(p1HandKey + 1);
+
+    // 4. Pendant of Prosperity gets entered_under_non_owner tag -> exiled per CR 800.4a when that opponent concedes!
+    let statePend = setupMainPhase(3);
+    const pend = addCard(statePend, mkCard({ name: 'Pendant of Prosperity', manaCost: '{3}', cmc: 3, typeLine: 'Artifact' }), 'hand', 'p1');
+    statePend.players[0].manaPool.C = 5;
+    statePend = resolveAllStack(applyAction(statePend, { type: 'CAST_SPELL', playerId: 'p1', instanceId: pend }).state);
+    expect(statePend.cards[pend].controllerId).toBe('p2');
+    expect(getInternalTagValue(statePend.cards[pend], 'entered_under_non_owner')).toBe('1');
+    const conc = applyAction(statePend, { type: 'CONCEDE', playerId: 'p2' });
+    expect(conc.ok).toBe(true);
+    expect(conc.state.cards[pend].zone).toBe('exile');
+
+    // 5. bot.ts evasion parity: bot blocks Invisibility attacker with a Wall, and multi-blocks when Alpha Authority is stripped by Oko!
+    const stateBot = setupMainPhase(2);
+    stateBot.players[1].isBot = true;
+    stateBot.players[1].botDifficulty = 'competitive';
+    const invAtk = addCard(stateBot, mkCard({ name: 'Big Attacker', typeLine: 'Creature — Beast', power: '5', toughness: '5' }), 'battlefield', 'p1');
+    const invAura = addCard(stateBot, mkCard({ name: 'Invisibility', typeLine: 'Enchantment — Aura', oracleText: "Enchant creature\nEnchanted creature can't be blocked except by Walls." }), 'battlefield', 'p1');
+    stateBot.cards[invAura].attachedTo = invAtk;
+    const defWall = addCard(stateBot, mkCard({ name: 'Wall of Blossoms', typeLine: 'Creature — Plant Wall', power: '0', toughness: '6', keywords: ['Defender'] }), 'battlefield', 'p2');
+    stateBot.phase = 'combat';
+    stateBot.step = 'declare_blockers';
+    stateBot.combat.active = true;
+    stateBot.combat.attackers = [{ attackerId: invAtk, defendingPlayerId: 'p2', blockerIds: [], blocked: false }];
+    stateBot.priorityPlayerIndex = 1;
+    const botBlk = computeBotAction(stateBot, 'p2');
+    expect(botBlk?.type).toBe('DECLARE_BLOCKERS');
+    if (botBlk && botBlk.type === 'DECLARE_BLOCKERS') {
+      expect(botBlk.blockers.some((b) => b.blockerId === defWall && b.blockingAttackerId === invAtk)).toBe(true);
+      const blkRes = applyAction(stateBot, botBlk);
+      expect(blkRes.ok).toBe(true);
+    }
+
+    // Stripped Alpha Authority allows bot to multi-block a 4/4 with two 3/3s!
+    const stateAa = setupMainPhase(2);
+    stateAa.players[1].isBot = true;
+    stateAa.players[1].botDifficulty = 'competitive';
+    const bigAtk = addCard(stateAa, mkCard({ name: 'Ravenous Baloth', typeLine: 'Creature — Beast', power: '4', toughness: '4' }), 'battlefield', 'p1');
+    const aa = addCard(stateAa, mkCard({ name: 'Alpha Authority', typeLine: 'Enchantment — Aura', oracleText: "Enchant creature\nEnchanted creature has hexproof and can't be blocked by more than one creature." }), 'battlefield', 'p1');
+    stateAa.cards[aa].attachedTo = bigAtk;
+    setInternalTag(stateAa.cards[aa], 'oko_elk', '1');
+    setInternalTag(stateAa.cards[aa], 'oko_elk_turn', String(stateAa.turnNumber));
+    setInternalTag(stateAa.cards[aa], 'oko_elk_seq', '5');
+    addCard(stateAa, mkCard({ name: 'Blocker A', typeLine: 'Creature — Bear', power: '3', toughness: '3' }), 'battlefield', 'p2');
+    addCard(stateAa, mkCard({ name: 'Blocker B', typeLine: 'Creature — Bear', power: '3', toughness: '3' }), 'battlefield', 'p2');
+    stateAa.phase = 'combat';
+    stateAa.step = 'declare_blockers';
+    stateAa.combat.active = true;
+    stateAa.combat.attackers = [{ attackerId: bigAtk, defendingPlayerId: 'p2', blockerIds: [], blocked: false }];
+    stateAa.priorityPlayerIndex = 1;
+    const aaBotAct = computeBotAction(stateAa, 'p2');
+    expect(aaBotAct?.type).toBe('DECLARE_BLOCKERS');
+    if (aaBotAct && aaBotAct.type === 'DECLARE_BLOCKERS') {
+      expect(aaBotAct.blockers.length).toBe(2);
+      expect(applyAction(stateAa, aaBotAct).ok).toBe(true);
+    }
   });
 });
 

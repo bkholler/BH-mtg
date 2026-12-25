@@ -257,6 +257,7 @@ interface PrecomputedCreatureStats {
   faceDown: boolean;
   colors: ManaColor[];
   isArtifact: boolean;
+  isWall: boolean;
   abilitiesRemoved: boolean;
   flying: boolean;
   reach: boolean;
@@ -288,6 +289,7 @@ interface BotCombatContext {
   stats: Map<string, PrecomputedCreatureStats>;
   landSubtypesByPlayer: Map<string, Set<string>>;
   attachedUnblockable: Set<string>;
+  attachedWallsOnly: Set<string>;
   attachedProtTexts: Map<string, string[]>;
   untappedBlockersByPlayer: Map<string, string[]>;
 }
@@ -361,6 +363,7 @@ function buildBotCombatContext(
   const stats = new Map<string, PrecomputedCreatureStats>();
   const landSubtypesByPlayer = new Map<string, Set<string>>();
   const attachedUnblockable = new Set<string>();
+  const attachedWallsOnly = new Set<string>();
   const attachedProtTexts = new Map<string, string[]>();
   const untappedBlockersByPlayer = new Map<string, string[]>();
   const botReadBatch = {};
@@ -394,8 +397,13 @@ function buildBotCombatContext(
         const attName = c.card.name.toLowerCase();
         const attOracle = getActiveOracleLower(c);
         if (
+          attName === 'invisibility' ||
+          /(?:equipped|enchanted) creature[^.\n]*\bcan't be blocked except by walls\b/.test(attOracle)
+        ) {
+          attachedWallsOnly.add(c.attachedTo);
+        } else if (
           attName === 'whispersilk cloak' ||
-          /(?:equipped|enchanted) creature can't be blocked\b/.test(attOracle)
+          /(?:equipped|enchanted) creature[^.\n]*\bcan't be blocked(?!\s+(?:except|by))/.test(attOracle)
         ) {
           attachedUnblockable.add(c.attachedTo);
         }
@@ -408,8 +416,8 @@ function buildBotCombatContext(
       }
     }
 
-    if (!isActiveCreature(c, state.turnNumber)) continue;
-    if (chars && !chars.isCreature) continue;
+    const effIsCreature = chars ? chars.isCreature : isActiveCreature(c, state.turnNumber);
+    if (!effIsCreature) continue;
 
     const pt = blockCtx ? blockCtx.getPT(id) : getEffectivePowerToughness(state, id, boardLayerMap, botReadBatch);
     const kws = blockCtx ? blockCtx.getKeywords(id) : getEffectiveKeywords(state, id, boardLayerMap, botReadBatch);
@@ -473,6 +481,9 @@ function buildBotCombatContext(
       faceDown: Boolean(c.faceDown),
       colors: chars ? chars.colors : c.faceDown ? [] : c.card.colors,
       isArtifact: chars ? chars.isArtifact : c.faceDown ? false : isArtifact(c.card),
+      isWall: chars
+        ? chars.subtypes.some((s) => s.toLowerCase() === 'wall')
+        : !c.faceDown && c.card.typeLine.toLowerCase().includes('wall'),
       abilitiesRemoved,
       flying: hasKeyword(kws, 'flying'),
       reach: hasKeyword(kws, 'reach'),
@@ -513,6 +524,7 @@ function buildBotCombatContext(
     stats,
     landSubtypesByPlayer,
     attachedUnblockable,
+    attachedWallsOnly,
     attachedProtTexts,
     untappedBlockersByPlayer,
   };
@@ -528,6 +540,9 @@ function canCreatureBlockFast(ctx: BotCombatContext, blockerId: string, attacker
   if (blk.tapped || blk.decayed || blk.cantBlockBySelf) return false;
 
   if (atk.unblockable || atk.unblockableBySelf || ctx.attachedUnblockable.has(attackerId)) {
+    return false;
+  }
+  if (ctx.attachedWallsOnly.has(attackerId) && !blk.isWall) {
     return false;
   }
   if (atk.powerLteCap !== null && blk.rawPower <= atk.powerLteCap) return false;
@@ -2013,7 +2028,8 @@ function computeBotBlockers(
   difficulty: BotDifficulty,
   ctx: BotCombatContext,
   availableBlockers: string[],
-  canBlock: (blockerId: string, attackerId: string) => boolean
+  canBlock: (blockerId: string, attackerId: string) => boolean,
+  boardLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
 ): Array<{ blockerId: string; blockingAttackerId: string }> {
   const incoming = state.combat.attackers.filter((a) => a.defendingPlayerId === bot.id);
   if (incoming.length === 0 || availableBlockers.length === 0) return [];
@@ -2052,7 +2068,7 @@ function computeBotBlockers(
     const maxOnePerAttacker = state.zones.battlefield.some((aid) => {
       const a = state.cards[aid];
       if (!a || isPhasedOut(a) || a.faceDown || a.attachedTo !== atk.attackerId) return false;
-      if (ctx.stats.get(aid)?.abilitiesRemoved) return false;
+      if (boardLayerMap?.[aid]?.abilitiesRemoved) return false;
       return a.card.name.trim().toLowerCase() === 'alpha authority';
     });
     return {
@@ -4824,7 +4840,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       const canBlock = (bid: string, atkId: string) =>
         canCreatureBlockAttacker(state, bid, atkId, boardLayerMap, blockCtx);
 
-      const blocks = computeBotBlockers(state, bot, difficulty, ctx, availableBlockers, canBlock);
+      const blocks = computeBotBlockers(state, bot, difficulty, ctx, availableBlockers, canBlock, boardLayerMap);
       return {
         type: 'DECLARE_BLOCKERS',
         playerId: botPlayerId,

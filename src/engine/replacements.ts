@@ -1609,7 +1609,8 @@ export function applyDamageReplacements(
   target: { kind: 'player' | 'creature'; id: string },
   amount: number,
   isCombat: boolean,
-  skipDeflectingPalm = false
+  skipDeflectingPalm = false,
+  sourceCard?: CardData | null
 ): DamageReplacementResult {
   if (amount <= 0) {
     return { finalAmount: 0, prevented: false, appliedSources: [] };
@@ -1738,10 +1739,11 @@ export function applyDamageReplacements(
     }
 
     // Sword of Wealth and Power (CR 702.16e): Protection from instants and from sorceries prevents damage from instant/sorcery sources
-    if (target.kind === 'creature' && sourceInstanceId) {
-      const srcForProt = state.cards[sourceInstanceId];
+    // Also inspects `sourceCard` so spell copies on the stack with `sourceInstanceId: ''` are still prevented!
+    if (target.kind === 'creature' && (sourceInstanceId || sourceCard)) {
+      const srcCardForProt = sourceCard ?? (sourceInstanceId ? state.cards[sourceInstanceId]?.card : undefined);
       const tgtComp = computed[target.id];
-      const srcTl = srcForProt?.card.typeLine.toLowerCase() ?? '';
+      const srcTl = srcCardForProt?.typeLine.toLowerCase() ?? '';
       const srcIsInst = srcTl.includes('instant');
       const srcIsSorc = srcTl.includes('sorcery');
       if (

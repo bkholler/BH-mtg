@@ -56,6 +56,7 @@ import {
   removePermanentFromCombat,
   setInternalTag,
   shufflePlayerLibrary,
+  tryApplyUmbraArmor,
 } from './sba';
 
 /** Emit `counters_put` trigger safely from extended handlers (e.g. Vigor preventing damage into +1/+1 counters). */
@@ -1657,23 +1658,45 @@ export function executeExtendedScriptedHandler(
       return true;
     }
 
-    moveCardToZone(state, target.instanceId, isExile ? 'exile' : 'graveyard', {
-      events,
-      onDied: isExile
-        ? undefined
-        : (deadId, deadCtrl, prevFace) =>
-            cb.fireTrigger(
-              state,
-              'dies',
-              {
-                sourceInstanceId: deadId,
-                actorPlayerId: deadCtrl,
-                previousActiveFaceIndex: prevFace,
-                destroyedByPlayerId: controllerId,
-              },
-              events
-            ),
-    });
+    const savedByUmbra =
+      !isExile &&
+      tryApplyUmbraArmor(
+        state,
+        target.instanceId,
+        events,
+        (deadId, deadCtrl, prevFace) =>
+          cb.fireTrigger(
+            state,
+            'dies',
+            {
+              sourceInstanceId: deadId,
+              actorPlayerId: deadCtrl,
+              previousActiveFaceIndex: prevFace,
+              destroyedByPlayerId: controllerId,
+            },
+            events
+          )
+      );
+
+    if (!savedByUmbra) {
+      moveCardToZone(state, target.instanceId, isExile ? 'exile' : 'graveyard', {
+        events,
+        onDied: isExile
+          ? undefined
+          : (deadId, deadCtrl, prevFace) =>
+              cb.fireTrigger(
+                state,
+                'dies',
+                {
+                  sourceInstanceId: deadId,
+                  actorPlayerId: deadCtrl,
+                  previousActiveFaceIndex: prevFace,
+                  destroyedByPlayerId: controllerId,
+                },
+                events
+              ),
+      });
+    }
 
     if (bonus === 'ape' || bonus === 'ape_3_3') {
       spawnTokens(
@@ -1997,24 +2020,39 @@ export function executeExtendedScriptedHandler(
           canTargetPermanent(state, tgt.instanceId, controllerId)
         ) {
           if (!hasKeyword(getEffectiveKeywords(state, tgt.instanceId), 'indestructible')) {
-            moveCardToZone(state, tgt.instanceId, 'graveyard', {
-              events,
-              onDied: (deadId, deadCtrl, prevFace) =>
-                cb.fireTrigger(
-                  state,
-                  'dies',
-                  {
-                    sourceInstanceId: deadId,
-                    actorPlayerId: deadCtrl,
-                    previousActiveFaceIndex: prevFace,
-                    destroyedByPlayerId: controllerId,
-                  },
-                  events
-                ),
-            });
-            const msg = `${stackItem.cardName} destroys ${tgt.card.name}.`;
-            events.push(msg);
-            appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: tgt.card.name });
+            const vbSaved = tryApplyUmbraArmor(state, tgt.instanceId, events, (deadId, deadCtrl, prevFace) =>
+              cb.fireTrigger(
+                state,
+                'dies',
+                {
+                  sourceInstanceId: deadId,
+                  actorPlayerId: deadCtrl,
+                  previousActiveFaceIndex: prevFace,
+                  destroyedByPlayerId: controllerId,
+                },
+                events
+              )
+            );
+            if (!vbSaved) {
+              moveCardToZone(state, tgt.instanceId, 'graveyard', {
+                events,
+                onDied: (deadId, deadCtrl, prevFace) =>
+                  cb.fireTrigger(
+                    state,
+                    'dies',
+                    {
+                      sourceInstanceId: deadId,
+                      actorPlayerId: deadCtrl,
+                      previousActiveFaceIndex: prevFace,
+                      destroyedByPlayerId: controllerId,
+                    },
+                    events
+                  ),
+              });
+              const msg = `${stackItem.cardName} destroys ${tgt.card.name}.`;
+              events.push(msg);
+              appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: tgt.card.name });
+            }
           } else {
             const msg = `${tgt.card.name} is indestructible and survives ${stackItem.cardName}.`;
             events.push(msg);
@@ -2050,6 +2088,7 @@ export function executeExtendedScriptedHandler(
             activeFaceIndex: c.activeFaceIndex,
           }));
         const toDestroy: CardInstance[] = [];
+        const vbSavedHostIds = new Set<string>();
         for (const id of [...state.zones.battlefield]) {
           const c = state.cards[id];
           if (!c || isPhasedOut(c) || c.faceDown || c.controllerId === controllerId || !isArtifact(c.card)) continue;
@@ -2057,14 +2096,40 @@ export function executeExtendedScriptedHandler(
             toDestroy.push(c);
           }
         }
-        const simultaneousDiedIds = new Set(toDestroy.map((c) => c.instanceId));
+        // CR 702.89a: Apply Umbra Armor replacements BEFORE moving any simultaneously destroyed artifacts off the battlefield!
+        for (const c of toDestroy) {
+          if (
+            tryApplyUmbraArmor(
+              state,
+              c.instanceId,
+              events,
+              (deadId, deadCtrl, prevFace) =>
+                cb.fireTrigger(
+                  state,
+                  'dies',
+                  {
+                    sourceInstanceId: deadId,
+                    actorPlayerId: deadCtrl,
+                    previousActiveFaceIndex: prevFace,
+                    destroyedByPlayerId: controllerId,
+                  },
+                  events
+                ),
+              wipeLayerMap
+            )
+          ) {
+            vbSavedHostIds.add(c.instanceId);
+          }
+        }
+        const finalToDestroy = toDestroy.filter((c) => !vbSavedHostIds.has(c.instanceId) && c.zone === 'battlefield');
+        const simultaneousDiedIds = new Set(finalToDestroy.map((c) => c.instanceId));
         const actuallyDied: Array<{
           instanceId: string;
           controllerId: string;
           abilitiesRemoved?: boolean;
           previousActiveFaceIndex?: number;
         }> = [];
-        for (const c of toDestroy) {
+        for (const c of finalToDestroy) {
           const isTok = Boolean(c.isToken);
           const abilitiesRemoved = Boolean(c.faceDown || wipeLayerMap?.[c.instanceId]?.abilitiesRemoved);
           moveCardToZone(state, c.instanceId, 'graveyard', {
@@ -3606,7 +3671,22 @@ export function executeExtendedScriptedHandler(
     if (target) {
       const victimId = target.controllerId;
       const kws = getEffectiveKeywords(state, target.instanceId);
-      if (!hasKeyword(kws, 'indestructible')) {
+      if (
+        !hasKeyword(kws, 'indestructible') &&
+        !tryApplyUmbraArmor(state, target.instanceId, events, (deadId, deadCtrl, prevFace) =>
+          cb.fireTrigger(
+            state,
+            'dies',
+            {
+              sourceInstanceId: deadId,
+              actorPlayerId: deadCtrl,
+              previousActiveFaceIndex: prevFace,
+              destroyedByPlayerId: controllerId,
+            },
+            events
+          )
+        )
+      ) {
         moveCardToZone(state, target.instanceId, 'graveyard', {
           events,
           onDied: (deadId, deadCtrl, prevFace) =>

@@ -702,19 +702,6 @@ const FDTOMLIN_NON_CREATURE_ENTRIES: Array<[string, EffectFactory]> = [
         [{ type: 'equip', cost: '{1}{R}' }],
         'Equip {1}{R}'
       ),
-      spellEff(
-        'f1_sweeping_cleave_adv',
-        [
-          {
-            type: 'pump_until_eot',
-            power: 0,
-            toughness: 0,
-            keywords: ['Double strike'],
-            target: 'target_creature',
-          },
-        ],
-        'Target creature you control gains double strike until end of turn.'
-      ),
     ],
   ],
 

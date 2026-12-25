@@ -874,6 +874,18 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
   if (instance.zone === 'battlefield' && instance.notes?.includes(`__animated_land_eot:${turnNumber}:`)) {
     return true;
   }
+  if (
+    instance.zone === 'battlefield' &&
+    instance.notes &&
+    (instance.notes.includes('__oko_elk:1') ||
+      instance.notes.includes(`__animated_creature_turn:${turnNumber}:`) ||
+      instance.notes.includes(`__animated_creature_turn:${turnNumber} |`) ||
+      instance.notes.endsWith(`__animated_creature_turn:${turnNumber}`) ||
+      instance.notes.includes(`__cursed_mirror_copy_turn:${turnNumber} |`) ||
+      instance.notes.endsWith(`__cursed_mirror_copy_turn:${turnNumber}`))
+  ) {
+    return true;
+  }
   if (instance.zone === 'battlefield' && instance.notes?.includes('__pt_equals_own_lands:1')) {
     return true;
   }
@@ -1242,6 +1254,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             inst.notes.includes('__enduring_enchantment_only') ||
             inst.notes.includes('__added_subtype_bear') ||
             inst.notes.includes('__animated_land_eot') ||
+            inst.notes.includes('__animated_creature_turn:') ||
             inst.notes.includes('__not_a_creature') ||
             inst.notes.includes('polymorphists_jest_turn:') ||
             inst.notes.includes('liquimetal_artifact_turn:') ||
@@ -1293,6 +1306,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             perm.notes.includes('__enduring_enchantment_only') ||
             perm.notes.includes('__added_subtype_bear') ||
             perm.notes.includes('__animated_land_eot') ||
+            perm.notes.includes('__animated_creature_turn:') ||
             perm.notes.includes('grave_betrayal_zombie') ||
             perm.notes.includes('storm_of_souls_spirit') ||
             perm.notes.includes('__not_a_creature') ||
@@ -1369,6 +1383,7 @@ export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
             perm.notes.includes('__enduring_enchantment_only') ||
             perm.notes.includes('__added_subtype_bear') ||
             perm.notes.includes('__animated_land_eot') ||
+            perm.notes.includes('__animated_creature_turn:') ||
             perm.notes.includes('grave_betrayal_zombie') ||
             perm.notes.includes('storm_of_souls_spirit') ||
             perm.notes.includes('__not_a_creature') ||

@@ -288,14 +288,21 @@ export function tryApplyUmbraArmor(
     if (!hasUmbra) continue;
     target.damageMarked = 0;
     removeInternalTag(target, 'deathtouch_damaged');
-    const msg = `Umbra armor: ${aura.card.name} is destroyed instead of ${target.card.name} (all damage removed).`;
+    // CR 702.89a + CR 702.12b: If the Umbra Armor Aura itself has Indestructible, it STILL replaces
+    // destroying the host and removes all damage from the host, while the indestructible Aura stays on the battlefield!
+    const auraIndestructible = hasKeyword(getEffectiveKeywords(state, bfId, layerMap), 'indestructible');
+    const msg = auraIndestructible
+      ? `Umbra armor: ${aura.card.name} is indestructible and remains on the battlefield while saving ${target.card.name} (all damage removed).`
+      : `Umbra armor: ${aura.card.name} is destroyed instead of ${target.card.name} (all damage removed).`;
     events.push(msg);
     appendLog(state, 'zone', msg, {
       actorPlayerId: aura.controllerId,
       cardName: aura.card.name,
       instanceId: bfId,
     });
-    moveCardToZone(state, bfId, 'graveyard', { events, onDied });
+    if (!auraIndestructible) {
+      moveCardToZone(state, bfId, 'graveyard', { events, onDied });
+    }
     return true;
   }
   return false;
@@ -315,6 +322,11 @@ export function payLifeWithAshiokReplacement(
   const player = state.players.find((p) => p.id === playerId && !p.eliminated);
   if (!player) return { paid: false, exiledInstead: 0 };
   if (amount <= 0) return { paid: true, exiledInstead: 0 };
+
+  // CR 119.4: A player whose life total can't change (Platinum Emperion / Teferi's Protection) cannot pay life > 0,
+  // so there is no life-payment event for Ashiok, Wicked Manipulator to replace!
+  const lifeRep = applyLifeChangeReplacements(state, playerId, -amount);
+  if (lifeRep.blocked) return { paid: false, exiledInstead: 0 };
 
   const layerMap =
     hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
@@ -340,8 +352,6 @@ export function payLifeWithAshiokReplacement(
   }
 
   if (player.life < amount) return { paid: false, exiledInstead: 0 };
-  const lifeRep = applyLifeChangeReplacements(state, playerId, -amount);
-  if (lifeRep.blocked) return { paid: false, exiledInstead: 0 };
   player.life += lifeRep.finalDelta;
   recordTurnLifeChange(state, playerId, lifeRep.finalDelta);
   return { paid: true, exiledInstead: 0 };
@@ -665,6 +675,9 @@ function applyEntersWithCountersAndAsEntersReplacements(
     const opp = state.players.find((p) => p.id !== controllerId && !p.eliminated);
     if (opp) {
       card.controllerId = opp.id;
+      if (card.controllerId !== card.ownerId) {
+        setInternalTag(card, 'entered_under_non_owner', '1');
+      }
     }
   }
   // Spiked Corridor // Torture Pit: Unlock the cast door (CR 709.5)
@@ -2324,7 +2337,10 @@ export function moveCardToZone(
     removeInternalTag(card, 'not_a_creature');
     removeInternalTag(card, 'chosen_player');
     removeInternalTag(card, 'chosen_color');
+    removeInternalTag(card, 'chosen_land_type');
+    removeInternalTag(card, 'enchanted_player');
     removeInternalTag(card, 'animated_land_eot');
+    removeInternalTag(card, 'animated_creature_turn');
     removeInternalTag(card, 'noted_types');
     removeInternalTag(card, 'echo_pending');
     removeInternalTag(card, 'control_while_source_controlled');
@@ -2737,6 +2753,11 @@ export function moveCardToZone(
         removeInternalTag(card, 'oko_elk_seq');
         removeInternalTag(card, 'minas_morgul_wraith');
         removeInternalTag(card, 'cursed_mirror_copy_turn');
+        removeInternalTag(card, 'animated_creature_turn');
+        removeInternalTag(card, 'chosen_land_type');
+        if (!card.attachedTo || !state.players.some((p) => p.id === card.attachedTo)) {
+          removeInternalTag(card, 'enchanted_player');
+        }
         removeInternalTag(card, 'room_door_0');
         removeInternalTag(card, 'room_door_1');
         removeInternalTag(card, 'imprinted_card_id');
@@ -3792,11 +3813,23 @@ export function canTargetPermanent(
   state: GameState,
   targetInstanceId: string,
   sourceControllerId: string,
-  precomputedLayerMap?: Record<string, { keywords: string[]; abilitiesRemoved: boolean }> | null,
+  precomputedLayerMap?: Record<string, { keywords: string[]; abilitiesRemoved: boolean; isCreature?: boolean }> | null,
   batchCacheKey?: object | null
 ): boolean {
   const target = state.cards[targetInstanceId];
   if (!target || target.zone !== 'battlefield' || isPhasedOut(target)) return false;
+
+  let lm: Record<string, { keywords: string[]; abilitiesRemoved: boolean; isCreature?: boolean }> | null | undefined =
+    precomputedLayerMap;
+  const getLm = () => {
+    if (lm === undefined) {
+      lm =
+        boardMayHaveAbilityRemoval(state) || hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+    }
+    return lm;
+  };
 
   // Shielding Plax: "Enchanted creature can't be the target of spells or abilities your opponents control."
   // (NOT Hexproof — ignores Glaring Spotlight / Nowhere to Run and checks Shielding Plax's controller!)
@@ -3804,27 +3837,45 @@ export function canTargetPermanent(
     const att = state.cards[bfId];
     if (!att || isPhasedOut(att) || att.faceDown || att.attachedTo !== targetInstanceId) continue;
     if (att.card.name.trim().toLowerCase() !== 'shielding plax') continue;
-    if (precomputedLayerMap?.[bfId]?.abilitiesRemoved) continue;
+    if (getLm()?.[bfId]?.abilitiesRemoved) continue;
     if (att.controllerId !== sourceControllerId) {
       return false;
     }
   }
 
-  const kws = getEffectiveKeywords(state, targetInstanceId, precomputedLayerMap, batchCacheKey);
+  const kws = getEffectiveKeywords(state, targetInstanceId, lm, batchCacheKey);
   if (hasKeyword(kws, 'shroud')) return false;
   if (hasKeyword(kws, 'hexproof') && target.controllerId !== sourceControllerId) {
     // Glaring Spotlight (your spells/abilities) & Nowhere to Run (ANY player's spells/abilities against its controller's opponents' creatures)
-    const hexproofBypassed =
-      isCreature(target.card) &&
-      state.zones.battlefield.some((bfId) => {
-        const p = state.cards[bfId];
-        if (!p || isPhasedOut(p) || p.faceDown) return false;
-        if (precomputedLayerMap?.[bfId]?.abilitiesRemoved) return false;
-        const pLow = p.card.name.trim().toLowerCase();
-        if (pLow === 'glaring spotlight' && p.controllerId === sourceControllerId) return true;
-        if (pLow === 'nowhere to run' && p.controllerId !== target.controllerId) return true;
-        return false;
-      });
+    let hasBypassCandidate = false;
+    for (const bfId of state.zones.battlefield) {
+      const p = state.cards[bfId];
+      if (!p || isPhasedOut(p) || p.faceDown) continue;
+      const pLow = p.card.name.trim().toLowerCase();
+      if (
+        (pLow === 'glaring spotlight' && p.controllerId === sourceControllerId) ||
+        (pLow === 'nowhere to run' && p.controllerId !== target.controllerId)
+      ) {
+        hasBypassCandidate = true;
+        break;
+      }
+    }
+    let hexproofBypassed = false;
+    if (hasBypassCandidate) {
+      const resolvedLm = getLm();
+      const targetIsCrea = resolvedLm?.[targetInstanceId]?.isCreature ?? isActiveCreature(target, state.turnNumber);
+      if (targetIsCrea) {
+        hexproofBypassed = state.zones.battlefield.some((bfId) => {
+          const p = state.cards[bfId];
+          if (!p || isPhasedOut(p) || p.faceDown) return false;
+          if (resolvedLm?.[bfId]?.abilitiesRemoved) return false;
+          const pLow = p.card.name.trim().toLowerCase();
+          if (pLow === 'glaring spotlight' && p.controllerId === sourceControllerId) return true;
+          if (pLow === 'nowhere to run' && p.controllerId !== target.controllerId) return true;
+          return false;
+        });
+      }
+    }
     if (!hexproofBypassed) return false;
   }
   return true;

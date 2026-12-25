@@ -1015,7 +1015,10 @@ export function getBlockIneligibilityReason(
           getActiveOracleText(att)
         )
       ) {
-        if (!hasInstanceSubtype(state, blocker, 'wall')) {
+        const blkIsWall = layerMap?.[blockerId]
+          ? layerMap[blockerId].subtypes.some((s) => s.toLowerCase() === 'wall')
+          : hasInstanceSubtype(state, blocker, 'wall');
+        if (!blkIsWall) {
           return 'Invisibility (can only be blocked by Walls)';
         }
       }
@@ -1035,7 +1038,10 @@ export function getBlockIneligibilityReason(
             getActiveOracleText(att)
           )
         ) {
-          if (!hasInstanceSubtype(state, blocker, 'wall')) {
+          const blkIsWall = layerMap?.[blockerId]
+            ? layerMap[blockerId].subtypes.some((s) => s.toLowerCase() === 'wall')
+            : hasInstanceSubtype(state, blocker, 'wall');
+          if (!blkIsWall) {
             return 'Invisibility (can only be blocked by Walls)';
           }
         }

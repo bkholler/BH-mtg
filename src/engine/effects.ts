@@ -52,7 +52,9 @@ import {
   getPlayerExperience,
   getRequiredTargetForDynamicScriptId,
   handleNoncombatCreatureDamageHooks,
+  hasPlatinumAngelEffect,
   isSpellUncounterable,
+  pushKeyToTheCityUntapTrigger,
   recordStackAffectedId,
 } from './dynamicRuntime';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
@@ -75,6 +77,7 @@ import {
 import {
   appendLog,
   canTargetPermanent,
+  canTargetPlayer,
   ensureTurnStats,
   getDeletedTokenCardSnapshot,
   getInstantSorceriesCastThisTurn,
@@ -428,6 +431,17 @@ export function drawCardsForPlayer(
           return nLow === 'laboratory maniac' || nLow === 'jace, wielder of mysteries';
         });
       if (winDrawerPerm) {
+        // CR 104.3b / CR 614.6: Platinum Angel on an opponent prevents you from winning via Jace / Lab Maniac,
+        // while still replacing the empty-library draw so you don't lose to deck-out!
+        const winBlockedByPlatinum = state.players.some(
+          (opp) => !opp.eliminated && opp.id !== playerId && hasPlatinumAngelEffect(state, opp.id)
+        );
+        if (winBlockedByPlatinum) {
+          const blkMsg = `${player.name} would win via ${winDrawerPerm.card.name}, but cannot win the game (Platinum Angel).`;
+          events.push(blkMsg);
+          appendLog(state, 'system', blkMsg, { actorPlayerId: playerId, cardName: winDrawerPerm.card.name });
+          return;
+        }
         state.winnerId = playerId;
         state.winnerIds = [playerId];
         state.status = 'finished';
@@ -714,7 +728,27 @@ export function applyNoMercyAndDissipationField(
 
   if (hasNoMercy && srcIsCrea && srcPerm.zone === 'battlefield') {
     const kws = getEffectiveKeywords(state, srcPerm.instanceId, layerMap);
-    if (!hasKeyword(kws, 'indestructible')) {
+    if (
+      !hasKeyword(kws, 'indestructible') &&
+      !tryApplyUmbraArmor(
+        state,
+        srcPerm.instanceId,
+        events,
+        (deadId, deadCtrl, prevFace) =>
+          fireTriggers(
+            state,
+            'dies',
+            {
+              sourceInstanceId: deadId,
+              actorPlayerId: deadCtrl,
+              previousActiveFaceIndex: prevFace,
+              destroyedByPlayerId: damagedPlayerId,
+            },
+            events
+          ),
+        layerMap
+      )
+    ) {
       moveCardToZone(state, srcPerm.instanceId, 'graveyard', {
         events,
         onDied: (deadId, deadCtrl, prevFace) =>
@@ -6025,6 +6059,21 @@ export function fireTriggers(
               !inheritedTargets.some((t) => t.type === 'card' && t.instanceId === context.sourceInstanceId)
             ) {
               inheritedTargets.unshift({ type: 'card', instanceId: context.sourceInstanceId });
+            } else if (
+              (effScriptsLow.includes('f1_curse_pierced_heart') ||
+                effScriptsLow.includes('f1_trespassers_curse') ||
+                effScriptsLow.includes('f1_paradox_haze') ||
+                effScriptsLow.includes('f1_curse_verbosity')) &&
+              !inheritedTargets.some((t) => t.type === 'player')
+            ) {
+              // CR 608.2h LKI snapshot: record enchanted player onto Curse trigger stackItem so destroying the Curse
+              // in response still resolves against the player it was enchanting!
+              const curseEnchPid =
+                getInternalTagValue(perm, 'enchanted_player') ??
+                (perm.attachedTo && state.players.some((p) => p.id === perm.attachedTo) ? perm.attachedTo : null);
+              if (curseEnchPid) {
+                inheritedTargets.push({ type: 'player', playerId: curseEnchPid });
+              }
             }
             let triggerXValue =
               condition === 'counters_put'
@@ -6846,6 +6895,9 @@ export function fireTriggers(
     ) {
       const compiled = compileCard(leftCard.card);
       const controllerId = context.actorPlayerId ?? leftCard.ownerId;
+      // CR 800.4a: Eliminated players cannot put LTB triggers (e.g. Nine Lives) onto the stack!
+      const ctrlPlayer = state.players.find((p) => p.id === controllerId);
+      if (!ctrlPlayer || ctrlPlayer.eliminated) return;
       const lkiFace =
         context.previousActiveFaceIndex ?? leftCard.lastKnownInfo?.activeFaceIndex ?? leftCard.activeFaceIndex ?? 0;
       const leftProbe: CardInstance = { ...leftCard, activeFaceIndex: lkiFace };
@@ -6881,6 +6933,15 @@ export function fireTriggers(
             : /\bpower\b/.test(dLow)
               ? Math.max(0, leftCard.lastKnownInfo ? leftCard.lastKnownInfo.power : parseStatNumber(leftCard.card.power))
               : undefined;
+        // CR 400.7: Snapshot Oblivion Ring's linked exiled card onto the LTB trigger StackItem before blink re-entry clears `oring_exiled_id`!
+        const selfLtbTargets: TargetRef[] = [];
+        const oringExiledId = getInternalTagValue(leftCard, 'oring_exiled_id');
+        if (
+          oringExiledId &&
+          eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_oring_return')
+        ) {
+          selfLtbTargets.push({ type: 'card', instanceId: oringExiledId });
+        }
         for (let lc = 0; lc < copies; lc++) {
           if (state.stack.length > 40) break;
           state.stack.push({
@@ -6891,7 +6952,7 @@ export function fireTriggers(
             cardName: leftCard.card.name,
             card: leftCard.card,
             abilityText: eff.description,
-            targets: [],
+            targets: selfLtbTargets.map((t) => ({ ...t })),
             xValue: selfLtbXValue,
             automationTier: eff.tier,
             compiledEffects: [eff],
@@ -7073,7 +7134,17 @@ function executeScriptedHandler(
       if (!target) return;
       const targetControllerId = target.controllerId;
       const kws = getEffectiveKeywords(state, target.instanceId);
-      if (!hasKeyword(kws, 'indestructible')) {
+      if (
+        !hasKeyword(kws, 'indestructible') &&
+        !tryApplyUmbraArmor(state, target.instanceId, events, (deadId, deadCtrl, prevFace) =>
+          fireTriggers(
+            state,
+            'dies',
+            { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+            events
+          )
+        )
+      ) {
         moveCardToZone(state, target.instanceId, 'graveyard', {
           events,
           onDied: (deadId, deadCtrl, prevFace) =>
@@ -7117,7 +7188,17 @@ function executeScriptedHandler(
       );
       if (!target) return;
       const kws = getEffectiveKeywords(state, target.instanceId);
-      if (!hasKeyword(kws, 'indestructible')) {
+      if (
+        !hasKeyword(kws, 'indestructible') &&
+        !tryApplyUmbraArmor(state, target.instanceId, events, (deadId, deadCtrl, prevFace) =>
+          fireTriggers(
+            state,
+            'dies',
+            { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+            events
+          )
+        )
+      ) {
         moveCardToZone(state, target.instanceId, 'graveyard', {
           events,
           onDied: (deadId, deadCtrl, prevFace) =>
@@ -7731,12 +7812,12 @@ function executeScriptedHandler(
         lifeBefore.set(p.id, p.life);
       }
 
-      // Snapshot untapped opponent creatures BEFORE handler execution to catch all tap-opponent-creature effects (Hylda / Sharae / Rhoda)!
-      const untappedOppCreaturesBefore: string[] = [];
+      // Snapshot ALL untapped creatures BEFORE handler execution to catch opponent taps & opponent self-taps (Hylda / Sharae / Solitary Sanctuary / Verity Circle / Rhoda)!
+      const untappedCreaturesBefore: string[] = [];
       for (const bfId of state.zones.battlefield) {
         const c = state.cards[bfId];
-        if (c && !c.tapped && !isPhasedOut(c) && c.controllerId !== controllerId && isActiveCreature(c, state.turnNumber)) {
-          untappedOppCreaturesBefore.push(bfId);
+        if (c && !c.tapped && !isPhasedOut(c) && isActiveCreature(c, state.turnNumber)) {
+          untappedCreaturesBefore.push(bfId);
         }
       }
       const loseLifeEmittedAmount = new Map<string, number>();
@@ -7765,8 +7846,8 @@ function executeScriptedHandler(
       if (!handledExt) {
         executeDynamicScriptedHandler(state, effectiveScriptId, stackItem, events, cb);
       }
-      // Fire Hylda / Sharae / Rhoda for every previously-untapped opponent creature tapped by this spell/ability!
-      for (const tappedId of untappedOppCreaturesBefore) {
+      // Fire Hylda / Sharae / Solitary Sanctuary / Verity Circle / Rhoda for every previously-untapped creature tapped by this spell/ability!
+      for (const tappedId of untappedCreaturesBefore) {
         const c = state.cards[tappedId];
         if (c && c.zone === 'battlefield' && c.tapped) {
           fireTapOpponentCreatureTriggers(state, controllerId, tappedId, events);
@@ -7949,7 +8030,9 @@ function executeAction(
           stackItem.sourceInstanceId,
           { kind: 'creature', id: c.instanceId },
           dmgAmount,
-          false
+          false,
+          false,
+          stackItem.card
         );
         if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
           const vt = state.cards[rep.vigorTargetId];
@@ -8050,7 +8133,9 @@ function executeAction(
           stackItem.sourceInstanceId,
           { kind: 'player', id: p.id },
           dmgAmount,
-          false
+          false,
+          false,
+          stackItem.card
         );
         if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
           const vt = state.cards[rep.vigorTargetId];
@@ -8077,6 +8162,7 @@ function executeAction(
           recordCreatureDamagedBySource(state, redir, stackItem.sourceInstanceId);
           if (deathtouch) setInternalTag(redir, 'deathtouch_damaged', '1');
           totalDealt += rep.finalAmount;
+          fireSpiritLinkDamageTriggers(state, stackItem.sourceInstanceId, rep.finalAmount, events);
           handleNoncombatCreatureDamageHooks(state, redir, rep.finalAmount, events, {
             drawCards: drawCardsForPlayer,
             fireTrigger: fireTriggers,
@@ -8099,6 +8185,7 @@ function executeAction(
         }
         totalDealt += rep.finalAmount;
         events.push(`${stackItem.cardName} deals ${rep.finalAmount} damage to ${p.name}.`);
+        fireSpiritLinkDamageTriggers(state, stackItem.sourceInstanceId, rep.finalAmount, events);
         fireSunDropletDamageTriggers(state, p.id, rep.finalAmount, events);
         applyNoMercyAndDissipationField(state, stackItem.sourceInstanceId, p.id, events);
       };
@@ -8155,7 +8242,9 @@ function executeAction(
               stackItem.sourceInstanceId,
               { kind: 'creature', id: targetCard.instanceId },
               dmgAmount,
-              false
+              false,
+              false,
+              stackItem.card
             );
             if (rep.reflectedDamage) {
               applyReflectedDamageChain(rep.reflectedDamage);
@@ -8176,6 +8265,7 @@ function executeAction(
                 recordCreatureDamagedBySource(state, redir, stackItem.sourceInstanceId);
                 if (deathtouch) setInternalTag(redir, 'deathtouch_damaged', '1');
                 totalDealt += rep.finalAmount;
+                fireSpiritLinkDamageTriggers(state, stackItem.sourceInstanceId, rep.finalAmount, events);
                 handleNoncombatCreatureDamageHooks(state, redir, rep.finalAmount, events, {
                   drawCards: drawCardsForPlayer,
                   fireTrigger: fireTriggers,
@@ -8191,6 +8281,7 @@ function executeAction(
                 );
                 events.push(...pwRes.events);
                 totalDealt += rep.finalAmount;
+                fireSpiritLinkDamageTriggers(state, stackItem.sourceInstanceId, rep.finalAmount, events);
               }
             }
           } else {
@@ -8311,12 +8402,20 @@ function executeAction(
           abilitiesRemoved: boolean;
           previousActiveFaceIndex?: number;
         }> = [];
+        // CR 702.89a: Evaluate Umbra Armor replacements on the ENTIRE simultaneous destruction set BEFORE
+        // moving any destroyed Auras off the battlefield (so Planar Cleansing still saves the host even if
+        // Felidar Umbra appears earlier in `battlefield[]`!).
+        const destroyCandidates: CardInstance[] = [];
         for (const perm of dyingPerms) {
           const kws = getEffectiveKeywords(state, perm.instanceId, layerMap);
           if (hasKeyword(kws, 'indestructible')) {
             events.push(`${perm.card.name} is indestructible and cannot be destroyed.`);
             continue;
           }
+          destroyCandidates.push(perm);
+        }
+        const umbraSavedHostIds = new Set<string>();
+        for (const perm of destroyCandidates) {
           if (
             tryApplyUmbraArmor(
               state,
@@ -8337,8 +8436,11 @@ function executeAction(
               layerMap
             )
           ) {
-            continue;
+            umbraSavedHostIds.add(perm.instanceId);
           }
+        }
+        for (const perm of destroyCandidates) {
+          if (umbraSavedHostIds.has(perm.instanceId) || perm.zone !== 'battlefield') continue;
           const isTok = perm.isToken;
           const selfAbilitiesRemoved = Boolean(perm.faceDown || layerMap?.[perm.instanceId]?.abilitiesRemoved);
           moveCardToZone(state, perm.instanceId, 'graveyard', {
@@ -9061,10 +9163,9 @@ function executeAction(
       if (target && target.zone === 'battlefield') {
         const wantTapped = act.mode === 'tap';
         const changed = target.tapped !== wantTapped;
-        const wasUntappedOppCreature =
+        const wasUntappedCreature =
           wantTapped &&
           !target.tapped &&
-          target.controllerId !== controllerId &&
           isActiveCreature(target, state.turnNumber);
         target.tapped = wantTapped;
         const msg = changed
@@ -9072,8 +9173,11 @@ function executeAction(
           : `${target.card.name} is already ${wantTapped ? 'tapped' : 'untapped'}.`;
         events.push(msg);
         appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: target.card.name });
-        if (wasUntappedOppCreature) {
+        if (wasUntappedCreature) {
           fireTapOpponentCreatureTriggers(state, controllerId, target.instanceId, events);
+        }
+        if (!wantTapped && changed) {
+          pushKeyToTheCityUntapTrigger(state, target);
         }
       }
       return undefined;
@@ -9099,6 +9203,14 @@ function executeAction(
           if (sacCount >= act.count) break;
           const c = state.cards[id];
           if (!c || isPhasedOut(c) || c.controllerId !== p.id) continue;
+          // Hithlain Rope: "Hithlain Rope can't be sacrificed."
+          if (
+            !c.faceDown &&
+            !sacLm?.[id]?.abilitiesRemoved &&
+            (sacLm?.[id]?.activeName ?? c.card.name).trim().toLowerCase() === 'hithlain rope'
+          ) {
+            continue;
+          }
           const cChars = sacLm?.[id];
           const isCrea = cChars ? cChars.isCreature : isActiveCreature(c, state.turnNumber);
           const isArt = cChars ? cChars.isArtifact : isArtifact(c.card);
@@ -9247,6 +9359,15 @@ function hasAnyLegalTargetOnResolution(
           : null;
       }
       if (!canTargetPermanent(state, ref.instanceId, stackItem.controllerId, resLayerMap)) continue;
+      if (stackItem.kind === 'spell' && stackItem.card) {
+        const tgtKws = getEffectiveKeywords(state, ref.instanceId, resLayerMap);
+        if (
+          (isInstant(stackItem.card) && hasKeyword(tgtKws, 'protection from instants')) ||
+          (isSorcery(stackItem.card) && hasKeyword(tgtKws, 'protection from sorceries'))
+        ) {
+          continue;
+        }
+      }
       const chars = resLayerMap?.[card.instanceId];
       const isCrea = chars ? chars.isCreature : isActiveCreature(card, state.turnNumber);
       const isArt = chars ? chars.isArtifact : isArtifact(card.card);
@@ -9338,7 +9459,10 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
       if (isPlayerAura) {
         const playerRef = item.targets.find((ref): ref is { type: 'player'; playerId: string } => {
           if (ref.type !== 'player') return false;
-          return state.players.some((p) => p.id === ref.playerId && !p.eliminated);
+          return (
+            state.players.some((p) => p.id === ref.playerId && !p.eliminated) &&
+            canTargetPlayer(state, ref.playerId, item.controllerId)
+          );
         });
         if (!playerRef) {
           moveCardToZone(state, cardInst.instanceId, 'graveyard', { events });
@@ -9355,6 +9479,7 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
           return { events };
         }
         cardInst.attachedTo = playerRef.playerId;
+        setInternalTag(cardInst, 'enchanted_player', playerRef.playerId);
         setInternalTag(cardInst, 'attached_turn', String(state.turnNumber));
         setInternalTag(cardInst, 'attached_seq', String(state.actionSequence));
       } else if (isAura(cardInst.card) && !isGraveyardReanimationAura) {
@@ -10354,6 +10479,19 @@ export function getRequiredTargetKindForCard(
 ): RequiredTargetKind | null {
   if (!includeTriggered && !includeActivated && isAura(card)) {
     return getAuraRequiredTargetKind(card);
+  }
+  // Adventure permanent front-face casts (e.g. Two-Handed Axe // Sweeping Cleave) never require cast targets
+  if (!includeTriggered && !includeActivated && card.typeLine.toLowerCase().includes('adventure')) {
+    const frontTl = (card.cardFaces?.[0]?.typeLine ?? card.typeLine.split('//')[0] ?? '').toLowerCase();
+    if (
+      frontTl.includes('creature') ||
+      frontTl.includes('artifact') ||
+      frontTl.includes('enchantment') ||
+      frontTl.includes('planeswalker') ||
+      frontTl.includes('battle')
+    ) {
+      return null;
+    }
   }
   const fromEffects = getRequiredTargetKind(effects, includeTriggered, includeActivated);
   if (fromEffects) return fromEffects;

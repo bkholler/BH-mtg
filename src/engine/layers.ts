@@ -1974,6 +1974,46 @@ function collectLayer4Effects(
       });
     }
 
+    // Turn-scoped EOT artifact/permanent animation (e.g. Firdoch Core -> 4/4 artifact creature until EOT)
+    if (notes.includes('__animated_creature_turn:')) {
+      const animCreaMatch = notes.match(
+        new RegExp(`__animated_creature_turn:${state.turnNumber}(?::(\\d+)/(\\d+))?(?:\\s*\\||$)`)
+      );
+      if (animCreaMatch) {
+        const pDisp = animCreaMatch[1] ?? '4';
+        const tDisp = animCreaMatch[2] ?? '4';
+        effects.push({
+          id: `L4_anim_crea_${bfId}`,
+          layer: '4',
+          sourceInstanceId: bfId,
+          sourceName: w.activeName,
+          description: `Becomes a ${pDisp}/${tDisp} Creature until end of turn.`,
+          timestamp: {
+            turn: state.turnNumber,
+            order: Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 1,
+          },
+          requiresSourceAbilities: false,
+          canCauseDependency: false,
+          getAffectedIds: () => [bfId],
+          apply: (wMap, recordLog) => {
+            const t = wMap.get(bfId);
+            if (!t) return;
+            addUnique(t.cardTypes, 'Creature');
+            t.canonicalTypeLine = null;
+            if (recordLog) {
+              t.appliedEffects.push({
+                layer: '4',
+                sourceInstanceId: bfId,
+                sourceName: t.activeName,
+                description: `Animated as Creature until EOT.`,
+                timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + t.bfIndex + 1 },
+              });
+            }
+          },
+        });
+      }
+    }
+
     // Druid Class Level 3 (Layer 4): Animated land becomes a Creature (still a Land).
     if (notes.includes('__pt_equals_own_lands:1')) {
       effects.push({
@@ -4353,6 +4393,34 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
         setPower: pVal,
         setToughness: tVal,
         matches: (t) => t.instance.instanceId === bfId,
+        description: `Sets base power and toughness to ${pVal}/${tVal} until end of turn.`,
+      });
+    }
+  }
+
+  // Turn-scoped EOT animated creatures Layer 7b base P/T (e.g. Firdoch Core -> 4/4 until EOT)
+  let animCreaL7bRe: RegExp | null = null;
+  for (const bfId of state.zones.battlefield) {
+    const w = working.get(bfId);
+    if (!w || w.phasedOut || !w.instance.notes || !w.instance.notes.includes('__animated_creature_turn:')) continue;
+    const animCreaMatch = w.instance.notes.match(
+      (animCreaL7bRe ??= new RegExp(
+        `__animated_creature_turn:${state.turnNumber}(?::(\\d+)/(\\d+))?(?:\\s*\\||$)`
+      ))
+    );
+    if (animCreaMatch) {
+      const pVal = animCreaMatch[1] ? parseInt(animCreaMatch[1], 10) : 4;
+      const tVal = animCreaMatch[2] ? parseInt(animCreaMatch[2], 10) : 4;
+      setters.push({
+        sourceInstanceId: bfId,
+        sourceName: w.activeName,
+        timestamp: {
+          turn: state.turnNumber,
+          order: Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 1,
+        },
+        setPower: pVal,
+        setToughness: tVal,
+        matches: (t) => t.instance.instanceId === bfId && isWorkingCreature(t),
         description: `Sets base power and toughness to ${pVal}/${tVal} until end of turn.`,
       });
     }
