@@ -1270,6 +1270,47 @@ function formatStaticKeywordName(raw: string): string {
  * Strictly avoids false positives on cards that merely create tokens "with changeling"
  * (e.g. Maskwood Nexus, Birthing Boughs, Black Market Connections, Crib Swap)!
  */
+/**
+ * Canonical set of MTG CR 205.3m creature subtypes (lowercase singular).
+ * Used by spend-restriction parsers (`mana.ts`, `compilerPatterns.ts`, `compilerV4.ts`) so non-subtype
+ * spell qualifiers (`green`, `historic`, `commander`, `snow`, `nonland`, `kicked`, etc.) NEVER falsely
+ * compile as `subtype:<word>`.
+ */
+export const KNOWN_CREATURE_SUBTYPES: ReadonlySet<string> = new Set<string>([
+  'advisor', 'aetherborn', 'alien', 'ally', 'angel', 'antelope', 'ape', 'archer', 'archon', 'armadillo',
+  'army', 'artificer', 'assassin', 'assembly-worker', 'astartes', 'atog', 'aurochs', 'avatar', 'azra',
+  'badger', 'balloon', 'barbarian', 'bard', 'basilisk', 'bat', 'bear', 'beast', 'beaver', 'beeble',
+  'beholder', 'berserker', 'bird', 'blinkmoth', 'boar', 'bringer', 'brushwagg', 'camarid', 'camel',
+  'capybara', 'caribou', 'carrier', 'cat', 'centaur', 'cephalid', 'child', 'chimera', 'citizen', 'cleric',
+  'clown', 'cockatrice', 'construct', 'coward', 'coyote', 'crab', 'crocodile', 'ctan', 'custodes',
+  'cyberman', 'cyclops', 'dalek', 'dauthi', 'demigod', 'demon', 'deserter', 'detective', 'devil',
+  'dinosaur', 'djinn', 'doctor', 'dog', 'dragon', 'drake', 'dreadnought', 'drone', 'druid', 'dryad',
+  'dwarf', 'efreet', 'egg', 'elder', 'eldrazi', 'elemental', 'elephant', 'elf', 'elk', 'employee',
+  'eye', 'faerie', 'ferret', 'fish', 'flagbearer', 'fox', 'fractal', 'frog', 'fungus', 'gamer',
+  'gargoyle', 'germ', 'giant', 'gith', 'glimmer', 'gnoll', 'gnome', 'goat', 'goblin', 'god', 'golem',
+  'gorgon', 'graveborn', 'gremlin', 'griffin', 'guest', 'hag', 'halfling', 'hamster', 'harpy', 'hedgehog',
+  'hellion', 'hero', 'hippo', 'hippogriff', 'homarid', 'homunculus', 'horror', 'horse', 'hound', 'human',
+  'hydra', 'hyena', 'illusion', 'imp', 'incarnation', 'inkling', 'inquisitor', 'insect', 'jackal',
+  'jellyfish', 'juggernaut', 'kavu', 'kirin', 'kithkin', 'klingon', 'knight', 'kobold', 'kor', 'kraken',
+  'lamia', 'lammasu', 'leech', 'leviathan', 'lhurgoyf', 'licid', 'lizard', 'llama', 'manticore',
+  'masticore', 'mercenary', 'merfolk', 'metathran', 'minion', 'minotaur', 'mite', 'mole', 'monger',
+  'mongoose', 'monk', 'monkey', 'moonfolk', 'mouse', 'mutant', 'myr', 'mystic', 'naga', 'nautilus',
+  'necron', 'nephilim', 'nightmare', 'nightstalker', 'ninja', 'noble', 'noggle', 'nomad', 'nymph',
+  'octopus', 'ogre', 'ooze', 'orb', 'orc', 'orgg', 'otter', 'ouphe', 'outlaw', 'ox', 'oyster', 'pangolin',
+  'peasant', 'pegasus', 'pentavite', 'performer', 'pest', 'phelddagrif', 'phoenix', 'phyrexian', 'pilot',
+  'pincher', 'pirate', 'plant', 'porcupine', 'possum', 'praetor', 'primarch', 'prism', 'processor',
+  'rabbit', 'raccoon', 'ranger', 'rat', 'rebel', 'reflection', 'rhino', 'rigger', 'robot', 'rogue',
+  'sable', 'salamander', 'samurai', 'sand', 'saproling', 'satyr', 'scarecrow', 'scientist', 'scion',
+  'scorpion', 'scout', 'sculpture', 'serf', 'serpent', 'servo', 'shade', 'shaman', 'shapeshifter',
+  'shark', 'sheep', 'siren', 'skeleton', 'skunk', 'slith', 'sliver', 'sloth', 'slug', 'snail', 'snake',
+  'soldier', 'soltari', 'spawn', 'specter', 'spellshaper', 'sphinx', 'spider', 'spike', 'spirit',
+  'splinter', 'sponge', 'squid', 'squirrel', 'starfish', 'surrakar', 'survivor', 'synth', 'tentacle',
+  'tetravite', 'thalakos', 'thopter', 'thrull', 'tiefling', 'toy', 'treefolk', 'trilobite', 'triskelavite',
+  'troll', 'turtle', 'tyranid', 'unicorn', 'vampire', 'varmint', 'vedalken', 'villain', 'volver', 'vulcan',
+  'wall', 'walrus', 'warlock', 'warrior', 'weasel', 'weird', 'werewolf', 'whale', 'wizard', 'wolf',
+  'wolverine', 'wombat', 'worm', 'wraith', 'wurm', 'yeti', 'zombie', 'zubera',
+]);
+
 export function hasPrintedChangeling(card: CardData): boolean {
   if ((card.keywords ?? []).some((k) => k.toLowerCase() === 'changeling')) return true;
   const oracle = card.oracleText ?? '';

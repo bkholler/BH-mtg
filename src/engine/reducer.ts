@@ -5618,6 +5618,7 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     removeInternalTag(inst, 'animated_land_eot');
     removeInternalTag(inst, 'saddled_turn');
     removeInternalTag(inst, 'mirri_single_blocker_turn');
+    removeInternalTag(inst, 'mana_once_used_turn');
     // Revert temporary Shifting Woodland copy at cleanup
     if (getInternalTagValue(inst, 'shifting_woodland_eot_turn') !== null) {
       delete inst.counters['__sakashima_clone_active'];
@@ -6038,6 +6039,12 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       for (const id of state.zones.battlefield) {
         const inst = state.cards[id];
         if (inst) removeInternalTag(inst, 'dealt_first_strike_damage');
+      }
+      for (const cid in state.cards) {
+        const inst = state.cards[cid];
+        if (inst.notes?.includes('__mirri_single_blocker_turn:')) {
+          removeInternalTag(inst, 'mirri_single_blocker_turn');
+        }
       }
       state.combat = { active: false, attackers: [], blockers: [], damageAssigned: false };
       // Exile any permanents/tokens tagged `exile_at_end_of_combat` (e.g. Delina, Wild Mage copy tokens!)
@@ -6715,6 +6722,32 @@ function executeAutoTap(
       applyReducerPlayerDamage(state, src, player, tap.painDamage, events);
     }
     const srcNameLow = src.card.name.trim().toLowerCase();
+    if (!src.faceDown) {
+      const srcCompiled = compileCard(src.card);
+      for (const me of srcCompiled.effects) {
+        if (
+          me.timing === 'mana_ability' &&
+          effectBelongsToActiveFace(src, me, srcCompiled.effects) &&
+          /(?:activate\s+(?:only\s+)?once\s+each\s+turn|only\s+once\s+each\s+turn|\bonce\s+each\s+turn\.)/i.test(
+            me.description ?? ''
+          )
+        ) {
+          const onceKey = `act_once_${me.id.replace(/[^a-z0-9_]/gi, '')}`;
+          setInternalTag(src, onceKey, String(state.turnNumber));
+          setInternalTag(src, 'mana_once_used_turn', String(state.turnNumber));
+        }
+      }
+      const srcOracleLines = getActiveFaceOracleText(src).split(/\r?\n/);
+      if (
+        srcOracleLines.some(
+          (l) =>
+            /\{T\}[^:]*:\s*Add\s+/i.test(l) &&
+            /(?:activate\s+(?:only\s+)?once\s+each\s+turn|only\s+once\s+each\s+turn|\bonce\s+each\s+turn\.)/i.test(l)
+        )
+      ) {
+        setInternalTag(src, 'mana_once_used_turn', String(state.turnNumber));
+      }
+    }
     if (srcNameLow === 'loot, the pathfinder') {
       setInternalTag(src, 'exhaust_mana_used', '1');
     } else if (srcNameLow.startsWith('ojer pakpatiq') && src.activeFaceIndex === 1 && (src.counters['time'] ?? 0) > 0) {
@@ -8695,6 +8728,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       if (usedOnceManaEffId) {
         const onceKey = `act_once_${usedOnceManaEffId.replace(/[^a-z0-9_]/gi, '')}`;
         setInternalTag(perm, onceKey, String(next.turnNumber));
+        setInternalTag(perm, 'mana_once_used_turn', String(next.turnNumber));
       }
       const tapPermNameLow = perm.card.name.trim().toLowerCase();
       if (tapPermNameLow === 'loot, the pathfinder') {
@@ -9303,9 +9337,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         setInternalTag(cardInst, 'squad_paid', String(squadTimes));
       }
       if (wantsGift && castAltCosts.gift) {
-        // CR 702.174a/b: Promise is declared at cast time; opponent receives the gift on spell resolution / ETB!
-        setInternalTag(cardInst, 'gift_promised', '1');
-        setInternalTag(cardInst, 'gift_pending_kind', castAltCosts.gift.kind);
+        // CR 702.174a/b: Promise requires a living opponent (never grant free Gift bonuses in 1-player Solo Goldfish!)
+        const hasGiftOpponent = next.players.some((p) => p.id !== player.id && !p.eliminated);
+        if (hasGiftOpponent) {
+          setInternalTag(cardInst, 'gift_promised', '1');
+          setInternalTag(cardInst, 'gift_pending_kind', castAltCosts.gift.kind);
+        }
       }
       // Cavern of Souls: if Cavern mana matching this creature's chosen type was used to cast it, it can't be countered!
       if (isCreature(cardInst.card)) {

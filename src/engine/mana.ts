@@ -18,6 +18,7 @@ import {
   isEnchantment,
   isLand,
   isPlaneswalker,
+  KNOWN_CREATURE_SUBTYPES,
 } from './cardUtils';
 import { compileCard } from './compiler';
 import { evaluateCardCharacteristics, evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
@@ -360,17 +361,19 @@ export interface ManaSourceInfo {
 function parseSpendRestrictionFromLine(line: string): string | undefined {
   const m = line.match(/spend\s+this\s+mana\s+only\s+to\s+cast\s+([^.\n]+)/i);
   if (!m) return undefined;
-  const spec = m[1].trim().toLowerCase();
-  if (/\bfrom\s+anywhere\s+other\s+than\s+your\s+hand\b/.test(spec)) return 'non_hand';
-  if (/\binstant\s+(?:and\/or|or)\s+sorcery\b/.test(spec)) return 'instant_or_sorcery';
-  if (/\bartifact\s+spells?\b|\ban\s+artifact\s+spell\b/.test(spec)) return 'artifact';
-  if (/\benchantment\s+spells?\b|\ban\s+enchantment\s+spell\b/.test(spec)) return 'enchantment';
-  if (/\bcreature\s+spells?\b|\ba\s+creature\s+spell\b/.test(spec)) return 'creature';
-  if (/\bmulticolored\s+spells?\b|\ba\s+multicolored\s+spell\b/.test(spec)) return 'multicolored';
-  if (/\blegendary\s+spells?\b|\ba\s+legendary\s+spell\b/.test(spec)) return 'legendary';
-  if (/\bcolorless\s+spells?\b|\ba\s+colorless\s+spell\b/.test(spec)) return 'colorless';
+  const spec = m[1].trim().replace(/\.$/, '').toLowerCase();
+  if (/^a\s+spell\s+from\s+anywhere\s+other\s+than\s+your\s+hand$/.test(spec)) return 'non_hand';
+  if (/^(?:instant\s+(?:and\/or|or)\s+sorcery\s+spells?|an?\s+instant\s+or\s+sorcery\s+spell)$/.test(spec)) {
+    return 'instant_or_sorcery';
+  }
+  if (/^(?:artifact\s+spells?|an\s+artifact\s+spell)$/.test(spec)) return 'artifact';
+  if (/^(?:enchantment\s+spells?|an\s+enchantment\s+spell)$/.test(spec)) return 'enchantment';
+  if (/^(?:creature\s+spells?|a\s+creature\s+spell)$/.test(spec)) return 'creature';
+  if (/^(?:multicolored\s+spells?|a\s+multicolored\s+spell)$/.test(spec)) return 'multicolored';
+  if (/^(?:legendary\s+spells?|a\s+legendary\s+spell)$/.test(spec)) return 'legendary';
+  if (/^(?:colorless\s+spells?|a\s+colorless\s+spell)$/.test(spec)) return 'colorless';
   const tribeM = spec.match(/^(?:a|an)?\s*([a-z]+)\s+spells?$/);
-  if (tribeM && tribeM[1] && !['a', 'an', 'the', 'noncreature', 'your', 'any'].includes(tribeM[1])) {
+  if (tribeM && tribeM[1] && KNOWN_CREATURE_SUBTYPES.has(tribeM[1])) {
     return `subtype:${tribeM[1]}`;
   }
   return undefined;
@@ -2089,7 +2092,42 @@ function getPrintedManaSourceInfo(
     (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && isGrantedQuotedTapManaLine(line)
   );
 
-  const checkLineControlCondition = (line: string): boolean => {
+  const isActiveTurn = state.players[state.activePlayerIndex]?.id === playerId;
+  const isMainPhase = state.step === 'precombat_main' || state.step === 'postcombat_main';
+  const checkLineActivationRestrictions = (line: string): boolean => {
+    const low = line.toLowerCase();
+    if (/activate\s+only\s+as\s+a\s+sorcery/.test(low) && (!isActiveTurn || !isMainPhase || state.stack.length > 0)) {
+      return false;
+    }
+    if (/activate\s+only\s+(?:during|on)\s+your\s+turn/.test(low) && !isActiveTurn) {
+      return false;
+    }
+    if (/activate\s+only\s+during\s+your\s+upkeep/.test(low) && (!isActiveTurn || state.step !== 'upkeep')) {
+      return false;
+    }
+    if (/activate\s+only\s+during\s+combat/.test(low) && state.phase !== 'combat') {
+      return false;
+    }
+    if (/(?:activate\s+(?:only\s+)?once\s+each\s+turn|only\s+once\s+each\s+turn|\bonce\s+each\s+turn\.)/.test(low)) {
+      if (getInternalTagValue(instance, 'mana_once_used_turn') === String(state.turnNumber)) {
+        return false;
+      }
+      const manaCompiled = compileCard(instance.card);
+      for (const me of manaCompiled.effects) {
+        if (
+          me.timing === 'mana_ability' &&
+          effectBelongsToActiveFace(instance, me, manaCompiled.effects) &&
+          /(?:activate\s+(?:only\s+)?once\s+each\s+turn|only\s+once\s+each\s+turn|\bonce\s+each\s+turn\.)/i.test(
+            me.description ?? ''
+          )
+        ) {
+          const onceKey = `act_once_${me.id.replace(/[^a-z0-9_]/gi, '')}`;
+          if (getInternalTagValue(instance, onceKey) === String(state.turnNumber)) {
+            return false;
+          }
+        }
+      }
+    }
     const actIf = line.match(/\bactivate\s+only\s+if\s+(.+?)(?:\.|$)/i);
     if (!actIf) return true;
     const cond = actIf[1].trim().toLowerCase();
@@ -2121,12 +2159,16 @@ function getPrintedManaSourceInfo(
   };
 
   // Per-line "{T}: Add one/two/three mana of any [one] color [in your commander's color identity]" (Commander's Sphere, Ancient Ziggurat, Somberwald Sage, Mox Jasper, Plaza of Heroes, Sliver Hive!)
-  const anyColorLine = nonSacTapManaLines.find(
-    (line) =>
-      /\{T\}[^:]*:\s*Add\s+(?:one|two|three|four|\d+)\s+mana\s+of\s+any(?:\s+one)?\s+color/i.test(line) &&
-      !lineCostRequiresExtraMana(line) &&
-      checkLineControlCondition(line)
-  );
+  const anyColorLine = nonSacTapManaLines.find((line) => {
+    if (!/\{T\}[^:]*:\s*Add\s+(?:one|two|three|four|\d+)\s+mana\s+of\s+any(?:\s+one)?\s+color/i.test(line)) {
+      return false;
+    }
+    if (lineCostRequiresExtraMana(line) || !checkLineActivationRestrictions(line)) return false;
+    if (/spend\s+this\s+mana\s+only/i.test(line) && !parseSpendRestrictionFromLine(line)) {
+      return false;
+    }
+    return true;
+  });
   if (anyColorLine) {
     const qtyMatch = anyColorLine.match(/Add\s+(one|two|three|four|\d+)\s+mana\s+of\s+any/i);
     const wordToNum: Record<string, number> = { one: 1, two: 2, three: 3, four: 4 };
@@ -2142,7 +2184,7 @@ function getPrintedManaSourceInfo(
       // Preserve dual-mode unrestricted fallback (e.g. Plaza of Heroes, Sliver Hive, Haven of the Spirit Dragon, Ally Encampment: "{T}: Add {C}.")
       const fallbackColors = new Set<ManaColor>();
       for (const fl of nonSacTapManaLines) {
-        if (fl === anyColorLine || lineCostRequiresExtraMana(fl) || !checkLineControlCondition(fl)) continue;
+        if (fl === anyColorLine || lineCostRequiresExtraMana(fl) || !checkLineActivationRestrictions(fl)) continue;
         if (/spend\s+this\s+mana\s+only/i.test(fl)) continue;
         const fm = fl.match(/\{T\}[^:]*:\s*Add\s+((?:\{[WUBRGC]\}(?:,\s*or\s+|\s+or\s+|,\s*)?)+)/i);
         if (!fm) continue;
@@ -2162,11 +2204,15 @@ function getPrintedManaSourceInfo(
         };
       }
     }
+    const primaryColors =
+      unrestrictedFallback && amount === unrestrictedFallback.amount
+        ? Array.from(new Set([...colors, ...unrestrictedFallback.colors]))
+        : colors;
     return {
       instanceId: instance.instanceId,
-      colors,
+      colors: primaryColors,
       amount,
-      anyColor: colors.length >= 5,
+      anyColor: primaryColors.filter((c) => c !== 'C').length >= 5,
       requiresGenericInput: 0,
       painDamage: dealsPain ? 1 : undefined,
       spendRestriction,
@@ -2181,6 +2227,7 @@ function getPrintedManaSourceInfo(
     if (!multiSameMatch) continue;
     // Skip lines that require an extra mana cost before {T} (Signets, hybrid filter lands like Graven Cairns / Fetid Heath!)
     if (lineCostRequiresExtraMana(line)) continue;
+    if (!checkLineActivationRestrictions(line)) continue;
     // Skip unimplemented conditional/restricted multi-mana abilities ("Activate only if...", "Spend this mana only...")
     if (isConditionalOrRestrictedMultiManaLine(line)) continue;
     const syms = Array.from(multiSameMatch[1].matchAll(/\{([WUBRGC])\}/gi)).map(
@@ -2222,7 +2269,7 @@ function getPrintedManaSourceInfo(
 
     for (const line of nonSacTapManaLines) {
       if (lineCostRequiresExtraMana(line)) continue;
-      if (!checkLineControlCondition(line)) continue;
+      if (!checkLineActivationRestrictions(line)) continue;
       const m = line.match(/\{T\}[^:]*:\s*Add\s+((?:\{[WUBRGC]\}(?:,\s*or\s+|\s+or\s+|,\s*)?)+)/i);
       if (!m) continue;
       const syms = Array.from(m[1].matchAll(/\{([WUBRGC])\}/gi)).map(
@@ -2364,7 +2411,12 @@ function getPrintedManaSourceInfo(
     !hasNonTapCostedManaLine &&
     !hasTapExtraNonManaCostLine &&
     (isLandCard || (!isDfcCard && oracle.trim().length === 0) || hasUnquotedTapAddLine) &&
-    !nonSacTapManaLines.some((l) => lineCostRequiresExtraMana(l) || /\bactivate\s+only\s+if\b/i.test(l))
+    !nonSacTapManaLines.some(
+      (l) =>
+        lineCostRequiresExtraMana(l) ||
+        !checkLineActivationRestrictions(l) ||
+        /spend\s+this\s+mana\s+only/i.test(l)
+    )
   ) {
     const hasNonTapActivatedManaLine = oracleLines.some(
       (line) =>

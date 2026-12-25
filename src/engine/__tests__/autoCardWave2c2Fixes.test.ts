@@ -13,6 +13,7 @@ import { drawCardsForPlayer, fireTriggers, getAuraRequiredTargetKind } from '../
 import { evaluateContinuousEffects } from '../layers';
 import { computeAutoTapPlan, getManaSourceInfo, parseManaCost } from '../mana';
 import { canActivateTransmute, parseAlternateCosts } from '../mechanics';
+import { getAutoTapPreviewForCard } from '../priorityFlow';
 import { applyAction, computeEffectiveSpellCost, createGame, getLegalActions } from '../reducer';
 import { getInternalTagValue, isLegalAuraHost, moveCardToZone, recordTokensCreatedThisTurn, runStateBasedActions, setInternalTag } from '../sba';
 import { advanceToStep, keepAllHands } from './testHelpers';
@@ -3337,5 +3338,284 @@ describe('Wave 2C-2 Round 1 Adversarial Review Fixes (Items #1–#24)', () => {
     const otherPirate = addCard(stPirate, makeCard({ name: 'Deckhand', typeLine: 'Creature — Human Pirate', power: '1', toughness: '1' }), 'battlefield', 'p1');
     fireTriggers(stPirate, 'attacks', { sourceInstanceId: otherPirate, actorPlayerId: 'p1', targetPlayerId: 'p2' }, []);
     expect(stPirate.stack.some((s) => s.sourceInstanceId === pirCmd)).toBe(true);
+  });
+
+  // --------------------------------------------------------------------------
+  // Round 2 Surgical Fixes (6 Items)
+  // --------------------------------------------------------------------------
+
+  it('R2-1: Solo Goldfish (0 living opponents) NEVER stamps gift_promised or grants free Gift bonuses (CR 702.174a)', () => {
+    const cmd = makeCard({ name: 'Solo Commander', manaCost: '{2}{W}', cmc: 3, typeLine: 'Legendary Creature — Human', colors: ['W'], power: '2', toughness: '2' });
+    const plains = makeLand('Plains', 'W');
+    const deck = makeDeck('Solo', cmd, [{ card: plains, quantity: 30 }]);
+    let st = createGame({
+      gameId: 'solo_gift_r2',
+      players: [{ id: 'p1', uid: 'u1', name: 'Solo', deck }],
+      rngSeed: 77,
+    });
+    st = keepAllHands(st);
+    st = advanceToStep(st, 'precombat_main', 1);
+    const giftCard = makeCard({
+      name: "Dawn's Truce",
+      manaCost: '{1}{W}',
+      cmc: 2,
+      typeLine: 'Instant',
+      colors: ['W'],
+      oracleText: 'Gift a card\nYou and permanents you control gain hexproof until end of turn. If the gift was promised, permanents you control also gain indestructible until end of turn.',
+    });
+    const gId = addCard(st, giftCard, 'hand', 'p1');
+    setInternalTag(st.cards[gId], 'gift_promise', '1');
+    giveMana(st, 'p1', { W: 1, C: 1 });
+    const castRes = applyAction(st, { type: 'CAST_SPELL', playerId: 'p1', instanceId: gId });
+    expect(castRes.ok).toBe(true);
+    expect(evaluateDynamicCondition(castRes.state, 'p1', 'gift_promised', castRes.state.cards[gId])).toBe(false);
+    expect(getInternalTagValue(castRes.state.cards[gId], 'gift_pending_kind')).toBeNull();
+  });
+
+  it('R2-2: computeAutoTapPlan enforces sorcery/turn/upkeep/combat/once-each-turn mana restrictions and executeAutoTap stamps once-each-turn', () => {
+    // 1. Sorcery-only mana rock (even with Scryfall producedMana populated!)
+    const stSorc = setupMainPhase();
+    addCard(
+      stSorc,
+      makeCard({
+        name: 'Sorcery Lotus',
+        manaCost: '{1}',
+        cmc: 1,
+        typeLine: 'Artifact',
+        producedMana: ['U'],
+        oracleText: '{T}: Add {U}. Activate only as a sorcery.',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const optCard = makeCard({ name: 'Opt', manaCost: '{U}', cmc: 1, typeLine: 'Instant', colors: ['U'], oracleText: 'Draw a card.' });
+    const opt1 = addCard(stSorc, optCard, 'hand', 'p1');
+    // On opponent's turn -> CANNOT auto-tap Sorcery Lotus!
+    stSorc.activePlayerIndex = 1;
+    stSorc.priorityPlayerIndex = 0;
+    expect(applyAction(stSorc, { type: 'CAST_SPELL', playerId: 'p1', instanceId: opt1 }).ok).toBe(false);
+    // On own main phase with empty stack -> CAN auto-tap Sorcery Lotus!
+    stSorc.activePlayerIndex = 0;
+    stSorc.priorityPlayerIndex = 0;
+    expect(applyAction(stSorc, { type: 'CAST_SPELL', playerId: 'p1', instanceId: opt1 }).ok).toBe(true);
+
+    // 2. Once-each-turn mana rock: auto-tapping via CAST_SPELL stamps once-each-turn so untapping (Voltaic Key) CANNOT reuse it!
+    const stOnce = setupMainPhase();
+    const rockId = addCard(
+      stOnce,
+      makeCard({
+        name: 'Once Conduit',
+        manaCost: '{1}',
+        cmc: 1,
+        typeLine: 'Artifact',
+        producedMana: ['U'],
+        oracleText: '{T}: Add {U}. Activate only once each turn.',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const o1 = addCard(stOnce, optCard, 'hand', 'p1');
+    const o2 = addCard(stOnce, optCard, 'hand', 'p1');
+    const c1 = applyAction(stOnce, { type: 'CAST_SPELL', playerId: 'p1', instanceId: o1 });
+    expect(c1.ok).toBe(true);
+    const after1 = resolveAllStack(c1.state);
+    // Untap Once Conduit (like Voltaic Key) -> MUST NOT auto-tap a 2nd time this turn!
+    after1.cards[rockId].tapped = false;
+    expect(getManaSourceInfo(after1, after1.cards[rockId], 'p1')).toBeNull();
+    expect(applyAction(after1, { type: 'CAST_SPELL', playerId: 'p1', instanceId: o2 }).ok).toBe(false);
+    expect(applyAction(after1, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: rockId }).ok).toBe(false);
+  });
+
+  it('R2-3: dual-mode {C} + restricted WUBRG lands (Plaza of Heroes) can pay {C} pips for matching legendary spells while keeping {C} fallback for non-legendaries', () => {
+    const st = setupMainPhase();
+    addCard(
+      st,
+      makeCard({
+        name: 'Plaza of Heroes',
+        manaCost: '',
+        cmc: 0,
+        typeLine: 'Land',
+        producedMana: ['W', 'U', 'B', 'R', 'G', 'C'],
+        oracleText: '{T}: Add {C}.\n{T}: Add one mana of any color. Spend this mana only to cast a legendary spell.',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const kozilek = makeCard({
+      name: 'Kozilek Lite',
+      manaCost: '{C}',
+      cmc: 1,
+      typeLine: 'Legendary Creature — Eldrazi',
+      power: '5',
+      toughness: '5',
+    });
+    const thalia = makeCard({
+      name: 'Thalia Lite',
+      manaCost: '{W}',
+      cmc: 1,
+      typeLine: 'Legendary Creature — Human',
+      colors: ['W'],
+      power: '2',
+      toughness: '1',
+    });
+    const solRing = makeCard({ name: 'Sol Ring', manaCost: '{1}', cmc: 1, typeLine: 'Artifact' });
+    const swords = makeCard({ name: 'Swords', manaCost: '{W}', cmc: 1, typeLine: 'Instant', colors: ['W'] });
+
+    expect(computeAutoTapPlan(st, 'p1', parseManaCost('{C}'), 0, 0, undefined, undefined, undefined, kozilek, 'hand')).not.toBeNull();
+    expect(computeAutoTapPlan(st, 'p1', parseManaCost('{W}'), 0, 0, undefined, undefined, undefined, thalia, 'hand')).not.toBeNull();
+    expect(computeAutoTapPlan(st, 'p1', parseManaCost('{1}'), 0, 0, undefined, undefined, undefined, solRing, 'hand')).not.toBeNull();
+    expect(computeAutoTapPlan(st, 'p1', parseManaCost('{W}'), 0, 0, undefined, undefined, undefined, swords, 'hand')).toBeNull();
+  });
+
+  it('R2-4: unparsed spend restrictions fail closed on anyColorLine & producedMana, trailing qualifiers are never stripped, and non-subtype words (green/historic) never become subtype:*', () => {
+    const st = setupMainPhase();
+    const exileRock = makeCard({
+      name: 'Test Exile Rock',
+      manaCost: '{2}',
+      cmc: 2,
+      typeLine: 'Artifact',
+      producedMana: ['W', 'U', 'B', 'R', 'G'],
+      oracleText: '{T}: Add one mana of any color. Spend this mana only to cast spells from exile.',
+    });
+    const exileRockId = addCard(st, exileRock, 'battlefield', 'p1');
+    expect(getManaSourceInfo(st, st.cards[exileRockId], 'p1')).toBeNull();
+    expect(compileCard(exileRock).tier).toBe('partial');
+
+    // Trailing qualifier on dual-mode land MUST NOT strip "of the chosen type" -> falls cleanly through to {T}: Add {C}.
+    const chosenDual = makeCard({
+      name: 'Generic Chosen Land',
+      manaCost: '',
+      cmc: 0,
+      typeLine: 'Land',
+      producedMana: ['W', 'U', 'B', 'R', 'G', 'C'],
+      oracleText: '{T}: Add {C}.\n{T}: Add one mana of any color. Spend this mana only to cast a creature spell of the chosen type.',
+    });
+    const chosenDualId = addCard(st, chosenDual, 'battlefield', 'p1');
+    const chosenInfo = getManaSourceInfo(st, st.cards[chosenDualId], 'p1');
+    expect(chosenInfo).not.toBeNull();
+    expect(chosenInfo?.colors).toEqual(['C']);
+    expect(compileCard(chosenDual).tier).toBe('partial');
+
+    // Non-creature-subtype single-word qualifiers ("green", "historic", "commander") stay fail-closed!
+    for (const badWord of ['green', 'historic', 'commander']) {
+      const badRock = makeCard({
+        name: `Bad ${badWord} Rock`,
+        manaCost: '{2}',
+        cmc: 2,
+        typeLine: 'Artifact',
+        producedMana: ['W', 'U', 'B', 'R', 'G'],
+        oracleText: `{T}: Add one mana of any color. Spend this mana only to cast ${badWord} spells.`,
+      });
+      const bid = addCard(st, badRock, 'battlefield', 'p1');
+      expect(getManaSourceInfo(st, st.cards[bid], 'p1')).toBeNull();
+      expect(compileCard(badRock).tier).toBe('partial');
+    }
+  });
+
+  it('R2-5: Mirri enforces single-blocker cap SOLELY via resolved trigger (countered/enters-attacking does not cap) and clears at end_of_combat before extra combats', () => {
+    const st = setupMainPhase();
+    const mirriId = addCard(
+      st,
+      makeCard({
+        name: 'Mirri, Weatherlight Duelist',
+        manaCost: '{1}{G}{W}',
+        cmc: 3,
+        typeLine: 'Legendary Creature — Cat Warrior',
+        colors: ['G', 'W'],
+        power: '3',
+        toughness: '2',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const allyId = addCard(st, makeCard({ name: 'Ally Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    st.cards[mirriId].summoningSick = false;
+    st.cards[allyId].summoningSick = false;
+    const b1 = addCard(st, makeCard({ name: 'Blocker 1', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+    const b2 = addCard(st, makeCard({ name: 'Blocker 2', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p2');
+
+    // 1. If Mirri's attack trigger is countered/never resolved (or Mirri entered attacking per CR 508.4), defender CAN declare 2 blockers!
+    let s1 = advanceToStep(st, 'declare_attackers', st.turnNumber);
+    s1 = applyAction(s1, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [
+        { attackerId: mirriId, defendingPlayerId: 'p2' },
+        { attackerId: allyId, defendingPlayerId: 'p2' },
+      ],
+    }).state;
+    // Counter Mirri's trigger by removing it from the stack before resolution!
+    s1.stack = [];
+    s1 = advanceToStep(s1, 'declare_blockers', s1.turnNumber);
+    expect(
+      applyAction(s1, {
+        type: 'DECLARE_BLOCKERS',
+        playerId: 'p2',
+        blockers: [
+          { blockerId: b1, blockingAttackerId: allyId },
+          { blockerId: b2, blockingAttackerId: allyId },
+        ],
+      }).ok
+    ).toBe(true);
+
+    // 2. When Mirri's trigger DOES resolve, mirri_single_blocker_turn is cleared at end_of_combat so extra combats don't inherit it!
+    let s2 = advanceToStep(st, 'declare_attackers', st.turnNumber);
+    s2 = applyAction(s2, {
+      type: 'DECLARE_ATTACKERS',
+      playerId: 'p1',
+      attackers: [{ attackerId: mirriId, defendingPlayerId: 'p2' }],
+    }).state;
+    s2 = resolveAllStack(s2);
+    expect(Object.values(s2.cards).some((c) => getInternalTagValue(c, 'mirri_single_blocker_turn') !== null)).toBe(true);
+    // Advance past end_of_combat into postcombat_main -> tag MUST be cleared!
+    s2 = advanceToStep(s2, 'postcombat_main', s2.turnNumber);
+    expect(Object.values(s2.cards).some((c) => getInternalTagValue(c, 'mirri_single_blocker_turn') !== null)).toBe(false);
+  });
+
+  it('R2-6: getAutoTapPreviewForCard passes card & zone so restricted mana sources preview accurately', () => {
+    const st = setupMainPhase();
+    const zigId = addCard(
+      st,
+      makeCard({
+        name: 'Ancient Ziggurat',
+        manaCost: '',
+        cmc: 0,
+        typeLine: 'Land',
+        oracleText: '{T}: Add one mana of any color. Spend this mana only to cast a creature spell.',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const elfId = addCard(
+      st,
+      makeCard({ name: 'Llanowar Elves', manaCost: '{G}', cmc: 1, typeLine: 'Creature — Elf Druid', colors: ['G'], power: '1', toughness: '1' }),
+      'hand',
+      'p1'
+    );
+    expect(getAutoTapPreviewForCard(st, 'p1', elfId)).toContain(zigId);
+
+    // Mm'menon + Clue previews for exile spell, empty for hand spell!
+    const stM = setupMainPhase();
+    addCard(
+      stM,
+      makeCard({
+        name: "Mm'menon, the Right Hand",
+        manaCost: '{3}{U}{U}',
+        cmc: 5,
+        typeLine: 'Legendary Creature — Jellyfish Advisor',
+        colors: ['U'],
+        power: '3',
+        toughness: '4',
+        oracleText: 'Artifacts you control have "{T}: Add {U}. Spend this mana only to cast a spell from anywhere other than your hand."',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const clueId = addCard(stM, makeCard({ name: 'Clue', typeLine: 'Artifact — Clue' }), 'battlefield', 'p1');
+    const handOpt = addCard(stM, makeCard({ name: 'Opt', manaCost: '{U}', cmc: 1, typeLine: 'Instant', colors: ['U'] }), 'hand', 'p1');
+    const exileOpt = addCard(stM, makeCard({ name: 'Ponder', manaCost: '{U}', cmc: 1, typeLine: 'Sorcery', colors: ['U'] }), 'exile', 'p1');
+    setInternalTag(stM.cards[exileOpt], 'impulse_playable', `p1@${stM.turnNumber}`);
+    expect(getAutoTapPreviewForCard(stM, 'p1', handOpt)).toEqual([]);
+    expect(getAutoTapPreviewForCard(stM, 'p1', exileOpt)).toContain(clueId);
   });
 });

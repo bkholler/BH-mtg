@@ -924,14 +924,36 @@ export function getAutoTapPreviewForCard(
   if (!legal.castableSpellIds.includes(instanceId)) return [];
 
   const { cost, additionalGeneric } = computeEffectiveSpellCost(state, player, cardInst);
-  let plan = computeAutoTapPlan(state, playerId, cost, additionalGeneric, safeX);
+  let plan = computeAutoTapPlan(
+    state,
+    playerId,
+    cost,
+    additionalGeneric,
+    safeX,
+    undefined,
+    undefined,
+    undefined,
+    cardInst.card,
+    cardInst.zone
+  );
 
   // Mirror reducer.ts `any_mana_exile` (Ragavan / Gonti / Hostage Taker) generic fallback
   if (!plan && cardInst.zone === 'exile') {
     const exilePerm = getExilePlayPermission(state, player, cardInst);
     if (exilePerm.anyMana) {
       const anyColorCost = { ...parseManaCost(''), generic: getReducedTotalManaCost(cost), xCount: cost.xCount };
-      plan = computeAutoTapPlan(state, playerId, anyColorCost, additionalGeneric, safeX);
+      plan = computeAutoTapPlan(
+        state,
+        playerId,
+        anyColorCost,
+        additionalGeneric,
+        safeX,
+        undefined,
+        undefined,
+        undefined,
+        cardInst.card,
+        cardInst.zone
+      );
     }
   }
 

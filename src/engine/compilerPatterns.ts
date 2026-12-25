@@ -6,7 +6,7 @@ import type {
   ManaColor,
   TriggerCondition,
 } from '@/types';
-import { isCreature, isEquipment, isInstant, isLand, isPlaneswalker, isSorcery } from './cardUtils';
+import { isCreature, isEquipment, isInstant, isLand, isPlaneswalker, isSorcery, KNOWN_CREATURE_SUBTYPES } from './cardUtils';
 import {
   parseV4EffectClause,
   parseV4FullLine,
@@ -4264,7 +4264,7 @@ function isSupportedSpendRestrictionClause(cleaned: string): boolean {
   if (/^(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spells?$|^an?\s+(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spell$/.test(spec)) return true;
   if (/^a\s+spell\s+from\s+anywhere\s+other\s+than\s+your\s+hand$/.test(spec)) return true;
   const tribeM = spec.match(/^(?:a|an)?\s*([a-z]+)\s+spells?$/);
-  if (tribeM && tribeM[1] && !['a', 'an', 'the', 'noncreature', 'your', 'any'].includes(tribeM[1])) return true;
+  if (tribeM && tribeM[1] && KNOWN_CREATURE_SUBTYPES.has(tribeM[1])) return true;
   return false;
 }
 

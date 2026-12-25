@@ -5,7 +5,7 @@ import type {
   ManaColor,
   TriggerCondition,
 } from '@/types';
-import { isInstant, isSorcery } from './cardUtils';
+import { isInstant, isSorcery, KNOWN_CREATURE_SUBTYPES } from './cardUtils';
 
 // ============================================================================
 // Oracle Compiler v4 — General 30,000-Card MTG Pattern Extensions
@@ -3970,7 +3970,7 @@ function isV4SupportedSpendRestriction(c: string): boolean {
   if (/^(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spells?$|^an?\s+(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spell$/.test(spec)) return true;
   if (/^a\s+spell\s+from\s+anywhere\s+other\s+than\s+your\s+hand$/.test(spec)) return true;
   const tribeM = spec.match(/^(?:a|an)?\s*([a-z]+)\s+spells?$/);
-  if (tribeM && tribeM[1] && !['a', 'an', 'the', 'noncreature', 'your', 'any'].includes(tribeM[1])) return true;
+  if (tribeM && tribeM[1] && KNOWN_CREATURE_SUBTYPES.has(tribeM[1])) return true;
   return false;
 }
 

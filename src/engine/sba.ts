@@ -2032,6 +2032,7 @@ export function moveCardToZone(
     removeInternalTag(card, 'gift_promised');
     removeInternalTag(card, 'gift_pending_kind');
     removeInternalTag(card, 'mistrise_uncounterable');
+    removeInternalTag(card, 'mana_once_used_turn');
     removeInternalTagsByPrefix(card, 'omnath_lf_t');
     if (wasAttackingOnBf) {
       setInternalTag(card, 'left_bf_was_attacking', String(state.turnNumber));

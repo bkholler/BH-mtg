@@ -2036,10 +2036,6 @@ function computeBotBlockers(
           p.card.name.trim().toLowerCase() === 'silent arbiter'
       );
     }) ||
-    state.combat.attackers.some((a) => {
-      const c = state.cards[a.attackerId];
-      return Boolean(c && c.card.name.trim().toLowerCase() === 'mirri, weatherlight duelist' && c.controllerId !== bot.id);
-    }) ||
     (() => {
       const atkPid = state.players[state.activePlayerIndex]?.id;
       if (!atkPid || atkPid === bot.id) return false;
