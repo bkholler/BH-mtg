@@ -543,6 +543,9 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
   if (instance.zone === 'battlefield' && instance.notes?.includes(`__animated_land_eot:${turnNumber}:`)) {
     return true;
   }
+  if (instance.zone === 'battlefield' && instance.notes?.includes('__pt_equals_own_lands:1')) {
+    return true;
+  }
   if (instance.zone === 'battlefield' && (instance.counters?.['__sakashima_clone_active'] ?? 0) > 0 && instance.notes) {
     const m = instance.notes.match(/__sakashima_copy_type:([^|]+)/);
     if (m) {
@@ -747,6 +750,7 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   'ragost, deft gastronaut',
   'rimefeather owl',
   'swampbenders',
+  "luxior, giada's gift",
 ]);
 
 const LAYER_ORACLE_PATTERN =
@@ -897,7 +901,8 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             inst.notes.includes('__corrupted_shape') ||
             inst.notes.includes('__whacker_p') ||
             inst.notes.includes('__chosen_land_type:') ||
-            inst.notes.includes('__granted_subtypes:')))
+            inst.notes.includes('__granted_subtypes:') ||
+            inst.notes.includes('__pt_equals_own_lands:1')))
       ) {
         return true;
       }
@@ -934,7 +939,8 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             perm.notes.includes('__corrupted_shape') ||
             perm.notes.includes('__whacker_p') ||
             perm.notes.includes('__chosen_land_type:') ||
-            perm.notes.includes('__granted_subtypes:'))
+            perm.notes.includes('__granted_subtypes:') ||
+            perm.notes.includes('__pt_equals_own_lands:1'))
       )
     ) {
       return true;
@@ -1003,6 +1009,7 @@ export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
             perm.notes.includes('__corrupted_shape') ||
             perm.notes.includes('__whacker_p') ||
             perm.notes.includes('__granted_subtypes:') ||
+            perm.notes.includes('__pt_equals_own_lands:1') ||
             perm.notes.includes('abilities_removed') ||
             perm.notes.includes('dress_down') ||
             perm.notes.includes('elk'))

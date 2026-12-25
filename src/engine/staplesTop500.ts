@@ -1262,7 +1262,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Baral, Chief of Compliance',
     () => [
       staticEff('t5_baral_cost', [sh('static_engine:cost_reduction')], 'Instant and sorcery spells you cast cost {1} less to cast.'),
-      trigEff('t5_baral_loot', 'cast_spell', [sh('commander_effect:baral_loot')], 'Whenever a spell you control counters a spell, draw then discard a card. This ability triggers only once each turn.'),
+      trigEff('t5_baral_loot', 'cast_spell', [sh('commander_effect:baral_loot')], 'Whenever a spell or ability you control counters a spell, you may draw a card. If you do, discard a card.'),
     ],
   ],
   [

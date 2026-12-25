@@ -106,6 +106,8 @@ export interface TriggerContext {
   damageAmount?: number;
   attackingPlaneswalker?: boolean;
   batchedTriggerKeys?: Set<string>;
+  /** Map from batchKey -> already-queued StackItem (used to sum multi-trampler combat damage for Quartzwood Crasher). */
+  batchedStackItemByKey?: Map<string, StackItem>;
   spellCard?: CardInstance;
   spellStackItemId?: string;
   spellTargets?: TargetRef[];
@@ -206,11 +208,11 @@ registerZoneTriggerHooks({
   onSacrificed: (state, instanceId, controllerId, events) => {
     fireTriggers(state, 'sacrifice', { sourceInstanceId: instanceId, actorPlayerId: controllerId }, events);
   },
-  onLeftGraveyard: (state, instanceId, ownerId, events) => {
+  onLeftGraveyard: (state, instanceId, ownerId, events, batchedGyLeaveKeys) => {
     fireTriggers(
       state,
       'leaves_battlefield',
-      { sourceInstanceId: instanceId, actorPlayerId: ownerId, leftGraveyard: true },
+      { sourceInstanceId: instanceId, actorPlayerId: ownerId, leftGraveyard: true, batchedTriggerKeys: batchedGyLeaveKeys },
       events
     );
   },
@@ -2840,7 +2842,7 @@ export function matchesScriptedTrigger(
           ? state.combat.attackers.length
           : parseInt(getInternalTagValue(attacker, 'declared_attackers_batch') ?? '0', 10) || 0;
       if (atkCount < 2) return false;
-      if ((nameLower === 'military intelligence' || nameLower === 'twenty-toed toad') && attacker.controllerId !== perm.controllerId) {
+      if (attacker.controllerId !== perm.controllerId) {
         return false;
       }
       return claimAttackBatchOnce(state, perm, eff.id);
@@ -4403,9 +4405,14 @@ function computeTriggerCopies(
   condition: ExtendedTriggerCondition,
   context: TriggerContext,
   isSelfDiesPath = false,
-  getLayerMap?: LazyLayerMapGetter
+  getLayerMap?: LazyLayerMapGetter,
+  eff?: CompiledCardEffect
 ): number {
   const srcCard = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
+  const isSpecialActionLandPlayTrigger =
+    condition === 'landfall' &&
+    Boolean(context.fromLandPlay) &&
+    /\bwhenever\s+you\s+play\s+a\s+land\b/i.test(eff?.description ?? '');
   let copies = 1;
   let suppressorLayerMap: Record<string, ComputedCardCharacteristics> | null | undefined;
 
@@ -4446,10 +4453,12 @@ function computeTriggerCopies(
     }
 
     // Elesh Norn, Mother of Machines: suppresses opponents' ETB/landfall triggers!
+    // CR 305.1: Special-action "Whenever you play a land" triggers (e.g. Flubs, the Fool) are NOT ETB triggers!
     if (
       bName === 'elesh norn, mother of machines' &&
       b.controllerId !== perm.controllerId &&
       (condition === 'etb' || condition === 'landfall') &&
+      !isSpecialActionLandPlayTrigger &&
       srcCard
     ) {
       return 0;
@@ -4462,6 +4471,7 @@ function computeTriggerCopies(
     } else if (
       (bName === 'yarok, the desecrated' || bName === 'elesh norn, mother of machines') &&
       (condition === 'etb' || condition === 'landfall') &&
+      !isSpecialActionLandPlayTrigger &&
       srcCard
     ) {
       copies += 1;
@@ -4489,6 +4499,7 @@ function computeTriggerCopies(
     } else if (
       bName === 'veyran, voice of duality' &&
       condition === 'cast_spell' &&
+      !context.counteredSpell &&
       context.actorPlayerId === perm.controllerId &&
       context.spellCard &&
       (isInstant(context.spellCard.card) || isSorcery(context.spellCard.card))
@@ -5088,7 +5099,7 @@ export function fireTriggers(
   }
 
   // Track actual instant spells cast this turn per player (for Kalamax CR 603.4 first-instant check!)
-  if (condition === 'cast_spell' && context.spellCard && isInstant(context.spellCard.card) && context.actorPlayerId) {
+  if (condition === 'cast_spell' && !context.counteredSpell && context.spellCard && isInstant(context.spellCard.card) && context.actorPlayerId) {
     const casterAnchor = getPlayerAnchorCard(state, context.actorPlayerId);
     if (casterAnchor) {
       const instKey = `instants_cast_t${state.turnNumber}`;
@@ -5098,7 +5109,7 @@ export function fireTriggers(
   }
 
   // Volo's Journal: Whenever you cast a creature spell, note one of its creature types that hasn't been noted yet
-  if (condition === 'cast_spell' && context.spellCard && isCreature(context.spellCard.card) && context.actorPlayerId) {
+  if (condition === 'cast_spell' && !context.counteredSpell && context.spellCard && isCreature(context.spellCard.card) && context.actorPlayerId) {
     const rawTl = context.spellCard.card.cardFaces?.[0]?.typeLine ?? context.spellCard.card.typeLine;
     // Strip Adventure / DFC back-face after `//` so `Faerie Rogue // Instant — Adventure` only extracts `Faerie`, `Rogue`!
     const tl = rawTl.split('//')[0].trim();
@@ -5167,7 +5178,7 @@ export function fireTriggers(
 
   // Fast-path: check if ANY battlefield permanent actually listens to `condition` (or has Prowess on cast_spell)
   const isNonCreatureCast =
-    condition === 'cast_spell' && Boolean(context.spellCard && !isCreature(context.spellCard.card));
+    condition === 'cast_spell' && !context.counteredSpell && Boolean(context.spellCard && !isCreature(context.spellCard.card));
   const bfCandidates: CardInstance[] = [];
   for (const bfId of state.zones.battlefield) {
     const perm = state.cards[bfId];
@@ -5366,10 +5377,14 @@ export function fireTriggers(
             continue;
           }
 
-          // Batch "Whenever one or more ..." combat triggers per damaged player (or per attack event)
+          // Batch "Whenever one or more ..." combat triggers per damaged player (or per attack event),
+          // and simultaneous graveyard-leave triggers per player (e.g. Endurance -> Insidious Roots / Teval's Judgment)!
+          let activeBatchKey: string | undefined;
           if (
             context.batchedTriggerKeys &&
-            (condition === 'deals_combat_damage_to_player' || condition === 'attacks')
+            (condition === 'deals_combat_damage_to_player' ||
+              condition === 'attacks' ||
+              (condition === 'leaves_battlefield' && context.leftGraveyard))
           ) {
             const descForBatch = `${eff.description || ''} ${perm.card.oracleText || ''}`.toLowerCase();
             if (
@@ -5379,9 +5394,20 @@ export function fireTriggers(
               const perStepOnly = /\bto\s+one\s+or\s+more\s+(?:of\s+your\s+)?(?:players|opponents)\b/.test(descForBatch);
               const batchKey = `${perm.instanceId}::${eff.id}::${perStepOnly ? 'any' : (context.targetPlayerId ?? 'any')}`;
               if (context.batchedTriggerKeys.has(batchKey)) {
+                // Quartzwood Crasher: sum combat damage from ALL tramplers hitting the same player in this step!
+                const isQuartzwoodSum =
+                  eff.id === 't2k_quartzwood_crasher_dmg' ||
+                  eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:quartzwood_crasher_token');
+                if (isQuartzwoodSum && context.damageAmount && context.damageAmount > 0) {
+                  const existingItem = context.batchedStackItemByKey?.get(batchKey);
+                  if (existingItem) {
+                    existingItem.xValue = (existingItem.xValue ?? 0) + context.damageAmount;
+                  }
+                }
                 continue;
               }
               context.batchedTriggerKeys.add(batchKey);
+              activeBatchKey = batchKey;
             } else if (condition === 'attacks' && /\bwhenever\s+one\s+or\s+more\b/.test(descForBatch)) {
               const perDefendingPlayer =
                 /\battack(?:s|ing)?\s+(?:a\s+player|an\s+opponent|that\s+player|the\s+same\s+player)\b/.test(
@@ -5392,11 +5418,21 @@ export function fireTriggers(
                 continue;
               }
               context.batchedTriggerKeys.add(batchKey);
+            } else if (
+              condition === 'leaves_battlefield' &&
+              context.leftGraveyard &&
+              /\bwhenever\s+(?:one\s+or\s+more\b|creature\s+cards?\s+leave\b)/.test(descForBatch)
+            ) {
+              const batchKey = `${perm.instanceId}::${eff.id}::${context.actorPlayerId ?? 'any'}`;
+              if (context.batchedTriggerKeys.has(batchKey)) {
+                continue;
+              }
+              context.batchedTriggerKeys.add(batchKey);
             }
           }
 
           // Check CR 603.2d trigger doublers & Elesh Norn suppression FIRST
-          const rawCopies = computeTriggerCopies(state, perm, condition, context, false, getTriggerLayerMap);
+          const rawCopies = computeTriggerCopies(state, perm, condition, context, false, getTriggerLayerMap, eff);
           if (rawCopies <= 0) continue;
 
           // Kira, Great Glass-Spinner: stamp once-per-turn shield ONLY AFTER matching + computeTriggerCopies
@@ -5546,12 +5582,12 @@ export function fireTriggers(
               inheritedTargets.unshift({ type: 'card', instanceId: context.sourceInstanceId });
             }
             let triggerXValue =
-              context.xValue ??
-              (condition === 'deals_combat_damage_to_player' && context.damageAmount !== undefined
-                ? context.damageAmount
-                : condition === 'counters_put' && context.counterAmount !== undefined
-                  ? context.counterAmount
-                  : undefined);
+              condition === 'counters_put'
+                ? (context.counterAmount ?? context.xValue ?? 1)
+                : (context.xValue ??
+                  (condition === 'deals_combat_damage_to_player' && context.damageAmount !== undefined
+                    ? context.damageAmount
+                    : undefined));
             if (
               condition === 'gain_life' &&
               triggerXValue === undefined &&
@@ -5765,6 +5801,9 @@ export function fireTriggers(
               }
             }
             state.stack.push(stackItem);
+            if (activeBatchKey && tc === 0 && context.batchedStackItemByKey) {
+              context.batchedStackItemByKey.set(activeBatchKey, stackItem);
+            }
             const msg = `${perm.card.name}'s triggered ability goes on the stack.`;
             events.push(msg);
             appendLog(state, 'ability', msg, {
@@ -7181,9 +7220,10 @@ function executeScriptedHandler(
             ? state.players.filter((p) => p.id !== controllerId && !p.eliminated)
             : state.players;
         let exiledCount = 0;
+        const gyLeaveBatchKeys = new Set<string>();
         for (const p of targetPlayers) {
           for (const cid of [...(state.zones.graveyards[p.id] ?? [])]) {
-            moveCardToZone(state, cid, 'exile', { events });
+            moveCardToZone(state, cid, 'exile', { events, batchedGyLeaveKeys: gyLeaveBatchKeys });
             exiledCount += 1;
           }
         }
@@ -8060,10 +8100,11 @@ function executeAction(
           appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: countered.cardName });
           return undefined;
         }
+        const counteredCard = state.cards[countered.sourceInstanceId];
         state.stack.splice(targetIdx, 1);
-        if (countered.kind === 'spell' && !countered.isCopy && state.cards[countered.sourceInstanceId]) {
+        if (countered.kind === 'spell' && !countered.isCopy && counteredCard) {
           moveCardToZone(state, countered.sourceInstanceId, 'graveyard', { events });
-        } else if (countered.kind === 'spell' && countered.isCopy && state.cards[countered.sourceInstanceId]?.isToken) {
+        } else if (countered.kind === 'spell' && countered.isCopy && counteredCard?.isToken) {
           delete state.cards[countered.sourceInstanceId];
         }
         const msg = `${countered.cardName} is countered by ${stackItem.cardName}.`;
@@ -8076,7 +8117,7 @@ function executeAction(
             {
               actorPlayerId: controllerId,
               counteredSpell: true,
-              spellCard: state.cards[countered.sourceInstanceId],
+              spellCard: counteredCard,
             },
             events
           );
@@ -8716,6 +8757,7 @@ function hasAnyLegalTargetOnResolution(
         : getActiveFaceTypeLine(card).toLowerCase().includes('vehicle');
       if (reqKind === 'creature' && !isCrea) continue;
       if (reqKind === 'own_creature' && (!isCrea || card.controllerId !== stackItem.controllerId)) continue;
+      if (reqKind === 'own_planeswalker' && (!isPw || card.controllerId !== stackItem.controllerId)) continue;
       if (reqKind === 'opponent_creature' && (!isCrea || card.controllerId === stackItem.controllerId)) continue;
       if (reqKind === 'artifact' && !isArt) continue;
       if (reqKind === 'enchantment' && !isEnch) continue;
@@ -9459,20 +9501,6 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
         },
       });
 
-      const activePlayer = state.players[state.activePlayerIndex];
-      if (activePlayer && activePlayer.id === item.controllerId) {
-        const permEffects = compileCard(cardInst.card).effects;
-        for (const eff of permEffects) {
-          if (eff.timing !== 'static') continue;
-          for (const act of eff.actions) {
-            if (act.type === 'extra_land_drop') {
-              activePlayer.landPlaysRemaining += act.amount;
-              activePlayer.landPlaysPerTurn = (activePlayer.landPlaysPerTurn ?? 1) + act.amount;
-            }
-          }
-        }
-      }
-
       const msg = `${cardInst.card.name} enters the battlefield.`;
       events.push(msg);
       appendLog(state, 'zone', msg, {
@@ -9727,6 +9755,7 @@ export type RequiredTargetKind =
   | 'any_graveyard_creature'
   | 'any'
   | 'own_creature'
+  | 'own_planeswalker'
   | 'opponent_creature'
   | 'land'
   | 'own_land'

@@ -3,13 +3,14 @@ import {
   getEffectiveKeywords,
   hasFlash,
   hasKeyword,
+  isActiveArtifact,
   isActiveCreature,
   isInstant,
   isLand,
 } from './cardUtils';
 import { hasDefenderDeclaredBlockers } from './combat';
 import { compileCard } from './compiler';
-import { computeAutoTapPlan, getTotalMana, parseManaCost } from './mana';
+import { collectPlayerManaSources, computeAutoTapPlan, getTotalMana, parseManaCost } from './mana';
 import { isFullManualMode } from './manualActions';
 import {
   canActivateCycling,
@@ -418,6 +419,11 @@ function hasUsableFreeOrUnmodeledActivatedAbility(
     }
 
     const compiled = compileCard(inst.card);
+    const abilityCtx = {
+      sourceCard: inst.card,
+      isEquip: false,
+      isArtifactSource: isActiveArtifact(inst),
+    };
     for (const eff of compiled.effects) {
       if (eff.timing !== 'activated') continue;
       if (!eff.id.startsWith('ext_act:')) continue;
@@ -427,7 +433,23 @@ function hasUsableFreeOrUnmodeledActivatedAbility(
       if (eff.activationCost?.tap && !canTapPermanentNow(state, inst)) continue;
       if (eff.activationCost?.mana) {
         const actCost = parseManaCost(eff.activationCost.mana);
-        if (computeAutoTapPlan(state, player.id, actCost, 0, 0) === null) continue;
+        if (
+          computeAutoTapPlan(
+            state,
+            player.id,
+            actCost,
+            0,
+            0,
+            undefined,
+            undefined,
+            undefined,
+            null,
+            null,
+            abilityCtx
+          ) === null
+        ) {
+          continue;
+        }
       }
       return true;
     }
@@ -463,12 +485,31 @@ function hasUsableFreeOrUnmodeledActivatedAbility(
         const requiresMana = /\{[1-9]\d*\}|\{[WUBRGC]\}|\{[WUBRGC]\/[WUBRGC]\}|\{2\/[WUBRGC]\}|\{X\}/i.test(
           costPart,
         );
-        if (requiresMana && !canTapAnyMana && !hasFloatingMana) continue;
+        if (
+          requiresMana &&
+          !canTapAnyMana &&
+          !hasFloatingMana &&
+          collectPlayerManaSources(state, player.id).sourceIds.length === 0
+        ) {
+          continue;
+        }
         if (requiresMana) {
           const parsedActCost = parseManaCost(costPart);
           if (
             (parsedActCost.cmc > 0 || parsedActCost.generic > 0) &&
-            computeAutoTapPlan(state, player.id, parsedActCost, 0, 0) === null
+            computeAutoTapPlan(
+              state,
+              player.id,
+              parsedActCost,
+              0,
+              0,
+              undefined,
+              undefined,
+              undefined,
+              null,
+              null,
+              abilityCtx
+            ) === null
           ) {
             continue;
           }

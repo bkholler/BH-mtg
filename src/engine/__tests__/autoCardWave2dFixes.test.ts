@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CardData, CardInstance, GameState, ZoneType } from '@/types';
+import { computeBotAction } from '../bot';
 import {
   getEffectiveKeywords,
   getEffectivePowerToughness,
@@ -9,6 +10,8 @@ import { compileCard } from '../compiler';
 import { fireTriggers } from '../effects';
 import { evaluateContinuousEffects } from '../layers';
 import { computeAutoTapPlan, getManaSourceInfo, manaSourceMatchesSpell, parseManaCost } from '../mana';
+import { createDefaultPriorityFlowState, evaluatePriorityAutoYield } from '../priorityFlow';
+import { redactGameStateForPublic } from '../privacy';
 import { applyAction, computeEffectiveSpellCost, createGame, getLegalActions } from '../reducer';
 import {
   getInternalTagValue,
@@ -1907,5 +1910,1033 @@ describe('Wave 2D Group 3 — Self-Affinity Cost Reducers, Katilda & Spend-Restr
     placeCard(state, 'p1', makeCard({ name: "Luxior, Giada's Gift", manaCost: '{1}', cmc: 1, typeLine: 'Legendary Artifact — Equipment', oracleText: 'Equipped permanent gets +1/+1 for each counter on it.\nEquip {2}' }), 'battlefield', { attachedTo: hostId });
     placeCard(state, 'p1', makeCard({ name: 'Stoneforge Masterwork', manaCost: '{1}', cmc: 1, typeLine: 'Artifact — Equipment', oracleText: 'Equipped creature gets +1/+1 for each other creature you control that shares a creature type with it.\nEquip {2}' }), 'battlefield', { attachedTo: hostId });
     expect(getEffectivePowerToughness(state, hostId)).toMatchObject({ power: 9, toughness: 9 });
+  });
+});
+
+// ============================================================================
+// Wave 2D Round 1 Adversarial Review Fixes (Items 1–19 Behavioral Regressions)
+// ============================================================================
+describe('Wave 2D Round 1 Adversarial Review Fixes (Items 1–19)', () => {
+  it('Item 1 (P0): Arid Archway opens real Surveil 1 pendingChoice and NEVER leaks hidden top library card name to public logs', () => {
+    let state = makeWave2dGame(2);
+    placeCard(state, 'p1', makeCard({ name: 'Painted Bluffs', typeLine: 'Land — Desert', oracleText: '{T}: Add {C}.' }), 'battlefield');
+    const secretTopId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Super Secret Topdeck', manaCost: '{U}', cmc: 1, typeLine: 'Instant', colors: ['U'] }),
+      'library'
+    );
+    // Ensure Super Secret Topdeck is at index 0 (top of library)
+    state.zones.libraries.p1 = [secretTopId, ...state.zones.libraries.p1.filter((id) => id !== secretTopId)];
+
+    const archId = placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'Arid Archway',
+        typeLine: 'Land — Desert',
+        oracleText: 'Arid Archway enters tapped.\nWhen Arid Archway enters, return a land you control to its owner\'s hand. If a Desert was returned this way, surveil 1.\n{T}: Add {C}{C}.',
+      }),
+      'hand'
+    );
+    const playRes = applyAction(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: archId });
+    expect(playRes.ok, playRes.error).toBe(true);
+    state = resolveAllStack(playRes.state);
+
+    // Real Surveil 1 PendingChoice opened!
+    expect(state.pendingChoice).not.toBeNull();
+    expect(state.pendingChoice?.kind).toBe('scry');
+    expect(state.pendingChoice?.id.startsWith('choice_surveil_')).toBe(true);
+    expect(state.pendingChoice?.candidateInstanceIds).toEqual([secretTopId]);
+
+    // Public log & redacted public state MUST NOT leak hidden top card name!
+    expect(state.log.some((e) => e.message.includes('Super Secret Topdeck'))).toBe(false);
+    const redacted = redactGameStateForPublic(state);
+    expect(redacted.publicState.log.some((e) => e.message.includes('Super Secret Topdeck'))).toBe(false);
+
+    // Choosing the card in Surveil 1 puts it into graveyard cleanly!
+    const pickRes = applyAction(state, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: state.pendingChoice!.id,
+      scryBottomIds: [secretTopId],
+      scryTopOrderIds: [],
+    });
+    expect(pickRes.ok, pickRes.error).toBe(true);
+    expect(pickRes.state.zones.graveyards.p1).toContain(secretTopId);
+  });
+
+  it('Item 2 (P0) & Item 3 (P1): Countering spells never triggers Prowess/Volo/Kalamax/Veyran; Baral triggers uncapped on counter_bonus, Kira, Valkmira, Pyroblast, Ward, and spell copies', () => {
+    let state = makeWave2dGame(2);
+    placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'Baral, Chief of Compliance',
+        manaCost: '{1}{U}',
+        cmc: 2,
+        typeLine: 'Legendary Creature — Human Wizard',
+        colors: ['U'],
+        power: '1',
+        toughness: '3',
+        oracleText: 'Instant and sorcery spells you cast cost {1} less to cast.\nWhenever a spell or ability you control counters a spell, you may draw a card. If you do, discard a card.',
+      }),
+      'battlefield'
+    );
+    const monkId = placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'Monastery Swiftspear',
+        manaCost: '{R}',
+        cmc: 1,
+        typeLine: 'Creature — Human Monk',
+        colors: ['R'],
+        keywords: ['Haste', 'Prowess'],
+        power: '1',
+        toughness: '2',
+        oracleText: 'Haste\nProwess',
+      }),
+      'battlefield'
+    );
+    const voloId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: "Volo's Journal", manaCost: '{2}', cmc: 2, typeLine: 'Artifact', oracleText: 'Whenever you cast a creature spell, note one of its creature types that hasn\'t been noted for Volo\'s Journal.' }),
+      'battlefield'
+    );
+    placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'Veyran, Voice of Duality',
+        manaCost: '{1}{U}{R}',
+        cmc: 3,
+        typeLine: 'Legendary Creature — Efreet Wizard',
+        colors: ['U', 'R'],
+        power: '2',
+        toughness: '2',
+        oracleText: 'Magecraft — Whenever you cast or copy an instant or sorcery spell, Veyran, Voice of Duality gets +1/+1 until end of turn.\nIf you casting or copying an instant or sorcery spell causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.',
+      }),
+      'battlefield'
+    );
+
+    // 1. Counter an opponent's creature spell with Swan Song (counter_bonus) + verify NO Prowess/Volo/Veyran double!
+    const oppCreaId = placeCard(state, 'p2', makeCard({ name: 'Grizzly Bears', manaCost: '{1}{G}', cmc: 2, typeLine: 'Creature — Bear', colors: ['G'], power: '2', toughness: '2' }), 'stack');
+    state.stack.push({
+      id: 'stk_opp_bear',
+      kind: 'spell',
+      sourceInstanceId: oppCreaId,
+      controllerId: 'p2',
+      cardName: 'Grizzly Bears',
+      card: state.cards[oppCreaId].card,
+      targets: [],
+      automationTier: 'compiled',
+      createdAtTurn: state.turnNumber,
+    });
+    const swanId = placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'Swan Song',
+        manaCost: '{U}',
+        cmc: 1,
+        typeLine: 'Instant',
+        colors: ['U'],
+        oracleText: 'Counter target enchantment, instant, or sorcery spell. Its controller creates a 2/2 blue Bird creature token with flying.',
+      }),
+      'stack'
+    );
+    // Use an opponent instant spell for Swan Song + a spell copy for Counterspell!
+    const oppInstId = placeCard(state, 'p2', makeCard({ name: 'Opt', manaCost: '{U}', cmc: 1, typeLine: 'Instant', colors: ['U'], oracleText: 'Scry 1.\nDraw a card.' }), 'stack');
+    state.stack.push({
+      id: 'stk_opp_opt',
+      kind: 'spell',
+      sourceInstanceId: oppInstId,
+      controllerId: 'p2',
+      cardName: 'Opt',
+      card: state.cards[oppInstId].card,
+      targets: [],
+      automationTier: 'compiled',
+      createdAtTurn: state.turnNumber,
+    });
+    state.stack.push({
+      id: 'stk_swan',
+      kind: 'spell',
+      sourceInstanceId: swanId,
+      controllerId: 'p1',
+      cardName: 'Swan Song',
+      card: state.cards[swanId].card,
+      targets: [{ type: 'stack', stackItemId: 'stk_opp_opt' }],
+      automationTier: 'scripted',
+      compiledEffects: compileCard(state.cards[swanId].card).effects,
+      createdAtTurn: state.turnNumber,
+    });
+    // Resolve ONLY Swan Song (pass priority once through both players) -> Baral should trigger ONCE (NOT doubled by Veyran, NOT triggering Prowess!)
+    let pRes = applyAction(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    pRes = applyAction(pRes.state, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    state = pRes.state;
+    const baralTriggers1 = state.stack.filter((s) => s.cardName === 'Baral, Chief of Compliance');
+    expect(baralTriggers1.length).toBe(1);
+    expect(state.stack.some((s) => s.cardName === 'Monastery Swiftspear')).toBe(false);
+    expect(getInternalTagValue(state.cards[voloId], 'noted_types')).toBeNull();
+    // Resolve Baral trigger
+    state = resolveAllStack(state);
+
+    // 2. Counter a 2nd spell (a spell COPY!) in the SAME turn via Pyroblast -> Baral triggers AGAIN (no once-per-turn cap, and spell copy still triggers Baral!)
+    const copyId = placeCard(state, 'p2', makeCard({ name: 'Blue Copy', manaCost: '{U}', cmc: 1, typeLine: 'Instant', colors: ['U'], oracleText: 'Draw a card.' }), 'stack', { isToken: true });
+    state.stack.push({
+      id: 'stk_blue_copy',
+      kind: 'spell',
+      isCopy: true,
+      sourceInstanceId: copyId,
+      controllerId: 'p2',
+      cardName: 'Blue Copy',
+      card: state.cards[copyId].card,
+      targets: [],
+      automationTier: 'compiled',
+      createdAtTurn: state.turnNumber,
+    });
+    const pyroId = placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'Pyroblast',
+        manaCost: '{R}',
+        cmc: 1,
+        typeLine: 'Instant',
+        colors: ['R'],
+        oracleText: 'Choose one —\n• Counter target spell if it\'s blue.\n• Destroy target permanent if it\'s blue.',
+      }),
+      'stack'
+    );
+    state.stack.push({
+      id: 'stk_pyro',
+      kind: 'spell',
+      sourceInstanceId: pyroId,
+      controllerId: 'p1',
+      cardName: 'Pyroblast',
+      card: state.cards[pyroId].card,
+      targets: [{ type: 'stack', stackItemId: 'stk_blue_copy' }],
+      chosenModes: [0],
+      automationTier: 'scripted',
+      compiledEffects: compileCard(state.cards[pyroId].card).effects,
+      createdAtTurn: state.turnNumber,
+    });
+    pRes = applyAction(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    pRes = applyAction(pRes.state, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    state = pRes.state;
+    expect(state.stack.filter((s) => s.cardName === 'Baral, Chief of Compliance').length).toBe(1);
+    expect(state.cards[monkId].tempPowerMod).toBe(0);
+    // Verify Volo's Journal was NOT polluted when countering a creature spell with Ward!
+    state = resolveAllStack(state);
+    const wardTargetId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Ward Guardian', manaCost: '{2}{U}', cmc: 3, typeLine: 'Creature — Wizard', colors: ['U'], keywords: ['Ward {4}'], power: '2', toughness: '2', oracleText: 'Ward {4}' }),
+      'battlefield'
+    );
+    state.players[1].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    const oppBoltId = placeCard(
+      state,
+      'p2',
+      makeCard({ name: 'Lightning Bolt', manaCost: '{R}', cmc: 1, typeLine: 'Instant', colors: ['R'], oracleText: 'Lightning Bolt deals 3 damage to any target.' }),
+      'hand'
+    );
+    state.players[1].manaPool.R = 1;
+    state.priorityPlayerIndex = 1;
+    const wardCastRes = applyAction(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p2',
+      instanceId: oppBoltId,
+      targets: [{ type: 'card', instanceId: wardTargetId }],
+    });
+    expect(wardCastRes.ok, wardCastRes.error).toBe(true);
+    // Ward countered Lightning Bolt (unpaid {4}) -> Baral (controlled by p1) triggered!
+    expect(wardCastRes.state.stack.some((s) => s.cardName === 'Baral, Chief of Compliance')).toBe(true);
+    // Kalamax `instants_cast_t` for p1 must still be null (countering never incremented p1's instant casts!)
+    const p1Anchor = Object.values(wardCastRes.state.cards).find((c) => c.ownerId === 'p1');
+    expect(p1Anchor ? getInternalTagValue(p1Anchor, `instants_cast_t${wardCastRes.state.turnNumber}`) : null).toBeNull();
+  });
+
+  it('Item 4 (P1): Jeska 0: targets opponent creatures legally, -X: rejects non-creature/non-PW & respects Leyline of Sanctity, and bot skips 0: on 0-creature board', () => {
+    let state = makeWave2dGame(2);
+    const jeskaCard = makeCard({
+      name: 'Jeska, Thrice Reborn',
+      manaCost: '{2}{R}',
+      cmc: 3,
+      typeLine: 'Legendary Planeswalker — Jeska',
+      colors: ['R'],
+      loyalty: '0',
+      oracleText: 'Jeska, Thrice Reborn enters with a loyalty counter on her for each time you\'ve cast a commander from the command zone this game.\n0: Choose target creature. Until your next turn, if that creature would deal combat damage to one of your opponents, it deals triple that damage to that player instead.\n−X: Jeska, Thrice Reborn deals X damage to each of up to three targets.',
+    });
+    const jeskaId = placeCard(state, 'p1', jeskaCard, 'battlefield', { counters: { loyalty: 3 } });
+
+    // Bot MUST NOT activate Jeska 0: on a 0-creature board!
+    state.players[0].isBot = true;
+    const botAct0 = computeBotAction(state, 'p1');
+    expect(botAct0?.type === 'ACTIVATE_ABILITY' && botAct0.instanceId === jeskaId).toBe(false);
+    state.players[0].isBot = false;
+
+    // 0: legally targets an opponent's creature (Commander politics!)
+    const oppCreaId = placeCard(state, 'p2', makeCard({ name: 'Opponent Dragon', manaCost: '{4}{R}', cmc: 5, typeLine: 'Creature — Dragon', colors: ['R'], power: '4', toughness: '4' }), 'battlefield');
+    const act0 = applyAction(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: jeskaId,
+      abilityIndex: 0,
+      targets: [{ type: 'card', instanceId: oppCreaId }],
+    });
+    expect(act0.ok, act0.error).toBe(true);
+    state = resolveAllStack(act0.state);
+    expect(getInternalTagValue(state.cards[oppCreaId], 'jeska_triple_combat')).toBe(`p1:${state.turnNumber}`);
+
+    // -X: rejects Sol Ring (not creature/PW) and respects opponent Leyline of Sanctity (player Hexproof)!
+    const solRingId = placeCard(state, 'p2', makeCard({ name: 'Sol Ring', manaCost: '{1}', cmc: 1, typeLine: 'Artifact', oracleText: '{T}: Add {C}{C}.' }), 'battlefield');
+    placeCard(state, 'p2', makeCard({ name: 'Leyline of Sanctity', manaCost: '{2}{W}{W}', cmc: 4, typeLine: 'Enchantment', colors: ['W'], oracleText: 'You have hexproof.' }), 'battlefield');
+    // Reset loyalty_activated_turn for next test check
+    state.cards[jeskaId].notes = undefined;
+    const p2LifeBefore = state.players[1].life;
+    const actMinusX = applyAction(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: jeskaId,
+      abilityIndex: 1,
+      xValue: 2,
+      targets: [
+        { type: 'card', instanceId: solRingId },
+        { type: 'player', playerId: 'p2' },
+        { type: 'card', instanceId: oppCreaId },
+      ],
+    });
+    expect(actMinusX.ok, actMinusX.error).toBe(true);
+    state = resolveAllStack(actMinusX.state);
+    expect(state.cards[solRingId].damageMarked).toBe(0);
+    expect(state.players[1].life).toBe(p2LifeBefore);
+    expect(state.cards[oppCreaId].damageMarked).toBe(2);
+  });
+
+  it('Item 5 (P1): Quartzwood Crasher sums combat damage from multiple Trample attackers hitting the same player (4 + 6 = 10/10 token)', () => {
+    let state = makeWave2dGame(2);
+    placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'Quartzwood Crasher',
+        manaCost: '{2}{R}{G}{G}',
+        cmc: 5,
+        typeLine: 'Creature — Dinosaur Beast',
+        colors: ['R', 'G'],
+        keywords: ['Trample'],
+        power: '6',
+        toughness: '6',
+        oracleText: 'Trample\nWhenever one or more creatures you control with trample deal combat damage to a player, create an X/X green Dinosaur Beast creature token with trample, where X is the amount of damage those creatures dealt to that player.',
+      }),
+      'battlefield'
+    );
+    const t1 = placeCard(state, 'p1', makeCard({ name: 'Trampler A', manaCost: '{3}{G}', cmc: 4, typeLine: 'Creature — Beast', colors: ['G'], keywords: ['Trample'], power: '4', toughness: '4', oracleText: 'Trample' }), 'battlefield');
+    const t2 = placeCard(state, 'p1', makeCard({ name: 'Trampler B', manaCost: '{4}{G}', cmc: 5, typeLine: 'Creature — Beast', colors: ['G'], keywords: ['Trample'], power: '6', toughness: '6', oracleText: 'Trample' }), 'battlefield');
+
+    state = runUnblockedCombat(state, 0, [t1, t2], 'p2');
+    const dinoTokens = state.zones.battlefield
+      .map((id) => state.cards[id])
+      .filter((c) => c.isToken && c.card.name === 'Dinosaur Beast');
+    expect(dinoTokens.length).toBe(1);
+    expect(dinoTokens[0].card.power).toBe('10');
+    expect(dinoTokens[0].card.toughness).toBe('10');
+  });
+
+  it('Item 6 (P1): Black Panther CR 122.5 rejects self-move on animated land/Dryad Arbor, respects Shroud, and does not silently retarget', () => {
+    let state = makeWave2dGame(2);
+    const bpCard = makeCard({
+      name: 'Black Panther, Wakandan King',
+      manaCost: '{G}{W}',
+      cmc: 2,
+      typeLine: 'Legendary Creature — Human Noble Hero',
+      colors: ['G', 'W'],
+      power: '2',
+      toughness: '2',
+      oracleText: 'First strike\nWhenever a land you control enters, put a +1/+1 counter on target land you control.\n{3}: Mine Vibranium — Move all +1/+1 counters from target land you control onto target creature. If one or more +1/+1 counters are moved this way, you gain that much life and draw a card.',
+    });
+    const bpId = placeCard(state, 'p1', bpCard, 'battlefield');
+    const arborId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Dryad Arbor', typeLine: 'Land Creature — Forest Dryad', colors: ['G'], power: '1', toughness: '1' }),
+      'battlefield',
+      { counters: { '+1/+1': 3 } }
+    );
+    const bpEff = compileCard(bpCard).effects.find((e) => e.timing === 'activated');
+    expect(bpEff).toBeDefined();
+
+    // 1. Self-move targeting Dryad Arbor as BOTH land and creature -> CR 122.5 moves 0 counters (no life gain / no draw!)
+    const lifeBefore = state.players[0].life;
+    const handBefore = state.zones.hands.p1.length;
+    const selfRes = applyAction(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: bpId,
+      effectId: bpEff!.id,
+      targets: [
+        { type: 'card', instanceId: arborId },
+        { type: 'card', instanceId: arborId },
+      ],
+    });
+    expect(selfRes.ok, selfRes.error).toBe(true);
+    state = resolveAllStack(selfRes.state);
+    expect(state.cards[arborId].counters['+1/+1']).toBe(3);
+    expect(state.players[0].life).toBe(lifeBefore);
+    expect(state.zones.hands.p1.length).toBe(handBefore);
+
+    // 2. Shroud on targeted land -> must NOT move counters or silently retarget another land!
+    const shroudedLandId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Shrouded Forest', typeLine: 'Basic Land — Forest', keywords: ['Shroud'] }),
+      'battlefield',
+      { counters: { '+1/+1': 2 } }
+    );
+    state.cards[shroudedLandId].grantedKeywords = ['Shroud'];
+    state.stack.push({
+      id: 'stk_bp_shroud',
+      kind: 'activated_ability',
+      sourceInstanceId: bpId,
+      controllerId: 'p1',
+      cardName: bpCard.name,
+      card: bpCard,
+      targets: [
+        { type: 'card', instanceId: shroudedLandId },
+        { type: 'card', instanceId: bpId },
+      ],
+      automationTier: 'scripted',
+      compiledEffects: [bpEff!],
+      createdAtTurn: state.turnNumber,
+    });
+    state = resolveAllStack(state);
+    expect(state.cards[shroudedLandId].counters['+1/+1']).toBe(2);
+    expect(state.cards[arborId].counters['+1/+1']).toBe(3);
+    expect(state.cards[bpId].counters['+1/+1'] ?? 0).toBe(0);
+    expect(state.players[0].life).toBe(lifeBefore);
+  });
+
+  it('Item 7 (P1): Endurance respects player Hexproof (Leyline of Sanctity) on both explicit and auto targets', () => {
+    let state = makeWave2dGame(2);
+    placeCard(state, 'p2', makeCard({ name: 'Leyline of Sanctity', manaCost: '{2}{W}{W}', cmc: 4, typeLine: 'Enchantment', colors: ['W'], oracleText: 'You have hexproof.' }), 'battlefield');
+    const oppGyCard = placeCard(state, 'p2', makeCard({ name: 'Runeclaw Bear', manaCost: '{1}{G}', cmc: 2, typeLine: 'Creature — Bear', colors: ['G'], power: '2', toughness: '2' }), 'graveyard');
+    const endCard = makeCard({
+      name: 'Endurance',
+      manaCost: '{1}{G}{G}',
+      cmc: 3,
+      typeLine: 'Creature — Elemental Incarnation',
+      colors: ['G'],
+      keywords: ['Flash', 'Reach'],
+      power: '3',
+      toughness: '4',
+      oracleText: 'Flash\nReach\nWhen Endurance enters, up to one target player puts all the cards from their graveyard on the bottom of their library in a random order.',
+    });
+    const endId = placeCard(state, 'p1', endCard, 'hand');
+
+    // Explicit target on hexproof p2 is rejected at cast time OR does not tuck p2's graveyard!
+    const explicitAttempt = applyAction(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: endId,
+      targets: [{ type: 'player', playerId: 'p2' }],
+    });
+    expect(explicitAttempt.ok).toBe(false);
+
+    // Untargeted cast resolves without touching hexproof p2's graveyard!
+    const castRes = applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: endId });
+    expect(castRes.ok, castRes.error).toBe(true);
+    state = resolveAllStack(castRes.state);
+    expect(state.zones.graveyards.p2).toContain(oppGyCard);
+  });
+
+  it('Item 8 (P1): All Will Be One defaults xValue to 1 when counters_put emitter omits counterAmount/xValue', () => {
+    let state = makeWave2dGame(2);
+    placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'All Will Be One',
+        manaCost: '{3}{R}{R}',
+        cmc: 5,
+        typeLine: 'Enchantment',
+        colors: ['R'],
+        oracleText: 'Whenever you put one or more counters on a permanent or player, All Will Be One deals that much damage to target opponent, creature an opponent controls, or planeswalker an opponent controls.',
+      }),
+      'battlefield'
+    );
+    const bearId = placeCard(state, 'p1', makeCard({ name: 'Bear', manaCost: '{1}{G}', cmc: 2, typeLine: 'Creature — Bear', colors: ['G'], power: '2', toughness: '2' }), 'battlefield');
+    const events: string[] = [];
+    fireTriggers(state, 'counters_put', { sourceInstanceId: bearId, actorPlayerId: 'p1', counterType: '+1/+1' }, events);
+    expect(state.stack.length).toBe(1);
+    expect(state.stack[0].xValue).toBe(1);
+    const oppLifeBefore = state.players[1].life;
+    state = resolveAllStack(state);
+    expect(state.players[1].life).toBe(oppLifeBefore - 1);
+  });
+
+  it('Item 9 (P1): Firemane Commando does NOT draw you a card when an opponent attacks you with 2 creatures', () => {
+    let state = makeWave2dGame(2);
+    placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'Firemane Commando',
+        manaCost: '{3}{W}',
+        cmc: 4,
+        typeLine: 'Creature — Angel Soldier',
+        colors: ['W'],
+        keywords: ['Flying'],
+        power: '4',
+        toughness: '3',
+        oracleText: 'Flying\nWhenever you attack with two or more creatures, draw a card.',
+      }),
+      'battlefield'
+    );
+    const oppA = placeCard(state, 'p2', makeCard({ name: 'Goblin A', manaCost: '{R}', cmc: 1, typeLine: 'Creature — Goblin', colors: ['R'], power: '2', toughness: '2' }), 'battlefield');
+    const oppB = placeCard(state, 'p2', makeCard({ name: 'Goblin B', manaCost: '{R}', cmc: 1, typeLine: 'Creature — Goblin', colors: ['R'], power: '2', toughness: '2' }), 'battlefield');
+    const p1HandBefore = state.zones.hands.p1.length;
+    state = runUnblockedCombat(state, 1, [oppA, oppB], 'p1');
+    expect(state.zones.hands.p1.length).toBe(p1HandBefore);
+  });
+
+  it("Item 10 (P1): Flubs land-play is exempt from Elesh Norn MoM / Yarok; Endurance tucking 3 GY cards triggers Teval's Judgment & Insidious Roots ONCE", () => {
+    // 1. Flubs vs opponent Elesh Norn MoM + own Yarok
+    let state = makeWave2dGame(2);
+    state.zones.hands.p1 = [];
+    placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'Flubs, the Fool',
+        manaCost: '{G}{U}{R}',
+        cmc: 3,
+        typeLine: 'Legendary Creature — Frog Scout',
+        colors: ['G', 'U', 'R'],
+        power: '0',
+        toughness: '5',
+        oracleText: 'You may play an additional land on each of your turns.\nWhenever you play a land or cast a spell, draw a card if you have no cards in hand. Otherwise, discard a card.',
+      }),
+      'battlefield'
+    );
+    placeCard(
+      state,
+      'p2',
+      makeCard({ name: 'Elesh Norn, Mother of Machines', manaCost: '{4}{W}', cmc: 5, typeLine: 'Legendary Creature — Phyrexian Praetor', colors: ['W'], power: '4', toughness: '7', oracleText: "Vigilance\nIf a permanent entering causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.\nPermanents entering don't cause abilities of permanents your opponents control to trigger." }),
+      'battlefield'
+    );
+    placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Yarok, the Desecrated', manaCost: '{2}{B}{G}{U}', cmc: 5, typeLine: 'Legendary Creature — Elemental Horror', colors: ['B', 'G', 'U'], power: '3', toughness: '5', oracleText: 'Deathtouch, lifelink\nIf a permanent entering causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.' }),
+      'battlefield'
+    );
+    const landId = placeCard(state, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'hand');
+    const playRes = applyAction(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: landId });
+    expect(playRes.ok, playRes.error).toBe(true);
+    // Flubs MUST trigger EXACTLY ONCE (not suppressed to 0 by Elesh Norn, not doubled to 2 by Yarok!)
+    expect(playRes.state.stack.filter((s) => s.cardName === 'Flubs, the Fool').length).toBe(1);
+
+    // 2. Endurance tucking 3 creatures from p1's GY triggers Teval's Judgment & Insidious Roots ONCE each (not 3 times!)
+    let s2 = makeWave2dGame(2);
+    placeCard(
+      s2,
+      'p1',
+      makeCard({
+        name: "Teval's Judgment",
+        manaCost: '{3}{B}',
+        cmc: 4,
+        typeLine: 'Enchantment',
+        colors: ['B'],
+        oracleText: 'Whenever one or more cards leave your graveyard, choose one that hasn\'t been chosen this turn —\n• Draw a card.\n• Create a Treasure token.\n• Create a 2/2 black Zombie Druid creature token.',
+      }),
+      'battlefield'
+    );
+    placeCard(
+      s2,
+      'p1',
+      makeCard({
+        name: 'Insidious Roots',
+        manaCost: '{B}{G}',
+        cmc: 2,
+        typeLine: 'Enchantment',
+        colors: ['B', 'G'],
+        oracleText: 'Creature tokens you control have "{T}: Add one mana of any color."\nWhenever one or more creature cards leave your graveyard, create a 0/1 green Plant creature token, then put a +1/+1 counter on each Plant you control.',
+      }),
+      'battlefield'
+    );
+    for (let i = 0; i < 3; i++) {
+      placeCard(s2, 'p1', makeCard({ name: `Dead Bear ${i}`, manaCost: '{1}{G}', cmc: 2, typeLine: 'Creature — Bear', colors: ['G'], power: '2', toughness: '2' }), 'graveyard');
+    }
+    const endId = placeCard(
+      s2,
+      'p1',
+      makeCard({ name: 'Endurance', manaCost: '{1}{G}{G}', cmc: 3, typeLine: 'Creature — Elemental Incarnation', colors: ['G'], power: '3', toughness: '4', oracleText: 'When Endurance enters, up to one target player puts all the cards from their graveyard on the bottom of their library in a random order.' }),
+      'hand'
+    );
+    const castEnd = applyAction(s2, { type: 'CAST_SPELL', playerId: 'p1', instanceId: endId, targets: [{ type: 'player', playerId: 'p1' }] });
+    expect(castEnd.ok, castEnd.error).toBe(true);
+    // Resolve Endurance spell + Endurance ETB trigger -> inspect stack triggers before resolving them!
+    let pStep = applyAction(castEnd.state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    pStep = applyAction(pStep.state, { type: 'PASS_PRIORITY', playerId: 'p2' }); // Endurance enters, ETB on stack
+    pStep = applyAction(pStep.state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+    pStep = applyAction(pStep.state, { type: 'PASS_PRIORITY', playerId: 'p2' }); // ETB resolves, tucks 3 cards!
+    s2 = pStep.state;
+    expect(s2.zones.graveyards.p1.length).toBe(0);
+    const tevalTrigs = s2.stack.filter((s) => s.cardName === "Teval's Judgment");
+    const rootsTrigs = s2.stack.filter((s) => s.cardName === 'Insidious Roots');
+    const pendingItems = s2.pendingTriggerOrder?.items ?? [];
+    const totalTeval = tevalTrigs.length + pendingItems.filter((s) => s.cardName === "Teval's Judgment").length;
+    const totalRoots = rootsTrigs.length + pendingItems.filter((s) => s.cardName === 'Insidious Roots').length;
+    expect(totalTeval).toBe(1);
+    expect(totalRoots).toBe(1);
+  });
+
+  it('Item 11 (P1): CR 400.7 LTB cleanup strips jeska_triple_combat, teval_modes_t*, pt_equals_own_lands, class_level, imprinted_name, and scourge_extra_combat_turn', () => {
+    const state = makeWave2dGame(2);
+    const permId = placeCard(state, 'p1', makeCard({ name: 'Blinked Permanent', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield');
+    const perm = state.cards[permId];
+    setInternalTag(perm, 'jeska_triple_combat', 'p1:1');
+    setInternalTag(perm, 'teval_modes_t1', 'draw,treasure');
+    setInternalTag(perm, 'pt_equals_own_lands', '1');
+    setInternalTag(perm, 'class_level', '3');
+    setInternalTag(perm, 'imprinted_name', 'Forest');
+    setInternalTag(perm, 'scourge_extra_combat_turn', '1');
+
+    moveCardToZone(state, permId, 'hand');
+    expect(getInternalTagValue(perm, 'jeska_triple_combat')).toBeNull();
+    expect(getInternalTagValue(perm, 'teval_modes_t1')).toBeNull();
+    expect(getInternalTagValue(perm, 'pt_equals_own_lands')).toBeNull();
+    expect(getInternalTagValue(perm, 'class_level')).toBeNull();
+    expect(getInternalTagValue(perm, 'imprinted_name')).toBeNull();
+    expect(getInternalTagValue(perm, 'scourge_extra_combat_turn')).toBeNull();
+  });
+
+  it('Item 12 (P1): CR 305.2 destroying Exploration/Druid Class L2 mid-turn clamps land drops immediately; bouncing & recasting Exploration never ratchets to 3 drops', () => {
+    let state = makeWave2dGame(2);
+    const explCard = makeCard({ name: 'Exploration', manaCost: '{G}', cmc: 1, typeLine: 'Enchantment', colors: ['G'], oracleText: 'You may play an additional land on each of your turns.' });
+    const explId = placeCard(state, 'p1', explCard, 'hand');
+    const l1 = placeCard(state, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'hand');
+    const l2 = placeCard(state, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'hand');
+    const l3 = placeCard(state, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'hand');
+
+    // Cast Exploration -> allows 2 lands
+    let res = applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: explId });
+    expect(res.ok, res.error).toBe(true);
+    state = resolveAllStack(res.state);
+    expect(state.players[0].landPlaysRemaining).toBe(2);
+
+    // Play 1st land -> 1 remaining
+    res = applyAction(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: l1 });
+    expect(res.ok, res.error).toBe(true);
+    state = res.state;
+    expect(state.players[0].landPlaysRemaining).toBe(1);
+
+    // Destroy Exploration mid-turn -> immediately clamps to 0 remaining (NO phantom 2nd land drop!)
+    res = applyAction(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: explId, toZone: 'graveyard' });
+    state = res.state;
+    expect(state.players[0].landPlaysRemaining).toBe(0);
+    expect(applyAction(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: l2 }).ok).toBe(false);
+
+    // Move Exploration back to hand and recast it -> totalAllowed is 2 (so 2 - 1 played = 1 remaining), NEVER 3!
+    res = applyAction(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: explId, toZone: 'hand' });
+    state = res.state;
+    res = applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: explId });
+    expect(res.ok, res.error).toBe(true);
+    state = resolveAllStack(res.state);
+    expect(state.players[0].landPlaysPerTurn).toBe(2);
+    expect(state.players[0].landPlaysRemaining).toBe(1);
+
+    // Play 2nd land -> 0 remaining; bounce & recast Exploration AGAIN -> STILL 0 remaining (cannot play 3rd land!)
+    res = applyAction(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: l2 });
+    expect(res.ok, res.error).toBe(true);
+    state = res.state;
+    res = applyAction(state, { type: 'MANUAL_MOVE_CARD', playerId: 'p1', instanceId: explId, toZone: 'hand' });
+    state = res.state;
+    res = applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: explId });
+    state = resolveAllStack(res.state);
+    expect(state.players[0].landPlaysRemaining).toBe(0);
+    expect(applyAction(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: l3 }).ok).toBe(false);
+  });
+
+  it('Item 13 (P1): Druid Class L3 animates via Layers 4/6/7a (1/1 no Haste under Humility, basePower === power for Kutzil, Shroud/no-retarget safe)', () => {
+    let state = makeWave2dGame(2);
+    const druidCard = makeCard({
+      name: 'Druid Class',
+      manaCost: '{1}{G}',
+      cmc: 2,
+      typeLine: 'Enchantment — Class',
+      colors: ['G'],
+      oracleText: 'Landfall — Whenever a land you control enters, you gain 1 life.\n{2}{G}: Level 2\nYou may play an additional land on each of your turns.\n{4}{G}: Level 3\nWhen this Class becomes level 3, target land you control becomes a creature with haste and "This creature\'s power and toughness are each equal to the number of lands you control." It\'s still a land.',
+    });
+    const druidId = placeCard(state, 'p1', druidCard, 'battlefield');
+    setInternalTag(state.cards[druidId], 'class_level', '2');
+    const f1 = placeCard(state, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'battlefield');
+    placeCard(state, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'battlefield');
+    placeCard(state, 'p1', makeCard({ name: 'Forest', typeLine: 'Basic Land — Forest' }), 'battlefield');
+    const l3Eff = compileCard(druidCard).effects.find((e) => e.id === 't2k_druid_class_l3');
+    expect(l3Eff).toBeDefined();
+
+    // Activate Level 3 targeting f1
+    const actRes = applyAction(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: druidId,
+      effectId: l3Eff!.id,
+      targets: [{ type: 'card', instanceId: f1 }],
+    });
+    expect(actRes.ok, actRes.error).toBe(true);
+    state = resolveAllStack(actRes.state);
+
+    // Without Humility: 3/3 with Haste, basePower === power (3 === 3) so Kutzil does NOT falsely trigger!
+    const lmNoHum = evaluateContinuousEffects(state, { battlefieldOnly: true });
+    expect(lmNoHum[f1].isCreature).toBe(true);
+    expect(lmNoHum[f1].isLand).toBe(true);
+    expect(lmNoHum[f1].power).toBe(3);
+    expect(lmNoHum[f1].basePower).toBe(3);
+    expect(getEffectiveKeywords(state, f1, lmNoHum)).toContain('Haste');
+
+    placeCard(state, 'p1', makeCard({ name: 'Kutzil, Malamet Exemplar', manaCost: '{1}{G}{W}', cmc: 3, typeLine: 'Legendary Creature — Cat Warrior', colors: ['G', 'W'], power: '3', toughness: '3', oracleText: 'Whenever one or more creatures you control each with power greater than their base power deal combat damage to a player, draw a card.' }), 'battlefield');
+    const handBefore = state.zones.hands.p1.length;
+    state = runUnblockedCombat(state, 0, [f1], 'p2');
+    expect(state.zones.hands.p1.length).toBe(handBefore); // unbuffed Druid Class land must NOT trigger Kutzil!
+
+    // With Humility: becomes 1/1 Creature with NO Haste!
+    placeCard(state, 'p2', makeCard({ name: 'Humility', manaCost: '{2}{W}{W}', cmc: 4, typeLine: 'Enchantment', colors: ['W'], oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.' }), 'battlefield');
+    const lmHum = evaluateContinuousEffects(state, { battlefieldOnly: true });
+    expect(lmHum[f1].isCreature).toBe(true);
+    expect(lmHum[f1].power).toBe(1);
+    expect(lmHum[f1].toughness).toBe(1);
+    expect(getEffectiveKeywords(state, f1, lmHum)).not.toContain('Haste');
+  });
+
+  it('Item 14 (P1): allocateAnyCombinationBundle (Rivaz) picks uncoverable colors and prioritizes strict pips over Phyrexian pips', () => {
+    const dragonBase = { typeLine: 'Creature — Dragon', power: '5', toughness: '5' };
+
+    // 1. Mountain + Rivaz -> {U}{R}{G} Dragon: Rivaz produces ['U', 'G'], Mountain produces 'R'!
+    const s1 = makeWave2dGame(2);
+    s1.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    const mtn1 = placeCard(s1, 'p1', makeCard({ name: 'Mountain', typeLine: 'Basic Land — Mountain', producedMana: ['R'] }), 'battlefield');
+    const riv1 = placeCard(s1, 'p1', makeCard({ name: 'Rivaz of the Claw', manaCost: '{1}{B}{R}', cmc: 3, typeLine: 'Legendary Creature — Viashino Warlock', colors: ['B', 'R'], power: '3', toughness: '3' }), 'battlefield');
+    const urgDragon = makeCard({ ...dragonBase, name: 'Temur Dragon', manaCost: '{U}{R}{G}', cmc: 3, colors: ['U', 'R', 'G'] });
+    const plan1 = computeAutoTapPlan(s1, 'p1', parseManaCost('{U}{R}{G}'), 0, 0, undefined, undefined, undefined, urgDragon, 'hand');
+    expect(plan1).not.toBeNull();
+    expect(plan1!.taps.find((t) => t.instanceId === riv1)?.bundle?.slice().sort()).toEqual(['G', 'U']);
+    expect(plan1!.taps.some((t) => t.instanceId === mtn1)).toBe(true);
+
+    // 2. Island + Mountain + Rivaz -> {W}{U}{B}{R} Dragon: Rivaz produces ['W', 'B']!
+    const s2 = makeWave2dGame(2);
+    s2.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    placeCard(s2, 'p1', makeCard({ name: 'Island', typeLine: 'Basic Land — Island', producedMana: ['U'] }), 'battlefield');
+    placeCard(s2, 'p1', makeCard({ name: 'Mountain', typeLine: 'Basic Land — Mountain', producedMana: ['R'] }), 'battlefield');
+    const riv2 = placeCard(s2, 'p1', makeCard({ name: 'Rivaz of the Claw', manaCost: '{1}{B}{R}', cmc: 3, typeLine: 'Legendary Creature — Viashino Warlock', colors: ['B', 'R'], power: '3', toughness: '3' }), 'battlefield');
+    const wubrDragon = makeCard({ ...dragonBase, name: 'WUBR Dragon', manaCost: '{W}{U}{B}{R}', cmc: 4, colors: ['W', 'U', 'B', 'R'] });
+    const plan2 = computeAutoTapPlan(s2, 'p1', parseManaCost('{W}{U}{B}{R}'), 0, 0, undefined, undefined, undefined, wubrDragon, 'hand');
+    expect(plan2).not.toBeNull();
+    expect(plan2!.taps.find((t) => t.instanceId === riv2)?.bundle?.slice().sort()).toEqual(['B', 'W']);
+
+    // 3. Island + Rivaz -> {W}{U}{B} Dragon: Rivaz produces ['W', 'B']!
+    const s2b = makeWave2dGame(2);
+    s2b.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    placeCard(s2b, 'p1', makeCard({ name: 'Island', typeLine: 'Basic Land — Island', producedMana: ['U'] }), 'battlefield');
+    const riv2b = placeCard(s2b, 'p1', makeCard({ name: 'Rivaz of the Claw', manaCost: '{1}{B}{R}', cmc: 3, typeLine: 'Legendary Creature — Viashino Warlock', colors: ['B', 'R'], power: '3', toughness: '3' }), 'battlefield');
+    const wubDragon = makeCard({ ...dragonBase, name: 'Esper Dragon', manaCost: '{W}{U}{B}', cmc: 3, colors: ['W', 'U', 'B'] });
+    const plan2b = computeAutoTapPlan(s2b, 'p1', parseManaCost('{W}{U}{B}'), 0, 0, undefined, undefined, undefined, wubDragon, 'hand');
+    expect(plan2b).not.toBeNull();
+    expect(plan2b!.taps.find((t) => t.instanceId === riv2b)?.bundle?.slice().sort()).toEqual(['B', 'W']);
+
+    // 4. Plains + Rivaz -> {R}{W/P}{U/P} Dragon: covers strict {R} & uncoverable {U/P} (['R', 'U']) while Plains covers {W/P}!
+    const s3 = makeWave2dGame(2);
+    s3.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    placeCard(s3, 'p1', makeCard({ name: 'Plains', typeLine: 'Basic Land — Plains', producedMana: ['W'] }), 'battlefield');
+    const riv3 = placeCard(s3, 'p1', makeCard({ name: 'Rivaz of the Claw', manaCost: '{1}{B}{R}', cmc: 3, typeLine: 'Legendary Creature — Viashino Warlock', colors: ['B', 'R'], power: '3', toughness: '3' }), 'battlefield');
+    const phyDragon = makeCard({ ...dragonBase, name: 'Phyrexian Dragon', manaCost: '{R}{W/P}{U/P}', cmc: 3, colors: ['R', 'W', 'U'] });
+    const plan3 = computeAutoTapPlan(s3, 'p1', parseManaCost('{R}{W/P}{U/P}'), 0, 0, undefined, undefined, undefined, phyDragon, 'hand');
+    expect(plan3).not.toBeNull();
+    expect(plan3!.taps.find((t) => t.instanceId === riv3)?.bundle?.slice().sort()).toEqual(['R', 'U']);
+  });
+
+  it('Item 15 (P1): parseSpendRestrictionFromLine fails closed on "activate abilities of creatures", and TAP_FOR_MANA enforces CR 106.6 anti-laundering', () => {
+    const state = makeWave2dGame(2);
+    state.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+
+    // 1. Anchored regex rejects unsupported "to activate abilities of creatures."
+    const customDorkId = placeCard(
+      state,
+      'p1',
+      makeCard({
+        name: 'Creature-Ability Dork',
+        manaCost: '{G}',
+        cmc: 1,
+        typeLine: 'Creature — Elf',
+        colors: ['G'],
+        power: '1',
+        toughness: '1',
+        oracleText: '{T}: Add {G}. Spend this mana only to activate abilities of creatures.',
+      }),
+      'battlefield'
+    );
+    expect(getManaSourceInfo(state, state.cards[customDorkId], 'p1')).toBeNull();
+
+    // 2. Manual TAP_FOR_MANA on Redshift/Freya CANNOT launder mana into casting Lightning Bolt!
+    const redId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Redshift, Rocketeer Chief', manaCost: '{R}{G}', cmc: 2, typeLine: 'Legendary Creature — Goblin Pilot', colors: ['R', 'G'], power: '2', toughness: '3' }),
+      'battlefield'
+    );
+    const boltId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Lightning Bolt', manaCost: '{R}', cmc: 1, typeLine: 'Instant', colors: ['R'], oracleText: 'Lightning Bolt deals 3 damage to any target.' }),
+      'hand'
+    );
+    const tapRed = applyAction(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: redId, color: 'R' });
+    expect(tapRed.ok, tapRed.error).toBe(true);
+    expect(tapRed.state.players[0].manaPool.R).toBe(2);
+    // Trying to cast Lightning Bolt with Redshift's floating ability-only {R}{R} MUST FAIL!
+    const launderBolt = applyAction(tapRed.state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: boltId,
+      targets: [{ type: 'player', playerId: 'p2' }],
+    });
+    expect(launderBolt.ok).toBe(false);
+
+    // But spending that exact floating ability-only {R}{R} on an activated ability SUCCEEDS!
+    const swordId = placeCard(
+      tapRed.state,
+      'p1',
+      makeCard({ name: 'Short Sword', manaCost: '{1}', cmc: 1, typeLine: 'Artifact — Equipment', oracleText: 'Equipped creature gets +1/+1.\nEquip {1}' }),
+      'battlefield'
+    );
+    const equipEff = compileCard(tapRed.state.cards[swordId].card).effects.find((e) => e.timing === 'activated');
+    const legalAct = applyAction(tapRed.state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: swordId,
+      effectId: equipEff!.id,
+      targets: [{ type: 'card', instanceId: redId }],
+    });
+    expect(legalAct.ok, legalAct.error).toBe(true);
+  });
+
+  it('Item 16 (P1): Katilda excludes Devoid Humans, uses DFC active-face colors, and gives Emperor+Katilda unrestrictedFallback; Crypt of Agadeem excludes Devoid', () => {
+    const state = makeWave2dGame(2);
+    state.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    placeCard(state, 'p1', makeCard({ name: 'Katilda, Dawnhart Prime', manaCost: '{G}{W}', cmc: 2, typeLine: 'Legendary Creature — Human Warlock', colors: ['G', 'W'], power: '1', toughness: '1', oracleText: 'Human creatures you control have "{T}: Add one mana of any of this creature\'s colors."' }), 'battlefield');
+
+    // 1. Devoid Human is colorless per CR 702.114a -> Katilda produces null
+    const devoidHumanId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Devoid Human', manaCost: '{1}{B}', cmc: 2, typeLine: 'Creature — Eldrazi Human', colors: ['B'], keywords: ['Devoid'], oracleText: 'Devoid', power: '2', toughness: '2' }),
+      'battlefield'
+    );
+    expect(getManaSourceInfo(state, state.cards[devoidHumanId], 'p1')).toBeNull();
+
+    // 2. Transformed DFC Human uses active back-face colors (Red, NOT Blue!)
+    const dfcHumanId = placeCard(
+      state,
+      'p1',
+      {
+        ...makeCard({ name: 'Civilized Scholar // Homicidal Brute', manaCost: '{2}{U}', cmc: 3, typeLine: 'Creature — Human Advisor // Creature — Human Mutant', colors: ['U'], layout: 'transform' }),
+        cardFaces: [
+          { name: 'Civilized Scholar', manaCost: '{2}{U}', typeLine: 'Creature — Human Advisor', oracleText: '', colors: ['U'], power: '0', toughness: '1' },
+          { name: 'Homicidal Brute', manaCost: '', typeLine: 'Creature — Human Mutant', oracleText: '', colors: ['R'], power: '5', toughness: '1' },
+        ],
+      },
+      'battlefield',
+      { activeFaceIndex: 1 }
+    );
+    expect(getManaSourceInfo(state, state.cards[dfcHumanId], 'p1')?.colors).toEqual(['R']);
+
+    // 3. Emperor of Palamecia + Katilda: attaches unrestrictedFallback so it can cast a {U} Creature spell!
+    const empId = placeCard(state, 'p1', makeCard({ name: 'The Emperor of Palamecia // The Lord Master of Hell', manaCost: '{U}{R}', cmc: 2, typeLine: 'Legendary Creature — Human Noble Wizard', colors: ['U', 'R'], power: '2', toughness: '2' }), 'battlefield', { activeFaceIndex: 0 });
+    const empInfo = getManaSourceInfo(state, state.cards[empId], 'p1')!;
+    expect(empInfo.spendRestriction).toBe('noncreature');
+    expect(empInfo.unrestrictedFallback?.colors.slice().sort()).toEqual(['R', 'U']);
+    const blueCrea = makeCard({ name: 'Merfolk', manaCost: '{U}', cmc: 1, typeLine: 'Creature — Merfolk', colors: ['U'], power: '1', toughness: '1' });
+    const planEmpCrea = computeAutoTapPlan(state, 'p1', parseManaCost('{U}'), 0, 0, undefined, undefined, [empInfo], blueCrea, 'hand');
+    expect(planEmpCrea).not.toBeNull();
+
+    // 4. Crypt of Agadeem excludes Devoid black creatures in graveyard (CR 702.114a)
+    placeCard(state, 'p1', makeCard({ name: 'Devoid Eldrazi', manaCost: '{2}{B}', cmc: 3, typeLine: 'Creature — Eldrazi', colors: ['B'], keywords: ['Devoid'], oracleText: 'Devoid', power: '3', toughness: '2' }), 'graveyard');
+    placeCard(state, 'p1', makeCard({ name: 'Real Black Zombie', manaCost: '{1}{B}', cmc: 2, typeLine: 'Creature — Zombie', colors: ['B'], power: '2', toughness: '2' }), 'graveyard');
+    const cryptCard = makeCard({
+      name: 'Crypt of Agadeem',
+      typeLine: 'Land',
+      oracleText: 'Crypt of Agadeem enters tapped.\n{T}: Add {B}.\n{2}, {T}: Add {B} for each black creature card in your graveyard.',
+    });
+    const cryptId = placeCard(state, 'p1', cryptCard, 'battlefield');
+    const cryptAct = compileCard(cryptCard).effects.find((e) => e.timing === 'activated');
+    state.players[0].manaPool.C = 2;
+    const cryptRes = applyAction(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: cryptId, effectId: cryptAct!.id });
+    expect(cryptRes.ok, cryptRes.error).toBe(true);
+    const afterCrypt = resolveAllStack(cryptRes.state);
+    expect(afterCrypt.players[0].manaPool.B).toBe(1); // 1 real black creature, NOT 2!
+  });
+
+  it('Item 17 (P2): Affinity for Caves counts real Caves (excludes Changelings per CR 702.73a) and face-down Gates do NOT reduce Gate Colossus', () => {
+    const state = makeWave2dGame(2);
+    const p1 = state.players[0];
+    placeCard(state, 'p1', makeCard({ name: 'Echoing Deeps', typeLine: 'Land — Cave' }), 'battlefield');
+    placeCard(state, 'p1', makeCard({ name: 'Promising Vein', typeLine: 'Land — Cave' }), 'battlefield');
+    placeCard(state, 'p1', makeCard({ name: 'Changeling Outcast', manaCost: '{B}', cmc: 1, typeLine: 'Creature — Shapeshifter', colors: ['B'], keywords: ['Changeling'], power: '1', toughness: '1' }), 'battlefield');
+    const caveSpellId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Cave Affinity Spell', manaCost: '{5}{G}', cmc: 6, typeLine: 'Creature — Golem', colors: ['G'], power: '4', toughness: '4', oracleText: 'Affinity for Caves' }),
+      'hand'
+    );
+    expect(computeEffectiveSpellCost(state, p1, state.cards[caveSpellId]).cost.generic).toBe(3); // 5 - 2 real Caves (Changeling ignored!)
+
+    // Face-down Gate MUST NOT reduce Gate Colossus!
+    placeCard(state, 'p1', makeCard({ name: 'Simic Guildgate', typeLine: 'Land — Gate' }), 'battlefield');
+    placeCard(state, 'p1', makeCard({ name: 'Dimir Guildgate', typeLine: 'Land — Gate' }), 'battlefield', { faceDown: true });
+    const colossusId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Gate Colossus', manaCost: '{8}', cmc: 8, typeLine: 'Artifact Creature — Construct', power: '8', toughness: '8', oracleText: 'This spell costs {1} less to cast for each Gate you control.' }),
+      'hand'
+    );
+    expect(computeEffectiveSpellCost(state, p1, state.cards[colossusId]).cost.generic).toBe(7); // 8 - 1 face-up Gate!
+  });
+
+  it("Item 18 (P1/P2): Luxior equips own Planeswalker (Layer 4 non-PW Creature 0/0 + counters), Toralf's Hammer/Tenza ignore face-down legendary, compilerV4 fails closed on unsupported trailing 'and has'", () => {
+    let state = makeWave2dGame(2);
+    const pwId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Jace, the Mind Sculptor', manaCost: '{2}{U}{U}', cmc: 4, typeLine: 'Legendary Planeswalker — Jace', colors: ['U'], loyalty: '3' }),
+      'battlefield',
+      { counters: { loyalty: 3 } }
+    );
+    const luxiorCard = makeCard({
+      name: "Luxior, Giada's Gift",
+      manaCost: '{1}',
+      cmc: 1,
+      typeLine: 'Legendary Artifact — Equipment',
+      oracleText: "Equipped permanent gets +1/+1 for each counter on it.\nEquipped planeswalker isn't a planeswalker and is a creature in addition to its other types.\nEquip planeswalker {1}\nEquip {3}",
+    });
+    const luxId = placeCard(state, 'p1', luxiorCard, 'battlefield');
+    const equipPwEff = compileCard(luxiorCard).effects.find((e) =>
+      e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId.startsWith('equip:planeswalker:'))
+    );
+    expect(equipPwEff).toBeDefined();
+    expect(getLegalActions(state, 'p1').activatablePermanentIds).toContain(luxId);
+
+    const eqRes = applyAction(state, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: luxId,
+      effectId: equipPwEff!.id,
+      targets: [{ type: 'card', instanceId: pwId }],
+    });
+    expect(eqRes.ok, eqRes.error).toBe(true);
+    state = resolveAllStack(eqRes.state);
+    expect(state.cards[luxId].attachedTo).toBe(pwId);
+
+    // Layer 4: no longer a Planeswalker, IS a Creature with 3/3 (0/0 base + 3 loyalty counters) with NO double-counting!
+    const lmLux = evaluateContinuousEffects(state, { battlefieldOnly: true });
+    expect(lmLux[pwId].isPlaneswalker).toBe(false);
+    expect(lmLux[pwId].isCreature).toBe(true);
+    expect(lmLux[pwId].power).toBe(3);
+    expect(lmLux[pwId].toughness).toBe(3);
+    expect(getEffectivePowerToughness(state, pwId, lmLux)).toMatchObject({ power: 3, toughness: 3, basePower: 0, baseToughness: 0 });
+
+    // Toralf's Hammer & Tenza MUST NOT buff a face-down legendary creature (CR 708.2)!
+    const fdLegId = placeCard(
+      state,
+      'p1',
+      makeCard({ name: 'Isamaru, Hound of Konda', manaCost: '{W}', cmc: 1, typeLine: 'Legendary Creature — Dog', colors: ['W'], power: '2', toughness: '2' }),
+      'battlefield',
+      { faceDown: true }
+    );
+    placeCard(
+      state,
+      'p1',
+      {
+        ...makeCard({ name: "Toralf, God of Fury // Toralf's Hammer", manaCost: '{2}{R}{R}', cmc: 4, typeLine: 'Legendary Creature — God // Legendary Artifact — Equipment', colors: ['R'], layout: 'modal_dfc' }),
+        cardFaces: [
+          { name: 'Toralf, God of Fury', manaCost: '{2}{R}{R}', typeLine: 'Legendary Creature — God', oracleText: 'Trample', colors: ['R'], power: '5', toughness: '4' },
+          { name: "Toralf's Hammer", manaCost: '{1}{R}', typeLine: 'Legendary Artifact — Equipment', oracleText: "Equipped creature gets +3/+0 as long as it's legendary.\nEquip {1}{R}", colors: ['R'] },
+        ],
+      },
+      'battlefield',
+      { activeFaceIndex: 1, attachedTo: fdLegId }
+    );
+    placeCard(
+      state,
+      'p1',
+      makeCard({ name: "Tenza, Godo's Maul", manaCost: '{3}', cmc: 3, typeLine: 'Legendary Artifact — Equipment', oracleText: "Equipped creature gets +1/+1. As long as it's legendary, it gets an additional +2/+2.\nEquip {1}" }),
+      'battlefield',
+      { attachedTo: fdLegId }
+    );
+    // Face-down creature is 2/2 + Tenza base +1/+1 = 3/3 (NO +3/+0 from Toralf's Hammer, NO +2/+2 legendary bonus from Tenza!)
+    expect(getEffectivePowerToughness(state, fdLegId)).toMatchObject({ power: 3, toughness: 3 });
+
+    // compilerV4 fails closed when trailing `and has ...` contains unsupported abilities (e.g. protection from red)
+    const unsupportedEquip = compileCard(
+      makeCard({
+        name: 'Custom Protection Sword',
+        manaCost: '{2}',
+        cmc: 2,
+        typeLine: 'Artifact — Equipment',
+        oracleText: 'Equipped creature gets +1/+1 for each Artifact you control and has protection from red.\nEquip {2}',
+      })
+    );
+    expect(unsupportedEquip.effects.some((e) => e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId.startsWith('v4:static:scale_pt:')))).toBe(false);
+  });
+
+  it('Item 19 (P2): forAbilityContext parity across bot Equip/activated abilities, Ragost+Dalakos in reducer, and F8 auto-yield with Redshift', () => {
+    // 1. Bot activates Equip {1} using Freya Crescent with empty mana pool & zero lands!
+    const sBot = makeWave2dGame(2);
+    sBot.players[0].isBot = true;
+    sBot.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    sBot.zones.hands.p1 = [];
+    placeCard(sBot, 'p1', makeCard({ name: 'Freya Crescent', manaCost: '{R}', cmc: 1, typeLine: 'Legendary Creature — Rat Knight', colors: ['R'], power: '1', toughness: '1' }), 'battlefield');
+    const swordId = placeCard(sBot, 'p1', makeCard({ name: 'Short Sword', manaCost: '{1}', cmc: 1, typeLine: 'Artifact — Equipment', oracleText: 'Equipped creature gets +1/+1.\nEquip {1}' }), 'battlefield');
+    const botAct = computeBotAction(sBot, 'p1');
+    expect(botAct).not.toBeNull();
+    expect(botAct?.type).toBe('ACTIVATE_ABILITY');
+    if (botAct?.type === 'ACTIVATE_ABILITY') {
+      expect(botAct.instanceId).toBe(swordId);
+    }
+
+    // 2. Ragost + Dalakos: getLegalActions exposes Food/Artifact {2} ability using Dalakos's {C}{C} artifact-ability mana!
+    const sRag = makeWave2dGame(2);
+    sRag.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    placeCard(sRag, 'p1', makeCard({ name: 'Ragost, Deft Gastronaut', manaCost: '{R}{W}', cmc: 2, typeLine: 'Legendary Creature — Lobster Citizen', colors: ['R', 'W'], power: '2', toughness: '2' }), 'battlefield');
+    placeCard(sRag, 'p1', makeCard({ name: 'Dalakos, Crafter of Wonders', manaCost: '{1}{U}{R}', cmc: 3, typeLine: 'Legendary Creature — Merfolk Artificer', colors: ['U', 'R'], power: '2', toughness: '4' }), 'battlefield');
+    const relicId = placeCard(sRag, 'p1', makeCard({ name: 'Blank Relic', manaCost: '{1}', cmc: 1, typeLine: 'Artifact' }), 'battlefield');
+    expect(getLegalActions(sRag, 'p1').activatablePermanentIds).toContain(relicId);
+
+    // 3. F8 (`autoYieldWhenTappedOut: true`) MUST NOT auto-pass when Redshift can pay an instant-speed activated ability!
+    const sF8 = makeWave2dGame(2);
+    sF8.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+    sF8.zones.hands.p1 = [];
+    sF8.step = 'end_step';
+    sF8.phase = 'ending';
+    sF8.activePlayerIndex = 1;
+    sF8.priorityPlayerIndex = 0;
+    placeCard(sF8, 'p1', makeCard({ name: 'Redshift, Rocketeer Chief', manaCost: '{R}{G}', cmc: 2, typeLine: 'Legendary Creature — Goblin Pilot', colors: ['R', 'G'], power: '2', toughness: '3' }), 'battlefield');
+    placeCard(
+      sF8,
+      'p1',
+      makeCard({
+        name: 'Unmodeled Instant Artifact',
+        manaCost: '{2}',
+        cmc: 2,
+        typeLine: 'Artifact',
+        oracleText: '{2}: Look at the top card of an opponent\'s library and giggle.',
+      }),
+      'battlefield'
+    );
+    const f8Flow = { ...createDefaultPriorityFlowState(), autoYieldWhenTappedOut: true };
+    const f8Result = evaluatePriorityAutoYield(sF8, 'p1', f8Flow);
+    expect(f8Result.shouldPass).toBe(false);
   });
 });

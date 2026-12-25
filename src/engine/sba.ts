@@ -14,6 +14,7 @@ import {
   boardMayHaveAbilityRemoval,
   createTokenCardInstance,
   getActiveFaceLoyalty,
+  getActiveFaceOracleText,
   getActiveFaceTypeLine,
   getEffectiveKeywords,
   getEffectivePowerToughness,
@@ -78,6 +79,8 @@ export interface MoveCardOptions {
   /** True when cast via Escape (e.g. Polukranos, Unchained). */
   escaped?: boolean;
   events?: string[];
+  /** Shared batch key set across simultaneous multi-card graveyard leaves (e.g. Endurance, Scavenger Grounds). */
+  batchedGyLeaveKeys?: Set<string>;
   onDied?: (instanceId: string, controllerId: string, previousActiveFaceIndex?: number) => void;
   onEnteredBattlefield?: (instanceId: string) => void;
 }
@@ -127,7 +130,8 @@ export interface ZoneTriggerHooks {
     state: GameState,
     instanceId: string,
     ownerId: string,
-    events: string[]
+    events: string[],
+    batchedGyLeaveKeys?: Set<string>
   ) => void;
   /** Hook fired when a permanent returns to the battlefield via internal zone cleanup (e.g. Sheltered by Ghosts LTB). */
   onEnteredBattlefield?: (
@@ -2124,6 +2128,12 @@ export function moveCardToZone(
     removeInternalTag(card, 'granted_subtypes');
     removeInternalTag(card, 'clear_granted_subtypes_eot');
     removeInternalTag(card, 'cant_block');
+    removeInternalTag(card, 'jeska_triple_combat');
+    removeInternalTagsByPrefix(card, 'teval_modes_t');
+    removeInternalTag(card, 'pt_equals_own_lands');
+    removeInternalTag(card, 'class_level');
+    removeInternalTag(card, 'imprinted_name');
+    removeInternalTag(card, 'scourge_extra_combat_turn');
     // CR 400.7: Clear transient Spider-damage turn tags on non-death LTB (blink/bounce/exile) while preserving it
     // through `battlefield -> graveyard` so both immediate `onDied` AND simultaneous board-wipe Shelob triggers see it!
     if (replacedZone !== 'graveyard') {
@@ -2597,7 +2607,8 @@ export function moveCardToZone(
       state,
       instanceId,
       card.ownerId,
-      options.events ?? []
+      options.events ?? [],
+      options.batchedGyLeaveKeys
     );
   }
   if (diedFromBattlefield) {
@@ -3570,6 +3581,86 @@ export function canTargetPermanent(
         );
       });
     if (!hasGlaringSpotlight) return false;
+  }
+  return true;
+}
+
+const PLAYER_SHROUD_NAMES = new Set(['solitary confinement', 'ivory mask', 'true believer']);
+const PLAYER_HEXPROOF_NAMES = new Set([
+  'leyline of sanctity',
+  'witchbane orb',
+  'aegis of the gods',
+  'crystal barricade',
+  'orbs of warding',
+  'shalai, voice of plenty',
+  'sigarda, font of blessings',
+  'metropolis reformer',
+  'imperial mask',
+  'tamiyo, collector of tales',
+]);
+
+function permanentGrantsStaticPlayerProtection(perm: CardInstance, kind: 'shroud' | 'hexproof'): boolean {
+  const n = perm.card.name.trim().toLowerCase();
+  if (kind === 'shroud' && PLAYER_SHROUD_NAMES.has(n)) return true;
+  if (kind === 'hexproof' && PLAYER_HEXPROOF_NAMES.has(n)) return true;
+  const oracle = getActiveFaceOracleText(perm);
+  if (!oracle) return false;
+  const pat =
+    kind === 'shroud'
+      ? /\byou\s+have\s+shroud\b/i
+      : /\byou\s+(?:and\s+[^.\n]+\s+)?have\s+hexproof\b/i;
+  if (!pat.test(oracle)) return false;
+  for (const rawLine of oracle.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!pat.test(line)) continue;
+    // Ignore triggered, activated, or temporary EOT lines — match only static continuous abilities
+    if (/^(?:when|whenever|at\s+the\s+beginning)\b/i.test(line)) continue;
+    if (line.includes(':') || /\buntil\s+end\s+of\s+turn\b/i.test(line)) continue;
+    if (/\bif\s+/i.test(line) && !/^as\s+long\s+as\b/i.test(line)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * CR 702.18a / CR 702.11c: Check if `targetPlayerId` can be legally targeted by `sourceControllerId`
+ * (enforcing elimination, player Shroud, and opponent-only player Hexproof such as Leyline of Sanctity /
+ * Shalai / Crystal Barricade, respecting Layer 6 ability removal, face-down, and phasing).
+ */
+export function canTargetPlayer(
+  state: GameState,
+  targetPlayerId: string,
+  sourceControllerId: string,
+  precomputedLayerMap?: Record<string, { abilitiesRemoved: boolean }> | null
+): boolean {
+  const player = state.players.find((p) => p.id === targetPlayerId && !p.eliminated);
+  if (!player) return false;
+  const isOpponentSource = targetPlayerId !== sourceControllerId;
+  let hasCandidate = false;
+  for (const bfId of state.zones.battlefield) {
+    const p = state.cards[bfId];
+    if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== targetPlayerId) continue;
+    if (
+      permanentGrantsStaticPlayerProtection(p, 'shroud') ||
+      (isOpponentSource && permanentGrantsStaticPlayerProtection(p, 'hexproof'))
+    ) {
+      hasCandidate = true;
+      break;
+    }
+  }
+  if (!hasCandidate) return true;
+  const lm =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : boardMayHaveAbilityRemoval(state) || hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  for (const bfId of state.zones.battlefield) {
+    const p = state.cards[bfId];
+    if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== targetPlayerId) continue;
+    if (lm?.[bfId]?.abilitiesRemoved) continue;
+    if (permanentGrantsStaticPlayerProtection(p, 'shroud')) return false;
+    if (isOpponentSource && permanentGrantsStaticPlayerProtection(p, 'hexproof')) return false;
   }
   return true;
 }

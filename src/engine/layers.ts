@@ -1587,6 +1587,42 @@ function collectLayer4Effects(
       });
       continue;
     }
+    // Luxior, Giada's Gift (Layer 4): Equipped planeswalker isn't a planeswalker and is a creature in addition to its other types.
+    if (lowerName === "luxior, giada's gift" && src.instance.attachedTo) {
+      const hostId = src.instance.attachedTo;
+      effects.push({
+        id: `L4_luxior_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: "Equipped planeswalker isn't a planeswalker and is a creature in addition to its other types.",
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) => {
+          const host = wMap.get(hostId);
+          return host && !host.phasedOut && isWorkingPlaneswalker(host) ? [hostId] : [];
+        },
+        apply: (wMap, recordLog) => {
+          const host = wMap.get(hostId);
+          if (!host || host.phasedOut || !isWorkingPlaneswalker(host)) return;
+          host.cardTypes = host.cardTypes.filter((t) => t !== 'Planeswalker');
+          addUnique(host.cardTypes, 'Creature');
+          host.canonicalTypeLine = null;
+          if (recordLog) {
+            host.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: "Isn't a planeswalker and becomes a Creature.",
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
     // Honest Work (Layer 4): Enchanted creature is a Citizen (loses all other creature types)
     if (lowerName === 'honest work' && src.instance.attachedTo) {
       const hostId = src.instance.attachedTo;
@@ -1777,6 +1813,36 @@ function collectLayer4Effects(
               sourceName: t.activeName,
               description: `Animated as ${animSub} Creature until EOT.`,
               timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + t.bfIndex + 1 },
+            });
+          }
+        },
+      });
+    }
+
+    // Druid Class Level 3 (Layer 4): Animated land becomes a Creature (still a Land).
+    if (notes.includes('__pt_equals_own_lands:1')) {
+      effects.push({
+        id: `L4_druid_class_l3_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: w.activeName,
+        description: 'Becomes a Creature in addition to its other types (Druid Class Level 3).',
+        timestamp: w.timestamp,
+        requiresSourceAbilities: false,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const t = wMap.get(bfId);
+          if (!t) return;
+          addUnique(t.cardTypes, 'Creature');
+          t.canonicalTypeLine = null;
+          if (recordLog) {
+            t.appliedEffects.push({
+              layer: '4',
+              sourceInstanceId: bfId,
+              sourceName: 'Druid Class',
+              description: 'Animated as a Creature (still a Land).',
+              timestamp: w.timestamp,
             });
           }
         },
@@ -2881,6 +2947,35 @@ function collectLayer6Effects(
         },
       });
     }
+
+    // Druid Class Level 3 (Layer 6): Grants Haste (stripped cleanly by Humility / Dress Down!).
+    if (w.instance.notes?.includes('__pt_equals_own_lands:1')) {
+      effects.push({
+        id: `L6_druid_class_l3_haste_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: w.activeName,
+        description: 'Gains Haste (Druid Class Level 3).',
+        timestamp: w.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const target = wMap.get(bfId);
+          if (!target || target.abilitiesRemoved) return;
+          addKeywordToWorking(target, 'Haste');
+          if (recordLog) {
+            target.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: 'Druid Class',
+              description: 'Grants Haste.',
+              timestamp: w.timestamp,
+            });
+          }
+        },
+      });
+    }
   }
 
   return effects;
@@ -3471,6 +3566,40 @@ function evaluateCdaStarValue(
  */
 function applyLayer7aCdas(state: GameState, working: Map<string, WorkingCardState>): void {
   for (const [, w] of working) {
+    // Druid Class Level 3 CDA: "This creature's power and toughness are each equal to the number of lands you control."
+    // Runs in Layer 7a (BEFORE Layer 7b Humility!), gated on `!abilitiesRemoved`, and sets BOTH power/toughness AND basePower/baseToughness!
+    if (
+      w.instance.zone === 'battlefield' &&
+      !w.abilitiesRemoved &&
+      !w.phasedOut &&
+      !w.instance.faceDown &&
+      w.instance.notes?.includes('__pt_equals_own_lands:1')
+    ) {
+      let ownLands = 0;
+      for (const [, other] of working) {
+        if (
+          other.instance.zone === 'battlefield' &&
+          !other.phasedOut &&
+          other.instance.controllerId === w.instance.controllerId &&
+          isWorkingLand(other)
+        ) {
+          ownLands += 1;
+        }
+      }
+      w.power = ownLands;
+      w.toughness = ownLands;
+      w.basePower = ownLands;
+      w.baseToughness = ownLands;
+      w.appliedEffects.push({
+        layer: '7a',
+        sourceInstanceId: w.instance.instanceId,
+        sourceName: w.activeName,
+        description: `Druid Class CDA sets base P/T to ${ownLands}/${ownLands} (lands you control).`,
+        timestamp: w.timestamp,
+      });
+      continue;
+    }
+
     if (!w.powerSpec.hasStar && !w.toughnessSpec.hasStar) continue;
     // If on the battlefield and abilities were removed (e.g. Dress Down, Humility, Blood Moon + Ashaya) or face-down (CR 708.2),
     // the CDA no longer exists and CR 208.2a treats `*` as 0.
@@ -3909,6 +4038,33 @@ function applyLayer7cModifiersAndCounters(
       continue;
     }
 
+    // Luxior, Giada's Gift: "Equipped permanent gets +1/+1 for each counter on it."
+    if (lowerName === "luxior, giada's gift" && src.instance.attachedTo) {
+      const host = working.get(src.instance.attachedTo);
+      if (host && !host.phasedOut && isWorkingCreature(host)) {
+        let counterTotal = 0;
+        const hostCounters = host.instance.counters;
+        if (hostCounters) {
+          for (const k in hostCounters) {
+            if (!k.startsWith('__') && hostCounters[k] > 0) {
+              counterTotal += hostCounters[k];
+            }
+          }
+        }
+        if (counterTotal > 0) {
+          mods.push({
+            sourceInstanceId: bfId,
+            sourceName: src.activeName,
+            timestamp: src.timestamp,
+            powerDelta: counterTotal,
+            toughnessDelta: counterTotal,
+            matches: (t) => t.instance.instanceId === src.instance.attachedTo,
+          });
+        }
+      }
+      continue;
+    }
+
     // Righteous Valkyrie: "As long as you have at least 7 life more than your starting life total, creatures you control get +2/+2."
     if (lowerName === 'righteous valkyrie') {
       const ctrl = state.players.find((p) => p.id === src.instance.controllerId);
@@ -4004,8 +4160,14 @@ function applyLayer7cModifiersAndCounters(
     if (!target || target.phasedOut) continue;
     if (!isWorkingCreature(target) && target.power === null && target.toughness === null) continue;
 
-    if (target.power === null) target.power = 0;
-    if (target.toughness === null) target.toughness = 0;
+    if (target.power === null) {
+      target.power = 0;
+      if (target.basePower === null) target.basePower = 0;
+    }
+    if (target.toughness === null) {
+      target.toughness = 0;
+      if (target.baseToughness === null) target.baseToughness = 0;
+    }
 
     const inst = target.instance;
     if (inst.powerMod !== 0 || inst.toughnessMod !== 0) {

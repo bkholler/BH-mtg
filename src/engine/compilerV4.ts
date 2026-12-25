@@ -2778,6 +2778,9 @@ export function parseV4StaticLine(
       : 'self';
     const kwTailMatch = forEachPtMatch[3].match(/\s+and\s+(?:has|have)\s+(.+)$/i);
     const trailingKws = kwTailMatch ? parseStaticKeywordListV4(kwTailMatch[1]) : null;
+    if (kwTailMatch && (!trailingKws || trailingKws.length === 0)) {
+      return null;
+    }
     const metricRaw = forEachPtMatch[3].replace(/\s+and\s+(?:has|have)\s+.+$/i, '').trim();
     const metric =
       (scope === 'equipped' || scope === 'enchanted') && /^counters?\s+on\s+it$/i.test(metricRaw)

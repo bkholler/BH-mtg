@@ -147,13 +147,16 @@ import {
   isPhasedOut,
 } from './replacements';
 import {
+  addPlayerRestrictedMana,
+  clearPlayerRestrictedMana,
   collectPlayerManaSources,
   computeAutoTapPlan,
   createEmptyManaPool,
   getActiveHighTideCount,
   getManaSourceInfo,
   parseManaCost,
-  payManaCost,
+  payManaFromPoolForContext,
+  reconcilePlayerRestrictedManaAfterRetention,
 } from './mana';
 import { hashStringToSeed, shuffleArray } from './rng';
 import {
@@ -163,6 +166,7 @@ import {
 import {
   appendLog,
   canTargetPermanent,
+  canTargetPlayer,
   checkWinCondition,
   clearCreatureDamagedByTags,
   createEmptyTurnStats,
@@ -1800,7 +1804,7 @@ function enforceWardOnTargets(
           const tapPlan = computeAutoTapPlan(state, actorPlayer.id, parsedWardMana, 0, effectiveX);
           if (tapPlan) {
             executeAutoTap(state, actorPlayer, tapPlan.taps, events);
-            const rem = payManaCost(actorPlayer.manaPool, parsedWardMana, 0, effectiveX);
+            const rem = payManaFromPoolForContext(state, actorPlayer, parsedWardMana, 0, effectiveX);
             if (rem) {
               actorPlayer.manaPool = rem;
               paid = true;
@@ -1863,16 +1867,31 @@ function enforceWardOnTargets(
       }
 
       if (!paid) {
+        const counteredCard = state.cards[stackItem.sourceInstanceId];
         const curIdx = state.stack.findIndex((s) => s.id === stackItem.id);
         if (curIdx !== -1) {
           state.stack.splice(curIdx, 1);
         }
-        if (stackItem.kind === 'spell' && !stackItem.isCopy && state.cards[stackItem.sourceInstanceId]?.zone === 'stack') {
+        if (stackItem.kind === 'spell' && !stackItem.isCopy && counteredCard?.zone === 'stack') {
           moveCardToZone(state, stackItem.sourceInstanceId, 'graveyard', { events });
+        } else if (stackItem.kind === 'spell' && stackItem.isCopy && counteredCard?.isToken) {
+          delete state.cards[stackItem.sourceInstanceId];
         }
         const msg = `${tgt.card.name}'s Ward (${wardCostRaw}) counters ${stackItem.cardName}.`;
         events.push(msg);
         appendLog(state, 'ability', msg, { actorPlayerId: tgt.controllerId, cardName: tgt.card.name });
+        if (stackItem.kind === 'spell') {
+          fireTriggers(
+            state,
+            'cast_spell',
+            {
+              actorPlayerId: tgt.controllerId,
+              counteredSpell: true,
+              spellCard: counteredCard,
+            },
+            events
+          );
+        }
         return true;
       }
     }
@@ -2816,20 +2835,39 @@ function getExtraLandDropsForPlayer(state: GameState, playerId: string): number 
   return extra;
 }
 
-/** CR 305.2: Compute current remaining land plays, dynamically crediting extra land-drop effects unlocked mid-turn (e.g. Druid Class L2, Exploration). */
+/**
+ * CR 305.2: Compute current remaining land plays strictly from live board state minus `landsPlayedThisTurn`
+ * (dynamically unlocking extra drops mid-turn AND clamping immediately downward when Exploration/Druid Class L2 leaves!).
+ */
 function getEffectiveLandPlaysRemaining(state: GameState, player: PlayerState): {
   remaining: number;
   totalAllowed: number;
-  extraDelta: number;
+  liveExtra: number;
 } {
-  const totalAllowed = 1 + (isFullManualMode(state) ? 0 : getExtraLandDropsForPlayer(state, player.id));
-  const baseline = Math.max(1, player.landPlaysPerTurn || 1);
-  const extraDelta = Math.max(0, totalAllowed - baseline);
-  return {
-    remaining: player.landPlaysRemaining + extraDelta,
-    totalAllowed: Math.max(baseline, totalAllowed),
-    extraDelta,
-  };
+  const played = player.landsPlayedThisTurn ?? state.turnStats?.landsPlayedByPlayer?.[player.id] ?? 0;
+  const anchor = getStablePlayerTagAnchor(state, player.id);
+  const tagKey = `board_extra_lands_t${state.turnNumber}`;
+  const prevBoardExtra = anchor ? parseInt(getInternalTagValue(anchor, tagKey) ?? '0', 10) || 0 : 0;
+  const prevTotal = Math.max(1, player.landPlaysPerTurn || 1);
+  const manualBaseline = Math.max(1, prevTotal - prevBoardExtra);
+  const manualConsumed = Math.max(0, prevTotal - Math.max(0, player.landPlaysRemaining) - played);
+  const liveExtra = isFullManualMode(state) ? 0 : getExtraLandDropsForPlayer(state, player.id);
+  const totalAllowed = manualBaseline + liveExtra;
+  const remaining = Math.max(0, totalAllowed - played - manualConsumed);
+  return { remaining, totalAllowed, liveExtra };
+}
+
+/** Sync the active player's `landPlaysPerTurn` & `landPlaysRemaining` with live CR 305.2 extra-land-drop permanents. */
+function syncActivePlayerLandPlays(state: GameState): void {
+  const active = state.players[state.activePlayerIndex];
+  if (!active || active.eliminated) return;
+  const budget = getEffectiveLandPlaysRemaining(state, active);
+  active.landPlaysPerTurn = budget.totalAllowed;
+  active.landPlaysRemaining = budget.remaining;
+  const anchor = getStablePlayerTagAnchor(state, active.id);
+  if (anchor) {
+    setInternalTag(anchor, `board_extra_lands_t${state.turnNumber}`, String(budget.liveExtra));
+  }
 }
 
 function hasUnlimitedHandSize(state: GameState, playerId: string): boolean {
@@ -3001,6 +3039,7 @@ function emptyAllManaPools(
     const keepColorless = keepAllAsColorlessByPlayer.has(p.id);
     if (!keepCols && !keepColorless) {
       p.manaPool = createEmptyManaPool();
+      clearPlayerRestrictedMana(state, p.id);
       continue;
     }
     const nextPool = createEmptyManaPool();
@@ -3014,6 +3053,7 @@ function emptyAllManaPools(
       }
     }
     p.manaPool = nextPool;
+    reconcilePlayerRestrictedManaAfterRetention(state, p.id, keepCols, keepColorless);
   }
 }
 
@@ -3966,7 +4006,7 @@ export function getLegalTargetsForKind(
   const refs: TargetRef[] = [];
   if (kind === 'player') {
     for (const p of state.players) {
-      if (!p.eliminated && !playerHasShroud(state, p.id, precomputedLayerMap)) {
+      if (canTargetPlayer(state, p.id, controllerId, precomputedLayerMap)) {
         refs.push({ type: 'player', playerId: p.id });
       }
     }
@@ -4041,6 +4081,7 @@ export function getLegalTargetsForKind(
     if (kind === 'enchantment' && !isEnch) continue;
     if (kind === 'artifact_or_enchantment' && !isArt && !isEnch) continue;
     if (kind === 'own_creature' && (inst.controllerId !== controllerId || !isCrea)) continue;
+    if (kind === 'own_planeswalker' && (inst.controllerId !== controllerId || !isPw)) continue;
     if (kind === 'opponent_creature' && (inst.controllerId === controllerId || !isCrea)) continue;
     if (kind === 'land' && !isLnd) continue;
     if (kind === 'own_land' && (inst.controllerId !== controllerId || !isLnd)) continue;
@@ -4063,7 +4104,7 @@ export function getLegalTargetsForKind(
 
   if (kind === 'any') {
     for (const p of state.players) {
-      if (!p.eliminated && !playerHasShroud(state, p.id, resolvedLayerMap)) {
+      if (canTargetPlayer(state, p.id, controllerId, resolvedLayerMap)) {
         refs.push({ type: 'player', playerId: p.id });
       }
     }
@@ -4133,8 +4174,7 @@ function isValidExplicitTarget(
 ): boolean {
   if (ref.type === 'player') {
     if (reqKind && reqKind !== 'any' && reqKind !== 'player') return false;
-    if (!state.players.some((p) => p.id === ref.playerId && !p.eliminated)) return false;
-    return !playerHasShroud(state, ref.playerId, precomputedLayerMap);
+    return canTargetPlayer(state, ref.playerId, controllerId, precomputedLayerMap);
   }
   if (ref.type === 'stack') {
     const sItem = state.stack.find((s) => s.id === ref.stackItemId);
@@ -4260,6 +4300,8 @@ function isValidExplicitTarget(
       return !isLnd;
     case 'own_creature':
       return isCrea && card.controllerId === controllerId;
+    case 'own_planeswalker':
+      return isPw && card.controllerId === controllerId;
     case 'opponent_creature':
       return isCrea && card.controllerId !== controllerId;
     case 'land':
@@ -4871,15 +4913,45 @@ export function getLegalActions(
       }
     }
     const checkHasOwnCreature = () => hasOwnCreatureCached;
-    let canPayTwoGenericChecked = false;
-    let canPayTwoGenericCached = false;
-    const checkCanPayTwoGeneric = () => {
-      if (!canPayTwoGenericChecked) {
-        canPayTwoGenericChecked = true;
-        canPayTwoGenericCached =
-          computeAutoTapPlan(state, playerId, parseManaCost('{2}'), 0, 0, boardLayerMap, highTideCount, sortedManaSources) !== null;
+    let canPayTwoGenericArtCached: boolean | undefined;
+    let canPayTwoGenericNonArtCached: boolean | undefined;
+    const checkCanPayTwoGeneric = (permForAct: CardInstance, isArtifactSrc: boolean) => {
+      if (isArtifactSrc) {
+        if (canPayTwoGenericArtCached === undefined) {
+          canPayTwoGenericArtCached =
+            computeAutoTapPlan(
+              state,
+              playerId,
+              parseManaCost('{2}'),
+              0,
+              0,
+              boardLayerMap,
+              highTideCount,
+              sortedManaSources,
+              null,
+              null,
+              { sourceCard: permForAct.card, isEquip: false, isArtifactSource: true }
+            ) !== null;
+        }
+        return canPayTwoGenericArtCached;
       }
-      return canPayTwoGenericCached;
+      if (canPayTwoGenericNonArtCached === undefined) {
+        canPayTwoGenericNonArtCached =
+          computeAutoTapPlan(
+            state,
+            playerId,
+            parseManaCost('{2}'),
+            0,
+            0,
+            boardLayerMap,
+            highTideCount,
+            sortedManaSources,
+            null,
+            null,
+            { sourceCard: permForAct.card, isEquip: false, isArtifactSource: false }
+          ) !== null;
+      }
+      return canPayTwoGenericNonArtCached;
     };
 
     const actBatchKey = {};
@@ -4960,7 +5032,10 @@ export function getLegalActions(
           }
         }
         if (checkActivationRestrictions(state, c, eff, isActive, isMainPhase)) return false;
-        const isEquip = eff.actions.some((a) => a.type === 'equip');
+        const isEquipPlaneswalker = eff.actions.some(
+          (a) => a.type === 'scripted_handler' && a.scriptId.startsWith('equip:planeswalker:')
+        );
+        const isEquip = isEquipPlaneswalker || eff.actions.some((a) => a.type === 'equip');
         const isSorceryOnly = isEquip || /\bactivate\s+only\s+as\s+a\s+sorcery\b/i.test(eff.description ?? '');
         if (isSorceryOnly && !sorceryTiming) return false;
         if (
@@ -4969,7 +5044,7 @@ export function getLegalActions(
         ) {
           return false;
         }
-        if (isEquip && !checkHasOwnCreature()) return false;
+        if (isEquip && !isEquipPlaneswalker && !checkHasOwnCreature()) return false;
         // CR 702.171a Saddle N: sorcery timing + total effective power >= N of other untapped active creatures (Layer-4 aware!)
         const saddleActLegal = eff.actions.find(
           (a): a is { type: 'scripted_handler'; scriptId: string } =>
@@ -5120,7 +5195,11 @@ export function getLegalActions(
           });
           if (!hasUntappedSq) return false;
         }
-        const reqActTarget = isEquip ? 'own_creature' : getRequiredTargetKind([eff], false, true);
+        const reqActTarget = isEquipPlaneswalker
+          ? 'own_planeswalker'
+          : isEquip
+            ? 'own_creature'
+            : getRequiredTargetKind([eff], false, true);
         if (reqActTarget && !hasLegalActTargetCached(reqActTarget)) {
           return false;
         }
@@ -5207,7 +5286,7 @@ export function getLegalActions(
         hasOwnRagost &&
         !c.tapped &&
         (boardLayerMap?.[id]?.isArtifact ?? isArtifact(c.card)) &&
-        checkCanPayTwoGeneric()
+        checkCanPayTwoGeneric(c, true)
       ) {
         activatablePermanentIds.push(id);
         continue;
@@ -5219,7 +5298,7 @@ export function getLegalActions(
         c.ownerId === playerId &&
         (boardLayerMap?.[id]?.isCreature ?? isCreature(c.card)) &&
         hasOwnArtifactCached &&
-        checkCanPayTwoGeneric()
+        checkCanPayTwoGeneric(c, Boolean(boardLayerMap?.[id]?.isArtifact ?? isActiveArtifact(c)))
       ) {
         activatablePermanentIds.push(id);
       }
@@ -5543,6 +5622,10 @@ function beginNewTurn(state: GameState, events: string[]): void {
   active.landPlaysRemaining = active.landPlaysPerTurn;
   // CR 702.40 (Storm), First-Spell-Each-Turn (Radagast), & per-turn telemetry: Reset all turn counters cleanly!
   resetTurnStats(state);
+  const turnLandAnchor = getStablePlayerTagAnchor(state, active.id);
+  if (turnLandAnchor) {
+    setInternalTag(turnLandAnchor, `board_extra_lands_t${state.turnNumber}`, String(extraLands));
+  }
 
   // Immediately advance from Untap -> Upkeep
   setStep(state, 'upkeep');
@@ -6759,11 +6842,19 @@ function executeAutoTap(
       }
     }
     if (tap.bundle) {
+      const restrictedDelta: Partial<Record<ManaColor, number>> = {};
       for (const c of tap.bundle) {
         player.manaPool[c] += 1;
+        restrictedDelta[c] = (restrictedDelta[c] ?? 0) + 1;
+      }
+      if (tap.spendRestriction) {
+        addPlayerRestrictedMana(state, player.id, tap.spendRestriction, restrictedDelta);
       }
     } else {
       player.manaPool[tap.color] += tap.amount;
+      if (tap.spendRestriction) {
+        addPlayerRestrictedMana(state, player.id, tap.spendRestriction, { [tap.color]: tap.amount });
+      }
     }
     if (tap.bonusBlue && tap.bonusBlue > 0) {
       player.manaPool.U += tap.bonusBlue;
@@ -7068,6 +7159,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
     reconcileEliminatedActorPointers();
     finalizePendingTriggerOrder(next, preActionStackIds, events);
     if (next.status === 'playing') {
+      syncActivePlayerLandPlays(next);
       checkWinCondition(next, events);
     }
     if (next.status === 'playing') {
@@ -7710,7 +7802,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
             break;
           }
           executeAutoTap(next, pHylda, plan.taps, events);
-          const rem = payManaCost(pHylda.manaPool, oneMana, 0, 0);
+          const rem = payManaFromPoolForContext(next, pHylda, oneMana, 0, 0);
           if (rem) pHylda.manaPool = rem;
           if (pickedMode === 'mode_0') {
             let hyldaSalt = 0;
@@ -7881,7 +7973,16 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           const entwinePlayer = next.players.find((p) => p.id === choice.playerId);
           if (!entwinePlayer) return fail('Player not found for Entwine payment.');
           executeAutoTap(next, entwinePlayer, interactiveEntwinePlan.taps, events);
-          const afterEntwine = payManaCost(entwinePlayer.manaPool, interactiveEntwineCost);
+          const afterEntwine = payManaFromPoolForContext(
+            next,
+            entwinePlayer,
+            interactiveEntwineCost,
+            0,
+            0,
+            stackItem?.card ?? null,
+            null,
+            null
+          );
           if (!afterEntwine) {
             return fail(`Failed to pay Entwine cost for ${stackItem?.cardName ?? 'spell'}.`);
           }
@@ -8106,6 +8207,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         if (!target) return fail('Target player not found.');
         if (action.clear) {
           target.manaPool = createEmptyManaPool();
+          clearPlayerRestrictedMana(next, target.id);
         }
         const colors: ManaColor[] = ['W', 'U', 'B', 'R', 'G', 'C'];
         const addedParts: string[] = [];
@@ -8144,6 +8246,10 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           activeP.landsPlayedThisTurn = 0;
           if (next.turnStats) {
             next.turnStats.landsPlayedByPlayer[activeP.id] = 0;
+          }
+          const sbAnchor = getStablePlayerTagAnchor(next, activeP.id);
+          if (sbAnchor) {
+            setInternalTag(sbAnchor, `board_extra_lands_t${next.turnNumber}`, String(extra));
           }
         }
         setStep(next, action.step);
@@ -8532,9 +8638,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       if (landBudget.remaining <= 0) {
         return fail('You have no land plays remaining this turn.');
       }
-      if (landBudget.extraDelta > 0) {
-        player.landPlaysPerTurn = landBudget.totalAllowed;
-        player.landPlaysRemaining += landBudget.extraDelta;
+      player.landPlaysPerTurn = landBudget.totalAllowed;
+      player.landPlaysRemaining = landBudget.remaining;
+      const playLandAnchor = getStablePlayerTagAnchor(next, player.id);
+      if (playLandAnchor) {
+        setInternalTag(playLandAnchor, `board_extra_lands_t${next.turnNumber}`, String(landBudget.liveExtra));
       }
       const landBoardLayerMap =
         hasActiveLayerEffects(next) || boardMayHaveAbilityRemoval(next)
@@ -8687,6 +8795,18 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       if (!info) {
         return fail(`${perm.card.name} cannot be tapped for mana right now.`);
       }
+      // Dual-mode sources with an unrestricted fallback (e.g. Katilda + Emperor, Plaza of Heroes, Sol Ring under Mm'menon/Galazeth):
+      // prefer the unrestricted fallback whenever no color was requested or the requested color is covered by it;
+      // otherwise produce the restricted mode and tag its CR 106.6 `spendRestriction` so it can NEVER be laundered!
+      if (
+        info.spendRestriction &&
+        info.unrestrictedFallback &&
+        (!action.color ||
+          info.unrestrictedFallback.anyColor ||
+          info.unrestrictedFallback.colors.includes(action.color))
+      ) {
+        info = info.unrestrictedFallback;
+      }
 
       // Enforce activation restrictions (sorcery-only, once-per-turn, turn timing, control checks) on printed pure mana abilities!
       const requestedTapColorPre: ManaColor =
@@ -8746,7 +8866,14 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         const inputCost = parseManaCost(inputStr);
         const wantsThreeTreeColorless =
           perm.card.name.trim().toLowerCase() === 'three tree city' && action.color === 'C';
-        const afterPay = wantsThreeTreeColorless ? null : payManaCost(player.manaPool, inputCost);
+        const tapActCtx = {
+          sourceCard: perm.card,
+          isEquip: false,
+          isArtifactSource: Boolean(tapLayerMap?.[perm.instanceId]?.isArtifact ?? isActiveArtifact(perm)),
+        };
+        const afterPay = wantsThreeTreeColorless
+          ? null
+          : payManaFromPoolForContext(next, player, inputCost, 0, 0, null, null, tapActCtx);
         if (afterPay) {
           poolAfterSignetInput = afterPay;
         } else {
@@ -8755,7 +8882,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           if (!wantsThreeTreeColorless) {
             const prevTapped = perm.tapped;
             perm.tapped = true;
-            autoPlan = computeAutoTapPlan(next, player.id, inputCost);
+            autoPlan = computeAutoTapPlan(next, player.id, inputCost, 0, 0, tapLayerMap, undefined, undefined, null, null, tapActCtx);
             perm.tapped = prevTapped;
           }
           if (autoPlan) {
@@ -8781,7 +8908,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       next.actionSequence += 1;
       if (inputAutoTapPlan && inputAutoTapCost) {
         executeAutoTap(next, player, inputAutoTapPlan.taps, events);
-        const afterFuel = payManaCost(player.manaPool, inputAutoTapCost);
+        const afterFuel = payManaFromPoolForContext(next, player, inputAutoTapCost, 0, 0, null, null, {
+          sourceCard: perm.card,
+          isEquip: false,
+          isArtifactSource: Boolean(tapLayerMap?.[perm.instanceId]?.isArtifact ?? isActiveArtifact(perm)),
+        });
         if (!afterFuel) {
           return fail(`${perm.card.name} could not pay activation mana cost.`);
         }
@@ -8812,8 +8943,13 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       let tappedProducedColor: ManaColor | undefined;
       if (info.producesMultiBundle && !usingGrantedTapMode) {
         tappedProducedColor = info.producesMultiBundle[0];
+        const restrictedBundleDelta: Partial<Record<ManaColor, number>> = {};
         for (const c of info.producesMultiBundle) {
           player.manaPool[c] += 1;
+          restrictedBundleDelta[c] = (restrictedBundleDelta[c] ?? 0) + 1;
+        }
+        if (info.spendRestriction) {
+          addPlayerRestrictedMana(next, player.id, info.spendRestriction, restrictedBundleDelta);
         }
         if (info.highTideBonusBlue && info.highTideBonusBlue > 0) {
           player.manaPool.U += info.highTideBonusBlue;
@@ -8841,6 +8977,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         const usingGrantedColor = Boolean(info.baseColors && !info.baseColors.includes(chosenColor));
         const producedAmount = usingGrantedColor ? 1 : info.amount;
         player.manaPool[chosenColor] += producedAmount;
+        if (info.spendRestriction) {
+          addPlayerRestrictedMana(next, player.id, info.spendRestriction, { [chosenColor]: producedAmount });
+        }
         if (info.highTideBonusBlue && info.highTideBonusBlue > 0) {
           player.manaPool.U += info.highTideBonusBlue;
         }
@@ -9425,7 +9564,16 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       const manaBeforeG = player.manaPool.G;
       const manaBeforeTotal =
         manaBeforeW + manaBeforeU + manaBeforeB + manaBeforeR + manaBeforeG + player.manaPool.C;
-      const remainingPool = payManaCost(player.manaPool, costToPay, additionalGeneric, xValue);
+      const remainingPool = payManaFromPoolForContext(
+        next,
+        player,
+        costToPay,
+        additionalGeneric,
+        xValue,
+        cardInst.card,
+        originalZone,
+        null
+      );
       if (!remainingPool) {
         return fail('Mana payment failed unexpectedly.');
       }
@@ -10084,7 +10232,10 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         });
       }
 
-      const isEquip = chosen.actions.some((a) => a.type === 'equip');
+      const isEquipPlaneswalker = chosen.actions.some(
+        (a) => a.type === 'scripted_handler' && a.scriptId.startsWith('equip:planeswalker:')
+      );
+      const isEquip = isEquipPlaneswalker || chosen.actions.some((a) => a.type === 'equip');
       const isSorceryOnlyAct =
         isEquip || /\bactivate\s+only\s+as\s+a\s+sorcery\b/i.test(chosen.description ?? '');
       if (isSorceryOnlyAct && (!isActive || !isMainPhase || next.stack.length > 0)) {
@@ -10213,21 +10364,52 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
-      const reqActTarget = isEquip ? 'own_creature' : getRequiredTargetKind([chosen], false, true);
+      const reqActTarget = isEquipPlaneswalker
+        ? 'own_planeswalker'
+        : isEquip
+          ? 'own_creature'
+          : getRequiredTargetKind([chosen], false, true);
       const actTargets: TargetRef[] = action.targets ? [...action.targets] : [];
-      if (isEquip) {
+      if (isEquipPlaneswalker) {
         if (actTargets.length > 0) {
           const ref = actTargets[0];
+          const refCard = ref.type === 'card' ? next.cards[ref.instanceId] : undefined;
+          const refIsPw = refCard
+            ? (activeLayerForGrant?.[refCard.instanceId]?.isPlaneswalker ?? isActivePlaneswalker(refCard))
+            : false;
           if (
             ref.type !== 'card' ||
-            !canTargetPermanent(next, ref.instanceId, player.id) ||
-            next.cards[ref.instanceId]?.controllerId !== player.id ||
-            !isCreature(next.cards[ref.instanceId].card)
+            !refCard ||
+            !canTargetPermanent(next, ref.instanceId, player.id, activeLayerForGrant) ||
+            refCard.controllerId !== player.id ||
+            !refIsPw
+          ) {
+            return fail('Equip planeswalker target must be a planeswalker you control that can be targeted.');
+          }
+        } else {
+          const legalEquipPwTargets = getLegalTargetsForKind(next, player.id, 'own_planeswalker', activeLayerForGrant);
+          if (legalEquipPwTargets.length === 0) {
+            return fail('No legal planeswalker you control to equip.');
+          }
+        }
+      } else if (isEquip) {
+        if (actTargets.length > 0) {
+          const ref = actTargets[0];
+          const refCard = ref.type === 'card' ? next.cards[ref.instanceId] : undefined;
+          const refIsCrea = refCard
+            ? (activeLayerForGrant?.[refCard.instanceId]?.isCreature ?? isActiveCreature(refCard, next.turnNumber))
+            : false;
+          if (
+            ref.type !== 'card' ||
+            !refCard ||
+            !canTargetPermanent(next, ref.instanceId, player.id, activeLayerForGrant) ||
+            refCard.controllerId !== player.id ||
+            !refIsCrea
           ) {
             return fail('Equip target must be a creature you control that can be targeted.');
           }
         } else {
-          const legalEquipTargets = getLegalTargetsForKind(next, player.id, 'own_creature');
+          const legalEquipTargets = getLegalTargetsForKind(next, player.id, 'own_creature', activeLayerForGrant);
           if (legalEquipTargets.length === 0) {
             return fail('No legal creature you control to equip.');
           }
@@ -10547,7 +10729,14 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
               Math.max(0, c.card.cmc ?? 0),
               activeLayerForGrant,
               undefined,
-              availForValki
+              availForValki,
+              null,
+              null,
+              {
+                sourceCard: perm.card,
+                isEquip: false,
+                isArtifactSource: Boolean(activeLayerForGrant?.[perm.instanceId]?.isArtifact ?? isActiveArtifact(perm)),
+              }
             ) !== null
         )?.card.cmc;
         resolvedActX = affordableCmc ?? sortedByCmc[0]?.card.cmc ?? 1;
@@ -10726,7 +10915,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       if (manaCost && tapPlan) {
         executeAutoTap(next, player, tapPlan.taps, events);
-        const rem = payManaCost(player.manaPool, manaCost, 0, resolvedActX);
+        const rem = payManaFromPoolForContext(next, player, manaCost, 0, resolvedActX, null, null, {
+          sourceCard: perm.card,
+          isEquip,
+          isArtifactSource: Boolean(activeLayerForGrant?.[perm.instanceId]?.isArtifact ?? isActiveArtifact(perm)),
+        });
         if (!rem) return fail('Failed to pay activation mana cost.');
         player.manaPool = rem;
       }

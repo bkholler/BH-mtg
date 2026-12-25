@@ -17,6 +17,7 @@ import {
   getEffectivePowerToughness,
   hasActiveLayerEffects,
   hasKeyword,
+  isActiveArtifact,
   isActiveCreature,
   isArtifact,
   isAura,
@@ -1688,6 +1689,13 @@ function canBotPayActivatedEffect(
     const actCost = parseManaCost(eff.activationCost.mana);
     // Reject {X} activated costs: ACTIVATE_ABILITY has no xValue field (would activate at X=0 or infinite-loop!)
     if (actCost.xCount > 0) return false;
+    const abilitySpendCtx = {
+      sourceCard: perm.card,
+      isEquip: eff.actions.some(
+        (a) => a.type === 'equip' || (a.type === 'scripted_handler' && a.scriptId.startsWith('equip:'))
+      ),
+      isArtifactSource: Boolean(boardLayerMap?.[perm.instanceId]?.isArtifact ?? isActiveArtifact(perm)),
+    };
     const plan = computeAutoTapPlan(
       state,
       bot.id,
@@ -1696,7 +1704,10 @@ function canBotPayActivatedEffect(
       0,
       boardLayerMap,
       highTideCount,
-      sortedManaSources
+      sortedManaSources,
+      null,
+      null,
+      abilitySpendCtx
     );
     if (plan === null) return false;
     // CRITICAL: If ability costs BOTH {mana} AND {T} (e.g. Rogue's Passage {4}, {T}),
@@ -1721,7 +1732,10 @@ function canBotPayActivatedEffect(
           0,
           boardLayerMap,
           highTideCount,
-          filteredSources
+          filteredSources,
+          null,
+          null,
+          abilitySpendCtx
         ) === null
       ) {
         return false;
@@ -3479,6 +3493,33 @@ function tryActivatePlaneswalkerAbility(
       boardLayerMap
     );
     if (targets === null) continue;
+
+    // Jeska, Thrice Reborn 0: ("Choose target creature...") requires a legal target creature on board!
+    const isJeskaTripleCombat =
+      ability.delta === 0 && /deals?\s+triple\s+that\s+damage\s+to\s+that\s+player\s+instead/i.test(ability.text);
+    if (isJeskaTripleCombat) {
+      const ownCreas = state.zones.battlefield
+        .map((id) => state.cards[id])
+        .filter(
+          (c): c is CardInstance =>
+            Boolean(
+              c &&
+                !isPhasedOut(c) &&
+                c.controllerId === bot.id &&
+                isPublicBattlefieldCreature(c, state.turnNumber, boardLayerMap) &&
+                canTargetPermanent(state, c.instanceId, bot.id, boardLayerMap)
+            )
+        );
+      if (ownCreas.length === 0) continue;
+      if (targets.length === 0) {
+        ownCreas.sort(
+          (a, b) =>
+            (getEffectivePowerToughness(state, b.instanceId, boardLayerMap)?.power ?? 0) -
+            (getEffectivePowerToughness(state, a.instanceId, boardLayerMap)?.power ?? 0)
+        );
+        targets.push({ type: 'card', instanceId: ownCreas[0].instanceId });
+      }
+    }
 
     if (difficulty === 'standard') {
       const score = 50 + ability.delta * 5;

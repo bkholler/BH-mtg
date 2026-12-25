@@ -23,7 +23,7 @@ import {
 import { compileCard } from './compiler';
 import { evaluateCardCharacteristics, evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import { hasBattlefieldCreatureSubtype, isPhasedOut } from './replacements';
-import { getInternalTagValue } from './sba';
+import { getInternalTagValue, getStablePlayerTagAnchor, removeInternalTag, setInternalTag } from './sba';
 
 export const MANA_COLORS: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G', 'C'] as const;
 export const WUBRG_COLORS: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G'] as const;
@@ -365,7 +365,7 @@ export interface ManaAbilitySpendContext {
 }
 
 function parseSpendRestrictionFromLine(line: string): string | undefined {
-  const actOnlyM = line.match(/spend\s+this\s+mana\s+only\s+to\s+activate\s+abilities\b/i);
+  const actOnlyM = line.match(/spend\s+this\s+mana\s+only\s+to\s+activate\s+abilities(?:\.|\s*$)/i);
   if (actOnlyM) return 'activated_ability';
   const m = line.match(/spend\s+this\s+mana\s+only\s+to\s+cast\s+([^.\n]+)/i);
   if (!m) return undefined;
@@ -470,6 +470,241 @@ export function manaSourceMatchesSpell(
     return subRe.test(tl) || hasKeyword(spellCard.keywords ?? [], 'changeling');
   }
   return false;
+}
+
+const RESTRICTED_MANA_TAG_KEY = 'restricted_mana_pool';
+
+interface RestrictedManaEntry {
+  spendRestriction: string;
+  pool: ManaPool;
+}
+
+function parseRestrictedManaEntries(raw: string | null): RestrictedManaEntry[] {
+  if (!raw) return [];
+  const entries: RestrictedManaEntry[] = [];
+  for (const seg of raw.split(';')) {
+    const eqIdx = seg.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const spendRestriction = seg.slice(0, eqIdx).trim();
+    const rest = seg.slice(eqIdx + 1).trim();
+    if (!spendRestriction || !rest) continue;
+    const pool = createEmptyManaPool();
+    let total = 0;
+    for (const pair of rest.split(',')) {
+      const cIdx = pair.indexOf(':');
+      if (cIdx <= 0) continue;
+      const col = pair.slice(0, cIdx).trim() as ManaColor;
+      const amt = parseInt(pair.slice(cIdx + 1), 10) || 0;
+      if (amt > 0 && MANA_COLORS.includes(col)) {
+        pool[col] += amt;
+        total += amt;
+      }
+    }
+    if (total > 0) {
+      entries.push({ spendRestriction, pool });
+    }
+  }
+  return entries;
+}
+
+function serializeRestrictedManaEntries(entries: RestrictedManaEntry[]): string {
+  const parts: string[] = [];
+  for (const e of entries) {
+    const pairs: string[] = [];
+    for (const c of MANA_COLORS) {
+      if (e.pool[c] > 0) pairs.push(`${c}:${e.pool[c]}`);
+    }
+    if (pairs.length > 0) {
+      parts.push(`${e.spendRestriction}=${pairs.join(',')}`);
+    }
+  }
+  return parts.join(';');
+}
+
+function saveRestrictedManaEntries(state: GameState, playerId: string, entries: RestrictedManaEntry[]): void {
+  const anchor = getStablePlayerTagAnchor(state, playerId);
+  if (!anchor) return;
+  const serialized = serializeRestrictedManaEntries(entries);
+  if (serialized) {
+    setInternalTag(anchor, RESTRICTED_MANA_TAG_KEY, serialized);
+  } else {
+    removeInternalTag(anchor, RESTRICTED_MANA_TAG_KEY);
+  }
+}
+
+/** CR 106.6: Record newly produced floating mana that carries a `spendRestriction`. */
+export function addPlayerRestrictedMana(
+  state: GameState,
+  playerId: string,
+  spendRestriction: string,
+  delta: Partial<Record<ManaColor, number>>
+): void {
+  if (!spendRestriction) return;
+  const anchor = getStablePlayerTagAnchor(state, playerId);
+  if (!anchor) return;
+  const entries = parseRestrictedManaEntries(getInternalTagValue(anchor, RESTRICTED_MANA_TAG_KEY));
+  let target = entries.find((e) => e.spendRestriction === spendRestriction);
+  if (!target) {
+    target = { spendRestriction, pool: createEmptyManaPool() };
+    entries.push(target);
+  }
+  let added = 0;
+  for (const c of MANA_COLORS) {
+    const amt = delta[c] ?? 0;
+    if (amt > 0) {
+      target.pool[c] += amt;
+      added += amt;
+    }
+  }
+  if (added > 0) {
+    saveRestrictedManaEntries(state, playerId, entries);
+  }
+}
+
+/** Clear all CR 106.6 restricted floating mana tags when a player's mana pool empties. */
+export function clearPlayerRestrictedMana(state: GameState, playerId: string): void {
+  const anchor = getStablePlayerTagAnchor(state, playerId);
+  if (!anchor) return;
+  removeInternalTag(anchor, RESTRICTED_MANA_TAG_KEY);
+}
+
+/** Reconcile restricted floating mana across step-end mana retention (`keep_mana_eot` / `Horizon Stone`). */
+export function reconcilePlayerRestrictedManaAfterRetention(
+  state: GameState,
+  playerId: string,
+  keepCols?: Set<ManaColor>,
+  keepAsColorless = false
+): void {
+  const anchor = getStablePlayerTagAnchor(state, playerId);
+  if (!anchor) return;
+  const raw = getInternalTagValue(anchor, RESTRICTED_MANA_TAG_KEY);
+  if (!raw) return;
+  const entries = parseRestrictedManaEntries(raw);
+  for (const e of entries) {
+    const nextPool = createEmptyManaPool();
+    for (const c of MANA_COLORS) {
+      const amt = e.pool[c];
+      if (amt <= 0) continue;
+      if (keepCols?.has(c)) {
+        nextPool[c] += amt;
+      } else if (keepAsColorless) {
+        nextPool.C += amt;
+      }
+    }
+    e.pool = nextPool;
+  }
+  saveRestrictedManaEntries(state, playerId, entries);
+}
+
+/**
+ * CR 106.6: Compute the subset of `player.manaPool` legally spendable for `forSpellCard`/`forAbilityContext`.
+ * Floating mana carrying an incompatible `spendRestriction` is excluded so manual `TAP_FOR_MANA` can NEVER launder mana!
+ */
+export function getSpendableManaPoolForContext(
+  state: GameState,
+  player: { id: string; manaPool: ManaPool },
+  forSpellCard?: CardData | null,
+  forSpellZone?: string | null,
+  forAbilityContext?: ManaAbilitySpendContext | null
+): ManaPool {
+  const anchor = getStablePlayerTagAnchor(state, player.id);
+  const raw = anchor ? getInternalTagValue(anchor, RESTRICTED_MANA_TAG_KEY) : null;
+  if (!raw) {
+    return cloneManaPool(player.manaPool);
+  }
+  const entries = parseRestrictedManaEntries(raw);
+  if (entries.length === 0) {
+    return cloneManaPool(player.manaPool);
+  }
+  const spendable = createEmptyManaPool();
+  for (const c of MANA_COLORS) {
+    const totalInPool = Math.max(0, player.manaPool[c] ?? 0);
+    if (totalInPool === 0) continue;
+    let totalRestricted = 0;
+    let matchingRestricted = 0;
+    for (const e of entries) {
+      const amt = e.pool[c];
+      if (amt <= 0) continue;
+      totalRestricted += amt;
+      const probe: ManaSourceInfo = {
+        instanceId: '',
+        colors: [c],
+        amount: amt,
+        anyColor: false,
+        requiresGenericInput: 0,
+        spendRestriction: e.spendRestriction,
+        priority: 0,
+      };
+      if (manaSourceMatchesSpell(probe, forSpellCard, forSpellZone, forAbilityContext)) {
+        matchingRestricted += amt;
+      }
+    }
+    const unrestricted = Math.max(0, totalInPool - totalRestricted);
+    spendable[c] = Math.min(totalInPool, unrestricted + matchingRestricted);
+  }
+  return spendable;
+}
+
+/**
+ * CR 106.6: Pay `cost` + `additionalGeneric` + `xValue` from `player.manaPool`, spending ONLY mana legally usable
+ * for `forSpellCard`/`forAbilityContext` (preferring matching restricted mana first and leaving non-matching restricted
+ * mana untouched & still tagged!). Returns the updated `ManaPool` or `null` if unaffordable.
+ */
+export function payManaFromPoolForContext(
+  state: GameState,
+  player: { id: string; manaPool: ManaPool },
+  cost: ManaCost,
+  additionalGeneric = 0,
+  xValue = 0,
+  forSpellCard?: CardData | null,
+  forSpellZone?: string | null,
+  forAbilityContext?: ManaAbilitySpendContext | null
+): ManaPool | null {
+  const spendable = getSpendableManaPoolForContext(state, player, forSpellCard, forSpellZone, forAbilityContext);
+  const afterSpendable = payManaCost(spendable, cost, additionalGeneric, xValue);
+  if (!afterSpendable) return null;
+
+  const anchor = getStablePlayerTagAnchor(state, player.id);
+  const raw = anchor ? getInternalTagValue(anchor, RESTRICTED_MANA_TAG_KEY) : null;
+  if (!raw) {
+    return afterSpendable;
+  }
+
+  const nextPool = cloneManaPool(player.manaPool);
+  const entries = parseRestrictedManaEntries(raw);
+  for (const c of MANA_COLORS) {
+    const spent = Math.max(0, spendable[c] - afterSpendable[c]);
+    if (spent <= 0) continue;
+    nextPool[c] = Math.max(0, nextPool[c] - spent);
+    let remToDeduct = spent;
+    for (const e of entries) {
+      if (remToDeduct <= 0) break;
+      if (e.pool[c] <= 0) continue;
+      const probe: ManaSourceInfo = {
+        instanceId: '',
+        colors: [c],
+        amount: e.pool[c],
+        anyColor: false,
+        requiresGenericInput: 0,
+        spendRestriction: e.spendRestriction,
+        priority: 0,
+      };
+      if (!manaSourceMatchesSpell(probe, forSpellCard, forSpellZone, forAbilityContext)) continue;
+      const take = Math.min(e.pool[c], remToDeduct);
+      e.pool[c] -= take;
+      remToDeduct -= take;
+    }
+  }
+  // Clamp any stale restricted entries against actual `nextPool`
+  for (const c of MANA_COLORS) {
+    let remCap = nextPool[c];
+    for (const e of entries) {
+      if (e.pool[c] > remCap) e.pool[c] = remCap;
+      remCap = Math.max(0, remCap - e.pool[c]);
+    }
+  }
+  saveRestrictedManaEntries(state, player.id, entries);
+  return nextPool;
 }
 
 function getAttachedLandAuraBonusMana(
@@ -1057,19 +1292,46 @@ export function getManaSourceInfo(
       !instance.faceDown &&
       hasBattlefieldCreatureSubtype(state, instance, 'human', resolvedBoardLayerMap)
     ) {
-      const rawColors = layerChars?.colors ?? instance.card.colors;
+      // CR 702.114a: Devoid creatures are colorless even before/without Layer 5 evaluation.
+      const isDevoid =
+        hasKeyword(layerChars?.keywords ?? instance.card.keywords ?? [], 'devoid') ||
+        /\bdevoid\b/i.test(getActiveFaceOracleText(instance));
+      const activeFaceColors =
+        instance.activeFaceIndex !== undefined &&
+        instance.card.cardFaces?.[instance.activeFaceIndex]?.colors
+          ? instance.card.cardFaces[instance.activeFaceIndex]!.colors!
+          : instance.card.colors;
+      const rawColors = isDevoid ? [] : (layerChars?.colors ?? activeFaceColors);
       const katildaColors = Array.from(
         new Set(rawColors.filter((c): c is ManaColor => WUBRG_COLORS.includes(c)))
       );
       if (katildaColors.length > 0) {
+        const katildaInfo: ManaSourceInfo = {
+          instanceId: instance.instanceId,
+          colors: katildaColors,
+          amount: 1,
+          anyColor: katildaColors.length >= 5,
+          requiresGenericInput: 0,
+          priority: 36,
+        };
         if (!afterLayer) {
+          afterLayer = katildaInfo;
+        } else if (afterLayer.spendRestriction) {
+          // Existing mana ability is spend-restricted (e.g. The Emperor of Palamecia):
+          // expose Katilda's unrestricted "{T}: Add one mana of any of this creature's colors" as `unrestrictedFallback`!
+          const prevFb = afterLayer.unrestrictedFallback;
+          const mergedFb: ManaSourceInfo = prevFb
+            ? {
+                ...prevFb,
+                colors: Array.from(new Set([...prevFb.colors, ...katildaColors])),
+                anyColor:
+                  prevFb.anyColor ||
+                  Array.from(new Set([...prevFb.colors, ...katildaColors])).filter((c) => c !== 'C').length >= 5,
+              }
+            : katildaInfo;
           afterLayer = {
-            instanceId: instance.instanceId,
-            colors: katildaColors,
-            amount: 1,
-            anyColor: katildaColors.length >= 5,
-            requiresGenericInput: 0,
-            priority: 36,
+            ...afterLayer,
+            unrestrictedFallback: mergedFb,
           };
         } else {
           const extra = katildaColors.filter((c) => !afterLayer!.colors.includes(c));
@@ -2746,6 +3008,7 @@ export interface AutoTapPlan {
     painDamage?: number;
     bonusBlue?: number;
     bonusMana?: ManaColor[];
+    spendRestriction?: string;
   }>;
   resultingPool: ManaPool;
 }
@@ -2818,7 +3081,13 @@ export function computeAutoTapPlan(
   const player = state.players.find((p) => p.id === playerId);
   if (!player) return null;
 
-  const workingPool = cloneManaPool(player.manaPool);
+  const workingPool = getSpendableManaPoolForContext(
+    state,
+    player,
+    forSpellCard,
+    forSpellZone,
+    forAbilityContext
+  );
   if (canPayManaCost(workingPool, cost, additionalGeneric, xValue)) {
     return { taps: [], resultingPool: workingPool };
   }
@@ -2861,11 +3130,12 @@ export function computeAutoTapPlan(
   }
 
   // Shared helper for multi-mana "in any combination of colors" sources (e.g. Selvala, Rivaz of the Claw):
-  // covers strict colored pips + Phyrexian pips first, then tracks uncommitted colored surplus across multiple hybrid pips!
-  const allocateAnyCombinationBundle = (s: ManaSourceInfo): ManaColor[] => {
+  // prioritizes `requestedColor`, then strict colored deficits NOT coverable by unused non-anyCombination sources,
+  // then remaining strict colored pips BEFORE Phyrexian pips, then Phyrexian pips, then uncommitted hybrid deficits!
+  const allocateAnyCombinationBundle = (s: ManaSourceInfo, requestedColor?: ManaColor): ManaColor[] => {
     const bundle: ManaColor[] = [];
     let remAmt = s.amount;
-    const required: Record<ManaColor, number> = {
+    const strictOnlyRequired: Record<ManaColor, number> = {
       W: cost.W,
       U: cost.U,
       B: cost.B,
@@ -2873,29 +3143,87 @@ export function computeAutoTapPlan(
       G: cost.G,
       C: cost.C,
     };
+    const requiredWithPhyrexian: Record<ManaColor, number> = { ...strictOnlyRequired };
     if (cost.phyrexian && cost.phyrexian.length > 0) {
       for (const pc of cost.phyrexian) {
-        if (WUBRG_COLORS.includes(pc)) required[pc] += 1;
+        if (WUBRG_COLORS.includes(pc)) requiredWithPhyrexian[pc] += 1;
       }
     }
-    for (const c of WUBRG_COLORS) {
-      if (remAmt <= 0) break;
-      const deficit = Math.max(0, required[c] - workingPool[c]);
-      const take = Math.min(remAmt, deficit);
-      for (let k = 0; k < take; k++) {
+    // Colors coverable by unused non-anyCombination zero-input sources (e.g. Mountain / Island)
+    const otherCoverable = new Set<ManaColor>();
+    for (const src of sources) {
+      if (used.has(src.instanceId) || src.instanceId === s.instanceId) continue;
+      if (src.anyCombination) continue;
+      if (src.requiresGenericInput > 0 || (src.requiresColoredInput?.length ?? 0) > 0) continue;
+      if (src.anyColor) {
+        for (const wc of WUBRG_COLORS) otherCoverable.add(wc);
+      } else {
+        for (const sc of src.colors) {
+          if (WUBRG_COLORS.includes(sc)) otherCoverable.add(sc);
+        }
+      }
+    }
+    const takeColor = (c: ManaColor, count: number) => {
+      const actual = Math.min(remAmt, count);
+      for (let k = 0; k < actual; k++) {
         bundle.push(c);
         workingPool[c] += 1;
       }
-      remAmt -= take;
+      remAmt -= actual;
+    };
+
+    // 1. Honor explicit requestedColor first if it has a strict colored deficit
+    if (
+      remAmt > 0 &&
+      requestedColor &&
+      WUBRG_COLORS.includes(requestedColor) &&
+      strictOnlyRequired[requestedColor] > workingPool[requestedColor]
+    ) {
+      takeColor(requestedColor, 1);
     }
+    // 2. Strict colored deficits NOT coverable by other unused sources (e.g. Mountain + Rivaz -> {U}{R}{G} picks U & G!)
+    for (const c of WUBRG_COLORS) {
+      if (remAmt <= 0) break;
+      if (otherCoverable.has(c)) continue;
+      const deficit = Math.max(0, strictOnlyRequired[c] - workingPool[c]);
+      if (deficit > 0) takeColor(c, deficit);
+    }
+    // 3. Remaining strict colored deficits (strict colored pips ALWAYS precede optional Phyrexian pips!)
+    for (const c of WUBRG_COLORS) {
+      if (remAmt <= 0) break;
+      const deficit = Math.max(0, strictOnlyRequired[c] - workingPool[c]);
+      if (deficit > 0) takeColor(c, deficit);
+    }
+    // 4. Phyrexian deficits (prioritize requestedColor, then uncoverable, then remaining)
+    if (remAmt > 0 && cost.phyrexian && cost.phyrexian.length > 0) {
+      if (
+        requestedColor &&
+        WUBRG_COLORS.includes(requestedColor) &&
+        requiredWithPhyrexian[requestedColor] > workingPool[requestedColor]
+      ) {
+        takeColor(requestedColor, 1);
+      }
+      for (const c of WUBRG_COLORS) {
+        if (remAmt <= 0) break;
+        if (otherCoverable.has(c)) continue;
+        const deficit = Math.max(0, requiredWithPhyrexian[c] - workingPool[c]);
+        if (deficit > 0) takeColor(c, deficit);
+      }
+      for (const c of WUBRG_COLORS) {
+        if (remAmt <= 0) break;
+        const deficit = Math.max(0, requiredWithPhyrexian[c] - workingPool[c]);
+        if (deficit > 0) takeColor(c, deficit);
+      }
+    }
+    // 5. Hybrid deficits (tracking uncommitted surplus properly)
     if (remAmt > 0 && cost.hybrid && cost.hybrid.length > 0) {
       const surplus: Record<ManaColor, number> = {
-        W: Math.max(0, workingPool.W - required.W),
-        U: Math.max(0, workingPool.U - required.U),
-        B: Math.max(0, workingPool.B - required.B),
-        R: Math.max(0, workingPool.R - required.R),
-        G: Math.max(0, workingPool.G - required.G),
-        C: Math.max(0, workingPool.C - required.C),
+        W: Math.max(0, workingPool.W - requiredWithPhyrexian.W),
+        U: Math.max(0, workingPool.U - requiredWithPhyrexian.U),
+        B: Math.max(0, workingPool.B - requiredWithPhyrexian.B),
+        R: Math.max(0, workingPool.R - requiredWithPhyrexian.R),
+        G: Math.max(0, workingPool.G - requiredWithPhyrexian.G),
+        C: Math.max(0, workingPool.C - requiredWithPhyrexian.C),
       };
       for (const h of cost.hybrid) {
         if (remAmt <= 0) break;
@@ -2908,18 +3236,19 @@ export function computeAutoTapPlan(
         if (coveredCol) {
           surplus[coveredCol] -= 1;
         } else {
-          const pick = hCols[0];
-          bundle.push(pick);
-          workingPool[pick] += 1;
-          remAmt -= 1;
+          const pick = hCols.find((hc) => !otherCoverable.has(hc)) ?? hCols[0];
+          takeColor(pick, 1);
         }
       }
     }
-    const fallbackCol = s.baseColors?.[0] ?? s.colors.find((c) => c !== 'C') ?? s.colors[0] ?? 'G';
+    const fallbackCol =
+      (requestedColor && WUBRG_COLORS.includes(requestedColor) ? requestedColor : undefined) ??
+      s.baseColors?.[0] ??
+      s.colors.find((c) => c !== 'C') ??
+      s.colors[0] ??
+      'G';
     while (remAmt > 0) {
-      bundle.push(fallbackCol);
-      workingPool[fallbackCol] += 1;
-      remAmt -= 1;
+      takeColor(fallbackCol, 1);
     }
     return bundle;
   };
@@ -2945,9 +3274,10 @@ export function computeAutoTapPlan(
         painDamage: getPainForTap(chosen, color),
         bonusBlue: bonusBlue > 0 ? bonusBlue : undefined,
         bonusMana,
+        spendRestriction: chosen.spendRestriction,
       });
     } else if (chosen.anyColor && chosen.anyCombination && chosen.amount > 1 && !usesGrantedMode) {
-      const bundle = allocateAnyCombinationBundle(chosen);
+      const bundle = allocateAnyCombinationBundle(chosen, color);
       if (bonusBlue > 0) workingPool.U += bonusBlue;
       if (bonusMana) {
         for (const bc of bonusMana) workingPool[bc] += 1;
@@ -2960,6 +3290,7 @@ export function computeAutoTapPlan(
         painDamage: getPainForTap(chosen, color),
         bonusBlue: bonusBlue > 0 ? bonusBlue : undefined,
         bonusMana,
+        spendRestriction: chosen.spendRestriction,
       });
     } else {
       const amt = getAmountForTap(chosen, color);
@@ -2975,6 +3306,7 @@ export function computeAutoTapPlan(
         painDamage: getPainForTap(chosen, color),
         bonusBlue: bonusBlue > 0 ? bonusBlue : undefined,
         bonusMana,
+        spendRestriction: chosen.spendRestriction,
       });
     }
   };
@@ -3194,6 +3526,7 @@ export function computeAutoTapPlan(
           amount: s.producesMultiBundle.length,
           bundle: s.producesMultiBundle,
           consumedColors: spentColors,
+          spendRestriction: s.spendRestriction,
         });
       } else if (s.anyColor && s.anyCombination && s.amount > 1) {
         const bundle = allocateAnyCombinationBundle(s);
@@ -3203,6 +3536,7 @@ export function computeAutoTapPlan(
           amount: bundle.length,
           bundle,
           consumedColors: spentColors,
+          spendRestriction: s.spendRestriction,
         });
       } else {
         const outColor = pickOutputColorForInputSource(s);
@@ -3212,6 +3546,7 @@ export function computeAutoTapPlan(
           color: outColor,
           amount: s.amount,
           consumedColors: spentColors,
+          spendRestriction: s.spendRestriction,
         });
       }
       return true;
@@ -3261,6 +3596,7 @@ export function computeAutoTapPlan(
             amount: s.producesMultiBundle.length,
             bundle: s.producesMultiBundle,
             consumedColors: spentColors,
+            spendRestriction: s.spendRestriction,
           });
         } else if (s.amount > totalReq && s.colors.length > 0) {
           const spentColors: ManaColor[] = [];
@@ -3285,6 +3621,7 @@ export function computeAutoTapPlan(
               amount: bundle.length,
               bundle,
               consumedColors: spentColors,
+              spendRestriction: s.spendRestriction,
             });
           } else {
             const outColor = pickOutputColorForInputSource(s);
@@ -3294,6 +3631,7 @@ export function computeAutoTapPlan(
               color: outColor,
               amount: s.amount,
               consumedColors: spentColors,
+              spendRestriction: s.spendRestriction,
             });
           }
         }

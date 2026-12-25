@@ -1380,9 +1380,10 @@ export function executeExtendedScriptedHandler(
             (p): p is PlayerState => Boolean(p)
           );
     let exiled = 0;
+    const gyLeaveBatchKeys = new Set<string>();
     for (const p of targetPlayers) {
       for (const id of [...(state.zones.graveyards[p.id] ?? [])]) {
-        moveCardToZone(state, id, 'exile', { events });
+        moveCardToZone(state, id, 'exile', { events, batchedGyLeaveKeys: gyLeaveBatchKeys });
         exiled++;
       }
     }
@@ -1504,10 +1505,11 @@ export function executeExtendedScriptedHandler(
       return true;
     }
 
+    const counteredCard = state.cards[countered.sourceInstanceId];
     state.stack.splice(idx, 1);
-    if (countered.kind === 'spell' && !countered.isCopy && state.cards[countered.sourceInstanceId]) {
+    if (countered.kind === 'spell' && !countered.isCopy && counteredCard) {
       moveCardToZone(state, countered.sourceInstanceId, bonus === 'exile' ? 'exile' : 'graveyard', { events });
-    } else if (countered.kind === 'spell' && countered.isCopy && state.cards[countered.sourceInstanceId]?.isToken) {
+    } else if (countered.kind === 'spell' && countered.isCopy && counteredCard?.isToken) {
       delete state.cards[countered.sourceInstanceId];
     }
     const counteredCtrl = countered.controllerId;
@@ -1545,6 +1547,21 @@ export function executeExtendedScriptedHandler(
     const msg = `${stackItem.cardName} counters ${countered.cardName}.`;
     events.push(msg);
     appendLog(state, 'cast', msg, { actorPlayerId: controllerId, cardName: countered.cardName });
+    if (countered.kind === 'spell') {
+      (
+        cb.fireTrigger as (
+          st: GameState,
+          cond: TriggerCondition,
+          ctx: { actorPlayerId?: string; counteredSpell?: boolean; spellCard?: CardInstance },
+          evs: string[]
+        ) => void
+      )(
+        state,
+        'cast_spell',
+        { actorPlayerId: controllerId, counteredSpell: true, spellCard: counteredCard },
+        events
+      );
+    }
     return true;
   }
 
@@ -3094,7 +3111,28 @@ export function executeExtendedScriptedHandler(
         if (lib && lib.length > 0) {
           const topId = lib[0];
           const topCard = state.cards[topId];
-          const msg = `${controller.name} surveils 1 via Arid Archway (sees ${topCard?.card.name ?? 'top card'}).`;
+          if (!state.pendingChoice) {
+            state.pendingChoice = {
+              id: `choice_surveil_${state.actionSequence}_${state.log.length}`,
+              kind: 'scry',
+              playerId: controllerId,
+              sourceInstanceId: stackItem.sourceInstanceId,
+              cardName: stackItem.cardName,
+              prompt: `Surveil 1 (${stackItem.cardName}): Choose cards to put into your graveyard (unselected stay on top).`,
+              minSelections: 0,
+              maxSelections: 1,
+              options: [
+                {
+                  id: topId,
+                  label: topCard?.card.name ?? topId,
+                  description: topCard ? `${topCard.card.typeLine} (${topCard.card.manaCost || '0'})` : undefined,
+                  instanceId: topId,
+                },
+              ],
+              candidateInstanceIds: [topId],
+            };
+          }
+          const msg = `${controller.name} surveils 1 via Arid Archway.`;
           events.push(msg);
           appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
         }

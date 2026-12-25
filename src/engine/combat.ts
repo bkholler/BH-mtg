@@ -2706,6 +2706,7 @@ export function resolveCombatDamage(
   // Use a per-step `batchedTriggerKeys` set so "one or more creatures..." triggers fire once per
   // damaged player while per-creature triggers (e.g. Toski, Edric, Coastal Piracy) still fire per hit.
   const combatDamageBatchKeys = new Set<string>();
+  const combatDamageBatchedItems = new Map<string, GameState['stack'][number]>();
   for (const pd of actuallyDamagedPlayers) {
     handleMonarchCombatTransfer(state, pd.sourceControllerId, pd.playerId, events);
     fireTriggers(
@@ -2716,6 +2717,7 @@ export function resolveCombatDamage(
         targetPlayerId: pd.playerId,
         damageAmount: pd.amount,
         batchedTriggerKeys: combatDamageBatchKeys,
+        batchedStackItemByKey: combatDamageBatchedItems,
       },
       events
     );
