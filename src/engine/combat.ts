@@ -1455,12 +1455,19 @@ export function executeDeclareBlockers(
           p.card.name.trim().toLowerCase() === 'silent arbiter'
       );
     });
-    const mirriAttacking = state.combat.attackers.some((a) => {
-      const c = state.cards[a.attackerId];
-      if (!c || c.faceDown || isPhasedOut(c)) return false;
-      if (blockCtx?.layerMap?.[a.attackerId]?.abilitiesRemoved) return false;
-      return c.card.name.trim().toLowerCase() === 'mirri, weatherlight duelist' && c.controllerId !== playerId;
-    });
+    const activeAtkId = state.players[state.activePlayerIndex]?.id;
+    const mirriAttacking =
+      state.combat.attackers.some((a) => {
+        const c = state.cards[a.attackerId];
+        if (!c || c.faceDown || isPhasedOut(c)) return false;
+        if (blockCtx?.layerMap?.[a.attackerId]?.abilitiesRemoved) return false;
+        return c.card.name.trim().toLowerCase() === 'mirri, weatherlight duelist' && c.controllerId !== playerId;
+      }) ||
+      (Boolean(activeAtkId && activeAtkId !== playerId) &&
+        Object.values(state.cards).some((c) => {
+          const v = getInternalTagValue(c, 'mirri_single_blocker_turn');
+          return v === `${state.turnNumber}:${activeAtkId}` || (v === String(state.turnNumber) && c.controllerId === activeAtkId);
+        }));
     if ((hasSilentArbiter || mirriAttacking) && uniqueBlockers.size > 1) {
       return {
         ok: false,

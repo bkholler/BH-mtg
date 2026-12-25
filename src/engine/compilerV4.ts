@@ -289,8 +289,10 @@ const V4_NON_LEGENDARY_SHORT_NAME_STOPWORDS = new Set([
   'shaman', 'druid', 'monk', 'beast', 'bird', 'cat', 'dog', 'wolf', 'bear', 'spider', 'rat',
   'squirrel', 'sliver', 'giant', 'elemental', 'artifact', 'enchantment', 'creature', 'land',
   'ancient', 'elder', 'great', 'high', 'iron', 'dark', 'black', 'white', 'blue', 'red', 'green',
-  'golden', 'silver', 'blood', 'soul', 'star', 'sun', 'moon', 'storm', 'fire', 'ice', 'shadow',
+  'golden', 'silver', 'blood', 'soul', 'star', 'sun', 'moon', 'storm', 'fire', 'ice',
   'light', 'void', 'grave', 'death', 'life', 'time', 'world', 'mind', 'heart', 'hand', 'eye',
+  'three', 'sword', 'pirate', 'dinosaur', 'merfolk', 'faerie', 'hydra', 'wurm', 'eldrazi',
+  'phyrexian', 'insect', 'treasure', 'food', 'clue', 'shrine', 'temple',
 ]);
 
 function getCardNameRegexPattern(card: CardData): string {
@@ -3936,13 +3938,52 @@ function findTopLevelColon(line: string): number {
   return -1;
 }
 
+function isV4SupportedActivateOnly(c: string): boolean {
+  if (/^activate\s+only\s+(?:as\s+a\s+sorcery|once\s+each\s+turn|during\s+your\s+turn|on\s+your\s+turn|during\s+combat|during\s+your\s+upkeep)$/i.test(c)) return true;
+  if (/^activate\s+only\s+if\s+this\s+creature\s+attacked\s+this\s+turn$/i.test(c)) return true;
+  if (/^activate\s+only\s+if\s+there\s+are\s+four\s+or\s+more\s+card\s+types\s+among\s+cards\s+in\s+your\s+graveyard$/i.test(c)) return true;
+  if (/^activate\s+only\s+if\s+(?:this\s+(?:creature|mount)|it)\s+is\s+saddled$/i.test(c)) return true;
+  if (/^activate\s+only\s+if\s+[^.\n]*?'s\s+power\s+is\s+\d+\s+or\s+greater$/i.test(c)) return true;
+  if (/^activate\s+only\s+if\s+a\s+creature\s+died\s+this\s+turn$/i.test(c)) return true;
+  if (/^activate\s+only\s+if\s+you\s+attacked\s+this\s+turn$/i.test(c)) return true;
+  if (/^activate\s+only\s+if\s+you\s+control\s+an\s+attacking\s+modified\s+creature$/i.test(c)) return true;
+  if (/^activate\s+only\s+if\s+it\s+has\s+no\s+time\s+counters\s+on\s+it$/i.test(c)) return true;
+  if (/^activate\s+only\s+if\s+you\s+have\s+at\s+least\s+\d+\s+life\s+more\s+than\s+your\s+starting\s+life\s+total$/i.test(c)) return true;
+  const ctrlM = c.match(/^activate\s+only\s+if\s+you\s+control\s+(?:a|an)\s+([a-z]+(?:\s+or\s+(?:a|an)\s+[a-z]+)*)$/i);
+  if (ctrlM) {
+    const NON_TYPE = new Set([
+      'attacking', 'blocking', 'blocked', 'unblocked', 'tapped', 'untapped', 'modified', 'legendary',
+      'enchanted', 'equipped', 'nonland', 'nontoken', 'other', 'another', 'face', 'white', 'blue',
+      'black', 'red', 'green', 'colorless', 'multicolored', 'monocolored', 'basic', 'snow',
+    ]);
+    const parts = ctrlM[1].split(/\s+or\s+(?:a|an)\s+/i).map((s) => s.trim().toLowerCase());
+    if (parts.length > 0 && parts.every((p) => p.length >= 2 && !NON_TYPE.has(p))) return true;
+  }
+  return false;
+}
+
+function isV4SupportedSpendRestriction(c: string): boolean {
+  const m = c.match(/^spend\s+this\s+mana\s+only\s+to\s+cast\s+([^.\n]+)$/i);
+  if (!m) return false;
+  const spec = m[1].trim().toLowerCase();
+  if (/^(?:instant\s+(?:and\/or|or)\s+sorcery\s+spells?|an?\s+instant\s+or\s+sorcery\s+spell)$/.test(spec)) return true;
+  if (/^(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spells?$|^an?\s+(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spell$/.test(spec)) return true;
+  if (/^a\s+spell\s+from\s+anywhere\s+other\s+than\s+your\s+hand$/.test(spec)) return true;
+  const tribeM = spec.match(/^(?:a|an)?\s*([a-z]+)\s+spells?$/);
+  if (tribeM && tribeM[1] && !['a', 'an', 'the', 'noncreature', 'your', 'any'].includes(tribeM[1])) return true;
+  return false;
+}
+
 function isV4AbilityMetadataClause(clause: string): boolean {
   const c = clause.trim().replace(/\.$/, '');
   if (!c) return true;
-  if (/^(?:do\s+this\s+only\s+once\s+each\s+turn|activate\s+only\s+(?:if\s+.+|during\s+.+|on\s+your\s+turn|once\s+each\s+turn|as\s+a\s+sorcery)|you\s+may\s+choose\s+the\s+same\s+mode\s+more\s+than\s+once)$/i.test(c)) {
+  if (/^(?:do\s+this\s+only\s+once\s+each\s+turn|you\s+may\s+choose\s+the\s+same\s+mode\s+more\s+than\s+once)$/i.test(c)) {
     return true;
   }
-  if (/^spend\s+this\s+mana\s+only\s+to\s+.+$/i.test(c)) {
+  if (isV4SupportedActivateOnly(c)) {
+    return true;
+  }
+  if (isV4SupportedSpendRestriction(c)) {
     return true;
   }
   if (/^it's\s+still\s+a\s+land$/i.test(c)) {
@@ -3952,9 +3993,14 @@ function isV4AbilityMetadataClause(clause: string): boolean {
 }
 
 function parseSimpleBodyToV4Actions(body: string, card: CardData): CompiledEffectAction[] {
-  const cleaned = stripReminderText(body)
-    .replace(/\s*(?:activate\s+only\s+[^.]+|do\s+this\s+only\s+once\s+each\s+turn|spend\s+this\s+mana\s+only\s+to\s+[^.]+|it's\s+still\s+a\s+land)\.?$/gi, '')
-    .trim();
+  const rawSentences = stripReminderText(body)
+    .split(/(?<=\.)\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  while (rawSentences.length > 0 && isV4AbilityMetadataClause(rawSentences[rawSentences.length - 1])) {
+    rawSentences.pop();
+  }
+  const cleaned = rawSentences.join(' ').trim();
   if (!cleaned) return [];
 
   // Direct whole-body check first

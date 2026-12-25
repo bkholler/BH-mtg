@@ -41,6 +41,7 @@ import {
   applyCounterReplacements,
   applyLifeChangeReplacements,
   applyPlayerCounterReplacements,
+  applyTokenReplacements,
 } from './replacements';
 import { shuffleArray } from './rng';
 import {
@@ -128,7 +129,9 @@ function computeAutoTapPlanSafe(
   state: GameState,
   playerId: string,
   cost: ManaCost,
-  excludeInstanceIds: string[] = []
+  excludeInstanceIds: string[] = [],
+  forSpellCard?: CardData | null,
+  forSpellZone?: string | null
 ): ReturnType<typeof computeAutoTapPlan> {
   const excluded = new Set(excludeInstanceIds);
   const saved: Array<{ inst: CardInstance; prevTapped: boolean }> = [];
@@ -143,7 +146,7 @@ function computeAutoTapPlanSafe(
   }
 
   try {
-    return computeAutoTapPlan(state, playerId, cost, 0, 0);
+    return computeAutoTapPlan(state, playerId, cost, 0, 0, undefined, undefined, undefined, forSpellCard, forSpellZone);
   } finally {
     for (const entry of saved) {
       entry.inst.tapped = entry.prevTapped;
@@ -203,6 +206,7 @@ export function buildModalPendingChoice(params: {
   allowedModeIndices?: number[];
   sourceInstanceId?: string;
   stackItemId?: string;
+  allowEntwine?: boolean;
 }): PendingChoice | null {
   const spec = parseModalChoices(params.oracleText, params.cardTypeLine);
   if (!spec) return null;
@@ -222,9 +226,12 @@ export function buildModalPendingChoice(params: {
     return null;
   }
 
-  const maxSelections = spec.allowDuplicates
-    ? spec.maxSelections
-    : Math.min(spec.maxSelections, exposedModes.length);
+  const canEntwineAll = Boolean(params.allowEntwine && exposedModes.length === spec.modes.length);
+  const maxSelections = canEntwineAll
+    ? spec.modes.length
+    : spec.allowDuplicates
+      ? spec.maxSelections
+      : Math.min(spec.maxSelections, exposedModes.length);
 
   // When `allowDuplicates` is true (e.g. Mystic Confluence / Fiery Confluence), expand each legal mode into
   // `maxSelections` distinct selectable IDs (`mode_2`, `mode_2_rep2`, `mode_2_rep3`) so both human checkbox UIs
@@ -1131,28 +1138,66 @@ export function resolveGiftPromise(
     tapped?: boolean;
     oracleText?: string;
   }): void => {
-    let salt = 0;
-    let tokId = `tok_gift_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${salt}`;
-    while (state.cards[tokId]) {
-      salt += 1;
-      tokId = `tok_gift_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${salt}`;
-    }
-    const tokInst = createTokenCardInstance({
-      instanceId: tokId,
-      controllerId: opp.id,
-      name: spec.name,
-      power: spec.power,
-      toughness: spec.toughness,
-      colors: spec.colors,
-      typeLine: spec.typeLine,
-      tapped: spec.tapped,
-      oracleText: spec.oracleText,
-      turnNumber: state.turnNumber,
+    const isCreaTok = spec.typeLine.toLowerCase().includes('creature');
+    const tokRep = applyTokenReplacements(state, opp.id, 1, {
+      isCreatureToken: isCreaTok,
+      tokenName: spec.name,
     });
-    state.cards[tokId] = tokInst;
-    state.zones.battlefield.push(tokId);
-    recordTokensCreatedThisTurn(state, opp.id, 1);
-    fireTriggers(state, 'etb', { sourceInstanceId: tokId, actorPlayerId: opp.id }, events);
+    const createdIds: Array<{ id: string; ctrlId: string }> = [];
+    let salt = 0;
+    const allocId = (): string => {
+      let tid = `tok_gift_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${salt}`;
+      while (state.cards[tid]) {
+        salt += 1;
+        tid = `tok_gift_${state.actionSequence}_${state.turnNumber}_${Object.keys(state.cards).length}_${salt}`;
+      }
+      salt += 1;
+      return tid;
+    };
+    for (let i = 0; i < tokRep.finalCount; i++) {
+      const tokId = allocId();
+      const tokInst = createTokenCardInstance({
+        instanceId: tokId,
+        controllerId: opp.id,
+        name: spec.name,
+        power: spec.power,
+        toughness: spec.toughness,
+        colors: spec.colors,
+        typeLine: spec.typeLine,
+        tapped: spec.tapped,
+        oracleText: spec.oracleText,
+        turnNumber: state.turnNumber,
+      });
+      state.cards[tokId] = tokInst;
+      state.zones.battlefield.push(tokId);
+      createdIds.push({ id: tokId, ctrlId: opp.id });
+    }
+    if (tokRep.finalCount > 0) {
+      recordTokensCreatedThisTurn(state, opp.id, tokRep.finalCount);
+    }
+    for (const extra of tokRep.extraTokens ?? []) {
+      for (let j = 0; j < extra.count; j++) {
+        const extraId = allocId();
+        state.cards[extraId] = createTokenCardInstance({
+          instanceId: extraId,
+          controllerId: extra.controllerId,
+          name: extra.name,
+          power: extra.power,
+          toughness: extra.toughness,
+          colors: extra.colors,
+          typeLine: extra.typeLine,
+          turnNumber: state.turnNumber,
+        });
+        state.zones.battlefield.push(extraId);
+        createdIds.push({ id: extraId, ctrlId: extra.controllerId });
+      }
+      if (extra.count > 0) {
+        recordTokensCreatedThisTurn(state, extra.controllerId, extra.count);
+      }
+    }
+    for (const entry of createdIds) {
+      fireTriggers(state, 'etb', { sourceInstanceId: entry.id, actorPlayerId: entry.ctrlId }, events);
+    }
   };
 
   if (kindLow.includes('card')) {
@@ -1365,7 +1410,7 @@ export function canCastWithFlashback(
   }
 
   const cost = parseManaCost(alt.flashback.cost);
-  return computeAutoTapPlanSafe(state, playerId, cost) !== null;
+  return computeAutoTapPlanSafe(state, playerId, cost, [], card.card, 'graveyard') !== null;
 }
 
 /**
@@ -1389,7 +1434,7 @@ export function castWithFlashback(
   const fb = parseAlternateCosts(card.card.oracleText).flashback!;
   const cost = parseManaCost(fb.cost);
 
-  const plan = computeAutoTapPlanSafe(state, playerId, cost);
+  const plan = computeAutoTapPlanSafe(state, playerId, cost, [], card.card, 'graveyard');
   if (!plan) {
     return { ok: false, error: `Not enough mana for Flashback ${fb.cost}.`, events };
   }
@@ -1532,7 +1577,7 @@ export function canCastWithEscape(
   }
 
   const cost = parseManaCost(alt.escape.cost);
-  return computeAutoTapPlanSafe(state, playerId, cost) !== null;
+  return computeAutoTapPlanSafe(state, playerId, cost, [], card.card, 'graveyard') !== null;
 }
 
 // ============================================================================

@@ -1589,6 +1589,16 @@ export function isLegalAuraHost(
   }
   const targetDesc = match[1].trim().toLowerCase();
 
+  // Enchant player / Enchant opponent Curses NEVER legally enchant a battlefield permanent!
+  if (
+    /\b(?:player|opponent)\b/.test(targetDesc) &&
+    !/\b(?:creature|permanent|land|artifact|enchantment|planeswalker|vehicle|battle|forest|island|plains|swamp|mountain)\b/.test(
+      targetDesc
+    )
+  ) {
+    return false;
+  }
+
   // Controller restrictions ("Enchant creature you control", "Enchant creature an opponent controls")
   if (/\byou\s+control\b/.test(targetDesc) && host.controllerId !== auraCard.controllerId) {
     return false;
@@ -1784,7 +1794,45 @@ export function moveCardToZone(
     | undefined;
   let zoneRepAppliedSource: string | undefined;
 
-  if (!options.isManualOverride && state.settings.rulesMode !== 'full_manual' && fromZone !== toZone) {
+  // CR 702.35a + CR 616.1 Madness: If a player would discard a card with Madness from hand,
+  // apply Madness exile replacement FIRST so Rest in Peace / Leyline of the Void / Dauthi Voidwalker
+  // cannot swallow `madness_castable_turn` & `madness_owner` (and if uncast at cleanup, RIP keeps it in exile!).
+  let replacedByMadness = false;
+  if (
+    fromZone === 'hand' &&
+    toZone === 'graveyard' &&
+    !options.isManualOverride &&
+    state.settings.rulesMode !== 'full_manual' &&
+    state.status === 'playing' &&
+    !card.isToken
+  ) {
+    const rawMadOracle = (card.card.cardFaces?.[0]?.oracleText ?? card.card.oracleText ?? '').replace(/\([^)]*\)/g, '');
+    const madnessLine = rawMadOracle
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => /^madness(?:\s*(?:—|\u2014|-)\s*|\s+)(?:\{[^}]+\}|.+)/i.test(l));
+    if (madnessLine) {
+      const mCost = madnessLine.replace(/^madness(?:\s*(?:—|\u2014|-)\s*|\s+)/i, '').replace(/\.$/, '').trim();
+      replacedZone = 'exile';
+      replacedByMadness = true;
+      setInternalTag(card, 'madness_castable_turn', String(state.turnNumber));
+      setInternalTag(card, 'madness_owner', card.ownerId);
+      const madMsg = `${card.card.name} is exiled via Madness (castable for ${mCost} this turn).`;
+      options.events?.push(madMsg);
+      appendLog(state, 'zone', madMsg, {
+        actorPlayerId: card.ownerId,
+        cardName: card.card.name,
+        instanceId: card.instanceId,
+      });
+    }
+  }
+
+  if (
+    !replacedByMadness &&
+    !options.isManualOverride &&
+    state.settings.rulesMode !== 'full_manual' &&
+    fromZone !== toZone
+  ) {
     const zRep = applyZoneChangeReplacements(state, instanceId, fromZone, toZone);
     replacedZone = zRep.finalZone;
     if (zRep.libraryPosition === 'bottom') {
@@ -1803,34 +1851,9 @@ export function moveCardToZone(
     pendingExtraTokens = zRep.extraTokens;
   }
 
-  // CR 702.35a Madness: If a player would discard a card with Madness from hand, exile it instead
-  // so its owner may cast it for its madness cost (uncast madness cards move to graveyard at cleanup).
-  if (
-    fromZone === 'hand' &&
-    replacedZone === 'graveyard' &&
-    !options.isManualOverride &&
-    state.settings.rulesMode !== 'full_manual' &&
-    state.status === 'playing' &&
-    !card.isToken
-  ) {
-    const rawMadOracle = (card.card.cardFaces?.[0]?.oracleText ?? card.card.oracleText ?? '').replace(/\([^)]*\)/g, '');
-    const madnessLine = rawMadOracle
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .find((l) => /^madness(?:\s*(?:—|\u2014|-)\s*|\s+)(?:\{[^}]+\}|.+)/i.test(l));
-    if (madnessLine) {
-      const mCost = madnessLine.replace(/^madness(?:\s*(?:—|\u2014|-)\s*|\s+)/i, '').replace(/\.$/, '').trim();
-      replacedZone = 'exile';
-      setInternalTag(card, 'madness_castable_turn', String(state.turnNumber));
-      setInternalTag(card, 'madness_owner', card.ownerId);
-      const madMsg = `${card.card.name} is exiled via Madness (castable for ${mCost} this turn).`;
-      options.events?.push(madMsg);
-      appendLog(state, 'zone', madMsg, {
-        actorPlayerId: card.ownerId,
-        cardName: card.card.name,
-        instanceId: card.instanceId,
-      });
-    }
+  // CR 400.7 / CR 702.94a: Clear Miracle eligibility whenever a card leaves hand.
+  if (fromZone === 'hand' && replacedZone !== 'hand') {
+    removeInternalTag(card, 'miracle_eligible_turn');
   }
 
   // CR 608.2h: Capture Last Known Information (LKI) BEFORE removing from battlefield so static anthems,
@@ -2007,13 +2030,16 @@ export function moveCardToZone(
     removeInternalTag(card, 'offspring_paid');
     removeInternalTag(card, 'squad_paid');
     removeInternalTag(card, 'gift_promised');
+    removeInternalTag(card, 'gift_pending_kind');
     removeInternalTag(card, 'mistrise_uncounterable');
+    removeInternalTagsByPrefix(card, 'omnath_lf_t');
     if (wasAttackingOnBf) {
       setInternalTag(card, 'left_bf_was_attacking', String(state.turnNumber));
     } else {
       removeInternalTag(card, 'left_bf_was_attacking');
     }
-    if (wasBlitzOnBf && replacedZone === 'graveyard') {
+    // CR 603.10a / CR 702.152a: Blitz death trigger only fires if creature still had abilities when it died!
+    if (wasBlitzOnBf && replacedZone === 'graveyard' && !lkiAbilitiesRemoved) {
       setInternalTag(card, 'died_with_blitz', '1');
     } else {
       removeInternalTag(card, 'died_with_blitz');
@@ -2550,6 +2576,7 @@ export function moveCardToZone(
       removeInternalTag(card, 'offspring_paid');
       removeInternalTag(card, 'squad_paid');
       removeInternalTag(card, 'gift_promised');
+      removeInternalTag(card, 'gift_pending_kind');
     }
   }
 

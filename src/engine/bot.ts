@@ -1147,7 +1147,7 @@ function chooseTargetForBotSpell(
         card,
         boardLayerMap
       );
-      return computeAutoTapPlan(state, botId, baseCost, baseAdd, 0, boardLayerMap) !== null;
+      return computeAutoTapPlan(state, botId, baseCost, baseAdd, 0, boardLayerMap, undefined, undefined, card.card, card.zone) !== null;
     };
     const canPayOverload = (): boolean => {
       const { cost: ovCost, additionalGeneric: ovAdd } = computeEffectiveSpellCost(
@@ -1157,7 +1157,7 @@ function chooseTargetForBotSpell(
         boardLayerMap,
         { overload: true }
       );
-      return computeAutoTapPlan(state, botId, ovCost, ovAdd, 0, boardLayerMap) !== null;
+      return computeAutoTapPlan(state, botId, ovCost, ovAdd, 0, boardLayerMap, undefined, undefined, card.card, card.zone) !== null;
     };
 
     // Cheaper Overload (e.g. Mind Rake: base {2}{B}, Overload {1}{B}): when Overload is affordable
@@ -1784,7 +1784,9 @@ function computeMaxAffordableX(
         mid,
         boardLayerMap,
         resolvedHighTide,
-        resolvedSources
+        resolvedSources,
+        inst.card,
+        inst.zone
       ) !== null
     ) {
       best = mid;
@@ -2037,7 +2039,15 @@ function computeBotBlockers(
     state.combat.attackers.some((a) => {
       const c = state.cards[a.attackerId];
       return Boolean(c && c.card.name.trim().toLowerCase() === 'mirri, weatherlight duelist' && c.controllerId !== bot.id);
-    });
+    }) ||
+    (() => {
+      const atkPid = state.players[state.activePlayerIndex]?.id;
+      if (!atkPid || atkPid === bot.id) return false;
+      return Object.values(state.cards).some((c) => {
+        const v = getInternalTagValue(c, 'mirri_single_blocker_turn');
+        return v === `${state.turnNumber}:${atkPid}` || (v === String(state.turnNumber) && c.controllerId === atkPid);
+      });
+    })();
 
   if (maxOneBlocker) {
     // Only single non-Menace blocks are legal! Pick the single best block.
@@ -3886,7 +3896,9 @@ function tryMainPhaseActivatedAbilities(
                 0,
                 boardLayerMap,
                 highTideCount,
-                sortedSources
+                sortedSources,
+                sc.card,
+                sc.zone
               ) !== null
             ) {
               continue;
@@ -3918,7 +3930,9 @@ function tryMainPhaseActivatedAbilities(
                 0,
                 boardLayerMap,
                 highTideCount,
-                filteredSources
+                filteredSources,
+                sc.card,
+                sc.zone
               ) !== null
             ) {
               unlocksSpell = true;

@@ -547,9 +547,9 @@ export const IMPLEMENTED_V4_STATIC_ABILITIES: ReadonlySet<string> = new Set<stri
 /** True if a `v4:static:ability:<slug>` is backed by genuine live runtime behavior. */
 function isImplementedV4StaticAbility(slug: string): boolean {
   if (IMPLEMENTED_V4_STATIC_ABILITIES.has(slug)) return true;
-  // CR 702.5a Enchant <quality> — ONLY qualities genuinely enforced by `isLegalAuraHost` (`sba.ts`)!
+  // CR 702.5a Enchant <quality> — ONLY battlefield permanent qualities genuinely enforced by `isLegalAuraHost` (`sba.ts`)!
   if (
-    /^enchant_(?:creature|land|artifact|enchantment|planeswalker|permanent|nonland_permanent|vehicle|player|opponent|forest|island|plains|swamp|mountain)(?:_or_(?:creature|land|artifact|enchantment|planeswalker|vehicle|player|opponent|forest|island|plains|swamp|mountain))*(?:_(?:you_control|an_opponent_controls|you_don_t_control))?$/.test(
+    /^enchant_(?:creature|land|artifact|enchantment|planeswalker|permanent|nonland_permanent|vehicle|forest|island|plains|swamp|mountain)(?:_or_(?:creature|land|artifact|enchantment|planeswalker|vehicle|forest|island|plains|swamp|mountain))*(?:_(?:you_control|an_opponent_controls|you_don_t_control))?$/.test(
       slug
     )
   ) {
@@ -559,18 +559,14 @@ function isImplementedV4StaticAbility(slug: string): boolean {
   if (/^devour_(?:x|\d+)$/.test(slug)) return true;
   // CR 702.42 Entwine, CR 702.63 Vanishing, CR 702.109 Dash, CR 702.152 Blitz, CR 702.175 Offspring,
   // CR 702.157 Squad, CR 702.94 Miracle, CR 702.53 Transmute, CR 702.171 Saddle, CR 702.35 Madness, CR 702.174 Gift
+  // Strictly allow ONLY cost formats actually parsed & paid by `parseAlternateCosts` (`mechanics.ts`)!
+  const manaCostSlug = '(?:\\d+|[wubrgcx]|2_[wubrg]|[wubrg]_[wubrgp])(?:_(?:\\d+|[wubrgcx]|2_[wubrg]|[wubrg]_[wubrgp]))*';
   if (
-    /^entwine_/.test(slug) ||
+    new RegExp(`^(?:entwine|dash|offspring|squad|miracle|transmute)_${manaCostSlug}$`).test(slug) ||
+    new RegExp(`^(?:blitz|madness)_${manaCostSlug}(?:_pay_\\d+_life)?$`).test(slug) ||
     /^vanishing_\d+$/.test(slug) ||
-    /^dash_/.test(slug) ||
-    /^blitz_/.test(slug) ||
-    /^offspring_/.test(slug) ||
-    /^squad_/.test(slug) ||
-    /^miracle_/.test(slug) ||
-    /^transmute_/.test(slug) ||
     /^saddle_\d+$/.test(slug) ||
-    /^madness_/.test(slug) ||
-    /^gift_(?:a|an)_/.test(slug)
+    /^gift_(?:a_card|a_treasure|a_food|a_tapped_fish|an_octopus|an_extra_turn)$/.test(slug)
   ) {
     return true;
   }
@@ -10117,13 +10113,20 @@ function executeDynamicInternal(
         let candidates = explicitTargets;
         if (candidates.length === 0) {
           const allP = collectAffectedPermanentsForScope(state, controllerId, stackItem, scope, true);
-          // Prefer untapping a tapped permanent you control, or tapping an untapped opponent permanent
-          candidates = [
+          const isOptionalMay = /\byou\s+may\b/i.test(stackItem.abilityText ?? stackItem.card?.oracleText ?? '');
+          // Prefer untapping a tapped permanent you control, or tapping an untapped opponent permanent.
+          // For optional "you may" triggers (e.g. Derevi) without explicit targets, decline rather than untapping an opponent's tapped permanent!
+          const beneficial = [
             ...allP.filter((c) => c.controllerId === controllerId && c.tapped),
             ...allP.filter((c) => c.controllerId !== controllerId && !c.tapped),
-            ...allP.filter((c) => c.controllerId === controllerId && !c.tapped),
-            ...allP.filter((c) => c.controllerId !== controllerId && c.tapped),
           ];
+          candidates = isOptionalMay
+            ? beneficial
+            : [
+                ...beneficial,
+                ...allP.filter((c) => c.controllerId === controllerId && !c.tapped),
+                ...allP.filter((c) => c.controllerId !== controllerId && c.tapped),
+              ];
         }
         let changed = 0;
         for (const c of candidates) {
@@ -10161,6 +10164,11 @@ function executeDynamicInternal(
                         isLegendary(c.card)
                     )
                 )
+                .sort((a, b) => {
+                  const aOwn = a.controllerId === controllerId ? 0 : 1;
+                  const bOwn = b.controllerId === controllerId ? 0 : 1;
+                  return aOwn - bOwn;
+                })
             : collectAffectedPermanentsForScope(
                 state,
                 controllerId,
@@ -14087,13 +14095,14 @@ function executeDynamicInternal(
       }
 
       case 'offspring_etb_token': {
-        // CR 702.175a Offspring: Create a token that's a copy of this creature, except it's 1/1.
+        // CR 702.175a Offspring: Create a token that's a copy of this creature, except it's 1/1 (preserves CR 707.2 manaCost/cmc & Chatterfang/Peregrin extraTokens).
         if (!sourceInst) return true;
         const tokRep = applyTokenReplacements(state, controllerId, 1, {
           isCreatureToken: true,
           tokenName: sourceInst.card.name,
         });
         const face = sourceInst.card.cardFaces?.[sourceInst.activeFaceIndex ?? 0] ?? sourceInst.card;
+        const createdIds: Array<{ id: string; ctrlId: string }> = [];
         for (let i = 0; i < tokRep.finalCount; i++) {
           const tokId = nextDynTokenId(state, i);
           const tok = createTokenCardInstance({
@@ -14108,19 +14117,48 @@ function executeDynamicInternal(
             oracleText: face.oracleText ?? sourceInst.card.oracleText,
             turnNumber: state.turnNumber,
           });
+          tok.card = {
+            ...tok.card,
+            manaCost: face.manaCost ?? sourceInst.card.manaCost,
+            cmc: sourceInst.card.cmc,
+          };
           state.cards[tokId] = tok;
           state.zones.battlefield.push(tokId);
-          cb.fireTrigger(state, 'etb', { sourceInstanceId: tokId, actorPlayerId: controllerId }, events);
+          createdIds.push({ id: tokId, ctrlId: controllerId });
         }
         if (tokRep.finalCount > 0) {
           recordTokensCreatedThisTurn(state, controllerId, tokRep.finalCount);
+        }
+        let extraIdx = tokRep.finalCount + 1;
+        for (const extra of tokRep.extraTokens ?? []) {
+          for (let j = 0; j < extra.count; j++) {
+            const extraId = nextDynTokenId(state, extraIdx++);
+            state.cards[extraId] = createTokenCardInstance({
+              instanceId: extraId,
+              controllerId: extra.controllerId,
+              name: extra.name,
+              power: extra.power,
+              toughness: extra.toughness,
+              colors: extra.colors,
+              typeLine: extra.typeLine,
+              turnNumber: state.turnNumber,
+            });
+            state.zones.battlefield.push(extraId);
+            createdIds.push({ id: extraId, ctrlId: extra.controllerId });
+          }
+          if (extra.count > 0) {
+            recordTokensCreatedThisTurn(state, extra.controllerId, extra.count);
+          }
+        }
+        for (const entry of createdIds) {
+          cb.fireTrigger(state, 'etb', { sourceInstanceId: entry.id, actorPlayerId: entry.ctrlId }, events);
         }
         events.push(`Offspring creates ${tokRep.finalCount} 1/1 token copy of ${face.name}.`);
         return true;
       }
 
       case 'squad_etb_tokens': {
-        // CR 702.157a Squad: Create N token copies of this creature.
+        // CR 702.157a Squad: Create N token copies of this creature (preserves CR 707.2 manaCost/cmc & Chatterfang/Peregrin extraTokens).
         if (!sourceInst) return true;
         const n = Math.max(1, parseInt(parts[2] ?? String(stackItem.xValue ?? 1), 10) || 1);
         const tokRep = applyTokenReplacements(state, controllerId, n, {
@@ -14130,6 +14168,7 @@ function executeDynamicInternal(
         const face = sourceInst.card.cardFaces?.[sourceInst.activeFaceIndex ?? 0] ?? sourceInst.card;
         const pow = Math.max(0, parseStatNumber(face.power ?? sourceInst.card.power));
         const tgh = Math.max(0, parseStatNumber(face.toughness ?? sourceInst.card.toughness));
+        const createdIds: Array<{ id: string; ctrlId: string }> = [];
         for (let i = 0; i < tokRep.finalCount; i++) {
           const tokId = nextDynTokenId(state, i);
           const tok = createTokenCardInstance({
@@ -14144,12 +14183,41 @@ function executeDynamicInternal(
             oracleText: face.oracleText ?? sourceInst.card.oracleText,
             turnNumber: state.turnNumber,
           });
+          tok.card = {
+            ...tok.card,
+            manaCost: face.manaCost ?? sourceInst.card.manaCost,
+            cmc: sourceInst.card.cmc,
+          };
           state.cards[tokId] = tok;
           state.zones.battlefield.push(tokId);
-          cb.fireTrigger(state, 'etb', { sourceInstanceId: tokId, actorPlayerId: controllerId }, events);
+          createdIds.push({ id: tokId, ctrlId: controllerId });
         }
         if (tokRep.finalCount > 0) {
           recordTokensCreatedThisTurn(state, controllerId, tokRep.finalCount);
+        }
+        let extraIdx = tokRep.finalCount + 1;
+        for (const extra of tokRep.extraTokens ?? []) {
+          for (let j = 0; j < extra.count; j++) {
+            const extraId = nextDynTokenId(state, extraIdx++);
+            state.cards[extraId] = createTokenCardInstance({
+              instanceId: extraId,
+              controllerId: extra.controllerId,
+              name: extra.name,
+              power: extra.power,
+              toughness: extra.toughness,
+              colors: extra.colors,
+              typeLine: extra.typeLine,
+              turnNumber: state.turnNumber,
+            });
+            state.zones.battlefield.push(extraId);
+            createdIds.push({ id: extraId, ctrlId: extra.controllerId });
+          }
+          if (extra.count > 0) {
+            recordTokensCreatedThisTurn(state, extra.controllerId, extra.count);
+          }
+        }
+        for (const entry of createdIds) {
+          cb.fireTrigger(state, 'etb', { sourceInstanceId: entry.id, actorPlayerId: entry.ctrlId }, events);
         }
         events.push(`Squad creates ${tokRep.finalCount} token copy/copies of ${face.name}.`);
         return true;
@@ -14371,6 +14439,17 @@ function executeDynamicInternal(
       case 'saddle_mount': {
         const powerReq = Math.max(1, parseInt(parts[2] ?? '1', 10) || 1);
         if (sourceInst && sourceInst.zone === 'battlefield') {
+          const safeId = stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_');
+          const paidTagKey = `saddle_cost_paid_${safeId}`;
+          if (getInternalTagValue(sourceInst, paidTagKey) === '1') {
+            removeInternalTag(sourceInst, paidTagKey);
+            setInternalTag(sourceInst, 'saddled_turn', String(state.turnNumber));
+            events.push(`${sourceInst.card.name} is saddled until end of turn.`);
+            return true;
+          }
+          const saddleLayerMap = hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
           let saddledPower = 0;
           const riders: CardInstance[] = [];
           for (const id of state.zones.battlefield) {
@@ -14379,8 +14458,8 @@ function executeDynamicInternal(
             if (!c || isPhasedOut(c) || c.controllerId !== controllerId || c.tapped || c.instanceId === sourceInst.instanceId) {
               continue;
             }
-            if (!isCreature(c.card)) continue;
-            const pow = Math.max(0, getEffectivePowerToughness(state, id)?.power ?? 0);
+            if (!(saddleLayerMap?.[id]?.isCreature ?? isActiveCreature(c, state.turnNumber))) continue;
+            const pow = Math.max(0, getEffectivePowerToughness(state, id, saddleLayerMap)?.power ?? 0);
             if (pow > 0) {
               riders.push(c);
               saddledPower += pow;
@@ -14396,11 +14475,15 @@ function executeDynamicInternal(
       }
 
       case 'mirri_attack_restrict': {
-        // Mirri, Weatherlight Duelist: Choose a creature you control? No — each opponent can't block with more than one creature this combat!
-        if (sourceInst && sourceInst.zone === 'battlefield') {
-          setInternalTag(sourceInst, 'mirri_single_blocker_turn', String(state.turnNumber));
-          events.push(`Mirri, Weatherlight Duelist restricts each opponent to at most one blocker this combat.`);
+        // Mirri, Weatherlight Duelist: store durable combat blocker restriction on player anchor (survives Mirri dying!)
+        const anchor = getStablePlayerTagAnchor(state, controllerId) ?? sourceInst;
+        if (anchor) {
+          setInternalTag(anchor, 'mirri_single_blocker_turn', `${state.turnNumber}:${controllerId}`);
         }
+        if (sourceInst && sourceInst.zone === 'battlefield') {
+          setInternalTag(sourceInst, 'mirri_single_blocker_turn', `${state.turnNumber}:${controllerId}`);
+        }
+        events.push(`Mirri, Weatherlight Duelist restricts each opponent to at most one blocker this combat.`);
         return true;
       }
 
@@ -16517,9 +16600,9 @@ function executeDynamicInternal(
             Boolean(c && isCreature(c.card) && getInternalTagValue(c, 'exiled_by_valki') === sourceInst.instanceId)
           );
         const exiled =
-          (typeof stackItem.xValue === 'number'
+          typeof stackItem.xValue === 'number'
             ? exiledCreatures.find((c) => (c.card.cmc ?? 0) === stackItem.xValue)
-            : undefined) ?? exiledCreatures[0];
+            : exiledCreatures[0];
         if (exiled) {
           const eFace = exiled.card.cardFaces?.[0] ?? exiled.card;
           const pt = parseStatNumber(eFace.power ?? exiled.card.power);
@@ -16550,7 +16633,6 @@ function executeDynamicInternal(
           }
           sourceInst.basePowerOverride = pt;
           sourceInst.baseToughnessOverride = tgh;
-          sourceInst.grantedKeywords = Array.from(new Set([...(sourceInst.grantedKeywords ?? []), ...exiled.card.keywords]));
           events.push(`Valki becomes a copy of ${exiled.card.name} (${pt}/${tgh}).`);
         }
         return true;
@@ -17938,6 +18020,17 @@ function executeDynamicInternal(
   if (scriptId.startsWith('saddle_mount:')) {
     const powerReq = Math.max(1, parseInt(scriptId.split(':')[1] ?? '1', 10) || 1);
     if (sourceInst && sourceInst.zone === 'battlefield') {
+      const safeId = stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_');
+      const paidTagKey = `saddle_cost_paid_${safeId}`;
+      if (getInternalTagValue(sourceInst, paidTagKey) === '1') {
+        removeInternalTag(sourceInst, paidTagKey);
+        setInternalTag(sourceInst, 'saddled_turn', String(state.turnNumber));
+        events.push(`${sourceInst.card.name} is saddled until end of turn.`);
+        return true;
+      }
+      const saddleLayerMap = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
       let saddledPower = 0;
       const riders: CardInstance[] = [];
       for (const id of state.zones.battlefield) {
@@ -17946,8 +18039,8 @@ function executeDynamicInternal(
         if (!c || isPhasedOut(c) || c.controllerId !== controllerId || c.tapped || c.instanceId === sourceInst.instanceId) {
           continue;
         }
-        if (!isCreature(c.card)) continue;
-        const pow = Math.max(0, getEffectivePowerToughness(state, id)?.power ?? 0);
+        if (!(saddleLayerMap?.[id]?.isCreature ?? isActiveCreature(c, state.turnNumber))) continue;
+        const pow = Math.max(0, getEffectivePowerToughness(state, id, saddleLayerMap)?.power ?? 0);
         if (pow > 0) {
           riders.push(c);
           saddledPower += pow;
@@ -18417,7 +18510,13 @@ function executeScopedDamage(
     if (selfP) dealDamageToPlayer(state, damageSourceId, controllerId, selfP, amount, events, cb);
     return;
   }
-  if (s === 'target_player' || s === 'that_player' || s === 'target_opponent' || s === 'its_controller') {
+  if (s === 'that_player' || s === 'its_controller') {
+    const ref = stackItem.targets.find((t): t is Extract<TargetRef, { type: 'player' }> => t.type === 'player');
+    const p = ref ? state.players.find((pl) => pl.id === ref.playerId && !pl.eliminated) : undefined;
+    if (p) dealDamageToPlayer(state, damageSourceId, controllerId, p, amount, events, cb);
+    return;
+  }
+  if (s === 'target_player' || s === 'target_opponent') {
     const p = findTargetPlayer(state, stackItem.targets, controllerId, true);
     if (p) dealDamageToPlayer(state, damageSourceId, controllerId, p, amount, events, cb);
     return;

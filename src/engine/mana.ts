@@ -16,6 +16,8 @@ import {
   isArtifact,
   isCreature,
   isEnchantment,
+  isLand,
+  isPlaneswalker,
 } from './cardUtils';
 import { compileCard } from './compiler';
 import { evaluateCardCharacteristics, evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
@@ -348,8 +350,10 @@ export interface ManaSourceInfo {
   bonusMana?: ManaColor[];
   /** True when an extra-input land (e.g. Three Tree City) also has a free `{T}: Add {C}` fallback mode when its input fuel cannot be paid. */
   fallbackColorlessTap?: boolean;
-  /** Optional mana spend restriction parsed from `"Spend this mana only to cast ..."` (e.g. `'creature'`, `'artifact'`, `'instant_or_sorcery'`, `'multicolored'`, `'subtype:dragon'`). */
+  /** Optional mana spend restriction parsed from `"Spend this mana only to cast ..."` (e.g. `'creature'`, `'artifact'`, `'instant_or_sorcery'`, `'multicolored'`, `'non_hand'`, `'subtype:dragon'`). */
   spendRestriction?: string;
+  /** Optional unrestricted fallback mana mode for dual-mode sources (e.g. Plaza of Heroes / Sliver Hive `{T}: Add {C}.` or Sol Ring under Galazeth/Mm'menon). */
+  unrestrictedFallback?: ManaSourceInfo;
   priority: number; // Lower = tap first (basic lands before multi-lands before rocks before pain sources)
 }
 
@@ -357,6 +361,7 @@ function parseSpendRestrictionFromLine(line: string): string | undefined {
   const m = line.match(/spend\s+this\s+mana\s+only\s+to\s+cast\s+([^.\n]+)/i);
   if (!m) return undefined;
   const spec = m[1].trim().toLowerCase();
+  if (/\bfrom\s+anywhere\s+other\s+than\s+your\s+hand\b/.test(spec)) return 'non_hand';
   if (/\binstant\s+(?:and\/or|or)\s+sorcery\b/.test(spec)) return 'instant_or_sorcery';
   if (/\bartifact\s+spells?\b|\ban\s+artifact\s+spell\b/.test(spec)) return 'artifact';
   if (/\benchantment\s+spells?\b|\ban\s+enchantment\s+spell\b/.test(spec)) return 'enchantment';
@@ -364,18 +369,24 @@ function parseSpendRestrictionFromLine(line: string): string | undefined {
   if (/\bmulticolored\s+spells?\b|\ba\s+multicolored\s+spell\b/.test(spec)) return 'multicolored';
   if (/\blegendary\s+spells?\b|\ba\s+legendary\s+spell\b/.test(spec)) return 'legendary';
   if (/\bcolorless\s+spells?\b|\ba\s+colorless\s+spell\b/.test(spec)) return 'colorless';
-  const tribeM = spec.match(/^(?:a|an)?\s*([a-z]+)\s+spells?\b/);
-  if (tribeM && tribeM[1] && !['a', 'an', 'the', 'noncreature', 'your'].includes(tribeM[1])) {
+  const tribeM = spec.match(/^(?:a|an)?\s*([a-z]+)\s+spells?$/);
+  if (tribeM && tribeM[1] && !['a', 'an', 'the', 'noncreature', 'your', 'any'].includes(tribeM[1])) {
     return `subtype:${tribeM[1]}`;
   }
   return undefined;
 }
 
-/** Check whether a mana source's spend restriction allows paying for `spellCard` (true when unrestricted or matching). */
-export function manaSourceMatchesSpell(info: ManaSourceInfo, spellCard?: CardData | null): boolean {
-  if (!info.spendRestriction || !spellCard) return true;
+/** Check whether a mana source's spend restriction allows paying for `spellCard` (fails CLOSED when `!spellCard`!). */
+export function manaSourceMatchesSpell(
+  info: ManaSourceInfo,
+  spellCard?: CardData | null,
+  spellZone?: string | null
+): boolean {
+  if (!info.spendRestriction) return true;
+  if (!spellCard) return false;
   const r = info.spendRestriction;
   const tl = spellCard.typeLine.toLowerCase();
+  if (r === 'non_hand') return Boolean(spellZone && spellZone !== 'hand');
   if (r === 'creature') return isCreature(spellCard);
   if (r === 'artifact') return isArtifact(spellCard);
   if (r === 'enchantment') return isEnchantment(spellCard);
@@ -385,9 +396,10 @@ export function manaSourceMatchesSpell(info: ManaSourceInfo, spellCard?: CardDat
   if (r === 'colorless') return spellCard.colors.filter((c) => c !== 'C').length === 0;
   if (r.startsWith('subtype:')) {
     const sub = r.slice('subtype:'.length);
-    return tl.includes(sub) || hasKeyword(spellCard.keywords ?? [], 'changeling');
+    const subRe = new RegExp(`\\b${sub.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+    return subRe.test(tl) || hasKeyword(spellCard.keywords ?? [], 'changeling');
   }
-  return true;
+  return false;
 }
 
 function getAttachedLandAuraBonusMana(
@@ -1055,25 +1067,31 @@ export function getManaSourceInfo(
           amount: 1,
           anyColor: true,
           requiresGenericInput: 0,
+          spendRestriction: 'instant_or_sorcery',
           priority: 37,
         });
       }
-      const mergedColors = Array.from(new Set([...afterLayer.colors, ...WUBRG_COLORS]));
-      const preserveBase =
-        afterLayer.baseColors ??
-        (afterLayer.amount > 1 ||
-        afterLayer.producesMultiBundle ||
-        afterLayer.painDamage ||
-        afterLayer.requiresGenericInput > 0 ||
-        (afterLayer.requiresColoredInput?.length ?? 0) > 0
-          ? [...afterLayer.colors]
-          : undefined);
-      return applyHighTideIfIsland({
-        ...afterLayer,
-        colors: mergedColors,
-        baseColors: preserveBase,
-        anyColor: true,
-      });
+      if (!afterLayer.anyColor || afterLayer.spendRestriction) {
+        const mergedColors = Array.from(new Set([...afterLayer.colors, ...WUBRG_COLORS]));
+        const preserveBase =
+          afterLayer.baseColors ??
+          (afterLayer.amount > 1 ||
+          afterLayer.producesMultiBundle ||
+          afterLayer.painDamage ||
+          afterLayer.requiresGenericInput > 0 ||
+          (afterLayer.requiresColoredInput?.length ?? 0) > 0
+            ? [...afterLayer.colors]
+            : undefined);
+        return applyHighTideIfIsland({
+          ...afterLayer,
+          colors: mergedColors,
+          baseColors: preserveBase,
+          anyColor: true,
+          spendRestriction: 'instant_or_sorcery',
+          unrestrictedFallback: !afterLayer.spendRestriction ? afterLayer : afterLayer.unrestrictedFallback,
+        });
+      }
+      return applyHighTideIfIsland(afterLayer);
     }
     const hasMmmenon = precomputedManaBoardCtx
       ? precomputedManaBoardCtx.hasMmmenon
@@ -1097,6 +1115,7 @@ export function getManaSourceInfo(
           amount: 1,
           anyColor: false,
           requiresGenericInput: 0,
+          spendRestriction: 'non_hand',
           priority: 37,
         });
       }
@@ -1115,6 +1134,8 @@ export function getManaSourceInfo(
           ...afterLayer,
           colors: mergedColors,
           baseColors: preserveBase,
+          spendRestriction: 'non_hand',
+          unrestrictedFallback: !afterLayer.spendRestriction ? afterLayer : afterLayer.unrestrictedFallback,
         };
       }
     }
@@ -1154,10 +1175,24 @@ function getPrintedManaSourceInfo(
   instance: CardInstance,
   playerId: string,
   layerChars: ReturnType<typeof evaluateCardCharacteristics> | null,
-  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
+  skipCloneRedirect = false
 ): ManaSourceInfo | null {
   // CR 708.2: Face-down permanents have NO printed mana abilities (external Layer-6 grantors still apply in getManaSourceInfo!).
   if (instance.faceDown) return null;
+  // CR 707.2: Clones / temporary copies (e.g. Shifting Woodland copying Primeval Titan or Sol Ring) have the COPIED permanent's mana abilities, NOT the underlying card's!
+  if (!skipCloneRedirect && (instance.counters['__sakashima_clone_active'] ?? 0) > 0) {
+    const copySrcId = getInternalTagValue(instance, 'sakashima_copy_source_id');
+    const copySrc = copySrcId ? state.cards[copySrcId] : undefined;
+    if (copySrc) {
+      const proxyInst: CardInstance = {
+        ...instance,
+        card: copySrc.card,
+        activeFaceIndex: 0,
+      };
+      return getPrintedManaSourceInfo(state, proxyInst, playerId, layerChars, precomputedLayerMap, true);
+    }
+  }
   const typeLine = (layerChars?.typeLine ?? getActiveFaceTypeLine(instance)).toLowerCase();
   const nameLower = instance.card.name.toLowerCase();
   const oracle = getActiveFaceOracleText(instance);
@@ -2054,12 +2089,43 @@ function getPrintedManaSourceInfo(
     (line) => /\{t\}[^:]*:\s*add\s+/i.test(line) && isGrantedQuotedTapManaLine(line)
   );
 
-  // Per-line "{T}: Add one/two/three mana of any [one] color [in your commander's color identity]" (Commander's Sphere, Ancient Ziggurat, Somberwald Sage!)
+  const checkLineControlCondition = (line: string): boolean => {
+    const actIf = line.match(/\bactivate\s+only\s+if\s+(.+?)(?:\.|$)/i);
+    if (!actIf) return true;
+    const cond = actIf[1].trim().toLowerCase();
+    const ctrlListMatch = cond.match(
+      /^you\s+control\s+(?:a|an)\s+([a-z]+(?:\s+or\s+(?:a|an)\s+[a-z]+)*)$/i
+    );
+    if (!ctrlListMatch) return false;
+    const targets = ctrlListMatch[1]
+      .split(/\s+or\s+(?:a|an)\s+/i)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    return state.zones.battlefield.some((bid) => {
+      const b = state.cards[bid];
+      if (!b || isPhasedOut(b) || b.faceDown || b.controllerId !== playerId) return false;
+      const bChars = precomputedLayerMap?.[bid];
+      const bTl = (bChars?.typeLine ?? getActiveFaceTypeLine(b)).toLowerCase();
+      const bSubs = bChars ? bChars.subtypes.map((s) => s.toLowerCase()) : null;
+      return targets.some((reqWord) => {
+        if (reqWord === 'creature') return bChars ? bChars.isCreature : isActiveCreature(b, state.turnNumber);
+        if (reqWord === 'artifact') return bChars ? bChars.isArtifact : isArtifact(b.card);
+        if (reqWord === 'enchantment') return bChars ? bChars.isEnchantment : isEnchantment(b.card);
+        if (reqWord === 'land') return bChars ? bChars.isLand : isLand(b.card);
+        if (reqWord === 'planeswalker') return bChars ? bChars.isPlaneswalker : isPlaneswalker(b.card);
+        if (reqWord === 'commander') return b.isCommander;
+        if (bSubs) return bSubs.includes(reqWord);
+        return new RegExp(`\\b${reqWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(bTl);
+      });
+    });
+  };
+
+  // Per-line "{T}: Add one/two/three mana of any [one] color [in your commander's color identity]" (Commander's Sphere, Ancient Ziggurat, Somberwald Sage, Mox Jasper, Plaza of Heroes, Sliver Hive!)
   const anyColorLine = nonSacTapManaLines.find(
     (line) =>
       /\{T\}[^:]*:\s*Add\s+(?:one|two|three|four|\d+)\s+mana\s+of\s+any(?:\s+one)?\s+color/i.test(line) &&
       !lineCostRequiresExtraMana(line) &&
-      !/\bactivate\s+only\s+if\b/i.test(line)
+      checkLineControlCondition(line)
   );
   if (anyColorLine) {
     const qtyMatch = anyColorLine.match(/Add\s+(one|two|three|four|\d+)\s+mana\s+of\s+any/i);
@@ -2071,6 +2137,31 @@ function getPrintedManaSourceInfo(
     const colors: ManaColor[] = identity.length > 0 ? identity : ['W', 'U', 'B', 'R', 'G'];
     const dealsPain = /deals?\s+1\s+damage\s+to\s+you|pay\s+1\s+life/i.test(anyColorLine);
     const spendRestriction = parseSpendRestrictionFromLine(anyColorLine);
+    let unrestrictedFallback: ManaSourceInfo | undefined;
+    if (spendRestriction) {
+      // Preserve dual-mode unrestricted fallback (e.g. Plaza of Heroes, Sliver Hive, Haven of the Spirit Dragon, Ally Encampment: "{T}: Add {C}.")
+      const fallbackColors = new Set<ManaColor>();
+      for (const fl of nonSacTapManaLines) {
+        if (fl === anyColorLine || lineCostRequiresExtraMana(fl) || !checkLineControlCondition(fl)) continue;
+        if (/spend\s+this\s+mana\s+only/i.test(fl)) continue;
+        const fm = fl.match(/\{T\}[^:]*:\s*Add\s+((?:\{[WUBRGC]\}(?:,\s*or\s+|\s+or\s+|,\s*)?)+)/i);
+        if (!fm) continue;
+        for (const symM of fm[1].matchAll(/\{([WUBRGC])\}/gi)) {
+          fallbackColors.add(symM[1].toUpperCase() as ManaColor);
+        }
+      }
+      if (fallbackColors.size > 0) {
+        const fbList = Array.from(fallbackColors);
+        unrestrictedFallback = {
+          instanceId: instance.instanceId,
+          colors: fbList,
+          amount: 1,
+          anyColor: false,
+          requiresGenericInput: 0,
+          priority: isLandCard ? 16 : 34,
+        };
+      }
+    }
     return {
       instanceId: instance.instanceId,
       colors,
@@ -2079,6 +2170,7 @@ function getPrintedManaSourceInfo(
       requiresGenericInput: 0,
       painDamage: dealsPain ? 1 : undefined,
       spendRestriction,
+      unrestrictedFallback,
       priority: isLandCard ? (dealsPain ? 39 : 22) : 36,
     };
   }
@@ -2120,26 +2212,36 @@ function getPrintedManaSourceInfo(
     };
   }
 
-  // Global scan over ALL non-sacrifice "{T} ...: Add ..." lines (catches Talismans, Painlands & 3-color Oxford-comma dorks like Urborg Elf!)
+  // Global scan over ALL non-sacrifice "{T} ...: Add ..." lines (catches Talismans, Painlands, single-color restricted mana, & 3-color Oxford-comma dorks like Urborg Elf!)
   if (nonSacTapManaLines.length > 0) {
     const allColors = new Set<ManaColor>();
+    const unrestrictedColors = new Set<ManaColor>();
+    const restrictedSets = new Set<string>();
     const painColors = new Set<ManaColor>();
     let painDamage: number | undefined;
 
     for (const line of nonSacTapManaLines) {
       if (lineCostRequiresExtraMana(line)) continue;
-      if (/\bactivate\s+only\s+if\b/i.test(line)) continue;
+      if (!checkLineControlCondition(line)) continue;
       const m = line.match(/\{T\}[^:]*:\s*Add\s+((?:\{[WUBRGC]\}(?:,\s*or\s+|\s+or\s+|,\s*)?)+)/i);
       if (!m) continue;
       const syms = Array.from(m[1].matchAll(/\{([WUBRGC])\}/gi)).map(
         (x) => x[1].toUpperCase() as ManaColor
       );
+      const lineRestriction = parseSpendRestrictionFromLine(line);
+      const hasUnparsedRestriction = !lineRestriction && /spend\s+this\s+mana\s+only/i.test(line);
+      if (hasUnparsedRestriction) continue;
       const linePainMatch = line.match(/deals?\s+(\d+)\s+damage\s+to\s+you|pay\s+(\d+)\s+life/i);
       const linePain = linePainMatch
         ? parseInt(linePainMatch[1] ?? linePainMatch[2], 10)
         : 0;
       for (const s of syms) {
         allColors.add(s);
+        if (lineRestriction) {
+          restrictedSets.add(lineRestriction);
+        } else {
+          unrestrictedColors.add(s);
+        }
         if (linePain > 0) {
           painColors.add(s);
           painDamage = Math.max(painDamage ?? 0, linePain);
@@ -2149,6 +2251,23 @@ function getPrintedManaSourceInfo(
 
     const colorList = Array.from(allColors);
     if (colorList.length > 0) {
+      const singleRestriction = restrictedSets.size === 1 ? Array.from(restrictedSets)[0] : undefined;
+      const unrestrictedList = Array.from(unrestrictedColors);
+      const spendRestriction =
+        singleRestriction && unrestrictedList.length < colorList.length ? singleRestriction : undefined;
+      const unrestrictedFallback: ManaSourceInfo | undefined =
+        spendRestriction && unrestrictedList.length > 0
+          ? {
+              instanceId: instance.instanceId,
+              colors: unrestrictedList,
+              amount: 1,
+              anyColor: unrestrictedList.filter((c) => c !== 'C').length >= 5,
+              requiresGenericInput: 0,
+              painDamage,
+              painColors: painColors.size > 0 ? Array.from(painColors) : undefined,
+              priority: isLandCard ? 16 : 34,
+            }
+          : undefined;
       return {
         instanceId: instance.instanceId,
         colors: colorList,
@@ -2157,6 +2276,8 @@ function getPrintedManaSourceInfo(
         requiresGenericInput: 0,
         painDamage,
         painColors: painColors.size > 0 ? Array.from(painColors) : undefined,
+        spendRestriction,
+        unrestrictedFallback,
         priority: isLandCard
           ? colorList.length === 1
             ? 10
@@ -2370,7 +2491,8 @@ export function computeAutoTapPlan(
   precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null,
   precomputedHighTideCount?: number,
   precomputedSortedSources?: readonly ManaSourceInfo[],
-  forSpellCard?: CardData | null
+  forSpellCard?: CardData | null,
+  forSpellZone?: string | null
 ): AutoTapPlan | null {
   const player = state.players.find((p) => p.id === playerId);
   if (!player) return null;
@@ -2386,9 +2508,17 @@ export function computeAutoTapPlan(
       ? precomputedSortedSources
       : collectPlayerManaSources(state, playerId, precomputedLayerMap, precomputedHighTideCount)
           .sortedSources;
-  const sources: readonly ManaSourceInfo[] = forSpellCard
-    ? rawSources.filter((s) => manaSourceMatchesSpell(s, forSpellCard))
-    : rawSources;
+  const sources: ManaSourceInfo[] = [];
+  for (let i = 0; i < rawSources.length; i++) {
+    const s = rawSources[i];
+    if (!s.spendRestriction) {
+      sources.push(s);
+    } else if (manaSourceMatchesSpell(s, forSpellCard, forSpellZone)) {
+      sources.push(s);
+    } else if (s.unrestrictedFallback) {
+      sources.push(s.unrestrictedFallback);
+    }
+  }
 
   const used = new Set<string>();
   const taps: AutoTapPlan['taps'] = [];

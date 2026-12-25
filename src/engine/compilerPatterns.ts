@@ -508,24 +508,7 @@ function parseColorsFromWords(text: string): ManaColor[] {
 function isSelfCardReference(phrase: string, card: CardData): boolean {
   const cleaned = phrase.trim().toLowerCase().replace(/^the\s+/, '');
   if (!cleaned) return false;
-  if (
-    cleaned === '~' ||
-    cleaned === 'this creature' ||
-    cleaned === 'this permanent' ||
-    cleaned === 'this artifact' ||
-    cleaned === 'this enchantment' ||
-    cleaned === 'this land' ||
-    cleaned === 'this planeswalker' ||
-    cleaned === 'this card' ||
-    cleaned === 'this spell'
-  ) {
-    return true;
-  }
-  const fullName = card.name.trim().toLowerCase();
-  if (fullName && cleaned === fullName) return true;
-  const shortName = fullName.split(',')[0].trim();
-  if (shortName.length >= 3 && cleaned === shortName) return true;
-  return false;
+  return new RegExp(`^${getCardNameRegexPattern(card)}$`, 'i').test(cleaned);
 }
 
 const NON_LEGENDARY_SHORT_NAME_STOPWORDS = new Set([
@@ -536,8 +519,10 @@ const NON_LEGENDARY_SHORT_NAME_STOPWORDS = new Set([
   'shaman', 'druid', 'monk', 'beast', 'bird', 'cat', 'dog', 'wolf', 'bear', 'spider', 'rat',
   'squirrel', 'sliver', 'giant', 'elemental', 'artifact', 'enchantment', 'creature', 'land',
   'ancient', 'elder', 'great', 'high', 'iron', 'dark', 'black', 'white', 'blue', 'red', 'green',
-  'golden', 'silver', 'blood', 'soul', 'star', 'sun', 'moon', 'storm', 'fire', 'ice', 'shadow',
+  'golden', 'silver', 'blood', 'soul', 'star', 'sun', 'moon', 'storm', 'fire', 'ice',
   'light', 'void', 'grave', 'death', 'life', 'time', 'world', 'mind', 'heart', 'hand', 'eye',
+  'three', 'sword', 'pirate', 'dinosaur', 'merfolk', 'faerie', 'hydra', 'wurm', 'eldrazi',
+  'phyrexian', 'insect', 'treasure', 'food', 'clue', 'shrine', 'temple',
 ]);
 
 function getCardNameRegexPattern(card: CardData): string {
@@ -4241,13 +4226,52 @@ function findTopLevelColon(line: string): number {
   return -1;
 }
 
+function isSupportedActivateOnlyClause(cleaned: string): boolean {
+  if (
+    /^activate\s+only\s+(?:as\s+a\s+sorcery|once\s+each\s+turn|during\s+your\s+turn|on\s+your\s+turn|during\s+combat|during\s+your\s+upkeep)$/i.test(
+      cleaned
+    )
+  ) {
+    return true;
+  }
+  if (/^activate\s+only\s+if\s+this\s+creature\s+attacked\s+this\s+turn$/i.test(cleaned)) return true;
+  if (/^activate\s+only\s+if\s+there\s+are\s+four\s+or\s+more\s+card\s+types\s+among\s+cards\s+in\s+your\s+graveyard$/i.test(cleaned)) return true;
+  if (/^activate\s+only\s+if\s+(?:this\s+(?:creature|mount)|it)\s+is\s+saddled$/i.test(cleaned)) return true;
+  if (/^activate\s+only\s+if\s+[^.\n]*?'s\s+power\s+is\s+\d+\s+or\s+greater$/i.test(cleaned)) return true;
+  if (/^activate\s+only\s+if\s+a\s+creature\s+died\s+this\s+turn$/i.test(cleaned)) return true;
+  if (/^activate\s+only\s+if\s+you\s+attacked\s+this\s+turn$/i.test(cleaned)) return true;
+  if (/^activate\s+only\s+if\s+you\s+control\s+an\s+attacking\s+modified\s+creature$/i.test(cleaned)) return true;
+  if (/^activate\s+only\s+if\s+it\s+has\s+no\s+time\s+counters\s+on\s+it$/i.test(cleaned)) return true;
+  if (/^activate\s+only\s+if\s+you\s+have\s+at\s+least\s+\d+\s+life\s+more\s+than\s+your\s+starting\s+life\s+total$/i.test(cleaned)) return true;
+  const ctrlM = cleaned.match(/^activate\s+only\s+if\s+you\s+control\s+(?:a|an)\s+([a-z]+(?:\s+or\s+(?:a|an)\s+[a-z]+)*)$/i);
+  if (ctrlM) {
+    const NON_TYPE = new Set([
+      'attacking', 'blocking', 'blocked', 'unblocked', 'tapped', 'untapped', 'modified', 'legendary',
+      'enchanted', 'equipped', 'nonland', 'nontoken', 'other', 'another', 'face', 'white', 'blue',
+      'black', 'red', 'green', 'colorless', 'multicolored', 'monocolored', 'basic', 'snow',
+    ]);
+    const parts = ctrlM[1].split(/\s+or\s+(?:a|an)\s+/i).map((s) => s.trim().toLowerCase());
+    if (parts.length > 0 && parts.every((p) => p.length >= 2 && !NON_TYPE.has(p))) return true;
+  }
+  return false;
+}
+
+function isSupportedSpendRestrictionClause(cleaned: string): boolean {
+  const m = cleaned.match(/^spend\s+this\s+mana\s+only\s+to\s+cast\s+([^.\n]+)$/i);
+  if (!m) return false;
+  const spec = m[1].trim().toLowerCase();
+  if (/^(?:instant\s+(?:and\/or|or)\s+sorcery\s+spells?|an?\s+instant\s+or\s+sorcery\s+spell)$/.test(spec)) return true;
+  if (/^(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spells?$|^an?\s+(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spell$/.test(spec)) return true;
+  if (/^a\s+spell\s+from\s+anywhere\s+other\s+than\s+your\s+hand$/.test(spec)) return true;
+  const tribeM = spec.match(/^(?:a|an)?\s*([a-z]+)\s+spells?$/);
+  if (tribeM && tribeM[1] && !['a', 'an', 'the', 'noncreature', 'your', 'any'].includes(tribeM[1])) return true;
+  return false;
+}
+
 function isAbilityMetadataClause(clause: string): boolean {
   const cleaned = stripReminderText(clause).trim().replace(/\.$/, '');
   if (!cleaned) return true;
-  if (/^activate\s+only\s+(?:as\s+a\s+sorcery|once\s+each\s+turn|during\s+your\s+turn|on\s+your\s+turn|during\s+combat|during\s+your\s+upkeep)$/i.test(cleaned)) {
-    return true;
-  }
-  if (/^activate\s+only\s+if\s+.+$/i.test(cleaned)) {
+  if (isSupportedActivateOnlyClause(cleaned)) {
     return true;
   }
   if (/^do\s+this\s+only\s+once\s+each\s+turn$/i.test(cleaned)) {
@@ -4256,7 +4280,7 @@ function isAbilityMetadataClause(clause: string): boolean {
   if (/^you\s+may\s+choose\s+the\s+same\s+mode\s+more\s+than\s+once$/i.test(cleaned)) {
     return true;
   }
-  if (/^spend\s+this\s+mana\s+only\s+to\s+.+$/i.test(cleaned)) {
+  if (isSupportedSpendRestrictionClause(cleaned)) {
     return true;
   }
   if (/^it's\s+still\s+a\s+land$/i.test(cleaned)) {
