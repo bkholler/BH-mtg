@@ -2114,6 +2114,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Door of Destinies',
     () => [
+      trigEff('t2k_door_destinies_etb', 'etb', [sh('v4:choose_majority_tribe')], 'As Door of Destinies enters, choose a creature type.'),
       trigEff('t2k_door_destinies_cast', 'cast_spell', [sh('v4:counters:self:charge:1')], 'Whenever you cast a spell of the chosen creature type, put a charge counter on Door of Destinies.'),
       staticEff('t2k_door_destinies_anthem', [sh('v4:static:scale_pt:own_creatures:self_counters:+1/+1')], 'Creatures you control of chosen type get +1/+1 for each charge counter on Door of Destinies.'),
     ],
@@ -2185,7 +2186,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     "Conqueror's Flail",
     () => [
-      staticEff('t2k_conquerors_flail_scale', [sh('v4:static:scale_pt:equipped:domain:+1/+1')], 'Equipped creature gets +1/+1 per color among your permanents; opponents cant cast spells on your turn.'),
+      staticEff('t2k_conquerors_flail_scale', [sh('v4:static:scale_pt:equipped:colors_among_permanents_you_control:+1/+1')], 'Equipped creature gets +1/+1 per color among your permanents; opponents cant cast spells on your turn.'),
       actEff('t2k_conquerors_flail_equip', { mana: '{2}' }, [{ type: 'equip', cost: '{2}' }], 'Equip {2}'),
     ],
   ],
@@ -3532,7 +3533,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Gyre Sage',
     () => [
-      trigEff('t2k_gyre_sage_evolve', 'etb', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }], 'Evolve — Whenever another creature you control enters, if it has greater power or toughness than Gyre Sage, put a +1/+1 counter on Gyre Sage.'),
+      trigEff('t2k_gyre_sage_evolve', 'etb', [sh('v4:evolve_resolve')], 'Evolve — Whenever another creature you control enters, if it has greater power or toughness than Gyre Sage, put a +1/+1 counter on Gyre Sage.'),
       manaEff('t2k_gyre_sage_mana', [sh('v4:mana_scaled:G:self_counters')], '{T}: Add {G} for each +1/+1 counter on Gyre Sage.'),
     ],
   ],
@@ -3681,7 +3682,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Charismatic Conqueror',
-    () => [trigEff('t2k_charismatic_conqueror_etb', 'etb', [{ type: 'create_token', count: 1, name: 'Vampire', power: 1, toughness: 1, colors: ['W'], typeLine: 'Token Creature — Vampire', keywords: ['Lifelink'] }], "Vigilance. Whenever an artifact or creature an opponent controls enters untapped, they may tap that permanent. If they don't, you create a 1/1 white Vampire creature token with lifelink.")],
+    () => [trigEff('t2k_charismatic_conqueror_etb', 'etb', [sh('v4:charismatic_conqueror')], "Vigilance. Whenever an artifact or creature an opponent controls enters untapped, they may tap that permanent. If they don't, you create a 1/1 white Vampire creature token with lifelink.")],
   ],
   [
     'Ocelot Pride',
@@ -3899,7 +3900,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Pollywog Prodigy',
     () => [
-      trigEff('t2k_pollywog_prodigy_evolve', 'etb', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }], 'Evolve — Whenever another creature you control enters, if it has greater power or toughness than Pollywog Prodigy, put a +1/+1 counter on Pollywog Prodigy.'),
+      trigEff('t2k_pollywog_prodigy_evolve', 'etb', [sh('v4:evolve_resolve')], 'Evolve — Whenever another creature you control enters, if it has greater power or toughness than Pollywog Prodigy, put a +1/+1 counter on Pollywog Prodigy.'),
       trigEff('t2k_pollywog_prodigy_cast', 'cast_spell', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever an opponent casts a noncreature spell with MV < power, draw a card.'),
     ],
   ],
@@ -4079,7 +4080,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'It That Betrays',
     () => [
       trigEff('t2k_it_that_betrays_atk', 'attacks', [sh('v4:sac:target_opponent:permanent:2')], 'Annihilator 2 — Whenever It That Betrays attacks, defending player sacrifices two permanents.'),
-      trigEff('t2k_it_that_betrays_steal', 'sacrifice', [sh('v4:reanimate:permanent:any:untapped:battlefield')], 'Whenever an opponent sacrifices a nontoken permanent, put that card onto the battlefield under your control.'),
+      trigEff('t2k_it_that_betrays_steal', 'sacrifice', [sh('v4:it_that_betrays_steal')], 'Whenever an opponent sacrifices a nontoken permanent, put that card onto the battlefield under your control.'),
     ],
   ],
   [
@@ -4270,7 +4271,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Fathom Mage',
     () => [
-      trigEff('t2k_fathom_mage_evolve', 'etb', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }, { type: 'draw', amount: 1, target: 'self' }], 'Evolve — Whenever another creature you control enters, if it has greater power or toughness than Fathom Mage, put a +1/+1 counter on Fathom Mage and draw a card.'),
+      trigEff('t2k_fathom_mage_evolve', 'etb', [sh('v4:evolve_resolve:draw')], 'Evolve — Whenever another creature you control enters, if it has greater power or toughness than Fathom Mage, put a +1/+1 counter on Fathom Mage and draw a card.'),
     ],
   ],
   [

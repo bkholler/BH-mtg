@@ -845,7 +845,7 @@ function buildTriggeredKeywordEffect(lower: string, raw: string): CompiledCardEf
         id: 'ext_trig:v4_evolve',
         timing: 'triggered',
         trigger: 'etb',
-        actions: [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }],
+        actions: [{ type: 'scripted_handler', scriptId: 'v4:evolve_resolve' }],
         description: 'Evolve — Whenever a creature you control enters, if that creature has greater power or toughness than this creature, put a +1/+1 counter on this creature.',
         tier: 'compiled',
       };
@@ -2002,7 +2002,7 @@ export function parseV4TriggerHeader(rawHeader: string, card: CardData): V4Trigg
   if (/^when(?:ever)?\s+you\s+unlock\s+(?:this\s+door|a\s+door)$/i.test(lower)) {
     return { kind: 'v4_unlock_door', actorScope: 'you', conditionSlug, abilityWord, rawHeader: working };
   }
-  if (/^whenever\s+(?:an\s+opponent|a\s+player|you)\s+draws?\s+(?:their|your)\s+second\s+card\s+each\s+turn$/i.test(lower)) {
+  if (/^whenever\s+(?:an\s+opponent|a\s+player|you)\s+draws?\s+(?:their|your)\s+(?:first\s+or\s+second|second|third)\s+card\s+each\s+turn$/i.test(lower)) {
     const actorScope = /opponent/i.test(lower) ? 'opponent' : /a\s+player/i.test(lower) ? 'any' : 'you';
     return { kind: `v4_${actorScope}_draw_second`, baseTrigger: 'draw_card', actorScope, conditionSlug, abilityWord, rawHeader: working };
   }
@@ -2581,11 +2581,14 @@ export function parseV4StaticLine(
 
   // Reject any remaining conditional anthems ("as long as", "if", "during your turn") to protect Metalcraft/Your Turn Anthem guardrails!
   if (/\bas\s+long\s+as\b|\bif\b|\bunless\b|\bduring\s+your\s+turn\b/i.test(cleaned)) {
-    // Allow ONLY conditional enters-tapped lands (non-shockland) and enters-with-counter lines below!
+    // Allow ONLY genuinely supported conditional enters-tapped lands (implemented in `replacements.ts:getSelfEntersTappedRule`)!
     if (
       lower.includes('tapped') &&
       lower.includes('enters') &&
-      new RegExp(`^${getSelfPat()}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+.+\\.?$`, 'i').test(cleaned)
+      new RegExp(
+        `^${getSelfPat()}\\s+enters(?:\\s+the\\s+battlefield)?\\s+tapped\\s+unless\\s+(?:you\\s+control\\s+(?:an?\\s+(?:[a-z]+\\s+or\\s+(?:an?\\s+)?[a-z]+|basic\\s+land|legendary\\s+(?:(?:white|blue|black|red|green)\\s+)?creature|plains|island|swamp|mountain|forest|gate|desert|artifact|enchantment|planeswalker|equipment|mount|vehicle|creature)|two\\s+or\\s+(?:more|fewer)\\s+(?:other\\s+|basic\\s+)?lands|(?:one|two|three|four|five|\\d+)\\s+or\\s+more\\s+other\\s+(?:plains|islands|swamps|mountains|forests))|you\\s+have\\s+two\\s+or\\s+more\\s+opponents|your\\s+opponents\\s+control\\s+(?:one|two|three|four|five|six|seven|eight|nine|ten|\\d+)\\s+or\\s+more\\s+lands|it's\\s+your\\s+turn)\\.?$`,
+        'i'
+      ).test(cleaned)
     ) {
       return {
         id: `v4_static_${++effectIdxRef.n}`,
@@ -2598,7 +2601,10 @@ export function parseV4StaticLine(
     const entersCounterCond =
       lower.includes('enters') && lower.includes('counter')
         ? cleaned.match(
-            new RegExp(`^${getSelfPat()}\\s+enters(?:\\s+the\\s+battlefield)?\\s+with\\s+(a|an|\\w+|\\d+|x)\\s+([+-]\\d+\\/[+-]\\d+|[a-z]+)\\s+counters?\\s+on\\s+it(?:\\s+.+)?\\.?$`, 'i')
+            new RegExp(
+              `^${getSelfPat()}\\s+enters(?:\\s+the\\s+battlefield)?\\s+with\\s+(a|an|\\w+|\\d+|x)\\s+([+-]\\d+\\/[+-]\\d+|[a-z]+)\\s+counters?\\s+on\\s+it\\s+if\\s+(?:you\\s+control\\s+(?:another\\s+)?an?\\s+[a-z][a-z\\s-]{1,24}|it's\\s+your\\s+turn|a\\s+creature\\s+died\\s+this\\s+turn|you\\s+gained\\s+life\\s+this\\s+turn)\\.?$`,
+              'i'
+            )
           )
         : null;
     if (entersCounterCond) {

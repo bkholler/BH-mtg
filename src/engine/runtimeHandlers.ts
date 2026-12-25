@@ -320,7 +320,6 @@ const WUBRG: readonly ManaColor[] = ['W', 'U', 'B', 'R', 'G'];
  */
 export const IMPLEMENTED_STATIC_ENGINE_IDS: ReadonlySet<string> = new Set<string>([
   'static_engine:artifact_power_bonus',
-  'static_engine:backup',
   'static_engine:blackblade_lands',
   'static_engine:conditional_etb_land',
   'static_engine:creature_count_power',
@@ -680,28 +679,50 @@ export function getExtendedSpellCostReduction(
   const typeLower = cardInst.card.typeLine.toLowerCase();
   const colors = cardInst.card.colors;
 
+  // Compute Layer-4/6 board characteristics ONCE so Affinity & battlefield cost reducers honor Mycosynth Lattice, Urborg, Humility, etc.!
+  const evalMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const selfOracleNoParens = oracleLower.replace(/\([^)]*\)/g, '');
+
   // Self cost reductions
   if (
     nameLower === 'blasphemous act' ||
-    /this spell costs \{1\} less to cast for each creature on the battlefield/i.test(oracleLower)
+    /this spell costs \{1\} less to cast for each creature on the battlefield/i.test(selfOracleNoParens)
   ) {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (c && !isPhasedOut(c) && (isCreature(c.card) || c.faceDown)) reduction += 1;
+      const isCrea = c ? (evalMap?.[id] ? evalMap[id].isCreature : isCreature(c.card) || c.faceDown) : false;
+      if (c && !isPhasedOut(c) && isCrea) reduction += 1;
     }
-  } else if (nameLower === 'emry, lurker of the loch' || /affinity for artifacts\b/i.test(oracleLower)) {
+  } else if (
+    nameLower === 'emry, lurker of the loch' ||
+    /(?:^|\n|,\s*)affinity\s+for\s+artifacts(?:\s|$|\n|\.)/i.test(selfOracleNoParens)
+  ) {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArtifact(c.card)) reduction += 1;
+      const isArt = c ? (evalMap?.[id] ? evalMap[id].isArtifact : isArtifact(c.card)) : false;
+      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArt) reduction += 1;
     }
-  } else if (nameLower === 'urza, chief artificer' || /affinity for artifact creatures/i.test(oracleLower)) {
+  } else if (
+    nameLower === 'urza, chief artificer' ||
+    /(?:^|\n|,\s*)affinity\s+for\s+artifact\s+creatures(?:\s|$|\n|\.)/i.test(selfOracleNoParens)
+  ) {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArtifact(c.card) && isCreature(c.card)) {
+      const isArt = c ? (evalMap?.[id] ? evalMap[id].isArtifact : isArtifact(c.card)) : false;
+      const isCrea = c ? (evalMap?.[id] ? evalMap[id].isCreature : isCreature(c.card)) : false;
+      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArt && isCrea) {
         reduction += 1;
       }
     }
-  } else if (nameLower === 'junk winder' || /affinity for tokens/i.test(oracleLower)) {
+  } else if (
+    nameLower === 'junk winder' ||
+    /(?:^|\n|,\s*)affinity\s+for\s+tokens(?:\s|$|\n|\.)/i.test(selfOracleNoParens)
+  ) {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
       if (c && !isPhasedOut(c) && c.controllerId === player.id && c.isToken) reduction += 1;
@@ -714,7 +735,8 @@ export function getExtendedSpellCostReduction(
       if (opp.id === player.id || opp.eliminated) continue;
       const cnt = state.zones.battlefield.filter((id) => {
         const c = state.cards[id];
-        return Boolean(c && !isPhasedOut(c) && c.controllerId === opp.id && isArtifact(c.card));
+        const isArt = c ? (evalMap?.[id] ? evalMap[id].isArtifact : isArtifact(c.card)) : false;
+        return Boolean(c && !isPhasedOut(c) && c.controllerId === opp.id && isArt);
       }).length;
       if (cnt > maxOppArts) maxOppArts = cnt;
     }
@@ -722,11 +744,13 @@ export function getExtendedSpellCostReduction(
   } else if (nameLower === 'metalwork colossus') {
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArtifact(c.card) && !isCreature(c.card)) {
+      const isArt = c ? (evalMap?.[id] ? evalMap[id].isArtifact : isArtifact(c.card)) : false;
+      const isCrea = c ? (evalMap?.[id] ? evalMap[id].isCreature : isCreature(c.card)) : false;
+      if (c && !isPhasedOut(c) && c.controllerId === player.id && isArt && !isCrea) {
         reduction += Math.max(0, c.card.cmc ?? 0);
       }
     }
-  } else if (/this spell costs \{1\} less to cast for each (?:instant and sorcery|card) in your graveyard/i.test(oracleLower)) {
+  } else if (/this spell costs \{1\} less to cast for each instant and sorcery card in your graveyard/i.test(selfOracleNoParens)) {
     const gy = state.zones.graveyards[player.id] ?? [];
     for (const id of gy) {
       const c = state.cards[id];
@@ -735,27 +759,16 @@ export function getExtendedSpellCostReduction(
   } else if (nameLower === 'the great henge') {
     reduction += countMetric(state, player.id, 'greatest_power');
   } else if (nameLower === 'ghalta, primal hunger') {
-    const ghaltaMap =
-      precomputedLayerMap !== undefined
-        ? precomputedLayerMap
-        : hasActiveLayerEffects(state)
-          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-          : null;
     for (const id of state.zones.battlefield) {
       const c = state.cards[id];
-      if (!c || isPhasedOut(c) || c.controllerId !== player.id || !isCreature(c.card)) continue;
-      const pt = getEffectivePowerToughness(state, id, ghaltaMap);
+      const isCrea = c ? (evalMap?.[id] ? evalMap[id].isCreature : isCreature(c.card)) : false;
+      if (!c || isPhasedOut(c) || c.controllerId !== player.id || !isCrea) continue;
+      const pt = getEffectivePowerToughness(state, id, evalMap);
       if (pt) reduction += Math.max(0, pt.power);
     }
   }
 
   // Battlefield static cost reducers controlled by player (or global like Helm of Awakening)
-  const evalMap =
-    precomputedLayerMap !== undefined
-      ? precomputedLayerMap
-      : hasActiveLayerEffects(state)
-        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-        : null;
   for (const id of state.zones.battlefield) {
     const perm = state.cards[id];
     if (!perm || isPhasedOut(perm) || perm.faceDown) continue;

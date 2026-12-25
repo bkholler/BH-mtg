@@ -1092,7 +1092,7 @@ const RE_GAIN_LIFE_EQUAL = new RegExp(
   'i'
 );
 const RE_GAIN_LIFE = new RegExp(
-  `^(${SUBJECT_PREFIX_PATTERN})(gains?)\\s+(that\\s+much|\\w+|\\d+)\\s+life(?:\\s+(for\\s+each\\s+.+))?$`,
+  `^(${SUBJECT_PREFIX_PATTERN})(gains?)\\s+(that\\s+much|\\w+|\\d+)\\s+life(?:\\s+(for\\s+each\\s+.+)|,\\s*(where\\s+x\\s+is\\s+.+))?$`,
   'i'
 );
 const RE_LOSE_LIFE_EQUAL = new RegExp(
@@ -1104,7 +1104,7 @@ const RE_LOSE_HALF_LIFE = new RegExp(
   'i'
 );
 const RE_LOSE_LIFE = new RegExp(
-  `^(${SUBJECT_PREFIX_PATTERN})(loses?)\\s+(that\\s+much|\\w+|\\d+)\\s+life(?:\\s+(for\\s+each\\s+.+))?$`,
+  `^(${SUBJECT_PREFIX_PATTERN})(loses?)\\s+(that\\s+much|\\w+|\\d+)\\s+life(?:\\s+(for\\s+each\\s+.+)|,\\s*(where\\s+x\\s+is\\s+.+))?$`,
   'i'
 );
 const RE_TOKEN_COPY = new RegExp(
@@ -1791,8 +1791,9 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     if (gainLifeMatch) {
       const subject = parseSubjectPrefix(gainLifeMatch[1] ?? '');
       if (!subject || !isValidVerbForSubject(gainLifeMatch[2], subject)) return [];
-      if (dynAmount || gainLifeMatch[4]) {
-        return [{ type: 'scripted_handler', scriptId: `dynamic:gain_life:${subject}:${dynAmount?.formula ?? 'dynamic'}` }];
+      if (dynAmount || gainLifeMatch[4] || gainLifeMatch[5]) {
+        const fallbackFormula = gainLifeMatch[3].toLowerCase() === 'x' ? 'x' : 'dynamic';
+        return [{ type: 'scripted_handler', scriptId: `dynamic:gain_life:${subject}:${dynAmount?.formula ?? fallbackFormula}` }];
       }
       const amt = parseFixedAmount(gainLifeMatch[3]);
       if (amt === null) {
@@ -1822,8 +1823,9 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     if (loseLifeMatch) {
       const subject = parseSubjectPrefix(loseLifeMatch[1] ?? '');
       if (!subject || !isValidVerbForSubject(loseLifeMatch[2], subject)) return [];
-      if (dynAmount || loseLifeMatch[4]) {
-        return [{ type: 'scripted_handler', scriptId: `dynamic:lose_life:${subject}:${dynAmount?.formula ?? 'dynamic'}` }];
+      if (dynAmount || loseLifeMatch[4] || loseLifeMatch[5]) {
+        const fallbackFormula = loseLifeMatch[3].toLowerCase() === 'x' ? 'x' : 'dynamic';
+        return [{ type: 'scripted_handler', scriptId: `dynamic:lose_life:${subject}:${dynAmount?.formula ?? fallbackFormula}` }];
       }
       const amt = parseFixedAmount(loseLifeMatch[3]);
       if (amt === null) {
@@ -1886,16 +1888,19 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     if (compoundOppSweepMatch) {
       const rawAmt = compoundOppSweepMatch[1];
       const amt = parseFixedAmount(rawAmt);
+      const boardScope = /\band\s+planeswalker\b/i.test(dmgTextNoThen)
+        ? 'opp_creatures_and_planeswalkers'
+        : 'opp_creatures';
       if (amt !== null) {
         return [
           { type: 'deal_damage', amount: amt, target: 'each_opponent' },
-          { type: 'scripted_handler', scriptId: `deal_damage:opp_creatures:${amt}` },
+          { type: 'scripted_handler', scriptId: `deal_damage:${boardScope}:${amt}` },
         ];
       }
       const formula = dynAmount?.formula ?? slugify(rawAmt);
       return [
         { type: 'scripted_handler', scriptId: `dynamic:deal_damage:each_opponent:${formula}` },
-        { type: 'scripted_handler', scriptId: `dynamic:deal_damage:opp_creatures:${formula}` },
+        { type: 'scripted_handler', scriptId: `dynamic:deal_damage:${boardScope}:${formula}` },
       ];
     }
 

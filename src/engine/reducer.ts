@@ -57,6 +57,7 @@ import {
   executeDeclareBlockers,
   getEligibleAttackers,
   getEligibleBlockers,
+  getMustAttackEachCombatIds,
   hasDefenderDeclaredBlockers,
   hasFirstStrikeDamageStep,
   resolveCombatDamage,
@@ -1548,48 +1549,36 @@ function emptyAllManaPools(
     }
   }
 
-  // Scan temporary turn-scoped (`keep_mana_eot`) and combat-scoped (`keep_mana_eoc`, e.g. Firebending) mana retention tags
+  // Scan temporary turn-scoped (`keep_mana_eot`) and combat-scoped (`keep_mana_eoc`, e.g. Firebending) mana retention tags.
+  // Format: `turn:colors` or `turn:colors:playerId` (explicit playerId prevents a stolen permanent from redirecting retention!).
   if (!globalKeepAll && !options?.isCleanup) {
     const inCombat = state.phase === 'combat' && !options?.isEndOfCombat;
     const turnStr = String(state.turnNumber);
+    const applyRetentionTag = (c: CardInstance, raw: string, defaultCol: string) => {
+      const [tPart, colPart = defaultCol, explicitPid] = raw.split(':');
+      if (tPart === turnStr || tPart === '1' || tPart === 'true') {
+        const ownerPid = explicitPid || c.ownerId || c.controllerId;
+        if (colPart === 'ALL') addKeepAllColors(ownerPid);
+        else {
+          for (const tok of colPart.split(',')) {
+            const up = tok.trim().toUpperCase() as ManaColor;
+            if (up === 'W' || up === 'U' || up === 'B' || up === 'R' || up === 'G' || up === 'C') {
+              addKeepColor(ownerPid, up);
+            }
+          }
+        }
+      }
+    };
     for (const id in state.cards) {
       const c = state.cards[id];
       if (!c?.notes) continue;
       if (c.notes.includes('__keep_mana_eot:')) {
         const raw = getInternalTagValue(c, 'keep_mana_eot');
-        if (raw) {
-          const [tPart, colPart = 'ALL'] = raw.split(':');
-          if (tPart === turnStr || tPart === '1' || tPart === 'true') {
-            const ownerPid = c.controllerId || c.ownerId;
-            if (colPart === 'ALL') addKeepAllColors(ownerPid);
-            else {
-              for (const tok of colPart.split(',')) {
-                const up = tok.trim().toUpperCase() as ManaColor;
-                if (up === 'W' || up === 'U' || up === 'B' || up === 'R' || up === 'G' || up === 'C') {
-                  addKeepColor(ownerPid, up);
-                }
-              }
-            }
-          }
-        }
+        if (raw) applyRetentionTag(c, raw, 'ALL');
       }
       if (inCombat && c.notes.includes('__keep_mana_eoc:')) {
         const raw = getInternalTagValue(c, 'keep_mana_eoc');
-        if (raw) {
-          const [tPart, colPart = 'R'] = raw.split(':');
-          if (tPart === turnStr || tPart === '1' || tPart === 'true') {
-            const ownerPid = c.controllerId || c.ownerId;
-            if (colPart === 'ALL') addKeepAllColors(ownerPid);
-            else {
-              for (const tok of colPart.split(',')) {
-                const up = tok.trim().toUpperCase() as ManaColor;
-                if (up === 'W' || up === 'U' || up === 'B' || up === 'R' || up === 'G' || up === 'C') {
-                  addKeepColor(ownerPid, up);
-                }
-              }
-            }
-          }
-        }
+        if (raw) applyRetentionTag(c, raw, 'R');
       }
     }
   }
@@ -3858,11 +3847,17 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       state.priorityPlayerIndex = state.activePlayerIndex;
       if (!fullManual && active) {
         // Exile or sacrifice any tokens/permanents tagged `exile_at_end_step` or `sac_at_end_step` (e.g. Valduk, Mobilize, delayed_sac_eot!)
+        const isTagDueThisEndStep = (rawTurn: string | null): boolean => {
+          if (rawTurn === null) return false;
+          if (rawTurn === '1' || rawTurn === 'true') return true;
+          const tNum = parseInt(rawTurn, 10);
+          return !Number.isNaN(tNum) && tNum <= state.turnNumber;
+        };
         for (const bfId of [...state.zones.battlefield]) {
           const perm = state.cards[bfId];
           if (!perm || isPhasedOut(perm)) continue;
           const eotTag = getInternalTagValue(perm, 'exile_at_end_step');
-          if (eotTag !== null && (eotTag === String(state.turnNumber) || eotTag === '1' || eotTag === 'true')) {
+          if (isTagDueThisEndStep(eotTag)) {
             moveCardToZone(state, bfId, 'exile', { events });
             const exMsg = `${perm.card.name} is exiled at the beginning of the end step.`;
             events.push(exMsg);
@@ -3870,7 +3865,7 @@ function advanceToNextStep(state: GameState, events: string[]): void {
             continue;
           }
           const sacTag = getInternalTagValue(perm, 'sac_at_end_step');
-          if (sacTag !== null && (sacTag === String(state.turnNumber) || sacTag === '1' || sacTag === 'true')) {
+          if (isTagDueThisEndStep(sacTag)) {
             const sacCtrl = perm.controllerId;
             moveCardToZone(state, bfId, 'graveyard', {
               events,
@@ -3894,18 +3889,20 @@ function advanceToNextStep(state: GameState, events: string[]): void {
           if (!exCard || exCard.zone !== 'exile') continue;
           const retTag = getInternalTagValue(exCard, 'return_at_end_step');
           if (!retTag) continue;
-          const [retTurn, retCtrlRaw] = retTag.split(':');
-          if (retTurn === String(state.turnNumber) || retTurn === '1' || retTurn === 'true') {
+          const [retTurn, retCtrlRaw, retTapRaw] = retTag.split(':');
+          if (isTagDueThisEndStep(retTurn)) {
             removeInternalTag(exCard, 'return_at_end_step');
             const targetCtrl = retCtrlRaw && state.players.some((p) => p.id === retCtrlRaw && !p.eliminated)
               ? retCtrlRaw
               : exCard.ownerId;
             exCard.controllerId = targetCtrl;
-            exCard.tapped = false;
+            const forceTapped = retTapRaw === 'tapped';
+            const enterTapped = forceTapped || evaluateEnteredTapped(state, exId).entersTapped;
+            exCard.tapped = enterTapped;
             exCard.summoningSick = isCreature(exCard.card);
             exCard.enteredBattlefieldTurn = state.turnNumber;
-            moveCardToZone(state, exId, 'battlefield', { events });
-            const retMsg = `${exCard.card.name} returns from exile to the battlefield at the beginning of the end step.`;
+            moveCardToZone(state, exId, 'battlefield', { tapped: enterTapped, events });
+            const retMsg = `${exCard.card.name} returns from exile to the battlefield${enterTapped ? ' tapped' : ''} at the beginning of the end step.`;
             events.push(retMsg);
             appendLog(state, 'zone', retMsg, { actorPlayerId: targetCtrl, cardName: exCard.card.name, instanceId: exId });
             fireTriggers(state, 'etb', { sourceInstanceId: exId, actorPlayerId: targetCtrl }, events);
@@ -6119,6 +6116,18 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         });
       }
 
+      // Honor "Until end of turn, you don't lose this mana as steps and phases end." on tapped mana abilities!
+      const tappedOracle = getActiveFaceOracleText(perm).replace(/\([^)]*\)/g, '');
+      if (/until\s+end\s+of\s+turn,\s*you\s+don't\s+lose\s+this\s+mana\s+as\s+steps\s+and\s+phases\s+end/i.test(tappedOracle)) {
+        const anchor = getStablePlayerTagAnchor(next, player.id) ?? perm;
+        if (anchor) {
+          const retainedCols = info.producesMultiBundle
+            ? Array.from(new Set(info.producesMultiBundle)).join(',')
+            : (tappedProducedColor ?? 'ALL');
+          setInternalTag(anchor, 'keep_mana_eot', `${next.turnNumber}:${retainedCols}:${player.id}`);
+        }
+      }
+
       fireTriggers(
         next,
         'tap_for_mana',
@@ -7372,7 +7381,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
     case 'PASS_PRIORITY': {
       if (!hasPriority) return fail('You do not currently hold priority.');
-      // CR 701.38b / 508.1d: Active player cannot bypass Goad by passing out of declare_attackers with 0 attackers
+      // CR 701.38b / 508.1d: Active player cannot bypass Goad or attacks_each_combat by passing out of declare_attackers with 0 attackers
       if (
         next.step === 'declare_attackers' &&
         isActive &&
@@ -7382,6 +7391,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         const goadCheck = validateGoadAttackDeclarations(next, player.id, []);
         if (!goadCheck.ok) {
           return fail(goadCheck.error ?? 'Goaded creature must attack this combat.');
+        }
+        const mustAttackIds = getMustAttackEachCombatIds(next, player.id);
+        if (mustAttackIds.length > 0) {
+          const mustInst = next.cards[mustAttackIds[0]];
+          return fail(`${mustInst?.card.name ?? mustAttackIds[0]} must attack each combat if able.`);
         }
       }
       next.actionSequence += 1;
@@ -7400,6 +7414,11 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         const goadCheck = validateGoadAttackDeclarations(next, player.id, []);
         if (!goadCheck.ok) {
           return fail(goadCheck.error ?? 'Goaded creature must attack this combat.');
+        }
+        const mustAttackIds = getMustAttackEachCombatIds(next, player.id);
+        if (mustAttackIds.length > 0) {
+          const mustInst = next.cards[mustAttackIds[0]];
+          return fail(`${mustInst?.card.name ?? mustAttackIds[0]} must attack each combat if able.`);
         }
       }
       next.actionSequence += 1;

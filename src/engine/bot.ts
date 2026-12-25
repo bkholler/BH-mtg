@@ -32,7 +32,10 @@ import {
   canCreatureBlockAttacker,
   createCombatBlockContext,
   getEligibleBlockers,
+  getMustAttackEachCombatIds,
+  hasAttackTaxAgainstPlayer,
   hasDefenderDeclaredBlockers,
+  isCreaturePreventedFromAttacking,
   type CombatBlockContext,
 } from './combat';
 import { compileCard, compileModalModeClauses } from './compiler';
@@ -1689,6 +1692,7 @@ function getEligibleAttackersFast(
     const st = ctx.stats.get(id);
     if (!c || !st || st.defender) continue;
     if (c.summoningSick && !st.haste) continue;
+    if (isCreaturePreventedFromAttacking(state, c)) continue;
     eligible.push(id);
   }
   return eligible;
@@ -2264,7 +2268,7 @@ function computeBotAttackers(
   const declarations: Array<{ attackerId: string; defendingPlayerId: string }> = [];
   const committedAttackers = new Set<string>();
 
-  // Step 1 (ALL tiers): Satisfy mandatory Goad attack constraints FIRST so legality is 100% invariant
+  // Step 1 (ALL tiers): Satisfy mandatory Goad & CR 508.1d attacks_each_combat constraints FIRST so legality is 100% invariant
   for (const atkId of eligible) {
     const goad = getGoadConstraints(state, atkId);
     if (goad.mustAttack && goad.requiredDefendingPlayerIds.length > 0) {
@@ -2275,6 +2279,18 @@ function computeBotAttackers(
         declarations.push({ attackerId: atkId, defendingPlayerId: legalTarget.id });
         committedAttackers.add(atkId);
       }
+    }
+  }
+  const mustAttackEachCombatIds = getMustAttackEachCombatIds(state, bot.id, boardLayerMap);
+  for (const mustId of mustAttackEachCombatIds) {
+    if (committedAttackers.has(mustId)) continue;
+    const legalTarget =
+      rankedOpponents.find((o) => !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap)) ??
+      rankedOpponents[0] ??
+      opponents[0];
+    if (legalTarget) {
+      declarations.push({ attackerId: mustId, defendingPlayerId: legalTarget.id });
+      committedAttackers.add(mustId);
     }
   }
 
