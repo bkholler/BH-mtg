@@ -2776,16 +2776,24 @@ export function parseV4StaticLine(
       : rawSubj.startsWith('creatures')
       ? 'own_creatures'
       : 'self';
+    const kwTailMatch = forEachPtMatch[3].match(/\s+and\s+(?:has|have)\s+(.+)$/i);
+    const trailingKws = kwTailMatch ? parseStaticKeywordListV4(kwTailMatch[1]) : null;
     const metricRaw = forEachPtMatch[3].replace(/\s+and\s+(?:has|have)\s+.+$/i, '').trim();
     const metric =
       (scope === 'equipped' || scope === 'enchanted') && /^counters?\s+on\s+it$/i.test(metricRaw)
         ? 'target_counters'
         : normalizeV4Metric(metricRaw, card);
     if (metric) {
+      const kwSuffix = trailingKws && trailingKws.length > 0 ? `:${trailingKws.join('+')}` : '';
       return {
         id: `v4_static_${++effectIdxRef.n}`,
         timing: 'static',
-        actions: [{ type: 'scripted_handler', scriptId: `v4:static:scale_pt:${scope}:${metric}:${forEachPtMatch[2]}` }],
+        actions: [
+          {
+            type: 'scripted_handler',
+            scriptId: `v4:static:scale_pt:${scope}:${metric}:${forEachPtMatch[2]}${kwSuffix}`,
+          },
+        ],
         description: cleaned,
         tier: 'compiled',
       };
@@ -3276,7 +3284,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
   const v4TokenCopy = optSelf.match(
     /^create\s+(a|an|two|\d+)\s+(tapped(?:\s+and\s+attacking)?\s+)?tokens?\s+that(?:'s|\s+is|\s+are)\s+(?:a\s+)?cop(?:y|ies)\s+of\s+(it|that\s+creature|that\s+permanent|this\s+creature|this\s+artifact|~|[a-z0-9\s,'-]+?)(?:,\s*except\s+it\s+isn't\s+legendary)?$/i
   );
-  if (v4TokenCopy && !/\band\s+it's\s+a\s+\d+\/\d+/i.test(text)) {
+  if (v4TokenCopy && !/\band\s+it's\s+a\s+\d+\/\d+/i.test(text) && !/\bif\b|\bunless\b|\botherwise\b/i.test(v4TokenCopy[3])) {
     const n = parseFixedAmount(v4TokenCopy[1]) ?? 1;
     const isTapped = Boolean(v4TokenCopy[2]);
     const rawTgt = v4TokenCopy[3].trim();
@@ -3963,11 +3971,19 @@ function isV4SupportedActivateOnly(c: string): boolean {
 }
 
 function isV4SupportedSpendRestriction(c: string): boolean {
+  if (/^spend\s+this\s+mana\s+only\s+to\s+activate\s+abilities$/i.test(c)) return true;
   const m = c.match(/^spend\s+this\s+mana\s+only\s+to\s+cast\s+([^.\n]+)$/i);
   if (!m) return false;
   const spec = m[1].trim().toLowerCase();
   if (/^(?:instant\s+(?:and\/or|or)\s+sorcery\s+spells?|an?\s+instant\s+or\s+sorcery\s+spell)$/.test(spec)) return true;
-  if (/^(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spells?$|^an?\s+(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spell$/.test(spec)) return true;
+  if (/^(?:noncreature|artifact|enchantment|creature|multicolored|legendary|colorless)\s+spells?$|^an?\s+(?:noncreature|artifact|enchantment|creature|multicolored|legendary|colorless)\s+spell$/.test(spec)) return true;
+  if (/^aura\s+(?:and\/or|or)\s+equipment\s+spells?$/.test(spec)) return true;
+  if (/^dragon\s+creature\s+spells?$/.test(spec)) return true;
+  if (/^creature\s+spells?\s+with\s+mana\s+value\s+4\s+or\s+greater\s+or\s+creature\s+spells?\s+with\s+\{x\}\s+in\s+their\s+mana\s+costs?$/.test(spec)) return true;
+  if (/^spells?\s+with\s+mana\s+value\s+5\s+or\s+greater\s+or\s+spells?\s+with\s+\{x\}\s+in\s+their\s+mana\s+costs?$/.test(spec)) return true;
+  if (/^dwarf,\s*equipment,\s*and\s+saga\s+spells?$/.test(spec)) return true;
+  if (/^an?\s+equipment\s+spell\s+or\s+activate\s+an\s+equip\s+ability$/.test(spec)) return true;
+  if (/^artifact\s+spells?\s+or\s+activate\s+abilities\s+of\s+artifacts$/.test(spec)) return true;
   if (/^a\s+spell\s+from\s+anywhere\s+other\s+than\s+your\s+hand$/.test(spec)) return true;
   const tribeM = spec.match(/^(?:a|an)?\s*([a-z]+)\s+spells?$/);
   if (tribeM && tribeM[1] && KNOWN_CREATURE_SUBTYPES.has(tribeM[1])) return true;

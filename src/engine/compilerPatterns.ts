@@ -1300,13 +1300,22 @@ function splitIntoClauses(rawText: string): string[] {
       sentences.push(grouped);
       continue;
     }
+    // Pair trailing-condition + "Otherwise, ..." blocks (e.g. Scouring Swarm: "create a tapped token that's a copy of this creature if seven or more land cards are in your graveyard. Otherwise, create a tapped 1/1 black Insect creature token with flying.")
+    if (/\bif\s+[^.]+$/i.test(cur) && next && /^otherwise,\s+/i.test(next)) {
+      sentences.push(`${cur}. ${next}`);
+      i++;
+      continue;
+    }
     sentences.push(cur);
   }
 
   const result: string[] = [];
   for (const sentence of sentences) {
-    // Keep paired optional-cost blocks intact (handled as a single unit in parseSingleEffectClause)
-    if (/^you\s+may\s+[^.]+\.\s*(?:if\s+you\s+do|when\s+you\s+do|if\s+you\s+don't|otherwise)\b/i.test(sentence)) {
+    // Keep paired optional-cost blocks and conditional/otherwise blocks intact
+    if (
+      /^you\s+may\s+[^.]+\.\s*(?:if\s+you\s+do|when\s+you\s+do|if\s+you\s+don't|otherwise)\b/i.test(sentence) ||
+      /\bif\s+[^.]+\.\s*otherwise,\s+/i.test(sentence)
+    ) {
       result.push(restore(sentence));
       continue;
     }
@@ -1440,6 +1449,15 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
   // GUARDRAIL 2b: Reject ALL remaining leading conditionals ("If ...", "Otherwise, ...", "As long as ...", "Unless ...")
   if (/^(?:if|otherwise|as\s+long\s+as|unless)\b/i.test(text)) {
     return [];
+  }
+
+  // A0. Scouring Swarm conditional self-copy vs Insect token ("create a tapped token that's a copy of this creature if seven or more land cards are in your graveyard. Otherwise, create a tapped 1/1 black Insect creature token with flying")
+  if (
+    /^create\s+a\s+tapped\s+token\s+that's\s+a\s+copy\s+of\s+(?:this\s+creature|scouring\s+swarm)\s+if\s+seven\s+or\s+more\s+land\s+cards\s+are\s+in\s+your\s+graveyard\.\s*otherwise,\s*create\s+a\s+tapped\s+1\/1\s+black\s+insect\s+creature\s+token\s+with\s+flying$/i.test(
+      text
+    )
+  ) {
+    return [{ type: 'scripted_handler', scriptId: 'v4:scouring_swarm_copy_or_insect' }];
   }
 
   // A1. Paired optional cost: "You may <cost>. If/When you do, <effect>" (strictly rejecting trailing "Otherwise..." branches)
@@ -4257,11 +4275,19 @@ function isSupportedActivateOnlyClause(cleaned: string): boolean {
 }
 
 function isSupportedSpendRestrictionClause(cleaned: string): boolean {
+  if (/^spend\s+this\s+mana\s+only\s+to\s+activate\s+abilities$/i.test(cleaned)) return true;
   const m = cleaned.match(/^spend\s+this\s+mana\s+only\s+to\s+cast\s+([^.\n]+)$/i);
   if (!m) return false;
   const spec = m[1].trim().toLowerCase();
   if (/^(?:instant\s+(?:and\/or|or)\s+sorcery\s+spells?|an?\s+instant\s+or\s+sorcery\s+spell)$/.test(spec)) return true;
-  if (/^(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spells?$|^an?\s+(?:artifact|enchantment|creature|multicolored|legendary|colorless)\s+spell$/.test(spec)) return true;
+  if (/^(?:noncreature|artifact|enchantment|creature|multicolored|legendary|colorless)\s+spells?$|^an?\s+(?:noncreature|artifact|enchantment|creature|multicolored|legendary|colorless)\s+spell$/.test(spec)) return true;
+  if (/^aura\s+(?:and\/or|or)\s+equipment\s+spells?$/.test(spec)) return true;
+  if (/^dragon\s+creature\s+spells?$/.test(spec)) return true;
+  if (/^creature\s+spells?\s+with\s+mana\s+value\s+4\s+or\s+greater\s+or\s+creature\s+spells?\s+with\s+\{x\}\s+in\s+their\s+mana\s+costs?$/.test(spec)) return true;
+  if (/^spells?\s+with\s+mana\s+value\s+5\s+or\s+greater\s+or\s+spells?\s+with\s+\{x\}\s+in\s+their\s+mana\s+costs?$/.test(spec)) return true;
+  if (/^dwarf,\s*equipment,\s*and\s+saga\s+spells?$/.test(spec)) return true;
+  if (/^an?\s+equipment\s+spell\s+or\s+activate\s+an\s+equip\s+ability$/.test(spec)) return true;
+  if (/^artifact\s+spells?\s+or\s+activate\s+abilities\s+of\s+artifacts$/.test(spec)) return true;
   if (/^a\s+spell\s+from\s+anywhere\s+other\s+than\s+your\s+hand$/.test(spec)) return true;
   const tribeM = spec.match(/^(?:a|an)?\s*([a-z]+)\s+spells?$/);
   if (tribeM && tribeM[1] && KNOWN_CREATURE_SUBTYPES.has(tribeM[1])) return true;

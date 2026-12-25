@@ -3065,20 +3065,40 @@ export function executeExtendedScriptedHandler(
   }
 
   // 27. Bounceland ETB ("When ~ enters, return a land you control to its owner's hand.")
-  if (scriptId === 'bounce_own_land_etb') {
-    const otherLand = state.zones.battlefield
+  if (scriptId === 'bounce_own_land_etb' || scriptId === 'arid_archway_etb') {
+    const ownLands = state.zones.battlefield
       .map((id) => state.cards[id])
-      .find(
-        (c) =>
-          c &&
-          !isPhasedOut(c) &&
-          c.controllerId === controllerId &&
-          isLand(c.card) &&
-          c.instanceId !== stackItem.sourceInstanceId
+      .filter(
+        (c): c is CardInstance =>
+          Boolean(
+            c &&
+              !isPhasedOut(c) &&
+              c.controllerId === controllerId &&
+              isLand(c.card) &&
+              c.instanceId !== stackItem.sourceInstanceId
+          )
       );
-    const chosen = otherLand ?? state.cards[stackItem.sourceInstanceId];
+    const otherDesert =
+      scriptId === 'arid_archway_etb'
+        ? ownLands.find((c) => c.card.typeLine.toLowerCase().includes('desert'))
+        : undefined;
+    const chosen = otherDesert ?? ownLands[0] ?? state.cards[stackItem.sourceInstanceId];
     if (chosen && chosen.zone === 'battlefield') {
+      const returnedAnotherDesert =
+        scriptId === 'arid_archway_etb' &&
+        chosen.instanceId !== stackItem.sourceInstanceId &&
+        chosen.card.typeLine.toLowerCase().includes('desert');
       moveCardToZone(state, chosen.instanceId, 'hand', { events });
+      if (returnedAnotherDesert) {
+        const lib = state.zones.libraries[controllerId];
+        if (lib && lib.length > 0) {
+          const topId = lib[0];
+          const topCard = state.cards[topId];
+          const msg = `${controller.name} surveils 1 via Arid Archway (sees ${topCard?.card.name ?? 'top card'}).`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
+        }
+      }
     }
     return true;
   }

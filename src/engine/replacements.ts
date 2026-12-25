@@ -1630,7 +1630,8 @@ export function applyDamageReplacements(
           n.includes('galadhrim_nonelf_fog_turn:') ||
           n.includes('comeuppance_turn:') ||
           n.includes('judgment_of_alexander_turn:') ||
-          n.includes('judgment_alex_turn:'))
+          n.includes('judgment_alex_turn:') ||
+          n.includes('jeska_triple_combat:'))
     );
   });
   if (!battlefieldHasAnyNamed(state, DAMAGE_REPLACEMENT_BF_NAMES) && !hasAnyStaggerOrCustomPrev) {
@@ -1897,6 +1898,17 @@ export function applyDamageReplacements(
   const halvers: string[] = [];
   let flatPrevent = 0;
   const flatPreventSources: string[] = [];
+
+  // Jeska, Thrice Reborn (0:): "Until your next turn, if that creature would deal combat damage to one of your opponents, it deals triple that damage to that player instead."
+  if (isCombat && effectiveTarget.kind === 'player' && sourceInst?.notes?.includes('jeska_triple_combat:')) {
+    const jeskaVal = readInternalTag(sourceInst.notes, 'jeska_triple_combat');
+    if (jeskaVal) {
+      const jeskaCtrl = jeskaVal.split(':')[0];
+      if (jeskaCtrl && effectiveTarget.id !== jeskaCtrl) {
+        multipliers.push({ factor: 3, source: 'Jeska, Thrice Reborn' });
+      }
+    }
+  }
 
   for (const { inst, lowerName } of activePerms) {
     const controlsSource = sourceControllerId !== null && inst.controllerId === sourceControllerId;

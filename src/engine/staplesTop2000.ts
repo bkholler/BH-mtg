@@ -44,18 +44,38 @@ function actEff(
   id: string,
   activationCost: CompiledCardEffect['activationCost'],
   actions: CompiledEffectAction[],
-  description: string
+  description: string,
+  faceIndex?: 0 | 1
 ): CompiledCardEffect {
-  return { id, timing: 'activated', activationCost, actions, description, tier: 'scripted' };
+  const eff: CompiledCardEffect & { faceIndex?: 0 | 1 } = {
+    id,
+    timing: 'activated',
+    activationCost,
+    actions,
+    description,
+    tier: 'scripted',
+  };
+  if (faceIndex !== undefined) eff.faceIndex = faceIndex;
+  return eff;
 }
 
 function trigEff(
   id: string,
   trigger: TriggerCondition | undefined,
   actions: CompiledEffectAction[],
-  description: string
+  description: string,
+  faceIndex?: 0 | 1
 ): CompiledCardEffect {
-  return { id, timing: 'triggered', trigger, actions, description, tier: 'scripted' };
+  const eff: CompiledCardEffect & { faceIndex?: 0 | 1 } = {
+    id,
+    timing: 'triggered',
+    trigger,
+    actions,
+    description,
+    tier: 'scripted',
+  };
+  if (faceIndex !== undefined) eff.faceIndex = faceIndex;
+  return eff;
 }
 
 function staticEff(
@@ -678,7 +698,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Arid Archway',
     () => [
-      trigEff('t2k_arid_archway_etb', 'etb', [sh('bounce_own_land_etb'), { type: 'surveil', amount: 1 }], 'Enters tapped. Return a land you control to hand; if a Desert, surveil 1.'),
+      trigEff('t2k_arid_archway_etb', 'etb', [sh('arid_archway_etb')], "When Arid Archway enters, return a land you control to its owner's hand. If another Desert was returned this way, surveil 1."),
       manaEff('t2k_arid_archway_cc', [{ type: 'add_mana', colors: ['C'], amount: 2 }], '{T}: Add {C}{C}.'),
     ],
   ],
@@ -2946,7 +2966,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'All Will Be One',
-    () => [trigEff('t2k_all_will_be_one', 'etb', [{ type: 'deal_damage', amount: 1, target: 'any' }], 'Whenever you put counters on a permanent or player, deal that much damage to an opponent, creature, or planeswalker.')],
+    () => [trigEff('t2k_all_will_be_one', 'counters_put', [sh('v4:damage:target_opp_or_opp_crea_pw:x')], 'Whenever you put one or more counters on a permanent or player, All Will Be One deals that much damage to target opponent, creature an opponent controls, or planeswalker an opponent controls.')],
   ],
   [
     'Asceticism',
@@ -3136,7 +3156,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     "Teval's Judgment",
-    () => [trigEff('t2k_tevals_judgment', 'leaves_battlefield', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever cards leave your graveyard, choose an unchosen mode: draw 1, Treasure, or 2/2 Zombie Druid.')],
+    () => [trigEff('t2k_tevals_judgment', 'leaves_battlefield', [sh('v4:tevals_judgment_mode')], 'Whenever one or more cards leave your graveyard, choose one that hasn\'t been chosen this turn — Draw a card; create a Treasure token; or create a 2/2 black Zombie Druid creature token.')],
   ],
   [
     'Oversold Cemetery',
@@ -3150,8 +3170,8 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Druid Class',
     () => [
       trigEff('t2k_druid_class_l1', 'landfall', [{ type: 'gain_life', amount: 1, target: 'self' }], 'Level 1 — Landfall: gain 1 life.'),
-      actEff('t2k_druid_class_l2', { mana: '{2}{G}' }, [{ type: 'extra_land_drop', amount: 1 }], '{2}{G}: Level 2 — Play an additional land each turn.'),
-      actEff('t2k_druid_class_l3', { mana: '{4}{G}' }, [sh('v4:grant_eot:own_permanents:Haste:+4/+4')], '{4}{G}: Level 3 — Target land becomes an X/X haste creature (X = your lands).'),
+      actEff('t2k_druid_class_l2', { mana: '{2}{G}' }, [sh('v4:class_level_up:2')], '{2}{G}: Level 2 — You may play an additional land on each of your turns.'),
+      actEff('t2k_druid_class_l3', { mana: '{4}{G}' }, [sh('v4:class_level_up:3'), sh('v4:druid_class_l3')], "{4}{G}: Level 3 — Target land you control becomes a creature with haste and power and toughness each equal to the number of lands you control. It's still a land."),
     ],
   ],
   [
@@ -3461,7 +3481,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Hellkite Tyrant',
     () => [
-      trigEff('t2k_hellkite_tyrant_dmg', 'deals_combat_damage_to_player', [sh('v4:hellkite_tyrant_steal')], 'Flying, trample. Whenever Hellkite Tyrant deals combat damage to a player, gain control of all artifacts that player controls.'),
+      trigEff('t2k_hellkite_tyrant_dmg', 'deals_combat_damage_to_player', [sh('v4:hellkite_tyrant_steal')], 'Whenever Hellkite Tyrant deals combat damage to a player, gain control of all artifacts that player controls.'),
       trigEff('t2k_hellkite_tyrant_upkeep', 'upkeep', [sh('v4:hellkite_tyrant_upkeep')], 'At the beginning of your upkeep, if you control twenty or more artifacts, you win the game.'),
     ],
   ],
@@ -3836,7 +3856,12 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Scourge of the Throne',
     () => [
-      trigEff('t2k_scourge_throne_atk', 'attacks', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }, sh('v4:extra_combat:untap')], 'Flying, Dethrone. First time attacking highest-life opponent each turn, untap attackers and gain extra combat.'),
+      trigEff(
+        't2k_scourge_throne_atk',
+        'attacks',
+        [sh('v4:multi:v4:counters:self:+1/+1:1;;v4:extra_combat:untap')],
+        "Whenever Scourge of the Throne attacks the player with the most life or tied for most life, put a +1/+1 counter on it, and if it's the first time it has attacked this turn, untap all attacking creatures and after this phase there is an additional combat phase."
+      ),
     ],
   ],
   [
@@ -3903,7 +3928,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Endurance',
     () => [
-      trigEff('t2k_endurance_etb', 'etb', [sh('v4:noop:shuffle')], "Flash, reach. ETB tuck target player's graveyard on bottom of library."),
+      trigEff('t2k_endurance_etb', 'etb', [sh('v4:tuck_graveyard_bottom')], "When Endurance enters, up to one target player puts all the cards from their graveyard on the bottom of their library in a random order."),
       staticEff('t2k_endurance_evoke', [sh('evoke:exile_green')], 'Evoke — Exile a green card from your hand.'),
     ],
   ],
@@ -4088,7 +4113,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Archfiend of Depravity',
-    () => [trigEff('t2k_archfiend_depravity_end', 'end_step', [sh('v4:sac:each_opponent:creature:2')], "Flying. At each opponent's end step, they keep up to two creatures and sacrifice the rest.")],
+    () => [trigEff('t2k_archfiend_depravity_end', 'end_step', [sh('v4:sac:each_opponent:creature:2')], "At the beginning of each opponent's end step, that player chooses up to two creatures they control, then sacrifices the rest.")],
   ],
   [
     'It That Betrays',
@@ -4233,7 +4258,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Twenty-Toed Toad',
     () => [
       manualStaticEff('t2k_twenty_toed_toad_hand', 'Your maximum hand size is twenty.'),
-      trigEff('t2k_twenty_toed_toad_atk', 'attacks', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }, { type: 'draw', amount: 1, target: 'self' }], 'Attacking with 2+ creatures: +1/+1 counter and draw 1 (win at 20+ counters or cards in hand).'),
+      trigEff('t2k_twenty_toed_toad_atk', 'attacks', [{ type: 'add_counters', counterType: '+1/+1', amount: 1, target: 'self' }, { type: 'draw', amount: 1, target: 'self' }], 'Whenever you attack with two or more creatures, put a +1/+1 counter on Twenty-Toed Toad and draw a card.'),
     ],
   ],
   [
@@ -4318,7 +4343,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Goldlust Triad',
     () => [
-      trigEff('t2k_goldlust_triad_atk', 'attacks', [sh('v4:token_copy:self:tapped')], 'Flying, myriad.'),
+      trigEff('t2k_goldlust_triad_atk', 'attacks', [sh('v4:token_copy:self:tapped')], 'Myriad — Whenever Goldlust Triad attacks, for each opponent other than defending player, create a tapped and attacking token copy of it.'),
       trigEff('t2k_goldlust_triad_dmg', 'deals_combat_damage_to_player', [{ type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }], 'Whenever Goldlust Triad deals combat damage to a player, create a Treasure token.'),
     ],
   ],
@@ -4331,7 +4356,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Firemane Commando',
-    () => [trigEff('t2k_firemane_commando_atk', 'attacks', [{ type: 'draw', amount: 1, target: 'self' }], 'Flying. Whenever you (or another player not attacking you) attack with 2+ creatures, draw a card.')],
+    () => [trigEff('t2k_firemane_commando_atk', 'attacks', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever you attack with two or more creatures, draw a card.')],
   ],
   [
     'Undead Augur',
@@ -4344,10 +4369,10 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Fable of the Mirror-Breaker // Reflection of Kiki-Jiki',
     () => [
-      trigEff('t2k_fable_mirror_ch1_goblin', undefined, [{ type: 'create_token', count: 1, name: 'Goblin Shaman', power: 2, toughness: 2, colors: ['R'], typeLine: 'Token Creature — Goblin Shaman' }], 'I — Create a 2/2 red Goblin Shaman token that makes a Treasure on attack.'),
-      trigEff('t2k_fable_mirror_ch2_loot', undefined, [{ type: 'discard', amount: 2, target: 'self' }, { type: 'draw', amount: 2, target: 'self' }], 'II — Discard up to two cards, then draw that many cards.'),
-      trigEff('t2k_fable_mirror_ch3_transform', undefined, [sh('v4:transform_self')], 'III — Exile and return transformed as Reflection of Kiki-Jiki.'),
-      actEff('t2k_reflection_kiki_copy', { mana: '{1}', tap: true }, [sh('v4:token_copy:own_creature:nonlegendary:haste')], '{1}, {T}: Create a haste token copy of another nonlegendary creature you control; sacrifice at end step.'),
+      trigEff('t2k_fable_mirror_ch1_goblin', undefined, [{ type: 'create_token', count: 1, name: 'Goblin Shaman', power: 2, toughness: 2, colors: ['R'], typeLine: 'Token Creature — Goblin Shaman' }], 'I — Create a 2/2 red Goblin Shaman token that makes a Treasure on attack.', 0),
+      trigEff('t2k_fable_mirror_ch2_loot', undefined, [{ type: 'discard', amount: 2, target: 'self' }, { type: 'draw', amount: 2, target: 'self' }], 'II — Discard up to two cards, then draw that many cards.', 0),
+      trigEff('t2k_fable_mirror_ch3_transform', undefined, [sh('v4:transform_self')], 'III — Exile and return transformed as Reflection of Kiki-Jiki.', 0),
+      actEff('t2k_reflection_kiki_copy', { mana: '{1}', tap: true }, [sh('v4:token_copy:own_creature:nonlegendary:haste')], '{1}, {T}: Create a haste token copy of another nonlegendary creature you control; sacrifice at end step.', 1),
     ],
   ],
   [
@@ -4407,7 +4432,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Grave Researcher // Reanimate',
     () => [
-      trigEff('t2k_grave_researcher_upkeep', 'upkeep', [{ type: 'surveil', amount: 1 }], 'At your upkeep, surveil 1 (prepares Reanimate with 3+ creatures in graveyard).'),
+      trigEff('t2k_grave_researcher_upkeep', 'upkeep', [{ type: 'surveil', amount: 1 }], 'At the beginning of your upkeep, surveil 1.'),
       spellEff('t2k_grave_researcher_reanim', [sh('reanimate_lose_life')], 'Reanimate — Put target creature from a graveyard onto battlefield; lose life equal to its MV.'),
     ],
   ],
@@ -4422,7 +4447,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Battle Angels of Tyr',
     () => [
-      trigEff('t2k_battle_angels_myriad', 'attacks', [sh('v4:token_copy:self:tapped')], 'Flying, myriad.'),
+      trigEff('t2k_battle_angels_myriad', 'attacks', [sh('v4:token_copy:self:tapped')], 'Myriad — Whenever Battle Angels of Tyr attacks, for each opponent other than defending player, create a tapped and attacking token copy of it.'),
       trigEff('t2k_battle_angels_dmg', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }, { type: 'create_token', count: 1, name: 'Treasure', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Treasure' }, { type: 'gain_life', amount: 3, target: 'self' }], 'Whenever Battle Angels of Tyr deals combat damage to a player, draw a card, create a Treasure token, and gain 3 life if you trail that player.'),
     ],
   ],
@@ -4685,7 +4710,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Quartzwood Crasher',
-    () => [trigEff('t2k_quartzwood_crasher_dmg', 'deals_combat_damage_to_player', [{ type: 'create_token', count: 1, name: 'Dinosaur Beast', power: 6, toughness: 6, colors: ['G'], typeLine: 'Token Creature — Dinosaur Beast', keywords: ['Trample'] }], 'Trample. Whenever trampling creatures deal combat damage to a player, create an X/X trample Dinosaur Beast.')],
+    () => [trigEff('t2k_quartzwood_crasher_dmg', 'deals_combat_damage_to_player', [sh('v4:quartzwood_crasher_token')], 'Whenever one or more creatures you control with trample deal combat damage to a player, create an X/X green Dinosaur Beast creature token with trample, where X is the amount of damage dealt.')],
   ],
   [
     'Auton Soldier',
@@ -4779,7 +4804,7 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Elder Gargaroth',
-    () => [trigEff('t2k_elder_gargaroth_atk', 'attacks', [sh('v4:elder_gargaroth_choice')], 'Reach, vigilance, trample. Whenever Elder Gargaroth attacks or blocks, choose one — create a 3/3 Beast, gain 3 life, or draw a card.')],
+    () => [trigEff('t2k_elder_gargaroth_atk', 'attacks', [sh('v4:elder_gargaroth_choice')], 'Whenever Elder Gargaroth attacks or blocks, choose one — create a 3/3 green Beast creature token, gain 3 life, or draw a card.')],
   ],
   [
     'Cityscape Leveler',

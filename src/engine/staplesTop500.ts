@@ -1018,7 +1018,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     'Kutzil, Malamet Exemplar',
     () => [
       staticEff('t5_kutzil_stax', [sh('static_engine:kutzil_stax')], "Your opponents can't cast spells during your turn."),
-      trigEff('t5_kutzil_draw', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever modified creatures you control deal combat damage to a player, draw a card.'),
+      trigEff('t5_kutzil_draw', 'deals_combat_damage_to_player', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever one or more creatures you control each with power greater than its base power deals combat damage to a player, draw a card.'),
     ],
   ],
   [

@@ -2769,7 +2769,7 @@ function getExtraLandDropsForPlayer(state: GameState, playerId: string): number 
   let layerMap: ReturnType<typeof evaluateContinuousEffects> | null | undefined;
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
-    if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId) continue;
+    if (!inst || isPhasedOut(inst) || inst.faceDown || inst.controllerId !== playerId) continue;
     const compiled = compileCard(inst.card);
     let cardExtra = 0;
     for (const eff of compiled.effects) {
@@ -2777,6 +2777,22 @@ function getExtraLandDropsForPlayer(state: GameState, playerId: string): number 
       for (const act of eff.actions) {
         if (act.type === 'extra_land_drop') {
           cardExtra += act.amount;
+        }
+      }
+    }
+    // Class enchantments (e.g. Druid Class Level 2): check unlocked level static extra-land-drop lines!
+    if (inst.card.typeLine.toLowerCase().includes('class') && inst.card.oracleText) {
+      const curLvl = parseInt(getInternalTagValue(inst, 'class_level') ?? '1', 10) || 1;
+      let blockLvl = 1;
+      for (const rawLine of inst.card.oracleText.split(/\r?\n/)) {
+        const l = rawLine.trim();
+        const lvlM = l.match(/:\s*Level\s+(\d+)\b/i);
+        if (lvlM) {
+          blockLvl = parseInt(lvlM[1], 10) || blockLvl;
+          continue;
+        }
+        if (blockLvl <= curLvl && /you\s+may\s+play\s+an\s+additional\s+land\s+on\s+each\s+of\s+your\s+turns/i.test(l)) {
+          cardExtra += 1;
         }
       }
     }
@@ -2789,7 +2805,31 @@ function getExtraLandDropsForPlayer(state: GameState, playerId: string): number 
     if (layerMap?.[id]?.abilitiesRemoved) continue;
     extra += cardExtra;
   }
+  // Turn-scoped extra land drops (e.g. Explore, Growth Spiral-style effects, `extra_land_drop` action)
+  const turnKey = `extra_land_drops_t${state.turnNumber}`;
+  for (const id in state.cards) {
+    const inst = state.cards[id];
+    if (inst.ownerId !== playerId || !inst.notes?.includes(`__${turnKey}:`)) continue;
+    const val = parseInt(getInternalTagValue(inst, turnKey) ?? '0', 10) || 0;
+    if (val > 0) extra += val;
+  }
   return extra;
+}
+
+/** CR 305.2: Compute current remaining land plays, dynamically crediting extra land-drop effects unlocked mid-turn (e.g. Druid Class L2, Exploration). */
+function getEffectiveLandPlaysRemaining(state: GameState, player: PlayerState): {
+  remaining: number;
+  totalAllowed: number;
+  extraDelta: number;
+} {
+  const totalAllowed = 1 + (isFullManualMode(state) ? 0 : getExtraLandDropsForPlayer(state, player.id));
+  const baseline = Math.max(1, player.landPlaysPerTurn || 1);
+  const extraDelta = Math.max(0, totalAllowed - baseline);
+  return {
+    remaining: player.landPlaysRemaining + extraDelta,
+    totalAllowed: Math.max(baseline, totalAllowed),
+    extraDelta,
+  };
 }
 
 function hasUnlimitedHandSize(state: GameState, playerId: string): boolean {
@@ -4530,7 +4570,7 @@ export function getLegalActions(
   const playableLandIds: string[] = [];
   if (
     sorceryTiming &&
-    player.landPlaysRemaining > 0 &&
+    getEffectiveLandPlaysRemaining(state, player).remaining > 0 &&
     getPlayerCastOrActivateRestriction(state, playerId, 'land', undefined, boardLayerMap) === null
   ) {
     for (const id of state.zones.hands[playerId] ?? []) {
@@ -5123,7 +5163,14 @@ export function getLegalActions(
             minActX,
             boardLayerMap,
             highTideCount,
-            availSources
+            availSources,
+            null,
+            null,
+            {
+              sourceCard: c.card,
+              isEquip,
+              isArtifactSource: Boolean(boardLayerMap?.[id]?.isArtifact ?? isActiveArtifact(c)),
+            }
           );
           if (plan === null) {
             return false;
@@ -5284,6 +5331,13 @@ function beginNewTurn(state: GameState, events: string[]): void {
       if (inst.notes?.includes('__cone_of_cold_tapped_until:')) {
         if (getInternalTagValue(inst, 'cone_of_cold_tapped_until') === active.id) {
           removeInternalTag(inst, 'cone_of_cold_tapped_until');
+        }
+      }
+      // Expire Jeska, Thrice Reborn 0: "until your next turn" combat damage tripling
+      if (inst.notes?.includes('__jeska_triple_combat:')) {
+        const jVal = getInternalTagValue(inst, 'jeska_triple_combat');
+        if (jVal && jVal.split(':')[0] === active.id) {
+          removeInternalTag(inst, 'jeska_triple_combat');
         }
       }
     }
@@ -8474,8 +8528,13 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       if (!isMainPhase || next.stack.length > 0) {
         return fail('You can only play a land during your main phase when the stack is empty.');
       }
-      if (player.landPlaysRemaining <= 0) {
+      const landBudget = getEffectiveLandPlaysRemaining(next, player);
+      if (landBudget.remaining <= 0) {
         return fail('You have no land plays remaining this turn.');
+      }
+      if (landBudget.extraDelta > 0) {
+        player.landPlaysPerTurn = landBudget.totalAllowed;
+        player.landPlaysRemaining += landBudget.extraDelta;
       }
       const landBoardLayerMap =
         hasActiveLayerEffects(next) || boardMayHaveAbilityRemoval(next)
@@ -8589,7 +8648,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
             }
           }
           fireTriggers(next, 'etb', { sourceInstanceId: enteredId, actorPlayerId: player.id }, events);
-          fireTriggers(next, 'landfall', { sourceInstanceId: enteredId, actorPlayerId: player.id }, events);
+          fireTriggers(
+            next,
+            'landfall',
+            { sourceInstanceId: enteredId, actorPlayerId: player.id, fromLandPlay: true },
+            events
+          );
         },
       });
 
@@ -9788,7 +9852,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           }
           recordUndoSnapshot(next, `${player.name} activates ${perm.card.name} loyalty ability`);
           next.actionSequence += 1;
-          const pwRes = activateLoyaltyAbility(next, player.id, perm.instanceId, loyaltyIdx, undefined, {
+          const pwRes = activateLoyaltyAbility(next, player.id, perm.instanceId, loyaltyIdx, action.xValue, {
             targets: action.targets,
             events,
             onDied: (deadId, deadCtrl, prevFace) =>
@@ -10502,7 +10566,14 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           resolvedActX,
           activeLayerForGrant,
           undefined,
-          availManaSources
+          availManaSources,
+          null,
+          null,
+          {
+            sourceCard: perm.card,
+            isEquip,
+            isArtifactSource: Boolean(activeLayerForGrant?.[perm.instanceId]?.isArtifact ?? isActiveArtifact(perm)),
+          }
         );
         if (!tapPlan) {
           return fail(`Not enough mana to activate ${perm.card.name}.`);

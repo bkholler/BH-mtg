@@ -128,6 +128,10 @@ export interface TriggerContext {
   targetingStackItemId?: string;
   /** Exact total mana spent to cast the spell (0 for free casts / {0} spells; for Vexing Bauble, Boromir, Lavinia, Satoru). */
   manaSpent?: number;
+  /** True when a land entered specifically via PLAY_LAND (for Flubs, the Fool "Whenever you play a land"). */
+  fromLandPlay?: boolean;
+  /** True when firing Baral's "Whenever a spell or ability you control counters a spell" trigger. */
+  counteredSpell?: boolean;
 }
 
 /** Hooks registered by `reducer.ts` to avoid ESM cycle between `effects.ts` <-> `mechanics.ts`. */
@@ -943,8 +947,11 @@ function resolveEffectiveTriggerEvents(
       return ['etb', 'attacks'];
     }
 
-    // Baral triggers on countering a spell, NEVER on casting any spell
-    if (idLower === 't5_baral_loot' || /\bcounters?\s+a\s+spell\b/.test(descLower)) {
+    // Baral triggers ONLY on countering a spell (`context.counteredSpell: true`), NEVER on normal spell casts
+    if (idLower === 't5_baral_loot') {
+      return ['cast_spell'];
+    }
+    if (/\bcounters?\s+a\s+spell\b/.test(descLower)) {
       return [];
     }
 
@@ -1663,6 +1670,9 @@ function matchesTriggerByKind(
     case 'landfall': {
       const entered = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!entered || !isLand(entered.card)) return false;
+      if (/\bwhenever\s+you\s+play\s+a\s+land\b/.test(rawHdrLower) && context.fromLandPlay !== true) {
+        return false;
+      }
       if ((excludeSelf || /\banother\s+land\b/.test(rawHdrLower)) && entered.instanceId === perm.instanceId) {
         return false;
       }
@@ -2089,6 +2099,7 @@ function matchesTriggerByKind(
     }
 
     case 'cast_spell': {
+      if (context.counteredSpell) return false;
       const spell = context.spellCard;
       if (!spell) return false;
       if (!matchesCastManaSpentGate(spell, context, `${rawHdrLower} ${effDescription.toLowerCase()}`)) {
@@ -2656,7 +2667,10 @@ export function matchesScriptedTrigger(
       return !isSelf && entered.controllerId === perm.controllerId && cardHasSubtypeOrChangeling(state, entered, 'elf', getLayerMap);
     }
     if (nameLower === 'ingenious artillerist') {
-      return entered.controllerId === perm.controllerId && isArtifact(entered.card);
+      const enteredIsArt = enteredLm?.[entered.instanceId]
+        ? enteredLm[entered.instanceId].isArtifact
+        : !entered.faceDown && isArtifact(entered.card);
+      return entered.controllerId === perm.controllerId && enteredIsArt;
     }
     if (nameLower === 'kappa cannoneer') {
       return isSelf || (entered.controllerId === perm.controllerId && isArtifact(entered.card));
@@ -2820,14 +2834,28 @@ export function matchesScriptedTrigger(
     if (nameLower === 'lightmine field') {
       return isCreature(attacker.card) && claimAttackBatchOnce(state, perm, eff.id);
     }
-    if (nameLower === 'military intelligence' || nameLower === 'firemane commando') {
+    if (nameLower === 'military intelligence' || nameLower === 'firemane commando' || nameLower === 'twenty-toed toad') {
       const atkCount =
         state.combat.attackers.length > 0
           ? state.combat.attackers.length
           : parseInt(getInternalTagValue(attacker, 'declared_attackers_batch') ?? '0', 10) || 0;
       if (atkCount < 2) return false;
-      if (nameLower === 'military intelligence' && attacker.controllerId !== perm.controllerId) return false;
+      if ((nameLower === 'military intelligence' || nameLower === 'twenty-toed toad') && attacker.controllerId !== perm.controllerId) {
+        return false;
+      }
       return claimAttackBatchOnce(state, perm, eff.id);
+    }
+    if (nameLower === 'scourge of the throne' && eff.id === 't2k_scourge_throne_atk') {
+      if (!isSelf) return false;
+      const atkEntry = state.combat.attackers.find((a) => a.attackerId === attacker.instanceId);
+      if (atkEntry?.defendingPlaneswalkerId || context.attackingPlaneswalker) return false;
+      const defId = atkEntry?.defendingPlayerId ?? context.targetPlayerId;
+      if (!defId) return false;
+      const defPlayer = state.players.find((p) => p.id === defId && !p.eliminated);
+      if (!defPlayer) return false;
+      const maxLife = Math.max(...state.players.filter((p) => !p.eliminated).map((p) => p.life));
+      if (defPlayer.life < maxLife) return false;
+      return getInternalTagValue(perm, 'scourge_extra_combat_turn') !== String(state.turnNumber);
     }
     if (nameLower === 'breena, the demagogue') {
       if (attacker.controllerId === perm.controllerId && context.targetPlayerId === perm.controllerId) return false;
@@ -3014,10 +3042,15 @@ export function matchesScriptedTrigger(
     }
     if (nameLower === 'kutzil, malamet exemplar') {
       if (src.controllerId !== perm.controllerId) return false;
-      if (isModifiedCreature(state, src)) return true;
-      const curPt = getEffectivePowerToughness(state, src.instanceId, getLayerMap ? getLayerMap() : undefined);
-      const baseP = parsePrintedPower(src.card.power);
+      const lMap = getLayerMap ? getLayerMap() : undefined;
+      const curPt = getEffectivePowerToughness(state, src.instanceId, lMap);
+      const baseP = curPt?.basePower ?? parsePrintedPower(src.card.power);
       return Boolean(curPt && baseP !== null && curPt.power > baseP);
+    }
+    if (nameLower === 'quartzwood crasher') {
+      if (!isCreature(src.card) || src.controllerId !== perm.controllerId) return false;
+      const lMap = getLayerMap ? getLayerMap() : undefined;
+      return hasKeyword(getEffectiveKeywords(state, src.instanceId, lMap), 'trample');
     }
     if (nameLower === "yuriko, the tiger's shadow") {
       return (
@@ -3166,7 +3199,10 @@ export function matchesScriptedTrigger(
     if (!matchesCastManaSpentGate(spell, context, desc)) return false;
     const isOwnCast = context.actorPlayerId === perm.controllerId;
 
-    if (nameLower === 'baral, chief of compliance') return false;
+    if (nameLower === 'baral, chief of compliance') {
+      return Boolean(context.counteredSpell && isOwnCast);
+    }
+    if (context.counteredSpell) return false;
     if (nameLower === 'sram, senior edificer') {
       if (!isOwnCast) return false;
       const tl = spell.card.typeLine.toLowerCase();
@@ -3500,6 +3536,10 @@ export function matchesScriptedTrigger(
       // Once-per-turn gating is enforced side-effect-free in `fireTriggers` (`isStrictOncePerTurn`)!
       return true;
     }
+    if (nameLower === 'all will be one') {
+      if (context.actorPlayerId && context.actorPlayerId !== perm.controllerId) return false;
+      return (context.counterAmount ?? context.xValue ?? 1) > 0;
+    }
     if (nameLower === 'simic ascendancy') {
       const tgt = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!tgt || tgt.controllerId !== perm.controllerId || !isActiveCreature(tgt, state.turnNumber)) return false;
@@ -3780,6 +3820,7 @@ export function matchesScriptedTrigger(
     case 'landfall': {
       const entered = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
       if (!entered || !isLand(entered.card)) return false;
+      if (/\bwhenever\s+you\s+play\s+a\s+land\b/.test(desc) && context.fromLandPlay !== true) return false;
       if (/\banother\s+land\b/.test(desc) && entered.instanceId === perm.instanceId) return false;
       if (/\bopponent/.test(desc)) return entered.controllerId !== perm.controllerId;
       return entered.controllerId === perm.controllerId;
@@ -4032,6 +4073,7 @@ export function matchesScriptedTrigger(
     }
 
     case 'cast_spell': {
+      if (context.counteredSpell) return false;
       const spell = context.spellCard;
       if (!spell) return false;
       if (!matchesCastManaSpentGate(spell, context, desc)) return false;
@@ -5294,7 +5336,7 @@ export function fireTriggers(
           if (/\bprowess\b/i.test(eff.description)) firedProwess = true;
           if (state.stack.length > 40) continue;
 
-          // Aurelia, the Warleader: "attacks for the first time each turn" — checked at trigger time so Isshin doubles
+          // Aurelia, the Warleader & Scourge of the Throne: "attacks for the first time each turn" — checked at trigger time so Isshin doubles
           // the first combat's trigger into 2 extra combats while blocking re-triggering in Combat 2+!
           if (
             condition === 'attacks' &&
@@ -5304,6 +5346,12 @@ export function fireTriggers(
               continue;
             }
             setInternalTag(tagTarget, 'aurelia_triggered_turn', String(state.turnNumber));
+          }
+          if (condition === 'attacks' && eff.id === 't2k_scourge_throne_atk') {
+            if (getInternalTagValue(tagTarget, 'scourge_extra_combat_turn') === String(state.turnNumber)) {
+              continue;
+            }
+            setInternalTag(tagTarget, 'scourge_extra_combat_turn', String(state.turnNumber));
           }
 
           // Kaalia of the Vast: "Whenever Kaalia of the Vast attacks an opponent" — does not trigger when attacking a Planeswalker
@@ -7884,6 +7932,22 @@ function executeAction(
           if (c && c.zone === 'graveyard') {
             moveCardToZone(state, c.instanceId, 'exile', { events });
           }
+        } else if (stackItem.kind === 'triggered_ability') {
+          // Untargeted ETB fallback (e.g. Soul-Guide Lantern): prefer highest-MV opponent graveyard card, then own graveyard card
+          const oppGyCards = state.players
+            .filter((p) => p.id !== controllerId && !p.eliminated)
+            .flatMap((p) => state.zones.graveyards[p.id] ?? [])
+            .map((id) => state.cards[id])
+            .filter((c): c is CardInstance => Boolean(c && c.zone === 'graveyard'))
+            .sort((a, b) => (b.card.cmc ?? 0) - (a.card.cmc ?? 0));
+          const ownGyCards = (state.zones.graveyards[controllerId] ?? [])
+            .map((id) => state.cards[id])
+            .filter((c): c is CardInstance => Boolean(c && c.zone === 'graveyard'))
+            .sort((a, b) => (b.card.cmc ?? 0) - (a.card.cmc ?? 0));
+          const picked = oppGyCards[0] ?? ownGyCards[0];
+          if (picked) {
+            moveCardToZone(state, picked.instanceId, 'exile', { events });
+          }
         }
       } else {
         const pred = (c: CardInstance) => {
@@ -8005,6 +8069,18 @@ function executeAction(
         const msg = `${countered.cardName} is countered by ${stackItem.cardName}.`;
         events.push(msg);
         appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: countered.cardName });
+        if (countered.kind === 'spell') {
+          fireTriggers(
+            state,
+            'cast_spell',
+            {
+              actorPlayerId: controllerId,
+              counteredSpell: true,
+              spellCard: state.cards[countered.sourceInstanceId],
+            },
+            events
+          );
+        }
       }
       return undefined;
     }
@@ -8542,8 +8618,20 @@ function executeAction(
     }
 
     case 'static_anthem':
-    case 'extra_land_drop':
       return undefined;
+
+    case 'extra_land_drop': {
+      const anchor = getPlayerAnchorCard(state, controllerId);
+      if (anchor && act.amount > 0) {
+        const key = `extra_land_drops_t${state.turnNumber}`;
+        const prev = parseInt(getInternalTagValue(anchor, key) ?? '0', 10) || 0;
+        setInternalTag(anchor, key, String(prev + act.amount));
+        events.push(
+          `${state.players.find((p) => p.id === controllerId)?.name ?? controllerId} may play ${act.amount} additional land(s) this turn.`
+        );
+      }
+      return undefined;
+    }
   }
 }
 

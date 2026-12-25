@@ -118,6 +118,8 @@ function emitTrigger(
     spellStackItemId?: string;
     castFromZone?: 'hand' | 'graveyard' | 'exile' | 'command' | 'library';
     manaSpent?: number;
+    fromLandPlay?: boolean;
+    counteredSpell?: boolean;
   },
   events: string[]
 ): void {
@@ -141,6 +143,8 @@ function emitTrigger(
         spellStackItemId?: string;
         castFromZone?: 'hand' | 'graveyard' | 'exile' | 'command' | 'library';
         manaSpent?: number;
+        fromLandPlay?: boolean;
+        counteredSpell?: boolean;
       },
       evs: string[]
     ) => void
@@ -454,6 +458,7 @@ const VALID_V4_STATIC_KINDS = new Set<string>([
   'anthem_pt',
   'anthem_kw',
   'scale_pt',
+  'equip_legendary_pt',
   'cost_reduce',
   'cost_reduce_first',
 ]);
@@ -910,6 +915,15 @@ const VALID_V4_COMMANDS = new Set<string>([
   'wan_shi_tong_etb',
   'mirri_attack_restrict',
   'saddle_mount',
+  'flubs_trigger',
+  'black_panther_mine_vibranium',
+  'scouring_swarm_copy_or_insect',
+  'tevals_judgment_mode',
+  'tuck_graveyard_bottom',
+  'quartzwood_crasher_token',
+  'druid_class_l3',
+  'jeska_triple_combat_damage',
+  'jeska_minus_x_damage',
 ]);
 
 const VALID_LEGACY_SCRIPT_PREFIXES: readonly string[] = [
@@ -1027,6 +1041,7 @@ const VALID_LEGACY_EXACT_SCRIPTS = new Set<string>([
   'kenrith_all_haste_trample',
   'kenrith_reanimate_owner',
   'bounce_own_land_etb',
+  'arid_archway_etb',
   'cathars_crusade_trigger',
   'the_one_ring_etb',
   'the_one_ring_draw',
@@ -2345,6 +2360,22 @@ export function evaluateDynamicMetric(
       return Boolean(c && isCreature(c.card));
     }).length;
   }
+  const colorGyCreaMatch = m.match(/^(white|blue|black|red|green)_creature_cards?_in_your_graveyard$/);
+  if (colorGyCreaMatch) {
+    const colCode = COLOR_WORD_TO_CODE[colorGyCreaMatch[1]];
+    return (state.zones.graveyards[controllerId] ?? []).filter((id) => {
+      const c = state.cards[id];
+      return Boolean(c && isCreature(c.card) && colCode && c.card.colors.includes(colCode));
+    }).length;
+  }
+  if (m === 'lands_matching_imprinted_name') {
+    const impName = srcInst ? getInternalTagValue(srcInst, 'imprinted_name') : null;
+    if (!impName) return 0;
+    const normImp = impName.trim().toLowerCase();
+    return bfCount(
+      (c) => !c.faceDown && isLand(c.card) && getEffectiveFaceData(c).name.trim().toLowerCase() === normImp
+    );
+  }
   if (m === 'own_gy_inst_sorc' || m === 'instant_and_sorcery_cards_in_your_graveyard') {
     return (state.zones.graveyards[controllerId] ?? []).filter((id) => {
       const c = state.cards[id];
@@ -2378,7 +2409,10 @@ export function evaluateDynamicMetric(
     }).length;
   }
   if (m === 'own_snow_lands') {
-    return bfCount((c) => c.controllerId === controllerId && isLand(c.card) && /\bsnow\b/i.test(c.card.typeLine));
+    return bfCount((c) => !c.faceDown && c.controllerId === controllerId && isLand(c.card) && /\bsnow\b/i.test(c.card.typeLine));
+  }
+  if (m === 'own_snow_permanents') {
+    return bfCount((c) => !c.faceDown && c.controllerId === controllerId && /\bsnow\b/i.test(c.card.typeLine));
   }
   if (m === 'own_party') {
     return computePartySize(state, controllerId);
@@ -3141,6 +3175,8 @@ function phraseToMetric(rawPhrase: string): string | null {
   if (/^artifacts?\s+on\s+the\s+battlefield$/.test(p)) return 'all_artifacts';
   if (/^enchantments?\s+you\s+control$/.test(p)) return 'own_enchantments';
   if (/^enchantments?\s+on\s+the\s+battlefield$/.test(p)) return 'all_enchantments';
+  if (/^snow\s+lands?\s+you\s+control$/.test(p)) return 'own_snow_lands';
+  if (/^snow\s+permanents?\s+you\s+control$/.test(p)) return 'own_snow_permanents';
   if (/^lands?\s+you\s+control$/.test(p)) return 'own_lands';
   if (/^lands?\s+on\s+the\s+battlefield$/.test(p)) return 'all_lands';
   if (/^(plains|islands?|swamps?|mountains?|forests?)\s+you\s+control$/.test(p)) {
@@ -3184,6 +3220,9 @@ function phraseToMetric(rawPhrase: string): string | null {
   if (/^of\s+its\s+colors$/.test(p)) return 'target_color_count';
   if (/^other\s+creatures?\s+you\s+control\s+that\s+shares?\s+a\s+creature\s+type\s+with\s+it$/.test(p)) {
     return 'target_shared_tribe_creatures';
+  }
+  if (/^lands?\s+on\s+the\s+battlefield\s+with\s+the\s+same\s+name\s+as\s+the\s+exiled\s+card$/.test(p)) {
+    return 'lands_matching_imprinted_name';
   }
   if (/^creatures?\s+you\s+control\s+with\s+base\s+power\s+or\s+toughness\s+1$/.test(p)) {
     return 'own_base_pt_1';
@@ -3251,6 +3290,7 @@ type PreparsedPtRule =
   | { kind: 'anthem_param'; scope: string; power: number; toughness: number }
   | { kind: 'debuff'; scope: string; power: number; toughness: number }
   | { kind: 'scale_pt'; scope: string; metric: string; multP: number; multT: number }
+  | { kind: 'equip_legendary_pt'; power: number; toughness: number }
   | {
       kind: 'oracle_scale';
       subjKind: 'attached' | 'self' | 'own_creatures' | 'other_own_creatures' | 'own_legendary';
@@ -3547,7 +3587,10 @@ function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMet
         (ptRules ??= []).push({ kind: 'debuff', scope, power: pt.power, toughness: pt.toughness });
         handledByStructuredStatic = true;
       } else if (sid.startsWith('v4:static:scale_pt:')) {
-        const [, , , scope = 'self', metric = 'own_artifacts', multPt = '+1/+1'] = sid.split(':');
+        const parts = sid.split(':');
+        const scope = parts[3] ?? 'self';
+        const metric = parts[4] ?? 'own_artifacts';
+        const multPt = parts[5] ?? '+1/+1';
         const mult = parseSignedPT(multPt);
         (ptRules ??= []).push({
           kind: 'scale_pt',
@@ -3556,6 +3599,24 @@ function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMet
           multP: mult.power,
           multT: mult.toughness,
         });
+        const kwStr = parts[6];
+        if (kwStr) {
+          const kws = parseKeywordList(kwStr);
+          if (kws.length > 0) {
+            (kwRules ??= []).push({
+              kind: 'scoped_kw',
+              scope,
+              allowNonCreature: isNonCreatureAllowedStaticScope(scope),
+              requireCreatureCheck: true,
+              keywords: kws,
+            });
+          }
+        }
+        handledByStructuredStatic = true;
+      } else if (sid.startsWith('v4:static:equip_legendary_pt:')) {
+        const [, , , ptStr = '+0/+0'] = sid.split(':');
+        const pt = parseSignedPT(ptStr);
+        (ptRules ??= []).push({ kind: 'equip_legendary_pt', power: pt.power, toughness: pt.toughness });
         handledByStructuredStatic = true;
       } else if (
         sid.startsWith('v4:static:cost_reduce:') ||
@@ -3639,7 +3700,7 @@ function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMet
     if (oracleLower.includes('get')) {
       if (oracleLower.includes('for each')) {
         const scaleRegex =
-          /(equipped creature|enchanted creature|this creature|creatures you control|other creatures you control|legendary creatures you control|[A-Z][a-z]+(?:,\s+[^,\n]+)?)\s+gets?\s+([+-]\d+)\/([+-]\d+)\s+for\s+each\s+([^.\n]+)/gi;
+          /(equipped creature|equipped permanent|enchanted creature|enchanted permanent|this creature|creatures you control|other creatures you control|legendary creatures you control|[A-Z][a-z]+(?:,\s+[^,\n]+)?)\s+gets?\s+([+-]\d+)\/([+-]\d+)\s+for\s+each\s+([^.\n]+)/gi;
         let sm: RegExpExecArray | null;
         while ((sm = scaleRegex.exec(cleanPtOracle)) !== null) {
           const subj = sm[1].trim().toLowerCase();
@@ -3648,7 +3709,12 @@ function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMet
           if (!metric) continue;
           let subjKind: 'attached' | 'self' | 'own_creatures' | 'other_own_creatures' | 'own_legendary' | null =
             null;
-          if (subj === 'equipped creature' || subj === 'enchanted creature') {
+          if (
+            subj === 'equipped creature' ||
+            subj === 'equipped permanent' ||
+            subj === 'enchanted creature' ||
+            subj === 'enchanted permanent'
+          ) {
             subjKind = 'attached';
           } else if (subj === 'this creature' || subj === srcNameLowerExact || subj === srcNameShort) {
             subjKind = 'self';
@@ -3685,7 +3751,11 @@ function buildDynamicStaticSourceMeta(src: CardInstance): DynamicStaticSourceMet
         if (/^[^"]*:\s/.test(pLine)) continue; // Skip activated abilities (like Umezawa's Jitte's modes)
         const unquotedLine = pLine.replace(/"[^"]*"/g, '');
         if (/\buntil\s+end\s+of\s+turn\b/i.test(unquotedLine)) continue;
-        const firstSentence = (unquotedLine.split('.')[0] ?? unquotedLine).trim();
+        const rawFirstSentence = (unquotedLine.split('.')[0] ?? unquotedLine).trim();
+        // Strip leading ability word (e.g. "Double Overdrive — Equipped creature gets +2/+0 and has double strike")
+        const firstSentence = rawFirstSentence
+          .replace(/^[a-z][a-z0-9'\s-]{1,28}\s+[—–]\s+/i, '')
+          .trim();
         // Reject conditional flat buffs ("as long as", "if", "unless", "during your turn") in the first clause
         // while still supporting unconditional base lines like Tenza / Mind Carver that add conditional follow-up sentences!
         if (/\b(?:as\s+long\s+as|if|unless|during\s+your\s+turn)\b/i.test(firstSentence)) continue;
@@ -4229,6 +4299,13 @@ export function evaluateDynamicStaticPTBonus(
     }
   }
 
+  // 1a. Permanent land-count CDA granted by Druid Class Level 3 (`__pt_equals_own_lands:1`)
+  if (!target.faceDown && getInternalTagValue(target, 'pt_equals_own_lands') === '1') {
+    const landCount = evaluateDynamicMetric(state, target.controllerId, 'own_lands', undefined, true);
+    power += landCount;
+    toughness += landCount;
+  }
+
   // 1b. Non-destructive Clone P/T override (applied in CR 613 Layer 1 in `layers.ts` when `skipLayerHandledCdas` is set,
   // so Layer 7b effects like Humility properly overwrite copied base P/T to 1/1!)
   if (!options?.skipLayerHandledCdas && (target.counters?.['__sakashima_clone_active'] ?? 0) > 0) {
@@ -4499,6 +4576,12 @@ export function evaluateDynamicStaticPTBonus(
           }
           break;
         }
+        case 'equip_legendary_pt':
+          if (src.attachedTo === target.instanceId && isLegendary(target.card)) {
+            power += rule.power;
+            toughness += rule.toughness;
+          }
+          break;
         case 'tenza_legendary_bonus':
           if (src.attachedTo === target.instanceId && isLegendary(target.card)) {
             power += 2;
@@ -5080,14 +5163,25 @@ export function evaluateDynamicCostReduction(
           if (pSubsLow.includes('equipment') || /\bequipment\b/.test(pTypeLineLow)) affCount++;
         } else if (affTarget === 'auras') {
           if (pSubsLow.includes('aura') || /\baura\b/.test(pTypeLineLow)) affCount++;
-        } else if (affTarget === 'snow lands') {
+        } else if (affTarget === 'snow lands' || affTarget === 'snow land') {
           if (pIsLand && /\bsnow\b/.test(pTypeLineLow)) affCount++;
+        } else if (affTarget === 'snow permanents' || affTarget === 'snow permanent') {
+          if (!perm.faceDown && /\bsnow\b/.test(pTypeLineLow)) affCount++;
+        } else if (affTarget === 'basic lands' || affTarget === 'basic land') {
+          if (pIsLand && /\bbasic\b/.test(pTypeLineLow)) affCount++;
+        } else if (affTarget === 'lands' || affTarget === 'land') {
+          if (pIsLand) affCount++;
         } else if (affTarget === 'creatures') {
           if (pIsCrea) affCount++;
+        } else if (affTarget === 'planeswalkers' || affTarget === 'planeswalker') {
+          if (!perm.faceDown && isPlaneswalker(perm.card)) affCount++;
         } else if (affTarget === 'historic' || affTarget === 'historic permanents') {
           const pIsLeg = /\blegendary\b/.test(pTypeLineLow) || (!perm.faceDown && isLegendary(perm.card));
           const pIsSaga = pSubsLow.includes('saga') || /\bsaga\b/.test(pTypeLineLow);
           if (pIsArt || pIsLeg || pIsSaga) affCount++;
+        } else if (affTarget === 'legendary permanents' || affTarget === 'legendary creatures') {
+          const pIsLeg = /\blegendary\b/.test(pTypeLineLow) || (!perm.faceDown && isLegendary(perm.card));
+          if (pIsLeg && (affTarget === 'legendary permanents' || pIsCrea)) affCount++;
         } else if (affTarget === 'outlaws') {
           if (
             pHasChangeling ||
@@ -5099,6 +5193,12 @@ export function evaluateDynamicCostReduction(
         } else if (basicMatch) {
           const basicRe = new RegExp(`\\b${basicMatch}\\b`, 'i');
           if (pSubsLow.includes(basicMatch) || basicRe.test(pTypeLineLow)) affCount++;
+        } else if (NON_CREATURE_SUBTYPES_DYN.has(targetTribe)) {
+          // CR 702.73a: Non-creature subtypes (Towns, Gates, Deserts, Caves, Sagas, etc.) NEVER match Changeling!
+          const subRe = new RegExp(`\\b${targetTribe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+          if (!perm.faceDown && (pSubsLow.includes(targetTribe) || subRe.test(pTypeLineLow))) {
+            affCount++;
+          }
         } else {
           if (
             pHasChangeling ||
@@ -8214,7 +8314,12 @@ function executeReanimate(
 
   // Extract structured count & modifier qualifiers before stripping prefixes/suffixes
   let maxCount = 1;
-  if (/up_to_two|two_target|two_/.test(f)) maxCount = 2;
+  if (
+    /(?:^|_)all_/.test(f) ||
+    /\b(?:put|return)\s+all\s+(?:[a-z]+\s+){0,3}cards?\b/i.test(stackItem.abilityText ?? '')
+  ) {
+    maxCount = Number.POSITIVE_INFINITY;
+  } else if (/up_to_two|two_target|two_/.test(f)) maxCount = 2;
   else if (/up_to_three|three_target|three_/.test(f)) maxCount = 3;
   else if (/up_to_four|four_/.test(f)) maxCount = 4;
 
@@ -8255,7 +8360,7 @@ function executeReanimate(
     prevFilter = cleanFilter;
     cleanFilter = cleanFilter
       .replace(
-        /^(?:own_|any_|opp_|your_|an_opponents_|up_to_(?:one|two|three|four|\d+)_|(?:one|two|three|four)_|another_|a_|an_|target_|nonlegendary_|legendary_|nonland_)/,
+        /^(?:own_|any_|opp_|your_|an_opponents_|all_|up_to_(?:one|two|three|four|\d+)_|(?:one|two|three|four)_|another_|a_|an_|target_|nonlegendary_|legendary_|nonland_)/,
         ''
       )
       .replace(
@@ -8267,7 +8372,7 @@ function executeReanimate(
 
   const matchesSingleBranch = (c: CardInstance, branchRaw: string): boolean => {
     const b = branchRaw.trim();
-    if (!b || b === 'any' || b === 'card') return true;
+    if (!b || b === 'any' || b === 'card' || b === 'target') return true;
     const powBranch = b.match(/^creature_pow(\d+)$/);
     if (powBranch) return isCreature(c.card) && parseStatNumber(c.card.power) <= parseInt(powBranch[1], 10);
     if (b === 'creature') return isCreature(c.card);
@@ -8525,6 +8630,18 @@ function executeTutor(
         revealTo: shouldRevealTutor && dest === 'hand' ? ['all'] : undefined,
         events,
       });
+      // Imprint ETB tutor (e.g. Strata Scythe): record exiled card's name on source permanent!
+      if (
+        dest === 'exile' &&
+        sourceCard?.oracleText &&
+        /\bimprint\b/i.test(sourceCard.oracleText)
+      ) {
+        const srcPerm = state.cards[stackItem.sourceInstanceId];
+        const exiledInst = state.cards[id];
+        if (srcPerm && exiledInst && exiledInst.zone === 'exile') {
+          setInternalTag(srcPerm, 'imprinted_name', exiledInst.card.name);
+        }
+      }
     }
   }
 
@@ -10079,7 +10196,7 @@ function executeDynamicInternal(
 
       case 'counter': {
         const filter = parts.slice(2).join(':') || 'spell';
-        executeCounterStackItem(state, controllerId, stackItem, filter, events);
+        executeCounterStackItem(state, controllerId, stackItem, filter, events, cb);
         return true;
       }
 
@@ -14474,6 +14591,315 @@ function executeDynamicInternal(
         return true;
       }
 
+      case 'flubs_trigger': {
+        // Flubs, the Fool: draw a card if you have no cards in hand; otherwise discard a card.
+        const hand = state.zones.hands[controllerId] ?? [];
+        if (hand.length === 0) {
+          cb.drawCards(state, controllerId, 1, events);
+          events.push(`${stackItem.cardName}: ${controller.name}'s hand is empty — draws a card.`);
+        } else {
+          const discId = hand[hand.length - 1];
+          if (discId) {
+            moveCardToZone(state, discId, 'graveyard', { events });
+            emitTrigger(cb, state, 'discard', { sourceInstanceId: discId, actorPlayerId: controllerId }, events);
+            events.push(`${stackItem.cardName}: ${controller.name} discards a card.`);
+          }
+        }
+        return true;
+      }
+
+      case 'black_panther_mine_vibranium': {
+        // Mine Vibranium — Move all +1/+1 counters from target land you control onto target creature.
+        // If one or more +1/+1 counters are moved this way, you gain that much life and draw a card.
+        const bf = state.zones.battlefield;
+        let targetLand: CardInstance | null = null;
+        let targetCrea: CardInstance | null = null;
+        for (const ref of stackItem.targets) {
+          if (ref.type !== 'card') continue;
+          const inst = state.cards[ref.instanceId];
+          if (!inst || inst.zone !== 'battlefield' || isPhasedOut(inst)) continue;
+          if (!targetLand && inst.controllerId === controllerId && isLand(inst.card)) {
+            targetLand = inst;
+          } else if (!targetCrea && isActiveCreature(inst, state.turnNumber) && canTargetPermanent(state, inst.instanceId, controllerId)) {
+            targetCrea = inst;
+          }
+        }
+        if (!targetLand) {
+          // Prefer a controlled land that currently has +1/+1 counters
+          for (const id of bf) {
+            const inst = state.cards[id];
+            if (inst && !isPhasedOut(inst) && inst.controllerId === controllerId && isLand(inst.card) && (inst.counters['+1/+1'] ?? 0) > 0) {
+              targetLand = inst;
+              break;
+            }
+          }
+          if (!targetLand) {
+            for (const id of bf) {
+              const inst = state.cards[id];
+              if (inst && !isPhasedOut(inst) && inst.controllerId === controllerId && isLand(inst.card)) {
+                targetLand = inst;
+                break;
+              }
+            }
+          }
+        }
+        if (!targetCrea) {
+          targetCrea =
+            findTargetPermanentForFilter(
+              state,
+              stackItem.targets.filter((t) => !(t.type === 'card' && targetLand && t.instanceId === targetLand.instanceId)),
+              controllerId,
+              stackItem.sourceInstanceId,
+              'own_creature',
+              false
+            ) ?? (sourceInst && sourceInst.zone === 'battlefield' && isActiveCreature(sourceInst, state.turnNumber) ? sourceInst : null);
+        }
+        if (!targetLand || !targetCrea) return true;
+        const moved = Math.max(0, targetLand.counters['+1/+1'] ?? 0);
+        if (moved > 0) {
+          delete targetLand.counters['+1/+1'];
+          applyCountersToPermanent(state, targetCrea, '+1/+1', moved, controllerId, cb, events);
+          applyLifeDelta(state, controllerId, moved, events, cb);
+          cb.drawCards(state, controllerId, 1, events);
+          events.push(
+            `${stackItem.cardName} moves ${moved} +1/+1 counter(s) from ${targetLand.card.name} to ${targetCrea.card.name}, gaining ${moved} life and drawing a card.`
+          );
+        }
+        return true;
+      }
+
+      case 'scouring_swarm_copy_or_insect': {
+        // Scouring Swarm: create a tapped token copy of this creature if 7+ land cards are in your graveyard;
+        // otherwise create a tapped 1/1 black Insect creature token with flying.
+        const gyLandCount = (state.zones.graveyards[controllerId] ?? []).filter((id) => {
+          const c = state.cards[id];
+          return Boolean(c && isLand(c.card));
+        }).length;
+        if (gyLandCount >= 7 && sourceInst) {
+          const beforeCount = state.zones.battlefield.length;
+          executeTokenCopy(state, controllerId, stackItem, 'self', ['tapped'], events, cb);
+          for (let i = beforeCount; i < state.zones.battlefield.length; i++) {
+            recordStackAffectedId(stackItem, state.zones.battlefield[i]);
+          }
+        } else {
+          const created = spawnDynamicTokens(
+            state,
+            controllerId,
+            {
+              count: 1,
+              name: 'Insect',
+              power: 1,
+              toughness: 1,
+              colors: ['B'],
+              typeLine: 'Token Creature — Insect',
+              keywords: ['Flying'],
+              tapped: true,
+            },
+            events,
+            cb
+          );
+          for (const cid of created) recordStackAffectedId(stackItem, cid);
+        }
+        return true;
+      }
+
+      case 'tevals_judgment_mode': {
+        // Teval's Judgment: choose one that hasn't been chosen this turn — Draw a card / Treasure / 2/2 black Zombie Druid.
+        const tagHost = sourceInst ?? getStablePlayerTagAnchor(state, controllerId);
+        const key = `teval_modes_t${state.turnNumber}`;
+        const rawChosen = tagHost ? getInternalTagValue(tagHost, key) ?? '' : '';
+        const chosen = new Set(rawChosen ? rawChosen.split(',').filter(Boolean) : []);
+        if (!chosen.has('draw')) {
+          chosen.add('draw');
+          if (tagHost) setInternalTag(tagHost, key, Array.from(chosen).join(','));
+          cb.drawCards(state, controllerId, 1, events);
+          events.push(`${stackItem.cardName}: ${controller.name} chooses Draw a card.`);
+        } else if (!chosen.has('treasure')) {
+          chosen.add('treasure');
+          if (tagHost) setInternalTag(tagHost, key, Array.from(chosen).join(','));
+          const created = spawnDynamicTokens(
+            state,
+            controllerId,
+            {
+              count: 1,
+              name: 'Treasure',
+              power: 0,
+              toughness: 0,
+              colors: [],
+              typeLine: 'Token Artifact — Treasure',
+              oracleText: '{T}, Sacrifice this artifact: Add one mana of any color.',
+            },
+            events,
+            cb
+          );
+          for (const cid of created) recordStackAffectedId(stackItem, cid);
+          events.push(`${stackItem.cardName}: ${controller.name} chooses Create a Treasure token.`);
+        } else if (!chosen.has('zombie_druid')) {
+          chosen.add('zombie_druid');
+          if (tagHost) setInternalTag(tagHost, key, Array.from(chosen).join(','));
+          const created = spawnDynamicTokens(
+            state,
+            controllerId,
+            {
+              count: 1,
+              name: 'Zombie Druid',
+              power: 2,
+              toughness: 2,
+              colors: ['B'],
+              typeLine: 'Token Creature — Zombie Druid',
+            },
+            events,
+            cb
+          );
+          for (const cid of created) recordStackAffectedId(stackItem, cid);
+          events.push(`${stackItem.cardName}: ${controller.name} chooses Create a 2/2 black Zombie Druid token.`);
+        }
+        return true;
+      }
+
+      case 'tuck_graveyard_bottom': {
+        // Endurance: up to one target player puts all cards from their graveyard on the bottom of their library in a random order.
+        let targetPlayer = stackItem.targets
+          .filter((t): t is Extract<TargetRef, { type: 'player' }> => t.type === 'player')
+          .map((t) => state.players.find((p) => p.id === t.playerId && !p.eliminated))
+          .find((p): p is PlayerState => Boolean(p));
+        if (!targetPlayer) {
+          const opps = state.players
+            .filter((p) => p.id !== controllerId && !p.eliminated && (state.zones.graveyards[p.id]?.length ?? 0) > 0)
+            .sort((a, b) => (state.zones.graveyards[b.id]?.length ?? 0) - (state.zones.graveyards[a.id]?.length ?? 0));
+          targetPlayer =
+            opps[0] ??
+            ((state.zones.graveyards[controllerId]?.length ?? 0) > 0 ? controller : undefined);
+        }
+        if (targetPlayer) {
+          const gyIds = [...(state.zones.graveyards[targetPlayer.id] ?? [])];
+          if (gyIds.length > 0) {
+            const shuffled = shuffleArray(gyIds, state.rngSeed);
+            state.rngSeed = shuffled.nextSeed;
+            for (const cid of shuffled.value) {
+              moveCardToZone(state, cid, 'library', { position: 'bottom', events });
+            }
+            events.push(
+              `${stackItem.cardName} puts ${gyIds.length} card(s) from ${targetPlayer.name}'s graveyard on the bottom of their library.`
+            );
+          }
+        }
+        return true;
+      }
+
+      case 'quartzwood_crasher_token': {
+        // Quartzwood Crasher: create an X/X green Dinosaur Beast creature token with trample.
+        const xAmt = Math.max(1, stackItem.xValue ?? 1);
+        const created = spawnDynamicTokens(
+          state,
+          controllerId,
+          {
+            count: 1,
+            name: 'Dinosaur Beast',
+            power: xAmt,
+            toughness: xAmt,
+            colors: ['G'],
+            typeLine: 'Token Creature — Dinosaur Beast',
+            keywords: ['Trample'],
+          },
+          events,
+          cb
+        );
+        for (const cid of created) recordStackAffectedId(stackItem, cid);
+        events.push(`${stackItem.cardName} creates a ${xAmt}/${xAmt} green Dinosaur Beast token with trample.`);
+        return true;
+      }
+
+      case 'druid_class_l3': {
+        // Druid Class Level 3: target land you control becomes a creature with haste and P/T = lands you control.
+        let targetLand: CardInstance | null = null;
+        for (const ref of stackItem.targets) {
+          if (ref.type !== 'card') continue;
+          const inst = state.cards[ref.instanceId];
+          if (inst && inst.zone === 'battlefield' && !isPhasedOut(inst) && inst.controllerId === controllerId && isLand(inst.card)) {
+            targetLand = inst;
+            break;
+          }
+        }
+        if (!targetLand) {
+          for (const id of state.zones.battlefield) {
+            const inst = state.cards[id];
+            if (inst && !isPhasedOut(inst) && inst.controllerId === controllerId && isLand(inst.card)) {
+              targetLand = inst;
+              break;
+            }
+          }
+        }
+        if (targetLand) {
+          targetLand.basePowerOverride = 0;
+          targetLand.baseToughnessOverride = 0;
+          setInternalTag(targetLand, 'pt_equals_own_lands', '1');
+          if (!targetLand.grantedKeywords.some((k) => k.toLowerCase() === 'haste')) {
+            targetLand.grantedKeywords.push('Haste');
+          }
+          events.push(
+            `${stackItem.cardName} animates ${targetLand.card.name} into a land creature with haste and P/T equal to lands you control.`
+          );
+        }
+        return true;
+      }
+
+      case 'jeska_triple_combat_damage': {
+        // Jeska, Thrice Reborn (0:): Choose target creature. Until your next turn, if it would deal combat damage to an opponent, triple it.
+        const target = findTargetPermanentForFilter(
+          state,
+          stackItem.targets,
+          controllerId,
+          stackItem.sourceInstanceId,
+          'own_creature',
+          false
+        );
+        if (target) {
+          setInternalTag(target, 'jeska_triple_combat', `${controllerId}:${state.turnNumber}`);
+          events.push(
+            `${stackItem.cardName} blesses ${target.card.name} to deal triple combat damage to opponents until ${controller.name}'s next turn.`
+          );
+        }
+        return true;
+      }
+
+      case 'jeska_minus_x_damage': {
+        // Jeska, Thrice Reborn (-X:): Jeska deals X damage to each of up to three targets.
+        const dmg = Math.max(0, stackItem.xValue ?? 0);
+        if (dmg <= 0) return true;
+        const hitPlayers = new Set<string>();
+        const hitCards = new Set<string>();
+        let hits = 0;
+        for (const ref of stackItem.targets) {
+          if (hits >= 3) break;
+          if (ref.type === 'card' && !hitCards.has(ref.instanceId)) {
+            const c = state.cards[ref.instanceId];
+            if (c && c.zone === 'battlefield' && !isPhasedOut(c) && canTargetPermanent(state, c.instanceId, controllerId)) {
+              hitCards.add(c.instanceId);
+              dealDamageToCreatureOrPlaneswalker(state, stackItem.sourceInstanceId, controllerId, c, dmg, events, cb);
+              hits++;
+            }
+          } else if (ref.type === 'player' && !hitPlayers.has(ref.playerId)) {
+            const p = state.players.find((pl) => pl.id === ref.playerId && !pl.eliminated);
+            if (p) {
+              hitPlayers.add(p.id);
+              dealDamageToPlayer(state, stackItem.sourceInstanceId, controllerId, p, dmg, events, cb);
+              hits++;
+            }
+          }
+        }
+        if (stackItem.targets.length === 0) {
+          for (const opp of state.players) {
+            if (hits >= 3) break;
+            if (opp.id !== controllerId && !opp.eliminated) {
+              dealDamageToPlayer(state, stackItem.sourceInstanceId, controllerId, opp, dmg, events, cb);
+              hits++;
+            }
+          }
+        }
+        return true;
+      }
+
       case 'mirri_attack_restrict': {
         // Mirri, Weatherlight Duelist: store durable combat blocker restriction on player anchor (survives Mirri dying!)
         const anchor = getStablePlayerTagAnchor(state, controllerId) ?? sourceInst;
@@ -17433,7 +17859,7 @@ function executeDynamicInternal(
   // `counter_spell:*`, `counter_ability:*`
   if (scriptId.startsWith('counter_spell:')) {
     const filter = scriptId.slice('counter_spell:'.length);
-    executeCounterStackItem(state, controllerId, stackItem, filter, events);
+    executeCounterStackItem(state, controllerId, stackItem, filter, events, cb);
     return true;
   }
   if (scriptId.startsWith('counter_ability:')) {
@@ -17535,6 +17961,21 @@ function executeDynamicInternal(
   if (scriptId.startsWith('deal_damage:') || scriptId.startsWith('dynamic:deal_damage:')) {
     const stripped = scriptId.replace(/^dynamic:/, '');
     const [, tgt = 'any', amtSpec = '1'] = stripped.split(':');
+    const perPlayerHalfMatch =
+      (tgt === 'each_player' || tgt === 'all_players')
+        ? amtSpec.toLowerCase().match(/^half_that_players_life_total(?:_rounded_(down|up))?$/)
+        : null;
+    if (perPlayerHalfMatch) {
+      const roundUp = perPlayerHalfMatch[1] === 'up';
+      for (const p of state.players) {
+        if (p.eliminated) continue;
+        const dmgAmt = Math.max(0, roundUp ? Math.ceil(p.life / 2) : Math.floor(p.life / 2));
+        if (dmgAmt > 0) {
+          dealDamageToPlayer(state, stackItem.sourceInstanceId, controllerId, p, dmgAmt, events, cb);
+        }
+      }
+      return true;
+    }
     const amt = Math.max(0, evaluateDynamicMetric(state, controllerId, amtSpec, stackItem));
     const enteringId = getTriggerEnteringCreatureId(state, stackItem);
     const useEnteringSource = Boolean(
@@ -18521,6 +18962,39 @@ function executeScopedDamage(
     if (p) dealDamageToPlayer(state, damageSourceId, controllerId, p, amount, events, cb);
     return;
   }
+  if (s === 'target_opp_or_opp_crea_pw') {
+    // All Will Be One: target opponent, creature an opponent controls, or planeswalker an opponent controls.
+    for (const ref of stackItem.targets) {
+      if (ref.type === 'card') {
+        const c = state.cards[ref.instanceId];
+        if (
+          c &&
+          c.zone === 'battlefield' &&
+          !isPhasedOut(c) &&
+          c.controllerId !== controllerId &&
+          (isActiveCreature(c, state.turnNumber) || isActivePlaneswalker(c)) &&
+          canTargetPermanent(state, c.instanceId, controllerId)
+        ) {
+          dealDamageToCreatureOrPlaneswalker(state, damageSourceId, controllerId, c, amount, events, cb);
+          return;
+        }
+      } else if (ref.type === 'player' && ref.playerId !== controllerId) {
+        const p = state.players.find((pl) => pl.id === ref.playerId && !pl.eliminated);
+        if (p) {
+          dealDamageToPlayer(state, damageSourceId, controllerId, p, amount, events, cb);
+          return;
+        }
+      }
+    }
+    if (stackItem.targets.some((t) => t.type === 'card' || t.type === 'player')) {
+      return;
+    }
+    const fallbackOpp = findTargetPlayer(state, [], controllerId, true);
+    if (fallbackOpp) {
+      dealDamageToPlayer(state, damageSourceId, controllerId, fallbackOpp, amount, events, cb);
+    }
+    return;
+  }
   if (
     s === 'each_creature' ||
     s === 'all_creatures' ||
@@ -19006,7 +19480,8 @@ function executeCounterStackItem(
   controllerId: string,
   stackItem: StackItem,
   filter: string,
-  events: string[]
+  events: string[],
+  cb?: DynamicRuntimeCallbacks
 ): void {
   const f = filter.toLowerCase();
   const idx = findLegalCounterableStackIndex(state, controllerId, stackItem, filter);
@@ -19079,6 +19554,19 @@ function executeCounterStackItem(
   const msg = `${stackItem.cardName} counters ${countered.cardName}.`;
   events.push(msg);
   appendLog(state, 'cast', msg, { actorPlayerId: controllerId, cardName: countered.cardName });
+  if (countered.kind === 'spell' && cb) {
+    emitTrigger(
+      cb,
+      state,
+      'cast_spell',
+      {
+        actorPlayerId: controllerId,
+        counteredSpell: true,
+        spellCard: state.cards[countered.sourceInstanceId],
+      },
+      events
+    );
+  }
 }
 
 function executeSimpleActionToken(
@@ -19392,6 +19880,12 @@ type ParsedOptionalSubCost =
   | { kind: 'tap_permanents'; count: number; filter: 'creature' | 'artifact' | 'token' | 'permanent' }
   | { kind: 'discard'; count: number; all?: boolean }
   | {
+      kind: 'bounce_permanent';
+      count: number;
+      filter: 'creature' | 'artifact' | 'enchantment' | 'land' | 'permanent';
+      otherOnly?: boolean;
+    }
+  | {
       kind: 'sacrifice';
       count: number;
       filter: 'self' | 'food' | 'treasure' | 'creature' | 'artifact' | 'enchantment' | 'land' | 'permanent';
@@ -19489,6 +19983,19 @@ function parseOptionalSubCost(rawPart: string, abilityText: string): ParsedOptio
     };
   }
 
+  // Optional bounce cost (e.g. Temur Sabertooth: "return another creature you control to its owner's hand")
+  const bounceMatch = c.match(
+    /^return_(another_|other_|a_|an_)?(creature|artifact|enchantment|land|permanent)(?:_you_control)?_to_its_owners_hand$/
+  );
+  if (bounceMatch) {
+    return {
+      kind: 'bounce_permanent',
+      count: 1,
+      filter: bounceMatch[2] as 'creature' | 'artifact' | 'enchantment' | 'land' | 'permanent',
+      otherOnly: bounceMatch[1] === 'another_' || bounceMatch[1] === 'other_',
+    };
+  }
+
   // Fail closed on ANY unrecognized sub-cost!
   return null;
 }
@@ -19531,6 +20038,11 @@ function tryPayOptionalCost(
     filter: Extract<ParsedOptionalSubCost, { kind: 'sacrifice' }>['filter'];
     otherOnly?: boolean;
   }> = [];
+  const bounceRequirements: Array<{
+    count: number;
+    filter: Extract<ParsedOptionalSubCost, { kind: 'bounce_permanent' }>['filter'];
+    otherOnly?: boolean;
+  }> = [];
 
   for (const sub of parsed) {
     if (sub.kind === 'life') totalLife += sub.amount;
@@ -19545,6 +20057,8 @@ function tryPayOptionalCost(
       tapRequirements.push({ count: sub.count, filter: sub.filter });
     } else if (sub.kind === 'sacrifice') {
       sacRequirements.push({ count: sub.count, filter: sub.filter, otherOnly: sub.otherOnly });
+    } else if (sub.kind === 'bounce_permanent') {
+      bounceRequirements.push({ count: sub.count, filter: sub.filter, otherOnly: sub.otherOnly });
     }
   }
 
@@ -19663,6 +20177,42 @@ function tryPayOptionalCost(
     }
   }
 
+  // Reserve bounce targets excluding sacrificed/tapped/mana-planned permanents
+  const reservedBounceIds: string[] = [];
+  const reservedBounceSet = new Set<string>();
+  for (const req of bounceRequirements) {
+    const candidates = state.zones.battlefield
+      .map((id) => state.cards[id])
+      .filter((card): card is CardInstance => {
+        if (!card || isPhasedOut(card) || card.controllerId !== controller.id) return false;
+        if (
+          reservedSacSet.has(card.instanceId) ||
+          reservedTapSet.has(card.instanceId) ||
+          reservedBounceSet.has(card.instanceId) ||
+          plannedManaTapIds.has(card.instanceId)
+        ) {
+          return false;
+        }
+        if (req.otherOnly && card.instanceId === stackItem.sourceInstanceId) return false;
+        if (req.filter === 'creature') return isActiveCreature(card, state.turnNumber);
+        if (req.filter === 'artifact') return isArtifact(card.card);
+        if (req.filter === 'enchantment') return isEnchantment(card.card);
+        if (req.filter === 'land') return isLand(card.card);
+        return true;
+      })
+      .sort((a, b) => {
+        // Prefer bouncing nontoken creatures over tokens (since tokens vanish when bounced), and non-self first
+        const rank = (x: CardInstance) =>
+          x.instanceId === stackItem.sourceInstanceId ? 4 : x.isToken ? 2 : x.isCommander ? 1 : 0;
+        return rank(a) - rank(b);
+      });
+    if (candidates.length < req.count) return false;
+    for (let i = 0; i < req.count; i++) {
+      reservedBounceSet.add(candidates[i].instanceId);
+      reservedBounceIds.push(candidates[i].instanceId);
+    }
+  }
+
   // PHASE 2: Execute validated payments atomically!
   if (parsedMana) {
     if (!tryPayManaWithAutoTap(state, controller, parsedMana, 0, 0, events, cb)) {
@@ -19716,6 +20266,12 @@ function tryPayOptionalCost(
           ),
       });
       emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: sid, actorPlayerId: controller.id }, events);
+    }
+  }
+  for (const bid of reservedBounceIds) {
+    const bouncePerm = state.cards[bid];
+    if (bouncePerm && bouncePerm.zone === 'battlefield') {
+      moveCardToZone(state, bid, 'hand', { events });
     }
   }
   if (wantTransformSelf) {

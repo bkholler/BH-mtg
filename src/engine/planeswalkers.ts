@@ -500,7 +500,30 @@ export function activateLoyaltyAbility(
     layout: 'normal',
   };
   const compiled = compileCard(syntheticAbilityCard);
-  const compiledEffects = compiled.effects.filter((e) => e.timing === 'spell_resolution');
+  let compiledEffects = compiled.effects.filter((e) => e.timing === 'spell_resolution');
+  // Dedicated Planeswalker loyalty ability handlers for complex replacement/multi-target text (e.g. Jeska, Thrice Reborn)
+  const abLower = ability.text.toLowerCase();
+  if (/deals\s+triple\s+that\s+damage\s+to\s+that\s+player\s+instead/.test(abLower)) {
+    compiledEffects = [
+      {
+        id: 'pw_jeska_triple_combat',
+        timing: 'spell_resolution',
+        tier: 'scripted',
+        description: ability.text,
+        actions: [{ type: 'scripted_handler', scriptId: 'v4:jeska_triple_combat_damage' }],
+      },
+    ];
+  } else if (/deals\s+x\s+damage\s+to\s+each\s+of\s+up\s+to\s+three\s+targets/.test(abLower)) {
+    compiledEffects = [
+      {
+        id: 'pw_jeska_minus_x_damage',
+        timing: 'spell_resolution',
+        tier: 'scripted',
+        description: ability.text,
+        actions: [{ type: 'scripted_handler', scriptId: 'v4:jeska_minus_x_damage' }],
+      },
+    ];
+  }
   const hasAutomatedEffects =
     compiledEffects.length > 0 &&
     !compiledEffects.every((e) => e.actions.every((a) => a.type === 'manual_fallback'));
