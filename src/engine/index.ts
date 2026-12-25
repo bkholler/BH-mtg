@@ -10,6 +10,8 @@ export {
   createSandboxGame,
   applyAction,
   getLegalActions,
+  computeEffectiveSpellCost,
+  canCastSpellAtInstantSpeed,
   shouldAutoPassPriority,
   shouldAutoSkipEmptyBeginningStep,
   buildMatchRecordFromGame,
@@ -144,6 +146,7 @@ export {
   evaluateDynamicStaticKeywords,
   evaluateDynamicCostReduction,
   evaluateDynamicCondition,
+  hasCastMatchingSpellThisTurn,
 } from './dynamicRuntime';
 
 export {

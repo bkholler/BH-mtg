@@ -310,7 +310,7 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     canonicalName: "Alchemist's Refuge",
     build: () => [
       manaEff('alchemists_refuge_mana', [{ type: 'add_mana', colors: ['C'], amount: 1 }], '{T}: Add {C}.'),
-      actEff('alchemists_refuge_flash', { mana: '{G}{U}', tap: true }, [sh('generic_utility_resolve')], '{G}{U}, {T}: You may cast spells this turn as though they had flash.'),
+      actEff('alchemists_refuge_flash', { mana: '{G}{U}', tap: true }, [sh('v4:alchemists_refuge_flash')], '{G}{U}, {T}: You may cast spells this turn as though they had flash.'),
     ],
   },
   {

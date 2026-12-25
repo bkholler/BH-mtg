@@ -319,7 +319,7 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
       let ownLands = 0;
       for (const bid of state.zones.battlefield) {
         const b = state.cards[bid];
-        if (b && !isPhasedOut(b) && b.controllerId === perm.controllerId && isActiveLand(b)) {
+        if (b && !b.faceDown && !isPhasedOut(b) && b.controllerId === perm.controllerId && isActiveLand(b)) {
           ownLands += 1;
         }
       }
@@ -329,7 +329,7 @@ export function computeStaticRevealExposure(state: GameState): StaticRevealExpos
     } else if (
       // 5b. Attached Equipment/Aura granting "Equipped/Enchanted creature has 'You may look at the top card...'" (Glowcap Lantern)
       staticLines.some((line) =>
-        /^(?:equipped|enchanted)\s+creature\s+has\s+["“]you\s+may\s+look\s+at\s+the\s+top\s+card\s+of\s+your\s+library\s+any\s+time["”]/.test(
+        /^(?:equipped|enchanted)\s+creature\s+has\s+["“]you\s+may\s+look\s+at\s+the\s+top\s+card\s+of\s+your\s+library\s+any\s+time\.?["”]/.test(
           line
         )
       )

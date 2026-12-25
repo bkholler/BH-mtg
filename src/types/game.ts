@@ -343,6 +343,8 @@ export interface PlayerState {
   manualCombatDamageAssignment?: boolean;
   cardsCastThisGame: Record<string, number>;
   cardsCastThisTurn?: number;
+  /** Instance IDs of spells cast by this player during the current turn (reset at the start of every turn). */
+  castSpellIdsThisTurn?: string[];
   /** Number of spells cast by this player this turn (synced with `cardsCastThisTurn`). */
   spellsCastThisTurn?: number;
   /** Number of creatures that died under this player's control this turn. */
@@ -598,6 +600,8 @@ export interface GameState {
   activePeeks?: PeekSession[];
   /** FIFO queue of playerIds scheduled to take extra turns before normal turn order resumes. */
   extraTurnQueue?: string[];
+  /** Number of creatures that died during the current turn (Morbid / Purple Worm, reset every turn). */
+  creaturesDiedThisTurn?: number;
 }
 
 /** Full discriminated union of standard gameplay, Commander, undo, and Tabletop Assist actions. */
@@ -625,6 +629,7 @@ export type GameAction =
       abilityIndex?: number;
       targets?: TargetRef[];
       manaColorChoice?: ManaColor;
+      xValue?: number;
     }
   | {
       type: 'TAP_FOR_MANA';

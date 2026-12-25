@@ -5,8 +5,11 @@ import {
   createTokenCardInstance,
   effectBelongsToActiveFace,
   hasActiveSbaRelevantLayerEffects,
+  isActiveLand,
+  stripTransformDestinationNames,
 } from '../cardUtils';
 import { compileCard } from '../compiler';
+import { fireTriggers, matchesScriptedTrigger } from '../effects';
 import { evaluateContinuousEffects } from '../layers';
 import {
   computeStaticRevealExposure,
@@ -15,7 +18,7 @@ import {
   redactGameStateForPublic,
 } from '../privacy';
 import { applyAction, createSandboxGame, getLegalActions } from '../reducer';
-import { eliminatePlayer, runStateBasedActions } from '../sba';
+import { eliminatePlayer, getInternalTagValue, runStateBasedActions, setInternalTag } from '../sba';
 import {
   advanceToStep,
   CARDS,
@@ -456,7 +459,7 @@ describe('Marathon CP2 Cluster 1 — Charismatic Conqueror & Large-Board Perform
     state = resolveAllStack(state);
     expect(findInstances(state, (c) => c.isToken && c.card.name === 'Vampire').length).toBe(0);
 
-    // 2. Opponent's TAPPED creature enters -> must NOT trigger!
+    // 2. Opponent's TAPPED creature enters (with triggerEtb: true!) -> must NOT trigger!
     state = mustApply(state, {
       type: 'SANDBOX_SPAWN_CARD',
       playerId: 'p1',
@@ -464,10 +467,11 @@ describe('Marathon CP2 Cluster 1 — Charismatic Conqueror & Large-Board Perform
       card: CARDS.grizzlyBears,
       zone: 'battlefield',
       tapped: true,
+      triggerEtb: true,
     });
     expect(state.stack.length).toBe(0);
 
-    // 3. Opponent's untapped LAND enters -> must NOT trigger!
+    // 3. Opponent's untapped LAND enters (with triggerEtb: true!) -> must NOT trigger!
     state = mustApply(state, {
       type: 'SANDBOX_SPAWN_CARD',
       playerId: 'p1',
@@ -475,8 +479,21 @@ describe('Marathon CP2 Cluster 1 — Charismatic Conqueror & Large-Board Perform
       card: CARDS.forest,
       zone: 'battlefield',
       tapped: false,
+      triggerEtb: true,
     });
     expect(state.stack.length).toBe(0);
+
+    // 3b. Positive control: opponent's untapped creature via SANDBOX_SPAWN_CARD(triggerEtb: true) DOES trigger!
+    const controlRes = mustApply(state, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p2',
+      card: CARDS.grizzlyBears,
+      zone: 'battlefield',
+      tapped: false,
+      triggerEtb: true,
+    });
+    expect(controlRes.stack.some((s) => s.cardName === 'Charismatic Conqueror')).toBe(true);
 
     // 4. Opponent's untapped ARTIFACT enters via spell -> triggers EXACTLY ONCE, spawns 1 Vampire with lifelink, does NOT self-loop!
     state = advanceToStep(state, 'precombat_main', 2);
@@ -1144,7 +1161,7 @@ describe('Marathon CP2 Cluster 4 — Nissa, Poppet Stitcher & Havi, the All-Fath
     );
     expect(face0Upkeep).toBeDefined();
 
-    // Case A: Only 2 creature tokens -> does NOT transform on upkeep!
+    // Case A: Only 2 creature tokens + 1 Treasure artifact token (3 total tokens, < 3 creature tokens!) -> MUST NOT transform!
     let stateTwo = makePodSandbox(
       [{ card: POPPET_STITCHER_DFC, zone: 'battlefield' }],
       [],
@@ -1164,6 +1181,17 @@ describe('Marathon CP2 Cluster 4 — Nissa, Poppet Stitcher & Havi, the All-Fath
       });
       stateTwo.zones.battlefield.push(tid);
     }
+    stateTwo.cards['treas_noncrea_0'] = createTokenCardInstance({
+      instanceId: 'treas_noncrea_0',
+      controllerId: 'p1',
+      name: 'Treasure',
+      power: 0,
+      toughness: 0,
+      colors: [],
+      typeLine: 'Token Artifact — Treasure',
+      turnNumber: stateTwo.turnNumber,
+    });
+    stateTwo.zones.battlefield.push('treas_noncrea_0');
     const stitcherTwo = findInstances(stateTwo, (c) => c.card.name.startsWith('Poppet Stitcher'))[0];
     stateTwo = advanceToStep(stateTwo, 'precombat_main', 3); // cycles through p2's turn -> p1's T3 upkeep!
     expect(stateTwo.cards[stitcherTwo.instanceId].activeFaceIndex ?? 0).toBe(0);
@@ -1240,5 +1268,485 @@ describe('Marathon CP2 Cluster 4 — Nissa, Poppet Stitcher & Havi, the All-Fath
     // Hajar MUST remain in graveyard (equal MV 2 is NOT strictly lesser!) and non-legendary Elf MUST remain in graveyard!
     expect(loopState.cards[hajarLoop.instanceId].zone).toBe('graveyard');
     expect(loopState.cards[elfLoop.instanceId].zone).toBe('graveyard');
+  });
+});
+
+// ============================================================================
+// Round 2 Adversarial Review Hardening (Items 1–9)
+// ============================================================================
+
+describe('Marathon CP2 Round 2 Review Hardening — Layer-4 Conqueror, DFC Attribution, CR 800.4a & CR 708.2', () => {
+  it('Charismatic Conqueror honors Layer-4 Mycosynth Lattice, active DFC/MDFC faces, face-down 2/2s, and generic plural opponents ETB', () => {
+    const mycosynthLattice = makeCard({
+      name: 'Mycosynth Lattice',
+      manaCost: '{6}',
+      cmc: 6,
+      typeLine: 'Artifact',
+      oracleText: 'All permanents are artifacts in addition to their other types.',
+    });
+    const mdfcSpellLand: CardData = {
+      ...makeCard({
+        name: 'Kazandu Mammoth // Kazandu Valley',
+        manaCost: '{1}{G}{G}',
+        cmc: 3,
+        typeLine: 'Creature — Elephant // Land',
+        oracleText: 'Landfall — Whenever a land enters, Kazandu Mammoth gets +2/+2.\n//\nKazandu Valley enters tapped.\n{T}: Add {G}.',
+        colors: ['G'],
+        power: '3',
+        toughness: '3',
+        layout: 'modal_dfc',
+      }),
+      cardFaces: [
+        { name: 'Kazandu Mammoth', manaCost: '{1}{G}{G}', typeLine: 'Creature — Elephant', oracleText: '', colors: ['G'], power: '3', toughness: '3' },
+        { name: 'Kazandu Valley', manaCost: '', typeLine: 'Land', oracleText: '{T}: Add {G}.', colors: [] },
+      ],
+    };
+
+    // 1. With Mycosynth Lattice, opponent's untapped Forest IS an Artifact in Layer 4 -> triggers Conqueror!
+    let latticeState = makePodSandbox(
+      [
+        { card: CHARISMATIC_CONQUEROR, zone: 'battlefield' },
+        { card: mycosynthLattice, zone: 'battlefield' },
+      ],
+      []
+    );
+    latticeState = mustApply(latticeState, {
+      type: 'SANDBOX_SPAWN_CARD',
+      playerId: 'p1',
+      targetPlayerId: 'p2',
+      card: CARDS.forest,
+      zone: 'battlefield',
+      tapped: false,
+      triggerEtb: true,
+    });
+    expect(latticeState.stack.some((s) => s.cardName === 'Charismatic Conqueror')).toBe(true);
+
+    // 2. Without Lattice: MDFC back-face Land (activeFaceIndex = 1) does NOT trigger Conqueror; face-down land (2/2 Creature) DOES!
+    const baseState = makePodSandbox([{ card: CHARISMATIC_CONQUEROR, zone: 'battlefield' }], []);
+    const conq = findInstances(baseState, (c) => c.card.name === 'Charismatic Conqueror')[0];
+    const conqEff = compileCard(CHARISMATIC_CONQUEROR).effects.find((e) => e.timing === 'triggered')!;
+
+    const valleyId = 'test_mdfc_valley';
+    baseState.cards[valleyId] = {
+      ...createTokenCardInstance({
+        instanceId: valleyId,
+        controllerId: 'p2',
+        name: mdfcSpellLand.name,
+        power: 0,
+        toughness: 0,
+        colors: [],
+        typeLine: mdfcSpellLand.typeLine,
+        turnNumber: 1,
+      }),
+      card: mdfcSpellLand,
+      isToken: false,
+      activeFaceIndex: 1,
+      tapped: false,
+    };
+    baseState.zones.battlefield.push(valleyId);
+    expect(matchesScriptedTrigger(baseState, conq, conqEff, 'etb', { sourceInstanceId: valleyId, actorPlayerId: 'p2' })).toBe(false);
+
+    // Transformed Nissa (Face 1 Planeswalker) does NOT trigger Conqueror!
+    const nissaPwId = 'test_nissa_pw';
+    baseState.cards[nissaPwId] = {
+      ...baseState.cards[valleyId],
+      instanceId: nissaPwId,
+      card: NISSA_DFC,
+      activeFaceIndex: 1,
+      tapped: false,
+    };
+    baseState.zones.battlefield.push(nissaPwId);
+    expect(matchesScriptedTrigger(baseState, conq, conqEff, 'etb', { sourceInstanceId: nissaPwId, actorPlayerId: 'p2' })).toBe(false);
+
+    // Face-down manifested Forest (2/2 Creature per CR 708.2) DOES trigger Conqueror!
+    const morphForestId = 'test_morph_forest';
+    baseState.cards[morphForestId] = {
+      ...baseState.cards[valleyId],
+      instanceId: morphForestId,
+      card: CARDS.forest,
+      activeFaceIndex: undefined,
+      faceDown: true,
+      tapped: false,
+    };
+    baseState.zones.battlefield.push(morphForestId);
+    expect(matchesScriptedTrigger(baseState, conq, conqEff, 'etb', { sourceInstanceId: morphForestId, actorPlayerId: 'p2' })).toBe(true);
+
+    // 3. Generic ETB fallback handles plural "opponents" + "enters untapped" in verbClauseMatch!
+    const pluralWatcher = makeCard({
+      name: 'Plural Untapped Watcher',
+      manaCost: '{2}{W}',
+      cmc: 3,
+      typeLine: 'Enchantment',
+      oracleText: 'Whenever an artifact your opponents control enters untapped, draw a card.',
+    });
+    const watcherState = makePodSandbox([{ card: pluralWatcher, zone: 'battlefield' }], []);
+    const watcherInst = findInstances(watcherState, (c) => c.card.name === 'Plural Untapped Watcher')[0];
+    const watcherEff = {
+      id: 'custom_plural_untapped',
+      timing: 'triggered' as const,
+      trigger: 'etb' as const,
+      actions: [{ type: 'draw' as const, amount: 1, target: 'self' as const }],
+      description: 'Whenever an artifact your opponents control enters untapped, draw a card.',
+      tier: 'scripted' as const,
+    };
+    const oppUntappedArt = 'opp_untapped_art';
+    const oppTappedArt = 'opp_tapped_art';
+    const ownUntappedArt = 'own_untapped_art';
+    watcherState.cards[oppUntappedArt] = createTokenCardInstance({
+      instanceId: oppUntappedArt,
+      controllerId: 'p2',
+      name: 'Treasure',
+      power: 0,
+      toughness: 0,
+      colors: [],
+      typeLine: 'Token Artifact — Treasure',
+      tapped: false,
+      turnNumber: 1,
+    });
+    watcherState.cards[oppTappedArt] = createTokenCardInstance({
+      instanceId: oppTappedArt,
+      controllerId: 'p2',
+      name: 'Treasure',
+      power: 0,
+      toughness: 0,
+      colors: [],
+      typeLine: 'Token Artifact — Treasure',
+      tapped: true,
+      turnNumber: 1,
+    });
+    watcherState.cards[ownUntappedArt] = createTokenCardInstance({
+      instanceId: ownUntappedArt,
+      controllerId: 'p1',
+      name: 'Treasure',
+      power: 0,
+      toughness: 0,
+      colors: [],
+      typeLine: 'Token Artifact — Treasure',
+      tapped: false,
+      turnNumber: 1,
+    });
+    expect(matchesScriptedTrigger(watcherState, watcherInst, watcherEff, 'etb', { sourceInstanceId: oppUntappedArt, actorPlayerId: 'p2' })).toBe(true);
+    expect(matchesScriptedTrigger(watcherState, watcherInst, watcherEff, 'etb', { sourceInstanceId: oppTappedArt, actorPlayerId: 'p2' })).toBe(false);
+    expect(matchesScriptedTrigger(watcherState, watcherInst, watcherEff, 'etb', { sourceInstanceId: ownUntappedArt, actorPlayerId: 'p1' })).toBe(false);
+
+    // 4. Mirror-match Conqueror with non-Vampire Haste token (e.g. Chatterfang + Concordant Crossroads Squirrel!) terminates via `enteredPerm.isToken` tap!
+    const crossroads = makeCard({
+      name: 'Concordant Crossroads',
+      manaCost: '{G}',
+      cmc: 1,
+      typeLine: 'World Enchantment',
+      oracleText: 'All creatures have haste.',
+      colors: ['G'],
+    });
+    let mirrorSquirrel = makePodSandbox(
+      [
+        { card: CHARISMATIC_CONQUEROR, zone: 'battlefield' },
+        { card: crossroads, zone: 'battlefield' },
+      ],
+      [{ card: CHARISMATIC_CONQUEROR, zone: 'battlefield' }]
+    );
+    const sqTok = createTokenCardInstance({
+      instanceId: 'sq_haste_tok',
+      controllerId: 'p2',
+      name: 'Squirrel',
+      power: 1,
+      toughness: 1,
+      colors: ['G'],
+      typeLine: 'Token Creature — Squirrel',
+      keywords: ['Haste'],
+      turnNumber: 1,
+    });
+    mirrorSquirrel.cards[sqTok.instanceId] = sqTok;
+    mirrorSquirrel.zones.battlefield.push(sqTok.instanceId);
+    // Fire ETB trigger directly for the non-Vampire Haste Squirrel token -> Conqueror mirror taps the Squirrel token cleanly (0 Vampires spawned, 0 loop)!
+    fireTriggers(mirrorSquirrel, 'etb', { sourceInstanceId: sqTok.instanceId, actorPlayerId: 'p2' }, []);
+    expect(mirrorSquirrel.stack.some((s) => s.cardName === 'Charismatic Conqueror')).toBe(true);
+    mirrorSquirrel = resolveAllStack(mirrorSquirrel, 20);
+    expect(mirrorSquirrel.stack.length).toBe(0);
+    expect(mirrorSquirrel.cards[sqTok.instanceId].tapped).toBe(true);
+    expect(findInstances(mirrorSquirrel, (c) => c.isToken && c.card.name === 'Vampire' && c.zone === 'battlefield').length).toBe(0);
+  });
+
+  it('DFC face attribution preserves back-face "transforms into" headers (Ashling) and back-to-front subjects (Ravager -> Huntmaster)', () => {
+    const ashlingCard: CardData = {
+      ...makeCard({
+        name: 'Ashling, Rekindled // Ashling, Rimebound',
+        manaCost: '{1}{R}',
+        cmc: 2,
+        typeLine: 'Legendary Creature — Elemental // Legendary Creature — Elemental',
+        oracleText: 'Discard a card: Transform Ashling.\n//\nWhen this creature transforms into Ashling, Rimebound, put a +1/+1 counter on each Elemental.',
+        layout: 'transform',
+      }),
+      cardFaces: [
+        { name: 'Ashling, Rekindled', manaCost: '{1}{R}', typeLine: 'Legendary Creature — Elemental', oracleText: 'Discard a card: Transform Ashling.', colors: ['R'], power: '2', toughness: '2' },
+        { name: 'Ashling, Rimebound', manaCost: '', typeLine: 'Legendary Creature — Elemental', oracleText: 'When this creature transforms into Ashling, Rimebound, put a +1/+1 counter on each Elemental.', colors: ['U'], power: '3', toughness: '3' },
+      ],
+    };
+    const huntmasterCard: CardData = {
+      ...makeCard({
+        name: 'Huntmaster of the Fells // Ravager of the Fells',
+        manaCost: '{2}{R}{G}',
+        cmc: 4,
+        typeLine: 'Creature — Human Werewolf // Creature — Werewolf',
+        oracleText: 'At the beginning of each upkeep, if no spells were cast last turn, transform Huntmaster of the Fells.\n//\nAt the beginning of each upkeep, if a player cast two or more spells last turn, transform Ravager of the Fells.',
+        layout: 'transform',
+      }),
+      cardFaces: [
+        { name: 'Huntmaster of the Fells', manaCost: '{2}{R}{G}', typeLine: 'Creature — Human Werewolf', oracleText: 'At the beginning of each upkeep, if no spells were cast last turn, transform Huntmaster of the Fells.', colors: ['R', 'G'], power: '2', toughness: '2' },
+        { name: 'Ravager of the Fells', manaCost: '', typeLine: 'Creature — Werewolf', oracleText: 'At the beginning of each upkeep, if a player cast two or more spells last turn, transform Ravager of the Fells.', colors: ['R', 'G'], power: '4', toughness: '4' },
+      ],
+    };
+
+    // stripTransformDestinationNames MUST preserve "when ... transforms into" AND keep owning subject before "into"
+    expect(
+      stripTransformDestinationNames(
+        'when this creature transforms into ashling, rimebound, draw a card.',
+        ['ashling, rekindled', 'ashling, rimebound']
+      )
+    ).toContain('ashling, rimebound');
+    const ravagerClean = stripTransformDestinationNames(
+      'at the beginning of each upkeep, transform ravager of the fells into huntmaster of the fells, then deal 2 damage.',
+      ['huntmaster of the fells', 'ravager of the fells']
+    );
+    expect(ravagerClean).toContain('ravager of the fells');
+    expect(ravagerClean).not.toContain('huntmaster of the fells');
+    expect(ravagerClean).toContain('then deal 2 damage');
+
+    const st = makePodSandbox([
+      { card: ashlingCard, zone: 'battlefield' },
+      { card: huntmasterCard, zone: 'battlefield' },
+    ]);
+    const ashInst = findInstances(st, (c) => c.card.name.startsWith('Ashling,'))[0];
+    const huntInst = findInstances(st, (c) => c.card.name.startsWith('Huntmaster'))[0];
+
+    const ashBackTrig = {
+      id: 'ash_back_trig',
+      timing: 'triggered' as const,
+      actions: [{ type: 'draw' as const, amount: 1, target: 'self' as const }],
+      description: 'When this creature transforms into Ashling, Rimebound, draw a card.',
+      tier: 'scripted' as const,
+    };
+    expect(effectBelongsToActiveFace({ ...ashInst, activeFaceIndex: 0 }, ashBackTrig)).toBe(false);
+    expect(effectBelongsToActiveFace({ ...ashInst, activeFaceIndex: 1 }, ashBackTrig)).toBe(true);
+
+    const ravagerBackTrig = {
+      id: 'ravager_back_trig',
+      timing: 'triggered' as const,
+      actions: [{ type: 'scripted_handler' as const, scriptId: 'v4:transform_self' }],
+      description: 'At the beginning of each upkeep, if a player cast two or more spells last turn, transform Ravager of the Fells into Huntmaster of the Fells.',
+      tier: 'scripted' as const,
+    };
+    expect(effectBelongsToActiveFace({ ...huntInst, activeFaceIndex: 0 }, ravagerBackTrig)).toBe(false);
+    expect(effectBelongsToActiveFace({ ...huntInst, activeFaceIndex: 1 }, ravagerBackTrig)).toBe(true);
+  });
+
+  it('hasActiveSbaRelevantLayerEffects inspects transformed DFC active faces while keeping simple MDFC Lands fast', () => {
+    const weddingDfc: CardData = {
+      ...makeCard({
+        name: 'Wedding Announcement // Wedding Festivity',
+        manaCost: '{2}{W}',
+        cmc: 3,
+        typeLine: 'Enchantment // Enchantment',
+        oracleText: 'At the beginning of your end step, create a 1/1 Human.\n//\nCreatures you control get +1/+1.',
+        colors: ['W'],
+        layout: 'transform',
+      }),
+      cardFaces: [
+        { name: 'Wedding Announcement', manaCost: '{2}{W}', typeLine: 'Enchantment', oracleText: 'At the beginning of your end step, create a 1/1 Human.', colors: ['W'] },
+        { name: 'Wedding Festivity', manaCost: '', typeLine: 'Enchantment', oracleText: 'Creatures you control get +1/+1.', colors: ['W'] },
+      ],
+    };
+    const mdfcLand: CardData = {
+      ...makeCard({
+        name: 'Malakir Rebirth // Malakir Mire',
+        manaCost: '{B}',
+        cmc: 1,
+        typeLine: 'Instant // Land',
+        oracleText: 'Choose target creature.\n//\nMalakir Mire enters tapped.\n{T}: Add {B}.',
+        colors: ['B'],
+        layout: 'modal_dfc',
+      }),
+      cardFaces: [
+        { name: 'Malakir Rebirth', manaCost: '{B}', typeLine: 'Instant', oracleText: 'Choose target creature.', colors: ['B'] },
+        { name: 'Malakir Mire', manaCost: '', typeLine: 'Land', oracleText: 'Malakir Mire enters tapped.\n{T}: Add {B}.', colors: [] },
+      ],
+    };
+
+    const stWedding = makePodSandbox([{ card: weddingDfc, zone: 'battlefield' }]);
+    const wedInst = findInstances(stWedding, (c) => c.card.name.startsWith('Wedding'))[0];
+    wedInst.activeFaceIndex = 1;
+    expect(hasActiveSbaRelevantLayerEffects(stWedding)).toBe(true);
+
+    const stMdfc = makePodSandbox([{ card: mdfcLand, zone: 'battlefield' }]);
+    const mireInst = findInstances(stMdfc, (c) => c.card.name.startsWith('Malakir'))[0];
+    mireInst.activeFaceIndex = 1;
+    expect(hasActiveSbaRelevantLayerEffects(stMdfc)).toBe(false);
+  });
+
+  it('eliminatePlayer O(N) token cleanup prunes atk.blockerIds, returns exiled_until_leaves cards, and preserves pendingTriggerOrder LKI tokens', () => {
+    const state = makePodSandbox(
+      [{ card: CARDS.grizzlyBears, zone: 'battlefield' }],
+      [],
+      { p3: true }
+    );
+    const p1Bear = findInstances(state, (c) => c.ownerId === 'p1' && c.card.name === 'Grizzly Bears' && c.zone === 'battlefield')[0];
+
+    // Spawn 2 tokens owned by p2: one blocking p1's attacker, one holding a p3 permanent in exile + referenced in pendingTriggerOrder!
+    const blkTokId = 'p2_blk_tok';
+    const exTokId = 'p2_exile_tok';
+    state.cards[blkTokId] = createTokenCardInstance({
+      instanceId: blkTokId,
+      controllerId: 'p2',
+      name: 'Soldier',
+      power: 1,
+      toughness: 1,
+      colors: ['W'],
+      typeLine: 'Token Creature — Soldier',
+      turnNumber: 1,
+    });
+    state.cards[exTokId] = createTokenCardInstance({
+      instanceId: exTokId,
+      controllerId: 'p2',
+      name: 'Banishing Token',
+      power: 0,
+      toughness: 0,
+      colors: ['W'],
+      typeLine: 'Token Enchantment',
+      turnNumber: 1,
+    });
+    state.zones.battlefield.push(blkTokId, exTokId);
+
+    // Put p1's Bear attacking p3, blocked by p2's token
+    state.combat = {
+      active: true,
+      damageAssigned: false,
+      attackers: [
+        {
+          attackerId: p1Bear.instanceId,
+          defendingPlayerId: 'p3',
+          blocked: true,
+          blockerIds: [blkTokId],
+        },
+      ],
+      blockers: [{ blockerId: blkTokId, blockingAttackerId: p1Bear.instanceId }],
+    };
+
+    // Put a p3 permanent in exile linked to `exTokId` via `__exiled_until_leaves`
+    const p3Card = findInstances(state, (c) => c.ownerId === 'p3' && c.card.name === 'Grizzly Bears')[0];
+    state.zones.libraries.p3 = state.zones.libraries.p3.filter((id) => id !== p3Card.instanceId);
+    p3Card.zone = 'exile';
+    state.zones.exile.push(p3Card.instanceId);
+    setInternalTag(p3Card, 'exiled_until_leaves', exTokId);
+
+    // Put `exTokId` as a sourceInstanceId in p1's pendingTriggerOrder so LKI is preserved
+    state.pendingTriggerOrder = {
+      id: 'trig_ord_test',
+      controllerId: 'p1',
+      items: [
+        {
+          id: 'stk_lki_tok',
+          kind: 'triggered_ability',
+          sourceInstanceId: exTokId,
+          controllerId: 'p1',
+          cardName: 'Banishing Token',
+          targets: [],
+          automationTier: 'compiled',
+          createdAtTurn: 1,
+        },
+      ],
+    };
+
+    const evs: string[] = [];
+    eliminatePlayer(state, state.players[1], 'life', evs);
+
+    // 7a: Blocker token pruned from surviving attacker's `blockerIds`!
+    expect(state.combat.attackers.length).toBe(1);
+    expect(state.combat.attackers[0].blockerIds).toEqual([]);
+    expect(state.combat.blockers).toEqual([]);
+    // 7b: p3's permanent exiled by p2's token returned to battlefield!
+    expect(state.cards[p3Card.instanceId].zone).toBe('battlefield');
+    expect(state.zones.battlefield).toContain(p3Card.instanceId);
+    expect(getInternalTagValue(state.cards[p3Card.instanceId], 'exiled_until_leaves')).toBeNull();
+    // 7c: `blkTokId` deleted, while `exTokId` preserved for pendingTriggerOrder LKI!
+    expect(state.cards[blkTokId]).toBeUndefined();
+    expect(state.cards[exTokId]).toBeDefined();
+  });
+
+  it('CR 708.2 face-down Forest is NOT an active land (no Case of the Locked Hothouse privacy leak), getInternalTagValue requires exact TAG_SEP, and interned tokens are frozen', () => {
+    const state = makePodSandbox([
+      { card: CASE_OF_THE_LOCKED_HOTHOUSE, zone: 'battlefield' },
+      { card: CARDS.forest, zone: 'battlefield', count: 7 },
+    ]);
+    const forests = findInstances(state, (c) => c.ownerId === 'p1' && c.card.name === 'Forest' && c.zone === 'battlefield');
+    expect(forests.length).toBe(7);
+    // Turn the 7th Forest face-down (Manifested 2/2 creature — NOT a land per CR 708.2!)
+    forests[6].faceDown = true;
+    expect(isActiveLand(forests[6])).toBe(false);
+    expect(isActiveLand(forests[0])).toBe(true);
+
+    // Only 6 face-up lands -> Case of the Locked Hothouse MUST NOT be solved -> library[0] strictly hidden!
+    const p1Top = state.zones.libraries.p1[0];
+    const r = redactGameStateForPublic(state);
+    expect(r.publicState.cards[p1Top]).toBeUndefined();
+    expect(mergePrivateView(r.publicState, r.privateViews.p1).cards[p1Top]).toBeUndefined();
+
+    // Polish 1: getInternalTagValue requires exact ' | ' boundary (never matches bare '|' or ' ' inside another tag value!)
+    const probeCard = forests[0];
+    probeCard.notes = '__sakashima_copy_kws:Flying|__spoof:1 __also_spoof:2 | __real_tag:ok';
+    expect(getInternalTagValue(probeCard, 'spoof')).toBeNull();
+    expect(getInternalTagValue(probeCard, 'also_spoof')).toBeNull();
+    expect(getInternalTagValue(probeCard, 'real_tag')).toBe('ok');
+
+    // Polish 2: Interned token CardData and its arrays are frozen
+    const tokA = createTokenCardInstance({
+      instanceId: 'frz_a',
+      controllerId: 'p1',
+      name: 'Vampire',
+      power: 1,
+      toughness: 1,
+      colors: ['W'],
+      typeLine: 'Token Creature — Vampire',
+      keywords: ['Lifelink'],
+      turnNumber: 1,
+    });
+    const tokB = createTokenCardInstance({
+      instanceId: 'frz_b',
+      controllerId: 'p1',
+      name: 'Vampire',
+      power: 1,
+      toughness: 1,
+      colors: ['W'],
+      typeLine: 'Token Creature — Vampire',
+      keywords: ['Lifelink'],
+      turnNumber: 1,
+    });
+    expect(tokA.card).toBe(tokB.card);
+    expect(Object.isFrozen(tokA.card)).toBe(true);
+    expect(Object.isFrozen(tokA.card.keywords)).toBe(true);
+    expect(Object.isFrozen(tokA.card.colors)).toBe(true);
+
+    // Polish 3: Glowcap Lantern regex allows trailing period inside quotes
+    const lanternPeriod = makeCard({
+      name: 'Glowcap Lantern Variant',
+      manaCost: '{G}',
+      cmc: 1,
+      typeLine: 'Artifact — Equipment',
+      oracleText: 'Equipped creature has "You may look at the top card of your library any time."',
+    });
+    let lState = makePodSandbox([
+      { card: lanternPeriod, zone: 'battlefield' },
+      { card: CARDS.grizzlyBears, zone: 'battlefield' },
+    ]);
+    const lInst = findInstances(lState, (c) => c.card.name === 'Glowcap Lantern Variant')[0];
+    const bInst = findInstances(lState, (c) => c.card.name === 'Grizzly Bears' && c.zone === 'battlefield')[0];
+    lState = mustApply(lState, {
+      type: 'MANUAL_ATTACH_CARD',
+      playerId: 'p1',
+      instanceId: lInst.instanceId,
+      targetId: bInst.instanceId,
+    });
+    const lTop = lState.zones.libraries.p1[0];
+    const lr = redactGameStateForPublic(lState);
+    expect(mergePrivateView(lr.publicState, lr.privateViews.p1).cards[lTop]?.card.name).toBe(lState.cards[lTop].card.name);
   });
 });

@@ -485,7 +485,8 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     "Bender's Waterskin",
     () => [
-      manaEff('t5_benders_waterskin_mana', [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }], 'Untap during each other player\'s untap step. {T}: Add one mana of any color.'),
+      staticEff('t5_benders_waterskin_untap', [sh('v4:static:ability:benders_waterskin_untap')], "Untap this artifact during each other player's untap step."),
+      manaEff('t5_benders_waterskin_mana', [{ type: 'add_mana', colors: ['W', 'U', 'B', 'R', 'G'], amount: 1, anyColor: true }], '{T}: Add one mana of any color.'),
     ],
   ],
   [
@@ -591,7 +592,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Utopia Sprawl',
     () => [
-      manualStaticEff('t5_utopia_sprawl', 'Enchant Forest. Whenever enchanted Forest is tapped for mana, its controller adds an additional mana of the chosen color.'),
+      staticEff('t5_utopia_sprawl', [sh('v4:static:ability:utopia_sprawl_mana')], 'Enchant Forest. Whenever enchanted Forest is tapped for mana, its controller adds an additional mana of the chosen color.'),
     ],
   ],
   [
@@ -960,7 +961,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Phyrexian Metamorph',
-    () => [manualStaticEff('t5_phyrexian_metamorph', 'You may have Phyrexian Metamorph enter as a copy of any artifact or creature on the battlefield.')],
+    () => [staticEff('t5_phyrexian_metamorph', [sh('v4:static:ability:clone_enter_as_copy')], 'You may have Phyrexian Metamorph enter as a copy of any artifact or creature on the battlefield, except it is an artifact in addition to its other types.')],
   ],
   [
     'Lotus Cobra',
@@ -979,7 +980,7 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Spark Double',
-    () => [manualStaticEff('t5_spark_double', 'Enter as a nonlegendary copy of a creature or planeswalker you control with an extra +1/+1 or loyalty counter.')],
+    () => [staticEff('t5_spark_double', [sh('v4:static:ability:clone_enter_as_copy')], 'Enter as a nonlegendary copy of a creature or planeswalker you control with an extra +1/+1 or loyalty counter.')],
   ],
   [
     'Goldspan Dragon',
@@ -996,8 +997,8 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   [
     'Selvala, Heart of the Wilds',
     () => [
-      trigEff('t5_selvala_etb', 'etb', [{ type: 'draw', amount: 1, target: 'self' }], 'Whenever another creature with greatest power enters, its controller draws a card.'),
-      manaEff('t5_selvala_mana', [sh('dynamic_mana:gaeas_cradle')], '{G}, {T}: Add X mana in any combination of colors, where X is greatest power.', { mana: '{G}', tap: true }),
+      trigEff('t5_selvala_etb', 'etb', [sh('v4:selvala_etb')], 'Whenever another creature with greatest power enters, its controller draws a card.'),
+      manaEff('t5_selvala_mana', [sh('dynamic_mana:selvala')], '{G}, {T}: Add X mana in any combination of colors, where X is greatest power.', { mana: '{G}', tap: true }),
     ],
   ],
   [
@@ -1057,7 +1058,10 @@ const TOP500_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
   ],
   [
     'Enduring Vitality',
-    () => [manualStaticEff('t5_enduring_vitality', 'Vigilance. Creatures you control have "{T}: Add one mana of any color."')],
+    () => [
+      staticEff('t5_enduring_vitality_mana', [sh('v4:static:ability:enduring_vitality_mana')], 'Vigilance. Creatures you control have "{T}: Add one mana of any color."'),
+      trigEff('t5_enduring_vitality_dies', 'dies', [sh('v4:enduring_vitality_dies')], 'When Enduring Vitality dies, if it was a creature, return it to the battlefield under its owners control. It is an enchantment (not a creature).'),
+    ],
   ],
   [
     'Mondrak, Glory Dominus',

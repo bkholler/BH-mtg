@@ -25,6 +25,7 @@ import {
 import {
   addYieldedTriggerName,
   arePriorityFlowStatesEqual,
+  canCastSpellAtInstantSpeed,
   cancelYieldMode,
   createDefaultPriorityFlowState,
   evaluatePriorityAutoYield,
@@ -1781,9 +1782,7 @@ export function GameTableView({
           return 'You already used your land drop for this turn.';
         }
       }
-      const isInstantOrFlash =
-        /\binstant\b/i.test(instance.card.typeLine) ||
-        instance.card.keywords.some((k) => k.toLowerCase() === 'flash');
+      const isInstantOrFlash = canCastSpellAtInstantSpeed(gameState, myPlayerId, instance);
       if (!isInstantOrFlash && (!isMyTurn || !isMain || gameState.stack.length > 0)) {
         return `${instance.card.name} is sorcery-speed — advance to your Main Phase with an empty stack (currently ${STEP_LABELS[gameState.step]}).`;
       }
