@@ -4652,8 +4652,9 @@ export function getLegalTargetsForKind(
   batchCacheKey?: object | null
 ): TargetRef[] {
   const refs: TargetRef[] = [];
-  if (kind === 'player') {
+  if (kind === 'player' || kind === 'opponent') {
     for (const p of state.players) {
+      if (kind === 'opponent' && p.id === controllerId) continue;
       if (canTargetPlayer(state, p.id, controllerId, precomputedLayerMap)) {
         refs.push({ type: 'player', playerId: p.id });
       }
@@ -4874,6 +4875,7 @@ export function getLegalTargetsForCardSpell(
   if (
     !isAura(cardInst.card) ||
     kind === 'player' ||
+    kind === 'opponent' ||
     kind === 'any_graveyard_creature' ||
     kind === 'own_graveyard_creature' ||
     kind === 'graveyard_card'
@@ -4912,7 +4914,8 @@ function isValidExplicitTarget(
   isAdventureCast = false
 ): boolean {
   if (ref.type === 'player') {
-    if (reqKind && reqKind !== 'any' && reqKind !== 'player') return false;
+    if (reqKind && reqKind !== 'any' && reqKind !== 'player' && reqKind !== 'opponent') return false;
+    if (reqKind === 'opponent' && ref.playerId === controllerId) return false;
     return canTargetPlayer(state, ref.playerId, controllerId, precomputedLayerMap);
   }
   if (ref.type === 'stack') {
@@ -9063,17 +9066,27 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           return fail(`Select between ${choice.minSelections} and ${choice.maxSelections} target(s).`);
         }
         const stackItem = next.stack.find((s) => s.id === choice.stackItemId);
+        let chainedModalTargetChoice: GameState['pendingChoice'] = null;
         if (stackItem) {
           const targets: TargetRef[] = [];
           for (const selId of selected) {
             const opt = choice.options.find((o) => o.id === selId);
             if (opt?.target) targets.push(opt.target);
           }
-          stackItem.targets = targets;
+          const isChainedModalTarget = choice.id.startsWith('choice_target_m');
+          if (isChainedModalTarget) {
+            stackItem.targets = [...stackItem.targets, ...targets];
+          } else {
+            stackItem.targets = targets;
+          }
           // Propagate chosen targets onto any Unbound Flourishing copies created without explicit targets
           for (const s of next.stack) {
-            if (s.id.startsWith(`${stackItem.id}_unbound_copy_`) && s.targets.length === 0) {
-              s.targets = targets.map((t) => ({ ...t }));
+            if (s.id.startsWith(`${stackItem.id}_unbound_copy_`)) {
+              if (isChainedModalTarget) {
+                s.targets = [...s.targets, ...targets.map((t) => ({ ...t }))];
+              } else if (s.targets.length === 0) {
+                s.targets = targets.map((t) => ({ ...t }));
+              }
             }
           }
           for (const ref of targets) {
@@ -9106,8 +9119,60 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
             enforceWardOnTargets(next, choiceActor, targets, stackItem, events, null);
           }
           fireVadmirCrimeTriggers(next, choice.playerId, targets, events);
+
+          // Check for queued subsequent modal target prompts (e.g. Grab the Reins interactive Entwine!)
+          if (isChainedModalTarget) {
+            const srcCard = next.cards[stackItem.sourceInstanceId];
+            const queueKey = `pending_modal_target_kinds_${stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+            const rawQueue = srcCard ? getInternalTagValue(srcCard, queueKey) : null;
+            if (srcCard && rawQueue) {
+              const queue = rawQueue.split(',').map((s) => s.trim()).filter(Boolean) as RequiredTargetKind[];
+              const nextReqKind = queue.shift();
+              if (queue.length > 0) {
+                setInternalTag(srcCard, queueKey, queue.join(','));
+              } else {
+                removeInternalTag(srcCard, queueKey);
+              }
+              if (nextReqKind) {
+                const nextLegal = getLegalTargetsForKind(
+                  next,
+                  choice.playerId,
+                  nextReqKind,
+                  undefined,
+                  stackItem.id
+                );
+                if (nextLegal.length > 0) {
+                  chainedModalTargetChoice = {
+                    id: `choice_target_m${stackItem.targets.length}_${next.actionSequence}_${next.stack.length}`,
+                    kind: 'targeting',
+                    playerId: choice.playerId,
+                    prompt: `Choose next target for ${stackItem.cardName}`,
+                    sourceInstanceId: stackItem.sourceInstanceId,
+                    stackItemId: stackItem.id,
+                    cardName: stackItem.cardName,
+                    minSelections: 1,
+                    maxSelections: 1,
+                    options: nextLegal.map((t, idx) => ({
+                      id: `tgt_${idx}`,
+                      label:
+                        t.type === 'card'
+                          ? next.cards[t.instanceId]?.card.name ?? t.instanceId
+                          : t.type === 'player'
+                          ? next.players.find((p) => p.id === t.playerId)?.name ?? t.playerId
+                          : next.stack.find((s) => s.id === t.stackItemId)?.cardName ?? t.stackItemId,
+                      target: t,
+                      instanceId: t.type === 'card' ? t.instanceId : undefined,
+                    })),
+                    ...(deferredTriggerOrderIds.length > 0
+                      ? { deferredTriggerOrderIds }
+                      : {}),
+                  };
+                }
+              }
+            }
+          }
         }
-        next.pendingChoice = null;
+        next.pendingChoice = chainedModalTargetChoice;
         events.push(`Targets chosen for ${choice.cardName ?? 'spell'}.`);
         break;
       }
@@ -9454,6 +9519,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         let nextCompiledEffects = stackItem?.compiledEffects;
         let modalLegalTargets: TargetRef[] = [];
         let needsModalTarget = false;
+        const queuedModalTargetKinds: RequiredTargetKind[] = [];
         let interactiveEntwinePlan: ReturnType<typeof computeAutoTapPlan> = null;
         let interactiveEntwineCost: ReturnType<typeof parseManaCost> | null = null;
         if (
@@ -9509,6 +9575,8 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
                 if (!needsModalTarget) {
                   modalLegalTargets = legalForClause;
                   needsModalTarget = true;
+                } else {
+                  queuedModalTargetKinds.push(reqSingle);
                 }
               }
             }
@@ -9578,6 +9646,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
               !nextCompiledEffects.every((e) => e.actions.every((a) => a.type === 'manual_fallback'));
             if (hasAutomated) {
               stackItem.requiresManualResolution = false;
+              if (stackItem.automationTier === 'manual' || stackItem.automationTier === 'partial') {
+                stackItem.automationTier = 'compiled';
+              }
             }
           }
           // Propagate chosen modes & compiled effects to any Unbound Flourishing copies pushed alongside this spell!
@@ -9585,11 +9656,22 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           const copyResEffects = nextCompiledEffects
             ? nextCompiledEffects.filter((e) => e.timing === 'spell_resolution')
             : undefined;
+          const copyHasAutomated = Boolean(
+            copyResEffects &&
+              copyResEffects.length > 0 &&
+              !copyResEffects.every((e) => e.actions.every((a) => a.type === 'manual_fallback'))
+          );
           for (const s of next.stack) {
             if (s.id.startsWith(copyPrefix)) {
               s.chosenModes = [...chosenIndices];
               if (copyResEffects && copyResEffects.length > 0) {
                 s.compiledEffects = copyResEffects;
+                if (copyHasAutomated) {
+                  s.requiresManualResolution = false;
+                  if (s.automationTier === 'manual' || s.automationTier === 'partial') {
+                    s.automationTier = 'compiled';
+                  }
+                }
               }
             }
           }
@@ -9599,8 +9681,18 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
         // CR 601.2c: If chosen mode(s) require a target and none was supplied yet, open a targeting PendingChoice!
         if (stackItem && needsModalTarget && modalLegalTargets.length > 0) {
+          if (queuedModalTargetKinds.length > 0) {
+            const srcCard = next.cards[stackItem.sourceInstanceId];
+            if (srcCard) {
+              const queueKey = `pending_modal_target_kinds_${stackItem.id.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+              setInternalTag(srcCard, queueKey, queuedModalTargetKinds.join(','));
+            }
+          }
           next.pendingChoice = {
-            id: `choice_target_${next.actionSequence}_${next.stack.length}`,
+            id:
+              queuedModalTargetKinds.length > 0
+                ? `choice_target_m0_${next.actionSequence}_${next.stack.length}`
+                : `choice_target_${next.actionSequence}_${next.stack.length}`,
             kind: 'targeting',
             playerId: choice.playerId,
             prompt: `Choose target for ${stackItem.cardName}`,
@@ -10947,6 +11039,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
               if (ref.type === 'player') {
                 const modeTargetsPlayer =
                   ms.reqKind === 'player' ||
+                  ms.reqKind === 'opponent' ||
                   ms.reqKind === 'any' ||
                   (ms.reqKind === null && /\btarget\s+(?:player|opponent)\b/i.test(ms.clause));
                 if (!modeTargetsPlayer) return false;
@@ -10955,6 +11048,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
               const modeTargetsCard =
                 (ms.reqKind !== null &&
                   ms.reqKind !== 'player' &&
+                  ms.reqKind !== 'opponent' &&
                   ms.reqKind !== 'spell' &&
                   ms.reqKind !== 'spell_or_ability' &&
                   ms.reqKind !== 'noncreature_spell' &&
@@ -11722,6 +11816,14 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         events,
       });
 
+      const effectiveHasAutomatedModal =
+        Boolean(modalSpec && action.chosenModes && action.chosenModes.length > 0) &&
+        effectiveEffects.length > 0 &&
+        !effectiveEffects.every((e) => e.actions.every((a) => a.type === 'manual_fallback'));
+      const effectiveStackTier =
+        effectiveHasAutomatedModal && (compiled.tier === 'manual' || compiled.tier === 'partial')
+          ? 'compiled'
+          : compiled.tier;
       const stackItem: StackItem = {
         id: `stk_${next.actionSequence}_${cardInst.instanceId}`,
         kind: 'spell',
@@ -11735,9 +11837,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           rawCost.xCount > 0 || action.xValue !== undefined || needsBlightXCost
             ? xValue
             : undefined,
-        automationTier: compiled.tier,
+        automationTier: effectiveStackTier,
         compiledEffects: effectiveEffects,
-        requiresManualResolution: compiled.tier === 'manual',
+        requiresManualResolution: effectiveStackTier === 'manual',
         createdAtTurn: next.turnNumber,
       };
       next.stack.push(stackItem);

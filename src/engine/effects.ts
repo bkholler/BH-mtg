@@ -9974,6 +9974,7 @@ function hasAnyLegalTargetOnResolution(
       : undefined);
   for (const ref of stackItem.targets) {
     if (ref.type === 'player') {
+      if (reqKind === 'opponent' && ref.playerId === stackItem.controllerId) continue;
       if (
         state.players.some((p) => p.id === ref.playerId && !p.eliminated) &&
         canTargetPlayer(state, ref.playerId, stackItem.controllerId, getResLayerMap())
@@ -11189,6 +11190,7 @@ export type RequiredTargetKind =
   | 'forest'
   | 'own_permanent'
   | 'player'
+  | 'opponent'
   | 'vehicle'
   | 'creature_or_vehicle'
   | 'creature_or_planeswalker'
@@ -11424,7 +11426,8 @@ export function getRequiredTargetKind(
         if (/\btarget\s+(?:[a-z]+\s+)?permanent\b/.test(mt)) return 'permanent';
         if (/\btarget\s+(?:[a-z]+\s+)?artifact\b/.test(mt)) return 'artifact';
         if (/\btarget\s+(?:[a-z]+\s+)?enchantment\b/.test(mt)) return 'enchantment';
-        if (/\btarget\s+(?:[a-z]+\s+)?(?:player|opponent)\b/.test(mt)) return 'player';
+        if (/\btarget\s+(?:[a-z]+\s+)?opponent\b/.test(mt)) return 'opponent';
+        if (/\btarget\s+(?:[a-z]+\s+)?player\b/.test(mt)) return 'player';
       }
     }
   }

@@ -1567,9 +1567,9 @@ function chooseTargetForBotSpell(
     return null;
   }
 
-  if (reqKind === 'player') {
+  if (reqKind === 'player' || reqKind === 'opponent') {
     // Paradox Haze grants the enchanted player an extra upkeep — always enchant SELF!
-    if (card.card.name.trim().toLowerCase() === 'paradox haze') {
+    if (reqKind === 'player' && card.card.name.trim().toLowerCase() === 'paradox haze') {
       const selfRef = legalTargets.find((r) => r.type === 'player' && r.playerId === botId);
       if (selfRef) return [selfRef];
     }
@@ -1756,8 +1756,9 @@ function chooseTargetsForAbilityEffects(
     reqKind === 'forest' ||
     isPositiveTargetSpell(abilityCard, compiledEffects);
 
-  if (reqKind === 'player') {
+  if (reqKind === 'player' || reqKind === 'opponent') {
     if (
+      reqKind === 'player' &&
       /\b(?:draws?|gains?\s+\d+\s+life|looks?\s+at\s+the\s+top)\b/i.test(abilityCard.oracleText ?? '') &&
       !/\bloses?\b/i.test(abilityCard.oracleText ?? '')
     ) {

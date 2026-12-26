@@ -3283,7 +3283,7 @@ export function parseV4EffectClause(clause: string, card: CardData): CompiledEff
     return [{ type: 'scripted_handler', scriptId: `v4:spell_copy:${scope}:1` }];
   }
   if (/^change\s+the\s+target\s+of\s+target\s+spell(?:\s+or\s+ability)?\s+with\s+a\s+single\s+target$/i.test(optSelf)) {
-    return [{ type: 'scripted_handler', scriptId: 'v4:noop:choose_type' }];
+    return [{ type: 'scripted_handler', scriptId: 'deflecting_swat' }];
   }
   const v4TokenCopy = optSelf.match(
     /^create\s+(a|an|two|\d+)\s+(tapped(?:\s+and\s+attacking)?\s+)?tokens?\s+that(?:'s|\s+is|\s+are)\s+(?:a\s+)?cop(?:y|ies)\s+of\s+(it|that\s+creature|that\s+permanent|this\s+creature|this\s+artifact|~|[a-z0-9\s,'-]+?)(?:,\s*except\s+it\s+isn't\s+legendary)?$/i

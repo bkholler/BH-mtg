@@ -10,8 +10,9 @@ import {
 } from '@/engine';
 import { compileModalModeClauses } from '@/engine/compiler';
 import { parseModalChoices } from '@/engine/cardUtils';
+import { getRequiredTargetKind } from '@/engine/effects';
 import { getLegalModalModeIndices } from '@/engine/reducer';
-import { moveCardToZone, runStateBasedActions } from '@/engine/sba';
+import { moveCardToZone, runStateBasedActions, setInternalTag } from '@/engine/sba';
 
 function mkCard(overrides: Partial<CardData> & { name: string }): CardData {
   return {
@@ -892,5 +893,564 @@ describe('Interactive Modal Choice Parity — All 11 fdtomlin Modal Spells (0 ma
         ).toBe(false);
       }
     }
+  });
+});
+
+describe('Round 2 Adversarial Review Regression Suite (All 7 P0/P1 & 5 P2 Items)', () => {
+  it('[P0 #1] Dihada (-3) obeys CR 712.8a front-face-only Legendary check for DFC/MDFC cards & logs post-replacement Treasure count', () => {
+    let state = setupMainPhase();
+    const dihadaId = addCard(state, DIHADA_CARD, 'battlefield', 'p1', { counters: { loyalty: 5 } });
+    // Non-legendary front face / Legendary back face -> MUST go to graveyard and create 1 Treasure!
+    const westvale = addCard(
+      state,
+      mkCard({
+        name: 'Westvale Abbey // Ormendahl, Profane Prince',
+        typeLine: 'Land // Legendary Creature — Demon',
+        layout: 'transform',
+        cardFaces: [
+          { name: 'Westvale Abbey', manaCost: '', typeLine: 'Land', oracleText: '{T}: Add {C}.', colors: [] },
+          { name: 'Ormendahl, Profane Prince', manaCost: '', typeLine: 'Legendary Creature — Demon', oracleText: 'Flying, lifelink, indestructible, haste', colors: ['B'], power: '9', toughness: '7' },
+        ],
+      }),
+      'library',
+      'p1'
+    );
+    // Legendary front face / Non-legendary back face -> MUST go to hand and create 0 Treasures!
+    const extus = addCard(
+      state,
+      mkCard({
+        name: 'Extus, Oriq Overlord // Awaken the Blood Avatar',
+        typeLine: 'Legendary Creature — Human Warlock // Sorcery',
+        layout: 'modal_dfc',
+        cardFaces: [
+          { name: 'Extus, Oriq Overlord', manaCost: '{1}{W}{B}{B}', typeLine: 'Legendary Creature — Human Warlock', oracleText: 'Double strike', colors: ['W', 'B'], power: '2', toughness: '4' },
+          { name: 'Awaken the Blood Avatar', manaCost: '{6}{B}{R}', typeLine: 'Sorcery', oracleText: 'Each opponent sacrifices a creature.', colors: ['B', 'R'] },
+        ],
+      }),
+      'library',
+      'p1'
+    );
+    addCard(
+      state,
+      mkCard({
+        name: 'Doubling Season',
+        manaCost: '{4}{G}',
+        cmc: 5,
+        typeLine: 'Enchantment',
+        oracleText: 'If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead.',
+        colors: ['G'],
+      }),
+      'battlefield',
+      'p1'
+    );
+    state.zones.libraries.p1 = [westvale, extus];
+
+    state = mustAct(state, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: dihadaId, abilityIndex: 1 });
+    state = resolveAllStackStrict(state);
+
+    expect(state.cards[westvale].zone).toBe('graveyard');
+    expect(state.cards[extus].zone).toBe('hand');
+    // 1 card in GY * Doubling Season = 2 Treasures, and log reports actual 2 Treasures!
+    expect(state.zones.battlefield.filter((id) => state.cards[id]?.card.name === 'Treasure')).toHaveLength(2);
+    expect(state.log.some((e) => e.message.includes('creates 2 Treasure token(s)'))).toBe(true);
+  });
+
+  it('[P0 #2] Untimely Malfunction Mode #1 compiles to real deflecting_swat: illegal on empty stack, redirects Lightning Bolt away from own creature', () => {
+    const untimely = mkCard({
+      name: 'Untimely Malfunction',
+      manaCost: '{1}{R}',
+      cmc: 2,
+      typeLine: 'Instant',
+      oracleText:
+        "Choose one —\n• Destroy target artifact.\n• Change the target of target spell or ability with a single target.\n• One or two target creatures can't block this turn.",
+      colors: ['R'],
+    });
+    const mode1Effs = compileModalModeClauses(untimely, [
+      'Change the target of target spell or ability with a single target.',
+    ]);
+    expect(mode1Effs.flatMap((e) => e.actions)).toEqual([
+      { type: 'scripted_handler', scriptId: 'deflecting_swat' },
+    ]);
+    expect(getRequiredTargetKind(mode1Effs)).toBe('spell_or_ability');
+
+    // Empty board & empty stack -> NO legal modes -> cast rejected!
+    let emptySt = setupMainPhase();
+    const emptySp = addCard(emptySt, untimely, 'hand', 'p1');
+    const modalSpec = parseModalChoices(untimely.oracleText, untimely.typeLine)!;
+    expect(getLegalModalModeIndices(emptySt, 'p1', untimely, modalSpec)).toEqual([]);
+    expect(applyAction(emptySt, { type: 'CAST_SPELL', playerId: 'p1', instanceId: emptySp }).ok).toBe(false);
+
+    // Bob casts Lightning Bolt targeting Alice's Bear -> Alice casts Untimely Malfunction Mode #1 to redirect Bolt!
+    let st = setupMainPhase();
+    const aliceBear = addCard(st, mkCard({ name: 'Alice Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2', colors: ['G'] }), 'battlefield', 'p1');
+    const bobBear = addCard(st, mkCard({ name: 'Bob Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2', colors: ['G'] }), 'battlefield', 'p2');
+    const boltCard = mkCard({
+      name: 'Lightning Bolt',
+      manaCost: '{R}',
+      cmc: 1,
+      typeLine: 'Instant',
+      oracleText: 'Lightning Bolt deals 3 damage to any target.',
+      colors: ['R'],
+    });
+    const boltId = addCard(st, boltCard, 'hand', 'p2');
+    const umId = addCard(st, untimely, 'hand', 'p1');
+
+    // Give priority to p2 to cast Bolt on Alice's Bear
+    st.priorityPlayerIndex = 1;
+    st = mustAct(st, {
+      type: 'CAST_SPELL',
+      playerId: 'p2',
+      instanceId: boltId,
+      targets: [{ type: 'card', instanceId: aliceBear }],
+    });
+    st = mustAct(st, { type: 'PASS_PRIORITY', playerId: 'p2' }); // Priority passes to p1
+    const boltStackId = st.stack[0].id;
+
+    // Alice responds with Untimely Malfunction interactively -> Mode #1 -> targets Bolt!
+    st = mustAct(st, { type: 'CAST_SPELL', playerId: 'p1', instanceId: umId });
+    expect(st.pendingChoice!.options.map((o) => o.id)).toContain('mode_1');
+    st = mustAct(st, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: st.pendingChoice!.id,
+      selectedIds: ['mode_1'],
+    });
+    expect(st.pendingChoice?.kind).toBe('targeting');
+    const boltOpt = st.pendingChoice!.options.find((o) => o.target?.type === 'stack' && o.target.stackItemId === boltStackId)!;
+    expect(boltOpt).toBeDefined();
+    st = mustAct(st, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: st.pendingChoice!.id,
+      selectedIds: [boltOpt.id],
+    });
+    st = resolveAllStackStrict(st);
+    // Bolt was redirected away from Alice's Bear (so Alice's Bear survives, and Bob's Bear or Bob took the 3 damage!)
+    expect(st.cards[aliceBear].zone).toBe('battlefield');
+    expect(st.cards[bobBear].zone === 'graveyard' || st.players[1].life === 37).toBe(true);
+  });
+
+  it('[P0 #3] Pyroblast uses isSpellUncounterable (Lier on stack countered; Cavern of Souls blue creature uncounterable) and respects protection from red', () => {
+    const pyroblast = mkCard({
+      name: 'Pyroblast',
+      manaCost: '{R}',
+      cmc: 1,
+      typeLine: 'Instant',
+      oracleText: "Choose one —\n• Counter target spell if it's blue.\n• Destroy target permanent if it's blue.",
+      colors: ['R'],
+    });
+
+    // 1. Lier, Disciple of the Drowned ON THE STACK CAN be countered by Pyroblast!
+    let stLier = setupMainPhase();
+    const lierCard = mkCard({
+      name: 'Lier, Disciple of the Drowned',
+      manaCost: '{3}{U}{U}',
+      cmc: 5,
+      typeLine: 'Legendary Creature — Human Wizard',
+      power: '3',
+      toughness: '4',
+      oracleText: "Spells can't be countered.\nEach instant and sorcery card in your graveyard has flashback.",
+      colors: ['U'],
+    });
+    const lierId = addCard(stLier, lierCard, 'hand', 'p2');
+    const pyro1 = addCard(stLier, pyroblast, 'hand', 'p1');
+    stLier.activePlayerIndex = 1;
+    stLier.priorityPlayerIndex = 1;
+    stLier = mustAct(stLier, { type: 'CAST_SPELL', playerId: 'p2', instanceId: lierId });
+    stLier = mustAct(stLier, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    const lierStackId = stLier.stack[0].id;
+    stLier = mustAct(stLier, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: pyro1,
+      chosenModes: [0],
+      targets: [{ type: 'stack', stackItemId: lierStackId }],
+    });
+    stLier = resolveAllStackStrict(stLier);
+    expect(stLier.cards[lierId].zone).toBe('graveyard');
+
+    // 2. Blue creature cast with Cavern of Souls (`__cavern_uncounterable:1`) CANNOT be countered by Pyroblast!
+    let stCav = setupMainPhase();
+    const blueCrea = addCard(
+      stCav,
+      mkCard({ name: 'Azure Drake', manaCost: '{3}{U}', cmc: 4, typeLine: 'Creature — Drake', power: '2', toughness: '4', colors: ['U'] }),
+      'hand',
+      'p2'
+    );
+    const pyro2 = addCard(stCav, pyroblast, 'hand', 'p1');
+    stCav.activePlayerIndex = 1;
+    stCav.priorityPlayerIndex = 1;
+    stCav = mustAct(stCav, { type: 'CAST_SPELL', playerId: 'p2', instanceId: blueCrea });
+    setInternalTag(stCav.cards[blueCrea], 'cavern_uncounterable', '1');
+    stCav = mustAct(stCav, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    const drakeStackId = stCav.stack[0].id;
+    stCav = mustAct(stCav, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: pyro2,
+      chosenModes: [0],
+      targets: [{ type: 'stack', stackItemId: drakeStackId }],
+    });
+    stCav = resolveAllStackStrict(stCav);
+    expect(stCav.cards[blueCrea].zone).toBe('battlefield');
+
+    // 3. Protection from red blue permanent is NOT targetable at cast time AND NOT auto-picked on resolution!
+    let stProt = setupMainPhase();
+    const proRedBlue = addCard(
+      stProt,
+      mkCard({
+        name: 'Master of Waves',
+        typeLine: 'Creature — Merfolk Wizard',
+        power: '2',
+        toughness: '1',
+        colors: ['U'],
+        keywords: ['Protection from red'],
+        oracleText: 'Protection from red',
+      }),
+      'battlefield',
+      'p2'
+    );
+    const pyro3 = addCard(stProt, pyroblast, 'hand', 'p1');
+    // Only Pro-Red permanent on board -> cast rejected (no legal target)!
+    expect(applyAction(stProt, { type: 'CAST_SPELL', playerId: 'p1', instanceId: pyro3, chosenModes: [1] }).ok).toBe(false);
+    // Add a non-blue permanent so cast is legal -> targeting prompt MUST exclude Master of Waves, and auto-pick on resolution MUST also skip it!
+    const redPerm = addCard(stProt, mkCard({ name: 'Goblin Guide', typeLine: 'Creature — Goblin', power: '2', toughness: '2', colors: ['R'] }), 'battlefield', 'p2');
+    stProt = mustAct(stProt, { type: 'CAST_SPELL', playerId: 'p1', instanceId: pyro3, chosenModes: [1] });
+    expect(stProt.pendingChoice?.kind).toBe('targeting');
+    expect(stProt.pendingChoice!.options.map((o) => o.instanceId)).toEqual([redPerm]);
+    // Verify resolution auto-pick path with empty targets ALSO skips Pro-Red Master of Waves!
+    stProt.pendingChoice = null;
+    stProt = resolveAllStackStrict(stProt);
+    expect(stProt.cards[proRedBlue].zone).toBe('battlefield');
+    expect(stProt.cards[redPerm].zone).toBe('battlefield');
+  });
+
+  it("[P0 #4] Heliod's Intervention honors Layer-4 Mycosynth Lattice artifacts and NEVER silently retargets an unselected Sol Ring", () => {
+    const heliodCard = mkCard({
+      name: "Heliod's Intervention",
+      manaCost: '{X}{W}{W}',
+      cmc: 2,
+      typeLine: 'Instant',
+      oracleText: 'Choose one —\n• Destroy X target artifacts and/or enchantments.\n• Target player gains twice X life.',
+      colors: ['W'],
+    });
+    let st = setupMainPhase();
+    addCard(
+      st,
+      mkCard({
+        name: 'Mycosynth Lattice',
+        manaCost: '{6}',
+        cmc: 6,
+        typeLine: 'Artifact',
+        oracleText: 'All permanents are artifacts in addition to their other types.',
+      }),
+      'battlefield',
+      'p1'
+    );
+    const oppBear = addCard(st, mkCard({ name: 'Grizzly Bears', typeLine: 'Creature — Bear', power: '2', toughness: '2', colors: ['G'] }), 'battlefield', 'p2');
+    const oppRing = addCard(st, mkCard({ name: 'Sol Ring', typeLine: 'Artifact' }), 'battlefield', 'p2');
+    const hId = addCard(st, heliodCard, 'hand', 'p1');
+
+    st = mustAct(st, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: hId,
+      xValue: 1,
+      chosenModes: [0],
+      targets: [{ type: 'card', instanceId: oppBear }],
+    });
+    st = resolveAllStackStrict(st);
+    expect(st.cards[oppBear].zone).toBe('graveyard');
+    expect(st.cards[oppRing].zone).toBe('battlefield');
+  });
+
+  it('[P0 #5] Return of the Wildspeaker obeys CR 613.3: Changeling under Humility is STILL Human (Mode #0 draws 0, Mode #1 keeps it 1/1)', () => {
+    const wildspeaker = mkCard({
+      name: 'Return of the Wildspeaker',
+      manaCost: '{4}{G}',
+      cmc: 5,
+      typeLine: 'Instant',
+      oracleText:
+        'Choose one —\n• Draw cards equal to the greatest power among non-Human creatures you control.\n• Non-Human creatures you control get +3/+3 until end of turn.',
+      colors: ['G'],
+    });
+    const humilityCard = mkCard({
+      name: 'Humility',
+      manaCost: '{2}{W}{W}',
+      cmc: 4,
+      typeLine: 'Enchantment',
+      oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.',
+      colors: ['W'],
+    });
+    const changelingCard = mkCard({
+      name: 'Universal Automaton',
+      manaCost: '{1}',
+      cmc: 1,
+      typeLine: 'Artifact Creature — Shapeshifter',
+      power: '1',
+      toughness: '1',
+      keywords: ['Changeling'],
+      oracleText: 'Changeling (This card is every creature type.)',
+    });
+
+    // Mode #0 under Humility: Changeling is still Human -> draws 0!
+    let st0 = setupMainPhase();
+    addCard(st0, humilityCard, 'battlefield', 'p2');
+    addCard(st0, changelingCard, 'battlefield', 'p1');
+    const sp0 = addCard(st0, wildspeaker, 'hand', 'p1');
+    const handBefore = st0.zones.hands.p1.length - 1;
+    st0 = mustAct(st0, { type: 'CAST_SPELL', playerId: 'p1', instanceId: sp0 });
+    st0 = mustAct(st0, { type: 'RESOLVE_CHOICE', playerId: 'p1', choiceId: st0.pendingChoice!.id, selectedIds: ['mode_0'] });
+    st0 = resolveAllStackStrict(st0);
+    expect(st0.zones.hands.p1.length).toBe(handBefore);
+
+    // Mode #1 under Humility: Changeling is still Human -> stays 1/1!
+    let st1 = setupMainPhase();
+    addCard(st1, humilityCard, 'battlefield', 'p2');
+    const chId = addCard(st1, changelingCard, 'battlefield', 'p1');
+    const sp1 = addCard(st1, wildspeaker, 'hand', 'p1');
+    st1 = mustAct(st1, { type: 'CAST_SPELL', playerId: 'p1', instanceId: sp1 });
+    st1 = mustAct(st1, { type: 'RESOLVE_CHOICE', playerId: 'p1', choiceId: st1.pendingChoice!.id, selectedIds: ['mode_1'] });
+    st1 = resolveAllStackStrict(st1);
+    expect(getEffectivePowerToughness(st1, chId)?.power).toBe(1);
+    expect(getEffectivePowerToughness(st1, chId)?.toughness).toBe(1);
+  });
+
+  it('[P1 #6] Grab the Reins does NOT untap stolen tapped creature AND interactive Entwine chains Mode 0 + Mode 1 target prompts cleanly', () => {
+    const grabCard = mkCard({
+      name: 'Grab the Reins',
+      manaCost: '{3}{R}',
+      cmc: 4,
+      typeLine: 'Instant',
+      oracleText:
+        "Choose one —\n• Until end of turn, you gain control of target creature and it gains haste.\n• Sacrifice a creature. Grab the Reins deals damage equal to that creature's power to any target.\nEntwine {2}{R}",
+      colors: ['R'],
+    });
+
+    // 1. Stealing a TAPPED creature leaves it TAPPED!
+    let stTap = setupMainPhase();
+    const tappedOpp = addCard(stTap, mkCard({ name: 'Tapped Giant', typeLine: 'Creature — Giant', power: '6', toughness: '6' }), 'battlefield', 'p2', { tapped: true });
+    const grTap = addCard(stTap, grabCard, 'hand', 'p1');
+    stTap = mustAct(stTap, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: grTap,
+      chosenModes: [0],
+      targets: [{ type: 'card', instanceId: tappedOpp }],
+    });
+    stTap = resolveAllStackStrict(stTap);
+    expect(stTap.cards[tappedOpp].controllerId).toBe('p1');
+    expect(stTap.cards[tappedOpp].tapped).toBe(true);
+    expect(getEffectiveKeywords(stTap, tappedOpp)).toContain('Haste');
+
+    // 2. Interactive Entwine (`['mode_0', 'mode_1']`): prompts creature target for Mode 0, THEN chains 'any' target for Mode 1!
+    let stEnt = setupMainPhase();
+    const oppGiant = addCard(stEnt, mkCard({ name: 'Opp Giant', typeLine: 'Creature — Giant', power: '6', toughness: '6' }), 'battlefield', 'p2');
+    const grEnt = addCard(stEnt, grabCard, 'hand', 'p1');
+    stEnt = mustAct(stEnt, { type: 'CAST_SPELL', playerId: 'p1', instanceId: grEnt });
+    expect(stEnt.pendingChoice?.kind).toBe('modal');
+    stEnt = mustAct(stEnt, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: stEnt.pendingChoice!.id,
+      selectedIds: ['mode_0', 'mode_1'],
+    });
+    // Prompt 1: creature target for Mode 0
+    expect(stEnt.pendingChoice?.kind).toBe('targeting');
+    const giantOpt = stEnt.pendingChoice!.options.find((o) => o.instanceId === oppGiant)!;
+    expect(giantOpt).toBeDefined();
+    stEnt = mustAct(stEnt, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: stEnt.pendingChoice!.id,
+      selectedIds: [giantOpt.id],
+    });
+    // Prompt 2 (chained!): 'any' target for Mode 1 -> pick Bob's face (p2)!
+    expect(stEnt.pendingChoice?.kind).toBe('targeting');
+    const bobOpt = stEnt.pendingChoice!.options.find((o) => o.target?.type === 'player' && o.target.playerId === 'p2')!;
+    expect(bobOpt).toBeDefined();
+    stEnt = mustAct(stEnt, {
+      type: 'RESOLVE_CHOICE',
+      playerId: 'p1',
+      choiceId: stEnt.pendingChoice!.id,
+      selectedIds: [bobOpt.id],
+    });
+    expect(stEnt.pendingChoice).toBeNull();
+    stEnt = resolveAllStackStrict(stEnt);
+    expect(stEnt.cards[oppGiant].zone).toBe('graveyard');
+    expect(stEnt.players[1].life).toBe(34);
+  });
+
+  it('[P1 #7] Your Temple Is Under Attack Mode #1 strictly requires opponent target (rejects self, offers only opponents, blocked by Leyline of Sanctity)', () => {
+    const templeCard = mkCard({
+      name: 'Your Temple Is Under Attack',
+      manaCost: '{2}{W}',
+      cmc: 3,
+      typeLine: 'Instant',
+      oracleText:
+        'Choose one —\n• Pray for Protection — Creatures you control gain indestructible until end of turn.\n• Strike a Deal — You and target opponent each draw two cards.',
+      colors: ['W'],
+    });
+
+    // 1. Self-targeting Mode #1 is rejected!
+    let stSelf = setupMainPhase();
+    const spSelf = addCard(stSelf, templeCard, 'hand', 'p1');
+    const selfCast = applyAction(stSelf, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: spSelf,
+      chosenModes: [1],
+      targets: [{ type: 'player', playerId: 'p1' }],
+    });
+    expect(selfCast.ok).toBe(false);
+
+    // 2. Interactive Mode #1 targeting prompt offers ONLY opponent p2 (never p1)!
+    let stInt = setupMainPhase();
+    const spInt = addCard(stInt, templeCard, 'hand', 'p1');
+    stInt = mustAct(stInt, { type: 'CAST_SPELL', playerId: 'p1', instanceId: spInt });
+    stInt = mustAct(stInt, { type: 'RESOLVE_CHOICE', playerId: 'p1', choiceId: stInt.pendingChoice!.id, selectedIds: ['mode_1'] });
+    expect(stInt.pendingChoice?.kind).toBe('targeting');
+    const offeredPlayerIds = stInt.pendingChoice!.options.map((o) => (o.target?.type === 'player' ? o.target.playerId : null));
+    expect(offeredPlayerIds).toEqual(['p2']);
+
+    // 3. With Leyline of Sanctity on Bob -> Mode #1 is NOT legal!
+    let stLey = setupMainPhase();
+    addCard(
+      stLey,
+      mkCard({
+        name: 'Leyline of Sanctity',
+        manaCost: '{2}{W}{W}',
+        cmc: 4,
+        typeLine: 'Enchantment',
+        oracleText: 'You have hexproof.',
+        colors: ['W'],
+      }),
+      'battlefield',
+      'p2'
+    );
+    const modalSpec = parseModalChoices(templeCard.oracleText, templeCard.typeLine)!;
+    expect(getLegalModalModeIndices(stLey, 'p1', templeCard, modalSpec)).toEqual([0]);
+  });
+
+  it('[P2 #9-#12] Flavor guard, Rakdos Charm #0 player target, Dawn Charm #2 targets-you filter, Dihada +2 vs later Final Showdown, and Elspeth -3 Umbra Armor', () => {
+    // P2 #9: Mechanical gating prefix ("Threshold — ") is NOT stripped!
+    const threshCard = mkCard({ name: 'Test Modal', typeLine: 'Instant', oracleText: '' });
+    const threshEffs = compileModalModeClauses(threshCard, ['Threshold — If seven or more cards are in your graveyard, draw three cards.']);
+    expect(threshEffs.some((e) => e.actions.some((a) => a.type === 'manual_fallback'))).toBe(true);
+
+    // P2 #10: Rakdos Charm Mode #0 requires 'player' target
+    const rakdosCard = mkCard({ name: 'Rakdos Charm', typeLine: 'Instant', oracleText: '' });
+    const rcMode0 = compileModalModeClauses(rakdosCard, ["Exile target player's graveyard."]);
+    expect(getRequiredTargetKind(rcMode0)).toBe('player');
+
+    // P2 #11: Dawn Charm Mode #2 counters Lightning Bolt targeting you, NOT Lightning Bolt targeting a creature!
+    const dawnCharm = mkCard({
+      name: 'Dawn Charm',
+      manaCost: '{1}{W}',
+      cmc: 2,
+      typeLine: 'Instant',
+      oracleText:
+        'Choose one —\n• Prevent all combat damage that would be dealt this turn.\n• Regenerate target creature.\n• Counter target spell that targets you.',
+      colors: ['W'],
+    });
+    const boltCard = mkCard({
+      name: 'Lightning Bolt',
+      manaCost: '{R}',
+      cmc: 1,
+      typeLine: 'Instant',
+      oracleText: 'Lightning Bolt deals 3 damage to any target.',
+      colors: ['R'],
+    });
+
+    // Bolt targeting Alice -> Dawn Charm Mode #2 counters it!
+    let stDcHit = setupMainPhase();
+    const boltFace = addCard(stDcHit, boltCard, 'hand', 'p2');
+    const dcHit = addCard(stDcHit, dawnCharm, 'hand', 'p1');
+    stDcHit.priorityPlayerIndex = 1;
+    stDcHit = mustAct(stDcHit, { type: 'CAST_SPELL', playerId: 'p2', instanceId: boltFace, targets: [{ type: 'player', playerId: 'p1' }] });
+    stDcHit = mustAct(stDcHit, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    stDcHit = mustAct(stDcHit, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: dcHit,
+      chosenModes: [2],
+      targets: [{ type: 'stack', stackItemId: stDcHit.stack[0].id }],
+    });
+    stDcHit = resolveAllStackStrict(stDcHit);
+    expect(stDcHit.players[0].life).toBe(40);
+
+    // Bolt targeting a creature -> Dawn Charm Mode #2 does NOT counter it!
+    let stDcMiss = setupMainPhase();
+    const bearTgt = addCard(stDcMiss, mkCard({ name: 'Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    const boltCrea = addCard(stDcMiss, boltCard, 'hand', 'p2');
+    const dcMiss = addCard(stDcMiss, dawnCharm, 'hand', 'p1');
+    stDcMiss.priorityPlayerIndex = 1;
+    stDcMiss = mustAct(stDcMiss, { type: 'CAST_SPELL', playerId: 'p2', instanceId: boltCrea, targets: [{ type: 'card', instanceId: bearTgt }] });
+    stDcMiss = mustAct(stDcMiss, { type: 'PASS_PRIORITY', playerId: 'p2' });
+    stDcMiss = mustAct(stDcMiss, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: dcMiss,
+      chosenModes: [2],
+      targets: [{ type: 'stack', stackItemId: stDcMiss.stack[0].id }],
+    });
+    stDcMiss = resolveAllStackStrict(stDcMiss);
+    expect(stDcMiss.cards[bearTgt].zone).toBe('graveyard');
+
+    // P2 #12a: Dihada +2 vs later Final Showdown [0] (later Layer 6 ability removal strips Dihada's granted keywords!)
+    let stFs = setupMainPhase();
+    const dihadaFs = addCard(stFs, DIHADA_CARD, 'battlefield', 'p1', { counters: { loyalty: 5 } });
+    const legFs = addCard(stFs, mkCard({ name: 'Isamaru, Hound of Konda', typeLine: 'Legendary Creature — Dog', power: '2', toughness: '2', colors: ['W'] }), 'battlefield', 'p1');
+    const finalShowdown = addCard(
+      stFs,
+      mkCard({
+        name: 'Final Showdown',
+        manaCost: '{W}',
+        cmc: 1,
+        typeLine: 'Instant',
+        oracleText: 'Spree\n+ {1} — All creatures lose all abilities until end of turn.\n+ {1} — Choose a creature you control. It gains indestructible until end of turn.\n+ {3}{W}{W} — Destroy all creatures.',
+        colors: ['W'],
+      }),
+      'hand',
+      'p1'
+    );
+    stFs = mustAct(stFs, {
+      type: 'ACTIVATE_ABILITY',
+      playerId: 'p1',
+      instanceId: dihadaFs,
+      abilityIndex: 0,
+      targets: [{ type: 'card', instanceId: legFs }],
+    });
+    stFs = resolveAllStackStrict(stFs);
+    expect(getEffectiveKeywords(stFs, legFs)).toEqual(expect.arrayContaining(['Vigilance', 'Lifelink', 'Indestructible']));
+    stFs = mustAct(stFs, { type: 'CAST_SPELL', playerId: 'p1', instanceId: finalShowdown, chosenModes: [0] });
+    stFs = resolveAllStackStrict(stFs);
+    expect(getEffectiveKeywords(stFs, legFs)).not.toContain('Indestructible');
+    expect(getEffectiveKeywords(stFs, legFs)).not.toContain('Vigilance');
+    expect(getEffectiveKeywords(stFs, legFs)).not.toContain('Lifelink');
+
+    // P2 #12b: Elspeth -3 vs Umbra Armor -> Aura destroyed instead of 5/5 creature, creature survives, log reports 0 destroyed!
+    let stUmbra = setupMainPhase();
+    const elspethUmbra = addCard(stUmbra, ELSPETH_CARD, 'battlefield', 'p1', { counters: { loyalty: 4 } });
+    const bigCrea = addCard(stUmbra, mkCard({ name: 'Craw Wurm', typeLine: 'Creature — Wurm', power: '6', toughness: '4', colors: ['G'] }), 'battlefield', 'p2');
+    const hyenaUmbra = addCard(
+      stUmbra,
+      mkCard({
+        name: 'Hyena Umbra',
+        manaCost: '{W}',
+        cmc: 1,
+        typeLine: 'Enchantment — Aura',
+        oracleText: 'Enchant creature\nEnchanted creature gets +1/+1 and has first strike.\nUmbra armor',
+        keywords: ['Umbra armor'],
+        colors: ['W'],
+      }),
+      'battlefield',
+      'p2',
+      { attachedTo: bigCrea }
+    );
+    stUmbra = mustAct(stUmbra, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: elspethUmbra, abilityIndex: 1 });
+    stUmbra = resolveAllStackStrict(stUmbra);
+    expect(stUmbra.cards[bigCrea].zone).toBe('battlefield');
+    expect(stUmbra.cards[hyenaUmbra].zone).toBe('graveyard');
   });
 });

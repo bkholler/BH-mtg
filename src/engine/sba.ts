@@ -2609,9 +2609,10 @@ export function moveCardToZone(
     removeInternalTag(card, 'locke_castable');
     removeInternalTag(card, 'harmonize_eot');
   }
-  // Clear `cast_via_harmonize` whenever a spell leaves the stack (CR 702.180a / 400.7)
+  // Clear `cast_via_harmonize` & queued modal target tags whenever a spell leaves the stack (CR 702.180a / 400.7)
   if (fromZone === 'stack' && replacedZone !== 'stack') {
     removeInternalTag(card, 'cast_via_harmonize');
+    removeInternalTagsByPrefix(card, 'pending_modal_target_kinds_');
   }
   // Clear battlefield-only Wave F2 continuous effect & per-turn object tags on departure (CR 400.7)
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield') {

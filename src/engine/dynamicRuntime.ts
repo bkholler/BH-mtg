@@ -15,6 +15,7 @@ import {
   getActiveFaceTypeLine,
   getEffectiveKeywords,
   getEffectivePowerToughness,
+  getFrontFaceTypeLine,
   getSelectedModeClauses,
   hasActiveLayerEffects,
   hasKeyword,
@@ -62,6 +63,7 @@ import {
   applyTokenReplacements,
   applyZoneChangeReplacements,
   evaluateEnteredTapped,
+  hasBattlefieldCreatureSubtype,
   isPhasedOut,
 } from './replacements';
 import { nextInt, shuffleArray } from './rng';
@@ -195,7 +197,8 @@ export type DynamicRequiredTargetKind =
   | 'any'
   | 'own_creature'
   | 'own_planeswalker'
-  | 'player';
+  | 'player'
+  | 'opponent';
 
 export interface DynamicStaticPTOptions {
   /** Skip star/star CDAs already computed by `layers.ts` (`evaluateCdaStarValue`) to avoid double-counting. */
@@ -2808,14 +2811,7 @@ export function evaluateDynamicMetric(
       if (!c || isPhasedOutFast(c) || c.controllerId !== controllerId) continue;
       const isC = lm?.[id] ? lm[id].isCreature : isActiveCreature(c, state.turnNumber);
       if (!isC) continue;
-      const kws = lm?.[id]?.keywords ?? getEffectiveKeywords(state, id, lm);
-      const isChangeling = hasKeyword(kws, 'changeling') || (!lm?.[id]?.abilitiesRemoved && hasPrintedChangeling(c.card));
-      const hasExcluded =
-        isChangeling ||
-        (lm?.[id]
-          ? lm[id].subtypes.some((s) => s.toLowerCase() === excludedSub)
-          : hasSubtype(c.card, excludedSub, state, controllerId));
-      if (hasExcluded) continue;
+      if (hasBattlefieldCreatureSubtype(state, c, excludedSub, lm)) continue;
       const pow = lm?.[id]?.power ?? readPow(c);
       best = Math.max(best, pow);
     }
@@ -6109,7 +6105,8 @@ export function getRequiredTargetForDynamicScriptId(
       return 'creature';
     }
     if (cmd === 'f3_selfless_samurai_indestructible') return 'own_creature';
-    if (cmd === 'f3_you_and_target_draw' || cmd === 'f3_target_player_gain_2x_life') return 'player';
+    if (cmd === 'f3_you_and_target_draw') return arg1 === 'opponent' ? 'opponent' : 'player';
+    if (cmd === 'f3_target_player_gain_2x_life') return 'player';
     if (cmd === 'f3_cant_block_eot') return arg1 === 'target_creature' ? 'creature' : null;
     if (cmd === 'f3_counter_if_color') return 'spell';
     if (cmd === 'f3_destroy_perm_if_color') return 'permanent';
@@ -12674,38 +12671,33 @@ function executeDynamicInternal(
         const xDestLayerMap = hasActiveLayerEffects(state)
           ? evaluateContinuousEffects(state, { battlefieldOnly: true })
           : null;
+        const srcProt = buildStackSourceForProtection(sourceInst, stackItem, controllerId);
+        const isLegalArtOrEnch = (c: CardInstance | undefined): boolean => {
+          if (!c || c.zone !== 'battlefield' || isPhasedOut(c)) return false;
+          const isArt = xDestLayerMap?.[c.instanceId] ? xDestLayerMap[c.instanceId].isArtifact : isArtifact(c.card);
+          const isEnch = xDestLayerMap?.[c.instanceId] ? xDestLayerMap[c.instanceId].isEnchantment : isEnchantment(c.card);
+          if (!isArt && !isEnch) return false;
+          if (!canTargetPermanent(state, c.instanceId, controllerId, xDestLayerMap)) return false;
+          if (srcProt && sourceBlockedByTargetProtection(state, srcProt, c.instanceId, xDestLayerMap)) return false;
+          return true;
+        };
         const chosenTargets: CardInstance[] = [];
         for (const ref of stackItem.targets) {
           if (chosenTargets.length >= x) break;
           if (ref.type !== 'card') continue;
           const c = state.cards[ref.instanceId];
-          if (
-            c &&
-            c.zone === 'battlefield' &&
-            !isPhasedOut(c) &&
-            (isArtifact(c.card) || isEnchantment(c.card)) &&
-            canTargetPermanent(state, c.instanceId, controllerId, xDestLayerMap)
-          ) {
+          if (c && !chosenTargets.includes(c) && isLegalArtOrEnch(c)) {
             chosenTargets.push(c);
           }
         }
-        if (chosenTargets.length === 0) {
+        if (chosenTargets.length === 0 && stackItem.targets.length === 0) {
           const oppCands = state.zones.battlefield
             .map((id) => state.cards[id])
-            .filter(
-              (c): c is CardInstance =>
-                Boolean(
-                  c &&
-                    !isPhasedOut(c) &&
-                    c.controllerId !== controllerId &&
-                    (isArtifact(c.card) || isEnchantment(c.card)) &&
-                    canTargetPermanent(state, c.instanceId, controllerId, xDestLayerMap)
-                )
-            );
+            .filter((c): c is CardInstance => Boolean(c && c.controllerId !== controllerId && isLegalArtOrEnch(c)));
           chosenTargets.push(...oppCands.slice(0, x));
         }
         // If no mode was explicitly chosen and there are 0 artifacts/enchantments to destroy, fall back to Mode 1 (gain 2X life)!
-        if (chosenTargets.length === 0 && !stackItem.chosenModes?.length) {
+        if (chosenTargets.length === 0 && stackItem.targets.length === 0 && !stackItem.chosenModes?.length) {
           const tgtP = findTargetPlayer(state, stackItem.targets, controllerId, false) ?? controller;
           applyLifeDelta(state, tgtP.id, x * 2, events, cb);
           return true;
@@ -12713,7 +12705,7 @@ function executeDynamicInternal(
         const nonIndest = chosenTargets.filter(
           (c) => !hasKeyword(getEffectiveKeywords(state, c.instanceId, xDestLayerMap), 'indestructible')
         );
-        destroyPermanentsSimultaneously(state, nonIndest, events, cb);
+        destroyPermanentsSimultaneously(state, nonIndest, events, cb, controllerId);
         return true;
       }
 
@@ -17518,10 +17510,11 @@ function executeDynamicInternal(
             toDestroy.push(c);
           }
         }
-        if (toDestroy.length > 0) {
-          destroyPermanentsSimultaneously(state, toDestroy, events, cb, controllerId);
-        }
-        events.push(`Elspeth, Sun's Champion (-3) destroys ${toDestroy.length} creature(s) with power 4 or greater.`);
+        const destroyedCount =
+          toDestroy.length > 0
+            ? destroyPermanentsSimultaneously(state, toDestroy, events, cb, controllerId)
+            : 0;
+        events.push(`Elspeth, Sun's Champion (-3) destroys ${destroyedCount} creature(s) with power 4 or greater.`);
         return true;
       }
 
@@ -17738,7 +17731,7 @@ function executeDynamicInternal(
       }
 
       case 'grab_the_reins': {
-        // Choose one — (0) Gain control of target creature until EOT, untap, haste;
+        // Choose one — (0) Until end of turn, you gain control of target creature and it gains haste (does NOT untap!);
         // or (1) Sacrifice a creature. Grab the Reins deals damage equal to that creature's power to any target.
         const modes = stackItem.chosenModes && stackItem.chosenModes.length > 0 ? stackItem.chosenModes : [0];
         const lm = hasActiveLayerEffects(state)
@@ -17746,14 +17739,17 @@ function executeDynamicInternal(
           : null;
         let stolenId: string | null = null;
         if (modes.includes(0)) {
-          const tgt = findTargetPermanentForFilter(state, stackItem.targets, controllerId, stackItem.sourceInstanceId, 'creature', false);
+          const mode0Targets = stackItem.targets.length > 0 ? [stackItem.targets[0]] : [];
+          const tgt = findTargetPermanentForFilter(state, mode0Targets, controllerId, stackItem.sourceInstanceId, 'creature', false);
           if (tgt) {
             if (tgt.controllerId !== controllerId) {
-              setInternalTag(tgt, 'return_control_eot', tgt.controllerId);
+              if (getInternalTagValue(tgt, 'return_control_eot') === null) {
+                setInternalTag(tgt, 'return_control_eot', tgt.controllerId);
+              }
               tgt.controllerId = controllerId;
+              tgt.summoningSick = true;
               removePermanentFromCombat(state, tgt.instanceId);
             }
-            tgt.tapped = false;
             tgt.tempGrantedKeywords = Array.from(new Set([...(tgt.tempGrantedKeywords ?? []), 'Haste']));
             tgt.counters['__temp_kw_turn'] = state.turnNumber;
             tgt.counters['__temp_kw_seq'] = state.actionSequence;
@@ -17762,10 +17758,11 @@ function executeDynamicInternal(
           }
         }
         if (modes.includes(1)) {
-          const dmgTargetRef =
-            modes.includes(0) && stackItem.targets.length > 1
+          const dmgTargetRef = modes.includes(0)
+            ? stackItem.targets.length > 1
               ? stackItem.targets[1]
-              : stackItem.targets[0];
+              : undefined
+            : stackItem.targets[0];
           const dmgTargetCardId = dmgTargetRef?.type === 'card' ? dmgTargetRef.instanceId : null;
           const ownCreas = state.zones.battlefield
             .map((id) => state.cards[id])
@@ -17852,8 +17849,7 @@ function executeDynamicInternal(
           if (targetIdx !== -1) {
             const targetSpell = state.stack[targetIdx];
             if (targetSpell.id !== stackItem.id && targetSpell.card?.colors.includes('U')) {
-              const spellOracle = (targetSpell.card.oracleText ?? '').toLowerCase();
-              if (/this\s+spell\s+can't\s+be\s+countered|can't\s+be\s+countered\b/.test(spellOracle)) {
+              if (isSpellUncounterable(state, targetSpell)) {
                 const msg = `Pyroblast cannot counter ${targetSpell.cardName} (can't be countered).`;
                 events.push(msg);
                 appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: 'Pyroblast' });
@@ -17888,6 +17884,7 @@ function executeDynamicInternal(
         // Mode 1: Destroy target permanent if it's blue (checking Layer 5 computed colors!)
         const lm = evaluateContinuousEffects(state, { battlefieldOnly: true });
         const pyroBatch = {};
+        const srcProt = buildStackSourceForProtection(sourceInst, stackItem, controllerId);
         const isBluePerm = (c: CardInstance): boolean => {
           const comp = lm[c.instanceId];
           const cols = comp ? comp.colors : (c.faceDown ? [] : c.card.colors);
@@ -17897,7 +17894,13 @@ function executeDynamicInternal(
           explicitCardRef && explicitCardRef.type === 'card'
             ? (() => {
                 const c = state.cards[explicitCardRef.instanceId];
-                return c && c.zone === 'battlefield' && !isPhasedOut(c) ? c : undefined;
+                return c &&
+                  c.zone === 'battlefield' &&
+                  !isPhasedOut(c) &&
+                  canTargetPermanent(state, c.instanceId, controllerId, lm, pyroBatch) &&
+                  (!srcProt || !sourceBlockedByTargetProtection(state, srcProt, c.instanceId, lm, pyroBatch))
+                  ? c
+                  : undefined;
               })()
             : state.zones.battlefield
                 .map((id) => state.cards[id])
@@ -17907,7 +17910,8 @@ function executeDynamicInternal(
                     !isPhasedOut(c) &&
                     c.controllerId !== controllerId &&
                     isBluePerm(c) &&
-                    canTargetPermanent(state, c.instanceId, controllerId, lm, pyroBatch)
+                    canTargetPermanent(state, c.instanceId, controllerId, lm, pyroBatch) &&
+                    (!srcProt || !sourceBlockedByTargetProtection(state, srcProt, c.instanceId, lm, pyroBatch))
                 );
         if (targetPerm) {
           if (!isBluePerm(targetPerm)) {
@@ -18013,9 +18017,28 @@ function executeDynamicInternal(
       case 'your_temple_is_under_attack': {
         const mode = stackItem.chosenModes?.[0] ?? 0;
         if (mode === 1) {
+          const lm = hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
+          const explicitP = stackItem.targets.find((t): t is Extract<TargetRef, { type: 'player' }> => t.type === 'player');
+          let opp: PlayerState | null = null;
+          if (explicitP) {
+            const cand = state.players.find((p) => p.id === explicitP.playerId && !p.eliminated);
+            if (cand && cand.id !== controllerId && canTargetPlayer(state, cand.id, controllerId, lm)) {
+              opp = cand;
+            } else {
+              // CR 608.2b: Explicit target opponent is illegal (self/eliminated/hexproof) -> spell fizzles cleanly!
+              return true;
+            }
+          } else {
+            opp =
+              state.players.find(
+                (p) => p.id !== controllerId && !p.eliminated && canTargetPlayer(state, p.id, controllerId, lm)
+              ) ?? null;
+            if (!opp) return true;
+          }
           cb.drawCards(state, controllerId, 2, events);
-          const opp = findTargetPlayer(state, stackItem.targets, controllerId, true);
-          if (opp && opp.id !== controllerId) cb.drawCards(state, opp.id, 2, events);
+          cb.drawCards(state, opp.id, 2, events);
         } else {
           const lm = hasActiveLayerEffects(state)
             ? evaluateContinuousEffects(state, { battlefieldOnly: true })
@@ -22058,8 +22081,7 @@ function executeDynamicInternal(
           if (!c) continue;
           revealedNames.push(c.card.name);
           // CR 712.8a: In library, a DFC/MDFC has only its front face's characteristics.
-          const frontTypeLine = (c.card.cardFaces?.[0]?.typeLine ?? c.card.typeLine).toLowerCase();
-          const isLegCard = frontTypeLine.includes('legendary') || isLegendary(c.card);
+          const isLegCard = getFrontFaceTypeLine(c.card).toLowerCase().includes('legendary');
           if (isLegCard) {
             moveCardToZone(state, cid, 'hand', { toOwnerId: controllerId, revealTo: ['all'], events });
             toHandCount++;
@@ -22071,23 +22093,24 @@ function executeDynamicInternal(
             }
           }
         }
-        if (putIntoGyCount > 0) {
-          spawnDynamicTokens(
-            state,
-            controllerId,
-            {
-              count: putIntoGyCount,
-              name: 'Treasure',
-              power: 0,
-              toughness: 0,
-              colors: [],
-              typeLine: 'Token Artifact — Treasure',
-            },
-            events,
-            cb
-          );
-        }
-        const msg = `Dihada, Binder of Wills (-3) reveals ${revealedNames.join(', ')}: puts ${toHandCount} legendary card(s) into hand, ${putIntoGyCount} into graveyard, and creates ${putIntoGyCount} Treasure token(s).`;
+        const createdTreasures =
+          putIntoGyCount > 0
+            ? spawnDynamicTokens(
+                state,
+                controllerId,
+                {
+                  count: putIntoGyCount,
+                  name: 'Treasure',
+                  power: 0,
+                  toughness: 0,
+                  colors: [],
+                  typeLine: 'Token Artifact — Treasure',
+                },
+                events,
+                cb
+              )
+            : [];
+        const msg = `Dihada, Binder of Wills (-3) reveals ${revealedNames.join(', ')}: puts ${toHandCount} legendary card(s) into hand, ${putIntoGyCount} into graveyard, and creates ${createdTreasures.length} Treasure token(s).`;
         events.push(msg);
         appendLog(state, 'zone', msg, { actorPlayerId: controllerId, cardName: 'Dihada, Binder of Wills' });
         return true;
@@ -22232,21 +22255,38 @@ function executeDynamicInternal(
         // `v4:f3_you_and_target_draw:<opponent|player>:<amt>`
         const who = (parts[2] ?? 'opponent').toLowerCase();
         const amt = Math.max(1, parseInt(parts[3] ?? '2', 10) || 2);
+        const lm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
         const explicitP = stackItem.targets.find((t): t is Extract<TargetRef, { type: 'player' }> => t.type === 'player');
         let tgtP: PlayerState | null = null;
         if (explicitP) {
           const cand = state.players.find((p) => p.id === explicitP.playerId && !p.eliminated);
-          if (cand && (who !== 'opponent' || cand.id !== controllerId)) {
+          if (
+            cand &&
+            (who !== 'opponent' || cand.id !== controllerId) &&
+            canTargetPlayer(state, cand.id, controllerId, lm)
+          ) {
             tgtP = cand;
+          } else {
+            // CR 608.2b: Explicit target became illegal (or targeted self for "target opponent") -> fizzles cleanly!
+            return true;
           }
         } else {
-          tgtP = findTargetPlayer(state, [], controllerId, who === 'opponent');
+          tgtP =
+            state.players.find(
+              (p) =>
+                !p.eliminated &&
+                (who !== 'opponent' || p.id !== controllerId) &&
+                canTargetPlayer(state, p.id, controllerId, lm)
+            ) ?? null;
+          if (!tgtP) return true;
         }
         cb.drawCards(state, controllerId, amt, events);
-        if (tgtP && tgtP.id !== controllerId) {
+        if (tgtP.id !== controllerId) {
           cb.drawCards(state, tgtP.id, amt, events);
         }
-        events.push(`${stackItem.cardName}: ${controller.name}${tgtP && tgtP.id !== controllerId ? ` and ${tgtP.name}` : ''} each draw ${amt} card(s).`);
+        events.push(`${stackItem.cardName}: ${controller.name}${tgtP.id !== controllerId ? ` and ${tgtP.name}` : ''} each draw ${amt} card(s).`);
         return true;
       }
 
@@ -22308,15 +22348,7 @@ function executeDynamicInternal(
           if (!c || isPhasedOut(c) || c.controllerId !== controllerId) continue;
           const isC = lm?.[id] ? lm[id].isCreature : isActiveCreature(c, state.turnNumber);
           if (!isC) continue;
-          const effKws = lm?.[id]?.keywords ?? getEffectiveKeywords(state, id, lm);
-          const isChangeling =
-            hasKeyword(effKws, 'changeling') || (!lm?.[id]?.abilitiesRemoved && hasPrintedChangeling(c.card));
-          const hasExcluded =
-            isChangeling ||
-            (lm?.[id]
-              ? lm[id].subtypes.some((s) => s.toLowerCase() === excludedSub)
-              : hasSubtype(c.card, excludedSub, state, controllerId));
-          if (hasExcluded) continue;
+          if (hasBattlefieldCreatureSubtype(state, c, excludedSub, lm)) continue;
           c.tempPowerMod += pt.power;
           c.tempToughnessMod += pt.toughness;
           if (kws.length > 0) {
@@ -22340,8 +22372,7 @@ function executeDynamicInternal(
         if (targetIdx !== -1) {
           const targetSpell = state.stack[targetIdx];
           if (targetSpell.id !== stackItem.id && targetSpell.card?.colors.includes(reqColor)) {
-            const spellOracle = (targetSpell.card.oracleText ?? '').toLowerCase();
-            if (/this\s+spell\s+can't\s+be\s+countered|can't\s+be\s+countered\b/.test(spellOracle)) {
+            if (isSpellUncounterable(state, targetSpell)) {
               const msg = `${stackItem.cardName} cannot counter ${targetSpell.cardName} (can't be countered).`;
               events.push(msg);
               appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
@@ -22377,6 +22408,7 @@ function executeDynamicInternal(
         const reqColor = (parts[2] ?? 'U') as ManaColor;
         const lm = evaluateContinuousEffects(state, { battlefieldOnly: true });
         const batch = {};
+        const srcProt = buildStackSourceForProtection(sourceInst, stackItem, controllerId);
         const hasReqColor = (c: CardInstance): boolean => {
           const comp = lm[c.instanceId];
           const cols = comp ? comp.colors : (c.faceDown ? [] : c.card.colors);
@@ -22387,7 +22419,13 @@ function executeDynamicInternal(
           explicitCardRef && explicitCardRef.type === 'card'
             ? (() => {
                 const c = state.cards[explicitCardRef.instanceId];
-                return c && c.zone === 'battlefield' && !isPhasedOut(c) ? c : undefined;
+                return c &&
+                  c.zone === 'battlefield' &&
+                  !isPhasedOut(c) &&
+                  canTargetPermanent(state, c.instanceId, controllerId, lm, batch) &&
+                  (!srcProt || !sourceBlockedByTargetProtection(state, srcProt, c.instanceId, lm, batch))
+                  ? c
+                  : undefined;
               })()
             : state.zones.battlefield
                 .map((id) => state.cards[id])
@@ -22397,7 +22435,8 @@ function executeDynamicInternal(
                     !isPhasedOut(c) &&
                     c.controllerId !== controllerId &&
                     hasReqColor(c) &&
-                    canTargetPermanent(state, c.instanceId, controllerId, lm, batch)
+                    canTargetPermanent(state, c.instanceId, controllerId, lm, batch) &&
+                    (!srcProt || !sourceBlockedByTargetProtection(state, srcProt, c.instanceId, lm, batch))
                 );
         if (targetPerm) {
           if (!hasReqColor(targetPerm)) {
@@ -24346,6 +24385,9 @@ function findLegalCounterableStackIndex(
     }
     if (f.includes('noncreature') && s.card && isCreature(s.card)) return false;
     if (f.includes('creature_spell') && s.card && !isCreature(s.card)) return false;
+    if (f.includes('that_targets_you')) {
+      if (!s.targets.some((t) => t.type === 'player' && t.playerId === controllerId)) return false;
+    }
     if (f.includes('number_of_cards_in_its_controllers_graveyard') && s.card) {
       const gyLen = (state.zones.graveyards[s.controllerId] ?? []).length;
       if (s.card.cmc > gyLen) return false;

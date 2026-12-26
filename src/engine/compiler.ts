@@ -158,16 +158,51 @@ function parseModalSmallNumber(raw: string): number {
   return Number.isFinite(n) && n > 0 ? n : 1;
 }
 
+const MODAL_MECHANICAL_GATING_WORDS = new Set([
+  'threshold',
+  'delirium',
+  'metalcraft',
+  'ferocious',
+  'formidable',
+  'coven',
+  'morbid',
+  'revolt',
+  'spell mastery',
+  'domain',
+  'descend',
+  'adamant',
+  'addendum',
+  'raid',
+  'undergrowth',
+  'landfall',
+  'kinship',
+  'constellation',
+  'heroic',
+  'magecraft',
+  'valiant',
+  'alliance',
+  'flurry',
+]);
+
 /**
  * Strip D&D / Universe Beyond modal flavor-word prefixes (CR 207.2c), e.g.
  * `"Pray for Protection — Creatures you control gain indestructible until end of turn."` ->
  * `"Creatures you control gain indestructible until end of turn."`.
+ * Preserves mechanical gating / ability-word prefixes (Threshold, Delirium, Metalcraft, Choose ..., etc.).
  */
 function stripModalFlavorPrefix(clause: string): string {
   const trimmed = clause.trim();
-  const m = trimmed.match(/^[A-Z][A-Za-z0-9'\s,-]{0,36}\s+[—\u2014]\s+(.+)$/);
+  const m = trimmed.match(/^([A-Z][A-Za-z0-9'\s,-]{0,36})\s+[—\u2014]\s+(.+)$/);
   if (!m) return trimmed;
-  return m[1].trim();
+  const prefixLow = m[1].trim().toLowerCase();
+  if (
+    MODAL_MECHANICAL_GATING_WORDS.has(prefixLow) ||
+    /^choose\b/.test(prefixLow) ||
+    /^descend\s+\d+$/i.test(prefixLow)
+  ) {
+    return trimmed;
+  }
+  return m[2].trim();
 }
 
 /**
@@ -283,6 +318,11 @@ function compileSpecializedModalClause(
   if (eachCreaDmgMatch) {
     const dmg = parseModalSmallNumber(eachCreaDmgMatch[1]);
     return makeEff('each_crea_self_dmg', `v4:f3_each_creature_deals_dmg_to_controller:${dmg}`);
+  }
+
+  // 11. "Change the target of target spell [or ability] with a single target" (Untimely Malfunction #1)
+  if (/^change\s+the\s+target\s+of\s+target\s+spell(?:\s+or\s+ability)?\s+with\s+a\s+single\s+target$/i.test(cleaned)) {
+    return makeEff('redirect_target', 'deflecting_swat');
   }
 
   return null;
