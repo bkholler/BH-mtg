@@ -1,4 +1,13 @@
-import type { CardData, Deck, DeckCardEntry, DeckImportResult, ManaColor } from '@/types';
+import type {
+  ArchidektProfileDeckSummary,
+  ArchidektProfileFetchResult,
+  CardData,
+  Deck,
+  DeckCardEntry,
+  DeckImportResult,
+  DeckVisibility,
+  ManaColor,
+} from '@/types';
 import { getScryfallImageUris } from '@/data';
 import { getArchidektProxyBase } from './firebaseClient';
 import { normalizeCardLookupName, scryfallService } from './scryfallService';
@@ -7,7 +16,17 @@ const PURE_DECK_ID_REGEX = /^\d{1,12}$/;
 const STRICT_ARCHIDEKT_URL_REGEX =
   /^(?:https?:\/\/)?(?:www\.)?archidekt\.com\/decks\/(\d{1,12})(?:\/[^/\\?#\s]+)?\/?(?:\?[^#\s]*)?(?:#[^\s]*)?$/i;
 const STRICT_DECK_PATH_REGEX = /^\/decks\/(\d{1,12})(?:\/[^/\\?#]+)?\/?$/;
+const BARE_ARCHIDEKT_USERNAME_REGEX = /^[A-Za-z0-9_.-]{1,64}$/;
+const URL_LIKE_USERNAME_INPUT_REGEX =
+  /:\/\/|[:/?#@%]|^www\.|\.(?:com|org|net|io|app|gov|edu|co|gg|dev|xyz|me|info|biz|tv|local)$/i;
+const STRICT_ARCHIDEKT_PROFILE_URL_REGEX =
+  /^(?:https?:\/\/)?(?:www\.)?archidekt\.com\/(?:u|user|users)\/([A-Za-z0-9_.-]{1,64})\/?(?:\?[^#\s]*)?(?:#[^\s]*)?$/i;
+const STRICT_PROFILE_PATH_REGEX = /^\/(?:u|user|users)\/([A-Za-z0-9_.-]{1,64})\/?$/i;
 const ARCHIDEKT_PUBLIC_RELAY_BASE = 'https://r.jina.ai/https://archidekt.com/api';
+const ARCHIDEKT_COMMANDER_FORMAT_ID = 3;
+const MAX_PROFILE_PAGES = 10;
+const PROFILE_PAGE_SIZE = 50;
+const WUBRG_ORDER: ManaColor[] = ['W', 'U', 'B', 'R', 'G'];
 
 const EXCLUDED_CATEGORIES = new Set([
   'maybeboard',
@@ -126,6 +145,539 @@ export function extractArchidektDeckId(urlOrId: string): string | null {
 
   const id = pathMatch[1];
   return PURE_DECK_ID_REGEX.test(id) ? id : null;
+}
+
+function isValidArchidektUsernameValue(value: string): boolean {
+  if (!BARE_ARCHIDEKT_USERNAME_REGEX.test(value)) return false;
+  if (value === '.' || value === '..' || value.includes('..')) return false;
+  if (value.startsWith('.') || value.endsWith('.')) return false;
+  return true;
+}
+
+/**
+ * Strictly extract a validated Archidekt username from either an official Archidekt profile URL
+ * (`https://archidekt.com/u/<username>`, `/user/<username>`, `/users/<username>`) or a bare username.
+ * Rejects ALL foreign hosts, subdomains, credentials (`@`), ports, path traversal (`..`/`%2e`/`%2f`/`%5c`),
+ * query/fragment injection, control characters, whitespace, and malformed dot usernames.
+ */
+export function extractArchidektUsername(input: string): string | null {
+  if (typeof input !== 'string') return null;
+  const trimmed = input.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+
+  if (/[\u0000-\u001F\u007F\s\\]/.test(trimmed)) return null;
+  if (
+    trimmed.includes('..') ||
+    /%2e/i.test(trimmed) ||
+    /%2f/i.test(trimmed) ||
+    /%5c/i.test(trimmed)
+  ) {
+    return null;
+  }
+
+  // If the input does not look like a URL/path/domain, validate as a bare username
+  if (!URL_LIKE_USERNAME_INPUT_REGEX.test(trimmed)) {
+    return isValidArchidektUsernameValue(trimmed) ? trimmed : null;
+  }
+
+  if (!STRICT_ARCHIDEKT_PROFILE_URL_REGEX.test(trimmed)) {
+    return null;
+  }
+
+  const normalizedUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(normalizedUrl);
+  } catch {
+    return null;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'https:' && protocol !== 'http:') return null;
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (hostname !== 'archidekt.com' && hostname !== 'www.archidekt.com') return null;
+
+  if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') return null;
+
+  const decodedPath = safeDecodeURIComponent(parsed.pathname);
+  if (
+    !decodedPath ||
+    decodedPath.includes('..') ||
+    decodedPath.includes('\\') ||
+    decodedPath.includes('%')
+  ) {
+    return null;
+  }
+
+  const pathMatch = decodedPath.match(STRICT_PROFILE_PATH_REGEX);
+  if (!pathMatch) return null;
+
+  const username = pathMatch[1];
+  return isValidArchidektUsernameValue(username) ? username : null;
+}
+
+interface ArchidektApiProfileDeckItem {
+  id?: number | string;
+  name?: string;
+  size?: number;
+  deckFormat?: number;
+  colors?: Record<string, number>;
+  featured?: string;
+  updatedAt?: string;
+  owner?: { username?: string } | string;
+}
+
+interface ArchidektApiProfileResponse {
+  count?: number;
+  next?: string | null;
+  previous?: string | null;
+  results?: ArchidektApiProfileDeckItem[];
+  error?: string;
+  detail?: string;
+}
+
+function sanitizeHttpImageUrl(url?: string | null): string | undefined {
+  if (!url || typeof url !== 'string') return undefined;
+  const trimmed = url.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isValidArchidektProfilePayload(value: unknown): value is ArchidektApiProfileResponse {
+  if (!value || typeof value !== 'object') return false;
+  const obj = value as Record<string, unknown>;
+  return Array.isArray(obj.results);
+}
+
+async function parseArchidektProfileResponseBody(
+  response: Response
+): Promise<
+  | { kind: 'ok'; data: ArchidektApiProfileResponse }
+  | { kind: 'upstream_error'; status: number; message?: string }
+  | { kind: 'not_archidekt_json'; detail: string }
+> {
+  const rawText = await response.text();
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { kind: 'not_archidekt_json', detail: 'empty response body' };
+  }
+
+  if (trimmed.startsWith('<')) {
+    return { kind: 'not_archidekt_json', detail: 'received HTML instead of Archidekt JSON' };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { kind: 'not_archidekt_json', detail: 'invalid JSON response' };
+  }
+
+  if (parsed && typeof parsed === 'object') {
+    const record = parsed as Record<string, unknown>;
+
+    // Unwrap r.jina.ai JSON envelope (`{ code, data: { content, warning, httpStatus } }`)
+    if (record.data && typeof record.data === 'object' && 'content' in (record.data as object)) {
+      const dataObj = record.data as {
+        content?: unknown;
+        warning?: string;
+        httpStatus?: number;
+      };
+      const warningStatus = extractHttpStatusFromWarning(dataObj.warning);
+      const innerText = typeof dataObj.content === 'string' ? dataObj.content.trim() : '';
+
+      if (innerText.startsWith('{')) {
+        try {
+          const inner = JSON.parse(innerText) as unknown;
+          if (isValidArchidektProfilePayload(inner)) {
+            return { kind: 'ok', data: inner };
+          }
+          const innerRecord =
+            inner && typeof inner === 'object' ? (inner as Record<string, unknown>) : null;
+          const innerErr =
+            typeof innerRecord?.error === 'string' && innerRecord.error.trim()
+              ? innerRecord.error.trim()
+              : typeof innerRecord?.detail === 'string' && innerRecord.detail.trim()
+                ? innerRecord.detail.trim()
+                : null;
+          if (innerErr) {
+            return {
+              kind: 'upstream_error',
+              status: warningStatus ?? (typeof dataObj.httpStatus === 'number' ? dataObj.httpStatus : 404),
+              message: innerErr,
+            };
+          }
+        } catch {
+          // Fall through to warning check
+        }
+      }
+
+      if (warningStatus && warningStatus >= 400) {
+        return { kind: 'upstream_error', status: warningStatus, message: dataObj.warning };
+      }
+      return { kind: 'not_archidekt_json', detail: 'relay response did not contain profile JSON' };
+    }
+
+    if (isValidArchidektProfilePayload(parsed)) {
+      return { kind: 'ok', data: parsed };
+    }
+
+    const topErr =
+      typeof record.error === 'string' && record.error.trim()
+        ? record.error.trim()
+        : typeof record.detail === 'string' && record.detail.trim()
+          ? record.detail.trim()
+          : null;
+    if (topErr) {
+      return {
+        kind: 'upstream_error',
+        status: response.status >= 400 ? response.status : 404,
+        message: topErr,
+      };
+    }
+  }
+
+  return { kind: 'not_archidekt_json', detail: 'unexpected JSON payload' };
+}
+
+async function fetchArchidektProfilePage(
+  username: string,
+  page: number,
+  pageSize: number
+): Promise<ArchidektApiProfileResponse> {
+  const queryPath = `/decks/v3/?ownerUsername=${username}&pageSize=${pageSize}&page=${page}`;
+  const proxyBase = getArchidektProxyBase();
+  const primaryEndpoint = `${proxyBase}${queryPath}`;
+  const relayEndpoint = `${ARCHIDEKT_PUBLIC_RELAY_BASE}${queryPath}`;
+
+  let lastFailureDetail = 'network or CORS error';
+
+  // Stage 1: Configured proxy (`VITE_ARCHIDEKT_PROXY_URL`) or Vite local dev `/api/archidekt` proxy
+  let primaryResponse: Response | null = null;
+  try {
+    primaryResponse = await fetch(primaryEndpoint, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+  } catch (err) {
+    lastFailureDetail = err instanceof Error ? err.message : 'network or CORS error';
+  }
+
+  if (primaryResponse) {
+    const parsed = await parseArchidektProfileResponseBody(primaryResponse);
+    if (parsed.kind === 'ok') {
+      return parsed.data;
+    }
+    if (parsed.kind === 'upstream_error') {
+      throw new Error(
+        `Archidekt returned HTTP ${parsed.status} for profile @${username}${parsed.message ? ` (${parsed.message})` : ''}. Check that the username is correct and has public decks.`
+      );
+    }
+    if (!primaryResponse.ok && primaryResponse.status !== 404) {
+      lastFailureDetail = `HTTP ${primaryResponse.status}`;
+    } else {
+      lastFailureDetail = parsed.detail;
+    }
+  }
+
+  // Stage 2: CORS-enabled read-only Archidekt API relay for static production hosting
+  if (primaryEndpoint !== relayEndpoint) {
+    try {
+      const relayResponse = await fetch(relayEndpoint, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      const parsedRelay = await parseArchidektProfileResponseBody(relayResponse);
+      if (parsedRelay.kind === 'ok') {
+        return parsedRelay.data;
+      }
+      if (parsedRelay.kind === 'upstream_error') {
+        throw new Error(
+          `Archidekt returned HTTP ${parsedRelay.status} for profile @${username}${parsedRelay.message ? ` (${parsedRelay.message})` : ''}. Check that the username is correct and has public decks.`
+        );
+      }
+      if (!relayResponse.ok) {
+        lastFailureDetail = `HTTP ${relayResponse.status}`;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('Archidekt returned HTTP')) {
+        throw err;
+      }
+      if (err instanceof Error && err.message) {
+        lastFailureDetail = err.message;
+      }
+    }
+  }
+
+  throw new Error(
+    `Could not fetch Archidekt profile @${username} (${lastFailureDetail}). Make sure the username is valid and the profile has public decks.`
+  );
+}
+
+/**
+ * Fetch all public decks listed under an Archidekt user profile (URL or bare username).
+ * Strictly validates the username before making any network request and paginates up to 10 pages.
+ */
+export async function fetchArchidektProfileDecks(
+  urlOrUsername: string
+): Promise<ArchidektProfileFetchResult> {
+  const username = extractArchidektUsername(urlOrUsername);
+  if (!username) {
+    throw new Error(
+      'Invalid Archidekt profile URL or username. Enter an official https://archidekt.com/u/<username> URL or a valid Archidekt username.'
+    );
+  }
+
+  const decks: ArchidektProfileDeckSummary[] = [];
+  const seenIds = new Set<string>();
+  let totalCount = 0;
+  let truncated = false;
+
+  for (let page = 1; page <= MAX_PROFILE_PAGES; page += 1) {
+    const pageData = await fetchArchidektProfilePage(username, page, PROFILE_PAGE_SIZE);
+    const results = Array.isArray(pageData.results) ? pageData.results : [];
+
+    if (page === 1 && typeof pageData.count === 'number' && Number.isFinite(pageData.count)) {
+      totalCount = Math.max(0, Math.floor(pageData.count));
+    }
+
+    for (const item of results) {
+      const idStr = String(item.id ?? '').trim();
+      if (!PURE_DECK_ID_REGEX.test(idStr) || seenIds.has(idStr)) continue;
+      seenIds.add(idStr);
+
+      const deckFormat =
+        typeof item.deckFormat === 'number' && Number.isFinite(item.deckFormat)
+          ? item.deckFormat
+          : 0;
+      const colorsObj = item.colors && typeof item.colors === 'object' ? item.colors : {};
+      const colorIdentity: ManaColor[] = WUBRG_ORDER.filter(
+        (c) => (colorsObj[c] ?? colorsObj[c.toLowerCase()] ?? 0) > 0
+      );
+      const rawOwner =
+        typeof item.owner === 'string'
+          ? item.owner
+          : typeof item.owner?.username === 'string'
+            ? item.owner.username
+            : username;
+
+      decks.push({
+        id: idStr,
+        name: sanitizeImportText(item.name ?? '', 100) || `Archidekt Deck #${idStr}`,
+        sourceUrl: `https://archidekt.com/decks/${idStr}`,
+        size:
+          typeof item.size === 'number' && Number.isFinite(item.size)
+            ? Math.max(0, Math.floor(item.size))
+            : 0,
+        deckFormat,
+        isCommander: deckFormat === ARCHIDEKT_COMMANDER_FORMAT_ID,
+        colorIdentity,
+        featuredImageUrl: sanitizeHttpImageUrl(item.featured),
+        updatedAt:
+          typeof item.updatedAt === 'string' && item.updatedAt.trim()
+            ? item.updatedAt.trim()
+            : undefined,
+        ownerUsername: sanitizeImportText(rawOwner, 64) || username,
+      });
+    }
+
+    if (!pageData.next || results.length === 0) {
+      break;
+    }
+    if (page === MAX_PROFILE_PAGES) {
+      truncated = true;
+    }
+  }
+
+  return {
+    username,
+    totalCount: Math.max(totalCount, decks.length),
+    decks,
+    ...(truncated ? { truncated: true } : {}),
+  };
+}
+
+function deriveDeckColorIdentity(commanders: DeckCardEntry[], cards: DeckCardEntry[]): ManaColor[] {
+  const identitySet = new Set<ManaColor>();
+  for (const cmd of commanders) {
+    for (const c of cmd.card?.colorIdentity ?? []) {
+      identitySet.add(c);
+    }
+  }
+  if (identitySet.size === 0) {
+    for (const entry of cards) {
+      for (const c of entry.card?.colorIdentity ?? []) {
+        identitySet.add(c);
+      }
+    }
+  }
+  return WUBRG_ORDER.filter((c) => identitySet.has(c));
+}
+
+function deriveCoverImageUrl(commanders: DeckCardEntry[], fallbackUrl?: string): string | undefined {
+  const firstCmd = commanders[0]?.card;
+  if (firstCmd) {
+    const candidates = [
+      firstCmd.imageUris?.artCrop,
+      firstCmd.cardFaces?.[0]?.imageUris?.artCrop,
+      firstCmd.imageUris?.normal,
+      firstCmd.cardFaces?.[0]?.imageUris?.normal,
+      firstCmd.imageUris?.small,
+    ];
+    for (const candidate of candidates) {
+      const safe = sanitizeHttpImageUrl(candidate);
+      if (safe) return safe;
+    }
+    if (firstCmd.name) {
+      return getScryfallImageUris(firstCmd.name).artCrop;
+    }
+  }
+  return sanitizeHttpImageUrl(fallbackUrl);
+}
+
+function countCardsByLowerName(
+  commanders: DeckCardEntry[],
+  cards: DeckCardEntry[]
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const entry of [...commanders, ...cards]) {
+    const key = entry.cardName.trim().toLowerCase();
+    if (!key) continue;
+    counts.set(key, (counts.get(key) ?? 0) + Math.max(0, entry.quantity));
+  }
+  return counts;
+}
+
+export interface BuildDeckFromImportParams {
+  imported: DeckImportResult;
+  ownerUid: string;
+  ownerName: string;
+  visibility?: DeckVisibility;
+  nameOverride?: string;
+  id?: string;
+  now?: string;
+}
+
+/** Build a brand-new `Deck` object from a `DeckImportResult`. */
+export function buildDeckFromImportResult(params: BuildDeckFromImportParams): Deck {
+  const now = params.now ?? new Date().toISOString();
+  const { imported } = params;
+  const customCategories = Array.from(
+    new Set([
+      ...imported.customCategories,
+      ...imported.cards.map((c) => c.categories[0]).filter(Boolean),
+    ])
+  ).filter(Boolean);
+
+  return {
+    id: params.id ?? `deck-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    name: sanitizeImportText(params.nameOverride ?? imported.name, 100) || 'Imported Deck',
+    ownerUid: params.ownerUid,
+    ownerName: params.ownerName,
+    visibility: params.visibility ?? 'private',
+    format: 'commander',
+    commanders: imported.commanders,
+    cards: imported.cards,
+    customCategories,
+    sourceUrl: imported.sourceUrl,
+    colorIdentity: deriveDeckColorIdentity(imported.commanders, imported.cards),
+    coverImageUrl: deriveCoverImageUrl(imported.commanders),
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export interface MergeRefreshedDeckResult {
+  deck: Deck;
+  addedCards: number;
+  removedCards: number;
+  changedCards: number;
+}
+
+/**
+ * Merge a freshly re-pulled `DeckImportResult` into an existing `Deck`, preserving
+ * ownership, ID, visibility, creation timestamp, and non-empty description while
+ * updating cards, commanders, Archidekt categories, color identity, and cover art.
+ */
+export function mergeRefreshedDeck(
+  existing: Deck,
+  imported: DeckImportResult,
+  options?: { nameOverride?: string; now?: string }
+): MergeRefreshedDeckResult {
+  const now = options?.now ?? new Date().toISOString();
+  const prevCounts = countCardsByLowerName(existing.commanders, existing.cards);
+  const nextCounts = countCardsByLowerName(imported.commanders, imported.cards);
+
+  let addedCards = 0;
+  let removedCards = 0;
+  const allKeys = new Set<string>([...prevCounts.keys(), ...nextCounts.keys()]);
+  for (const key of allKeys) {
+    const prevQty = prevCounts.get(key) ?? 0;
+    const nextQty = nextCounts.get(key) ?? 0;
+    if (nextQty > prevQty) {
+      addedCards += nextQty - prevQty;
+    } else if (prevQty > nextQty) {
+      removedCards += prevQty - nextQty;
+    }
+  }
+  const changedCards = addedCards + removedCards;
+
+  const customCategories = Array.from(
+    new Set([
+      ...imported.customCategories,
+      ...imported.cards.map((c) => c.categories[0]).filter(Boolean),
+    ])
+  ).filter(Boolean);
+
+  const mergedName =
+    sanitizeImportText(options?.nameOverride ?? imported.name, 100) || existing.name;
+
+  const deck: Deck = {
+    ...existing,
+    id: existing.id,
+    ownerUid: existing.ownerUid,
+    ownerName: existing.ownerName,
+    visibility: existing.visibility,
+    format: 'commander',
+    name: mergedName,
+    description: existing.description?.trim() ? existing.description : undefined,
+    commanders: imported.commanders,
+    cards: imported.cards,
+    customCategories,
+    sourceUrl: imported.sourceUrl ?? existing.sourceUrl,
+    colorIdentity: deriveDeckColorIdentity(imported.commanders, imported.cards),
+    coverImageUrl: deriveCoverImageUrl(imported.commanders, existing.coverImageUrl),
+    createdAt: existing.createdAt,
+    updatedAt: now,
+  };
+
+  return {
+    deck,
+    addedCards,
+    removedCards,
+    changedCards,
+  };
+}
+
+/** Format a crisp user-facing summary string for a completed Archidekt refresh merge. */
+export function formatRefreshSummary(result: MergeRefreshedDeckResult): string {
+  const totalCards =
+    result.deck.commanders.reduce((sum, c) => sum + c.quantity, 0) +
+    result.deck.cards.reduce((sum, c) => sum + c.quantity, 0);
+  if (result.addedCards === 0 && result.removedCards === 0) {
+    return `Refreshed from Archidekt — already up to date (${totalCards} cards)`;
+  }
+  return `Refreshed from Archidekt (+${result.addedCards} added, -${result.removedCards} removed, ${totalCards} cards)`;
 }
 
 interface ArchidektApiCategory {
@@ -782,6 +1334,11 @@ function mergeEntriesAndBuildResult(params: {
 
 export const archidektService = {
   extractArchidektDeckId,
+  extractArchidektUsername,
+  fetchArchidektProfileDecks,
+  buildDeckFromImportResult,
+  mergeRefreshedDeck,
+  formatRefreshSummary,
 
   /**
    * Fetch and import a Commander deck directly from Archidekt by URL or numeric deck ID.

@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SAMPLE_CARDS_BY_NAME, SAMPLE_DECKS } from '@/data';
 import { validateDeck } from '@/engine';
-import { archidektService, extractArchidektDeckFromHtml } from '@/services/archidektService';
+import {
+  archidektService,
+  buildDeckFromImportResult,
+  extractArchidektDeckFromHtml,
+  extractArchidektUsername,
+  fetchArchidektProfileDecks,
+  formatRefreshSummary,
+  mergeRefreshedDeck,
+} from '@/services/archidektService';
 import { authService } from '@/services/authService';
 import { deckService, getDeckVisibility } from '@/services/deckService';
 import { localStore } from '@/services/localStore';
@@ -394,6 +402,349 @@ Lands:
     expect(extracted?.categories?.map((c) => c.name)).toEqual(['Commander', 'Tokens']);
     expect(extracted?.cards?.[0]?.card?.oracleCard?.name).toBe('Doubling Season');
     expect(extracted?.cards?.[0]?.categories).toEqual(['Tokens']);
+  });
+
+  it('fetches paginated Archidekt profile decks, deduplicates IDs, derives Commander flag & WUBRG colors, and blocks invalid usernames before fetch', async () => {
+    expect(extractArchidektUsername('https://archidekt.com/u/fdtomlin')).toBe('fdtomlin');
+    expect(extractArchidektUsername('my_user-1')).toBe('my_user-1');
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 3,
+            next: 'https://archidekt.com/api/decks/v3/?ownerUsername=fdtomlin&pageSize=50&page=2',
+            previous: null,
+            results: [
+              {
+                id: 111001,
+                name: 'Trostani Tokens',
+                size: 100,
+                deckFormat: 3,
+                colors: { G: 30, W: 25, U: 0, B: 0, R: 0 },
+                featured: 'https://cards.scryfall.io/art_crop/front/trostani.jpg',
+                updatedAt: '2026-02-01T12:00:00.000Z',
+                owner: { username: 'fdtomlin' },
+              },
+              {
+                id: 111002,
+                name: 'Pauper Burn',
+                size: 60,
+                deckFormat: 6,
+                colors: { R: 40 },
+                featured: 'javascript:alert(1)',
+                owner: { username: 'fdtomlin' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 3,
+            next: null,
+            previous: 'page=1',
+            results: [
+              // Duplicate ID from page 1 should be deduplicated
+              {
+                id: 111001,
+                name: 'Trostani Tokens Duplicate',
+                size: 100,
+                deckFormat: 3,
+                colors: { G: 30, W: 25 },
+                owner: { username: 'fdtomlin' },
+              },
+              {
+                id: 111003,
+                name: 'Sultai Graveyard',
+                size: 100,
+                deckFormat: 3,
+                colors: { G: 20, B: 22, U: 18 },
+                owner: { username: 'fdtomlin' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const profile = await fetchArchidektProfileDecks('https://archidekt.com/u/fdtomlin/');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/api/archidekt/decks/v3/?ownerUsername=fdtomlin&pageSize=50&page=1'
+    );
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      '/api/archidekt/decks/v3/?ownerUsername=fdtomlin&pageSize=50&page=2'
+    );
+
+    expect(profile.username).toBe('fdtomlin');
+    expect(profile.totalCount).toBe(3);
+    expect(profile.truncated).toBeUndefined();
+    expect(profile.decks).toHaveLength(3);
+
+    expect(profile.decks[0]).toMatchObject({
+      id: '111001',
+      name: 'Trostani Tokens',
+      sourceUrl: 'https://archidekt.com/decks/111001',
+      size: 100,
+      deckFormat: 3,
+      isCommander: true,
+      colorIdentity: ['W', 'G'],
+      featuredImageUrl: 'https://cards.scryfall.io/art_crop/front/trostani.jpg',
+      ownerUsername: 'fdtomlin',
+    });
+    expect(profile.decks[1]).toMatchObject({
+      id: '111002',
+      isCommander: false,
+      colorIdentity: ['R'],
+      featuredImageUrl: undefined, // sanitized javascript: URL stripped
+    });
+    expect(profile.decks[2].colorIdentity).toEqual(['U', 'B', 'G']);
+
+    // Invalid username/SSRF host rejected BEFORE any fetch
+    const callsBeforeInvalid = fetchMock.mock.calls.length;
+    await expect(
+      fetchArchidektProfileDecks('https://evil.com/u/fdtomlin')
+    ).rejects.toThrow(/Invalid Archidekt profile/i);
+    expect(fetchMock.mock.calls.length).toBe(callsBeforeInvalid);
+  });
+
+  it('recovers profile fetches via Stage 2 r.jina.ai relay on SPA HTML fallback and handles empty profiles & upstream errors', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      // Stage 1: SPA HTML fallback
+      .mockResolvedValueOnce(
+        new Response('<!doctype html><html><body><div id="root"></div></body></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        })
+      )
+      // Stage 2: r.jina.ai JSON envelope
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: 200,
+            data: {
+              httpStatus: 200,
+              content: JSON.stringify({
+                count: 1,
+                next: null,
+                results: [
+                  {
+                    id: 222001,
+                    name: 'Boros Angels',
+                    size: 100,
+                    deckFormat: 3,
+                    colors: { W: 30, R: 28 },
+                    owner: { username: 'bkholler' },
+                  },
+                ],
+              }),
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+
+    const relayed = await fetchArchidektProfileDecks('bkholler');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      'https://r.jina.ai/https://archidekt.com/api/decks/v3/?ownerUsername=bkholler&pageSize=50&page=1'
+    );
+    expect(relayed.decks).toHaveLength(1);
+    expect(relayed.decks[0].name).toBe('Boros Angels');
+    expect(relayed.decks[0].colorIdentity).toEqual(['W', 'R']);
+
+    // Empty profile returns cleanly with 0 decks
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ count: 0, next: null, results: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    const empty = await fetchArchidektProfileDecks('emptyuser');
+    expect(empty.decks).toEqual([]);
+    expect(empty.totalCount).toBe(0);
+
+    // Authoritative Stage 1 upstream error throws immediately without hitting Stage 2 relay
+    const beforeErrCalls = fetchMock.mock.calls.length;
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'User not found.' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    await expect(fetchArchidektProfileDecks('missinguser')).rejects.toThrow(
+      /HTTP 404.*User not found/i
+    );
+    expect(fetchMock.mock.calls.length).toBe(beforeErrCalls + 1);
+
+    // Caps pagination at 10 pages and flags truncated: true when `next` remains set
+    fetchMock.mockReset();
+    let pageCounter = 0;
+    fetchMock.mockImplementation(async () => {
+      pageCounter += 1;
+      return new Response(
+        JSON.stringify({
+          count: 600,
+          next: `https://archidekt.com/api/decks/v3/?ownerUsername=biguser&pageSize=50&page=${pageCounter + 1}`,
+          results: [
+            {
+              id: 900000 + pageCounter,
+              name: `Deck ${pageCounter}`,
+              size: 100,
+              deckFormat: 3,
+              colors: { G: 10 },
+              owner: { username: 'biguser' },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+    const capped = await fetchArchidektProfileDecks('biguser');
+    expect(fetchMock).toHaveBeenCalledTimes(10);
+    expect(capped.decks).toHaveLength(10);
+    expect(capped.totalCount).toBe(600);
+    expect(capped.truncated).toBe(true);
+  });
+
+  it('merges refreshed Archidekt imports preserving identity/visibility/notes and computes exact card diff counts', () => {
+    const existing = {
+      ...SAMPLE_DECKS[0],
+      id: 'deck-existing-aurelia',
+      ownerUid: 'uid-ben',
+      ownerName: 'Ben',
+      visibility: 'public' as const,
+      description: 'My favorite Boros pod deck',
+      sourceUrl: 'https://archidekt.com/decks/777001',
+      createdAt: '2025-05-01T00:00:00.000Z',
+      commanders: [
+        {
+          cardName: 'Aurelia, the Warleader',
+          scryfallId: SAMPLE_CARDS_BY_NAME['Aurelia, the Warleader'].id,
+          quantity: 1,
+          categories: ['Commander'],
+          isCommander: true,
+          card: SAMPLE_CARDS_BY_NAME['Aurelia, the Warleader'],
+        },
+      ],
+      cards: [
+        {
+          cardName: 'Sol Ring',
+          quantity: 1,
+          categories: ['Ramp'],
+          card: SAMPLE_CARDS_BY_NAME['Sol Ring'],
+        },
+        {
+          cardName: 'Plains',
+          quantity: 2,
+          categories: ['Lands'],
+          card: SAMPLE_CARDS_BY_NAME['Plains'],
+        },
+        {
+          cardName: 'Wrath of God',
+          quantity: 1,
+          categories: ['Board Wipes'],
+          card: SAMPLE_CARDS_BY_NAME['Wrath of God'],
+        },
+      ],
+      customCategories: ['Commander', 'Ramp', 'Lands', 'Board Wipes'],
+    };
+
+    const refreshedImport = {
+      name: 'Boros Angels v2',
+      sourceUrl: 'https://archidekt.com/decks/777001',
+      commanders: [
+        {
+          cardName: 'Aurelia, the Warleader',
+          scryfallId: SAMPLE_CARDS_BY_NAME['Aurelia, the Warleader'].id,
+          quantity: 1,
+          categories: ['Commander'],
+          isCommander: true,
+          card: SAMPLE_CARDS_BY_NAME['Aurelia, the Warleader'],
+        },
+      ],
+      cards: [
+        {
+          cardName: 'Sol Ring',
+          quantity: 1,
+          categories: ['Mana Rocks'],
+          card: SAMPLE_CARDS_BY_NAME['Sol Ring'],
+        },
+        {
+          cardName: 'Arcane Signet',
+          quantity: 1,
+          categories: ['Mana Rocks'],
+          card: SAMPLE_CARDS_BY_NAME['Arcane Signet'],
+        },
+        {
+          cardName: 'Swords to Plowshares',
+          quantity: 1,
+          categories: ['Interaction'],
+          card: SAMPLE_CARDS_BY_NAME['Swords to Plowshares'],
+        },
+        {
+          cardName: 'Plains',
+          quantity: 3,
+          categories: ['Land'],
+          card: SAMPLE_CARDS_BY_NAME['Plains'],
+        },
+      ],
+      customCategories: ['Commander', 'Mana Rocks', 'Interaction', 'Land'],
+      unresolvedCards: [],
+      warnings: [],
+    };
+
+    const merged = mergeRefreshedDeck(existing, refreshedImport, {
+      now: '2026-04-01T10:00:00.000Z',
+    });
+
+    // Preserved identity, ownership, visibility, description, createdAt
+    expect(merged.deck.id).toBe('deck-existing-aurelia');
+    expect(merged.deck.ownerUid).toBe('uid-ben');
+    expect(merged.deck.ownerName).toBe('Ben');
+    expect(merged.deck.visibility).toBe('public');
+    expect(merged.deck.description).toBe('My favorite Boros pod deck');
+    expect(merged.deck.createdAt).toBe('2025-05-01T00:00:00.000Z');
+    expect(merged.deck.updatedAt).toBe('2026-04-01T10:00:00.000Z');
+
+    // Updated name, categories, cards, color identity, cover art
+    expect(merged.deck.name).toBe('Boros Angels v2');
+    expect(merged.deck.customCategories).toEqual(['Commander', 'Mana Rocks', 'Interaction', 'Land']);
+    expect(merged.deck.colorIdentity).toEqual(['W', 'R']);
+    expect(merged.deck.coverImageUrl).toBeTruthy();
+
+    // Diff counts: +1 Arcane Signet, +1 Swords to Plowshares, +1 Plains => +3 added; -1 Wrath of God => -1 removed
+    expect(merged.addedCards).toBe(3);
+    expect(merged.removedCards).toBe(1);
+    expect(merged.changedCards).toBe(4);
+    expect(formatRefreshSummary(merged)).toBe(
+      'Refreshed from Archidekt (+3 added, -1 removed, 7 cards)'
+    );
+
+    // Identical re-pull reports 0 diff and "already up to date"
+    const noChange = mergeRefreshedDeck(merged.deck, refreshedImport);
+    expect(noChange.addedCards).toBe(0);
+    expect(noChange.removedCards).toBe(0);
+    expect(formatRefreshSummary(noChange)).toBe(
+      'Refreshed from Archidekt — already up to date (7 cards)'
+    );
+
+    // buildDeckFromImportResult creates a clean new deck
+    const fresh = buildDeckFromImportResult({
+      imported: refreshedImport,
+      ownerUid: 'uid-ben',
+      ownerName: 'Ben',
+      visibility: 'private',
+    });
+    expect(fresh.id).not.toBe(existing.id);
+    expect(fresh.visibility).toBe('private');
+    expect(fresh.name).toBe('Boros Angels v2');
+    expect(fresh.colorIdentity).toEqual(['W', 'R']);
   });
 });
 

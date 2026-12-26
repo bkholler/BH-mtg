@@ -80,3 +80,25 @@ export interface DeckImportResult {
   unresolvedCards: string[];
   warnings: string[];
 }
+
+/** Summary of a public deck listed on an Archidekt user profile. */
+export interface ArchidektProfileDeckSummary {
+  id: string;
+  name: string;
+  sourceUrl: string;
+  size: number;
+  deckFormat: number;
+  isCommander: boolean;
+  colorIdentity: ManaColor[];
+  featuredImageUrl?: string;
+  updatedAt?: string;
+  ownerUsername: string;
+}
+
+/** Paginated public deck listing fetched from an Archidekt user profile. */
+export interface ArchidektProfileFetchResult {
+  username: string;
+  totalCount: number;
+  decks: ArchidektProfileDeckSummary[];
+  truncated?: boolean;
+}

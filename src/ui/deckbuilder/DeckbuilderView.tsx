@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   Bot,
   Check,
@@ -8,13 +9,16 @@ import {
   Crown,
   Dices,
   Download,
+  ExternalLink,
   FolderPlus,
   Globe,
   Image as ImageIcon,
   Info,
+  Link2,
   Loader2,
   Lock,
   Minus,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -128,6 +132,13 @@ export function DeckbuilderView({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [launchingMode, setLaunchingMode] = useState<'solo' | 'bots' | null>(null);
 
+  // Archidekt link & one-click refresh state
+  const [refreshingArchidekt, setRefreshingArchidekt] = useState(false);
+  const [confirmDirtyRefresh, setConfirmDirtyRefresh] = useState(false);
+  const [archidektError, setArchidektError] = useState<string | null>(null);
+  const [editingArchidektLink, setEditingArchidektLink] = useState(false);
+  const [archidektLinkInput, setArchidektLinkInput] = useState('');
+
   const [groupBy, setGroupBy] = useState<DeckGroupBy>('category');
   const [newCategoryName, setNewCategoryName] = useState('');
   const [showImportModal, setShowImportModal] = useState(false);
@@ -158,6 +169,20 @@ export function DeckbuilderView({
 
   const isOwnDeck = Boolean(draftDeck && draftDeck.ownerUid === user.uid);
   const currentVisibility: DeckVisibility = getDeckVisibility(draftDeck);
+  const linkedArchidektId = useMemo(
+    () =>
+      draftDeck?.sourceUrl
+        ? archidektService.extractArchidektDeckId(draftDeck.sourceUrl)
+        : null,
+    [draftDeck?.sourceUrl]
+  );
+  const parsedLinkInputId = useMemo(
+    () =>
+      archidektLinkInput.trim()
+        ? archidektService.extractArchidektDeckId(archidektLinkInput.trim())
+        : null,
+    [archidektLinkInput]
+  );
 
   useEffect(() => {
     if (!mobileInspectorOpen) return;
@@ -232,6 +257,10 @@ export function DeckbuilderView({
     setDraftDeck(deck);
     setDirty(false);
     setSaveMessage(null);
+    setConfirmDirtyRefresh(false);
+    setArchidektError(null);
+    setEditingArchidektLink(false);
+    setArchidektLinkInput('');
     setInspectedCard(deck.commanders[0]?.card ?? deck.cards[0]?.card ?? null);
     setMobilePane('decklist');
     setMobileInspectorOpen(false);
@@ -354,6 +383,105 @@ export function DeckbuilderView({
   const handleImportDeck = async (imported: Deck) => {
     const saved = await onSaveDeck(imported);
     selectDeck(saved);
+  };
+
+  const executeArchidektRefresh = async (urlOrId: string) => {
+    if (!draftDeck || !isOwnDeck) return;
+    setRefreshingArchidekt(true);
+    setArchidektError(null);
+    setConfirmDirtyRefresh(false);
+    try {
+      const imported = await archidektService.importFromArchidektUrl(urlOrId);
+      const merged = archidektService.mergeRefreshedDeck(draftDeck, imported);
+      const saved = await onSaveDeck(merged.deck);
+      setDraftDeck(saved);
+      setDirty(false);
+      setEditingArchidektLink(false);
+      setArchidektLinkInput('');
+      setInspectedCard(saved.commanders[0]?.card ?? saved.cards[0]?.card ?? null);
+      setSaveMessage(archidektService.formatRefreshSummary(merged));
+    } catch (err) {
+      setArchidektError(
+        err instanceof Error ? err.message : 'Failed to refresh deck from Archidekt.'
+      );
+    } finally {
+      setRefreshingArchidekt(false);
+    }
+  };
+
+  const handleRequestArchidektRefresh = () => {
+    if (!draftDeck || !isOwnDeck || !linkedArchidektId || refreshingArchidekt) return;
+    setArchidektError(null);
+    if (dirty) {
+      setConfirmDirtyRefresh(true);
+      return;
+    }
+    void executeArchidektRefresh(`https://archidekt.com/decks/${linkedArchidektId}`);
+  };
+
+  const openLinkEditor = () => {
+    if (!draftDeck || !isOwnDeck) return;
+    setArchidektLinkInput(draftDeck.sourceUrl ?? '');
+    setArchidektError(null);
+    setConfirmDirtyRefresh(false);
+    setEditingArchidektLink(true);
+  };
+
+  const handleSaveArchidektLinkOnly = async (overrideUrl?: string) => {
+    if (!draftDeck || !isOwnDeck) return;
+    const raw = (overrideUrl ?? archidektLinkInput).trim();
+    setArchidektError(null);
+
+    let nextSourceUrl: string | undefined;
+    if (raw) {
+      const extracted = archidektService.extractArchidektDeckId(raw);
+      if (!extracted) {
+        setArchidektError(
+          'Invalid Archidekt URL or deck ID. Provide an official https://archidekt.com/decks/<id> URL or numeric deck ID.'
+        );
+        return;
+      }
+      nextSourceUrl = `https://archidekt.com/decks/${extracted}`;
+    }
+
+    setSaving(true);
+    try {
+      const validationResult = validateDeck(draftDeck);
+      const firstCmd = draftDeck.commanders[0]?.card;
+      const toSave: Deck = {
+        ...draftDeck,
+        visibility: currentVisibility,
+        sourceUrl: nextSourceUrl,
+        colorIdentity: validationResult.colorIdentity,
+        coverImageUrl: firstCmd ? getCardImageUrl(firstCmd, 'artCrop') : draftDeck.coverImageUrl,
+        updatedAt: new Date().toISOString(),
+      };
+      const saved = await onSaveDeck(toSave);
+      setDraftDeck(saved);
+      setDirty(false);
+      setEditingArchidektLink(false);
+      setArchidektLinkInput('');
+      setSaveMessage(nextSourceUrl ? 'Archidekt link saved' : 'Archidekt link removed');
+    } catch (err) {
+      setArchidektError(
+        err instanceof Error ? err.message : 'Failed to save Archidekt link.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleLinkAndRefresh = () => {
+    if (!draftDeck || !isOwnDeck) return;
+    const trimmed = archidektLinkInput.trim();
+    const extracted = archidektService.extractArchidektDeckId(trimmed);
+    if (!extracted) {
+      setArchidektError(
+        'Invalid Archidekt URL or deck ID. Provide an official https://archidekt.com/decks/<id> URL or numeric deck ID.'
+      );
+      return;
+    }
+    void executeArchidektRefresh(`https://archidekt.com/decks/${extracted}`);
   };
 
   const handleSelectPrinting = async (printing: CardData) => {
@@ -1135,6 +1263,67 @@ export function DeckbuilderView({
                         <span style={{ color: 'var(--status-warning)' }}>Unsaved changes</span>
                       )}
                     </div>
+
+                    {/* Archidekt Source Link Row */}
+                    {(linkedArchidektId || isOwnDeck) && (
+                      <div className="flex items-center flex-wrap gap-1.5 pt-0.5 text-[11px]">
+                        {linkedArchidektId && (
+                          <a
+                            href={`https://archidekt.com/decks/${linkedArchidektId}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 border hover:brightness-110"
+                            style={{
+                              backgroundColor: 'var(--bg-canvas)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                              borderRadius: 'var(--radius-sm)',
+                            }}
+                          >
+                            <ExternalLink
+                              className="w-3 h-3 shrink-0"
+                              style={{ color: 'var(--accent-primary)' }}
+                            />
+                            <span>Archidekt #{linkedArchidektId}</span>
+                          </a>
+                        )}
+                        {isOwnDeck && linkedArchidektId && !editingArchidektLink && (
+                          <button
+                            type="button"
+                            onClick={openLinkEditor}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 border cursor-pointer hover:brightness-110"
+                            style={{
+                              backgroundColor: 'transparent',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-muted)',
+                              borderRadius: 'var(--radius-sm)',
+                            }}
+                          >
+                            <Pencil className="w-2.5 h-2.5" />
+                            Edit Link
+                          </button>
+                        )}
+                        {isOwnDeck && !linkedArchidektId && !editingArchidektLink && (
+                          <button
+                            type="button"
+                            onClick={openLinkEditor}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 border cursor-pointer hover:brightness-110"
+                            style={{
+                              backgroundColor: 'var(--bg-canvas)',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--text-secondary)',
+                              borderRadius: 'var(--radius-sm)',
+                            }}
+                          >
+                            <Link2
+                              className="w-3 h-3 shrink-0"
+                              style={{ color: 'var(--accent-primary)' }}
+                            />
+                            Link Archidekt URL
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto">
@@ -1241,10 +1430,32 @@ export function DeckbuilderView({
                       Sample Hand
                     </button>
 
+                    {isOwnDeck && linkedArchidektId && (
+                      <button
+                        type="button"
+                        disabled={refreshingArchidekt || saving}
+                        onClick={handleRequestArchidektRefresh}
+                        title={`Re-pull latest decklist from Archidekt #${linkedArchidektId}`}
+                        className="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110 disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--bg-elevated)',
+                          borderColor: 'var(--border-strong)',
+                          color: 'var(--text-primary)',
+                          borderRadius: 'var(--radius-md)',
+                        }}
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${refreshingArchidekt ? 'animate-spin' : ''}`}
+                          style={{ color: 'var(--accent-primary)' }}
+                        />
+                        {refreshingArchidekt ? 'Refreshing...' : 'Refresh from Archidekt'}
+                      </button>
+                    )}
+
                     {isOwnDeck && (
                       <button
                         type="button"
-                        disabled={saving}
+                        disabled={saving || refreshingArchidekt}
                         onClick={() => void handleSave()}
                         className="flex-1 sm:flex-none px-3.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                         style={{
@@ -1279,6 +1490,201 @@ export function DeckbuilderView({
                     </button>
                   </div>
                 </div>
+
+                {/* Inline Archidekt Link / Edit Form (Owner Only) */}
+                {isOwnDeck && editingArchidektLink && (
+                  <div
+                    className="p-2.5 border space-y-2"
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      borderColor: 'var(--border-strong)',
+                      borderRadius: 'var(--radius-md)',
+                    }}
+                  >
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        type="text"
+                        aria-label="Archidekt deck URL or ID"
+                        value={archidektLinkInput}
+                        disabled={refreshingArchidekt || saving}
+                        onChange={(e) => setArchidektLinkInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleLinkAndRefresh();
+                          }
+                        }}
+                        placeholder="https://archidekt.com/decks/1234567 or 1234567"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 min-h-[38px] sm:min-h-0 text-xs border outline-none"
+                        style={{
+                          backgroundColor: 'var(--bg-surface)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      />
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={refreshingArchidekt || saving || !archidektLinkInput.trim()}
+                          onClick={handleLinkAndRefresh}
+                          className="px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          style={{
+                            backgroundColor: 'var(--accent-primary)',
+                            color: '#ffffff',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${refreshingArchidekt ? 'animate-spin' : ''}`}
+                          />
+                          {refreshingArchidekt ? 'Refreshing...' : 'Link & Refresh'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={refreshingArchidekt || saving}
+                          onClick={() => void handleSaveArchidektLinkOnly()}
+                          className="px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-xs border cursor-pointer disabled:opacity-50"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-strong)',
+                            color: 'var(--text-primary)',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          Save Link Only
+                        </button>
+                        {linkedArchidektId && (
+                          <button
+                            type="button"
+                            disabled={refreshingArchidekt || saving}
+                            onClick={() => void handleSaveArchidektLinkOnly('')}
+                            className="px-2 py-1.5 min-h-[36px] sm:min-h-0 text-xs border cursor-pointer disabled:opacity-50"
+                            style={{
+                              backgroundColor: 'transparent',
+                              borderColor: 'var(--border-subtle)',
+                              color: 'var(--status-damage)',
+                              borderRadius: 'var(--radius-sm)',
+                            }}
+                          >
+                            Unlink
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={refreshingArchidekt}
+                          onClick={() => {
+                            setEditingArchidektLink(false);
+                            setArchidektError(null);
+                          }}
+                          className="px-2 py-1.5 min-h-[36px] sm:min-h-0 text-xs border cursor-pointer disabled:opacity-50"
+                          style={{
+                            backgroundColor: 'transparent',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                    {archidektLinkInput.trim() && (
+                      <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {parsedLinkInputId
+                          ? `Detected Archidekt deck #${parsedLinkInputId}`
+                          : 'Enter a valid archidekt.com/decks/<id> URL or numeric deck ID.'}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Inline Unsaved-Edits Refresh Confirmation (Owner Only) */}
+                {isOwnDeck && confirmDirtyRefresh && linkedArchidektId && (
+                  <div
+                    role="alertdialog"
+                    aria-label="Confirm Archidekt refresh"
+                    className="p-2.5 border flex flex-wrap items-center justify-between gap-2 text-xs"
+                    style={{
+                      backgroundColor: 'rgba(251, 191, 36, 0.08)',
+                      borderColor: 'var(--status-warning)',
+                      borderRadius: 'var(--radius-md)',
+                    }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <AlertTriangle
+                        className="w-4 h-4 shrink-0"
+                        style={{ color: 'var(--status-warning)' }}
+                      />
+                      <span>
+                        You have unsaved edits. Overwrite with latest Archidekt deck?
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={refreshingArchidekt}
+                        onClick={() =>
+                          void executeArchidektRefresh(
+                            `https://archidekt.com/decks/${linkedArchidektId}`
+                          )
+                        }
+                        className="px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs font-medium cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--status-warning)',
+                          color: '#1a1304',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      >
+                        Confirm Refresh
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDirtyRefresh(false)}
+                        className="px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs border cursor-pointer"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-secondary)',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Inline Archidekt Error Banner */}
+                {archidektError && (
+                  <div
+                    role="alert"
+                    className="p-2.5 border flex items-start justify-between gap-2 text-xs"
+                    style={{
+                      backgroundColor: 'rgba(248, 113, 113, 0.08)',
+                      borderColor: 'var(--status-damage)',
+                      color: 'var(--text-primary)',
+                      borderRadius: 'var(--radius-md)',
+                    }}
+                  >
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertCircle
+                        className="w-4 h-4 shrink-0 mt-0.5"
+                        style={{ color: 'var(--status-damage)' }}
+                      />
+                      <span>{archidektError}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setArchidektError(null)}
+                      aria-label="Dismiss Archidekt error"
+                      className="p-0.5 cursor-pointer shrink-0 hover:opacity-80"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 {/* Mobile quick deck actions drawer (collapsed by default so zero duplicate controls in desktop/tests) */}
                 {mobileActionsOpen && (
@@ -1330,6 +1736,29 @@ export function DeckbuilderView({
                       <Upload className="w-3 h-3" style={{ color: 'var(--accent-primary)' }} />
                       Import
                     </button>
+                    {isOwnDeck && linkedArchidektId && (
+                      <button
+                        type="button"
+                        disabled={refreshingArchidekt || saving}
+                        onClick={() => {
+                          setMobileActionsOpen(false);
+                          handleRequestArchidektRefresh();
+                        }}
+                        className="flex-1 min-w-[140px] min-h-[40px] px-2.5 py-1.5 text-xs border flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          borderColor: 'var(--border-subtle)',
+                          color: 'var(--text-primary)',
+                          borderRadius: 'var(--radius-sm)',
+                        }}
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${refreshingArchidekt ? 'animate-spin' : ''}`}
+                          style={{ color: 'var(--accent-primary)' }}
+                        />
+                        {refreshingArchidekt ? 'Refreshing...' : 'Refresh Archidekt'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={openExportModal}
@@ -2402,6 +2831,7 @@ export function DeckbuilderView({
       {showImportModal && (
         <ArchidektImportModal
           user={user}
+          existingDecks={decks}
           onClose={() => setShowImportModal(false)}
           onImportDeck={handleImportDeck}
         />

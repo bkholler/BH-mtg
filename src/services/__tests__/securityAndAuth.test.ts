@@ -388,6 +388,85 @@ describe('Archidekt SSRF & URL Sanitization Guard', () => {
       expect(archidektService.extractArchidektDeckId(input), `Should reject "${input}"`).toBeNull();
     }
   });
+
+  it('accepts valid Archidekt profile URLs and bare usernames while rejecting SSRF, traversal, and query smuggling', () => {
+    expect(archidektService.extractArchidektUsername('fdtomlin')).toBe('fdtomlin');
+    expect(archidektService.extractArchidektUsername('  bkholler  ')).toBe('bkholler');
+    expect(archidektService.extractArchidektUsername('my_user-1')).toBe('my_user-1');
+    expect(archidektService.extractArchidektUsername('john.doe')).toBe('john.doe');
+    expect(
+      archidektService.extractArchidektUsername('https://archidekt.com/u/fdtomlin')
+    ).toBe('fdtomlin');
+    expect(
+      archidektService.extractArchidektUsername('http://www.archidekt.com/u/bkholler/')
+    ).toBe('bkholler');
+    expect(
+      archidektService.extractArchidektUsername('www.archidekt.com/u/bkholler/?sort=updated#top')
+    ).toBe('bkholler');
+    expect(
+      archidektService.extractArchidektUsername('https://archidekt.com/user/test_user')
+    ).toBe('test_user');
+    expect(
+      archidektService.extractArchidektUsername('archidekt.com/users/foo-bar/')
+    ).toBe('foo-bar');
+
+    const maliciousProfileInputs = [
+      '',
+      '   ',
+      '.',
+      '..',
+      '.leadingdot',
+      'trailingdot.',
+      'a..b',
+      'a'.repeat(65),
+      'evil.com',
+      'www.evil.com',
+      'archidekt.com',
+      'https://evil.com/u/fdtomlin',
+      'https://archidekt.com.evil.com/u/fdtomlin',
+      'https://evil.archidekt.com/u/fdtomlin',
+      'https://archidekt.com@evil.com/u/fdtomlin',
+      'https://user:pass@archidekt.com/u/fdtomlin',
+      'https://archidekt.com:8443/u/fdtomlin',
+      'https://archidekt.com/decks/12345',
+      'https://archidekt.com/api/users/1',
+      'https://archidekt.com/u/..',
+      'https://archidekt.com/u/.hidden',
+      'https://archidekt.com/u/fdtomlin/../../admin',
+      'https://archidekt.com/u/fdtomlin%2f..',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      '../decks/123',
+      'user%2f..',
+      'user%2e%2e',
+      'user?extra=1',
+      'user#fragment',
+      'user@host',
+      'user name',
+      'user\\admin',
+      'user\nX-Injected: true',
+      'user\u0000',
+    ];
+
+    for (const input of maliciousProfileInputs) {
+      expect(
+        archidektService.extractArchidektUsername(input),
+        `Should reject profile input "${input}"`
+      ).toBeNull();
+    }
+  });
+
+  it('enforces tightly bounded single-deck and profile proxy allowlists in vite.config.ts', () => {
+    const viteConfigText = readFileSync(resolve(process.cwd(), 'vite.config.ts'), 'utf8');
+    expect(viteConfigText).toContain(
+      'ALLOWED_ARCHIDEKT_DECK_PATH = /^\\/decks\\/\\d{1,12}(?:\\/small)?\\/?$/'
+    );
+    expect(viteConfigText).toContain(
+      'ALLOWED_ARCHIDEKT_PROFILE_PATH =\n  /^\\/decks\\/v3\\/\\?ownerUsername=[A-Za-z0-9_.-]{1,64}&pageSize=(?:[1-9]|[1-4]\\d|50)&page=[1-9]\\d{0,2}$/'
+    );
+    expect(viteConfigText).toMatch(/rawUrl\.includes\('\.\.'\)/);
+    expect(viteConfigText).toMatch(/req\.method === 'GET' \|\| req\.method === 'HEAD'/);
+  });
 });
 
 describe('Room Privacy Redaction in Local Dev Sync', () => {
