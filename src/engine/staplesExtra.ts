@@ -1368,13 +1368,6 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     ],
   },
   {
-    canonicalName: "Yuriko, the Tiger's Shadow",
-    build: () => [
-      manualStaticEff('yuriko_commander_ninjutsu', 'Commander ninjutsu {U}{B}.'),
-      trigEff('yuriko_ninja_combat_damage', 'deals_combat_damage_to_player', [sh('commander_effect:yuriko_flip')], "Whenever a Ninja you control deals combat damage to a player, reveal the top card of your library and put that card into your hand. Each opponent loses life equal to that card's mana value."),
-    ],
-  },
-  {
     canonicalName: 'Isshin, Two Heavens as One',
     build: () => [
       staticEff('isshin_attack_doubler', [sh('static_engine:isshin_doubler')], 'If a creature attacking causes a triggered ability of a permanent you control to trigger, that ability triggers an additional time.'),
@@ -1433,13 +1426,6 @@ const ALL_EXTRA_STAPLE_ENTRIES: readonly ExtraStapleEntry[] = [
     build: () => [
       trigEff('wilhelt_zombie_dies', 'dies', [{ type: 'create_token', count: 1, name: 'Zombie', power: 2, toughness: 2, colors: ['B'], typeLine: 'Token Creature — Zombie', keywords: ['Decayed'] }], "Whenever another Zombie you control dies, if it didn't have decayed, create a 2/2 black Zombie creature token with decayed."),
       trigEff('wilhelt_end_step_sac_draw', 'end_step', [sh('sac_zombie_draw:1')], 'At the beginning of your end step, you may sacrifice a Zombie. If you do, draw a card.'),
-    ],
-  },
-  {
-    canonicalName: 'Prosper, Tome-Bound',
-    build: () => [
-      trigEff('prosper_mystic_arcanum', 'end_step', [sh('impulse_draw:1')], 'Mystic Arcanum — At the beginning of your end step, exile the top card of your library. Until the end of your next turn, you may play that card.'),
-      manualStaticEff('prosper_pact_boon', 'Pact Boon — Whenever you play a card from exile, create a Treasure token.'),
     ],
   },
   {

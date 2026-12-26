@@ -283,16 +283,27 @@ export function tryApplyUmbraArmor(
       : hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
+  const hasOwnUmbraMystic = state.zones.battlefield.some((mid) => {
+    const m = state.cards[mid];
+    if (!m || m.faceDown || isPhasedOut(m) || m.controllerId !== target.controllerId) return false;
+    if (layerMap?.[mid]?.abilitiesRemoved) return false;
+    return (layerMap?.[mid]?.activeName ?? m.card.name).trim().toLowerCase() === 'umbra mystic';
+  });
   for (const bfId of state.zones.battlefield) {
     const aura = state.cards[bfId];
     if (!aura || aura.faceDown || isPhasedOut(aura) || aura.attachedTo !== targetInstanceId) continue;
     if (!isActiveAura(aura)) continue;
-    if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+    const effAuraKws = getEffectiveKeywords(state, bfId, layerMap);
     const auraOracle = getActiveFaceOracleText(aura).toLowerCase();
+    const hasOwnUmbra =
+      !layerMap?.[bfId]?.abilitiesRemoved &&
+      (hasKeyword(aura.card.keywords ?? [], 'umbra armor') ||
+        hasKeyword(aura.card.keywords ?? [], 'totem armor') ||
+        /\b(?:umbra|totem)\s+armor\b/.test(auraOracle));
     const hasUmbra =
-      hasKeyword(aura.card.keywords ?? [], 'umbra armor') ||
-      hasKeyword(aura.card.keywords ?? [], 'totem armor') ||
-      /\b(?:umbra|totem)\s+armor\b/.test(auraOracle);
+      hasOwnUmbra ||
+      hasKeyword(effAuraKws, 'umbra armor') ||
+      (hasOwnUmbraMystic && !layerMap?.[bfId]?.abilitiesRemoved);
     if (!hasUmbra) continue;
     target.damageMarked = 0;
     removeInternalTag(target, 'deathtouch_damaged');
@@ -321,6 +332,32 @@ export function tryApplyUmbraArmor(
  * ("If you would pay life while your library has at least that many cards in it, exile that many
  * cards from the top of your library instead.") and Platinum Emperion's life-change prohibition.
  */
+export function canPayLifeWithAshiok(
+  state: GameState,
+  playerId: string,
+  amount: number,
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+): boolean {
+  const player = state.players.find((p) => p.id === playerId && !p.eliminated);
+  if (!player) return false;
+  if (amount <= 0) return true;
+  if (applyLifeChangeReplacements(state, playerId, -amount).blocked) return false;
+  if (player.life >= amount) return true;
+  const layerMap =
+    precomputedLayerMap !== undefined
+      ? precomputedLayerMap
+      : hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  const hasAshiok = state.zones.battlefield.some((bfId) => {
+    const p = state.cards[bfId];
+    if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== playerId) return false;
+    if (layerMap?.[bfId]?.abilitiesRemoved) return false;
+    return (layerMap?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase() === 'ashiok, wicked manipulator';
+  });
+  return hasAshiok && (state.zones.libraries[playerId]?.length ?? 0) >= amount;
+}
+
 export function payLifeWithAshiokReplacement(
   state: GameState,
   playerId: string,
@@ -677,6 +714,24 @@ function applyEntersWithCountersAndAsEntersReplacements(
       }
     }
     setInternalTag(card, 'chosen_land_type', bestLand);
+  }
+  // Sower of Discord: As this creature enters, choose two players (prefer 2 living opponents, else opponent + controller)
+  if (nameLow === 'sower of discord' && !getInternalTagValue(card, 'sower_players')) {
+    const livingOpps = state.players.filter((p) => p.id !== controllerId && !p.eliminated);
+    let chosenPair: string[] = [];
+    if (livingOpps.length >= 2) {
+      const sorted = [...livingOpps].sort((a, b) => b.life - a.life);
+      chosenPair = [sorted[0].id, sorted[1].id];
+    } else if (livingOpps.length === 1) {
+      chosenPair = [livingOpps[0].id, controllerId];
+    }
+    if (chosenPair.length === 2) {
+      setInternalTag(card, 'sower_players', chosenPair.join(','));
+    }
+  }
+  // Primordial Hydra: Enters with X +1/+1 counters even when instantiated with minimal oracleText
+  if (nameLow === 'primordial hydra' && xVal > 0 && !/\benters\s+(?:the\s+battlefield\s+)?with\s+x\s+\+1\/\+1\s+counters/i.test(cleanOracle)) {
+    addEtbCounters('+1/+1', xVal);
   }
   // Pendant of Prosperity: Enters under the control of an opponent of your choice
   if (nameLow === 'pendant of prosperity') {
@@ -2377,6 +2432,15 @@ export function moveCardToZone(
     removeInternalTag(card, 'class_level');
     removeInternalTag(card, 'imprinted_name');
     removeInternalTag(card, 'scourge_extra_combat_turn');
+    // CR 400.7: Clear Wave F3 battlefield-local & EOT tags when leaving battlefield
+    removeInternalTag(card, 'sorceress_queen_eot');
+    removeInternalTag(card, 'pupu_base_pow_eot');
+    removeInternalTag(card, 'shadow_dragon_eot');
+    removeInternalTag(card, 'weeping_angel_not_creature_eot');
+    removeInternalTag(card, 'color_override_eot');
+    removeInternalTag(card, 'sower_players');
+    removeInternalTagsByPrefix(card, 'rose_room_res_t');
+    removeInternalTagsByPrefix(card, 'teething_wurmlet_res_t');
     // CR 400.7: Clear transient Spider-damage turn tags on non-death LTB (blink/bounce/exile) while preserving it
     // through `battlefield -> graveyard` so both immediate `onDied` AND simultaneous board-wipe Shelob triggers see it!
     if (replacedZone !== 'graveyard') {
@@ -2465,6 +2529,7 @@ export function moveCardToZone(
               toughness: extra.toughness,
               colors: extra.colors,
               typeLine: extra.typeLine,
+              keywords: extra.keywords,
               turnNumber: state.turnNumber,
             });
             state.zones.battlefield.push(extraId);
@@ -2515,7 +2580,7 @@ export function moveCardToZone(
     }
   }
 
-  // Clear stale `exiled_until_leaves`, `exiled_by_gisa`, `airbend_cast_cost`, `foretold_by`, `on_adventure` & Madness castability whenever a card leaves exile (CR 400.7)
+  // Clear stale `exiled_until_leaves`, `exiled_by_gisa`, `airbend_cast_cost`, `foretold_by`, `on_adventure`, Wave F3 exile permissions & Madness castability whenever a card leaves exile (CR 400.7)
   if (fromZone === 'exile' && replacedZone !== 'exile') {
     removeInternalTag(card, 'exiled_until_leaves');
     removeInternalTag(card, 'exiled_by_gisa');
@@ -2525,12 +2590,27 @@ export function moveCardToZone(
     removeInternalTag(card, 'on_adventure');
     removeInternalTag(card, 'madness_castable_turn');
     removeInternalTag(card, 'madness_owner');
+    removeInternalTag(card, 'palace_jailer_owner_ctrl');
+    removeInternalTag(card, 'cast_only_exile');
+    removeInternalTag(card, 'any_mana_exile');
+    removeInternalTag(card, 'nashi_batch');
+    removeInternalTag(card, 'impulse_playable');
+    removeInternalTag(card, 'impulse_playable_by');
+    removeInternalTag(card, 'impulse_expires_turn');
+    removeInternalTag(card, 'prosper_exiled_by');
+    removeInternalTag(card, 'valigarmanda_cast_batch');
+    removeInternalTag(card, 'valigarmanda_exiled_by');
   }
-  // Clear delayed `grave_betrayal_pending`, `liesa_return_end_step`, `locke_castable` whenever a card leaves the graveyard (CR 400.7)
+  // Clear delayed `grave_betrayal_pending`, `liesa_return_end_step`, `locke_castable`, and `harmonize_eot` whenever a card leaves the graveyard (CR 400.7)
   if (fromZone === 'graveyard' && replacedZone !== 'graveyard') {
     removeInternalTag(card, 'grave_betrayal_pending');
     removeInternalTag(card, 'liesa_return_end_step');
     removeInternalTag(card, 'locke_castable');
+    removeInternalTag(card, 'harmonize_eot');
+  }
+  // Clear `cast_via_harmonize` whenever a spell leaves the stack (CR 702.180a / 400.7)
+  if (fromZone === 'stack' && replacedZone !== 'stack') {
+    removeInternalTag(card, 'cast_via_harmonize');
   }
   // Clear battlefield-only Wave F2 continuous effect & per-turn object tags on departure (CR 400.7)
   if (fromZone === 'battlefield' && replacedZone !== 'battlefield') {
@@ -2775,6 +2855,11 @@ export function moveCardToZone(
         if (card.card.name.trim().toLowerCase() === 'gisa, glorious resurrector') {
           setInternalTag(card, 'gisa_epoch', `${state.turnNumber}_${state.actionSequence}`);
         }
+        if (card.card.name.trim().toLowerCase() === 'summon: esper valigarmanda') {
+          const prevEpochNum =
+            parseInt((getInternalTagValue(card, 'valigarmanda_epoch') ?? '0').split('_')[0] ?? '0', 10) || 0;
+          setInternalTag(card, 'valigarmanda_epoch', `${prevEpochNum + 1}_${state.turnNumber}_${state.actionSequence}`);
+        }
         setInternalTag(card, 'etb_seq', String(state.actionSequence));
         if (card.controllerId !== card.ownerId) {
           // Track direct entry under non-owner's control (e.g. reanimating opponent's creature -> CR 800.4a exile on leave)
@@ -2800,6 +2885,14 @@ export function moveCardToZone(
         removeInternalTag(card, 'room_door_1');
         removeInternalTag(card, 'imprinted_card_id');
         removeInternalTag(card, 'oring_exiled_id');
+        removeInternalTag(card, 'sorceress_queen_eot');
+        removeInternalTag(card, 'pupu_base_pow_eot');
+        removeInternalTag(card, 'shadow_dragon_eot');
+        removeInternalTag(card, 'weeping_angel_not_creature_eot');
+        removeInternalTag(card, 'color_override_eot');
+        removeInternalTag(card, 'sower_players');
+        removeInternalTagsByPrefix(card, 'rose_room_res_t');
+        removeInternalTagsByPrefix(card, 'teething_wurmlet_res_t');
         // CR 702.179a / 704.5z: "Start your engines!" sets controller's speed from 0 to 1 ONLY if not ability-stripped (Humility/Dress Down)
         if (permanentHasStartYourEngines(card)) {
           const etbLm = hasActiveLayerEffects(state)
@@ -3219,6 +3312,43 @@ export function eliminatePlayer(
     inst.controllerId = inst.ownerId;
     inst.summoningSick = isCreature(inst.card);
     removePermanentFromCombat(state, id);
+  }
+
+  // CR 725.4: If the player who has the initiative leaves the game, the active player takes the initiative
+  // (or the next player in turn order if the active player is the one leaving).
+  const curInitId =
+    state.markers?.initiativePlayerId ??
+    state.players.find((pl) => {
+      const a = getStablePlayerTagAnchor(state, pl.id);
+      return Boolean(a && getInternalTagValue(a, 'player_initiative') === '1');
+    })?.id;
+  if (curInitId === player.id) {
+    for (const pl of state.players) {
+      const a = getStablePlayerTagAnchor(state, pl.id);
+      if (a) removeInternalTag(a, 'player_initiative');
+    }
+    const activePl = state.players[state.activePlayerIndex];
+    let nextInitPlayer: PlayerState | undefined =
+      activePl && !activePl.eliminated ? activePl : undefined;
+    if (!nextInitPlayer) {
+      const n = state.players.length;
+      for (let offset = 1; offset <= n; offset++) {
+        const cand = state.players[(state.activePlayerIndex + offset) % n];
+        if (cand && !cand.eliminated) {
+          nextInitPlayer = cand;
+          break;
+        }
+      }
+    }
+    if (nextInitPlayer) {
+      if (!state.markers) state.markers = {};
+      state.markers.initiativePlayerId = nextInitPlayer.id;
+      const newAnchor = getStablePlayerTagAnchor(state, nextInitPlayer.id);
+      if (newAnchor) setInternalTag(newAnchor, 'player_initiative', '1');
+      events.push(`${nextInitPlayer.name} takes the initiative (CR 725.4).`);
+    } else if (state.markers) {
+      state.markers.initiativePlayerId = null;
+    }
   }
 
   // Never leave priority pointing at an eliminated player (CR 800.4a / 800.4j)
@@ -4023,8 +4153,12 @@ const PLAYER_HEXPROOF_NAMES = new Set([
   'tamiyo, collector of tales',
 ]);
 
-function permanentGrantsStaticPlayerProtection(perm: CardInstance, kind: 'shroud' | 'hexproof'): boolean {
-  const n = perm.card.name.trim().toLowerCase();
+function permanentGrantsStaticPlayerProtection(
+  perm: CardInstance,
+  kind: 'shroud' | 'hexproof',
+  activeNameOverride?: string
+): boolean {
+  const n = (activeNameOverride ?? perm.card.name).trim().toLowerCase();
   if (kind === 'shroud' && PLAYER_SHROUD_NAMES.has(n)) return true;
   if (kind === 'hexproof' && PLAYER_HEXPROOF_NAMES.has(n)) return true;
   const oracle = getActiveFaceOracleText(perm);
@@ -4049,13 +4183,13 @@ function permanentGrantsStaticPlayerProtection(perm: CardInstance, kind: 'shroud
 /**
  * CR 702.18a / CR 702.11c: Check if `targetPlayerId` can be legally targeted by `sourceControllerId`
  * (enforcing elimination, player Shroud, and opponent-only player Hexproof such as Leyline of Sanctity /
- * Shalai / Crystal Barricade, respecting Layer 6 ability removal, face-down, and phasing).
+ * Shalai / Crystal Barricade / Metropolis Reformer — including Clones! — respecting Layer 6 ability removal, face-down, and phasing).
  */
 export function canTargetPlayer(
   state: GameState,
   targetPlayerId: string,
   sourceControllerId: string,
-  precomputedLayerMap?: Record<string, { abilitiesRemoved: boolean }> | null
+  precomputedLayerMap?: Record<string, { abilitiesRemoved: boolean; activeName?: string }> | null
 ): boolean {
   const player = state.players.find((p) => p.id === targetPlayerId && !p.eliminated);
   if (!player) return false;
@@ -4065,6 +4199,7 @@ export function canTargetPlayer(
     const p = state.cards[bfId];
     if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== targetPlayerId) continue;
     if (
+      (p.counters?.['__sakashima_clone_active'] ?? 0) > 0 ||
       permanentGrantsStaticPlayerProtection(p, 'shroud') ||
       (isOpponentSource && permanentGrantsStaticPlayerProtection(p, 'hexproof'))
     ) {
@@ -4083,8 +4218,9 @@ export function canTargetPlayer(
     const p = state.cards[bfId];
     if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== targetPlayerId) continue;
     if (lm?.[bfId]?.abilitiesRemoved) continue;
-    if (permanentGrantsStaticPlayerProtection(p, 'shroud')) return false;
-    if (isOpponentSource && permanentGrantsStaticPlayerProtection(p, 'hexproof')) return false;
+    const effName = lm?.[bfId]?.activeName ?? p.card.name;
+    if (permanentGrantsStaticPlayerProtection(p, 'shroud', effName)) return false;
+    if (isOpponentSource && permanentGrantsStaticPlayerProtection(p, 'hexproof', effName)) return false;
   }
   return true;
 }

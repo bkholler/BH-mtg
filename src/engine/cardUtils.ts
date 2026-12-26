@@ -847,6 +847,29 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
   ) {
     return false;
   }
+  // Weeping Angel (CR 613.7): compare exact timestamp against any __animated_creature_turn on the same turn!
+  if (
+    instance.zone === 'battlefield' &&
+    instance.notes &&
+    instance.notes.includes(`__weeping_angel_not_creature_eot:${turnNumber}`)
+  ) {
+    const waMatch = instance.notes.match(
+      new RegExp(`__weeping_angel_not_creature_eot:${turnNumber}(?:@(\\d+))?(?:\\s*\\||$)`)
+    );
+    if (waMatch) {
+      const waSeq = waMatch[1] ? parseInt(waMatch[1], 10) : Number.MAX_SAFE_INTEGER;
+      const animMatch = instance.notes.match(
+        new RegExp(`__animated_creature_turn:${turnNumber}(?::\\d+/\\d+)?(?:@(\\d+))?(?:\\s*\\||$)`)
+      );
+      if (animMatch) {
+        const animSeq = animMatch[1] ? parseInt(animMatch[1], 10) : 0;
+        if (animSeq > waSeq) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
   const effManualBase = getEffectiveManualBasePT(instance, turnNumber);
   if (
     instance.zone === 'battlefield' &&
@@ -879,6 +902,7 @@ export function isActiveCreature(instance: CardInstance, turnNumber: number): bo
     instance.notes &&
     (instance.notes.includes('__oko_elk:1') ||
       instance.notes.includes(`__animated_creature_turn:${turnNumber}:`) ||
+      instance.notes.includes(`__animated_creature_turn:${turnNumber}@`) ||
       instance.notes.includes(`__animated_creature_turn:${turnNumber} |`) ||
       instance.notes.endsWith(`__animated_creature_turn:${turnNumber}`) ||
       instance.notes.includes(`__cursed_mirror_copy_turn:${turnNumber} |`) ||
@@ -994,6 +1018,7 @@ export interface LayerCharacteristicsView {
   basePower: number | null;
   baseToughness: number | null;
   keywords: string[];
+  colors?: readonly string[];
   isCreature: boolean;
   abilitiesRemoved: boolean;
 }
@@ -1115,6 +1140,15 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   'elvish champion',
   'kefka, dancing mad',
   'codsworth, handy helper',
+  'oviya, automech artisan',
+  'primordial hydra',
+  'skyhunter strike force',
+  'stridehangar automaton',
+  'teething wurmlet',
+  'timber paladin',
+  'umbra mystic',
+  'valley questcaller',
+  'voice of the blessed',
 ]);
 
 const LAYER_ORACLE_PATTERN =
@@ -1280,7 +1314,11 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             inst.notes.includes('abilities_removed_until_next_turn:') ||
             inst.notes.includes('base_pt_until_next_turn:') ||
             inst.notes.includes('indestructible_eot:') ||
-            inst.notes.includes('indestructible_until_next_turn:')))
+            inst.notes.includes('indestructible_until_next_turn:') ||
+            inst.notes.includes('__weeping_angel_not_creature_eot:') ||
+            inst.notes.includes('__sorceress_queen_eot:') ||
+            inst.notes.includes('__pupu_base_pow_eot:') ||
+            inst.notes.includes('__shadow_dragon_eot:')))
       ) {
         return true;
       }
@@ -1332,7 +1370,11 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             perm.notes.includes('abilities_removed_until_next_turn:') ||
             perm.notes.includes('base_pt_until_next_turn:') ||
             perm.notes.includes('indestructible_eot:') ||
-            perm.notes.includes('indestructible_until_next_turn:'))
+            perm.notes.includes('indestructible_until_next_turn:') ||
+            perm.notes.includes('__weeping_angel_not_creature_eot:') ||
+            perm.notes.includes('__sorceress_queen_eot:') ||
+            perm.notes.includes('__pupu_base_pow_eot:') ||
+            perm.notes.includes('__shadow_dragon_eot:'))
       )
     ) {
       return true;
@@ -2160,6 +2202,103 @@ const DFC_FACE_KEYWORDS = [
   'Flash',
 ];
 
+/**
+ * Extract concrete standalone `Protection from <quality>` keywords from active-face Oracle text
+ * (e.g. Scryfall stores `keywords: ['Protection']` on Spectrum Sentinel, Progenitus, True-Name Nemesis,
+ * while the actual quality `'Protection from multicolored'` lives in `oracleText`!).
+ * Strictly ignores Equipment/Aura grant clauses and triggered/activated EOT grant lines.
+ */
+export function extractOracleProtectionKeywords(oracleText: string | undefined): string[] {
+  if (!oracleText || !/protection\s+from\s+/i.test(oracleText)) return [];
+  const out: string[] = [];
+  const pushUnique = (kw: string) => {
+    if (!out.some((x) => x.toLowerCase() === kw.toLowerCase())) out.push(kw);
+  };
+  for (const rawLine of oracleText.split(/\r?\n/)) {
+    const line = rawLine.replace(/\([^)]*\)/g, '').trim();
+    if (!line || !/protection\s+from\s+/i.test(line)) continue;
+    // Ignore activated abilities, triggers, and grant clauses ("equipped/enchanted/other ... has protection")
+    if (
+      line.includes(':') ||
+      /^(?:when|whenever|at\s+the\s+beginning|if\s+|as\s+long\s+as|equipped|enchanted|other|creatures|permanents|target)/i.test(line) ||
+      /\b(?:gain|gains|has|have)\s+protection\s+from\b/i.test(line)
+    ) {
+      continue;
+    }
+    const segs = line.replace(/\.$/, '').split(/,\s*/);
+    for (const seg of segs) {
+      const m = seg.trim().match(/^protection\s+from\s+(.+)$/i);
+      if (!m) continue;
+      const body = m[1].trim().toLowerCase();
+      // Split compound "white and from blue" / "black and from red" into individual protection keywords
+      const qualities = body.split(/\s+and\s+(?:from\s+)?/i).map((q) => q.trim()).filter(Boolean);
+      for (const q of qualities) {
+        if (
+          q === 'white' ||
+          q === 'blue' ||
+          q === 'black' ||
+          q === 'red' ||
+          q === 'green' ||
+          q === 'multicolored' ||
+          q === 'monocolored' ||
+          q === 'all colors' ||
+          q === 'creatures' ||
+          q === 'artifacts' ||
+          q === 'instants' ||
+          q === 'sorceries' ||
+          q === 'everything'
+        ) {
+          pushUnique(`Protection from ${q}`);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** CR 702.16b: Returns true if `targetId` has Protection that prevents targeting by `sourceCardInst` (spell or permanent). */
+export function sourceBlockedByTargetProtection(
+  state: GameState,
+  sourceCardInst: CardInstance | undefined,
+  targetId: string,
+  layerMap?: Record<string, Pick<LayerCharacteristicsView, 'keywords' | 'abilitiesRemoved' | 'colors' | 'isCreature'>> | null,
+  batchCacheKey?: object | null
+): boolean {
+  if (!sourceCardInst) return false;
+  const tgtKws = getEffectiveKeywords(state, targetId, layerMap, batchCacheKey);
+  if (tgtKws.length === 0) return false;
+  if (hasKeyword(tgtKws, 'protection from everything')) return true;
+  if (isInstant(sourceCardInst.card) && hasKeyword(tgtKws, 'protection from instants')) return true;
+  if (isSorcery(sourceCardInst.card) && hasKeyword(tgtKws, 'protection from sorceries')) return true;
+  const layerSrcColors = sourceCardInst.zone === 'battlefield' ? layerMap?.[sourceCardInst.instanceId]?.colors : undefined;
+  const srcColors: readonly string[] =
+    layerSrcColors !== undefined
+      ? layerSrcColors
+      : sourceCardInst.faceDown && sourceCardInst.zone === 'battlefield'
+        ? []
+        : sourceCardInst.card.colors;
+  const coloredList = srcColors.filter((col) => col !== 'C');
+  if (coloredList.length >= 2 && hasKeyword(tgtKws, 'protection from multicolored')) return true;
+  if (coloredList.length === 1 && hasKeyword(tgtKws, 'protection from monocolored')) return true;
+  if (coloredList.length > 0 && hasKeyword(tgtKws, 'protection from all colors')) return true;
+  if (coloredList.includes('W') && hasKeyword(tgtKws, 'protection from white')) return true;
+  if (coloredList.includes('U') && hasKeyword(tgtKws, 'protection from blue')) return true;
+  if (coloredList.includes('B') && hasKeyword(tgtKws, 'protection from black')) return true;
+  if (coloredList.includes('R') && hasKeyword(tgtKws, 'protection from red')) return true;
+  if (coloredList.includes('G') && hasKeyword(tgtKws, 'protection from green')) return true;
+  const srcIsCrea =
+    sourceCardInst.zone === 'battlefield'
+      ? (layerMap?.[sourceCardInst.instanceId]?.isCreature ?? isActiveCreature(sourceCardInst, state.turnNumber))
+      : isCreature(sourceCardInst.card);
+  if (srcIsCrea && hasKeyword(tgtKws, 'protection from creatures')) return true;
+  const srcIsArt =
+    sourceCardInst.zone === 'battlefield'
+      ? !sourceCardInst.faceDown && isArtifact(sourceCardInst.card)
+      : isArtifact(sourceCardInst.card);
+  if (srcIsArt && hasKeyword(tgtKws, 'protection from artifacts')) return true;
+  return false;
+}
+
 function extractActiveFaceKeywords(instance: CardInstance): string[] {
   if (instance.activeFaceIndex === undefined || !instance.card.cardFaces?.[instance.activeFaceIndex]) {
     return [];
@@ -2231,7 +2370,13 @@ export function getEffectiveKeywords(
   const removedSet = new Set(
     (instance.removedKeywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean)
   );
-  const activeFaceKeywords = isFaceDownOnBf ? [] : extractActiveFaceKeywords(instance);
+  const activeFaceKeywords = isFaceDownOnBf
+    ? []
+    : [
+        ...extractActiveFaceKeywords(instance),
+        ...extractOracleProtectionKeywords(getActiveFaceOracleText(instance)),
+        ...(instance.card.name.trim().toLowerCase() === 'spectrum sentinel' ? ['Protection from multicolored'] : []),
+      ];
 
   // Delegate battlefield keyword evaluation to CR 613 Layer 6 in auto mode when any layer effect applies
   const computedFromPre =

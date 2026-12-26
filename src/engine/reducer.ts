@@ -48,6 +48,7 @@ import {
   isEquipment,
   isInstant,
   isLand,
+  isActiveLegendary,
   isLegendary,
   isPermanentCard,
   isPlaneswalker,
@@ -56,6 +57,7 @@ import {
   registerDynamicStaticResolvers,
   registerLayerBatchResolver,
   registerLayerCharacteristicsResolver,
+  sourceBlockedByTargetProtection,
 } from './cardUtils';
 import {
   buildPendingDamageAssignment,
@@ -76,6 +78,7 @@ import {
   evaluateDynamicStaticKeywords,
   evaluateDynamicStaticPTBonus,
   executePipBoyMode,
+  getInitiativePlayerId,
   getPlayerEmblems,
   getPlayerEnergy,
   hasCastMatchingSpellThisTurn,
@@ -84,10 +87,13 @@ import {
   matchesSpellCostFilter,
   pushKeyToTheCityUntapTrigger,
   setPlayerEnergy,
+  takeInitiativeForPlayer,
 } from './dynamicRuntime';
 import {
   applyNineLivesPreventCounter,
   drawCardsForPlayer,
+  firePreventedPlayerDamageTriggers,
+  fireProsperPactBoonTriggers,
   fireSpiritLinkDamageTriggers,
   fireSunDropletDamageTriggers,
   fireTapOpponentCreatureTriggers,
@@ -190,6 +196,7 @@ import {
 } from './runtimeHandlers';
 import {
   appendLog,
+  canPayLifeWithAshiok,
   canTargetPermanent,
   canTargetPlayer,
   checkWinCondition,
@@ -2341,7 +2348,7 @@ function getPlayerCastOrActivateRestriction(
       const p = state.cards[id];
       if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== playerId) continue;
       if (layerMap?.[id]?.abilitiesRemoved) continue;
-      if (p.card.name.trim().toLowerCase() === 'aggressive mining') {
+      if ((layerMap?.[id]?.activeName ?? p.card.name).trim().toLowerCase() === 'aggressive mining') {
         return "You can't play lands (Aggressive Mining).";
       }
     }
@@ -2352,7 +2359,7 @@ function getPlayerCastOrActivateRestriction(
     const p = state.cards[id];
     if (!p || isPhasedOut(p) || p.faceDown) continue;
     if (layerMap?.[id]?.abilitiesRemoved) continue;
-    const n = p.card.name.trim().toLowerCase();
+    const n = (layerMap?.[id]?.activeName ?? p.card.name).trim().toLowerCase();
     // Grand Abolisher: during controller's turn, opponents can't cast spells or activate abilities of artifacts, creatures, or enchantments.
     if (n === 'grand abolisher' && p.controllerId !== playerId && activePlayer?.id === p.controllerId) {
       if (kind === 'cast') {
@@ -2375,6 +2382,16 @@ function getPlayerCastOrActivateRestriction(
       (layerMap?.[subjectCard.instanceId]?.isCreature ?? isActiveCreature(subjectCard, state.turnNumber))
     ) {
       return "Activated abilities of creatures you control can't be activated (Drana and Linvala).";
+    }
+    // Steel Golem: You can't cast creature spells.
+    if (
+      n === 'steel golem' &&
+      p.controllerId === playerId &&
+      kind === 'cast' &&
+      subjectCard &&
+      isCreature(subjectCard.card)
+    ) {
+      return "You can't cast creature spells (Steel Golem).";
     }
   }
 
@@ -2447,12 +2464,25 @@ function getPlayerCastOrActivateRestriction(
       const p = state.cards[id];
       if (!p || isPhasedOut(p) || p.faceDown || p.controllerId === playerId) continue;
       if (layerMap?.[id]?.abilitiesRemoved) continue;
-      const n = p.card.name.trim().toLowerCase();
+      const effName = layerMap?.[id]?.activeName ?? p.card.name;
+      const n = effName.trim().toLowerCase();
       if (
-        (n === 'kutzil, malamet exemplar' || n === 'voice of victory') &&
+        (n === 'kutzil, malamet exemplar' || n === 'voice of victory' || n === 'tidal barracuda') &&
         activePlayer?.id === p.controllerId
       ) {
-        return `Opponents can't cast spells during ${p.card.name}'s controller's turn.`;
+        return `Opponents can't cast spells during ${effName}'s controller's turn.`;
+      }
+    }
+    // Rakdos, Lord of Riots: You can't cast this spell unless an opponent lost life this turn.
+    if (subjectCard && subjectCard.card.name.trim().toLowerCase() === 'rakdos, lord of riots') {
+      let oppLifeLost = 0;
+      const lostMap = state.turnStats?.lifeLostByPlayer ?? {};
+      for (const p of state.players) {
+        if (p.id === playerId) continue;
+        oppLifeLost += Math.max(lostMap[p.id] ?? 0, p.lifeLostThisTurn ?? 0);
+      }
+      if (oppLifeLost <= 0) {
+        return "You can't cast Rakdos, Lord of Riots unless an opponent lost life this turn.";
       }
     }
   }
@@ -2541,8 +2571,8 @@ function applyActivatedAbilityCostReduction(
   };
 }
 
-/** Check graveyard cast permission granted by Edgar, Master Machinist (artifact + finality), Banon, the Returners' Leader (creature), or Graveyard Blitz (Tenacious Underdog). */
-function getGraveyardCastPermission(
+/** Check graveyard cast permission granted by Edgar, Master Machinist (artifact + finality), Banon, the Returners' Leader (creature), Graveyard Blitz (Tenacious Underdog), or Harmonize (Songcrafter Mage). */
+export function getGraveyardCastPermission(
   state: GameState,
   player: PlayerState,
   cardInst: CardInstance,
@@ -2556,6 +2586,7 @@ function getGraveyardCastPermission(
   flashbackCost?: string;
   flashbackLifeCost?: number;
   lockeId?: string;
+  harmonize?: boolean;
 } {
   if (cardInst.zone !== 'graveyard') {
     return { allowed: false };
@@ -2573,6 +2604,13 @@ function getGraveyardCastPermission(
   }
   if (cardInst.ownerId !== player.id) {
     return { allowed: false };
+  }
+  // Harmonize (CR 702.180 — e.g. Songcrafter Mage)
+  if (
+    (isInstant(cardInst.card) || isSorcery(cardInst.card)) &&
+    getInternalTagValue(cardInst, 'harmonize_eot') === `${player.id}@${state.turnNumber}`
+  ) {
+    return { allowed: true, harmonize: true };
   }
   const activePlayer = state.players[state.activePlayerIndex];
   if (activePlayer?.id === player.id) {
@@ -3273,6 +3311,9 @@ interface ExilePlayPermission {
   airbendCost?: string;
   adventureCreatureOnly?: boolean;
   foretoldCost?: string;
+  payLifeEqualMv?: boolean;
+  nashiBatchId?: string;
+  valigarmandaBatchId?: string;
 }
 
 export function getExilePlayPermission(
@@ -3352,8 +3393,63 @@ export function getExilePlayPermission(
     }
   }
 
+  // 2b. Nashi, Moon Sage's Scion: play ONE card from the exiled batch until EOT; spells pay life = MV instead of mana cost!
+  const nashiTag = getInternalTagValue(cardInst, 'nashi_batch');
+  if (nashiTag) {
+    const [batchId, ctrlId, turnStr] = nashiTag.split('@');
+    if (batchId && ctrlId === player.id && turnStr !== undefined && Number(turnStr) === state.turnNumber) {
+      const anchor = getStablePlayerTagAnchor(state, player.id);
+      if (!anchor || getInternalTagValue(anchor, `nashi_used_${batchId}`) !== '1') {
+        return {
+          allowed: true,
+          allowLand: true,
+          freeCast: true,
+          anyMana: false,
+          payLifeEqualMv: true,
+          nashiBatchId: batchId,
+        };
+      }
+    }
+  }
+
+  // 2c. Summon: Esper Valigarmanda (Chapters II-IV): cast ONE exiled instant/sorcery this turn with any mana!
+  const valiTag = getInternalTagValue(cardInst, 'valigarmanda_cast_batch');
+  if (valiTag && (isInstant(cardInst.card) || isSorcery(cardInst.card))) {
+    const [batchId, ctrlId, turnStr] = valiTag.split('@');
+    if (batchId && ctrlId === player.id && turnStr !== undefined && Number(turnStr) === state.turnNumber) {
+      const anchor = getStablePlayerTagAnchor(state, player.id);
+      if (!anchor || getInternalTagValue(anchor, `vali_used_${batchId}`) !== '1') {
+        return {
+          allowed: true,
+          allowLand: false,
+          freeCast: false,
+          anyMana: true,
+          valigarmandaBatchId: batchId,
+        };
+      }
+    }
+  }
+
   const anyManaTag = getInternalTagValue(cardInst, 'any_mana_exile');
   const anyMana = anyManaTag === player.id || anyManaTag === '1';
+
+  // 2d. Cast-only exile permission (e.g. Thief of Sanity: cast exiled spell forever with any mana, NOT lands!)
+  const castOnlyTag = getInternalTagValue(cardInst, 'cast_only_exile');
+  if (castOnlyTag) {
+    const [ctrlId, exp] = castOnlyTag.split('@');
+    if (ctrlId === player.id && (!exp || exp === 'forever' || state.turnNumber <= Number(exp))) {
+      return { allowed: true, allowLand: false, freeCast: false, anyMana };
+    }
+  }
+
+  // 2e. Prosper, Tome-Bound (Mystic Arcanum): playable until end of controller's next turn (expired on controller cleanup)
+  const prosperTag = getInternalTagValue(cardInst, 'prosper_exiled_by');
+  if (prosperTag) {
+    const [ctrlId] = prosperTag.split('@');
+    if (ctrlId === player.id) {
+      return { allowed: true, allowLand: true, freeCast: false, anyMana };
+    }
+  }
 
   // 3. Impulse draw tag (`impulse_playable`: `${playerId}@${expiresTurn|forever}` — allows playing lands & casting spells!)
   const impulseTag = getInternalTagValue(cardInst, 'impulse_playable');
@@ -3453,6 +3549,11 @@ function clearExilePlayTags(cardInst: CardInstance): void {
   removeInternalTag(cardInst, 'airbend_cast_cost');
   removeInternalTag(cardInst, 'on_adventure');
   removeInternalTag(cardInst, 'foretold_by');
+  removeInternalTag(cardInst, 'nashi_batch');
+  removeInternalTag(cardInst, 'cast_only_exile');
+  removeInternalTag(cardInst, 'valigarmanda_cast_batch');
+  removeInternalTag(cardInst, 'valigarmanda_exiled_by');
+  removeInternalTag(cardInst, 'prosper_exiled_by');
 }
 
 const TOP_OF_LIBRARY_NAMES = new Set<string>([
@@ -3789,7 +3890,10 @@ function collectGlobalFlashGrantors(
   for (const id of state.zones.battlefield) {
     const perm = state.cards[id];
     if (!perm || perm.faceDown) continue;
-    const pName = perm.card.name.toLowerCase();
+    if (resolvedLayers === undefined && (perm.counters['__sakashima_clone_active'] ?? 0) > 0) {
+      resolvedLayers = evaluateContinuousEffects(state, { battlefieldOnly: true });
+    }
+    const pName = (resolvedLayers?.[id]?.activeName ?? perm.card.name).trim().toLowerCase();
     if (pName !== 'tidal barracuda' && perm.controllerId !== playerId) continue;
 
     // Gate DFC flash grantors strictly to the active face (e.g. Heliod, the Radiant Dawn front face must NOT grant Flash!)
@@ -4057,6 +4161,288 @@ export function getReducedTotalManaCost(cost: ReturnType<typeof parseManaCost>):
   return total;
 }
 
+export function hasConvoke(card: CardData): boolean {
+  const faceText = card.cardFaces?.[0]?.oracleText ?? card.oracleText ?? '';
+  return (
+    hasKeyword(card.keywords ?? [], 'convoke') ||
+    /(?:^|\n)\s*convoke(?:\s*\(|\s*,|\s*$)/im.test(faceText)
+  );
+}
+
+function getCardNinjutsuInfo(card: CardData): { costStr: string; fromCommandZone: boolean } | null {
+  const compiled = compileCard(card);
+  for (const eff of compiled.effects) {
+    if (eff.timing !== 'static') continue;
+    for (const act of eff.actions) {
+      if (act.type !== 'scripted_handler') continue;
+      if (act.scriptId.startsWith('static_engine:commander_ninjutsu:')) {
+        return { costStr: act.scriptId.slice('static_engine:commander_ninjutsu:'.length), fromCommandZone: true };
+      }
+      if (act.scriptId.startsWith('static_engine:ninjutsu:')) {
+        return { costStr: act.scriptId.slice('static_engine:ninjutsu:'.length), fromCommandZone: false };
+      }
+    }
+  }
+  const m = (card.oracleText ?? '').match(/\b(commander\s+)?ninjutsu\s+(\{[^}\s]+\}(?:\{[^}\s]+\})*)/i);
+  if (m) {
+    return { costStr: m[2], fromCommandZone: Boolean(m[1]) };
+  }
+  return null;
+}
+
+/** CR 702.51a Convoke: Tap untapped creatures you control (even summoning-sick!) to pay matching colored pips or {1} generic. */
+export function computeConvokeAssist(
+  state: GameState,
+  playerId: string,
+  rawCost: ReturnType<typeof parseManaCost>,
+  additionalGeneric: number,
+  xValue: number,
+  boardLayerMap: ReturnType<typeof evaluateContinuousEffects> | null,
+  highTideCount: number | undefined,
+  sortedManaSources: ReturnType<typeof collectPlayerManaSources>['sortedSources'] | undefined,
+  cardInst: CardInstance,
+  originalZone: ZoneType
+): {
+  tapPlan: NonNullable<ReturnType<typeof computeAutoTapPlan>>;
+  convokeCreatureIds: string[];
+  remainingCost: ReturnType<typeof parseManaCost>;
+  remainingAdditionalGeneric: number;
+} | null {
+  const baseSources = sortedManaSources ?? collectPlayerManaSources(state, playerId, boardLayerMap, highTideCount).sortedSources;
+  const manaSourceIds = new Set(baseSources.map((s) => s.instanceId));
+  const untappedCreatures = state.zones.battlefield
+    .map((bid) => state.cards[bid])
+    .filter((cr): cr is CardInstance => {
+      if (!cr || isPhasedOut(cr) || cr.controllerId !== playerId || cr.tapped) return false;
+      return boardLayerMap?.[cr.instanceId]
+        ? boardLayerMap[cr.instanceId].isCreature
+        : isActiveCreature(cr, state.turnNumber);
+    })
+    .sort((a, b) => {
+      // Tap non-mana-producing creatures first, then summoning-sick creatures, then lowest power!
+      const am = manaSourceIds.has(a.instanceId) ? 1 : 0;
+      const bm = manaSourceIds.has(b.instanceId) ? 1 : 0;
+      if (am !== bm) return am - bm;
+      const as = a.summoningSick ? 0 : 1;
+      const bs = b.summoningSick ? 0 : 1;
+      if (as !== bs) return as - bs;
+      return (
+        (getEffectivePowerToughness(state, a.instanceId, boardLayerMap)?.power ?? 0) -
+        (getEffectivePowerToughness(state, b.instanceId, boardLayerMap)?.power ?? 0)
+      );
+    });
+  if (untappedCreatures.length === 0) return null;
+
+  const remCost = { ...rawCost };
+  let remAdd = additionalGeneric;
+  const convoked: string[] = [];
+  const convokedSet = new Set<string>();
+  const used = new Set<string>();
+
+  const tryFinish = (): NonNullable<ReturnType<typeof computeAutoTapPlan>> | null => {
+    const availSources = baseSources.filter((s) => !convokedSet.has(s.instanceId));
+    return computeAutoTapPlan(
+      state,
+      playerId,
+      remCost,
+      remAdd,
+      xValue,
+      boardLayerMap,
+      highTideCount,
+      availSources,
+      cardInst.card,
+      originalZone
+    );
+  };
+
+  // Pass 1: Use creatures whose effective colors match a needed colored pip
+  const coloredKeys: Array<'W' | 'U' | 'B' | 'R' | 'G'> = ['W', 'U', 'B', 'R', 'G'];
+  for (const cr of untappedCreatures) {
+    const crColors = boardLayerMap?.[cr.instanceId]?.colors ?? (cr.faceDown ? [] : cr.card.colors);
+    const matchCol = coloredKeys.find((col) => remCost[col] > 0 && crColors.includes(col));
+    if (!matchCol) continue;
+    remCost[matchCol] -= 1;
+    remCost.cmc = Math.max(0, remCost.cmc - 1);
+    used.add(cr.instanceId);
+    convoked.push(cr.instanceId);
+    convokedSet.add(cr.instanceId);
+    const plan = tryFinish();
+    if (plan) {
+      return { tapPlan: plan, convokeCreatureIds: convoked, remainingCost: remCost, remainingAdditionalGeneric: remAdd };
+    }
+  }
+
+  // Pass 2: Use remaining untapped creatures to pay generic mana (base generic + additionalGeneric)
+  for (const cr of untappedCreatures) {
+    if (used.has(cr.instanceId)) continue;
+    if (remCost.generic > 0) {
+      remCost.generic -= 1;
+      remCost.cmc = Math.max(0, remCost.cmc - 1);
+    } else if (remAdd > 0) {
+      remAdd -= 1;
+    } else {
+      break;
+    }
+    used.add(cr.instanceId);
+    convoked.push(cr.instanceId);
+    convokedSet.add(cr.instanceId);
+    const plan = tryFinish();
+    if (plan) {
+      return { tapPlan: plan, convokeCreatureIds: convoked, remainingCost: remCost, remainingAdditionalGeneric: remAdd };
+    }
+  }
+
+  return null;
+}
+
+/** CR 702.180 Harmonize (Songcrafter Mage): Tap at most 1 untapped creature you control to reduce generic cost (including X!) by its power. */
+export function computeHarmonizeAssist(
+  state: GameState,
+  playerId: string,
+  rawCost: ReturnType<typeof parseManaCost>,
+  additionalGeneric: number,
+  xValue: number,
+  boardLayerMap: ReturnType<typeof evaluateContinuousEffects> | null,
+  highTideCount: number | undefined,
+  sortedManaSources: ReturnType<typeof collectPlayerManaSources>['sortedSources'] | undefined,
+  cardInst: CardInstance,
+  originalZone: ZoneType
+): {
+  tapPlan: NonNullable<ReturnType<typeof computeAutoTapPlan>>;
+  harmonizeCreatureId: string;
+  remainingCost: ReturnType<typeof parseManaCost>;
+  remainingAdditionalGeneric: number;
+  remainingX: number;
+} | null {
+  const xGeneric = Math.max(0, xValue) * Math.max(0, rawCost.xCount);
+  if (rawCost.generic + additionalGeneric + xGeneric <= 0) return null;
+  const baseSources = sortedManaSources ?? collectPlayerManaSources(state, playerId, boardLayerMap, highTideCount).sortedSources;
+  const manaSourceIds = new Set(baseSources.map((s) => s.instanceId));
+  const candidates = state.zones.battlefield
+    .map((bid) => state.cards[bid])
+    .filter((cr): cr is CardInstance => {
+      if (!cr || isPhasedOut(cr) || cr.controllerId !== playerId || cr.tapped) return false;
+      const isCrea = boardLayerMap?.[cr.instanceId]
+        ? boardLayerMap[cr.instanceId].isCreature
+        : isActiveCreature(cr, state.turnNumber);
+      if (!isCrea) return false;
+      return (getEffectivePowerToughness(state, cr.instanceId, boardLayerMap)?.power ?? 0) > 0;
+    })
+    .sort((a, b) => {
+      const am = manaSourceIds.has(a.instanceId) ? 1 : 0;
+      const bm = manaSourceIds.has(b.instanceId) ? 1 : 0;
+      if (am !== bm) return am - bm;
+      return (
+        (getEffectivePowerToughness(state, b.instanceId, boardLayerMap)?.power ?? 0) -
+        (getEffectivePowerToughness(state, a.instanceId, boardLayerMap)?.power ?? 0)
+      );
+    });
+
+  for (const cr of candidates) {
+    const pow = Math.max(0, getEffectivePowerToughness(state, cr.instanceId, boardLayerMap)?.power ?? 0);
+    if (pow <= 0) continue;
+    // CR 702.180a: Generic mana from both base cost AND X * xCount is eligible for Harmonize reduction!
+    const totalBaseAndXGeneric = rawCost.generic + xGeneric;
+    const usedOnBaseAndX = Math.min(totalBaseAndXGeneric, pow);
+    const remGeneric = totalBaseAndXGeneric - usedOnBaseAndX;
+    const remCost = {
+      ...rawCost,
+      generic: remGeneric,
+      xCount: xGeneric > 0 ? 0 : rawCost.xCount,
+      cmc: Math.max(0, rawCost.cmc + xGeneric - usedOnBaseAndX),
+    };
+    const remainingX = xGeneric > 0 ? 0 : xValue;
+    let remAdd = additionalGeneric;
+    const left = pow - usedOnBaseAndX;
+    if (left > 0 && remAdd > 0) {
+      remAdd = Math.max(0, remAdd - left);
+    }
+    const availSources = baseSources.filter((s) => s.instanceId !== cr.instanceId);
+    const plan = computeAutoTapPlan(
+      state,
+      playerId,
+      remCost,
+      remAdd,
+      remainingX,
+      boardLayerMap,
+      highTideCount,
+      availSources,
+      cardInst.card,
+      originalZone
+    );
+    if (plan) {
+      return {
+        tapPlan: plan,
+        harmonizeCreatureId: cr.instanceId,
+        remainingCost: remCost,
+        remainingAdditionalGeneric: remAdd,
+        remainingX,
+      };
+    }
+  }
+  return null;
+}
+
+/** CR 509.1h: Senu, Keen-Eyed Protector exile trigger when an attacking legendary creature you control isn't blocked. */
+function fireSenuExileUnblockedTriggers(state: GameState, events: string[]): number {
+  if (isFullManualMode(state) || !state.combat.active || state.combat.attackers.length === 0) return 0;
+  const active = state.players[state.activePlayerIndex];
+  if (!active || active.eliminated) return 0;
+  const anchor = getStablePlayerTagAnchor(state, active.id);
+  if (anchor && getInternalTagValue(anchor, 'senu_checked_combat') === '1') return 0;
+  if (anchor) setInternalTag(anchor, 'senu_checked_combat', '1');
+
+  const lm = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
+  const unblockedLeg = state.combat.attackers.find((a) => {
+    if (a.blocked || a.blockerIds.length > 0) return false;
+    const ac = state.cards[a.attackerId];
+    if (!ac || ac.zone !== 'battlefield' || isPhasedOut(ac) || ac.controllerId !== active.id) return false;
+    const isCrea = lm?.[ac.instanceId] ? lm[ac.instanceId].isCreature : isActiveCreature(ac, state.turnNumber);
+    const isLeg = lm?.[ac.instanceId] ? lm[ac.instanceId].typeLine.toLowerCase().includes('legendary') : isActiveLegendary(ac);
+    return isCrea && isLeg;
+  });
+  if (!unblockedLeg) return 0;
+
+  let pushed = 0;
+  for (const exId of state.zones.exile) {
+    const senu = state.cards[exId];
+    if (!senu || senu.faceDown || senu.ownerId !== active.id) continue;
+    if (senu.card.name.trim().toLowerCase() !== 'senu, keen-eyed protector') continue;
+    if (state.stack.length > 40) break;
+    state.stack.push({
+      id: `stk_senu_${state.actionSequence}_${state.stack.length + 1}_${exId}`,
+      kind: 'triggered_ability',
+      sourceInstanceId: exId,
+      controllerId: active.id,
+      cardName: senu.card.name,
+      card: senu.card,
+      abilityText: "When a legendary creature you control attacks and isn't blocked, if Senu, Keen-Eyed Protector is exiled, put it onto the battlefield attacking.",
+      targets: [
+        { type: 'card', instanceId: unblockedLeg.attackerId },
+        { type: 'player', playerId: unblockedLeg.defendingPlayerId },
+      ],
+      automationTier: 'scripted',
+      compiledEffects: [
+        {
+          id: 'f3_senu_return_trig',
+          timing: 'triggered',
+          actions: [{ type: 'scripted_handler', scriptId: 'v4:f3_senu_return' }],
+          description: 'Put Senu, Keen-Eyed Protector from exile onto the battlefield attacking.',
+          tier: 'scripted',
+        },
+      ],
+      createdAtTurn: state.turnNumber,
+    });
+    const sMsg = `Senu, Keen-Eyed Protector triggers from exile (unblocked legendary attacker).`;
+    events.push(sMsg);
+    appendLog(state, 'ability', sMsg, { actorPlayerId: active.id, cardName: senu.card.name });
+    pushed++;
+  }
+  return pushed;
+}
+
 export function computeEffectiveSpellCost(
   state: GameState,
   player: PlayerState,
@@ -4067,6 +4453,7 @@ export function computeEffectiveSpellCost(
     altCostStr?: string;
     additionalManaStr?: string;
     additionalTimes?: number;
+    targets?: readonly TargetRef[];
   }
 ): { cost: ReturnType<typeof parseManaCost>; additionalGeneric: number } {
   const tax =
@@ -4110,7 +4497,7 @@ export function computeEffectiveSpellCost(
   }
 
   const reduction =
-    getExtendedSpellCostReduction(state, player, cardInst, resolvedLayers) +
+    getExtendedSpellCostReduction(state, player, cardInst, resolvedLayers, options?.targets) +
     evaluateDynamicCostReduction(state, player, cardInst, {
       skipExtendedHandled: true,
       precomputedLayerMap: resolvedLayers,
@@ -4469,14 +4856,18 @@ export function getLegalTargetsForCardSpell(
   const advFaceProt = isAdventureCast ? getAdventureFace(cardInst.card) : null;
   const isInstSpell = advFaceProt ? advFaceProt.isInstant : isInstant(cardInst.card);
   const isSorcSpell = advFaceProt ? !advFaceProt.isInstant : isSorcery(cardInst.card);
+  const isCreaSpell = !advFaceProt && isCreature(cardInst.card);
+  const isMultiSpell = cardInst.card.colors.filter((col) => col !== 'C').length >= 2;
   const filteredProtTargets =
-    isInstSpell || isSorcSpell
+    isInstSpell || isSorcSpell || isCreaSpell || isMultiSpell
       ? baseTargets.filter((ref) => {
           if (ref.type !== 'card') return true;
-          const kws = getEffectiveKeywords(state, ref.instanceId, layerMapForProt, activeBatchKey);
-          if (isInstSpell && hasKeyword(kws, 'protection from instants')) return false;
-          if (isSorcSpell && hasKeyword(kws, 'protection from sorceries')) return false;
-          return true;
+          if (advFaceProt) {
+            const tgtKws = getEffectiveKeywords(state, ref.instanceId, layerMapForProt, activeBatchKey);
+            if (isInstSpell && hasKeyword(tgtKws, 'protection from instants')) return false;
+            if (isSorcSpell && hasKeyword(tgtKws, 'protection from sorceries')) return false;
+          }
+          return !sourceBlockedByTargetProtection(state, cardInst, ref.instanceId, layerMapForProt, activeBatchKey);
         })
       : baseTargets;
   if (
@@ -4627,16 +5018,17 @@ function isValidExplicitTarget(
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
 
-  // Sword of Wealth and Power: Protection from instants / sorceries blocks targeting by instant/sorcery spells (including Adventures)!
+  // CR 702.16b: Protection from instants / sorceries (including Adventures) / multicolored / creatures / colors blocks targeting!
   if (sourceCardInst) {
-    const tgtKws = getEffectiveKeywords(state, card.instanceId, layerMap);
-    const advFaceForProt = effectiveIsAdv ? getAdventureFace(sourceCardInst.card) : null;
-    const srcIsInstant = advFaceForProt ? advFaceForProt.isInstant : isInstant(sourceCardInst.card);
-    const srcIsSorcery = advFaceForProt ? !advFaceForProt.isInstant : isSorcery(sourceCardInst.card);
-    if (srcIsInstant && hasKeyword(tgtKws, 'protection from instants')) {
-      return false;
+    if (effectiveIsAdv) {
+      const advFaceForProt = getAdventureFace(sourceCardInst.card);
+      if (advFaceForProt) {
+        const tgtKws = getEffectiveKeywords(state, card.instanceId, layerMap);
+        if (advFaceForProt.isInstant && hasKeyword(tgtKws, 'protection from instants')) return false;
+        if (!advFaceForProt.isInstant && hasKeyword(tgtKws, 'protection from sorceries')) return false;
+      }
     }
-    if (srcIsSorcery && hasKeyword(tgtKws, 'protection from sorceries')) {
+    if (sourceBlockedByTargetProtection(state, sourceCardInst, card.instanceId, layerMap)) {
       return false;
     }
   }
@@ -5100,15 +5492,19 @@ export function getLegalActions(
     let allCastsBlocked = false;
     let creaturePwCastsBlocked = false;
     let nonHandCastsBlocked = false;
+    let steelGolemBlocked = false;
     for (let bi = 0; bi < state.zones.battlefield.length; bi++) {
       const bid = state.zones.battlefield[bi];
       const bp = state.cards[bid];
       if (!bp || isPhasedOut(bp) || bp.faceDown) continue;
       if (boardLayerMap?.[bid]?.abilitiesRemoved) continue;
       const bn = (boardLayerMap?.[bid]?.activeName ?? bp.card.name).trim().toLowerCase();
+      if (bp.controllerId === playerId && bn === 'steel golem') {
+        steelGolemBlocked = true;
+      }
       if (
         bp.controllerId !== playerId &&
-        (bn === 'grand abolisher' || bn === 'kutzil, malamet exemplar' || bn === 'voice of victory') &&
+        (bn === 'grand abolisher' || bn === 'kutzil, malamet exemplar' || bn === 'voice of victory' || bn === 'tidal barracuda') &&
         activePlayer?.id === bp.controllerId
       ) {
         allCastsBlocked = true;
@@ -5165,6 +5561,20 @@ export function getLegalActions(
       }
     }
 
+    let oppLifeLostThisTurnCached: number | undefined;
+    const getOppLifeLostThisTurn = (): number => {
+      if (oppLifeLostThisTurnCached === undefined) {
+        let total = 0;
+        const lostMap = state.turnStats?.lifeLostByPlayer ?? {};
+        for (const p of state.players) {
+          if (p.id === playerId) continue;
+          total += Math.max(lostMap[p.id] ?? 0, p.lifeLostThisTurn ?? 0);
+        }
+        oppLifeLostThisTurnCached = total;
+      }
+      return oppLifeLostThisTurnCached;
+    };
+
     for (const id of candidateIds) {
       if (allCastsBlocked) break;
       const c = state.cards[id];
@@ -5178,7 +5588,9 @@ export function getLegalActions(
       const cNameLow = c.card.name.trim().toLowerCase();
       const canCastCreatureFaceTiming = (() => {
         if (aftermathFacePre) return sorceryTiming;
+        if (steelGolemBlocked && isCreature(c.card)) return false;
         if (creaturePwCastsBlocked && (isCreature(c.card) || isPlaneswalker(c.card))) return false;
+        if (cNameLow === 'rakdos, lord of riots' && getOppLifeLostThisTurn() <= 0) return false;
         if (sorceryTiming) return true;
         const isTimelyWardWithCmd =
           cNameLow === 'timely ward' &&
@@ -5244,7 +5656,12 @@ export function getLegalActions(
           reqTargetForOverload = getRequiredTargetKindForCard(c.card, mainEffsForReq);
           if (reqTargetForOverload) {
             const hasLegalTgt =
-              isAura(c.card) || isInstant(c.card) || isSorcery(c.card) || hasF2CustomTargetRestriction(c, false)
+              isAura(c.card) ||
+              isInstant(c.card) ||
+              isSorcery(c.card) ||
+              isCreature(c.card) ||
+              c.card.colors.filter((col) => col !== 'C').length >= 2 ||
+              hasF2CustomTargetRestriction(c, false)
                 ? getLegalTargetsForCardSpell(state, playerId, c, reqTargetForOverload, boardLayerMap, legalBatchKey, false).length > 0
                 : hasLegalTargetForKindCached(reqTargetForOverload);
             if (!hasLegalTgt) {
@@ -5258,9 +5675,12 @@ export function getLegalActions(
       }
 
       const overloadCostStr = getOverloadCostString(c.card);
-      const allowOverloadMode = Boolean(overloadCostStr && !modalSpec && !reqTargetForOverload);
       const exilePerm = exilePermPre;
       const gyPerm = gyPermPre;
+      const isNashiOrFreeExile = Boolean(exilePerm?.payLifeEqualMv || exilePerm?.freeCast);
+      const isTargetlessOverloadSpell = Boolean(overloadCostStr && !modalSpec && !reqTargetForOverload);
+      // CR 118.9a: Cannot combine Overload alternative cost with Nashi's pay-life or free-cast alternative cost!
+      const allowOverloadMode = Boolean(isTargetlessOverloadSpell && !isNashiOrFreeExile);
       const canPayEffective = (effCost: ReturnType<typeof computeEffectiveSpellCost>): boolean =>
         computeAutoTapPlan(
           state,
@@ -5286,6 +5706,32 @@ export function getLegalActions(
             sortedManaSources,
             c.card,
             c.zone
+          ) !== null) ||
+        (Boolean(gyPerm?.harmonize) &&
+          computeHarmonizeAssist(
+            state,
+            playerId,
+            effCost.cost,
+            effCost.additionalGeneric,
+            0,
+            boardLayerMap,
+            highTideCount,
+            sortedManaSources,
+            c,
+            c.zone
+          ) !== null) ||
+        (hasConvoke(c.card) &&
+          computeConvokeAssist(
+            state,
+            playerId,
+            effCost.cost,
+            effCost.additionalGeneric,
+            0,
+            boardLayerMap,
+            highTideCount,
+            sortedManaSources,
+            c,
+            c.zone
           ) !== null);
       const spreeOrTiered = getF2SpreeOrTieredSpec(c.card);
       const splicedBlessedBreathPre =
@@ -5302,8 +5748,12 @@ export function getLegalActions(
       const spliceExtraMana = splicedBlessedBreathPre ? '{W}' : undefined;
       const spliceTargetOk =
         !splicedBlessedBreathPre || hasLegalTargetForKindCached('own_creature');
+      const nashiLifeCost = exilePerm?.payLifeEqualMv ? Math.max(0, c.card.cmc ?? 0) : 0;
+      const nashiLifeOk =
+        nashiLifeCost <= 0 ||
+        canPayLifeWithAshiok(state, playerId, nashiLifeCost, boardLayerMap);
       let canPay = false;
-      if (mainFaceTargetsOk && spliceTargetOk) {
+      if (mainFaceTargetsOk && spliceTargetOk && nashiLifeOk) {
         if (gyPerm?.blitzOnly) {
           const altC = parseAlternateCosts(c.card.oracleText ?? '');
           canPay = Boolean(
@@ -5343,6 +5793,11 @@ export function getLegalActions(
             canPayOverload ||
             (canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { additionalManaStr: spliceExtraMana })) &&
               hasLegalBaseTargetForOverloadSpell(state, playerId, c, boardLayerMap));
+        } else if (isTargetlessOverloadSpell && isNashiOrFreeExile) {
+          // CR 118.9a: Overload cannot be combined with free-cast/Nashi alt cost -> only castable if a legal single target exists!
+          canPay =
+            canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { additionalManaStr: spliceExtraMana })) &&
+            hasLegalBaseTargetForOverloadSpell(state, playerId, c, boardLayerMap);
         } else {
           const madnessLifeOk =
             !exilePerm?.madnessLifeCost ||
@@ -5351,9 +5806,32 @@ export function getLegalActions(
           canPay =
             madnessLifeOk &&
             canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { additionalManaStr: spliceExtraMana }));
-          if (!canPay && !exilePerm?.madness) {
+          // Spellwild Ouphe: spells that target Spellwild Ouphe cost {2} less to cast!
+          if (!canPay && madnessLifeOk && reqTargetForOverload) {
+            const legalTgts = getLegalTargetsForCardSpell(state, playerId, c, reqTargetForOverload, boardLayerMap, legalBatchKey, false);
+            const oupheTarget = legalTgts.find((ref) => {
+              if (ref.type !== 'card') return false;
+              const tc = state.cards[ref.instanceId];
+              if (!tc || tc.faceDown || isPhasedOut(tc) || boardLayerMap?.[tc.instanceId]?.abilitiesRemoved) return false;
+              return (boardLayerMap?.[tc.instanceId]?.activeName ?? tc.card.name).trim().toLowerCase() === 'spellwild ouphe';
+            });
+            if (oupheTarget) {
+              canPay = canPayEffective(
+                computeEffectiveSpellCost(state, player, c, boardLayerMap, {
+                  targets: [oupheTarget],
+                  additionalManaStr: spliceExtraMana,
+                })
+              );
+            }
+          }
+          // CR 118.9a & CR 702.109a: Never combine Dash/Blitz with Madness/Nashi/free-cast alt costs; Dash is hand-only!
+          if (!canPay && !exilePerm?.madness && !isNashiOrFreeExile) {
             const altC = parseAlternateCosts(c.card.oracleText ?? '');
-            if (altC.dash && canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: altC.dash.cost }))) {
+            if (
+              c.zone === 'hand' &&
+              altC.dash &&
+              canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: altC.dash.cost }))
+            ) {
               canPay = true;
             } else if (
               altC.blitz &&
@@ -5381,7 +5859,7 @@ export function getLegalActions(
           }
         }
       }
-      if (!canPay && advHasLegalTarget && advFacePre) {
+      if (!canPay && nashiLifeOk && advHasLegalTarget && advFacePre) {
         canPay = canPayEffective(
           computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: advFacePre.manaCost })
         );
@@ -5403,10 +5881,16 @@ export function getLegalActions(
     let hasOppDranaAndLinvala = false;
     let hasOwnRagost = false;
     let hasOwnClanCrafter = false;
+    let hasAnyQuilledSliver = false;
     for (let bi = 0; bi < state.zones.battlefield.length; bi++) {
       const bid = state.zones.battlefield[bi];
       const bp = state.cards[bid];
       if (!bp || isPhasedOut(bp)) continue;
+      if (!bp.faceDown && !boardLayerMap?.[bid]?.abilitiesRemoved) {
+        if ((boardLayerMap?.[bid]?.activeName ?? bp.card.name).trim().toLowerCase() === 'quilled sliver') {
+          hasAnyQuilledSliver = true;
+        }
+      }
       if (bp.controllerId === playerId) {
         if (!hasOwnCreatureCached && isCreature(bp.card)) hasOwnCreatureCached = true;
         if (!hasOwnArtifactCached && isArtifact(bp.card)) hasOwnArtifactCached = true;
@@ -5504,6 +5988,39 @@ export function getLegalActions(
         continue;
       }
 
+      // Quilled Sliver: All Slivers (including face-down permanents made Slivers via Maskwood Nexus!) gain "{T}: Deal 1 damage to target attacking or blocking creature."
+      if (
+        hasAnyQuilledSliver &&
+        state.combat.active &&
+        !c.tapped &&
+        !activatablePermanentIds.includes(id) &&
+        hasInstanceSubtype(state, c, 'sliver')
+      ) {
+        const sliverIsCrea = boardLayerMap?.[id] ? boardLayerMap[id].isCreature : isActiveCreature(c, state.turnNumber);
+        const sliverTapSickness =
+          sliverIsCrea && c.summoningSick && !hasKeyword(getEffectiveKeywords(state, id, boardLayerMap, actBatchKey), 'haste');
+        if (!sliverTapSickness) {
+          const combatIds = new Set<string>([
+            ...state.combat.attackers.map((a) => a.attackerId),
+            ...state.combat.blockers.map((b) => b.blockerId),
+          ]);
+          const hasCombatTgt = Array.from(combatIds).some((cid) => {
+            const ct = state.cards[cid];
+            return Boolean(
+              ct &&
+                ct.zone === 'battlefield' &&
+                !isPhasedOut(ct) &&
+                canTargetPermanent(state, cid, playerId, boardLayerMap, actBatchKey) &&
+                !sourceBlockedByTargetProtection(state, c, cid, boardLayerMap, actBatchKey)
+            );
+          });
+          if (hasCombatTgt) {
+            activatablePermanentIds.push(id);
+            continue;
+          }
+        }
+      }
+
       // CR 708.2: Face-down permanents have NO printed activated abilities!
       if (c.faceDown) continue;
 
@@ -5549,6 +6066,40 @@ export function getLegalActions(
             return Boolean(e && !isPhasedOut(e) && e.controllerId === playerId && hasInstanceSubtype(state, e, 'elf'));
           });
           if (!hasOtherElf) return false;
+        }
+        // Wave F3 activated ability gates: Sage of Hours, Sorceress Queen, Tough Cookie, Selfless Samurai
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_sage_of_hours_act')) {
+          if ((c.counters['+1/+1'] ?? 0) < 1) return false;
+        }
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_sorceress_queen')) {
+          const hasOtherCrea = state.zones.battlefield.some((bid) => {
+            if (bid === id) return false;
+            const t = state.cards[bid];
+            if (!t || isPhasedOut(t)) return false;
+            const isCrea = boardLayerMap?.[bid] ? boardLayerMap[bid].isCreature : isActiveCreature(t, state.turnNumber);
+            return isCrea && canTargetPermanent(state, bid, playerId, boardLayerMap, actBatchKey) && !sourceBlockedByTargetProtection(state, c, bid, boardLayerMap, actBatchKey);
+          });
+          if (!hasOtherCrea) return false;
+        }
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_tough_cookie_anim')) {
+          const hasNoncreaArt = state.zones.battlefield.some((bid) => {
+            const t = state.cards[bid];
+            if (!t || isPhasedOut(t) || t.controllerId !== playerId) return false;
+            const isArt = boardLayerMap?.[bid] ? boardLayerMap[bid].isArtifact : (!t.faceDown && isArtifact(t.card));
+            const isCrea = boardLayerMap?.[bid] ? boardLayerMap[bid].isCreature : isActiveCreature(t, state.turnNumber);
+            return isArt && !isCrea && canTargetPermanent(state, bid, playerId, boardLayerMap, actBatchKey) && !sourceBlockedByTargetProtection(state, c, bid, boardLayerMap, actBatchKey);
+          });
+          if (!hasNoncreaArt) return false;
+        }
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_selfless_samurai_indestructible')) {
+          const hasOtherOwnCrea = state.zones.battlefield.some((bid) => {
+            if (bid === id) return false;
+            const t = state.cards[bid];
+            if (!t || isPhasedOut(t) || t.controllerId !== playerId) return false;
+            const isCrea = boardLayerMap?.[bid] ? boardLayerMap[bid].isCreature : isActiveCreature(t, state.turnNumber);
+            return isCrea && canTargetPermanent(state, bid, playerId, boardLayerMap, actBatchKey) && !sourceBlockedByTargetProtection(state, c, bid, boardLayerMap, actBatchKey);
+          });
+          if (!hasOtherOwnCrea) return false;
         }
         // #63 rule: NEVER expose truly unsupported extended-cost abilities (`ext_act:<tag>:...`) as free battlefield activations!
         const parsedExtCosts = parseExtendedActCostTags(eff.id, eff.description, eff, c.card.name);
@@ -5736,8 +6287,18 @@ export function getLegalActions(
           : isEquip
             ? 'own_creature'
             : getRequiredTargetKind([eff], false, true);
-        if (reqActTarget && !hasLegalActTargetCached(reqActTarget)) {
-          return false;
+        if (reqActTarget) {
+          const srcNeedsProtCheck =
+            (boardLayerMap?.[id]?.isCreature ?? isActiveCreature(c, state.turnNumber)) ||
+            (boardLayerMap?.[id]?.colors ?? c.card.colors).filter((col) => col !== 'C').length >= 2;
+          const hasActTarget = srcNeedsProtCheck
+            ? getLegalTargetsForKind(state, playerId, reqActTarget, boardLayerMap, undefined, actBatchKey).some(
+                (ref) => ref.type !== 'card' || !sourceBlockedByTargetProtection(state, c, ref.instanceId, boardLayerMap, actBatchKey)
+              )
+            : hasLegalActTargetCached(reqActTarget);
+          if (!hasActTarget) {
+            return false;
+          }
         }
         if (eff.activationCost?.tap) {
           if (c.tapped) return false;
@@ -5974,7 +6535,7 @@ export function getLegalActions(
       }
     }
 
-    // Native Ninjutsu (e.g. Fallen Shinobi) + Satoru Umezawa granted Ninjutsu {2}{U}{B} from hand (CR 702.49a)
+    // Ninjutsu & Commander Ninjutsu (CR 702.49a/d): Yuriko, Nashi, Fallen Shinobi, Satoru Umezawa, and any printed Ninjutsu card!
     const isNinjutsuCombatStep =
       state.step === 'declare_blockers' ||
       state.step === 'first_strike_damage' ||
@@ -6008,40 +6569,30 @@ export function getLegalActions(
       });
       const canPaySatoru =
         hasSatoru &&
-        Boolean(
-          computeAutoTapPlan(
-            state,
-            playerId,
-            parseManaCost('{2}{U}{B}'),
-            0,
-            0,
-            boardLayerMap,
-            highTideCount,
-            sortedManaSources
-          )
-        );
+        computeAutoTapPlan(state, playerId, parseManaCost('{2}{U}{B}'), 0, 0, boardLayerMap, highTideCount, sortedManaSources) !== null;
+      // Hand cards: native Ninjutsu (Fallen Shinobi, Nashi, Yuriko, etc.) OR Satoru Umezawa {2}{U}{B}
       for (const hId of state.zones.hands[playerId] ?? []) {
         const hc = state.cards[hId];
-        if (!hc || !isCreature(hc.card) || activatablePermanentIds.includes(hId)) continue;
-        if (canPaySatoru) {
+        if (!hc || activatablePermanentIds.includes(hId)) continue;
+        const nativeNinja = getCardNinjutsuInfo(hc.card);
+        const nativeCostStr = nativeNinja?.costStr ?? getNativeNinjutsuCostString(hc.card);
+        const canNative =
+          nativeCostStr !== null &&
+          computeAutoTapPlan(state, playerId, parseManaCost(nativeCostStr), 0, 0, boardLayerMap, highTideCount, sortedManaSources) !== null;
+        if (canNative || (canPaySatoru && isCreature(hc.card))) {
           activatablePermanentIds.push(hId);
-          continue;
         }
-        const nativeNinjutsuCost = getNativeNinjutsuCostString(hc.card);
+      }
+      // Command zone cards: Commander Ninjutsu (Yuriko, the Tiger's Shadow — ZERO commander tax!)
+      for (const cmdId of state.zones.command[playerId] ?? []) {
+        const cc = state.cards[cmdId];
+        if (!cc || activatablePermanentIds.includes(cmdId)) continue;
+        const nativeNinja = getCardNinjutsuInfo(cc.card);
         if (
-          nativeNinjutsuCost &&
-          computeAutoTapPlan(
-            state,
-            playerId,
-            parseManaCost(nativeNinjutsuCost),
-            0,
-            0,
-            boardLayerMap,
-            highTideCount,
-            sortedManaSources
-          )
+          nativeNinja?.fromCommandZone &&
+          computeAutoTapPlan(state, playerId, parseManaCost(nativeNinja.costStr), 0, 0, boardLayerMap, highTideCount, sortedManaSources) !== null
         ) {
-          activatablePermanentIds.push(hId);
+          activatablePermanentIds.push(cmdId);
         }
       }
     }
@@ -6529,6 +7080,13 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     removeInternalTag(inst, 'mirri_single_blocker_turn');
     removeInternalTag(inst, 'abilities_removed_eot');
     removeInternalTag(inst, 'mana_once_used_turn');
+    removeInternalTag(inst, 'sorceress_queen_eot');
+    removeInternalTag(inst, 'pupu_base_pow_eot');
+    removeInternalTag(inst, 'shadow_dragon_eot');
+    removeInternalTag(inst, 'weeping_angel_not_creature_eot');
+    removeInternalTag(inst, 'selfless_squire_fog_turn');
+    removeInternalTagsByPrefix(inst, 'rose_room_res_t');
+    removeInternalTagsByPrefix(inst, 'teething_wurmlet_res_t');
     removeInternalTagsByPrefix(inst, 'act_once_');
     // Revert temporary Shifting Woodland / Cursed Mirror copy at cleanup
     if (
@@ -6609,6 +7167,23 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     if (cInst.notes?.includes('__locke_cast_used_')) removeInternalTagsByPrefix(cInst, 'locke_cast_used_');
     if (cInst.counters?.['__temp_kw_turn'] !== undefined) delete cInst.counters['__temp_kw_turn'];
     if (cInst.counters?.['__temp_kw_seq'] !== undefined) delete cInst.counters['__temp_kw_seq'];
+    if (cInst.notes?.includes('__selfless_squire_fog_turn:')) removeInternalTag(cInst, 'selfless_squire_fog_turn');
+    if (cInst.notes?.includes('__sorceress_queen_eot:')) removeInternalTag(cInst, 'sorceress_queen_eot');
+    if (cInst.notes?.includes('__pupu_base_pow_eot:')) removeInternalTag(cInst, 'pupu_base_pow_eot');
+    if (cInst.notes?.includes('__shadow_dragon_eot:')) removeInternalTag(cInst, 'shadow_dragon_eot');
+    if (cInst.notes?.includes('__weeping_angel_not_creature_eot:')) removeInternalTag(cInst, 'weeping_angel_not_creature_eot');
+    if (cInst.notes?.includes('__color_override_eot:')) removeInternalTag(cInst, 'color_override_eot');
+    if (cInst.notes?.includes('__harmonize_eot:')) removeInternalTag(cInst, 'harmonize_eot');
+    if (cInst.notes?.includes('__rose_room_res_t')) removeInternalTagsByPrefix(cInst, 'rose_room_res_t');
+    if (cInst.notes?.includes('__teething_wurmlet_res_t')) removeInternalTagsByPrefix(cInst, 'teething_wurmlet_res_t');
+    if (endingActivePlayer && cInst.notes?.includes('__prosper_exiled_by:')) {
+      const prVal = getInternalTagValue(cInst, 'prosper_exiled_by') ?? '';
+      const [prCtrl, prTurnStr] = prVal.includes('@') ? prVal.split('@') : [prVal, '0'];
+      const prExiledTurn = parseInt(prTurnStr ?? '0', 10) || 0;
+      if (prCtrl === endingActivePlayer.id && state.turnNumber > prExiledTurn) {
+        removeInternalTag(cInst, 'prosper_exiled_by');
+      }
+    }
     if (endingActivePlayer && cInst.notes?.includes('__cant_cast_creature_pw_until:')) {
       const scVal = getInternalTagValue(cInst, 'cant_cast_creature_pw_until') ?? '';
       const [scCaster, scTurnStr] = scVal.includes('@') ? scVal.split('@') : [scVal, '0'];
@@ -6751,6 +7326,13 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       state.priorityPlayerIndex = state.activePlayerIndex;
       if (!fullManual && active) {
         pushVanishingUpkeepTriggers(state, active.id, events);
+        // CR 725.2: At the beginning of the upkeep of the player who has the initiative, that player ventures into Undercity!
+        if (!active.eliminated && getInitiativePlayerId(state) === active.id) {
+          takeInitiativeForPlayer(state, active.id, events, {
+            drawCards: drawCardsForPlayer,
+            fireTrigger: fireTriggers,
+          });
+        }
         fireTriggers(state, 'upkeep', { actorPlayerId: active.id }, events);
       }
       break;
@@ -6773,6 +7355,12 @@ function advanceToNextStep(state: GameState, events: string[]): void {
           events.push(msg);
           appendLog(state, 'turn', msg, { actorPlayerId: active.id, cardName: 'Paradox Haze' });
           pushVanishingUpkeepTriggers(state, active.id, events);
+          if (getInitiativePlayerId(state) === active.id) {
+            takeInitiativeForPlayer(state, active.id, events, {
+              drawCards: drawCardsForPlayer,
+              fireTrigger: fireTriggers,
+            });
+          }
           fireTriggers(state, 'upkeep', { actorPlayerId: active.id }, events);
           break;
         }
@@ -6820,9 +7408,14 @@ function advanceToNextStep(state: GameState, events: string[]): void {
       state.priorityPlayerIndex = state.activePlayerIndex;
       // CR 714.3b: At the beginning of active player's precombat main phase, put a lore counter on each Saga they control and trigger matching chapter
       if (!fullManual && active && !active.eliminated) {
+        const sagaLayerMap =
+          hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
         for (const bfId of [...state.zones.battlefield]) {
           const saga = state.cards[bfId];
-          if (!saga || isPhasedOut(saga) || saga.controllerId !== active.id) continue;
+          if (!saga || isPhasedOut(saga) || saga.faceDown || saga.controllerId !== active.id) continue;
+          if (sagaLayerMap?.[bfId]?.abilitiesRemoved) continue;
           // Skip transformed back faces (e.g. Reflection of Kiki-Jiki is no longer a Saga!)
           if (saga.activeFaceIndex === 1) continue;
           const activeFaceType =
@@ -6832,6 +7425,7 @@ function advanceToNextStep(state: GameState, events: string[]): void {
           if (!activeFaceType.toLowerCase().includes('saga')) continue;
           const nextLore = (saga.counters['lore'] ?? 0) + 1;
           saga.counters['lore'] = nextLore;
+          const sagaEpoch = getInternalTagValue(saga, 'valigarmanda_epoch') ?? '0';
           const compiled = compileCard(saga.card);
           const chapterEffs = compiled.effects.filter(
             (e) =>
@@ -6845,6 +7439,15 @@ function advanceToNextStep(state: GameState, events: string[]): void {
               (nextLore === 4 && (e.id.includes('_ch3_4_') || e.id.includes('_ch_3_4_')))
           );
           for (const eff of chapterEffs) {
+            const boundEff: CompiledCardEffect = {
+              ...eff,
+              actions: eff.actions.map((act) =>
+                act.type === 'scripted_handler' &&
+                (act.scriptId === 'v4:f3_valigarmanda_ch1' || act.scriptId === 'v4:f3_valigarmanda_ch234')
+                  ? { ...act, scriptId: `${act.scriptId}:${sagaEpoch}` }
+                  : act
+              ),
+            };
             state.stack.push({
               id: `stk_saga_${state.actionSequence}_${state.stack.length + 1}_${bfId}`,
               kind: 'triggered_ability',
@@ -6852,10 +7455,11 @@ function advanceToNextStep(state: GameState, events: string[]): void {
               controllerId: active.id,
               cardName: saga.card.name,
               card: saga.card,
-              abilityText: eff.description,
+              abilityText: boundEff.description,
               targets: [],
-              automationTier: eff.tier,
-              compiledEffects: [eff],
+              xValue: nextLore,
+              automationTier: boundEff.tier,
+              compiledEffects: [boundEff],
               createdAtTurn: state.turnNumber,
             });
             events.push(`${saga.card.name} advances to Chapter ${nextLore}.`);
@@ -6880,7 +7484,17 @@ function advanceToNextStep(state: GameState, events: string[]): void {
               saga.card.oracleText ?? ''
             );
           if (nextLore >= maxChapter && !transformsOnFinalChapter) {
-            moveCardToZone(state, bfId, 'graveyard', { events });
+            moveCardToZone(state, bfId, 'graveyard', {
+              events,
+              onDied: (deadId, deadCtrl, prevFace) =>
+                fireTriggers(
+                  state,
+                  'dies',
+                  { sourceInstanceId: deadId, actorPlayerId: deadCtrl, previousActiveFaceIndex: prevFace },
+                  events
+                ),
+            });
+            fireTriggers(state, 'sacrifice', { sourceInstanceId: bfId, actorPlayerId: active.id }, events);
             events.push(`${saga.card.name} is sacrificed after its final chapter.`);
           }
         }
@@ -6932,6 +7546,10 @@ function advanceToNextStep(state: GameState, events: string[]): void {
         state.priorityPlayerIndex = state.activePlayerIndex;
       } else {
         setStep(state, 'declare_blockers');
+        if (active) {
+          const senuAnchor = getStablePlayerTagAnchor(state, active.id);
+          if (senuAnchor) removeInternalTag(senuAnchor, 'senu_checked_combat');
+        }
         // CR 509.1: Give initial priority to the first living defending player in APNAP turn order
         const attackedPlayerIds = new Set(state.combat.attackers.map((a) => a.defendingPlayerId));
         let firstDefIdx = -1;
@@ -7581,6 +8199,16 @@ function processPassPriority(
     const msg = `${defPlayer?.name ?? playerId} declares no blockers.`;
     events.push(msg);
     appendLog(state, 'combat', msg, { actorPlayerId: playerId });
+    // CR 509.1h: Once all living attacked defenders have finished declaring blockers, fire Senu unblocked-legendary triggers!
+    const attackedIds = new Set(state.combat.attackers.map((a) => a.defendingPlayerId));
+    const allDefendersDone = state.players.every(
+      (p) => p.eliminated || !attackedIds.has(p.id) || hasDefenderDeclaredBlockers(state, p.id)
+    );
+    if (allDefendersDone && fireSenuExileUnblockedTriggers(state, events) > 0) {
+      state.passedPriorityPlayerIds = [];
+      state.priorityPlayerIndex = state.activePlayerIndex;
+      return { manualAssistNeeded };
+    }
   }
 
   if (!state.passedPriorityPlayerIds.includes(playerId)) {
@@ -7637,6 +8265,7 @@ function processPassPriority(
     // Check unified auto-pass rules (stops on Main 1/2, Combat with creatures/attackers/blockers,
     // End Step triggers/instants, floating mana, cycling, and manual stack items).
     if (shouldAutoPassPriority(state, nextPlayer.id)) {
+      let defenderAutoPassedBlockers = false;
       if (
         state.step === 'declare_blockers' &&
         state.stack.length === 0 &&
@@ -7646,8 +8275,18 @@ function processPassPriority(
         const msg = `${nextPlayer.name} declares no blockers.`;
         events.push(msg);
         appendLog(state, 'combat', msg, { actorPlayerId: nextPlayer.id });
+        defenderAutoPassedBlockers = true;
       }
       state.passedPriorityPlayerIds.push(nextPlayer.id);
+      if (
+        defenderAutoPassedBlockers &&
+        state.combat.attackers.every((a) => hasDefenderDeclaredBlockers(state, a.defendingPlayerId)) &&
+        fireSenuExileUnblockedTriggers(state, events) > 0
+      ) {
+        state.passedPriorityPlayerIds = [];
+        state.priorityPlayerIndex = state.activePlayerIndex;
+        break;
+      }
       continue;
     }
 
@@ -7682,7 +8321,12 @@ function applyReducerPlayerDamage(
     }
     return;
   }
-  if (dmgRep.prevented || dmgRep.finalAmount <= 0) return;
+  if (dmgRep.prevented || dmgRep.finalAmount <= 0) {
+    if (dmgRep.prevented && amount > 0) {
+      firePreventedPlayerDamageTriggers(state, player.id, amount, events);
+    }
+    return;
+  }
   if (dmgRep.redirectToCreatureId && state.cards[dmgRep.redirectToCreatureId]?.zone === 'battlefield') {
     const redir = state.cards[dmgRep.redirectToCreatureId];
     redir.damageMarked += dmgRep.finalAmount;
@@ -7705,6 +8349,7 @@ function applyReducerPlayerDamage(
       );
     }
   }
+  fireSunDropletDamageTriggers(state, player.id, dmgRep.finalAmount, events);
   events.push(`${sourceInst.card.name} deals ${dmgRep.finalAmount} damage to ${player.name}.`);
 }
 
@@ -9597,7 +10242,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         if (exileLandPerm?.evelynId && next.cards[exileLandPerm.evelynId]) {
           setInternalTag(next.cards[exileLandPerm.evelynId], 'evelyn_play_used', String(next.turnNumber));
         }
+        if (exileLandPerm?.nashiBatchId) {
+          const nashiAnchor = getStablePlayerTagAnchor(next, player.id);
+          if (nashiAnchor) setInternalTag(nashiAnchor, `nashi_used_${exileLandPerm.nashiBatchId}`, '1');
+        }
         clearExilePlayTags(land);
+        fireProsperPactBoonTriggers(next, player.id, events);
       }
       if (playingBackFace) {
         land.activeFaceIndex = 1;
@@ -10433,8 +11083,13 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       }
 
       const overloadCostStr = getOverloadCostString(cardInst.card);
+      const isNashiOrFreeExile = fromExile && Boolean(exilePerm.payLifeEqualMv || exilePerm.freeCast);
       // CR 702.96: Casting an Overload spell (Vandalblast, Cyclonic Rift, Mizzium Mortars) with no targets casts it for its Overload cost!
       const isOverloadCast = Boolean(overloadCostStr && !reqTarget && targets.length === 0);
+      // CR 118.9a: Cannot combine Overload alternative cost with Nashi's pay-life or free-cast-without-paying-mana-cost alternative cost!
+      if (isOverloadCast && isNashiOrFreeExile) {
+        return fail(`${cardInst.card.name} cannot be cast using Overload while casting via another alternative cost (CR 118.9a).`);
+      }
 
       const baseSpellXCount = parseManaCost(
         isAdventureCast && advFace ? advFace.manaCost : aftermathFace ? aftermathFace.manaCost : cardInst.card.manaCost
@@ -10445,9 +11100,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           ? castAltCosts.blitz
             ? 'blitz'
             : null
-          : explicitAltMode === 'dash' && castAltCosts.dash
+          : !isNashiOrFreeExile && explicitAltMode === 'dash' && originalZone === 'hand' && castAltCosts.dash
             ? 'dash'
-            : explicitAltMode === 'blitz' && castAltCosts.blitz
+            : !isNashiOrFreeExile && explicitAltMode === 'blitz' && castAltCosts.blitz
               ? 'blitz'
               : explicitAltMode === 'foil_alt' && fromHand && cardNameLowForModal === 'foil'
                 ? 'foil_alt'
@@ -10527,9 +11182,13 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         additionalManaStr = `${additionalManaStr ?? ''}{W}`;
       }
 
-      const xValue = needsBlightXCost
-        ? castBlightX
-        : Math.max(0, action.xValue ?? 0);
+      // CR 107.3b: When casting a spell without paying its mana cost (including Nashi's pay-life alternative cost), X MUST be 0!
+      const xValue = isNashiOrFreeExile
+        ? 0
+        : needsBlightXCost
+          ? castBlightX
+          : Math.max(0, action.xValue ?? 0);
+      let payXValue = xValue;
       const resolvedAltCostStr =
         castAltMode === 'dash'
           ? castAltCosts.dash?.cost
@@ -10549,6 +11208,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         altCostStr: resolvedAltCostStr,
         additionalManaStr,
         additionalTimes,
+        targets,
       });
       let costToPay = rawCost;
       let tapPlan = computeAutoTapPlan(
@@ -10563,6 +11223,50 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         cardInst.card,
         originalZone
       );
+      // Spellwild Ouphe implicit fallback: if caller omitted targets and base cost isn't payable without Ouphe's -2, target Ouphe!
+      if (!tapPlan && reqTarget && targets.length === 0) {
+        const oupheCandidate = getLegalTargetsForCardSpell(next, player.id, cardInst, reqTarget, castBoardLayerMap).find(
+          (ref) => {
+            if (ref.type !== 'card') return false;
+            const tc = next.cards[ref.instanceId];
+            if (!tc || tc.faceDown || isPhasedOut(tc) || castBoardLayerMap?.[tc.instanceId]?.abilitiesRemoved) return false;
+            return (castBoardLayerMap?.[tc.instanceId]?.activeName ?? tc.card.name).trim().toLowerCase() === 'spellwild ouphe';
+          }
+        );
+        if (oupheCandidate) {
+          const oupheEff = computeEffectiveSpellCost(next, player, cardInst, castBoardLayerMap, {
+            overload: isOverloadCast,
+            altCostStr:
+              castAltMode === 'dash'
+                ? castAltCosts.dash?.cost
+                : castAltMode === 'blitz'
+                  ? castAltCosts.blitz?.cost
+                  : undefined,
+            additionalManaStr,
+            additionalTimes,
+            targets: [oupheCandidate],
+          });
+          const ouphePlan = computeAutoTapPlan(
+            next,
+            player.id,
+            oupheEff.cost,
+            oupheEff.additionalGeneric,
+            xValue,
+            castBoardLayerMap,
+            undefined,
+            undefined,
+            cardInst.card,
+            originalZone
+          );
+          if (ouphePlan) {
+            targets.push(oupheCandidate);
+            rawCost = oupheEff.cost;
+            additionalGeneric = oupheEff.additionalGeneric;
+            costToPay = oupheEff.cost;
+            tapPlan = ouphePlan;
+          }
+        }
+      }
       if (!tapPlan && exilePerm.anyMana) {
         const reducedGeneric = getReducedTotalManaCost(rawCost);
         costToPay = { ...parseManaCost(''), generic: reducedGeneric, xCount: rawCost.xCount, cmc: reducedGeneric };
@@ -10579,9 +11283,54 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           originalZone
         );
       }
-      // Auto-fallback to Dash or Blitz alternative cost if base mana isn't payable and alt cost IS payable
-      if (!tapPlan && !castAltMode && !isMadnessCast && !isOverloadCast && !isEntwineCast && !wantsOffspring && squadTimes === 0) {
-        if (castAltCosts.dash) {
+      // CR 702.180 Harmonize (Songcrafter Mage): tap at most 1 creature you control to reduce generic cost by its power
+      let harmonizeTapId: string | null = null;
+      if (!tapPlan && fromGy && gyPerm.harmonize) {
+        const harm = computeHarmonizeAssist(
+          next,
+          player.id,
+          rawCost,
+          additionalGeneric,
+          xValue,
+          castBoardLayerMap,
+          undefined,
+          undefined,
+          cardInst,
+          originalZone
+        );
+        if (harm) {
+          harmonizeTapId = harm.harmonizeCreatureId;
+          costToPay = harm.remainingCost;
+          additionalGeneric = harm.remainingAdditionalGeneric;
+          payXValue = harm.remainingX;
+          tapPlan = harm.tapPlan;
+        }
+      }
+      // CR 702.51a Convoke (Selfless Safewright): tap untapped creatures you control to pay colored pips or {1} generic
+      let convokeCreatureIds: string[] = [];
+      if (!tapPlan && hasConvoke(cardInst.card)) {
+        const conv = computeConvokeAssist(
+          next,
+          player.id,
+          rawCost,
+          additionalGeneric,
+          xValue,
+          castBoardLayerMap,
+          undefined,
+          undefined,
+          cardInst,
+          originalZone
+        );
+        if (conv) {
+          convokeCreatureIds = conv.convokeCreatureIds;
+          costToPay = conv.remainingCost;
+          additionalGeneric = conv.remainingAdditionalGeneric;
+          tapPlan = conv.tapPlan;
+        }
+      }
+      // Auto-fallback to Dash (hand-only, CR 702.109a) or Blitz alternative cost if base mana isn't payable and not combining with another alt cost (CR 118.9a)
+      if (!tapPlan && !castAltMode && !isMadnessCast && !isNashiOrFreeExile && !isOverloadCast && !isEntwineCast && !wantsOffspring && squadTimes === 0) {
+        if (originalZone === 'hand' && castAltCosts.dash) {
           const dashEff = computeEffectiveSpellCost(next, player, cardInst, castBoardLayerMap, {
             altCostStr: castAltCosts.dash.cost,
           });
@@ -10688,17 +11437,21 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           }
         }
       }
-      const altLifeCost =
+      const nashiLifeCost = fromExile && exilePerm.payLifeEqualMv ? Math.max(0, cardInst.card.cmc ?? 0) : 0;
+      const nonNashiAltLifeCost =
         (castAltMode === 'blitz' ? castAltCosts.blitz?.lifeCost ?? 0 : 0) +
         (isMadnessCast ? exilePerm.madnessLifeCost ?? 0 : 0) +
         (isFlashbackCast ? gyPerm.flashbackLifeCost ?? 0 : 0) +
         phyrexianPurgeLifeCost;
-      if (altLifeCost > 0) {
-        if (player.life < altLifeCost) {
-          return fail(`Not enough life to pay ${altLifeCost} life for ${cardInst.card.name}.`);
+      if (nashiLifeCost > 0 && !canPayLifeWithAshiok(next, player.id, nashiLifeCost, castBoardLayerMap)) {
+        return fail(`Cannot pay ${nashiLifeCost} life for ${cardInst.card.name}.`);
+      }
+      if (nonNashiAltLifeCost > 0) {
+        if (player.life < nonNashiAltLifeCost) {
+          return fail(`Not enough life to pay ${nonNashiAltLifeCost} life for ${cardInst.card.name}.`);
         }
-        if (applyLifeChangeReplacements(next, player.id, -altLifeCost).blocked) {
-          return fail(`Cannot pay ${altLifeCost} life for ${cardInst.card.name} (life total can't change).`);
+        if (applyLifeChangeReplacements(next, player.id, -nonNashiAltLifeCost).blocked) {
+          return fail(`Cannot pay ${nonNashiAltLifeCost} life for ${cardInst.card.name} (life total can't change).`);
         }
       }
       if (!tapPlan) {
@@ -10756,8 +11509,35 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       // Auto-tap required mana sources & deduct exact mana cost
       executeAutoTap(next, player, tapPlan.taps, events);
-      if (altLifeCost > 0) {
-        const lifeRep = applyLifeChangeReplacements(next, player.id, -altLifeCost);
+      if (harmonizeTapId && next.cards[harmonizeTapId] && !next.cards[harmonizeTapId].tapped) {
+        next.cards[harmonizeTapId].tapped = true;
+        fireTapOpponentCreatureTriggers(next, player.id, harmonizeTapId, events);
+        events.push(`${player.name} taps ${next.cards[harmonizeTapId].card.name} for Harmonize.`);
+      }
+      if (convokeCreatureIds.length > 0) {
+        for (const cid of convokeCreatureIds) {
+          const cr = next.cards[cid];
+          if (cr && !cr.tapped) {
+            cr.tapped = true;
+            fireTapOpponentCreatureTriggers(next, player.id, cid, events);
+          }
+        }
+        events.push(`${player.name} taps ${convokeCreatureIds.length} creature(s) for Convoke.`);
+      }
+      if (nashiLifeCost > 0) {
+        const lifeBeforeNashi = player.life;
+        payLifeWithAshiokReplacement(next, player.id, nashiLifeCost, events);
+        if (player.life < lifeBeforeNashi) {
+          fireTriggers(
+            next,
+            'lose_life',
+            { actorPlayerId: player.id, xValue: lifeBeforeNashi - player.life },
+            events
+          );
+        }
+      }
+      if (nonNashiAltLifeCost > 0) {
+        const lifeRep = applyLifeChangeReplacements(next, player.id, -nonNashiAltLifeCost);
         if (!lifeRep.blocked && lifeRep.finalDelta !== 0) {
           player.life += lifeRep.finalDelta;
           recordTurnLifeChange(next, player.id, lifeRep.finalDelta);
@@ -10815,7 +11595,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         player,
         costToPay,
         additionalGeneric,
-        xValue,
+        payXValue,
         cardInst.card,
         originalZone,
         null
@@ -10841,13 +11621,21 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       setInternalTag(cardInst, 'cast_mana_spent', String(totalManaSpent));
       setInternalTag(cardInst, 'cast_colors_spent', String(colorsSpent));
 
-      // Record Maralen / Evelyn / Edgar / Banon once-per-turn cast usage & clear exile play tags
+      // Record Maralen / Evelyn / Nashi / Valigarmanda / Edgar / Banon / Harmonize cast usage & clear exile play tags
       if (fromExile) {
         if (exilePerm.maralenId && next.cards[exilePerm.maralenId]) {
           setInternalTag(next.cards[exilePerm.maralenId], 'maralen_free_cast_used', String(next.turnNumber));
         }
         if (exilePerm.evelynId && next.cards[exilePerm.evelynId]) {
           setInternalTag(next.cards[exilePerm.evelynId], 'evelyn_play_used', String(next.turnNumber));
+        }
+        if (exilePerm.nashiBatchId) {
+          const nashiAnchor = getStablePlayerTagAnchor(next, player.id);
+          if (nashiAnchor) setInternalTag(nashiAnchor, `nashi_used_${exilePerm.nashiBatchId}`, '1');
+        }
+        if (exilePerm.valigarmandaBatchId) {
+          const valiAnchor = getStablePlayerTagAnchor(next, player.id);
+          if (valiAnchor) setInternalTag(valiAnchor, `vali_used_${exilePerm.valigarmandaBatchId}`, '1');
         }
         clearExilePlayTags(cardInst);
       }
@@ -10870,6 +11658,10 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         if (aftermathFace) {
           setInternalTag(cardInst, 'aftermath_cast', '1');
           cardInst.activeFaceIndex = 1;
+        }
+        if (gyPerm.harmonize) {
+          removeInternalTag(cardInst, 'harmonize_eot');
+          setInternalTag(cardInst, 'cast_via_harmonize', '1');
         }
       }
       if (fromHand) {
@@ -11207,7 +11999,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         });
       }
 
-      // Fire `cast_spell` triggers (e.g. Rhystic Study, Niv-Mizzet, Parun, Prosper, Ivy, Thousand-Year Storm, Vexing Bauble)
+      // Fire `cast_spell` triggers (including Prosper Pact Boon for ALL exile casts: normal, Cascade, Discover!)
       fireTriggers(
         next,
         'cast_spell',
@@ -11260,16 +12052,22 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         return finish();
       }
 
-      // Support Native Ninjutsu (e.g. Fallen Shinobi) & Satoru Umezawa Ninjutsu {2}{U}{B} from hand (CR 702.49a)
+      // Support Ninjutsu & Commander Ninjutsu (CR 702.49a/d): Yuriko {U}{B} from hand/command (0 commander tax!), Fallen Shinobi, Nashi {3}{B} from hand, or Satoru Umezawa {2}{U}{B} from hand!
       const isNinjutsuStep =
         next.step === 'declare_blockers' ||
         next.step === 'first_strike_damage' ||
         next.step === 'combat_damage' ||
         next.step === 'end_of_combat';
-      if (
-        perm.zone === 'hand' &&
+      const nativeNinjaInfo = getCardNinjutsuInfo(perm.card) ?? (() => {
+        const fallbackCost = getNativeNinjutsuCostString(perm.card);
+        return fallbackCost ? { costStr: fallbackCost, fromCommandZone: false } : null;
+      })();
+      const isEligibleNinjutsuZone =
         perm.ownerId === player.id &&
-        isCreature(perm.card) &&
+        ((perm.zone === 'hand' && (nativeNinjaInfo !== null || isCreature(perm.card))) ||
+          (perm.zone === 'command' && Boolean(nativeNinjaInfo?.fromCommandZone)));
+      if (
+        isEligibleNinjutsuZone &&
         next.combat.active &&
         isNinjutsuStep &&
         (!action.effectId || action.effectId.toLowerCase().includes('ninjutsu'))
@@ -11290,110 +12088,128 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
                 (satoruLm?.[bp.instanceId]?.activeName ?? bp.card.name).trim().toLowerCase() === 'satoru umezawa'
             )
           );
-        const nativeNinjutsuCostStr = getNativeNinjutsuCostString(perm.card);
-        const legalUnblockedEntries = next.combat.attackers.filter((a) => {
-          const ac = next.cards[a.attackerId];
-          return Boolean(
-            ac &&
-              ac.zone === 'battlefield' &&
-              ac.controllerId === player.id &&
-              !a.blocked &&
-              a.blockerIds.length === 0 &&
-              (next.step !== 'declare_blockers' || hasDefenderDeclaredBlockers(next, a.defendingPlayerId))
-          );
-        });
-        const explicitBounceRef = action.targets?.find((t) => t.type === 'card');
-        const unblockedEntry = explicitBounceRef
-          ? legalUnblockedEntries.find((a) => a.attackerId === explicitBounceRef.instanceId)
-          : legalUnblockedEntries[0];
-        const canNinjutsu = satoruPerms.length > 0 || Boolean(nativeNinjutsuCostStr);
-        if (canNinjutsu && explicitBounceRef && !unblockedEntry) {
-          return fail('Ninjutsu target must be an unblocked attacking creature you control.');
-        }
-        if (canNinjutsu && unblockedEntry) {
-          const candidateCosts: Array<{ costStr: string; viaSatoru: boolean }> = [];
-          if (nativeNinjutsuCostStr) candidateCosts.push({ costStr: nativeNinjutsuCostStr, viaSatoru: false });
-          if (satoruPerms.length > 0 && nativeNinjutsuCostStr !== '{2}{U}{B}') {
-            candidateCosts.push({ costStr: '{2}{U}{B}', viaSatoru: true });
-          }
-          let chosenNinja: { costStr: string; parsed: ReturnType<typeof parseManaCost>; plan: NonNullable<ReturnType<typeof computeAutoTapPlan>>; viaSatoru: boolean } | null = null;
-          for (const cand of candidateCosts) {
-            const parsed = parseManaCost(cand.costStr);
-            const plan = computeAutoTapPlan(next, player.id, parsed, 0, 0, satoruLm);
-            if (plan && (!chosenNinja || parsed.cmc < chosenNinja.parsed.cmc)) {
-              chosenNinja = { costStr: cand.costStr, parsed, plan, viaSatoru: cand.viaSatoru };
-            }
-          }
-          if (!chosenNinja) {
-            const label = nativeNinjutsuCostStr ?? '{2}{U}{B} (Satoru Umezawa)';
-            return fail(`Not enough mana to activate Ninjutsu ${label}.`);
-          }
-          recordUndoSnapshot(next, `${player.name} activates Ninjutsu for ${perm.card.name}`);
-          next.actionSequence += 1;
-          executeAutoTap(next, player, chosenNinja.plan.taps, events);
-          const remNinja = payManaFromPoolForContext(next, player, chosenNinja.parsed, 0, 0);
-          if (!remNinja) return fail('Failed to pay Ninjutsu mana cost.');
-          player.manaPool = remNinja;
-          const bouncedId = unblockedEntry.attackerId;
-          const defPid = unblockedEntry.defendingPlayerId;
-          const defPwId = unblockedEntry.defendingPlaneswalkerId;
-          removePermanentFromCombat(next, bouncedId);
-          moveCardToZone(next, bouncedId, 'hand', { events });
-          perm.controllerId = player.id;
-          // CR 702.49a: Put ninja onto the battlefield tapped AND attacking BEFORE firing ETB triggers!
-          moveCardToZone(next, perm.instanceId, 'battlefield', {
-            toOwnerId: player.id,
-            tapped: true,
-            events,
+        const canUseSatoruHere = perm.zone === 'hand' && isCreature(perm.card) && satoruPerms.length > 0;
+        const canUseNativeHere =
+          nativeNinjaInfo !== null && (perm.zone === 'hand' || (perm.zone === 'command' && nativeNinjaInfo.fromCommandZone));
+        if (canUseNativeHere || canUseSatoruHere) {
+          const legalUnblockedEntries = next.combat.attackers.filter((a) => {
+            const ac = next.cards[a.attackerId];
+            return Boolean(
+              ac &&
+                ac.zone === 'battlefield' &&
+                ac.controllerId === player.id &&
+                !a.blocked &&
+                a.blockerIds.length === 0 &&
+                (next.step !== 'declare_blockers' || hasDefenderDeclaredBlockers(next, a.defendingPlayerId))
+            );
           });
-          if (next.zones.battlefield.includes(perm.instanceId)) {
-            next.combat.attackers.push({
-              attackerId: perm.instanceId,
-              defendingPlayerId: defPid,
-              defendingPlaneswalkerId: defPwId,
-              blockerIds: [],
-              blocked: false,
-            });
-            fireTriggers(next, 'etb', { sourceInstanceId: perm.instanceId, actorPlayerId: player.id }, events);
+          const explicitBounceRef = action.targets?.find((t) => t.type === 'card');
+          const unblockedEntry = explicitBounceRef
+            ? legalUnblockedEntries.find((a) => a.attackerId === explicitBounceRef.instanceId)
+            : legalUnblockedEntries[0];
+          if (explicitBounceRef && !unblockedEntry) {
+            return fail('Ninjutsu target must be an unblocked attacking creature you control.');
           }
-          // Fire Satoru Umezawa's once-per-turn Ninjutsu trigger ONLY for Satorus still on the battlefield
-          // (never if Satoru himself was bounced to pay the Ninjutsu cost!).
-          for (const sat of satoruPerms) {
-            if (sat.zone !== 'battlefield' || sat.instanceId === bouncedId) continue;
-            const satKey = `satoru_ninjutsu_used_t${next.turnNumber}`;
-            if (getInternalTagValue(sat, satKey) === '1') continue;
-            setInternalTag(sat, satKey, '1');
-            next.stack.push({
-              id: `stk_satoru_${next.actionSequence}_${next.stack.length + 1}_${sat.instanceId}`,
-              kind: 'triggered_ability',
-              sourceInstanceId: sat.instanceId,
-              controllerId: player.id,
-              cardName: sat.card.name,
-              card: sat.card,
-              abilityText: 'Whenever you activate a ninjutsu ability, look at the top three cards of your library. Put one into your hand and the rest on the bottom.',
-              targets: [],
-              automationTier: 'scripted',
-              compiledEffects: [
-                {
-                  id: 'satoru_ninjutsu_trig',
-                  timing: 'triggered',
-                  actions: [{ type: 'scripted_handler', scriptId: 'v4:satoru_ninjutsu_look' }],
-                  description: 'Look at the top three cards of your library, put one into hand and the rest on bottom.',
-                  tier: 'scripted',
-                },
-              ],
-              createdAtTurn: next.turnNumber,
+          if (unblockedEntry) {
+            let chosenNinjaCostStr: string | null = null;
+            let chosenNinjaCost: ReturnType<typeof parseManaCost> | null = null;
+            let ninjaPlan: ReturnType<typeof computeAutoTapPlan> = null;
+            let usedSatoruLabel = false;
+            const candidates: Array<{ costStr: string; satoru: boolean }> = [];
+            if (canUseNativeHere && nativeNinjaInfo) {
+              candidates.push({ costStr: nativeNinjaInfo.costStr, satoru: false });
+            }
+            if (canUseSatoruHere) {
+              candidates.push({ costStr: '{2}{U}{B}', satoru: true });
+            }
+            candidates.sort((a, b) => parseManaCost(a.costStr).cmc - parseManaCost(b.costStr).cmc);
+            for (const cand of candidates) {
+              const parsed = parseManaCost(cand.costStr);
+              const plan = computeAutoTapPlan(next, player.id, parsed, 0, 0, satoruLm);
+              if (plan) {
+                chosenNinjaCostStr = cand.costStr;
+                chosenNinjaCost = parsed;
+                ninjaPlan = plan;
+                usedSatoruLabel = cand.satoru;
+                break;
+              }
+            }
+            if (!ninjaPlan || !chosenNinjaCost || !chosenNinjaCostStr) {
+              return fail(
+                `Not enough mana to activate ${nativeNinjaInfo?.fromCommandZone ? 'Commander Ninjutsu' : 'Ninjutsu'} ${candidates[0]?.costStr ?? ''}.`
+              );
+            }
+            const labelKind =
+              !usedSatoruLabel && nativeNinjaInfo?.fromCommandZone
+                ? 'Commander Ninjutsu'
+                : usedSatoruLabel
+                  ? 'Ninjutsu (Satoru Umezawa)'
+                  : 'Ninjutsu';
+            recordUndoSnapshot(next, `${player.name} activates ${labelKind} for ${perm.card.name}`);
+            next.actionSequence += 1;
+            executeAutoTap(next, player, ninjaPlan.taps, events);
+            const remNinja = payManaFromPoolForContext(next, player, chosenNinjaCost, 0, 0);
+            if (!remNinja) return fail('Failed to pay Ninjutsu mana cost.');
+            player.manaPool = remNinja;
+            const bouncedId = unblockedEntry.attackerId;
+            const defPid = unblockedEntry.defendingPlayerId;
+            const defPwId = unblockedEntry.defendingPlaneswalkerId;
+            removePermanentFromCombat(next, bouncedId);
+            moveCardToZone(next, bouncedId, 'hand', { events });
+            perm.controllerId = player.id;
+            // CR 702.49a/d: Put ninja onto the battlefield tapped AND attacking BEFORE firing ETB triggers (no commander tax!).
+            moveCardToZone(next, perm.instanceId, 'battlefield', {
+              toOwnerId: player.id,
+              tapped: true,
+              events,
             });
+            if (next.zones.battlefield.includes(perm.instanceId)) {
+              next.combat.attackers.push({
+                attackerId: perm.instanceId,
+                defendingPlayerId: defPid,
+                defendingPlaneswalkerId: defPwId,
+                blockerIds: [],
+                blocked: false,
+              });
+              fireTriggers(next, 'etb', { sourceInstanceId: perm.instanceId, actorPlayerId: player.id }, events);
+            }
+            // Fire Satoru Umezawa's once-per-turn Ninjutsu trigger for any Satorus still on the battlefield!
+            for (const sat of satoruPerms) {
+              if (sat.zone !== 'battlefield' || sat.instanceId === bouncedId) continue;
+              const satKey = `satoru_ninjutsu_used_t${next.turnNumber}`;
+              if (getInternalTagValue(sat, satKey) === '1') continue;
+              setInternalTag(sat, satKey, '1');
+              next.stack.push({
+                id: `stk_satoru_${next.actionSequence}_${next.stack.length + 1}_${sat.instanceId}`,
+                kind: 'triggered_ability',
+                sourceInstanceId: sat.instanceId,
+                controllerId: player.id,
+                cardName: sat.card.name,
+                card: sat.card,
+                abilityText: 'Whenever you activate a ninjutsu ability, look at the top three cards of your library. Put one into your hand and the rest on the bottom.',
+                targets: [],
+                automationTier: 'scripted',
+                compiledEffects: [
+                  {
+                    id: 'satoru_ninjutsu_trig',
+                    timing: 'triggered',
+                    actions: [{ type: 'scripted_handler', scriptId: 'v4:satoru_ninjutsu_look' }],
+                    description: 'Look at the top three cards of your library, put one into hand and the rest on bottom.',
+                    tier: 'scripted',
+                  },
+                ],
+                createdAtTurn: next.turnNumber,
+              });
+            }
+            next.passedPriorityPlayerIds = [];
+            const nMsg = `${player.name} activates ${labelKind} ${chosenNinjaCostStr}: puts ${perm.card.name} onto the battlefield tapped and attacking.`;
+            events.push(nMsg);
+            appendLog(next, 'ability', nMsg, { actorPlayerId: player.id, cardName: perm.card.name });
+            runStateBasedActions(next, events, (deadId, deadCtrl) =>
+              fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
+            );
+            return finish();
           }
-          next.passedPriorityPlayerIds = [];
-          const nSource = chosenNinja.viaSatoru ? ' (Satoru Umezawa)' : '';
-          const nMsg = `${player.name} activates Ninjutsu ${chosenNinja.costStr}${nSource}: puts ${perm.card.name} onto the battlefield tapped and attacking.`;
-          events.push(nMsg);
-          appendLog(next, 'ability', nMsg, { actorPlayerId: player.id, cardName: perm.card.name });
-          runStateBasedActions(next, events, (deadId, deadCtrl) =>
-            fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)
-          );
-          return finish();
         }
       }
 
@@ -11693,6 +12509,27 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
             });
           }
         }
+      }
+      // Quilled Sliver: All Slivers have "{T}: This permanent deals 1 damage to target attacking or blocking creature."
+      const hasAnyQuilledSliverOnBoard = next.zones.battlefield.some((bid) => {
+        const bp = next.cards[bid];
+        return Boolean(
+          bp &&
+            !isPhasedOut(bp) &&
+            !bp.faceDown &&
+            !activeLayerForGrant?.[bid]?.abilitiesRemoved &&
+            (activeLayerForGrant?.[bid]?.activeName ?? bp.card.name).trim().toLowerCase() === 'quilled sliver'
+        );
+      });
+      if (hasAnyQuilledSliverOnBoard && hasInstanceSubtype(next, perm, 'sliver')) {
+        activatable.push({
+          id: 'f3_quilled_sliver_ping',
+          timing: 'activated',
+          tier: 'scripted',
+          description: '{T}: This permanent deals 1 damage to target attacking or blocking creature. (Quilled Sliver)',
+          activationCost: { tap: true },
+          actions: [{ type: 'scripted_handler', scriptId: 'v4:f3_quilled_sliver_ping' }],
+        });
       }
       let chosen: CompiledCardEffect | undefined;
       if (action.effectId) {
@@ -12018,14 +12855,16 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       } else if (reqActTarget) {
         if (actTargets.length > 0) {
           for (const ref of actTargets) {
-            if (!isValidExplicitTarget(next, player.id, ref, reqActTarget)) {
+            if (!isValidExplicitTarget(next, player.id, ref, reqActTarget, perm, activeLayerForGrant)) {
               return fail(
                 `Invalid target for ${perm.card.name}'s ability (wrong type, wrong zone, or protected by Hexproof/Shroud).`
               );
             }
           }
         } else {
-          const legalActTargets = getLegalTargetsForKind(next, player.id, reqActTarget);
+          const legalActTargets = getLegalTargetsForKind(next, player.id, reqActTarget, activeLayerForGrant).filter(
+            (ref) => ref.type !== 'card' || !sourceBlockedByTargetProtection(next, perm, ref.instanceId, activeLayerForGrant)
+          );
           if (legalActTargets.length === 0) {
             return fail(`No legal targets available for ${perm.card.name}'s ability.`);
           }
@@ -12100,6 +12939,87 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         });
         if (!hasSacCrea) {
           return fail('Animal Boneyard requires sacrificing a creature.');
+        }
+      }
+
+      // Wave F3 activated ability target validators (Quilled Sliver, Sorceress Queen, Tough Cookie, Selfless Samurai)
+      if (chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_quilled_sliver_ping')) {
+        if (!next.combat.active) {
+          return fail('Quilled Sliver ability requires an attacking or blocking creature.');
+        }
+        const combatIds = new Set<string>([
+          ...next.combat.attackers.map((a) => a.attackerId),
+          ...next.combat.blockers.map((b) => b.blockerId),
+        ]);
+        const isLegalCombatTgt = (cid: string): boolean => {
+          const ct = next.cards[cid];
+          return Boolean(
+            combatIds.has(cid) &&
+              ct &&
+              ct.zone === 'battlefield' &&
+              !isPhasedOut(ct) &&
+              canTargetPermanent(next, cid, player.id, activeLayerForGrant) &&
+              !sourceBlockedByTargetProtection(next, perm, cid, activeLayerForGrant)
+          );
+        };
+        if (actTargets.length > 0) {
+          const ref = actTargets[0];
+          if (ref.type !== 'card' || !isLegalCombatTgt(ref.instanceId)) {
+            return fail('Quilled Sliver target must be an attacking or blocking creature.');
+          }
+        } else if (!Array.from(combatIds).some((cid) => isLegalCombatTgt(cid))) {
+          return fail('No legal attacking or blocking creature to target.');
+        }
+      }
+      if (chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_sorceress_queen')) {
+        const isLegalSqTgt = (cid: string): boolean => {
+          if (cid === perm.instanceId) return false;
+          const t = next.cards[cid];
+          if (!t || t.zone !== 'battlefield' || isPhasedOut(t)) return false;
+          const isCrea = activeLayerForGrant?.[cid] ? activeLayerForGrant[cid].isCreature : isActiveCreature(t, next.turnNumber);
+          return isCrea && canTargetPermanent(next, cid, player.id, activeLayerForGrant) && !sourceBlockedByTargetProtection(next, perm, cid, activeLayerForGrant);
+        };
+        if (actTargets.length > 0) {
+          const ref = actTargets[0];
+          if (ref.type !== 'card' || !isLegalSqTgt(ref.instanceId)) {
+            return fail('Sorceress Queen requires another target creature.');
+          }
+        } else if (!next.zones.battlefield.some((bid) => isLegalSqTgt(bid))) {
+          return fail('No other legal creature target for Sorceress Queen.');
+        }
+      }
+      if (chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_tough_cookie_anim')) {
+        const isLegalTcTgt = (cid: string): boolean => {
+          const t = next.cards[cid];
+          if (!t || t.zone !== 'battlefield' || isPhasedOut(t) || t.controllerId !== player.id) return false;
+          const isArt = activeLayerForGrant?.[cid] ? activeLayerForGrant[cid].isArtifact : (!t.faceDown && isArtifact(t.card));
+          const isCrea = activeLayerForGrant?.[cid] ? activeLayerForGrant[cid].isCreature : isActiveCreature(t, next.turnNumber);
+          return isArt && !isCrea && canTargetPermanent(next, cid, player.id, activeLayerForGrant) && !sourceBlockedByTargetProtection(next, perm, cid, activeLayerForGrant);
+        };
+        if (actTargets.length > 0) {
+          const ref = actTargets[0];
+          if (ref.type !== 'card' || !isLegalTcTgt(ref.instanceId)) {
+            return fail('Tough Cookie requires a target noncreature artifact you control.');
+          }
+        } else if (!next.zones.battlefield.some((bid) => isLegalTcTgt(bid))) {
+          return fail('No legal noncreature artifact you control for Tough Cookie.');
+        }
+      }
+      if (chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_selfless_samurai_indestructible')) {
+        const isLegalSamuraiTgt = (cid: string): boolean => {
+          if (cid === perm.instanceId) return false;
+          const t = next.cards[cid];
+          if (!t || t.zone !== 'battlefield' || isPhasedOut(t) || t.controllerId !== player.id) return false;
+          const isCrea = activeLayerForGrant?.[cid] ? activeLayerForGrant[cid].isCreature : isActiveCreature(t, next.turnNumber);
+          return isCrea && canTargetPermanent(next, cid, player.id, activeLayerForGrant) && !sourceBlockedByTargetProtection(next, perm, cid, activeLayerForGrant);
+        };
+        if (actTargets.length > 0) {
+          const ref = actTargets[0];
+          if (ref.type !== 'card' || !isLegalSamuraiTgt(ref.instanceId)) {
+            return fail('Selfless Samurai requires another target creature you control.');
+          }
+        } else if (!next.zones.battlefield.some((bid) => isLegalSamuraiTgt(bid))) {
+          return fail('No other legal creature you control for Selfless Samurai.');
         }
       }
 
@@ -12559,6 +13479,17 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         extRes && extRes.ok && extRes.sacIds.length > 0
           ? stripPaidSelfSacrificeActions(chosen)
           : chosen;
+      // Sage of Hours: removing all +1/+1 counters is an ACTIVATION COST (CR 602.2), so capture count onto stackItem.xValue immediately!
+      const isSageOfHoursAct = chosen.actions.some(
+        (a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_sage_of_hours_act'
+      );
+      let sageCountersRemoved: number | undefined;
+      if (isSageOfHoursAct) {
+        sageCountersRemoved = Math.max(0, perm.counters['+1/+1'] ?? 0);
+        if (sageCountersRemoved > 0) {
+          delete perm.counters['+1/+1'];
+        }
+      }
       const isImmediateMana = isPureExtendedManaAbility(chosen, parsedExtCosts.length > 0);
       let stackItem: StackItem | null = null;
       if (!isImmediateMana) {
@@ -12574,7 +13505,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           card: perm.card,
           abilityText: chosen.description,
           targets: actTargets,
-          xValue: (manaCost?.xCount ?? 0) > 0 || rawActX !== undefined ? resolvedActX : undefined,
+          xValue:
+            sageCountersRemoved !== undefined
+              ? sageCountersRemoved
+              : (manaCost?.xCount ?? 0) > 0 || rawActX !== undefined
+                ? resolvedActX
+                : undefined,
           automationTier: chosen.tier,
           compiledEffects: [effectiveChosen],
           createdAtTurn: next.turnNumber,
@@ -12713,12 +13649,19 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           if (pAnchor) setInternalTag(pAnchor, `peregrin_cost_paid_${safeId}`, '1');
         }
       }
-      // Pay Phoenix Down exile-self cost at activation time (CR 602.2b!)
+      // Pay Phoenix Down / Senu, Keen-Eyed Protector exile-self cost at activation time (CR 602.2b!)
       if (
         chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:phoenix_down_act') &&
         perm.zone === 'battlefield'
       ) {
         moveCardToZone(next, perm.instanceId, 'exile', { events });
+        events.push(`${perm.card.name} is exiled as part of its activation cost.`);
+      }
+      if (
+        chosen.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:senu_exile_activate') &&
+        perm.zone === 'battlefield'
+      ) {
+        moveCardToZone(next, perm.instanceId, 'exile', { skipCommanderReplacement: true, events });
         events.push(`${perm.card.name} is exiled as part of its activation cost.`);
       }
       // Squirrel Nest taps its enchanted land as part of activation cost!
@@ -13181,6 +14124,9 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       next.passedPriorityPlayerIds = [];
       next.priorityPlayerIndex = nextDefIdx !== -1 ? nextDefIdx : next.activePlayerIndex;
+      if (nextDefIdx === -1) {
+        fireSenuExileUnblockedTriggers(next, events);
+      }
 
       runStateBasedActions(next, events, (deadId, deadCtrl) =>
         fireTriggers(next, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events)

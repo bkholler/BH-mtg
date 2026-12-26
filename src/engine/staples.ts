@@ -1,6 +1,7 @@
 import type { CardData, CompiledCardEffect, ManaColor } from '@/types';
 import { getCommandersTop1000Effects } from './commandersTop1000';
 import { getCommandersTop2000Effects } from './commandersTop2000';
+import { FDTOMLIN_CREATURES_B } from './fdtomlinCreaturesB';
 import { getFdtomlinNonCreatureEffects } from './fdtomlinNonCreatures';
 import { getFdtomlinSpellsCreaturesAEffects } from './fdtomlinSpellsCreaturesA';
 import { getExtraScriptedStapleEffects } from './staplesExtra';
@@ -604,6 +605,7 @@ const SCRIPTED_STAPLES: Record<string, () => CompiledCardEffect[]> = {
       tier: 'scripted',
     },
   ],
+  ...FDTOMLIN_CREATURES_B,
 };
 
 /**
@@ -611,7 +613,7 @@ const SCRIPTED_STAPLES: Record<string, () => CompiledCardEffect[]> = {
  * Returns `CompiledCardEffect[]` if scripted, or `null` to fall through to the Oracle compiler.
  */
 export function getScriptedStapleEffects(card: CardData): CompiledCardEffect[] | null {
-  let lower = card.name.trim().toLowerCase();
+  let lower = card.name.trim().replace(/[’‘]/g, "'").toLowerCase();
   if (lower.includes(' // ')) {
     const parts = lower.split(' // ');
     if (parts.length === 2 && parts[0].trim() === parts[1].trim()) {

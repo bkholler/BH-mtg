@@ -28,6 +28,7 @@ export interface ExtraTokenSpec {
   toughness: number;
   colors: ManaColor[];
   typeLine: string;
+  keywords?: string[];
   source: string;
 }
 
@@ -76,6 +77,8 @@ export interface DamageReplacementResult {
   vigorCounterCount?: number;
   /** If set (Nine Lives), damage was prevented and 1 incarnation counter must be placed on this Nine Lives permanent. */
   nineLivesId?: string;
+  /** If set (Weeping Angel), combat damage to this creature was prevented and its owner shuffles it into their library. */
+  shuffleTargetCreatureId?: string;
   /** Populated when Deflecting Palm / Comeuppance prevents damage and reflects that much damage to the source's controller or creature. */
   reflectedDamage?: {
     amount: number;
@@ -602,6 +605,7 @@ const TOKEN_REPLACEMENT_NAMES = new Set([
   'peregrin took',
   'academy manufactor',
   'esix, fractal bloom',
+  'stridehangar automaton',
 ]);
 
 const COUNTER_REPLACEMENT_NAMES = new Set([
@@ -628,6 +632,7 @@ const ZONE_REPLACEMENT_BF_NAMES = new Set([
   'gisa, glorious resurrector',
   'vren, the relentless',
   'wheel of sun and moon',
+  "misery's shadow",
 ]);
 
 const DAMAGE_REPLACEMENT_BF_NAMES = new Set([
@@ -647,6 +652,7 @@ const DAMAGE_REPLACEMENT_BF_NAMES = new Set([
   'twinflame tyrant',
   'dolmen gate',
   'statecraft',
+  'weeping angel',
   "reidane, god of the worthy // valkmira, protector's shield",
   "valkmira, protector's shield",
   'ancient adamantoise',
@@ -752,7 +758,7 @@ export function applyTokenReplacements(
   state: GameState,
   controllerId: string,
   baseCount: number,
-  options?: { isCreatureToken?: boolean; tokenName?: string }
+  options?: { isCreatureToken?: boolean; isArtifactToken?: boolean; tokenName?: string; tokenTypeLine?: string }
 ): TokenReplacementResult {
   if (!Number.isFinite(baseCount) || baseCount <= 0) {
     return { finalCount: 0, appliedSources: [] };
@@ -772,6 +778,14 @@ export function applyTokenReplacements(
   let isCreatureToken = options?.isCreatureToken ?? true;
   const tokLower = (options?.tokenName ?? '').trim().toLowerCase();
   const isManufactorKind = tokLower === 'clue' || tokLower === 'food' || tokLower === 'treasure';
+  const KNOWN_ARTIFACT_TOKEN_NAMES = new Set([
+    'treasure', 'clue', 'food', 'blood', 'map', 'powerstone', 'gold', 'junk', 'shard',
+    'thopter', 'servo', 'construct', 'myr', 'golem', 'incubator', 'the blackjack', 'lander', 'smaug',
+  ]);
+  const isArtifactToken =
+    options?.isArtifactToken === true ||
+    Boolean(options?.tokenTypeLine && options.tokenTypeLine.toLowerCase().includes('artifact')) ||
+    KNOWN_ARTIFACT_TOKEN_NAMES.has(tokLower);
   const computed = evaluateContinuousEffects(state, { battlefieldOnly: true });
   const activePerms = getActiveBattlefieldPermanents(state, computed);
 
@@ -780,6 +794,7 @@ export function applyTokenReplacements(
   let chatterfangCount = 0;
   let peregrinCount = 0;
   let manufactorCount = 0;
+  let stridehangarCount = 0;
   let replaceWithCopyOf: EsixCopySpec | undefined;
   const appliedSources: string[] = [];
 
@@ -927,6 +942,14 @@ export function applyTokenReplacements(
       if (isManufactorKind || peregrinCount > 0) {
         appliedSources.push(inst.card.name);
       }
+      continue;
+    }
+
+    if (isOwn && lowerName === 'stridehangar automaton') {
+      stridehangarCount += 1;
+      if (isArtifactToken || peregrinCount > 0) {
+        appliedSources.push(inst.card.name);
+      }
     }
   }
 
@@ -1060,6 +1083,28 @@ export function applyTokenReplacements(
         colors: ['G'],
         typeLine: 'Token Creature — Squirrel',
         source: 'Chatterfang, Squirrel General',
+      });
+    }
+  }
+
+  // Stridehangar Automaton: "If one or more artifact tokens would be created under your control,
+  // those tokens plus an additional 1/1 colorless Thopter artifact creature token with flying are created instead."
+  if (stridehangarCount > 0 && (isArtifactToken || peregrinCount > 0)) {
+    const thopterCount = consumeExtraBudget(
+      controllerId,
+      clampTokenMult(stridehangarCount * allTokenMultiplier * creatureTokenMultiplier)
+    );
+    if (thopterCount > 0) {
+      extraTokens.push({
+        controllerId,
+        name: 'Thopter',
+        count: thopterCount,
+        power: 1,
+        toughness: 1,
+        colors: [],
+        typeLine: 'Token Artifact Creature — Thopter',
+        keywords: ['Flying'],
+        source: 'Stridehangar Automaton',
       });
     }
   }
@@ -1384,12 +1429,24 @@ export function applyZoneChangeReplacements(
   fromZone: ZoneType,
   toZone: ZoneType
 ): ZoneChangeReplacementResult {
-  if (toZone !== 'graveyard') {
+  const card = state.cards[instanceId];
+  if (!card) {
     return { finalZone: toZone };
   }
 
-  const card = state.cards[instanceId];
-  if (!card) {
+  // CR 702.180a Harmonize: if a spell cast using Harmonize would leave the stack to any zone other than exile, exile it instead!
+  if (
+    fromZone === 'stack' &&
+    toZone !== 'exile' &&
+    card.notes?.includes('__cast_via_harmonize:1')
+  ) {
+    return {
+      finalZone: 'exile',
+      appliedSource: 'Harmonize',
+    };
+  }
+
+  if (toZone !== 'graveyard') {
     return { finalZone: toZone };
   }
 
@@ -1503,6 +1560,17 @@ export function applyZoneChangeReplacements(
           finalZone: 'exile',
           appliedSource: inst.card.name,
           voidCounter: true,
+        });
+      }
+      continue;
+    }
+
+    // Misery's Shadow: If a creature an opponent controls would die, exile it instead (includes tokens!).
+    if (lowerName === "misery's shadow") {
+      if (isDying && cardIsCreature && card.controllerId !== inst.controllerId) {
+        candidates.push({
+          finalZone: 'exile',
+          appliedSource: inst.card.name,
         });
       }
       continue;
@@ -1656,10 +1724,31 @@ export function applyDamageReplacements(
           n.includes('judgment_alex_turn:') ||
           n.includes('jeska_triple_combat:') ||
           n.includes('prevent_all_dmg_player_turn:') ||
-          n.includes('prevent_combat_dmg_player_pws_turn:'))
+          n.includes('prevent_combat_dmg_player_pws_turn:') ||
+          n.includes('selfless_squire_fog_turn:'))
     );
   });
-  if (!battlefieldHasAnyNamed(state, DAMAGE_REPLACEMENT_BF_NAMES) && !hasAnyStaggerOrCustomPrev) {
+  const targetHasSpecialProt =
+    target.kind === 'creature' &&
+    (() => {
+      const tInst = state.cards[target.id];
+      if (!tInst || tInst.faceDown) return false;
+      const kws = [
+        ...(tInst.card.keywords ?? []),
+        ...(tInst.grantedKeywords ?? []),
+        ...(tInst.tempGrantedKeywords ?? []),
+      ];
+      const oLow = (tInst.card.oracleText ?? '').toLowerCase();
+      return (
+        hasKeyword(kws, 'protection from multicolored') ||
+        hasKeyword(kws, 'protection from creatures') ||
+        oLow.includes('protection from multicolored') ||
+        oLow.includes('protection from creatures') ||
+        tInst.card.name.trim().toLowerCase() === 'spectrum sentinel' ||
+        (tInst.counters['__sakashima_clone_active'] ?? 0) > 0
+      );
+    })();
+  if (!battlefieldHasAnyNamed(state, DAMAGE_REPLACEMENT_BF_NAMES) && !hasAnyStaggerOrCustomPrev && !targetHasSpecialProt) {
     const extended = state as GameState & { damageCantBePreventedThisTurn?: boolean };
     if (extended.damageCantBePreventedThisTurn !== true) {
       if (target.kind === 'player') {
@@ -1754,18 +1843,29 @@ export function applyDamageReplacements(
       }
     }
 
-    // Sword of Wealth and Power (CR 702.16e): Protection from instants and from sorceries prevents damage from instant/sorcery sources
-    // Also inspects `sourceCard` so spell copies on the stack with `sourceInstanceId: ''` are still prevented!
+    // Sword of Wealth and Power + Spectrum Sentinel + Seasoned Dungeoneer (CR 702.16e):
+    // Protection from instants/sorceries/multicolored/creatures prevents damage from matching sources!
     if (target.kind === 'creature' && (sourceInstanceId || sourceCard)) {
-      const srcCardForProt = sourceCard ?? (sourceInstanceId ? state.cards[sourceInstanceId]?.card : undefined);
+      const srcInstForProt = sourceInstanceId ? state.cards[sourceInstanceId] : undefined;
+      const srcCardForProt = sourceCard ?? srcInstForProt?.card;
+      const srcCompForProt = sourceInstanceId ? computed[sourceInstanceId] : undefined;
       const tgtComp = computed[target.id];
-      const srcTl = srcCardForProt?.typeLine.toLowerCase() ?? '';
+      const srcTl = (srcCompForProt?.typeLine ?? srcCardForProt?.typeLine ?? '').toLowerCase();
       const srcIsInst = srcTl.includes('instant');
       const srcIsSorc = srcTl.includes('sorcery');
+      const srcIsCrea = srcCompForProt
+        ? srcCompForProt.isCreature
+        : Boolean(srcInstForProt?.faceDown || srcTl.includes('creature'));
+      const srcColors = srcCompForProt
+        ? srcCompForProt.colors
+        : (srcInstForProt?.faceDown ? [] : (srcCardForProt?.colors ?? []));
+      const srcIsMulti = srcColors.filter((c) => c !== 'C').length >= 2;
       if (
         tgtComp &&
         ((srcIsInst && hasKeyword(tgtComp.keywords, 'protection from instants')) ||
-          (srcIsSorc && hasKeyword(tgtComp.keywords, 'protection from sorceries')))
+          (srcIsSorc && hasKeyword(tgtComp.keywords, 'protection from sorceries')) ||
+          (srcIsMulti && hasKeyword(tgtComp.keywords, 'protection from multicolored')) ||
+          (srcIsCrea && hasKeyword(tgtComp.keywords, 'protection from creatures')))
       ) {
         return {
           finalAmount: 0,
@@ -1799,6 +1899,29 @@ export function applyDamageReplacements(
           (computed[sourceInstanceId]?.activeName ?? sInst.card.name).trim().toLowerCase() === 'fog bank'
         ) {
           return { finalAmount: 0, prevented: true, appliedSources: ['Fog Bank'] };
+        }
+      }
+    }
+
+    // Weeping Angel: If this creature would deal combat damage to a creature, prevent that damage and that creature's owner shuffles it into their library.
+    if (isCombat && target.kind === 'creature' && sourceInstanceId) {
+      const srcWeep = activePerms.find(
+        (p) => p.inst.instanceId === sourceInstanceId && p.lowerName === 'weeping angel'
+      );
+      if (srcWeep) {
+        const tgtInstW = state.cards[target.id];
+        const tgtIsCreaW = Boolean(
+          tgtInstW &&
+            (computed[target.id]?.isCreature ??
+              (tgtInstW.faceDown || parseCardTypeLine(tgtInstW.card).cardTypes.includes('Creature')))
+        );
+        if (tgtInstW && tgtIsCreaW) {
+          return {
+            finalAmount: 0,
+            prevented: true,
+            appliedSources: ['Weeping Angel'],
+            shuffleTargetCreatureId: target.id,
+          };
         }
       }
     }
@@ -1863,6 +1986,17 @@ export function applyDamageReplacements(
     for (const c of Object.values(state.cards)) {
       const notes = c.notes;
       if (!notes) continue;
+      // Selfless Squire: Prevent all damage that would be dealt to you this turn.
+      if (target.kind === 'player') {
+        const squireTag = readInternalTag(notes, 'selfless_squire_fog_turn');
+        if (squireTag === `${target.id}@${turnStr}`) {
+          return {
+            finalAmount: 0,
+            prevented: true,
+            appliedSources: ['Selfless Squire'],
+          };
+        }
+      }
       // Obscuring Haze
       const hazeTag = readInternalTag(notes, 'obscuring_haze_turn');
       if (

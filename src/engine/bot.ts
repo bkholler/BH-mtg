@@ -33,11 +33,11 @@ import {
 import {
   canCreatureBlockAttacker,
   createCombatBlockContext,
+  getAttackTaxForAttacker,
   getAttackTaxPerCreature,
   getCombatAttackerLimits,
   getEligibleBlockers,
   getMustAttackEachCombatIds,
-  hasAttackTaxAgainstPlayer,
   hasDefenderDeclaredBlockers,
   isCreaturePreventedFromAttacking,
   type CombatBlockContext,
@@ -63,12 +63,18 @@ import {
 import {
   applyAction,
   checkActivationRestrictions,
+  computeConvokeAssist,
   computeEffectiveSpellCost,
+  computeHarmonizeAssist,
+  getExilePlayPermission,
+  getGraveyardCastPermission,
   getLegalActions,
   getLegalModalModeIndices,
   getLegalTargetsForCardSpell,
   getLegalTargetsForKind,
   getOverloadCostString,
+  getReducedTotalManaCost,
+  hasConvoke,
 } from './reducer';
 import { applyLifeChangeReplacements, getActiveCombatFogSource, isPhasedOut } from './replacements';
 import { canTargetPermanent, canTargetPlayer, getInternalTagValue, hasInternalTag } from './sba';
@@ -94,6 +100,136 @@ function isPublicLand(
   if (c.faceDown) return false;
   if (boardLayerMap?.[c.instanceId]) return boardLayerMap[c.instanceId].isLand;
   return isLand(c.card);
+}
+
+/** Nashi, Moon Sage's Scion: prevent bots from committing lethal suicide by paying life = MV from exile across ALL cast sites. */
+function isNashiSuicideCast(
+  state: GameState,
+  bot: PlayerState,
+  inst: CardInstance,
+  boardLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  if (inst.zone !== 'exile' || !hasInternalTag(inst, 'nashi_batch')) return false;
+  const mv = Math.max(0, inst.card.cmc ?? 0);
+  if (mv <= 0 || bot.life > mv) return false;
+  // If bot controls active Ashiok, Wicked Manipulator with enough cards in library, life payment is replaced by library exile (safe!)
+  const hasAshiok = state.zones.battlefield.some((bid) => {
+    const p = state.cards[bid];
+    if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== bot.id) return false;
+    if (boardLayerMap?.[bid]?.abilitiesRemoved) return false;
+    return (boardLayerMap?.[bid]?.activeName ?? p.card.name).trim().toLowerCase() === 'ashiok, wicked manipulator';
+  });
+  if (hasAshiok && (state.zones.libraries[bot.id]?.length ?? 0) >= mv) return false;
+  return true;
+}
+
+/**
+ * Shared target-aware castability guard across Main Phase, Opponent-Turn Interaction, AND Stack-Response:
+ * prevents Nashi suicide AND Spellwild Ouphe target-cost rejections (including exile/graveyard/convoke/harmonize!).
+ */
+function canBotPaySpellWithTargets(
+  state: GameState,
+  bot: PlayerState,
+  inst: CardInstance,
+  targets: TargetRef[],
+  xValue: number,
+  boardLayerMap: Record<string, ComputedCardCharacteristics> | null,
+  getManaCache: () => { highTideCount: number; sortedSources: ManaSourceInfo[] }
+): boolean {
+  if (isNashiSuicideCast(state, bot, inst, boardLayerMap)) return false;
+  if (targets.length === 0) return true;
+  const hasActiveOuphe = state.zones.battlefield.some((bid) => {
+    const bp = state.cards[bid];
+    return Boolean(
+      bp &&
+        !isPhasedOut(bp) &&
+        !bp.faceDown &&
+        !boardLayerMap?.[bid]?.abilitiesRemoved &&
+        (boardLayerMap?.[bid]?.activeName ?? bp.card.name).trim().toLowerCase() === 'spellwild ouphe'
+    );
+  });
+  if (!hasActiveOuphe) return true;
+  const targetsOuphe = targets.some(
+    (t) =>
+      t.type === 'card' &&
+      (boardLayerMap?.[t.instanceId]?.activeName ?? state.cards[t.instanceId]?.card.name ?? '')
+        .trim()
+        .toLowerCase() === 'spellwild ouphe'
+  );
+  if (targetsOuphe) return true;
+
+  const { highTideCount, sortedSources } = getManaCache();
+  const eff = computeEffectiveSpellCost(state, bot, inst, boardLayerMap, { targets });
+  if (
+    computeAutoTapPlan(
+      state,
+      bot.id,
+      eff.cost,
+      eff.additionalGeneric,
+      xValue,
+      boardLayerMap,
+      highTideCount,
+      sortedSources,
+      inst.card,
+      inst.zone
+    ) !== null
+  ) {
+    return true;
+  }
+  const exilePerm = inst.zone === 'exile' ? getExilePlayPermission(state, bot, inst) : null;
+  if (
+    exilePerm?.anyMana &&
+    computeAutoTapPlan(
+      state,
+      bot.id,
+      { ...parseManaCost(''), generic: getReducedTotalManaCost(eff.cost), xCount: eff.cost.xCount },
+      eff.additionalGeneric,
+      xValue,
+      boardLayerMap,
+      highTideCount,
+      sortedSources,
+      inst.card,
+      inst.zone
+    ) !== null
+  ) {
+    return true;
+  }
+  const gyPerm = inst.zone === 'graveyard' ? getGraveyardCastPermission(state, bot, inst, boardLayerMap) : null;
+  if (
+    gyPerm?.harmonize &&
+    computeHarmonizeAssist(
+      state,
+      bot.id,
+      eff.cost,
+      eff.additionalGeneric,
+      xValue,
+      boardLayerMap,
+      highTideCount,
+      sortedSources,
+      inst,
+      inst.zone
+    ) !== null
+  ) {
+    return true;
+  }
+  if (
+    hasConvoke(inst.card) &&
+    computeConvokeAssist(
+      state,
+      bot.id,
+      eff.cost,
+      eff.additionalGeneric,
+      xValue,
+      boardLayerMap,
+      highTideCount,
+      sortedSources,
+      inst,
+      inst.zone
+    ) !== null
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /** Public-information-safe CMC check (face-down battlefield permanents have CMC 0 per CR 708.2). */
@@ -1686,6 +1822,7 @@ function canBotPayActivatedEffect(
   highTideCount?: number,
   sortedManaSources?: readonly ManaSourceInfo[]
 ): boolean {
+  if (perm.zone !== 'battlefield') return false;
   if (eff.timing !== 'activated') return false;
   if (perm.zone !== 'battlefield') return false;
   if (!effectBelongsToActiveFace(perm, eff, compileCard(perm.card).effects)) return false;
@@ -1725,6 +1862,98 @@ function canBotPayActivatedEffect(
   }
   if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_legions_initiative_act')) {
     return false;
+  }
+  // Wave F3 safety guards: prevent infinite loops, self-harm, or zero-value activations across all 3 bot tiers
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_sage_of_hours_act')) {
+    if ((perm.counters['+1/+1'] ?? 0) < 5) return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_oviya_cheat')) {
+    const hasHandPermanent = (state.zones.hands[bot.id] ?? []).some((hid) => {
+      const hc = state.cards[hid];
+      return Boolean(hc && (isCreature(hc.card) || /\bvehicle\b/i.test(hc.card.typeLine)));
+    });
+    if (!hasHandPermanent) return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_pupu_ufo_land')) {
+    const hasHandLand = (state.zones.hands[bot.id] ?? []).some((hid) => {
+      const hc = state.cards[hid];
+      return Boolean(hc && isLand(hc.card));
+    });
+    if (!hasHandLand) return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_pupu_ufo_towns')) {
+    const hasTown = state.zones.battlefield.some((bid) => {
+      const b = state.cards[bid];
+      if (!b || isPhasedOut(b) || b.controllerId !== bot.id) return false;
+      const tl = boardLayerMap?.[bid]?.typeLine ?? getActiveFaceTypeLine(b);
+      return /\btown\b/i.test(tl);
+    });
+    const pupuVal = getInternalTagValue(perm, 'pupu_base_pow_eot');
+    const pupuUsedThisTurn = pupuVal !== null && (pupuVal === String(state.turnNumber) || pupuVal.startsWith(`${state.turnNumber}@`));
+    if (!hasTown || pupuUsedThisTurn) return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_scuttlemutt_color')) {
+    return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_selfless_samurai_indestructible')) {
+    if (!state.combat.active) return false;
+    const hasOtherOwnCombatCrea = state.zones.battlefield.some((bid) => {
+      if (bid === perm.instanceId) return false;
+      const b = state.cards[bid];
+      return Boolean(
+        b &&
+          !isPhasedOut(b) &&
+          b.controllerId === bot.id &&
+          isPublicBattlefieldCreature(b, state.turnNumber, boardLayerMap) &&
+          canTargetPermanent(state, bid, bot.id, boardLayerMap)
+      );
+    });
+    if (!hasOtherOwnCombatCrea) return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_sorceress_queen')) {
+    const hasWorthwhileOpp = state.zones.battlefield.some((bid) => {
+      if (bid === perm.instanceId) return false;
+      const b = state.cards[bid];
+      if (!b || isPhasedOut(b) || b.controllerId === bot.id) return false;
+      if (!isPublicBattlefieldCreature(b, state.turnNumber, boardLayerMap)) return false;
+      if (!canTargetPermanent(state, bid, bot.id, boardLayerMap)) return false;
+      const sqVal = getInternalTagValue(b, 'sorceress_queen_eot');
+      if (sqVal !== null && (sqVal === String(state.turnNumber) || sqVal.startsWith(`${state.turnNumber}@`))) return false;
+      return (getEffectivePowerToughness(state, bid, boardLayerMap)?.power ?? 0) >= 2;
+    });
+    if (!hasWorthwhileOpp) return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_tough_cookie_anim')) {
+    if (!isActive || (!isMainPhase && state.phase !== 'combat')) return false;
+    const hasUntappedNoncreaArt = state.zones.battlefield.some((bid) => {
+      const b = state.cards[bid];
+      if (!b || isPhasedOut(b) || b.tapped || b.controllerId !== bot.id) return false;
+      const isArt = boardLayerMap?.[bid]?.isArtifact ?? (!b.faceDown && isArtifact(b.card));
+      const isCrea = isPublicBattlefieldCreature(b, state.turnNumber, boardLayerMap);
+      return isArt && !isCrea && canTargetPermanent(state, bid, bot.id, boardLayerMap);
+    });
+    if (!hasUntappedNoncreaArt) return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_quilled_sliver_ping')) {
+    if (!state.combat.active) return false;
+    const combatIds = new Set<string>([
+      ...state.combat.attackers.map((a) => a.attackerId),
+      ...state.combat.blockers.map((b) => b.blockerId),
+    ]);
+    const hasOppCombatCrea = Array.from(combatIds).some((cid) => {
+      const b = state.cards[cid];
+      return Boolean(b && b.zone === 'battlefield' && !isPhasedOut(b) && b.controllerId !== bot.id && canTargetPermanent(state, cid, bot.id, boardLayerMap));
+    });
+    if (!hasOppCombatCrea) return false;
+  }
+  if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:senu_exile_activate')) {
+    const hasOtherLegend = state.zones.battlefield.some((bid) => {
+      if (bid === perm.instanceId) return false;
+      const b = state.cards[bid];
+      if (!b || isPhasedOut(b) || b.faceDown || b.controllerId !== bot.id) return false;
+      return (boardLayerMap?.[bid]?.typeLine ?? getActiveFaceTypeLine(b)).toLowerCase().includes('legendary');
+    });
+    if (!hasOtherLegend && bot.life > 12) return false;
   }
 
   if (eff.activationCost?.tap) {
@@ -2750,7 +2979,10 @@ function computeBotAttackers(
     if (globalLimits.globalMax !== null && declarations.length >= globalLimits.globalMax) return false;
     const defMax = perDefenderMax.get(oppId) ?? null;
     if (defMax !== null && (perDefenderCount.get(oppId) ?? 0) >= defMax) return false;
-    const addTax = perDefenderTax.get(oppId) ?? 0;
+    // Include per-creature counter attack taxes (e.g. Nils, Discipline Enforcer) alongside per-player taxes!
+    const addTax = candidateAtkId
+      ? getAttackTaxForAttacker(state, candidateAtkId, oppId, false, boardLayerMap)
+      : (perDefenderTax.get(oppId) ?? 0);
     const nextTax = totalAttackTaxCommitted + addTax;
     if (nextTax > 0) {
       // Exclude ALL committed non-vigilance attackers PLUS candidate attacker (even when attacking an untaxed opponent!)
@@ -2797,7 +3029,7 @@ function computeBotAttackers(
     declarations.push({ attackerId: atkId, defendingPlayerId: oppId });
     committedAttackers.add(atkId);
     perDefenderCount.set(oppId, (perDefenderCount.get(oppId) ?? 0) + 1);
-    totalAttackTaxCommitted += perDefenderTax.get(oppId) ?? 0;
+    totalAttackTaxCommitted += getAttackTaxForAttacker(state, atkId, oppId, false, boardLayerMap);
     return true;
   };
 
@@ -2818,13 +3050,13 @@ function computeBotAttackers(
         rankedOpponents.find(
           (o) =>
             goad.requiredDefendingPlayerIds.includes(o.id) &&
-            !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) &&
+            getAttackTaxForAttacker(state, atkId, o.id, false, boardLayerMap) === 0 &&
             canAddAttackerAt(o.id, atkId)
         ) ??
         opponents.find(
           (o) =>
             goad.requiredDefendingPlayerIds.includes(o.id) &&
-            !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) &&
+            getAttackTaxForAttacker(state, atkId, o.id, false, boardLayerMap) === 0 &&
             canAddAttackerAt(o.id, atkId)
         );
       if (taxFreeTarget) {
@@ -2839,10 +3071,16 @@ function computeBotAttackers(
       !goad.isGoaded || goad.requiredDefendingPlayerIds.length === 0 || goad.requiredDefendingPlayerIds.includes(oppId);
     const taxFreeTarget =
       rankedOpponents.find(
-        (o) => isGoadLegalOpp(o.id) && !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) && canAddAttackerAt(o.id, mustId)
+        (o) =>
+          isGoadLegalOpp(o.id) &&
+          getAttackTaxForAttacker(state, mustId, o.id, false, boardLayerMap) === 0 &&
+          canAddAttackerAt(o.id, mustId)
       ) ??
       opponents.find(
-        (o) => isGoadLegalOpp(o.id) && !hasAttackTaxAgainstPlayer(state, o.id, boardLayerMap) && canAddAttackerAt(o.id, mustId)
+        (o) =>
+          isGoadLegalOpp(o.id) &&
+          getAttackTaxForAttacker(state, mustId, o.id, false, boardLayerMap) === 0 &&
+          canAddAttackerAt(o.id, mustId)
       );
     if (taxFreeTarget) {
       pushAttackDecl(mustId, taxFreeTarget.id);
@@ -3168,7 +3406,7 @@ function tryCompetitiveOpponentTurnInteraction(
       const opp = state.players.find((p) => p.id === ref.playerId);
       return opp && !opp.eliminated && opp.life <= burnAmt && !applyLifeChangeReplacements(state, opp.id, -burnAmt).blocked;
     });
-    if (killTarget) {
+    if (killTarget && canBotPaySpellWithTargets(state, bot, inst, [killTarget], 0, boardLayerMap, getManaCache)) {
       return {
         type: 'CAST_SPELL',
         playerId: bot.id,
@@ -3243,18 +3481,21 @@ function tryCompetitiveOpponentTurnInteraction(
           const compiledDef = compileCard(inst.card);
           const defReq = getRequiredTargetKindForCard(inst.card, compiledDef.effects);
           if (!defReq && !getOverloadCostString(inst.card)) {
-            return {
-              type: 'CAST_SPELL',
-              playerId: bot.id,
-              instanceId: spellId,
-            };
+            if (!isNashiSuicideCast(state, bot, inst, boardLayerMap)) {
+              return {
+                type: 'CAST_SPELL',
+                playerId: bot.id,
+                instanceId: spellId,
+              };
+            }
+            continue;
           }
           if (defReq === 'player' && attackingPlayerId) {
             const legalDefTargets = getLegalTargetsForCardSpell(state, bot.id, inst, defReq, boardLayerMap);
             const atkTarget = legalDefTargets.find(
               (ref) => ref.type === 'player' && ref.playerId === attackingPlayerId
             );
-            if (atkTarget) {
+            if (atkTarget && canBotPaySpellWithTargets(state, bot, inst, [atkTarget], 0, boardLayerMap, getManaCache)) {
               return {
                 type: 'CAST_SPELL',
                 playerId: bot.id,
@@ -3295,11 +3536,15 @@ function tryCompetitiveOpponentTurnInteraction(
           if (!canRemovalSpellAffectTarget(state, inst.card, compiled.effects, targetInst, boardLayerMap)) {
             continue;
           }
+          const candTarget: TargetRef = { type: 'card', instanceId: cand.atk.attackerId };
+          if (!canBotPaySpellWithTargets(state, bot, inst, [candTarget], xValue ?? 0, boardLayerMap, getManaCache)) {
+            continue;
+          }
           return {
             type: 'CAST_SPELL',
             playerId: bot.id,
             instanceId: spellId,
-            targets: [{ type: 'card', instanceId: cand.atk.attackerId }],
+            targets: [candTarget],
             xValue,
           };
         }
@@ -3332,12 +3577,15 @@ function tryCompetitiveOpponentTurnInteraction(
           const ovTargets = chooseTargetForBotSpell(state, bot.id, inst, 'competitive', boardLayerMap);
           if (ovTargets !== null) {
             if (ovTargets.length === 0) {
-              return {
-                type: 'CAST_SPELL',
-                playerId: bot.id,
-                instanceId: spellId,
-                xValue,
-              };
+              if (!isNashiSuicideCast(state, bot, inst, boardLayerMap)) {
+                return {
+                  type: 'CAST_SPELL',
+                  playerId: bot.id,
+                  instanceId: spellId,
+                  xValue,
+                };
+              }
+              continue;
             }
             const tRef = ovTargets[0];
             if (tRef?.type === 'card') {
@@ -3352,7 +3600,7 @@ function tryCompetitiveOpponentTurnInteraction(
                   threat >= 10 ||
                   (c.controllerId === archenemyId && threat >= 7) ||
                   isHighValueNonCreature;
-                if (worthRemoving) {
+                if (worthRemoving && canBotPaySpellWithTargets(state, bot, inst, [tRef], xValue ?? 0, boardLayerMap, getManaCache)) {
                   return {
                     type: 'CAST_SPELL',
                     playerId: bot.id,
@@ -3398,7 +3646,7 @@ function tryCompetitiveOpponentTurnInteraction(
         .filter((x) => x.score >= 0)
         .sort((a, b) => b.score - a.score)[0];
 
-      if (bestTarget) {
+      if (bestTarget && canBotPaySpellWithTargets(state, bot, inst, [bestTarget.ref], xValue ?? 0, boardLayerMap, getManaCache)) {
         return {
           type: 'CAST_SPELL',
           playerId: bot.id,
@@ -3429,7 +3677,7 @@ function tryCompetitiveOpponentTurnInteraction(
           xValue = bestX;
         }
         const targets = chooseTargetForBotSpell(state, bot.id, inst, 'competitive', boardLayerMap);
-        if (targets !== null) {
+        if (targets !== null && canBotPaySpellWithTargets(state, bot, inst, targets, xValue ?? 0, boardLayerMap, getManaCache)) {
           return {
             type: 'CAST_SPELL',
             playerId: bot.id,
@@ -3942,6 +4190,22 @@ function tryMainPhaseActivatedAbilities(
           effectId: classLvlEff.id,
         };
       }
+    }
+
+    // Sage of Hours: activate for extra turn(s) as soon as >= 5 +1/+1 counters are accumulated!
+    const sageEff = compiled.effects.find(
+      (e) =>
+        e.timing === 'activated' &&
+        e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f3_sage_of_hours_act') &&
+        canBotPayActivatedEffect(state, bot, perm, e, boardLayerMap, highTideCount, sortedSources)
+    );
+    if (sageEff && (perm.counters['+1/+1'] ?? 0) >= 5) {
+      return {
+        type: 'ACTIVATE_ABILITY',
+        playerId: bot.id,
+        instanceId: permId,
+        effectId: sageEff.id,
+      };
     }
 
     // The One Ring: {T}: Put a burden counter on The One Ring, then draw a card for each burden counter
@@ -4854,7 +5118,7 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
     });
     for (const spellId of legal.castableSpellIds) {
       const card = state.cards[spellId];
-      if (!card) continue;
+      if (!card || isNashiSuicideCast(state, bot, card, boardLayerMap)) continue;
       if (card.card.name.trim().toLowerCase() === 'dualcaster mage') {
         if (hasBeneficialDualcasterSpell) {
           return {
@@ -4878,7 +5142,11 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
       }
 
       const targets = chooseTargetForBotSpell(state, botPlayerId, card, difficulty, boardLayerMap);
-      if (targets && (targets.length > 0 || modalCounter)) {
+      if (
+        targets &&
+        (targets.length > 0 || modalCounter) &&
+        canBotPaySpellWithTargets(state, bot, card, targets, xValue ?? 0, boardLayerMap, getManaCache)
+      ) {
         return {
           type: 'CAST_SPELL',
           playerId: botPlayerId,
@@ -4929,6 +5197,60 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
         playerId: botPlayerId,
         blockers: blocks,
       };
+    }
+
+    // Active-player Ninjutsu / Commander Ninjutsu (Yuriko, Nashi, Satoru) in declare_blockers after blockers are declared!
+    if (isActive && state.stack.length === 0 && state.combat.active) {
+      const legalBlk = getLegal();
+      const boardLm = getBoardLayerMap();
+      const ninjutsuIds = legalBlk.activatablePermanentIds.filter((aid) => {
+        const c = state.cards[aid];
+        return Boolean(c && (c.zone === 'hand' || c.zone === 'command'));
+      });
+      if (ninjutsuIds.length > 0) {
+        const unblockedMine = state.combat.attackers
+          .filter((a) => {
+            const ac = state.cards[a.attackerId];
+            return Boolean(
+              ac &&
+                ac.zone === 'battlefield' &&
+                ac.controllerId === botPlayerId &&
+                !a.blocked &&
+                a.blockerIds.length === 0 &&
+                hasDefenderDeclaredBlockers(state, a.defendingPlayerId)
+            );
+          })
+          .sort(
+            (a, b) =>
+              (getEffectivePowerToughness(state, a.attackerId, boardLm)?.power ?? 0) -
+              (getEffectivePowerToughness(state, b.attackerId, boardLm)?.power ?? 0)
+          );
+        const bounceEntry = unblockedMine[0];
+        if (bounceEntry) {
+          const bounceCard = state.cards[bounceEntry.attackerId];
+          const bounceNameLow = bounceCard?.card.name.trim().toLowerCase() ?? '';
+          const bouncePow = getEffectivePowerToughness(state, bounceEntry.attackerId, boardLm)?.power ?? 0;
+          const isBounceHighValueNinja =
+            bounceNameLow === "yuriko, the tiger's shadow" || bounceNameLow === "nashi, moon sage's scion";
+          const bestNinjaId = ninjutsuIds.find((nid) => {
+            const nc = state.cards[nid];
+            if (!nc) return false;
+            const nLow = nc.card.name.trim().toLowerCase();
+            if (nLow === bounceNameLow) return false;
+            if (isBounceHighValueNinja) return false;
+            if (nLow === "yuriko, the tiger's shadow" || nLow === "nashi, moon sage's scion") return true;
+            return (parseInt(nc.card.power ?? '0', 10) || 0) > bouncePow;
+          });
+          if (bestNinjaId) {
+            return {
+              type: 'ACTIVATE_ABILITY',
+              playerId: botPlayerId,
+              instanceId: bestNinjaId,
+              targets: [{ type: 'card', instanceId: bounceEntry.attackerId }],
+            };
+          }
+        }
+      }
     }
 
     if (difficulty === 'competitive' && !isActive) {
@@ -5079,6 +5401,10 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
         .map((id) => {
           const inst = state.cards[id];
           if (!inst) return { id, priority: -1, targets: null as TargetRef[] | null, xValue: undefined as number | undefined };
+          // Nashi, Moon Sage's Scion suicide guard: never cast a pay-life-equal-MV exiled spell that drops bot to <= 0 life!
+          if (isNashiSuicideCast(state, bot, inst, boardLayerMap)) {
+            return { id, priority: -1, targets: null, xValue: undefined };
+          }
           if (isCounterspell(inst)) return { id, priority: -1, targets: null, xValue: undefined };
           // NEVER waste combat-only defensive instants (Fog, Aetherize, Deflecting Palm) on an empty main phase!
           if (isCombatDefensiveInstant(inst.card)) return { id, priority: -1, targets: null, xValue: undefined };
@@ -5159,6 +5485,10 @@ export function computeBotAction(state: GameState, botPlayerId: string): GameAct
 
           const targets = chooseTargetForBotSpell(state, botPlayerId, inst, difficulty, boardLayerMap);
           if (targets === null) return { id, priority: -1, targets: null, xValue: undefined };
+          // Shared target-aware cost & Nashi suicide parity check (covers Ouphe + exile/graveyard/convoke/harmonize!)
+          if (!canBotPaySpellWithTargets(state, bot, inst, targets, xValue ?? 0, boardLayerMap, getManaCache)) {
+            return { id, priority: -1, targets: null, xValue: undefined };
+          }
 
           let priority = 30;
           if (difficulty === 'competitive') {

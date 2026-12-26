@@ -4000,13 +4000,6 @@ const TOP2000_ENTRIES: ReadonlyArray<[string, EffectFactory]> = [
     () => [trigEff('t2k_bonehoard_dracosaur_upkeep', 'upkeep', [sh('v4:multi:v4:impulse:2:self;;v4:tokens:Dinosaur:3/1:R:1;;v4:tokens:Treasure:0/0:C:1')], 'Flying, first strike. At upkeep, exile top 2 to play this turn; land -> 3/1 Dinosaur; nonland -> Treasure.')],
   ],
   [
-    'Stridehangar Automaton',
-    () => [
-      staticEff('t2k_stridehangar_lord', [sh('v4:static:tribal_pt:thopter:own:+1/+1')], 'Thopters you control get +1/+1.'),
-      manualStaticEff('t2k_stridehangar_rep', 'Creating artifact tokens also creates an additional 1/1 flying Thopter token.'),
-    ],
-  ],
-  [
     'Forensic Gadgeteer',
     () => [
       trigEff('t2k_forensic_gadgeteer_cast', 'cast_spell', [{ type: 'create_token', count: 1, name: 'Clue', power: 0, toughness: 0, colors: [], typeLine: 'Token Artifact — Clue' }], 'Whenever you cast an artifact spell, investigate.'),

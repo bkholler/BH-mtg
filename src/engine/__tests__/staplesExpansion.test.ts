@@ -3,7 +3,7 @@ import type { CardData, CompiledCardEffect, StackItem } from '@/types';
 import { getEffectiveKeywords, getEffectivePowerToughness } from '../cardUtils';
 import { getRequiredTargetKind, resolveTopOfStack } from '../effects';
 import { createGame } from '../reducer';
-import { getScriptedStapleNames } from '../staples';
+import { getScriptedStapleEffects, getScriptedStapleNames } from '../staples';
 import {
   EXTRA_SCRIPTED_STAPLE_NAMES,
   getExtraScriptedStapleEffects,
@@ -152,7 +152,7 @@ function pushAndResolveEffect(
 describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
   it('registers 120+ unique cards with zero duplicates and zero collisions against staples.ts', () => {
     expect(EXTRA_SCRIPTED_STAPLE_NAMES.length).toBeGreaterThanOrEqual(120);
-    expect(EXTRA_SCRIPTED_STAPLE_NAMES.length).toBe(176);
+    expect(EXTRA_SCRIPTED_STAPLE_NAMES.length).toBe(174);
 
     const extraLowerSet = new Set<string>();
     for (const name of EXTRA_SCRIPTED_STAPLE_NAMES) {
@@ -972,7 +972,10 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
     ];
 
     for (const name of offBattlefieldCards) {
-      const effects = lookupByName(name);
+      const effects =
+        name === "Yuriko, the Tiger's Shadow"
+          ? (getScriptedStapleEffects(makeCard({ name })) ?? [])
+          : lookupByName(name);
       expect(
         effects.some((e) => e.timing === 'activated'),
         `Off-battlefield ability on "${name}" must not use timing: 'activated'`
@@ -980,9 +983,8 @@ describe('Expanded Commander Staples Registry (staplesExtra.ts)', () => {
       const offZoneEff = effects.find((e) => e.timing === 'static');
       expect(offZoneEff, `Expected static off-battlefield reference on "${name}"`).toBeDefined();
       expect(offZoneEff!.activationCost).toBeUndefined();
-      // Commander Ninjutsu is honestly marked manual until zone-cast hand/command-zone activation is implemented;
-      // Channel & Cycling handlers remain scripted.
-      expect(offZoneEff!.tier).toBe(name === "Yuriko, the Tiger's Shadow" ? 'manual' : 'scripted');
+      // Channel, Cycling, and Commander Ninjutsu (Wave F3) are all scripted off-battlefield zone abilities.
+      expect(offZoneEff!.tier).toBe('scripted');
     }
 
     // No activated ability in the entire registry may carry an unenforced discard cost

@@ -1,6 +1,7 @@
 import type { CardData, CardInstance, GameState, ManaColor } from '@/types';
 import {
   effectBelongsToActiveFace,
+  extractOracleProtectionKeywords,
   getEffectiveManualBasePT,
   getManualColorOverride,
   getManualTypeOverride,
@@ -45,6 +46,7 @@ export interface AppliedLayerEffect {
 export interface ComputedCardCharacteristics {
   instanceId: string;
   activeName?: string;
+  activeManaCost?: string;
   typeLine: string;
   supertypes: string[];
   cardTypes: string[];
@@ -198,6 +200,15 @@ const NAMED_LAYER_6_OR_7_SOURCES = new Set([
   'paladin class',
   'mirror box',
   'banner of kinship',
+  'oviya, automech artisan',
+  'primordial hydra',
+  'skyhunter strike force',
+  'stridehangar automaton',
+  'teething wurmlet',
+  'timber paladin',
+  'umbra mystic',
+  'valley questcaller',
+  'voice of the blessed',
 ]);
 
 interface ParsedTypeLine {
@@ -2090,24 +2101,25 @@ function collectLayer4Effects(
       });
     }
 
-    // Turn-scoped EOT artifact/permanent animation (e.g. Firdoch Core -> 4/4 artifact creature until EOT)
+    // Turn-scoped EOT artifact/permanent animation (e.g. Tough Cookie / Firdoch Core -> 4/4 artifact creature until EOT)
     if (notes.includes('__animated_creature_turn:')) {
       const animCreaMatch = notes.match(
-        new RegExp(`__animated_creature_turn:${state.turnNumber}(?::(\\d+)/(\\d+))?(?:\\s*\\||$)`)
+        new RegExp(`__animated_creature_turn:${state.turnNumber}(?::(\\d+)/(\\d+))?(?:@(\\d+))?(?:\\s*\\||$)`)
       );
       if (animCreaMatch) {
         const pDisp = animCreaMatch[1] ?? '4';
         const tDisp = animCreaMatch[2] ?? '4';
+        const animSeq = animCreaMatch[3]
+          ? parseInt(animCreaMatch[3], 10)
+          : Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 1;
+        const animTs: LayerTimestamp = { turn: state.turnNumber, order: animSeq, subOrder: w.bfIndex };
         effects.push({
           id: `L4_anim_crea_${bfId}`,
           layer: '4',
           sourceInstanceId: bfId,
           sourceName: w.activeName,
           description: `Becomes a ${pDisp}/${tDisp} Creature until end of turn.`,
-          timestamp: {
-            turn: state.turnNumber,
-            order: Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 1,
-          },
+          timestamp: animTs,
           requiresSourceAbilities: false,
           canCauseDependency: false,
           getAffectedIds: () => [bfId],
@@ -2115,6 +2127,7 @@ function collectLayer4Effects(
             const t = wMap.get(bfId);
             if (!t) return;
             addUnique(t.cardTypes, 'Creature');
+            t.layer4StrippedCreature = false;
             t.canonicalTypeLine = null;
             if (recordLog) {
               t.appliedEffects.push({
@@ -2122,7 +2135,7 @@ function collectLayer4Effects(
                 sourceInstanceId: bfId,
                 sourceName: t.activeName,
                 description: `Animated as Creature until EOT.`,
-                timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + t.bfIndex + 1 },
+                timestamp: animTs,
               });
             }
           },
@@ -2158,6 +2171,83 @@ function collectLayer4Effects(
           }
         },
       });
+    }
+
+    // Weeping Angel (Layer 4): Whenever an opponent casts a creature spell, isn't a creature until end of turn (CR 613.7 exact timestamp!).
+    const waRaw = getStringNoteTag(notes, '__weeping_angel_not_creature_eot');
+    if (waRaw) {
+      const [waTurnStr, waSeqStr] = waRaw.split('@');
+      if (waTurnStr === String(state.turnNumber)) {
+        const waSeq = waSeqStr
+          ? parseInt(waSeqStr, 10)
+          : Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 2;
+        const waTs: LayerTimestamp = { turn: state.turnNumber, order: waSeq, subOrder: w.bfIndex };
+        effects.push({
+          id: `L4_weeping_angel_${bfId}`,
+          layer: '4',
+          sourceInstanceId: bfId,
+          sourceName: w.activeName,
+          description: "Isn't a creature until end of turn (Weeping Angel).",
+          timestamp: waTs,
+          requiresSourceAbilities: false,
+          canCauseDependency: true,
+          getAffectedIds: () => [bfId],
+          apply: (wMap, recordLog) => {
+            const t = wMap.get(bfId);
+            if (!t) return;
+            t.cardTypes = t.cardTypes.filter((ct) => ct !== 'Creature');
+            t.layer4StrippedCreature = true;
+            t.canonicalTypeLine = null;
+            if (recordLog) {
+              t.appliedEffects.push({
+                layer: '4',
+                sourceInstanceId: bfId,
+                sourceName: 'Weeping Angel',
+                description: "Isn't a creature until end of turn.",
+                timestamp: waTs,
+              });
+            }
+          },
+        });
+      }
+    }
+
+    // Shadow Puppeteers (Layer 4): Becomes a Dragon in addition to its other types until end of turn (CR 613.7 exact timestamp!).
+    const sdRaw = getStringNoteTag(notes, '__shadow_dragon_eot');
+    if (sdRaw) {
+      const [sdTurnStr, sdSeqStr] = sdRaw.split('@');
+      if (sdTurnStr === String(state.turnNumber)) {
+        const sdSeq = sdSeqStr
+          ? parseInt(sdSeqStr, 10)
+          : Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 1;
+        const sdTs: LayerTimestamp = { turn: state.turnNumber, order: sdSeq, subOrder: w.bfIndex };
+        effects.push({
+          id: `L4_shadow_puppeteers_dragon_${bfId}`,
+          layer: '4',
+          sourceInstanceId: bfId,
+          sourceName: 'Shadow Puppeteers',
+          description: 'Becomes a Dragon in addition to its other types until end of turn.',
+          timestamp: sdTs,
+          requiresSourceAbilities: false,
+          canCauseDependency: false,
+          getAffectedIds: () => [bfId],
+          apply: (wMap, recordLog) => {
+            const t = wMap.get(bfId);
+            if (!t) return;
+            addUnique(t.subtypes, 'Dragon');
+            t.canonicalTypeLine = null;
+            if (recordLog) {
+              t.appliedEffects.push({
+                layer: '4',
+                sourceInstanceId: bfId,
+                sourceName: 'Shadow Puppeteers',
+                description: 'Gains creature type Dragon until end of turn.',
+                timestamp: sdTs,
+              });
+            }
+          },
+        });
+      }
     }
   }
 
@@ -2288,13 +2378,44 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
     if (notes.includes('grave_betrayal_zombie:1')) {
       addUnique(src.colors, 'B');
     }
+    // Apply Layer 5 EOT color-changing effects (Scuttlemutt override + Shadow Puppeteers add-red) in exact CR 613.7 timestamp order!
+    const l5Ops: Array<{ seq: number; apply: () => void }> = [];
     if (notes.includes('color_override_eot:')) {
       const colorMatch = notes.match(
-        (colorOverrideL5Re ??= new RegExp(`color_override_eot:([WUBRG])[@:]${state.turnNumber}\\b`))
+        (colorOverrideL5Re ??= new RegExp(`color_override_eot:([WUBRG,]+)[@:]${state.turnNumber}(?:@(\\d+))?(?:\\s*\\||$)`))
       );
       if (colorMatch) {
-        src.colors = [colorMatch[1] as ManaColor];
+        const parsedCols = colorMatch[1]
+          .split(',')
+          .map((c) => c.trim())
+          .filter((c): c is ManaColor => c === 'W' || c === 'U' || c === 'B' || c === 'R' || c === 'G');
+        if (parsedCols.length > 0) {
+          const cSeq = colorMatch[2] ? parseInt(colorMatch[2], 10) : state.actionSequence;
+          l5Ops.push({
+            seq: cSeq,
+            apply: () => {
+              src.colors = sortManaColors(parsedCols, false);
+            },
+          });
+        }
       }
+    }
+    const sdColRaw = getStringNoteTag(notes, '__shadow_dragon_eot');
+    if (sdColRaw) {
+      const [sdTurnStr, sdSeqStr] = sdColRaw.split('@');
+      if (sdTurnStr === String(state.turnNumber)) {
+        const sdSeq = sdSeqStr ? parseInt(sdSeqStr, 10) : state.actionSequence + 1;
+        l5Ops.push({
+          seq: sdSeq,
+          apply: () => {
+            addUnique(src.colors, 'R');
+          },
+        });
+      }
+    }
+    if (l5Ops.length > 0) {
+      l5Ops.sort((a, b) => a.seq - b.seq);
+      for (const op of l5Ops) op.apply();
     }
   }
 }
@@ -3539,6 +3660,302 @@ function collectLayer6Effects(
       continue;
     }
 
+    // Oviya, Automech Artisan (Layer 6): Each creature that's attacking one of your opponents (NOT planeswalkers!) has trample.
+    if (lowerName === 'oviya, automech artisan' && state.combat.active) {
+      const oviyaCtrl = src.instance.controllerId;
+      const oppAttackingIds = state.combat.attackers
+        .filter((a) => a.defendingPlayerId !== oviyaCtrl && !a.defendingPlaneswalkerId)
+        .map((a) => a.attackerId);
+      if (oppAttackingIds.length > 0) {
+        effects.push({
+          id: `L6_oviya_trample_${bfId}`,
+          layer: '6',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: "Each creature attacking one of your opponents has trample.",
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: (wMap) =>
+            oppAttackingIds.filter((id) => {
+              const t = wMap.get(id);
+              return Boolean(t && !t.phasedOut && isWorkingCreature(t));
+            }),
+          apply: (wMap, recordLog) => {
+            for (const aid of oppAttackingIds) {
+              const t = wMap.get(aid);
+              if (!t || t.phasedOut || !isWorkingCreature(t)) continue;
+              addKeywordToWorking(t, 'Trample');
+              if (recordLog) {
+                t.appliedEffects.push({
+                  layer: '6',
+                  sourceInstanceId: bfId,
+                  sourceName: src.activeName,
+                  description: 'Grants Trample while attacking an opponent.',
+                  timestamp: src.timestamp,
+                });
+              }
+            }
+          },
+        });
+      }
+      continue;
+    }
+
+    // Primordial Hydra (Layer 6): Trample as long as it has ten or more +1/+1 counters on it.
+    if (lowerName === 'primordial hydra' && (src.instance.counters['+1/+1'] ?? 0) >= 10) {
+      effects.push({
+        id: `L6_primordial_hydra_trample_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Has trample (10+ +1/+1 counters).',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap, recordLog) => {
+          const t = wMap.get(bfId);
+          if (!t || t.phasedOut) return;
+          addKeywordToWorking(t, 'Trample');
+          if (recordLog) {
+            t.appliedEffects.push({
+              layer: '6',
+              sourceInstanceId: bfId,
+              sourceName: src.activeName,
+              description: 'Grants Trample (10+ +1/+1 counters).',
+              timestamp: src.timestamp,
+            });
+          }
+        },
+      });
+      continue;
+    }
+
+    // Skyhunter Strike Force (Layer 6): Lieutenant — As long as you control your commander, other creatures you control have melee.
+    if (lowerName === 'skyhunter strike force') {
+      const ctrlId = src.instance.controllerId;
+      const controlsOwnCommander = state.zones.battlefield.some((cid) => {
+        const cw = working.get(cid);
+        return Boolean(
+          cw &&
+            !cw.phasedOut &&
+            cw.instance.isCommander &&
+            cw.instance.ownerId === ctrlId &&
+            cw.instance.controllerId === ctrlId
+        );
+      });
+      if (controlsOwnCommander) {
+        effects.push({
+          id: `L6_skyhunter_melee_${bfId}`,
+          layer: '6',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: 'Lieutenant — Other creatures you control have melee.',
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: (wMap) => {
+            const out: string[] = [];
+            for (const cid of state.zones.battlefield) {
+              if (cid === bfId) continue;
+              const t = wMap.get(cid);
+              if (t && !t.phasedOut && isWorkingCreature(t) && t.instance.controllerId === ctrlId) {
+                out.push(cid);
+              }
+            }
+            return out;
+          },
+          apply: (wMap, recordLog) => {
+            for (const cid of state.zones.battlefield) {
+              if (cid === bfId) continue;
+              const t = wMap.get(cid);
+              if (!t || t.phasedOut || !isWorkingCreature(t) || t.instance.controllerId !== ctrlId) continue;
+              addKeywordToWorking(t, 'Melee');
+              if (recordLog) {
+                t.appliedEffects.push({
+                  layer: '6',
+                  sourceInstanceId: bfId,
+                  sourceName: src.activeName,
+                  description: 'Grants Melee (Lieutenant).',
+                  timestamp: src.timestamp,
+                });
+              }
+            }
+          },
+        });
+      }
+      continue;
+    }
+
+    // Teething Wurmlet (Layer 6): Deathtouch as long as you control three or more artifacts.
+    if (lowerName === 'teething wurmlet') {
+      const ctrlId = src.instance.controllerId;
+      let artCount = 0;
+      for (const cid of state.zones.battlefield) {
+        const cw = working.get(cid);
+        if (cw && !cw.phasedOut && cw.instance.controllerId === ctrlId && isWorkingArtifact(cw)) {
+          artCount++;
+        }
+      }
+      if (artCount >= 3) {
+        effects.push({
+          id: `L6_teething_wurmlet_dt_${bfId}`,
+          layer: '6',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: 'Has deathtouch (3+ artifacts controlled).',
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: () => [bfId],
+          apply: (wMap, recordLog) => {
+            const t = wMap.get(bfId);
+            if (!t || t.phasedOut) return;
+            addKeywordToWorking(t, 'Deathtouch');
+            if (recordLog) {
+              t.appliedEffects.push({
+                layer: '6',
+                sourceInstanceId: bfId,
+                sourceName: src.activeName,
+                description: 'Grants Deathtouch (3+ artifacts).',
+                timestamp: src.timestamp,
+              });
+            }
+          },
+        });
+      }
+      continue;
+    }
+
+    // Timber Paladin (Layer 6): 2 Auras -> Vigilance; 3+ Auras -> Vigilance and Trample.
+    if (lowerName === 'timber paladin') {
+      let auraCnt = 0;
+      for (const aid of state.zones.battlefield) {
+        const aw = working.get(aid);
+        if (
+          aw &&
+          !aw.phasedOut &&
+          !aw.instance.faceDown &&
+          aw.instance.attachedTo === bfId &&
+          aw.subtypes.some((s) => s.toLowerCase() === 'aura')
+        ) {
+          auraCnt++;
+        }
+      }
+      if (auraCnt >= 2) {
+        const kws = auraCnt >= 3 ? ['Vigilance', 'Trample'] : ['Vigilance'];
+        effects.push({
+          id: `L6_timber_paladin_${bfId}`,
+          layer: '6',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: `Has ${kws.join(' and ')} (${auraCnt} Auras attached).`,
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: () => [bfId],
+          apply: (wMap, recordLog) => {
+            const t = wMap.get(bfId);
+            if (!t || t.phasedOut) return;
+            for (const kw of kws) addKeywordToWorking(t, kw);
+            if (recordLog) {
+              t.appliedEffects.push({
+                layer: '6',
+                sourceInstanceId: bfId,
+                sourceName: src.activeName,
+                description: `Grants ${kws.join(', ')} (${auraCnt} Auras).`,
+                timestamp: src.timestamp,
+              });
+            }
+          },
+        });
+      }
+      continue;
+    }
+
+    // Umbra Mystic (Layer 6): Auras attached to permanents you control have umbra armor.
+    if (lowerName === 'umbra mystic') {
+      const ctrlId = src.instance.controllerId;
+      effects.push({
+        id: `L6_umbra_mystic_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Auras attached to permanents you control have umbra armor.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) => {
+          const out: string[] = [];
+          for (const aid of state.zones.battlefield) {
+            const aw = wMap.get(aid);
+            if (!aw || aw.phasedOut || aw.instance.faceDown || !aw.instance.attachedTo) continue;
+            if (!aw.subtypes.some((s) => s.toLowerCase() === 'aura')) continue;
+            const host = wMap.get(aw.instance.attachedTo);
+            if (host && !host.phasedOut && host.instance.controllerId === ctrlId) {
+              out.push(aid);
+            }
+          }
+          return out;
+        },
+        apply: (wMap, recordLog) => {
+          for (const aid of state.zones.battlefield) {
+            const aw = wMap.get(aid);
+            if (!aw || aw.phasedOut || aw.instance.faceDown || !aw.instance.attachedTo) continue;
+            if (!aw.subtypes.some((s) => s.toLowerCase() === 'aura')) continue;
+            const host = wMap.get(aw.instance.attachedTo);
+            if (!host || host.phasedOut || host.instance.controllerId !== ctrlId) continue;
+            addKeywordToWorking(aw, 'Umbra armor');
+            if (recordLog) {
+              aw.appliedEffects.push({
+                layer: '6',
+                sourceInstanceId: bfId,
+                sourceName: src.activeName,
+                description: 'Grants Umbra armor.',
+                timestamp: src.timestamp,
+              });
+            }
+          }
+        },
+      });
+      continue;
+    }
+
+    // Voice of the Blessed (Layer 6): 4+ +1/+1 counters -> Flying, Vigilance; 10+ -> Indestructible.
+    if (lowerName === 'voice of the blessed') {
+      const plus1 = src.instance.counters['+1/+1'] ?? 0;
+      if (plus1 >= 4) {
+        const kws = plus1 >= 10 ? ['Flying', 'Vigilance', 'Indestructible'] : ['Flying', 'Vigilance'];
+        effects.push({
+          id: `L6_voice_of_blessed_${bfId}`,
+          layer: '6',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: `Has ${kws.join(', ')} (${plus1} +1/+1 counters).`,
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: () => [bfId],
+          apply: (wMap, recordLog) => {
+            const t = wMap.get(bfId);
+            if (!t || t.phasedOut) return;
+            for (const kw of kws) addKeywordToWorking(t, kw);
+            if (recordLog) {
+              t.appliedEffects.push({
+                layer: '6',
+                sourceInstanceId: bfId,
+                sourceName: src.activeName,
+                description: `Grants ${kws.join(', ')} (${plus1} +1/+1 counters).`,
+                timestamp: src.timestamp,
+              });
+            }
+          },
+        });
+      }
+      continue;
+    }
+
     // Elderfang Venom (Layer 6): Attacking Elves you control have deathtouch
     if (lowerName === 'elderfang venom') {
       effects.push({
@@ -4535,7 +4952,7 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
     sourceName: string;
     timestamp: LayerTimestamp;
     setPower: number;
-    setToughness: number;
+    setToughness: number | null;
     matches: (target: WorkingCardState) => boolean;
     description: string;
   }
@@ -4747,6 +5164,36 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
       continue;
     }
 
+    // Timber Paladin (Layer 7b): 1 Aura -> 3/3; 2 Auras -> 5/5; 3+ Auras -> 10/10
+    if (lowerName === 'timber paladin') {
+      let auraCnt = 0;
+      for (const aid of state.zones.battlefield) {
+        const aw = working.get(aid);
+        if (
+          aw &&
+          !aw.phasedOut &&
+          !aw.instance.faceDown &&
+          aw.instance.attachedTo === bfId &&
+          aw.subtypes.some((s) => s.toLowerCase() === 'aura')
+        ) {
+          auraCnt++;
+        }
+      }
+      if (auraCnt >= 1) {
+        const pt = auraCnt >= 3 ? 10 : auraCnt === 2 ? 5 : 3;
+        setters.push({
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          timestamp: src.timestamp,
+          setPower: pt,
+          setToughness: pt,
+          matches: (t) => !t.phasedOut && t.instance.instanceId === bfId && isWorkingCreature(t),
+          description: `Sets base power and toughness to ${pt}/${pt} (${auraCnt} Aura(s) attached).`,
+        });
+      }
+      continue;
+    }
+
     // Generic Oracle-text base P/T setting static abilities (WeakMap-cached per CardData!)
     const basePtSpec = getLayerCardStaticMeta(src).l7bBasePt;
     if (basePtSpec) {
@@ -4822,31 +5269,90 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
     }
   }
 
-  // Turn-scoped EOT animated creatures Layer 7b base P/T (e.g. Firdoch Core -> 4/4 until EOT)
+  // Turn-scoped EOT animated creatures Layer 7b base P/T (e.g. Firdoch Core / Tough Cookie -> 4/4 until EOT),
+  // plus Sorceress Queen (0/2 EOT), Shadow Puppeteers (4/4 Dragon EOT), and PuPu UFO (base power = Towns EOT).
   let animCreaL7bRe: RegExp | null = null;
   for (const bfId of state.zones.battlefield) {
     const w = working.get(bfId);
-    if (!w || w.phasedOut || !w.instance.notes || !w.instance.notes.includes('__animated_creature_turn:')) continue;
-    const animCreaMatch = w.instance.notes.match(
-      (animCreaL7bRe ??= new RegExp(
-        `__animated_creature_turn:${state.turnNumber}(?::(\\d+)/(\\d+))?(?:\\s*\\||$)`
-      ))
-    );
-    if (animCreaMatch) {
-      const pVal = animCreaMatch[1] ? parseInt(animCreaMatch[1], 10) : 4;
-      const tVal = animCreaMatch[2] ? parseInt(animCreaMatch[2], 10) : 4;
-      setters.push({
-        sourceInstanceId: bfId,
-        sourceName: w.activeName,
-        timestamp: {
-          turn: state.turnNumber,
-          order: Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 1,
-        },
-        setPower: pVal,
-        setToughness: tVal,
-        matches: (t) => t.instance.instanceId === bfId && isWorkingCreature(t),
-        description: `Sets base power and toughness to ${pVal}/${tVal} until end of turn.`,
-      });
+    if (!w || w.phasedOut || !w.instance.notes) continue;
+    const notes = w.instance.notes;
+    if (notes.includes('__animated_creature_turn:')) {
+      const animCreaMatch = notes.match(
+        (animCreaL7bRe ??= new RegExp(
+          `__animated_creature_turn:${state.turnNumber}(?::(\\d+)/(\\d+))?(?:@(\\d+))?(?:\\s*\\||$)`
+        ))
+      );
+      if (animCreaMatch) {
+        const pVal = animCreaMatch[1] ? parseInt(animCreaMatch[1], 10) : 4;
+        const tVal = animCreaMatch[2] ? parseInt(animCreaMatch[2], 10) : 4;
+        const animSeq = animCreaMatch[3]
+          ? parseInt(animCreaMatch[3], 10)
+          : Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 1;
+        setters.push({
+          sourceInstanceId: bfId,
+          sourceName: w.activeName,
+          timestamp: { turn: state.turnNumber, order: animSeq, subOrder: w.bfIndex },
+          setPower: pVal,
+          setToughness: tVal,
+          matches: (t) => t.instance.instanceId === bfId && isWorkingCreature(t),
+          description: `Sets base power and toughness to ${pVal}/${tVal} until end of turn.`,
+        });
+      }
+    }
+    const sqRaw = getStringNoteTag(notes, '__sorceress_queen_eot');
+    if (sqRaw) {
+      const [sqTurnStr, sqSeqStr] = sqRaw.split('@');
+      if (sqTurnStr === String(state.turnNumber)) {
+        const sqSeq = sqSeqStr
+          ? parseInt(sqSeqStr, 10)
+          : Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 2;
+        setters.push({
+          sourceInstanceId: bfId,
+          sourceName: 'Sorceress Queen',
+          timestamp: { turn: state.turnNumber, order: sqSeq, subOrder: w.bfIndex },
+          setPower: 0,
+          setToughness: 2,
+          matches: (t) => t.instance.instanceId === bfId && isWorkingCreature(t),
+          description: 'Sets base power and toughness to 0/2 until end of turn (Sorceress Queen).',
+        });
+      }
+    }
+    const sdL7Raw = getStringNoteTag(notes, '__shadow_dragon_eot');
+    if (sdL7Raw) {
+      const [sdTurnStr, sdSeqStr] = sdL7Raw.split('@');
+      if (sdTurnStr === String(state.turnNumber)) {
+        const sdSeq = sdSeqStr
+          ? parseInt(sdSeqStr, 10)
+          : Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 2;
+        setters.push({
+          sourceInstanceId: bfId,
+          sourceName: 'Shadow Puppeteers',
+          timestamp: { turn: state.turnNumber, order: sdSeq, subOrder: w.bfIndex },
+          setPower: 4,
+          setToughness: 4,
+          matches: (t) => t.instance.instanceId === bfId && isWorkingCreature(t),
+          description: 'Sets base power and toughness to 4/4 until end of turn (Shadow Puppeteers).',
+        });
+      }
+    }
+    const pupuTag = getStringNoteTag(notes, '__pupu_base_pow_eot');
+    if (pupuTag) {
+      const [turnStr, powStr, pupuSeqStr] = pupuTag.split('@');
+      if (turnStr === String(state.turnNumber)) {
+        const pVal = Math.max(0, parseInt(powStr ?? '0', 10) || 0);
+        const pupuSeq = pupuSeqStr
+          ? parseInt(pupuSeqStr, 10)
+          : Math.max(state.actionSequence, state.zones.battlefield.length) + w.bfIndex + 2;
+        setters.push({
+          sourceInstanceId: bfId,
+          sourceName: 'PuPu UFO',
+          timestamp: { turn: state.turnNumber, order: pupuSeq, subOrder: w.bfIndex },
+          setPower: pVal,
+          setToughness: null,
+          matches: (t) => t.instance.instanceId === bfId && isWorkingCreature(t),
+          description: `Sets base power to ${pVal} until end of turn (PuPu UFO).`,
+        });
+      }
     }
   }
 
@@ -4857,9 +5363,11 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
       const target = working.get(bfId);
       if (!target || !eff.matches(target)) continue;
       target.power = eff.setPower;
-      target.toughness = eff.setToughness;
       target.basePower = eff.setPower;
-      target.baseToughness = eff.setToughness;
+      if (eff.setToughness !== null) {
+        target.toughness = eff.setToughness;
+        target.baseToughness = eff.setToughness;
+      }
       target.appliedEffects.push({
         layer: '7b',
         sourceInstanceId: eff.sourceInstanceId,
@@ -5165,6 +5673,26 @@ function applyLayer7cModifiersAndCounters(
           isWorkingCreature(t) &&
           t.instance.controllerId === src.instance.controllerId &&
           t.colors.includes('W'),
+      });
+      continue;
+    }
+
+    // Valley Questcaller: Other Rabbits, Bats, Birds, and Mice you control get +1/+1
+    if (lowerName === 'valley questcaller') {
+      const vqSubs = new Set(['rabbit', 'bat', 'bird', 'mouse']);
+      const vqCtrl = src.instance.controllerId;
+      mods.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        powerDelta: 1,
+        toughnessDelta: 1,
+        matches: (t) =>
+          !t.phasedOut &&
+          isWorkingCreature(t) &&
+          t.instance.instanceId !== bfId &&
+          t.instance.controllerId === vqCtrl &&
+          (t.subtypes.some((s) => vqSubs.has(s.toLowerCase())) || t.keywords.has('changeling')),
       });
       continue;
     }
@@ -5694,6 +6222,12 @@ function buildBaseFaceTemplate(instance: CardInstance): CachedBaseFaceTemplate {
     const trimmed = kw.trim();
     if (trimmed) kwMap.set(trimmed.toLowerCase(), trimmed);
   }
+  for (const protKw of extractOracleProtectionKeywords(face.oracleText)) {
+    kwMap.set(protKw.toLowerCase(), protKw);
+  }
+  if (face.name.trim().toLowerCase() === 'spectrum sentinel') {
+    kwMap.set('protection from multicolored', 'Protection from multicolored');
+  }
   const keywordEntries: Array<readonly [string, string]> = [];
   for (const [k, v] of kwMap) {
     keywordEntries.push([k, v]);
@@ -5849,6 +6383,7 @@ export function evaluateContinuousEffects(
     let supertypes = base.supertypes.length === 0 ? [] : base.supertypes.slice();
     let subtypes = base.subtypes.length === 0 ? [] : base.subtypes.slice();
     let activeName = base.activeName;
+    let activeManaCost = base.activeManaCost;
     let colors = base.colors.length === 0 ? [] : base.colors.slice();
     let canonicalTypeLine: string | null = base.canonicalTypeLine;
     let powerSpec = base.powerSpec;
@@ -5881,6 +6416,15 @@ export function evaluateContinuousEffects(
       const copyName = readCloneTag('sakashima_copy_name');
       if (copyName !== undefined) {
         activeName = copyName;
+      }
+      const copySrcId = readCloneTag('sakashima_copy_source_id');
+      const copySrcInst = copySrcId ? state.cards[copySrcId] : undefined;
+      if (copySrcInst) {
+        const srcFaceIdx = copySrcInst.activeFaceIndex ?? 0;
+        activeManaCost =
+          copySrcInst.card.cardFaces && copySrcInst.card.cardFaces.length > 0 && copySrcInst.card.cardFaces[srcFaceIdx]?.manaCost !== undefined
+            ? copySrcInst.card.cardFaces[srcFaceIdx].manaCost!
+            : (copySrcInst.card.cardFaces?.[0]?.manaCost ?? copySrcInst.card.manaCost ?? '');
       }
       const copyTypeLineRaw = readCloneTag('sakashima_copy_type');
       if (copyTypeLineRaw) {
@@ -5936,6 +6480,15 @@ export function evaluateContinuousEffects(
           if (trimmed) keywords.set(trimmed.toLowerCase(), trimmed);
         }
       }
+      if (copySrcInst) {
+        const srcOracle = getEffectiveFace(copySrcInst).oracleText ?? '';
+        for (const protKw of extractOracleProtectionKeywords(srcOracle)) {
+          keywords.set(protKw.toLowerCase(), protKw);
+        }
+      }
+      if (activeName?.trim().toLowerCase() === 'spectrum sentinel') {
+        keywords.set('protection from multicolored', 'Protection from multicolored');
+      }
       const copyPowRaw = readCloneTag('sakashima_copy_pow');
       const copyTghRaw = readCloneTag('sakashima_copy_tgh');
       if (cardTypes.includes('Creature') && copyPowRaw !== undefined && copyTghRaw !== undefined) {
@@ -5978,7 +6531,7 @@ export function evaluateContinuousEffects(
       instance,
       activeName,
       activeOracleText: base.activeOracleText,
-      activeManaCost: base.activeManaCost,
+      activeManaCost,
       isTokenPrefix: base.isTokenPrefix,
       supertypes,
       cardTypes,
@@ -6225,6 +6778,7 @@ export function evaluateContinuousEffects(
     results[instanceId] = {
       instanceId,
       activeName: w.activeName,
+      activeManaCost: w.activeManaCost,
       typeLine:
         w.canonicalTypeLine !== null
           ? w.canonicalTypeLine

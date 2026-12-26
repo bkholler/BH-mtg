@@ -25,11 +25,13 @@ import {
   isLand,
   isPlaneswalker,
 } from './cardUtils';
-import { hasInstanceSubtype } from './dynamicRuntime';
+import { hasInstanceSubtype, takeInitiativeForPlayer } from './dynamicRuntime';
 import {
   applyNineLivesPreventCounter,
   applyNoMercyAndDissipationField,
   drawCardsForPlayer,
+  fireMetropolisReformerDamageTrigger,
+  firePreventedPlayerDamageTriggers,
   fireSpiritLinkDamageTriggers,
   fireSunDropletDamageTriggers,
   fireTapOpponentCreatureTriggers,
@@ -69,7 +71,45 @@ import {
   recordTurnLifeChange,
   runStateBasedActions,
   setInternalTag,
+  shufflePlayerLibrary,
 } from './sba';
+
+/** Count real (non-internal) counters on a permanent (used by Nils, Discipline Enforcer). */
+export function countPermanentCounters(inst: CardInstance): number {
+  let total = 0;
+  for (const [k, v] of Object.entries(inst.counters ?? {})) {
+    if (!k.startsWith('__') && v > 0) total += v;
+  }
+  return total;
+}
+
+/**
+ * Compute generic mana attack tax for a SPECIFIC attacker attacking `defendingPlayerId`
+ * (Ghostly Prison, Propaganda, Windborn Muse, Sphere of Safety + Nils, Discipline Enforcer counter tax!).
+ */
+export function getAttackTaxForAttacker(
+  state: GameState,
+  attackerId: string,
+  defendingPlayerId: string,
+  attackingPlaneswalker = false,
+  precomputedLayerMap?: Record<string, ComputedCardCharacteristics> | null
+): number {
+  let tax = getAttackTaxPerCreature(state, defendingPlayerId, attackingPlaneswalker, precomputedLayerMap);
+  const attacker = state.cards[attackerId];
+  if (!attacker) return tax;
+  const counterCount = countPermanentCounters(attacker);
+  if (counterCount <= 0) return tax;
+  for (const id of state.zones.battlefield) {
+    const perm = state.cards[id];
+    if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== defendingPlayerId) continue;
+    if (precomputedLayerMap?.[id]?.abilitiesRemoved) continue;
+    const nLow = (precomputedLayerMap?.[id]?.activeName ?? perm.card.name).trim().toLowerCase();
+    if (nLow === 'nils, discipline enforcer') {
+      tax += counterCount;
+    }
+  }
+  return tax;
+}
 
 /** Compute generic mana attack tax per creature attacking `defendingPlayerId` (Ghostly Prison, Propaganda, Windborn Muse, Sphere of Safety). */
 export function getAttackTaxPerCreature(
@@ -374,12 +414,15 @@ export function getMustAttackEachCombatIds(
       }
     }
     if (mustAttack) {
-      // Intersect per-creature CR 701.38 Goad allowed opponents with tax-free open opponents so Goad + Ghostly Prison never deadlocks!
+      // Intersect per-creature CR 701.38 Goad allowed opponents with tax-free open opponents (including Nils counter tax!)
+      const freeOppsForCreature = taxFreeOpenOpponents.filter(
+        (opp) => getAttackTaxForAttacker(state, eligId, opp.id, false, layerMap) === 0
+      );
       const goad = getGoadConstraints(state, eligId, layerMap);
       const hasLegalFreeTarget =
         goad.isGoaded && goad.requiredDefendingPlayerIds.length > 0
-          ? taxFreeOpenOpponents.some((opp) => goad.requiredDefendingPlayerIds.includes(opp.id))
-          : true;
+          ? freeOppsForCreature.some((opp) => goad.requiredDefendingPlayerIds.includes(opp.id))
+          : freeOppsForCreature.length > 0;
       if (hasLegalFreeTarget) {
         mustIds.push(eligId);
       }
@@ -1133,6 +1176,9 @@ export function getBlockIneligibilityReason(
     if (atkEvasion.unblockableByOracle) {
       return 'Unblockable';
     }
+    if ((atkChars?.activeName ?? attacker.card.name).trim().toLowerCase() === 'shoreline looter') {
+      return 'Unblockable';
+    }
     if (atkEvasion.powerLteMax !== null) {
       const blkPt = ctx ? ctx.getPT(blockerId) : getEffectivePowerToughness(state, blockerId, layerMap);
       if (blkPt && blkPt.power <= atkEvasion.powerLteMax) {
@@ -1268,6 +1314,21 @@ export function getBlockIneligibilityReason(
       return prot.label;
     }
   }
+  if (hasKeyword(atkKws, 'protection from creatures') || hasKeyword(atkKws, 'protection from everything')) {
+    return 'Protection from creatures';
+  }
+  if (hasKeyword(atkKws, 'protection from multicolored') && blkColors.filter((c) => c !== 'C').length >= 2) {
+    return 'Protection from multicolored';
+  }
+  if (hasKeyword(atkKws, 'protection from monocolored') && blkColors.filter((c) => c !== 'C').length === 1) {
+    return 'Protection from monocolored';
+  }
+  if (hasKeyword(atkKws, 'protection from all colors') && blkColors.filter((c) => c !== 'C').length > 0) {
+    return 'Protection from all colors';
+  }
+  if (hasKeyword(atkKws, 'protection from artifacts') && blkIsArtifact) {
+    return 'Protection from artifacts';
+  }
   if (atkEvasion?.oracleProtection) {
     const oracleProt = evalProtectionMeta(atkEvasion.oracleProtection, blkColors, blkIsArtifact);
     if (oracleProt) return oracleProt;
@@ -1401,8 +1462,9 @@ export function executeDeclareAttackers(
         (perDefenderAttackCounts.get(ca.defendingPlayerId) ?? 0) + 1
       );
     }
-    totalAttackTax += getAttackTaxPerCreature(
+    totalAttackTax += getAttackTaxForAttacker(
       state,
+      ca.attackerId,
       ca.defendingPlayerId,
       Boolean(ca.defendingPlaneswalkerId),
       atkLayerMap
@@ -1439,7 +1501,7 @@ export function executeDeclareAttackers(
       if (seenAttackers.has(mustId)) continue;
       const goad = getGoadConstraints(state, mustId, atkLayerMap);
       const validTaxFreeOpps = livingOpps.filter((opp) => {
-        if (hasAttackTaxAgainstPlayer(state, opp.id, atkLayerMap)) return false;
+        if (getAttackTaxForAttacker(state, mustId, opp.id, false, atkLayerMap) > 0) return false;
         if (getCombatAttackerLimits(state, opp.id, atkLayerMap).perDefenderMax === 0) return false;
         if (goad.isGoaded && goad.requiredDefendingPlayerIds.length > 0) {
           return goad.requiredDefendingPlayerIds.includes(opp.id);
@@ -2504,6 +2566,9 @@ export function resolveCombatDamage(
     vigorCountersToAdd.set(targetId, (vigorCountersToAdd.get(targetId) ?? 0) + count);
   };
 
+  const weepingAngelShuffleIds = new Set<string>();
+  const preventedPlayerDamages: Array<{ playerId: string; amount: number }> = [];
+
   const addCreatureDamage = (
     id: string,
     amount: number,
@@ -2514,6 +2579,10 @@ export function resolveCombatDamage(
     const tgt = state.cards[id];
     if (!tgt || tgt.zone !== 'battlefield' || isPhasedOut(tgt)) return 0;
     const rep = applyDamageReplacements(state, sourceId, { kind: 'creature', id }, amount, true);
+    if (rep.shuffleTargetCreatureId) {
+      weepingAngelShuffleIds.add(rep.shuffleTargetCreatureId);
+      return 0;
+    }
     if (rep.vigorTargetId && rep.vigorCounterCount && rep.vigorCounterCount > 0) {
       recordVigorCounters(rep.vigorTargetId, rep.vigorCounterCount);
       return 0;
@@ -2649,12 +2718,18 @@ export function resolveCombatDamage(
         }
         if (rep.nineLivesId) {
           nineLivesPreventedIds.push(rep.nineLivesId);
+          preventedPlayerDamages.push({ playerId: targetPlayerForDmg, amount });
           return 0;
         }
         if (rep.reflectedDamage) {
           reflectedDamages.push(rep.reflectedDamage);
         }
-        if (rep.prevented || rep.finalAmount <= 0) return 0;
+        if (rep.prevented || rep.finalAmount <= 0) {
+          if (rep.prevented && amount > 0) {
+            preventedPlayerDamages.push({ playerId: targetPlayerForDmg, amount });
+          }
+          return 0;
+        }
         if (rep.redirectToCreatureId) {
           const prev = damageToCreatures.get(rep.redirectToCreatureId) ?? {
             amount: 0,
@@ -2825,9 +2900,12 @@ export function resolveCombatDamage(
     events.push(msg);
     appendLog(state, 'damage', msg, { cardName: inst.card.name, instanceId: id });
 
-    // Stuffy Doll & Apex Altisaur combat damage hooks (respect faceDown + CR 613 Layer 6 ability removal!)
+    // Stuffy Doll, Apex Altisaur & Metropolis Reformer combat damage hooks (respect faceDown + CR 613 Layer 6 ability removal!)
     const hookBlocked = Boolean(inst.faceDown || combatLayerMap?.[id]?.abilitiesRemoved);
-    const instLow = inst.card.name.trim().toLowerCase();
+    const instLow = (combatLayerMap?.[id]?.activeName ?? inst.card.name).trim().toLowerCase();
+    if (!hookBlocked && instLow === 'metropolis reformer' && dmg.amount > 0) {
+      fireMetropolisReformerDamageTrigger(state, inst, dmg.amount, events, combatLayerMap);
+    }
     if (!hookBlocked && instLow === 'stuffy doll' && dmg.amount > 0) {
       const chosenPid =
         getInternalTagValue(inst, 'chosen_player') ??
@@ -3050,6 +3128,10 @@ export function resolveCombatDamage(
   const combatDamageBatchedItems = new Map<string, GameState['stack'][number][]>();
   for (const pd of actuallyDamagedPlayers) {
     handleMonarchCombatTransfer(state, pd.sourceControllerId, pd.playerId, events);
+    takeInitiativeForPlayer(state, pd.sourceControllerId, events, {
+      drawCards: drawCardsForPlayer,
+      fireTrigger: fireTriggers,
+    }, { onlyIfVictimHoldsInitiative: pd.playerId });
     fireSunDropletDamageTriggers(state, pd.playerId, pd.amount, events);
     fireF2SurgeToVictoryTrigger(state, pd.sourceControllerId, events);
     fireTriggers(
@@ -3064,6 +3146,26 @@ export function resolveCombatDamage(
       },
       events
     );
+  }
+  // Weeping Angel combat damage replacement: shuffle prevented-damage creatures into their owners' libraries
+  if (weepingAngelShuffleIds.size > 0) {
+    const ownersToShuffle = new Set<string>();
+    for (const shufId of weepingAngelShuffleIds) {
+      const shufCard = state.cards[shufId];
+      if (!shufCard || shufCard.zone !== 'battlefield') continue;
+      const ownerId = shufCard.ownerId;
+      moveCardToZone(state, shufId, 'library', { events });
+      ownersToShuffle.add(ownerId);
+      const wMsg = `Weeping Angel prevents combat damage to ${shufCard.card.name} and shuffles it into its owner's library.`;
+      events.push(wMsg);
+      appendLog(state, 'zone', wMsg, { cardName: 'Weeping Angel', instanceId: shufId });
+    }
+    for (const oid of ownersToShuffle) {
+      shufflePlayerLibrary(state, oid);
+    }
+  }
+  for (const prevDmg of preventedPlayerDamages) {
+    firePreventedPlayerDamageTriggers(state, prevDmg.playerId, prevDmg.amount, events);
   }
   for (const [srcId, dealtAmt] of creatureCombatDamageDealt) {
     fireSpiritLinkDamageTriggers(state, srcId, dealtAmt, events);

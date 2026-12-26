@@ -104,7 +104,7 @@ function emitExtCountersPut(
   );
 }
 
-/** Fire Stuffy Doll / Apex Altisaur noncombat creature damage hooks (Layer 6 & face-down safe). */
+/** Fire Stuffy Doll / Apex Altisaur / Metropolis Reformer noncombat creature damage hooks (Layer 6 & face-down safe). */
 function handleExtNoncombatCreatureDamageHooks(
   state: GameState,
   damagedInst: CardInstance,
@@ -115,10 +115,37 @@ function handleExtNoncombatCreatureDamageHooks(
   if (amount <= 0 || damagedInst.zone !== 'battlefield' || damagedInst.faceDown) return;
   fireF2CreatureDamagedHooks(state, damagedInst, amount, events ?? []);
   const low = damagedInst.card.name.trim().toLowerCase();
-  if (low !== 'stuffy doll' && low !== 'apex altisaur') return;
+  if (low !== 'stuffy doll' && low !== 'apex altisaur' && low !== 'metropolis reformer') return;
   if (hasActiveLayerEffects(state, damagedInst.instanceId)) {
     const lm = evaluateContinuousEffects(state, { battlefieldOnly: true });
     if (lm[damagedInst.instanceId]?.abilitiesRemoved) return;
+  }
+  if (low === 'metropolis reformer') {
+    if (state.stack.length <= 40) {
+      state.stack.push({
+        id: `stk_metro_${state.actionSequence}_${state.stack.length + 1}_${damagedInst.instanceId}`,
+        kind: 'triggered_ability',
+        sourceInstanceId: damagedInst.instanceId,
+        controllerId: damagedInst.controllerId,
+        cardName: damagedInst.card.name,
+        card: damagedInst.card,
+        abilityText: `Metropolis Reformer was dealt ${amount} damage: you gain ${amount} life.`,
+        targets: [],
+        automationTier: 'scripted',
+        compiledEffects: [
+          {
+            id: `f3_metropolis_dmg_${state.actionSequence}_${state.stack.length}`,
+            timing: 'triggered',
+            actions: [{ type: 'gain_life', amount, target: 'self' }],
+            description: `You gain ${amount} life.`,
+            tier: 'scripted',
+          },
+        ],
+        createdAtTurn: state.turnNumber,
+      });
+      events?.push(`Metropolis Reformer triggers (gain ${amount} life).`);
+    }
+    return;
   }
   if (low === 'stuffy doll') {
     const chosenPid =
@@ -243,7 +270,43 @@ function applyExtPlayerDamage(
     }
     return 0;
   }
-  if (rep.prevented || rep.finalAmount <= 0) return 0;
+  if (rep.prevented || rep.finalAmount <= 0) {
+    if (rep.prevented && amount > 0 && state.settings.rulesMode !== 'full_manual') {
+      const lmPrev = hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+      for (const bfId of state.zones.battlefield) {
+        const sq = state.cards[bfId];
+        if (!sq || isPhasedOut(sq) || sq.faceDown || sq.controllerId !== targetPlayer.id) continue;
+        if (lmPrev?.[bfId]?.abilitiesRemoved) continue;
+        if ((lmPrev?.[bfId]?.activeName ?? sq.card.name).trim().toLowerCase() !== 'selfless squire') continue;
+        if (state.stack.length > 40) break;
+        state.stack.push({
+          id: `stk_squire_${state.actionSequence}_${state.stack.length + 1}_${bfId}`,
+          kind: 'triggered_ability',
+          sourceInstanceId: bfId,
+          controllerId: sq.controllerId,
+          cardName: sq.card.name,
+          card: sq.card,
+          abilityText: `Put ${amount} +1/+1 counter(s) on Selfless Squire.`,
+          targets: [],
+          automationTier: 'scripted',
+          compiledEffects: [
+            {
+              id: `f3_squire_prevent_${state.actionSequence}_${state.stack.length}`,
+              timing: 'triggered',
+              actions: [{ type: 'add_counters', counterType: '+1/+1', amount, target: 'self' }],
+              description: `Put ${amount} +1/+1 counter(s) on Selfless Squire.`,
+              tier: 'scripted',
+            },
+          ],
+          createdAtTurn: state.turnNumber,
+        });
+        events?.push(`Selfless Squire triggers (+${amount} +1/+1 counter(s)).`);
+      }
+    }
+    return 0;
+  }
   if (rep.redirectToCreatureId && state.cards[rep.redirectToCreatureId]?.zone === 'battlefield') {
     const redir = state.cards[rep.redirectToCreatureId];
     redir.damageMarked += rep.finalAmount;
@@ -265,6 +328,9 @@ function applyExtPlayerDamage(
   const srcCtrlId = sourceId ? state.cards[sourceId]?.controllerId : undefined;
   if (srcCtrlId && events) {
     recordNoncombatDamageToOpponent(state, srcCtrlId, targetPlayer.id, rep.finalAmount, events);
+  }
+  if (cb && events) {
+    cb.onSunDropletDamage?.(state, targetPlayer.id, rep.finalAmount, events);
   }
   return rep.finalAmount;
 }
@@ -508,6 +574,45 @@ export const IMPLEMENTED_STATIC_ENGINE_IDS: ReadonlySet<string> = new Set<string
   'static_engine:double_life_gain',
   'static_engine:ashiok_life_exile',
   'static_engine:planeswalker_loyalty_scripted',
+  // Wave F3 (70 Creatures M-Z)
+  'static_engine:metropolis_reformer_hexproof',
+  'static_engine:metropolis_reformer_damage_lifegain',
+  'static_engine:clone_own_creature',
+  'static_engine:miserys_shadow_exile',
+  'static_engine:naiad_cost_reduction',
+  'static_engine:ninjutsu:{3}{B}',
+  'static_engine:nils_counter_attack_tax',
+  'static_engine:oviya_attacking_opp_trample',
+  'static_engine:enters_with_x_plus1_counters',
+  'static_engine:primordial_hydra_trample',
+  'static_engine:prosper_pact_boon',
+  'static_engine:quilled_sliver_grant',
+  'static_engine:rakdos_cast_restriction',
+  'static_engine:rakdos_cost_reduction',
+  'static_engine:cascade',
+  'static_engine:clone_entered_this_turn',
+  'static_engine:convoke',
+  'static_engine:selfless_squire_prevent_trigger',
+  'static_engine:senu_unblocked_return',
+  'static_engine:setzer_coin_win',
+  'static_engine:unblockable_self',
+  'static_engine:skyhunter_lieutenant_melee',
+  'static_engine:sower_of_discord',
+  'static_engine:protection_multicolored',
+  'static_engine:spellwild_ouphe',
+  'static_engine:steel_golem',
+  'static_engine:stridehangar_thopter_replacement',
+  'static_engine:clone_any_creature',
+  'static_engine:teething_wurmlet_deathtouch',
+  'static_engine:temur_battlecrier_cost',
+  'static_engine:tidal_barracuda_flash',
+  'static_engine:tidal_barracuda_silence',
+  'static_engine:timber_paladin',
+  'static_engine:umbra_mystic',
+  'static_engine:valley_questcaller_lord',
+  'static_engine:voice_of_the_blessed',
+  'static_engine:weeping_angel_combat_shuffle',
+  'static_engine:commander_ninjutsu:{U}{B}',
 ]);
 
 function nextDetId(state: GameState, prefix: string, salt = 0): string {
@@ -539,9 +644,12 @@ function spawnTokens(
   cb: ExtendedRuntimeCallbacks
 ): number {
   const isCreatureTok = spec.typeLine.toLowerCase().includes('creature');
+  const isArtifactTok = spec.typeLine.toLowerCase().includes('artifact');
   const rep = applyTokenReplacements(state, controllerId, spec.count, {
     isCreatureToken: isCreatureTok,
+    isArtifactToken: isArtifactTok,
     tokenName: spec.name,
+    tokenTypeLine: spec.typeLine,
   });
   const esixCopy = rep.replaceWithCopyOf;
   for (let i = 0; i < rep.finalCount; i++) {
@@ -578,6 +686,7 @@ function spawnTokens(
           toughness: extra.toughness,
           colors: extra.colors,
           typeLine: extra.typeLine,
+          keywords: extra.keywords,
           turnNumber: state.turnNumber,
         });
         state.zones.battlefield.push(extraId);
@@ -835,7 +944,8 @@ export function getExtendedSpellCostReduction(
   state: GameState,
   player: PlayerState,
   cardInst: CardInstance,
-  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+  precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
+  targets?: readonly TargetRef[]
 ): number {
   let reduction = 0;
   const nameLower = cardInst.card.name.toLowerCase();
@@ -958,14 +1068,58 @@ export function getExtendedSpellCostReduction(
     const perm = state.cards[id];
     if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
     if (evalMap?.[id]?.abilitiesRemoved) continue;
-    const pName = (evalMap?.[id]?.activeName ?? perm.card.name).toLowerCase();
+    const pName = (evalMap?.[id]?.activeName ?? perm.card.name).trim().toLowerCase();
     const isOwn = perm.controllerId === player.id;
 
     if (pName === 'helm of awakening') {
       reduction += 1;
       continue;
     }
+    // Spellwild Ouphe: Spells that target Spellwild Ouphe cost {2} less to cast (for ANY player!).
+    if (pName === 'spellwild ouphe') {
+      if (targets && targets.some((t) => t.type === 'card' && t.instanceId === id)) {
+        reduction += 2;
+      }
+      continue;
+    }
     if (!isOwn) continue;
+
+    // Naiad of Hidden Coves: During turns other than yours, spells you cast cost {1} less to cast.
+    if (pName === 'naiad of hidden coves') {
+      const activePlayer = state.players[state.activePlayerIndex];
+      if (activePlayer && activePlayer.id !== player.id) {
+        reduction += 1;
+      }
+      continue;
+    }
+    // Temur Battlecrier: During your turn, spells you cast cost {1} less for each creature you control with power 4 or greater.
+    if (pName === 'temur battlecrier') {
+      const activePlayer = state.players[state.activePlayerIndex];
+      if (activePlayer && activePlayer.id === player.id) {
+        for (const cid of state.zones.battlefield) {
+          const c = state.cards[cid];
+          if (!c || isPhasedOut(c) || c.controllerId !== player.id) continue;
+          const isCrea = evalMap?.[cid] ? evalMap[cid].isCreature : isActiveCreature(c, state.turnNumber);
+          if (!isCrea) continue;
+          const pt = getEffectivePowerToughness(state, cid, evalMap);
+          if (pt && pt.power >= 4) reduction += 1;
+        }
+      }
+      continue;
+    }
+    // Rakdos, Lord of Riots: Creature spells you cast cost {1} less to cast for each 1 life your opponents have lost this turn.
+    if (pName === 'rakdos, lord of riots') {
+      if (isCreature(cardInst.card)) {
+        let oppLifeLost = 0;
+        const lostMap = state.turnStats?.lifeLostByPlayer ?? {};
+        for (const p of state.players) {
+          if (p.id === player.id) continue;
+          oppLifeLost += Math.max(lostMap[p.id] ?? 0, p.lifeLostThisTurn ?? 0);
+        }
+        reduction += oppLifeLost;
+      }
+      continue;
+    }
 
     if (pName === "artist's talent") {
       // Level 2 — Noncreature spells you cast cost {1} less to cast (ZERO L1 leak, ZERO double-count!)
@@ -4312,7 +4466,7 @@ export function executeExtendedScriptedHandler(
       const topId = lib[0];
       if (topId) {
         const mv = state.cards[topId]?.card.cmc ?? 0;
-        moveCardToZone(state, topId, 'hand', { events });
+        moveCardToZone(state, topId, 'hand', { revealTo: ['all'], events });
         for (const opp of state.players) {
           if (opp.id !== controllerId && !opp.eliminated && mv > 0) {
             const rep = applyLifeChangeReplacements(state, opp.id, -mv);

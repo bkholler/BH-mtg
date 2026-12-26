@@ -45,6 +45,7 @@ import {
   applyLifeChangeReplacements,
   applyPlayerCounterReplacements,
   applyTokenReplacements,
+  evaluateEnteredTapped,
 } from './replacements';
 import { shuffleArray } from './rng';
 import {
@@ -3010,19 +3011,24 @@ export function validateGoadAttackDeclarations(
       // or an attacker limit (Silent Arbiter / Crawlspace / tapped Mirri) is already satisfied!
       const hasSilentArbiter = state.zones.battlefield.some((bfId) => {
         const p = state.cards[bfId];
-        return Boolean(p && !isPhasedOut(p) && !p.faceDown && p.card.name.trim().toLowerCase() === 'silent arbiter');
+        if (!p || isPhasedOut(p) || p.faceDown) return false;
+        if (layerMap?.[bfId]?.abilitiesRemoved) return false;
+        return (layerMap?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase() === 'silent arbiter';
       });
       if (hasSilentArbiter && declarations.length >= 1) continue;
+      const atkHasCounter = Object.entries(inst.counters).some(([k, v]) => !k.startsWith('__') && v > 0);
       const anyFreeTarget = goad.requiredDefendingPlayerIds.some((defId) => {
         const hasTaxOrCap = state.zones.battlefield.some((bfId) => {
           const p = state.cards[bfId];
           if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== defId) return false;
-          const n = p.card.name.trim().toLowerCase();
+          if (layerMap?.[bfId]?.abilitiesRemoved) return false;
+          const n = (layerMap?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase();
           return (
             n === 'ghostly prison' ||
             n === 'propaganda' ||
             n === 'windborn muse' ||
             n === 'sphere of safety' ||
+            (n === 'nils, discipline enforcer' && atkHasCounter) ||
             (n === 'crawlspace' && declarations.filter((d) => d.defendingPlayerId === defId).length >= 2) ||
             (n === 'mirri, weatherlight duelist' && p.tapped && declarations.filter((d) => d.defendingPlayerId === defId).length >= 1)
           );
@@ -3105,6 +3111,32 @@ export function setMonarch(
     const msg = `${player.name} becomes the Monarch.`;
     outEvents.push(msg);
     appendLog(state, 'system', msg, { actorPlayerId: playerId });
+
+    // Palace Jailer: "exile target creature an opponent controls until an opponent becomes the monarch."
+    for (const exId of [...state.zones.exile]) {
+      const exCard = state.cards[exId];
+      if (!exCard || exCard.zone !== 'exile') continue;
+      const jailerCtrlId = getInternalTagValue(exCard, 'palace_jailer_owner_ctrl');
+      if (!jailerCtrlId || jailerCtrlId === playerId) continue;
+      removeInternalTag(exCard, 'palace_jailer_owner_ctrl');
+      exCard.controllerId = exCard.ownerId;
+      const enterTapped = evaluateEnteredTapped(state, exCard.instanceId).entersTapped;
+      moveCardToZone(state, exCard.instanceId, 'battlefield', {
+        toOwnerId: exCard.ownerId,
+        tapped: enterTapped,
+        events: outEvents,
+        onEnteredBattlefield: (enteredId) => {
+          fireTriggers(state, 'etb', { sourceInstanceId: enteredId, actorPlayerId: exCard.ownerId }, outEvents);
+        },
+      });
+      const retMsg = `Palace Jailer's exile ends (${player.name} became the Monarch): ${exCard.card.name} returns to the battlefield.`;
+      outEvents.push(retMsg);
+      appendLog(state, 'zone', retMsg, {
+        actorPlayerId: exCard.ownerId,
+        cardName: exCard.card.name,
+        instanceId: exCard.instanceId,
+      });
+    }
   }
 
   return {
