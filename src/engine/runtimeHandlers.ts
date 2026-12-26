@@ -53,6 +53,7 @@ import {
   getSpellCopiesCreatedThisTurn,
   getStablePlayerTagAnchor,
   hasNonlandLeftThisTurn,
+  playerCantWinGame,
   moveCardToZone,
   recordCreatureDamagedBySource,
   recordSpellCopyCreatedThisTurn,
@@ -957,7 +958,7 @@ export function getExtendedSpellCostReduction(
     const perm = state.cards[id];
     if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
     if (evalMap?.[id]?.abilitiesRemoved) continue;
-    const pName = perm.card.name.toLowerCase();
+    const pName = (evalMap?.[id]?.activeName ?? perm.card.name).toLowerCase();
     const isOwn = perm.controllerId === player.id;
 
     if (pName === 'helm of awakening') {
@@ -4522,7 +4523,7 @@ export function executeExtendedScriptedHandler(
         events.push(msg);
         appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: "Thassa's Oracle" });
       }
-      if (dev >= lib.length) {
+      if (dev >= lib.length && !playerCantWinGame(state, controllerId)) {
         state.winnerIds = [controllerId];
         state.status = 'finished';
         const winMsg = `${controller.name} wins the game via Thassa's Oracle (devotion ${dev} >= library ${lib.length})!`;

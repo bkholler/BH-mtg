@@ -1279,6 +1279,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             inst.notes.includes('abilities_removed_eot:') ||
             inst.notes.includes('abilities_removed_until_next_turn:') ||
             inst.notes.includes('base_pt_until_next_turn:') ||
+            inst.notes.includes('indestructible_eot:') ||
             inst.notes.includes('indestructible_until_next_turn:')))
       ) {
         return true;
@@ -1330,6 +1331,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             perm.notes.includes('abilities_removed_eot:') ||
             perm.notes.includes('abilities_removed_until_next_turn:') ||
             perm.notes.includes('base_pt_until_next_turn:') ||
+            perm.notes.includes('indestructible_eot:') ||
             perm.notes.includes('indestructible_until_next_turn:'))
       )
     ) {
@@ -1410,6 +1412,7 @@ export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
             perm.notes.includes('abilities_removed') ||
             perm.notes.includes('curious_colossus:') ||
             perm.notes.includes('base_pt_until_next_turn:') ||
+            perm.notes.includes('indestructible_eot:') ||
             perm.notes.includes('indestructible_until_next_turn:') ||
             perm.notes.includes('dress_down') ||
             perm.notes.includes('elk'))

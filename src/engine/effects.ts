@@ -61,8 +61,13 @@ import {
   buildF2TriggeredTargets,
   checkF2EndBlazeDeathTrigger,
   fireF2ExileFromLibOrGyTriggers,
+  isStackSpellAdventure,
+  isStackSpellCreature,
+  isStackSpellInstant,
+  isStackSpellSorcery,
   matchesF2Trigger,
   recordNoncombatDamageToOpponent,
+  registerF2RuntimeHooks,
 } from './fdtomlinSpellsCreaturesA';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import { parseManaCost } from './mana';
@@ -164,6 +169,19 @@ let wardEnforcementHook:
       layerMap?: Record<string, ComputedCardCharacteristics> | null
     ) => boolean)
   | null = null;
+
+registerF2RuntimeHooks({
+  getTriggerCopies: (state, perm, condition, sourceInstanceId, actorPlayerId, lm) =>
+    computeTriggerCopies(
+      state,
+      perm,
+      condition,
+      { sourceInstanceId, actorPlayerId },
+      false,
+      lm !== undefined ? () => lm : undefined
+    ),
+  isSpellUncounterable,
+});
 
 export function registerWardEnforcementHook(
   hook: (
@@ -4706,20 +4724,17 @@ function computeTriggerCopies(
     /\bwhenever\s+you\s+play\s+a\s+land\b/i.test(eff?.description ?? '');
   let copies = 1;
   let suppressorLayerMap: Record<string, ComputedCardCharacteristics> | null | undefined;
+  const boardHasLayers = hasActiveLayerEffects(state);
 
   for (const bid of state.zones.battlefield) {
     const b = state.cards[bid];
     if (!b || b.faceDown) continue;
-    const bName = b.card.name.toLowerCase();
-    if (!TRIGGER_DOUBLER_NAMES.has(bName)) continue;
     if (isPhasedOut(b)) continue;
-    if (suppressorLayerMap === undefined) {
-      suppressorLayerMap = getLayerMap
-        ? getLayerMap()
-        : boardMayHaveAbilityRemoval(state)
-          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-          : null;
+    if (suppressorLayerMap === undefined && (boardHasLayers || boardMayHaveAbilityRemoval(state))) {
+      suppressorLayerMap = getLayerMap ? getLayerMap() : evaluateContinuousEffects(state, { battlefieldOnly: true });
     }
+    const bName = (suppressorLayerMap?.[bid]?.activeName ?? b.card.name).trim().toLowerCase();
+    if (!TRIGGER_DOUBLER_NAMES.has(bName)) continue;
     if (suppressorLayerMap?.[bid]?.abilitiesRemoved) continue;
 
     // Symmetric creature ETB / dies trigger suppressors (Hushbringer, Torpor Orb, Hushwing Gryff, Tocatli Honor Guard, Doorkeeper Thrull)
@@ -4814,10 +4829,12 @@ function computeTriggerCopies(
       }
     } else if (
       bName === 'delney, streetwise lookout' &&
-      isCreature(perm.card) &&
+      (isSelfDiesPath
+        ? (perm.lastKnownInfo !== undefined ? perm.lastKnownInfo.isCreature : isCreature(perm.card))
+        : (suppressorLayerMap?.[perm.instanceId]?.isCreature ?? isActiveCreature(perm, state.turnNumber))) &&
       ((isSelfDiesPath
-        ? parsePrintedPower(perm.card.power)
-        : getEffectivePowerToughness(state, perm.instanceId, getLayerMap ? getLayerMap() : undefined)?.power) ?? 99) <= 2
+        ? (perm.lastKnownInfo !== undefined ? perm.lastKnownInfo.power : parsePrintedPower(perm.card.power))
+        : getEffectivePowerToughness(state, perm.instanceId, getLayerMap ? getLayerMap() : suppressorLayerMap)?.power) ?? 99) <= 2
     ) {
       copies += 1;
     } else if (
@@ -4932,7 +4949,7 @@ function buildTriggeredTargets(
   }
 
   if (eff.id.startsWith('f2_')) {
-    const f2Targets = buildF2TriggeredTargets(eff, context);
+    const f2Targets = buildF2TriggeredTargets(state, perm, eff, context);
     if (f2Targets !== null) return f2Targets;
   }
   const targets: TargetRef[] = [];
@@ -5295,7 +5312,7 @@ export function fireTapOpponentCreatureTriggers(
     const perm = state.cards[bfId];
     if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
     if (layerMap?.[bfId]?.abilitiesRemoved) continue;
-    const n = perm.card.name.trim().toLowerCase();
+    const n = (layerMap?.[bfId]?.activeName ?? perm.card.name).trim().toLowerCase();
 
     if (
       !options?.fromAttacking &&
@@ -5379,24 +5396,34 @@ export function fireTapOpponentCreatureTriggers(
         );
       }
     } else if (n === "gideon's avenger" && tappedIsCreature && tapped.controllerId !== perm.controllerId) {
-      const rep = applyCounterReplacements(state, bfId, '+1/+1', 1, 'effect', {
-        actingPlayerId: perm.controllerId,
-      });
-      if (rep.finalAmount > 0) {
-        perm.counters['+1/+1'] = (perm.counters['+1/+1'] ?? 0) + rep.finalAmount;
-        events.push(`Gideon's Avenger gets ${rep.finalAmount} +1/+1 counter(s).`);
-        fireTriggers(
-          state,
-          'counters_put',
-          {
-            sourceInstanceId: bfId,
-            actorPlayerId: perm.controllerId,
-            counterType: '+1/+1',
-            counterAmount: rep.finalAmount,
-            xValue: rep.finalAmount,
-          },
-          events
-        );
+      const avengerCopies = computeTriggerCopies(
+        state,
+        perm,
+        'upkeep',
+        { sourceInstanceId: bfId, actorPlayerId: perm.controllerId },
+        false,
+        () => layerMap
+      );
+      for (let gi = 0; gi < avengerCopies; gi++) {
+        const rep = applyCounterReplacements(state, bfId, '+1/+1', 1, 'effect', {
+          actingPlayerId: perm.controllerId,
+        });
+        if (rep.finalAmount > 0) {
+          perm.counters['+1/+1'] = (perm.counters['+1/+1'] ?? 0) + rep.finalAmount;
+          events.push(`Gideon's Avenger gets ${rep.finalAmount} +1/+1 counter(s).`);
+          fireTriggers(
+            state,
+            'counters_put',
+            {
+              sourceInstanceId: bfId,
+              actorPlayerId: perm.controllerId,
+              counterType: '+1/+1',
+              counterAmount: rep.finalAmount,
+              xValue: rep.finalAmount,
+            },
+            events
+          );
+        }
       }
     } else if (
       !options?.fromAttacking &&
@@ -6349,6 +6376,32 @@ export function fireTriggers(
                 setInternalTag(anchor, `etb_enter_${stackItem.id}`, trackEnteringCreatureId);
               }
             }
+            if (
+              condition === 'etb' &&
+              (eff.id === 'f2_angel_of_serenity_etb' || eff.id === 'f2_deputy_of_detention_etb')
+            ) {
+              const anchor = getPlayerAnchorCard(state, perm.controllerId) ?? tagTarget;
+              const etbSeqNow = getInternalTagValue(perm, 'etb_seq') ?? String(state.actionSequence);
+              if (anchor) {
+                setInternalTag(anchor, `f2_etb_seq_${stackItem.id}`, etbSeqNow);
+              }
+            }
+            if (eff.id === 'f2_archmage_of_echoes_cast' && context.spellStackItemId) {
+              const liveSpell = state.stack.find((s) => s.id === context.spellStackItemId);
+              const anchor = getPlayerAnchorCard(state, perm.controllerId) ?? tagTarget;
+              if (liveSpell && anchor) {
+                const lkiPayload = encodeURIComponent(
+                  JSON.stringify({
+                    cardId: liveSpell.sourceInstanceId,
+                    cardName: liveSpell.cardName,
+                    targets: liveSpell.targets,
+                    chosenModes: liveSpell.chosenModes,
+                    xValue: liveSpell.xValue,
+                  })
+                );
+                setInternalTag(anchor, `archmage_lki_${stackItem.id}`, lkiPayload);
+              }
+            }
             if (isTysTrigger && context.spellStackItemId) {
               const liveSpell = state.stack.find((s) => s.id === context.spellStackItemId);
               const anchor = getPlayerAnchorCard(state, perm.controllerId) ?? tagTarget;
@@ -6684,6 +6737,16 @@ export function fireTriggers(
                 deadCard.lastKnownInfo ? deadCard.lastKnownInfo.power : parseStatNumber(deadCard.card.power)
               );
 
+        const selfDiesTargets: TargetRef[] = [];
+        if (eff.id === 'f2_jackdaw_savior_dies') {
+          const gy = state.zones.graveyards[controllerId] ?? [];
+          const cand = gy
+            .filter((id) => id !== deadCard.instanceId)
+            .map((id) => state.cards[id])
+            .filter((c): c is CardInstance => Boolean(c && isCreature(c.card) && (c.card.cmc ?? 0) < selfDiesXValue))
+            .sort((a, b) => (b.card.cmc ?? 0) - (a.card.cmc ?? 0))[0];
+          if (cand) selfDiesTargets.push({ type: 'card', instanceId: cand.instanceId });
+        }
         for (let sdc = 0; sdc < selfDiesCopies; sdc++) {
           if (state.stack.length > 40) break;
           const stackItem: StackItem = {
@@ -6694,7 +6757,7 @@ export function fireTriggers(
             cardName: deadCard.card.name,
             card: deadCard.card,
             abilityText: eff.description,
-            targets: eff.id === 'f2_jackdaw_savior_dies' ? [{ type: 'card', instanceId: deadCard.instanceId }] : [],
+            targets: selfDiesTargets.map((t) => ({ ...t })),
             xValue: selfDiesXValue,
             automationTier: eff.tier,
             compiledEffects: [eff],
@@ -7005,7 +7068,7 @@ export function fireTriggers(
             : /\bpower\b/.test(dLow)
               ? Math.max(0, leftCard.lastKnownInfo ? leftCard.lastKnownInfo.power : parseStatNumber(leftCard.card.power))
               : undefined;
-        // CR 400.7: Snapshot Oblivion Ring's linked exiled card onto the LTB trigger StackItem before blink re-entry clears `oring_exiled_id`!
+        // CR 400.7: Snapshot Oblivion Ring & Angel of Serenity linked exiled cards onto the LTB trigger StackItem before blink re-entry!
         const selfLtbTargets: TargetRef[] = [];
         const oringExiledId = getInternalTagValue(leftCard, 'oring_exiled_id');
         if (
@@ -7013,6 +7076,17 @@ export function fireTriggers(
           eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'v4:f1_oring_return')
         ) {
           selfLtbTargets.push({ type: 'card', instanceId: oringExiledId });
+        }
+        if (eff.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'f2:angel_of_serenity_ltb')) {
+          const leftEtbSeq = leftCard.lastKnownInfo?.etbSeq;
+          for (const exId of state.zones.exile) {
+            const exCard = state.cards[exId];
+            const link = exCard ? getInternalTagValue(exCard, 'angel_serenity_exiled_by') : null;
+            if (!exCard || !link) continue;
+            if (link === leftCard.instanceId || (leftEtbSeq && link === `${leftCard.instanceId}@${leftEtbSeq}`)) {
+              selfLtbTargets.push({ type: 'card', instanceId: exId });
+            }
+          }
         }
         for (let lc = 0; lc < copies; lc++) {
           if (state.stack.length > 40) break;
@@ -8765,8 +8839,7 @@ function executeAction(
         const countered = state.stack[targetIdx];
         if (
           act.target === 'target_noncreature_spell' &&
-          countered.card &&
-          isCreature(countered.card)
+          isStackSpellCreature(state, countered)
         ) {
           return undefined;
         }
@@ -9379,7 +9452,7 @@ function hasAnyLegalTargetOnResolution(
   effects: CompiledCardEffect[]
 ): boolean {
   if (stackItem.targets.length === 0) return true;
-  const reqKind = itemCardForTargetKind(stackItem, effects);
+  const reqKind = itemCardForTargetKind(state, stackItem, effects);
   // CR 115.10a / 608.2b: Untargeted triggered abilities (whose text never says "target", e.g. Ratadrabik,
   // Miirym, Gonti, Kediss — where `targets` carries triggering-object LKI/context) NEVER fizzle!
   if (stackItem.kind === 'triggered_ability') {
@@ -9387,9 +9460,24 @@ function hasAnyLegalTargetOnResolution(
     if (!explicitlyTargets) return true;
   }
   let resLayerMap: Record<string, ComputedCardCharacteristics> | null | undefined;
+  const isAdvSpell = isStackSpellAdventure(state, stackItem);
+  const isAngelSerenityEtb = effects.some((e) =>
+    e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'f2:angel_of_serenity_etb')
+  );
+  const isPettyTheft = effects.some((e) =>
+    e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'f2:petty_theft')
+  );
+  const isGyInstSorcSpell = effects.some((e) =>
+    e.actions.some((a) => a.type === 'scripted_handler' && (a.scriptId === 'f2:bubble_up' || a.scriptId === 'f2:surge_to_victory'))
+  );
   for (const ref of stackItem.targets) {
     if (ref.type === 'player') {
-      if (state.players.some((p) => p.id === ref.playerId && !p.eliminated)) return true;
+      if (
+        state.players.some((p) => p.id === ref.playerId && !p.eliminated) &&
+        canTargetPlayer(state, ref.playerId, stackItem.controllerId)
+      ) {
+        return true;
+      }
     } else if (ref.type === 'stack') {
       const sItem = state.stack.find((s) => s.id === ref.stackItemId);
       if (sItem) {
@@ -9416,20 +9504,26 @@ function hasAnyLegalTargetOnResolution(
           continue;
         }
         if (sItem.kind !== 'spell') continue;
-        if (reqKind === 'noncreature_spell' && sItem.card && isCreature(sItem.card)) continue;
-        if (reqKind === 'sorcery_spell' && (!sItem.card || !isSorcery(sItem.card))) continue;
-        if (reqKind === 'instant_spell' && (!sItem.card || !isInstant(sItem.card))) continue;
+        if (reqKind === 'noncreature_spell' && isStackSpellCreature(state, sItem)) continue;
+        if (reqKind === 'sorcery_spell' && !isStackSpellSorcery(state, sItem)) continue;
+        if (reqKind === 'instant_spell' && !isStackSpellInstant(state, sItem)) continue;
         return true;
       }
     } else if (ref.type === 'card') {
       const card = state.cards[ref.instanceId];
       if (!card) continue;
+      if (isAngelSerenityEtb && card.zone === 'graveyard' && isCreature(card.card)) {
+        return true;
+      }
       if (
         reqKind === 'graveyard_card' ||
         reqKind === 'own_graveyard_creature' ||
         reqKind === 'any_graveyard_creature'
       ) {
         if (card.zone !== 'graveyard') continue;
+        if (isGyInstSorcSpell && (card.ownerId !== stackItem.controllerId || (!isInstant(card.card) && !isSorcery(card.card)))) {
+          continue;
+        }
         if (reqKind === 'own_graveyard_creature' && (card.ownerId !== stackItem.controllerId || !isCreature(card.card))) {
           continue;
         }
@@ -9444,13 +9538,16 @@ function hasAnyLegalTargetOnResolution(
       if (!canTargetPermanent(state, ref.instanceId, stackItem.controllerId, resLayerMap)) continue;
       if (stackItem.kind === 'spell' && stackItem.card) {
         const tgtKws = getEffectiveKeywords(state, ref.instanceId, resLayerMap);
+        const spellIsInst = isAdvSpell ? isStackSpellInstant(state, stackItem) : isInstant(stackItem.card);
+        const spellIsSorc = isAdvSpell ? isStackSpellSorcery(state, stackItem) : isSorcery(stackItem.card);
         if (
-          (isInstant(stackItem.card) && hasKeyword(tgtKws, 'protection from instants')) ||
-          (isSorcery(stackItem.card) && hasKeyword(tgtKws, 'protection from sorceries'))
+          (spellIsInst && hasKeyword(tgtKws, 'protection from instants')) ||
+          (spellIsSorc && hasKeyword(tgtKws, 'protection from sorceries'))
         ) {
           continue;
         }
       }
+      if (isPettyTheft && card.controllerId === stackItem.controllerId) continue;
       const chars = resLayerMap?.[card.instanceId];
       const isCrea = chars ? chars.isCreature : isActiveCreature(card, state.turnNumber);
       const isArt = chars ? chars.isArtifact : isArtifact(card.card);
@@ -9488,11 +9585,16 @@ function hasAnyLegalTargetOnResolution(
   return false;
 }
 
-function itemCardForTargetKind(stackItem: StackItem, effects: CompiledCardEffect[]): RequiredTargetKind | null {
+function itemCardForTargetKind(
+  state: GameState,
+  stackItem: StackItem,
+  effects: CompiledCardEffect[]
+): RequiredTargetKind | null {
   const includeTriggered = stackItem.kind === 'triggered_ability';
   const includeActivated = stackItem.kind === 'activated_ability';
   if (stackItem.card && stackItem.kind === 'spell') {
-    return getRequiredTargetKindForCard(stackItem.card, effects, includeTriggered, includeActivated);
+    const isAdvCast = isStackSpellAdventure(state, stackItem);
+    return getRequiredTargetKindForCard(stackItem.card, effects, includeTriggered, includeActivated, isAdvCast);
   }
   return getRequiredTargetKind(effects, includeTriggered, includeActivated);
 }
@@ -10210,30 +10312,47 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
           removeInternalTag(cardInst, 'cast_from_hand');
           if (getInternalTagValue(cardInst, 'evoke_cast') === '1') {
             removeInternalTag(cardInst, 'evoke_cast');
-            setInternalTag(cardInst, 'evoke_pending', '1');
-            if (state.stack.length <= 40) {
-              state.stack.push({
-                id: `stk_evoke_sac_${state.actionSequence}_${state.stack.length + 1}_${enteredId}`,
-                kind: 'triggered_ability',
-                sourceInstanceId: enteredId,
-                controllerId: item.controllerId,
-                cardName: cardInst.card.name,
-                card: cardInst.card,
-                abilityText: `Evoke — When ${cardInst.card.name} enters, if its evoke cost was paid, its controller sacrifices it.`,
-                targets: [],
-                automationTier: 'scripted',
-                compiledEffects: [
-                  {
-                    id: `evoke_sac_${enteredId}`,
-                    timing: 'triggered',
-                    trigger: 'etb',
-                    actions: [{ type: 'scripted_handler', scriptId: 'evoke_sacrifice' }],
-                    description: `Sacrifice ${cardInst.card.name} (Evoke).`,
-                    tier: 'scripted',
-                  },
-                ],
-                createdAtTurn: state.turnNumber,
-              });
+            const evokeLayerMap =
+              hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+                ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+                : null;
+            const evokeNoAbilities = Boolean(evokeLayerMap?.[enteredId]?.abilitiesRemoved);
+            if (!evokeNoAbilities) {
+              const evokeCopies = computeTriggerCopies(
+                state,
+                cardInst,
+                'etb',
+                { sourceInstanceId: enteredId, actorPlayerId: item.controllerId },
+                false,
+                () => evokeLayerMap
+              );
+              if (evokeCopies > 0) {
+                setInternalTag(cardInst, 'evoke_pending', '1');
+                for (let ei = 0; ei < evokeCopies && state.stack.length <= 40; ei++) {
+                  state.stack.push({
+                    id: `stk_evoke_sac_${state.actionSequence}_${state.stack.length + 1}_${enteredId}${ei > 0 ? `_d${ei}` : ''}`,
+                    kind: 'triggered_ability',
+                    sourceInstanceId: enteredId,
+                    controllerId: item.controllerId,
+                    cardName: cardInst.card.name,
+                    card: cardInst.card,
+                    abilityText: `Evoke — When ${cardInst.card.name} enters, if its evoke cost was paid, its controller sacrifices it.`,
+                    targets: [],
+                    automationTier: 'scripted',
+                    compiledEffects: [
+                      {
+                        id: `evoke_sac_${enteredId}`,
+                        timing: 'triggered',
+                        trigger: 'etb',
+                        actions: [{ type: 'scripted_handler', scriptId: 'evoke_sacrifice' }],
+                        description: `Sacrifice ${cardInst.card.name} (Evoke).`,
+                        tier: 'scripted',
+                      },
+                    ],
+                    createdAtTurn: state.turnNumber,
+                  });
+                }
+              }
             }
           }
           fireTriggers(
@@ -10621,13 +10740,15 @@ export function getRequiredTargetKindForCard(
   card: CardData,
   effects: CompiledCardEffect[],
   includeTriggered = false,
-  includeActivated = false
+  includeActivated = false,
+  isAdventureCast = false
 ): RequiredTargetKind | null {
   if (!includeTriggered && !includeActivated && isAura(card)) {
     return getAuraRequiredTargetKind(card);
   }
-  // Adventure permanent front-face casts (e.g. Two-Handed Axe // Sweeping Cleave) never require cast targets
-  if (!includeTriggered && !includeActivated && card.typeLine.toLowerCase().includes('adventure')) {
+  // Adventure permanent front-face casts (e.g. Two-Handed Axe // Sweeping Cleave) never require cast targets,
+  // whereas Adventure Instant/Sorcery casts (`isAdventureCast === true`) DO require targets from their Adventure effects!
+  if (!isAdventureCast && !includeTriggered && !includeActivated && card.typeLine.toLowerCase().includes('adventure')) {
     const frontTl = (card.cardFaces?.[0]?.typeLine ?? card.typeLine.split('//')[0] ?? '').toLowerCase();
     if (
       frontTl.includes('creature') ||

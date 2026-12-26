@@ -73,6 +73,8 @@ import {
   executeFdtomlinWaveF2Handler,
   fireF2CreatureDamagedHooks,
   getRequiredTargetForF2ScriptId,
+  getTurnNoncombatDamageToOpponents,
+  HANDLED_F2_SCRIPT_IDS,
   recordNoncombatDamageToOpponent,
 } from './fdtomlinSpellsCreaturesA';
 import {
@@ -81,6 +83,7 @@ import {
   canTargetPlayer,
   checkWinCondition,
   eliminatePlayer,
+  playerCantWinGame,
   getCardsDrawnThisTurn,
   getDescendedThisTurn,
   getInstantSorceriesCastThisTurn,
@@ -1253,7 +1256,7 @@ function isRecognizedInnerScriptId(scriptId: string, depth = 0): boolean {
     return trimmed.slice('v4:noop:'.length).trim().length > 0;
   }
   if (trimmed.startsWith('f2:')) {
-    return trimmed.slice(3).trim().length > 0;
+    return HANDLED_F2_SCRIPT_IDS.has(trimmed);
   }
   if (trimmed.startsWith('v4:')) {
     const cmd = trimmed.split(':')[1] ?? '';
@@ -5595,11 +5598,9 @@ export function evaluateDynamicCostReduction(
       } else if (/amount\s+of\s+life\s+you\s+gained\s+this\s+turn/i.test(xPhrase)) {
         reduction += Math.max(0, state.turnStats?.lifeGainedByPlayer?.[player.id] ?? 0);
       } else if (/noncombat\s+damage\s+dealt\s+to\s+your\s+opponents\s+this\s+turn/i.test(xPhrase)) {
-        let oppLost = 0;
-        for (const p of state.players) {
-          if (p.id !== player.id) oppLost += Math.max(0, state.turnStats?.lifeLostByPlayer?.[p.id] ?? 0);
+        if (!skipExt) {
+          reduction += getTurnNoncombatDamageToOpponents(state, player.id);
         }
-        reduction += oppLost;
       } else if (/cards\s+in\s+your\s+graveyard\s+that\s+are\s+instant/i.test(xPhrase)) {
         reduction += (state.zones.graveyards[player.id] ?? []).filter((id) => {
           const c = state.cards[id];
@@ -8943,12 +8944,13 @@ function executeImpulse(
           : state.players.filter((p) => p.id === controllerId && !p.eliminated);
 
   let exiled = 0;
+  const batchKeys = new Set<string>();
   for (const p of players) {
     for (let i = 0; i < amount; i++) {
       const topId = state.zones.libraries[p.id]?.[0];
       if (!topId) break;
       const inst = state.cards[topId];
-      moveCardToZone(state, topId, 'exile', { events });
+      moveCardToZone(state, topId, 'exile', { events, batchedGyLeaveKeys: batchKeys });
       if (inst && inst.zone === 'exile') {
         setInternalTag(inst, 'impulse_playable', `${controllerId}@${state.turnNumber + 1}`);
       }
@@ -12000,7 +12002,7 @@ function executeDynamicInternal(
 
       case 'simic_ascendancy_upkeep': {
         if (!sourceInst || sourceInst.zone !== 'battlefield') return true;
-        if ((sourceInst.counters['growth'] ?? 0) >= 20) {
+        if ((sourceInst.counters['growth'] ?? 0) >= 20 && !playerCantWinGame(state, controllerId)) {
           state.status = 'finished';
           state.winnerId = controllerId;
           const msg = `${controller.name} wins the game with Simic Ascendancy (20+ growth counters)!`;
@@ -12070,7 +12072,7 @@ function executeDynamicInternal(
           if (!c || isPhasedOut(c) || c.controllerId !== controllerId) continue;
           if (lm?.[bid] ? lm[bid].isArtifact : isArtifact(c.card)) ownArts++;
         }
-        if (ownArts >= 20) {
+        if (ownArts >= 20 && !playerCantWinGame(state, controllerId)) {
           state.status = 'finished';
           state.winnerId = controllerId;
           const msg = `${controller.name} wins the game with Hellkite Tyrant (${ownArts} artifacts)!`;
@@ -12275,10 +12277,18 @@ function executeDynamicInternal(
       }
 
       case 'high_tide': {
-        // High Tide: do NOT dump fake mana immediately on cast; mark active turn flag!
-        const anchor = sourceInst ?? getPlayerTagAnchor(state, controllerId);
+        // High Tide: stack multiple resolutions on the same turn (`${turn}:${count}`) so each copy adds +{U} per Island!
+        const anchor = getStablePlayerTagAnchor(state, controllerId) ?? sourceInst ?? getPlayerTagAnchor(state, controllerId);
         if (anchor) {
-          setInternalTag(anchor, 'high_tide_turn', String(state.turnNumber));
+          const turnStr = String(state.turnNumber);
+          const prevRaw = getInternalTagValue(anchor, 'high_tide_turn');
+          let prevCount = 0;
+          if (prevRaw === turnStr) {
+            prevCount = 1;
+          } else if (prevRaw && prevRaw.startsWith(`${turnStr}:`)) {
+            prevCount = parseInt(prevRaw.slice(turnStr.length + 1), 10) || 0;
+          }
+          setInternalTag(anchor, 'high_tide_turn', `${turnStr}:${prevCount + 1}`);
         }
         events.push('High Tide active until end of turn: Islands add an additional {U} when tapped for mana.');
         return true;
@@ -15893,7 +15903,7 @@ function executeDynamicInternal(
       }
 
       case 'felidar_sovereign': {
-        if (controller.life >= 40) {
+        if (controller.life >= 40 && !playerCantWinGame(state, controllerId)) {
           state.status = 'finished';
           state.winnerId = controllerId;
           state.winnerIds = [controllerId];
@@ -16898,7 +16908,7 @@ function executeDynamicInternal(
       }
 
       case 'triskaidekaphile_upkeep': {
-        if ((state.zones.hands[controllerId]?.length ?? 0) === 13) {
+        if ((state.zones.hands[controllerId]?.length ?? 0) === 13 && !playerCantWinGame(state, controllerId)) {
           state.status = 'finished';
           state.winnerId = controllerId;
           state.winnerIds = [controllerId];

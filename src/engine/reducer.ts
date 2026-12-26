@@ -111,6 +111,11 @@ import {
   getF2SpreeOrTieredSpec,
   getForetellCost,
   isAdventureCard,
+  isStackSpellCreature,
+  isStackSpellInstant,
+  isStackSpellInstantOrSorcery,
+  isStackSpellSorcery,
+  registerF2RuntimeHooks,
 } from './fdtomlinSpellsCreaturesA';
 import { evaluateCardCharacteristics, evaluateContinuousEffects } from './layers';
 import {
@@ -1956,6 +1961,49 @@ registerWardEnforcementHook((state, actorPlayerId, targets, stackItem, events, l
   return enforceWardOnTargets(state, actor, targets, stackItem, events, layerMap);
 });
 
+registerF2RuntimeHooks({
+  checkFreeCastLegality: (state, controllerId, cardInst) => {
+    const lm =
+      hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+    if (getPlayerCastOrActivateRestriction(state, controllerId, 'cast', cardInst, lm, false)) {
+      return { allowed: false, targets: [] };
+    }
+    if (getF2CastTimingError(state, controllerId, cardInst.card)) {
+      return { allowed: false, targets: [] };
+    }
+    const compiled = compileCard(cardInst.card);
+    const reqTarget = getRequiredTargetKindForCard(cardInst.card, compiled.effects, false, false, false);
+    if (!reqTarget) {
+      return { allowed: true, targets: [] };
+    }
+    const legal = getLegalTargetsForCardSpell(state, controllerId, cardInst, reqTarget, lm, undefined, false);
+    if (legal.length === 0) {
+      return { allowed: false, targets: [] };
+    }
+    return { allowed: true, targets: [legal[0]] };
+  },
+  recordSpellCast: (state, controllerId, card) => {
+    const p = state.players.find((pl) => pl.id === controllerId);
+    if (p) {
+      p.cardsCastThisTurn = (p.cardsCastThisTurn ?? 0) + 1;
+    }
+    recordTurnSpellCast(state, controllerId);
+    if (isInstant(card) || isSorcery(card)) {
+      recordInstantSorceryCastThisTurn(state, controllerId);
+    }
+  },
+  fireSpellCastTriggers: (state, controllerId, spellCard, events) => {
+    fireTriggers(
+      state,
+      'cast_spell',
+      { actorPlayerId: controllerId, spellCard, castFromZone: 'exile', manaSpent: 0 },
+      events
+    );
+  },
+});
+
 /** Detect special non-tap or token/artifact/food-tapping `mana_ability` entries handled directly in ACTIVATE_ABILITY (Vivi, Baylen, Urza LHA, Hazel, Cabbage Merchant). */
 function getSpecialDirectManaKind(
   perm: CardInstance,
@@ -2283,7 +2331,8 @@ function getPlayerCastOrActivateRestriction(
   playerId: string,
   kind: 'cast' | 'activate' | 'land',
   subjectCard?: CardInstance,
-  layerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+  layerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
+  isAdventureCast = false
 ): string | null {
   const activePlayer = state.players[state.activePlayerIndex];
 
@@ -2329,8 +2378,8 @@ function getPlayerCastOrActivateRestriction(
     }
   }
 
-  // Single Combat: players can't cast creature or planeswalker spells until caster's next turn
-  if (kind === 'cast' && subjectCard && (isCreature(subjectCard.card) || isPlaneswalker(subjectCard.card))) {
+  // Single Combat: players can't cast creature or planeswalker spells until caster's next turn (Adventure spells are Instant/Sorcery!)
+  if (kind === 'cast' && subjectCard && !isAdventureCast && (isCreature(subjectCard.card) || isPlaneswalker(subjectCard.card))) {
     for (const id in state.cards) {
       const c = state.cards[id];
       if (!c.notes || !c.notes.includes('__cant_cast_creature_pw_until:')) continue;
@@ -2375,6 +2424,23 @@ function getPlayerCastOrActivateRestriction(
         if (enchPid === playerId && (casterPlayer?.cardsCastThisTurn ?? 0) >= 1) {
           return "Enchanted player can't cast more than one spell each turn (Curse of Exhaustion).";
         }
+      }
+      if (
+        (pName === 'rule of law' ||
+          pName === 'arcane laboratory' ||
+          pName === 'eidolon of rhetoric' ||
+          pName === 'archon of emeria') &&
+        (casterPlayer?.cardsCastThisTurn ?? 0) >= 1
+      ) {
+        return `Each player can't cast more than one spell each turn (${p.card.name}).`;
+      }
+      if (
+        pName === 'drannith magistrate' &&
+        p.controllerId !== playerId &&
+        subjectCard &&
+        subjectCard.zone !== 'hand'
+      ) {
+        return "Your opponents can't cast spells from anywhere other than their hands (Drannith Magistrate).";
       }
     }
     for (const id of state.zones.battlefield) {
@@ -3269,12 +3335,20 @@ export function getExilePlayPermission(
     }
   }
 
-  // 2. Generic free-cast exile tag (`free_cast_exile`: `${playerId}@${expiresTurn|forever}` — spells only, NOT lands!)
+  // 2. Generic free-cast exile tag (`free_cast_exile`: `${playerId}@${expiresTurn|forever}` — also allows lands if `impulse_playable` matches, e.g. Fallen Shinobi!)
   const freeExile = getInternalTagValue(cardInst, 'free_cast_exile');
   if (freeExile) {
     const [ctrlId, exp] = freeExile.split('@');
     if (ctrlId === player.id && (!exp || exp === 'forever' || state.turnNumber <= Number(exp))) {
-      return { allowed: true, allowLand: false, freeCast: true, anyMana: true };
+      const impTag = getInternalTagValue(cardInst, 'impulse_playable');
+      const allowLandFromImpulse = Boolean(
+        impTag &&
+          (() => {
+            const [iCtrl, iExp] = impTag.split('@');
+            return iCtrl === player.id && (!iExp || iExp === 'forever' || state.turnNumber <= Number(iExp));
+          })()
+      );
+      return { allowed: true, allowLand: allowLandFromImpulse, freeCast: true, anyMana: true };
     }
   }
 
@@ -4012,7 +4086,7 @@ export function computeEffectiveSpellCost(
     const p = state.cards[bfId];
     if (!p || isPhasedOut(p) || p.faceDown || p.controllerId === player.id) continue;
     if (resolvedLayers?.[bfId]?.abilitiesRemoved) continue;
-    const pName = p.card.name.trim().toLowerCase();
+    const pName = (resolvedLayers?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase();
     if (pName === 'grand arbiter augustin iv') {
       spellTax += 1;
     } else if (
@@ -4210,9 +4284,9 @@ export function getLegalTargetsForKind(
       const item = state.stack[i];
       if (excludeStackItemId && item.id === excludeStackItemId) continue;
       if (kind !== 'spell_or_ability' && item.kind !== 'spell') continue;
-      if (kind === 'noncreature_spell' && item.card && isCreature(item.card)) continue;
-      if (kind === 'sorcery_spell' && (!item.card || !isSorcery(item.card))) continue;
-      if (kind === 'instant_spell' && (!item.card || !isInstant(item.card))) continue;
+      if (kind === 'noncreature_spell' && isStackSpellCreature(state, item)) continue;
+      if (kind === 'sorcery_spell' && !isStackSpellSorcery(state, item)) continue;
+      if (kind === 'instant_spell' && !isStackSpellInstant(state, item)) continue;
       refs.push({ type: 'stack', stackItemId: item.id });
     }
     return refs;
@@ -4323,12 +4397,7 @@ function matchesF2SpellTargetRestriction(
     if (ref.type !== 'stack') return false;
     const sItem = state.stack.find((s) => s.id === ref.stackItemId);
     if (!sItem || sItem.kind !== 'spell' || !sItem.card) return false;
-    const srcCard = sItem.sourceInstanceId ? state.cards[sItem.sourceInstanceId] : undefined;
-    return (
-      isInstant(sItem.card) ||
-      isSorcery(sItem.card) ||
-      Boolean(srcCard && getInternalTagValue(srcCard, 'casting_adventure') === '1')
-    );
+    return isStackSpellInstantOrSorcery(state, sItem);
   }
   if (
     nameLow === 'surge to victory' ||
@@ -4337,6 +4406,11 @@ function matchesF2SpellTargetRestriction(
     if (ref.type !== 'card') return false;
     const c = state.cards[ref.instanceId];
     return Boolean(c && c.zone === 'graveyard' && c.ownerId === controllerId && (isInstant(c.card) || isSorcery(c.card)));
+  }
+  if (isAdventureCast && (nameLow === 'brazen borrower // petty theft' || nameLow === 'brazen borrower')) {
+    if (ref.type !== 'card') return false;
+    const c = state.cards[ref.instanceId];
+    return Boolean(c && c.zone === 'battlefield' && !isPhasedOut(c) && c.controllerId !== controllerId && !isActiveLand(c));
   }
   return true;
 }
@@ -4348,7 +4422,11 @@ function hasF2CustomTargetRestriction(cardInst: CardInstance, isAdventureCast = 
     nameLow === 'muddle the mixture' ||
     nameLow === 'fury storm' ||
     nameLow === 'surge to victory' ||
-    (isAdventureCast && (nameLow === 'aquatic alchemist // bubble up' || nameLow === 'aquatic alchemist'))
+    (isAdventureCast &&
+      (nameLow === 'aquatic alchemist // bubble up' ||
+        nameLow === 'aquatic alchemist' ||
+        nameLow === 'brazen borrower // petty theft' ||
+        nameLow === 'brazen borrower'))
   );
 }
 
@@ -4438,7 +4516,8 @@ function isValidExplicitTarget(
   reqKind: RequiredTargetKind | null,
   sourceCardInst?: CardInstance,
   precomputedLayerMap?: ReturnType<typeof evaluateContinuousEffects> | null,
-  effectiveEffects?: CompiledCardEffect[]
+  effectiveEffects?: CompiledCardEffect[],
+  isAdventureCast = false
 ): boolean {
   if (ref.type === 'player') {
     if (reqKind && reqKind !== 'any' && reqKind !== 'player') return false;
@@ -4479,9 +4558,9 @@ function isValidExplicitTarget(
     }
     if (reqKind === 'spell_or_ability') return true;
     if (sItem.kind !== 'spell') return false;
-    if (reqKind === 'noncreature_spell' && sItem.card && isCreature(sItem.card)) return false;
-    if (reqKind === 'sorcery_spell' && (!sItem.card || !isSorcery(sItem.card))) return false;
-    if (reqKind === 'instant_spell' && (!sItem.card || !isInstant(sItem.card))) return false;
+    if (reqKind === 'noncreature_spell' && isStackSpellCreature(state, sItem)) return false;
+    if (reqKind === 'sorcery_spell' && !isStackSpellSorcery(state, sItem)) return false;
+    if (reqKind === 'instant_spell' && !isStackSpellInstant(state, sItem)) return false;
     if (
       reqKind &&
       reqKind !== 'spell' &&
@@ -4497,6 +4576,14 @@ function isValidExplicitTarget(
   const card = state.cards[ref.instanceId];
   if (!card) return false;
 
+  const effectiveIsAdv =
+    isAdventureCast ||
+    Boolean(
+      sourceCardInst &&
+        (getInternalTagValue(sourceCardInst, 'casting_adventure') === '1' ||
+          (sourceCardInst.activeFaceIndex === 1 && isAdventureCard(sourceCardInst.card)))
+    );
+
   if (
     reqKind === 'graveyard_card' ||
     reqKind === 'own_graveyard_creature' ||
@@ -4505,14 +4592,8 @@ function isValidExplicitTarget(
     if (card.zone !== 'graveyard') return false;
     if (
       sourceCardInst &&
-      hasF2CustomTargetRestriction(sourceCardInst, getInternalTagValue(sourceCardInst, 'casting_adventure') === '1' || sourceCardInst.activeFaceIndex === 1) &&
-      !matchesF2SpellTargetRestriction(
-        state,
-        controllerId,
-        sourceCardInst,
-        ref,
-        getInternalTagValue(sourceCardInst, 'casting_adventure') === '1' || sourceCardInst.activeFaceIndex === 1
-      )
+      hasF2CustomTargetRestriction(sourceCardInst, effectiveIsAdv) &&
+      !matchesF2SpellTargetRestriction(state, controllerId, sourceCardInst, ref, effectiveIsAdv)
     ) {
       return false;
     }
@@ -4533,8 +4614,8 @@ function isValidExplicitTarget(
   if (!canTargetPermanent(state, ref.instanceId, controllerId, precomputedLayerMap)) return false;
   if (
     sourceCardInst &&
-    hasF2CustomTargetRestriction(sourceCardInst) &&
-    !matchesF2SpellTargetRestriction(state, controllerId, sourceCardInst, ref)
+    hasF2CustomTargetRestriction(sourceCardInst, effectiveIsAdv) &&
+    !matchesF2SpellTargetRestriction(state, controllerId, sourceCardInst, ref, effectiveIsAdv)
   ) {
     return false;
   }
@@ -4546,13 +4627,16 @@ function isValidExplicitTarget(
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
 
-  // Sword of Wealth and Power: Protection from instants / sorceries blocks targeting by instant/sorcery spells!
+  // Sword of Wealth and Power: Protection from instants / sorceries blocks targeting by instant/sorcery spells (including Adventures)!
   if (sourceCardInst) {
     const tgtKws = getEffectiveKeywords(state, card.instanceId, layerMap);
-    if (isInstant(sourceCardInst.card) && hasKeyword(tgtKws, 'protection from instants')) {
+    const advFaceForProt = effectiveIsAdv ? getAdventureFace(sourceCardInst.card) : null;
+    const srcIsInstant = advFaceForProt ? advFaceForProt.isInstant : isInstant(sourceCardInst.card);
+    const srcIsSorcery = advFaceForProt ? !advFaceForProt.isInstant : isSorcery(sourceCardInst.card);
+    if (srcIsInstant && hasKeyword(tgtKws, 'protection from instants')) {
       return false;
     }
-    if (isSorcery(sourceCardInst.card) && hasKeyword(tgtKws, 'protection from sorceries')) {
+    if (srcIsSorcery && hasKeyword(tgtKws, 'protection from sorceries')) {
       return false;
     }
   }
@@ -5015,6 +5099,7 @@ export function getLegalActions(
     // Hoist battlefield & note-tag cast restrictions ONCE instead of O(|cards| * |hand|) per candidate!
     let allCastsBlocked = false;
     let creaturePwCastsBlocked = false;
+    let nonHandCastsBlocked = false;
     for (let bi = 0; bi < state.zones.battlefield.length; bi++) {
       const bid = state.zones.battlefield[bi];
       const bp = state.cards[bid];
@@ -5029,7 +5114,7 @@ export function getLegalActions(
         allCastsBlocked = true;
         break;
       }
-      // Curse of Exhaustion (either own or opponent-controlled): Enchanted player can't cast more than one spell each turn
+      // Curse of Exhaustion / Rule of Law / Arcane Laboratory / Eidolon of Rhetoric / Archon of Emeria
       if (bn === 'curse of exhaustion' && (player.cardsCastThisTurn ?? 0) >= 1) {
         const curseEnchPid =
           getInternalTagValue(bp, 'enchanted_player') ??
@@ -5038,6 +5123,19 @@ export function getLegalActions(
           allCastsBlocked = true;
           break;
         }
+      }
+      if (
+        (bn === 'rule of law' ||
+          bn === 'arcane laboratory' ||
+          bn === 'eidolon of rhetoric' ||
+          bn === 'archon of emeria') &&
+        (player.cardsCastThisTurn ?? 0) >= 1
+      ) {
+        allCastsBlocked = true;
+        break;
+      }
+      if (bn === 'drannith magistrate' && bp.controllerId !== playerId) {
+        nonHandCastsBlocked = true;
       }
     }
     if (!allCastsBlocked) {
@@ -5071,6 +5169,7 @@ export function getLegalActions(
       if (allCastsBlocked) break;
       const c = state.cards[id];
       if (!c || isLand(c.card)) continue;
+      if (nonHandCastsBlocked && c.zone !== 'hand') continue;
       if (getF2CastTimingError(state, playerId, c.card)) continue;
       const exilePermPre = c.zone === 'exile' ? getExilePlayPermission(state, player, c) : null;
       const gyPermPre = c.zone === 'graveyard' ? getGraveyardCastPermission(state, player, c, boardLayerMap) : null;
@@ -5189,53 +5288,69 @@ export function getLegalActions(
             c.zone
           ) !== null);
       const spreeOrTiered = getF2SpreeOrTieredSpec(c.card);
+      const splicedBlessedBreathPre =
+        c.card.typeLine.toLowerCase().includes('arcane') &&
+        (state.zones.hands[playerId] ?? []).some((hid) => {
+          const hc = state.cards[hid];
+          return Boolean(
+            hc &&
+              hc.instanceId !== c.instanceId &&
+              hc.card.name.trim().toLowerCase() === 'blessed breath' &&
+              getInternalTagValue(hc, 'splice_active') === '1'
+          );
+        });
+      const spliceExtraMana = splicedBlessedBreathPre ? '{W}' : undefined;
+      const spliceTargetOk =
+        !splicedBlessedBreathPre || hasLegalTargetForKindCached('own_creature');
       let canPay = false;
-      if (mainFaceTargetsOk) {
+      if (mainFaceTargetsOk && spliceTargetOk) {
         if (gyPerm?.blitzOnly) {
           const altC = parseAlternateCosts(c.card.oracleText ?? '');
           canPay = Boolean(
             altC.blitz &&
               (!altC.blitz.lifeCost ||
-                (player.life > altC.blitz.lifeCost &&
+                (player.life >= altC.blitz.lifeCost &&
                   !applyLifeChangeReplacements(state, playerId, -altC.blitz.lifeCost).blocked)) &&
-              canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: altC.blitz.cost }))
+              canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: altC.blitz.cost, additionalManaStr: spliceExtraMana }))
           );
         } else if (aftermathFacePre) {
           canPay = canPayEffective(
-            computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: aftermathFacePre.manaCost })
+            computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: aftermathFacePre.manaCost, additionalManaStr: spliceExtraMana })
           );
         } else if (gyPerm?.flashbackCost) {
           const fbLifeOk =
             !gyPerm.flashbackLifeCost ||
-            (player.life > gyPerm.flashbackLifeCost &&
+            (player.life >= gyPerm.flashbackLifeCost &&
               !applyLifeChangeReplacements(state, playerId, -gyPerm.flashbackLifeCost).blocked);
           canPay =
             fbLifeOk &&
             canPayEffective(
-              computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: gyPerm.flashbackCost })
+              computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: gyPerm.flashbackCost, additionalManaStr: spliceExtraMana })
             );
         } else if (spreeOrTiered) {
           canPay = spreeOrTiered.modeCosts.some((mc) =>
             canPayEffective(
               computeEffectiveSpellCost(state, player, c, boardLayerMap, {
-                additionalManaStr: mc === '{0}' ? undefined : mc,
+                additionalManaStr: mc === '{0}' ? spliceExtraMana : `${mc}${spliceExtraMana ?? ''}`,
               })
             )
           );
         } else if (allowOverloadMode) {
           const canPayOverload = canPayEffective(
-            computeEffectiveSpellCost(state, player, c, boardLayerMap, { overload: true })
+            computeEffectiveSpellCost(state, player, c, boardLayerMap, { overload: true, additionalManaStr: spliceExtraMana })
           );
           canPay =
             canPayOverload ||
-            (canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap)) &&
+            (canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { additionalManaStr: spliceExtraMana })) &&
               hasLegalBaseTargetForOverloadSpell(state, playerId, c, boardLayerMap));
         } else {
           const madnessLifeOk =
             !exilePerm?.madnessLifeCost ||
-            (player.life > exilePerm.madnessLifeCost &&
+            (player.life >= exilePerm.madnessLifeCost &&
               !applyLifeChangeReplacements(state, playerId, -exilePerm.madnessLifeCost).blocked);
-          canPay = madnessLifeOk && canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap));
+          canPay =
+            madnessLifeOk &&
+            canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { additionalManaStr: spliceExtraMana }));
           if (!canPay && !exilePerm?.madness) {
             const altC = parseAlternateCosts(c.card.oracleText ?? '');
             if (altC.dash && canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: altC.dash.cost }))) {
@@ -5243,7 +5358,7 @@ export function getLegalActions(
             } else if (
               altC.blitz &&
               (!altC.blitz.lifeCost ||
-                (player.life > altC.blitz.lifeCost &&
+                (player.life >= altC.blitz.lifeCost &&
                   !applyLifeChangeReplacements(state, playerId, -altC.blitz.lifeCost).blocked)) &&
               canPayEffective(computeEffectiveSpellCost(state, player, c, boardLayerMap, { altCostStr: altC.blitz.cost }))
             ) {
@@ -5839,6 +5954,24 @@ export function getLegalActions(
         if (!plan) continue;
       }
       activatablePermanentIds.push(gyId);
+    }
+
+    // Hand special/activated abilities: Transmute (CR 702.53a) & Foretell (CR 702.143a)
+    const foretellTwoCost = isActive ? parseManaCost('{2}') : null;
+    const canPayForetellTwo = Boolean(
+      foretellTwoCost &&
+        computeAutoTapPlan(state, playerId, foretellTwoCost, 0, 0, boardLayerMap, highTideCount, sortedManaSources)
+    );
+    for (const hId of state.zones.hands[playerId] ?? []) {
+      const hc = state.cards[hId];
+      if (!hc || activatablePermanentIds.includes(hId)) continue;
+      if (canActivateTransmute(state, playerId, hId)) {
+        activatablePermanentIds.push(hId);
+        continue;
+      }
+      if (isActive && canPayForetellTwo && getForetellCost(hc.card)) {
+        activatablePermanentIds.push(hId);
+      }
     }
 
     // Native Ninjutsu (e.g. Fallen Shinobi) + Satoru Umezawa granted Ninjutsu {2}{U}{B} from hand (CR 702.49a)
@@ -6464,6 +6597,18 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
     if (cInst.notes?.includes('__prevent_all_dmg_player_turn:')) removeInternalTag(cInst, 'prevent_all_dmg_player_turn');
     if (cInst.notes?.includes('__prevent_combat_dmg_player_pws_turn:')) removeInternalTag(cInst, 'prevent_combat_dmg_player_pws_turn');
     if (cInst.notes?.includes('__locke_castable:')) removeInternalTag(cInst, 'locke_castable');
+    if (cInst.notes?.includes('__abilities_removed_eot:')) removeInternalTag(cInst, 'abilities_removed_eot');
+    if (cInst.notes?.includes('__indestructible_eot:')) removeInternalTag(cInst, 'indestructible_eot');
+    if (cInst.notes?.includes('__end_blaze_watch:')) removeInternalTag(cInst, 'end_blaze_watch');
+    if (cInst.notes?.includes('__fomo_triggered_turn:')) removeInternalTag(cInst, 'fomo_triggered_turn');
+    if (cInst.notes?.includes('__fomo_atk_t')) removeInternalTagsByPrefix(cInst, 'fomo_atk_t');
+    if (cInst.notes?.includes('__crime_used_t')) removeInternalTagsByPrefix(cInst, 'crime_used_t');
+    if (cInst.notes?.includes('__deep_gnome_t')) removeInternalTagsByPrefix(cInst, 'deep_gnome_t');
+    if (cInst.notes?.includes('__harvestrite_res_t')) removeInternalTagsByPrefix(cInst, 'harvestrite_res_t');
+    if (cInst.notes?.includes('__noncombat_dmg_t')) removeInternalTagsByPrefix(cInst, 'noncombat_dmg_t');
+    if (cInst.notes?.includes('__locke_cast_used_')) removeInternalTagsByPrefix(cInst, 'locke_cast_used_');
+    if (cInst.counters?.['__temp_kw_turn'] !== undefined) delete cInst.counters['__temp_kw_turn'];
+    if (cInst.counters?.['__temp_kw_seq'] !== undefined) delete cInst.counters['__temp_kw_seq'];
     if (endingActivePlayer && cInst.notes?.includes('__cant_cast_creature_pw_until:')) {
       const scVal = getInternalTagValue(cInst, 'cant_cast_creature_pw_until') ?? '';
       const [scCaster, scTurnStr] = scVal.includes('@') ? scVal.split('@') : [scVal, '0'];
@@ -9818,8 +9963,6 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         hasActiveLayerEffects(next) || boardMayHaveAbilityRemoval(next)
           ? evaluateContinuousEffects(next, { battlefieldOnly: true })
           : null;
-      const castRestriction = getPlayerCastOrActivateRestriction(next, player.id, 'cast', cardInst, castBoardLayerMap);
-      if (castRestriction) return fail(castRestriction);
 
       const originalZone: ZoneType = cardInst.zone;
       const fromHand = (next.zones.hands[player.id] ?? []).includes(cardInst.instanceId);
@@ -9889,6 +10032,14 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           isMadnessCast);
       const advFaceLegalNow = Boolean(advFace && (sorceryWindowOpen || advFace.isInstant));
       let isAdventureCast = explicitAdvRequested;
+      const creatureBlockedBySingleCombat = Boolean(
+        advFace &&
+          getPlayerCastOrActivateRestriction(next, player.id, 'cast', cardInst, castBoardLayerMap, false) &&
+          !getPlayerCastOrActivateRestriction(next, player.id, 'cast', cardInst, castBoardLayerMap, true)
+      );
+      if (!isAdventureCast && advFace && advFaceLegalNow && creatureBlockedBySingleCombat) {
+        isAdventureCast = true;
+      }
       if (!isAdventureCast && advFace && !creatureFaceInstantSpeed && !sorceryWindowOpen && advFaceLegalNow) {
         isAdventureCast = true;
       }
@@ -9930,6 +10081,15 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           }
         }
       }
+      const castRestriction = getPlayerCastOrActivateRestriction(
+        next,
+        player.id,
+        'cast',
+        cardInst,
+        castBoardLayerMap,
+        isAdventureCast
+      );
+      if (castRestriction) return fail(castRestriction);
       const instantSpeed = isAdventureCast ? Boolean(advFace?.isInstant) : creatureFaceInstantSpeed;
       if (!instantSpeed && !sorceryWindowOpen) {
         return fail('Sorcery-speed spells can only be cast during your main phase with an empty stack.');
@@ -10075,7 +10235,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
                 getSelectedModeClauses(cardInst.card.oracleText ?? '', action.chosenModes)
               )
             )
-          : getRequiredTargetKindForCard(cardInst.card, effectiveEffects);
+          : getRequiredTargetKindForCard(cardInst.card, effectiveEffects, false, false, isAdventureCast);
       const targets: TargetRef[] = action.targets ? [...action.targets] : [];
 
       if (targets.length > 0) {
@@ -10129,7 +10289,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           }
         } else {
           for (const ref of targets) {
-            if (!isValidExplicitTarget(next, player.id, ref, reqTarget, cardInst, castBoardLayerMap, effectiveEffects)) {
+            if (!isValidExplicitTarget(next, player.id, ref, reqTarget, cardInst, castBoardLayerMap, effectiveEffects, isAdventureCast)) {
               return fail(
                 `Invalid target for ${cardInst.card.name} (wrong type, wrong zone, or protected by Hexproof/Shroud).`
               );
@@ -10163,10 +10323,29 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
 
-      // Phyrexian Purge: costs 3 life more per target (auto-select 1 opposing creature if no explicit targets and affordable)
+      // Phyrexian Purge: costs 3 life more per target (CR 115.3: unique targetable battlefield creatures; auto-select 1 opp creature if none supplied)
       let phyrexianPurgeLifeCost = 0;
       if (cardNameLowForModal === 'phyrexian purge') {
-        if (targets.length === 0 && player.life >= 3 && !applyLifeChangeReplacements(next, player.id, -3).blocked) {
+        if (targets.length > 0) {
+          const seenPurgeIds = new Set<string>();
+          for (const ref of targets) {
+            if (ref.type !== 'card' || seenPurgeIds.has(ref.instanceId)) {
+              return fail('Phyrexian Purge requires distinct creature targets on the battlefield.');
+            }
+            seenPurgeIds.add(ref.instanceId);
+            const tc = next.cards[ref.instanceId];
+            if (
+              !tc ||
+              tc.zone !== 'battlefield' ||
+              isPhasedOut(tc) ||
+              !(castBoardLayerMap?.[tc.instanceId]?.isCreature ?? isActiveCreature(tc, next.turnNumber)) ||
+              !canTargetPermanent(next, tc.instanceId, player.id, castBoardLayerMap) ||
+              hasKeyword(getEffectiveKeywords(next, tc.instanceId, castBoardLayerMap), 'protection from sorceries')
+            ) {
+              return fail(`Invalid target for Phyrexian Purge.`);
+            }
+          }
+        } else if (player.life >= 3 && !applyLifeChangeReplacements(next, player.id, -3).blocked) {
           const oppCrea = next.zones.battlefield
             .map((bid) => next.cards[bid])
             .find(
@@ -10175,7 +10354,8 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
                 !isPhasedOut(c) &&
                 c.controllerId !== player.id &&
                 (castBoardLayerMap?.[c.instanceId]?.isCreature ?? isActiveCreature(c, next.turnNumber)) &&
-                canTargetPermanent(next, c.instanceId, player.id, castBoardLayerMap)
+                canTargetPermanent(next, c.instanceId, player.id, castBoardLayerMap) &&
+                !hasKeyword(getEffectiveKeywords(next, c.instanceId, castBoardLayerMap), 'protection from sorceries')
             );
           if (oppCrea) targets.push({ type: 'card', instanceId: oppCrea.instanceId });
         }
@@ -10322,6 +10502,10 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
               getInternalTagValue(hc, 'splice_active') === '1'
           );
         if (bbInHand) {
+          const legalSpliceTargets = getLegalTargetsForKind(next, player.id, 'own_creature', castBoardLayerMap);
+          if (legalSpliceTargets.length === 0) {
+            return fail('No legal creature you control to target with spliced Blessed Breath.');
+          }
           splicedBlessedBreath = true;
         }
       }
@@ -10881,7 +11065,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
 
       // Open targeting choice if spell needed a target and none was supplied
       if (reqTarget && targets.length === 0) {
-        let legalTargets = getLegalTargetsForCardSpell(next, player.id, cardInst, reqTarget, castBoardLayerMap);
+        let legalTargets = getLegalTargetsForCardSpell(next, player.id, cardInst, reqTarget, castBoardLayerMap, undefined, isAdventureCast);
         if (isTimelyWardInstantOnly) {
           legalTargets = legalTargets.filter(
             (t) =>
@@ -12637,10 +12821,19 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           moveCardToZone(next, perm.instanceId, 'exile', { events });
         }
         const isCraftAct = /\bcraft\b/i.test(chosen.description ?? '');
+        const craftLm =
+          isCraftAct && (hasActiveLayerEffects(next) || boardMayHaveAbilityRemoval(next))
+            ? evaluateContinuousEffects(next, { battlefieldOnly: true })
+            : null;
         for (const eid of extRes.exilePermIds) {
           const exTarget = next.cards[eid];
           if (exTarget?.zone === 'battlefield') {
-            const isMarketGnomeCraft = isCraftAct && exTarget.card.name.trim().toLowerCase() === 'market gnome';
+            const exActiveName = (craftLm?.[eid]?.activeName ?? exTarget.card.name).trim().toLowerCase();
+            const isMarketGnomeCraft =
+              isCraftAct &&
+              !exTarget.faceDown &&
+              !craftLm?.[eid]?.abilitiesRemoved &&
+              exActiveName === 'market gnome';
             moveCardToZone(next, eid, 'exile', { events });
             if (isMarketGnomeCraft) {
               const lRep = applyLifeChangeReplacements(next, player.id, 1);

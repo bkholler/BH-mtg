@@ -73,6 +73,184 @@ import {
   shufflePlayerLibrary,
 } from './sba';
 
+/** Canonical set of every `f2:*` scripted handler implemented by Wave F2 (validated by `isRecognizedInnerScriptId`). */
+export const HANDLED_F2_SCRIPT_IDS: ReadonlySet<string> = new Set<string>([
+  'f2:aphotic_wisps',
+  'f2:niveous_wisps',
+  'f2:blessed_breath',
+  'f2:consuming_tide',
+  'f2:dusk_dawn',
+  'f2:emerias_call',
+  'f2:end_blaze_epiphany',
+  'f2:faebloom_trick',
+  'f2:final_showdown',
+  'f2:fury_storm_cast',
+  'f2:fury_storm_resolve',
+  'f2:judge_unworthy',
+  'f2:karametras_blessing',
+  'f2:lofty_denial',
+  'f2:muddle_counter',
+  'f2:peppersmoke',
+  'f2:phyrexian_purge',
+  'f2:rejoin_the_fight',
+  'f2:render_silent',
+  'f2:return_upon_the_tide',
+  'f2:riot_control',
+  'f2:snort',
+  'f2:surge_to_victory',
+  'f2:take_the_bait',
+  'f2:tifas_limit_break',
+  'f2:yip_yip',
+  'f2:aquatic_alchemist_trig',
+  'f2:bubble_up',
+  'f2:petty_theft',
+  'f2:groves_bounty',
+  'f2:illithid_harvester_etb',
+  'f2:plant_tadpoles',
+  'f2:karvanista_attacks',
+  'f2:lupari_shield',
+  'f2:hare_raising',
+  'f2:questing_druid_trig',
+  'f2:seek_the_beast',
+  'f2:cast_off',
+  'f2:seasonal_ritual',
+  'f2:scalding_viper_trig',
+  'f2:steam_clean',
+  'f2:akoum_battlesinger_etb',
+  'f2:angel_of_serenity_etb',
+  'f2:angel_of_serenity_ltb',
+  'f2:appa_airbend_etb',
+  'f2:archmage_of_echoes_cast',
+  'f2:ashling_extinguisher',
+  'f2:azure_beastbinder_attacks',
+  'f2:bazaar_trader',
+  'f2:body_of_knowledge_dmg',
+  'f2:bogardan_hellkite_etb',
+  'f2:brigid_shoot',
+  'f2:brutal_hordechief_attacks',
+  'f2:brutal_hordechief_force_block',
+  'f2:cactuar_end_step',
+  'f2:chandras_incinerator_resolve',
+  'f2:codsworth_mana',
+  'f2:codsworth_attach',
+  'f2:curious_colossus_etb',
+  'f2:deep_gnome_terramancer',
+  'f2:deputy_of_detention_etb',
+  'f2:don_andres_cast',
+  'f2:dreamshackle_geist_combat',
+  'f2:dwynens_elite_etb',
+  'f2:elvish_mariner_scry',
+  'f2:emberwilde_captain_dmg',
+  'f2:faerie_impostor_etb',
+  'f2:fallen_shinobi_dmg',
+  'f2:fomo_etb',
+  'f2:fomo_delirium_attack',
+  'f2:feasting_troll_king_etb',
+  'f2:flumph_dmg',
+  'f2:freestrider_lookout_crime',
+  'f2:fury_etb',
+  'f2:genesis_hydra_cast',
+  'f2:gilded_drake_etb',
+  'f2:hammers_of_moradin_tap',
+  'f2:hardbristle_bandit_crime',
+  'f2:harvestrite_host_etb',
+  'f2:havoc_eater_etb',
+  'f2:hazardroot_herbalist_attacks',
+  'f2:heliod_gain_life',
+  'f2:heliod_lifelink',
+  'f2:hero_of_iroas_heroic',
+  'f2:hero_of_leina_tower_heroic',
+  'f2:hungering_hydra_dmg',
+  'f2:interceptor_gy_return',
+  'f2:jackdaw_savior_dies',
+  'f2:jacked_rabbit_ravenous_draw',
+  'f2:jacked_rabbit_attacks',
+  'f2:kalemnes_captain_monstrosity',
+  'f2:kalemnes_captain_exile_all',
+  'f2:kefka_end_step',
+  'f2:kinscaer_sentry_attacks',
+  'f2:laelia_attacks',
+  'f2:liesa_return_end_step',
+  'f2:locke_mug',
+]);
+
+interface F2RuntimeHooks {
+  getTriggerCopies?: (
+    state: GameState,
+    perm: CardInstance,
+    condition: TriggerCondition,
+    sourceInstanceId?: string,
+    actorPlayerId?: string,
+    lm?: Record<string, import('./layers').ComputedCardCharacteristics> | null
+  ) => number;
+  isSpellUncounterable?: (state: GameState, item: StackItem) => boolean;
+  checkFreeCastLegality?: (
+    state: GameState,
+    controllerId: string,
+    cardInst: CardInstance
+  ) => { allowed: boolean; targets: TargetRef[] };
+  recordSpellCast?: (state: GameState, controllerId: string, card: CardData) => void;
+  fireSpellCastTriggers?: (state: GameState, controllerId: string, spellCard: CardInstance, events: string[]) => void;
+}
+
+const f2RuntimeHooks: F2RuntimeHooks = {};
+
+/** Register canonical runtime hooks from `effects.ts` and `reducer.ts` without introducing circular imports. */
+export function registerF2RuntimeHooks(hooks: Partial<F2RuntimeHooks>): void {
+  Object.assign(f2RuntimeHooks, hooks);
+}
+
+/** True if a stack spell is currently being cast as its Adventure Instant/Sorcery face (CR 715.3a). */
+export function isStackSpellAdventure(state: GameState, item: StackItem): boolean {
+  if (item.kind !== 'spell') return false;
+  const srcCard = item.sourceInstanceId ? state.cards[item.sourceInstanceId] : undefined;
+  if (
+    srcCard &&
+    (getInternalTagValue(srcCard, 'casting_adventure') === '1' ||
+      (srcCard.activeFaceIndex === 1 && isAdventureCard(srcCard.card)))
+  ) {
+    return true;
+  }
+  if (item.card && isAdventureCard(item.card)) {
+    const advFace = getAdventureFace(item.card);
+    if (advFace && item.cardName.trim().toLowerCase() === advFace.name.trim().toLowerCase()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True if a stack spell is a Creature spell (CR 715.3a: Adventure spells on stack are Instant/Sorcery, NOT creatures). */
+export function isStackSpellCreature(state: GameState, item: StackItem): boolean {
+  if (item.kind !== 'spell' || !item.card) return false;
+  if (isStackSpellAdventure(state, item)) return false;
+  return isCreature(item.card);
+}
+
+/** True if a stack spell is an Instant spell (including Instant Adventures). */
+export function isStackSpellInstant(state: GameState, item: StackItem): boolean {
+  if (item.kind !== 'spell' || !item.card) return false;
+  if (isStackSpellAdventure(state, item)) {
+    return Boolean(getAdventureFace(item.card)?.isInstant);
+  }
+  return isInstant(item.card);
+}
+
+/** True if a stack spell is a Sorcery spell (including Sorcery Adventures). */
+export function isStackSpellSorcery(state: GameState, item: StackItem): boolean {
+  if (item.kind !== 'spell' || !item.card) return false;
+  if (isStackSpellAdventure(state, item)) {
+    const adv = getAdventureFace(item.card);
+    return Boolean(adv && !adv.isInstant);
+  }
+  return isSorcery(item.card);
+}
+
+/** True if a stack spell is an Instant or Sorcery spell (including Adventures). */
+export function isStackSpellInstantOrSorcery(state: GameState, item: StackItem): boolean {
+  return isStackSpellInstant(state, item) || isStackSpellSorcery(state, item);
+}
+
 /**
  * Wave F2 `fdtomlin` 100% Automation Registry + Dedicated Pure TS Handlers (108 Cards):
  * - 38 Instants, Sorceries, Adventures (11), MDFCs (Emeria's Call), and Split/Aftermath (Dusk // Dawn)
@@ -1302,7 +1480,7 @@ export const FDTOMLIN_SPELLS_CREATURES_A: Record<string, EffectFactory> = {
     trigEff(
       'f2_laelia_attacks',
       'attacks',
-      [sh('v4:impulse:1:self')],
+      [sh('f2:laelia_attacks')],
       'Whenever Laelia attacks, exile the top card of your library. You may play that card this turn.'
     ),
     staticEff(
@@ -1635,6 +1813,7 @@ export function getRequiredTargetForF2ScriptId(
     case 'f2:steam_clean':
       return 'nonland_permanent';
     case 'f2:return_upon_the_tide':
+    case 'f2:jackdaw_savior_dies':
       return 'own_graveyard_creature';
     case 'f2:bubble_up':
     case 'f2:surge_to_victory':
@@ -1911,11 +2090,149 @@ function pickTargetPermanentF2(
   return fallback;
 }
 
-function addTempKeywordF2(card: CardInstance, keyword: string): void {
+function addTempKeywordF2(
+  state: GameState,
+  card: CardInstance,
+  keyword: string,
+  explicitSeq?: number
+): void {
   card.tempGrantedKeywords = card.tempGrantedKeywords ?? [];
   if (!card.tempGrantedKeywords.some((k) => k.toLowerCase() === keyword.toLowerCase())) {
     card.tempGrantedKeywords.push(keyword);
   }
+  card.counters['__temp_kw_turn'] = state.turnNumber;
+  card.counters['__temp_kw_seq'] = explicitSeq ?? state.actionSequence;
+}
+
+/** Compute the turn number of `playerId`'s next end step (for Questing Druid // Seek the Beast). */
+function computeNextEndStepTurnForPlayer(state: GameState, playerId: string): number {
+  const alive = state.players.filter((p) => !p.eliminated);
+  const n = Math.max(1, alive.length);
+  const activeId = state.players[state.activePlayerIndex]?.id;
+  const activeIdx = alive.findIndex((p) => p.id === activeId);
+  const targetIdx = alive.findIndex((p) => p.id === playerId);
+  if (activeIdx < 0 || targetIdx < 0) return state.turnNumber + n;
+  if (activeIdx === targetIdx) {
+    return state.step === 'end_step' || state.step === 'cleanup'
+      ? state.turnNumber + n
+      : state.turnNumber;
+  }
+  const stepsAhead = (targetIdx - activeIdx + n) % n;
+  return state.turnNumber + stepsAhead;
+}
+
+/** Compute the turn number of the end of `playerId`'s next turn (for End-Blaze Epiphany). */
+function computeEndOfNextTurnForPlayer(state: GameState, playerId: string): number {
+  const alive = state.players.filter((p) => !p.eliminated);
+  const n = Math.max(1, alive.length);
+  const activeId = state.players[state.activePlayerIndex]?.id;
+  const activeIdx = alive.findIndex((p) => p.id === activeId);
+  const targetIdx = alive.findIndex((p) => p.id === playerId);
+  if (activeIdx < 0 || targetIdx < 0) return state.turnNumber + n;
+  if (activeIdx === targetIdx) return state.turnNumber + n;
+  const stepsAhead = (targetIdx - activeIdx + n) % n;
+  return state.turnNumber + stepsAhead;
+}
+
+/** Atomically execute an auto-tap mana plan (with bonus/consumed/pain support) and pay `cost`; rolls back cleanly if unpaid. */
+function executeAutoTapAndPayF2(
+  state: GameState,
+  player: PlayerState,
+  cost: ReturnType<typeof parseManaCost>,
+  lm: Record<string, import('./layers').ComputedCardCharacteristics> | null
+): boolean {
+  const tapPlan = computeAutoTapPlan(state, player.id, cost, 0, 0, lm);
+  if (!tapPlan) return false;
+  const prevPool = { ...player.manaPool };
+  const prevLife = player.life;
+  const prevTapped: Array<{ card: CardInstance; tapped: boolean }> = [];
+  for (const tap of tapPlan.taps) {
+    const src = state.cards[tap.instanceId];
+    if (!src) continue;
+    prevTapped.push({ card: src, tapped: src.tapped });
+    src.tapped = true;
+    if (tap.consumedColors) {
+      for (const col of tap.consumedColors) {
+        if (player.manaPool[col] > 0) player.manaPool[col] -= 1;
+      }
+    }
+    if (tap.bundle) {
+      for (const col of tap.bundle) player.manaPool[col] += 1;
+    } else {
+      player.manaPool[tap.color] += tap.amount;
+    }
+    if (tap.bonusBlue) {
+      player.manaPool.U += tap.bonusBlue;
+    }
+    if (tap.bonusMana) {
+      for (const bc of tap.bonusMana) {
+        player.manaPool[bc] += 1;
+      }
+    }
+    if (tap.painDamage && tap.painDamage > 0) {
+      const lRep = applyLifeChangeReplacements(state, player.id, -tap.painDamage);
+      if (!lRep.blocked && lRep.finalDelta !== 0) {
+        player.life += lRep.finalDelta;
+      }
+    }
+  }
+  const rem = payManaFromPoolForContext(state, player, cost, 0, 0, null, null, null);
+  if (!rem) {
+    // Atomic rollback if payment could not be completed!
+    for (const entry of prevTapped) entry.card.tapped = entry.tapped;
+    player.manaPool = prevPool;
+    player.life = prevLife;
+    return false;
+  }
+  player.manaPool = rem;
+  return true;
+}
+
+/** Canonical counter-spell resolution honoring uncounterability, Aftermath/Flashback exile, activeFaceIndex reset, and token cleanup. */
+function counterStackSpellF2(
+  state: GameState,
+  targetIdx: number,
+  counterSourceName: string,
+  controllerId: string,
+  cb: ExtendedRuntimeCallbacks,
+  events: string[]
+): boolean {
+  const targetSpell = state.stack[targetIdx];
+  if (!targetSpell) return false;
+  if (targetSpell.kind === 'spell' && f2RuntimeHooks.isSpellUncounterable?.(state, targetSpell)) {
+    const msg = `${targetSpell.cardName} cannot be countered.`;
+    events.push(msg);
+    appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: targetSpell.cardName });
+    return false;
+  }
+  state.stack.splice(targetIdx, 1);
+  const counteredCard = targetSpell.sourceInstanceId ? state.cards[targetSpell.sourceInstanceId] : undefined;
+  if (targetSpell.kind === 'spell' && !targetSpell.isCopy && counteredCard) {
+    const isAftermath = getInternalTagValue(counteredCard, 'aftermath_cast') === '1';
+    const isFlashback = getInternalTagValue(counteredCard, 'flashback_cast') === '1';
+    removeInternalTag(counteredCard, 'casting_adventure');
+    removeInternalTag(counteredCard, 'aftermath_cast');
+    removeInternalTag(counteredCard, 'flashback_cast');
+    counteredCard.activeFaceIndex = undefined;
+    if (counteredCard.zone === 'stack') {
+      moveCardToZone(state, targetSpell.sourceInstanceId, isAftermath || isFlashback ? 'exile' : 'graveyard', { events });
+    }
+  } else if (targetSpell.kind === 'spell' && targetSpell.isCopy && counteredCard?.isToken) {
+    delete state.cards[targetSpell.sourceInstanceId];
+  }
+  const msg = `${targetSpell.cardName} is countered by ${counterSourceName}.`;
+  events.push(msg);
+  appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: targetSpell.cardName });
+  if (targetSpell.kind === 'spell') {
+    emitF2Trigger(
+      cb,
+      state,
+      'cast_spell',
+      { actorPlayerId: controllerId, counteredSpell: true, spellCard: counteredCard },
+      events
+    );
+  }
+  return true;
 }
 
 function countDeliriumTypesF2(state: GameState, playerId: string): number {
@@ -1987,7 +2304,7 @@ export function recordNoncombatDamageToOpponent(
     const perm = state.cards[bfId];
     if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== sourceControllerId) continue;
     if (lm?.[bfId]?.abilitiesRemoved) continue;
-    if (perm.card.name.trim().toLowerCase() !== "chandra's incinerator") continue;
+    if ((lm?.[bfId]?.activeName ?? perm.card.name).trim().toLowerCase() !== "chandra's incinerator") continue;
     if (state.stack.length > 40) continue;
     // Check if opponent controls any targetable creature or planeswalker
     const tgt = state.zones.battlefield
@@ -2050,82 +2367,95 @@ export function fireF2CreatureDamagedHooks(
 ): void {
   if (amount <= 0 || damagedInst.zone !== 'battlefield' || damagedInst.faceDown || isPhasedOut(damagedInst)) return;
   if (state.status !== 'playing' || state.settings.rulesMode === 'full_manual') return;
-  const low = damagedInst.card.name.trim().toLowerCase();
+  const lm = hasActiveLayerEffects(state)
+    ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+    : null;
+  if (lm?.[damagedInst.instanceId]?.abilitiesRemoved) return;
+  const low = (lm?.[damagedInst.instanceId]?.activeName ?? damagedInst.card.name).trim().toLowerCase();
   if (low !== 'body of knowledge' && low !== 'flumph' && low !== 'hungering hydra') return;
-  if (hasActiveLayerEffects(state, damagedInst.instanceId)) {
-    const lm = evaluateContinuousEffects(state, { battlefieldOnly: true });
-    if (lm[damagedInst.instanceId]?.abilitiesRemoved) return;
-  }
   if (state.stack.length > 40) return;
 
+  const copies =
+    f2RuntimeHooks.getTriggerCopies?.(state, damagedInst, 'upkeep', damagedInst.instanceId, damagedInst.controllerId, lm) ?? 1;
+  if (copies <= 0) return;
+
   if (low === 'body of knowledge') {
-    const eff: CompiledCardEffect = {
-      id: `f2_bok_dmg_${state.actionSequence}_${state.stack.length}`,
-      timing: 'triggered',
-      actions: [sh('f2:body_of_knowledge_dmg')],
-      description: `Whenever Body of Knowledge is dealt damage, draw ${amount} card(s).`,
-      tier: 'scripted',
-    };
-    state.stack.push({
-      id: `stk_f2_bok_${state.actionSequence}_${state.stack.length + 1}_${damagedInst.instanceId}`,
-      kind: 'triggered_ability',
-      sourceInstanceId: damagedInst.instanceId,
-      controllerId: damagedInst.controllerId,
-      cardName: damagedInst.card.name,
-      card: damagedInst.card,
-      abilityText: eff.description,
-      targets: [],
-      xValue: amount,
-      automationTier: 'scripted',
-      compiledEffects: [eff],
-      createdAtTurn: state.turnNumber,
-    });
+    for (let ci = 0; ci < copies && state.stack.length <= 40; ci++) {
+      const eff: CompiledCardEffect = {
+        id: `f2_bok_dmg_${state.actionSequence}_${state.stack.length}`,
+        timing: 'triggered',
+        actions: [sh('f2:body_of_knowledge_dmg')],
+        description: `Whenever Body of Knowledge is dealt damage, draw ${amount} card(s).`,
+        tier: 'scripted',
+      };
+      state.stack.push({
+        id: `stk_f2_bok_${state.actionSequence}_${state.stack.length + 1}_${damagedInst.instanceId}${ci > 0 ? `_d${ci}` : ''}`,
+        kind: 'triggered_ability',
+        sourceInstanceId: damagedInst.instanceId,
+        controllerId: damagedInst.controllerId,
+        cardName: damagedInst.card.name,
+        card: damagedInst.card,
+        abilityText: eff.description,
+        targets: [],
+        xValue: amount,
+        automationTier: 'scripted',
+        compiledEffects: [eff],
+        createdAtTurn: state.turnNumber,
+      });
+    }
     events.push(`Body of Knowledge triggers (draw ${amount} card(s)).`);
   } else if (low === 'flumph') {
-    const opp = state.players.find((p) => p.id !== damagedInst.controllerId && !p.eliminated);
-    const eff: CompiledCardEffect = {
-      id: `f2_flumph_dmg_${state.actionSequence}_${state.stack.length}`,
-      timing: 'triggered',
-      actions: [sh('f2:flumph_dmg')],
-      description: 'Whenever Flumph is dealt damage, you and target opponent each draw a card.',
-      tier: 'scripted',
-    };
-    state.stack.push({
-      id: `stk_f2_flumph_${state.actionSequence}_${state.stack.length + 1}_${damagedInst.instanceId}`,
-      kind: 'triggered_ability',
-      sourceInstanceId: damagedInst.instanceId,
-      controllerId: damagedInst.controllerId,
-      cardName: damagedInst.card.name,
-      card: damagedInst.card,
-      abilityText: eff.description,
-      targets: opp ? [{ type: 'player', playerId: opp.id }] : [],
-      automationTier: 'scripted',
-      compiledEffects: [eff],
-      createdAtTurn: state.turnNumber,
-    });
+    const opp = state.players.find(
+      (p) => p.id !== damagedInst.controllerId && !p.eliminated && canTargetPlayer(state, p.id, damagedInst.controllerId)
+    );
+    if (!opp) return;
+    for (let ci = 0; ci < copies && state.stack.length <= 40; ci++) {
+      const eff: CompiledCardEffect = {
+        id: `f2_flumph_dmg_${state.actionSequence}_${state.stack.length}`,
+        timing: 'triggered',
+        actions: [sh('f2:flumph_dmg')],
+        description: 'Whenever Flumph is dealt damage, you and target opponent each draw a card.',
+        tier: 'scripted',
+      };
+      state.stack.push({
+        id: `stk_f2_flumph_${state.actionSequence}_${state.stack.length + 1}_${damagedInst.instanceId}${ci > 0 ? `_d${ci}` : ''}`,
+        kind: 'triggered_ability',
+        sourceInstanceId: damagedInst.instanceId,
+        controllerId: damagedInst.controllerId,
+        cardName: damagedInst.card.name,
+        card: damagedInst.card,
+        abilityText: eff.description,
+        targets: [{ type: 'player', playerId: opp.id }],
+        automationTier: 'scripted',
+        compiledEffects: [eff],
+        createdAtTurn: state.turnNumber,
+      });
+    }
     events.push('Flumph triggers (you and target opponent each draw a card).');
   } else if (low === 'hungering hydra') {
-    const eff: CompiledCardEffect = {
-      id: `f2_hhydra_dmg_${state.actionSequence}_${state.stack.length}`,
-      timing: 'triggered',
-      actions: [sh('f2:hungering_hydra_dmg')],
-      description: `Whenever Hungering Hydra is dealt damage, put ${amount} +1/+1 counter(s) on it.`,
-      tier: 'scripted',
-    };
-    state.stack.push({
-      id: `stk_f2_hhydra_${state.actionSequence}_${state.stack.length + 1}_${damagedInst.instanceId}`,
-      kind: 'triggered_ability',
-      sourceInstanceId: damagedInst.instanceId,
-      controllerId: damagedInst.controllerId,
-      cardName: damagedInst.card.name,
-      card: damagedInst.card,
-      abilityText: eff.description,
-      targets: [],
-      xValue: amount,
-      automationTier: 'scripted',
-      compiledEffects: [eff],
-      createdAtTurn: state.turnNumber,
-    });
+    for (let ci = 0; ci < copies && state.stack.length <= 40; ci++) {
+      const eff: CompiledCardEffect = {
+        id: `f2_hhydra_dmg_${state.actionSequence}_${state.stack.length}`,
+        timing: 'triggered',
+        actions: [sh('f2:hungering_hydra_dmg')],
+        description: `Whenever Hungering Hydra is dealt damage, put ${amount} +1/+1 counter(s) on it.`,
+        tier: 'scripted',
+      };
+      state.stack.push({
+        id: `stk_f2_hhydra_${state.actionSequence}_${state.stack.length + 1}_${damagedInst.instanceId}${ci > 0 ? `_d${ci}` : ''}`,
+        kind: 'triggered_ability',
+        sourceInstanceId: damagedInst.instanceId,
+        controllerId: damagedInst.controllerId,
+        cardName: damagedInst.card.name,
+        card: damagedInst.card,
+        abilityText: eff.description,
+        targets: [],
+        xValue: amount,
+        automationTier: 'scripted',
+        compiledEffects: [eff],
+        createdAtTurn: state.turnNumber,
+      });
+    }
     events.push(`Hungering Hydra triggers (+${amount} +1/+1 counter(s) if it survives).`);
   }
 }
@@ -2142,7 +2472,7 @@ export function fireF2CrimeTriggers(
     const perm = state.cards[bfId];
     if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== actorPlayerId) continue;
     if (lm?.[bfId]?.abilitiesRemoved) continue;
-    const low = perm.card.name.trim().toLowerCase();
+    const low = (lm?.[bfId]?.activeName ?? perm.card.name).trim().toLowerCase();
     if (low === 'freestrider lookout') {
       const key = `crime_used_t${state.turnNumber}`;
       if (getInternalTagValue(perm, key) === '1' || state.stack.length > 40) continue;
@@ -2210,29 +2540,31 @@ export function fireF2ScryTriggers(
     const perm = state.cards[bfId];
     if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== scryingPlayerId) continue;
     if (lm?.[bfId]?.abilitiesRemoved) continue;
-    if (perm.card.name.trim().toLowerCase() !== 'elvish mariner') continue;
-    if (state.stack.length > 40) continue;
-    const eff: CompiledCardEffect = {
-      id: `f2_elvish_mariner_scry_${state.actionSequence}_${state.stack.length}`,
-      timing: 'triggered',
-      actions: [sh('f2:elvish_mariner_scry')],
-      description: `Whenever you scry, tap up to ${cardsLookedAt} target nonland permanent(s).`,
-      tier: 'scripted',
-    };
-    state.stack.push({
-      id: `stk_f2_mariner_${state.actionSequence}_${state.stack.length + 1}_${bfId}`,
-      kind: 'triggered_ability',
-      sourceInstanceId: bfId,
-      controllerId: scryingPlayerId,
-      cardName: perm.card.name,
-      card: perm.card,
-      abilityText: eff.description,
-      targets: [],
-      xValue: cardsLookedAt,
-      automationTier: 'scripted',
-      compiledEffects: [eff],
-      createdAtTurn: state.turnNumber,
-    });
+    if ((lm?.[bfId]?.activeName ?? perm.card.name).trim().toLowerCase() !== 'elvish mariner') continue;
+    const copies = f2RuntimeHooks.getTriggerCopies?.(state, perm, 'upkeep', bfId, scryingPlayerId, lm) ?? 1;
+    for (let ci = 0; ci < copies && state.stack.length <= 40; ci++) {
+      const eff: CompiledCardEffect = {
+        id: `f2_elvish_mariner_scry_${state.actionSequence}_${state.stack.length}`,
+        timing: 'triggered',
+        actions: [sh('f2:elvish_mariner_scry')],
+        description: `Whenever you scry, tap up to ${cardsLookedAt} target nonland permanent(s).`,
+        tier: 'scripted',
+      };
+      state.stack.push({
+        id: `stk_f2_mariner_${state.actionSequence}_${state.stack.length + 1}_${bfId}${ci > 0 ? `_d${ci}` : ''}`,
+        kind: 'triggered_ability',
+        sourceInstanceId: bfId,
+        controllerId: scryingPlayerId,
+        cardName: perm.card.name,
+        card: perm.card,
+        abilityText: eff.description,
+        targets: [],
+        xValue: cardsLookedAt,
+        automationTier: 'scripted',
+        compiledEffects: [eff],
+        createdAtTurn: state.turnNumber,
+      });
+    }
     events.push(`Elvish Mariner triggers (scried ${cardsLookedAt}: tap up to ${cardsLookedAt} nonland permanent(s)).`);
   }
 }
@@ -2252,16 +2584,19 @@ export function fireF2ExileFromLibOrGyTriggers(
     const perm = state.cards[bfId];
     if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== cardOwnerId) continue;
     if (lm?.[bfId]?.abilitiesRemoved) continue;
-    if (perm.card.name.trim().toLowerCase() !== 'laelia, the blade reforged') continue;
+    if ((lm?.[bfId]?.activeName ?? perm.card.name).trim().toLowerCase() !== 'laelia, the blade reforged') continue;
     const bKey = `laelia::${bfId}`;
     if (batchKeys) {
       if (batchKeys.has(bKey)) continue;
       batchKeys.add(bKey);
     }
-    const rep = applyCounterReplacements(state, bfId, '+1/+1', 1, 'effect', { actingPlayerId: cardOwnerId });
-    if (rep.finalAmount > 0) {
-      perm.counters['+1/+1'] = (perm.counters['+1/+1'] ?? 0) + rep.finalAmount;
-      events.push(`Laelia, the Blade Reforged gets +1/+1 counter (card exiled from ${fromZone}).`);
+    const copies = f2RuntimeHooks.getTriggerCopies?.(state, perm, 'upkeep', bfId, cardOwnerId, lm) ?? 1;
+    for (let ci = 0; ci < copies; ci++) {
+      const rep = applyCounterReplacements(state, bfId, '+1/+1', 1, 'effect', { actingPlayerId: cardOwnerId });
+      if (rep.finalAmount > 0) {
+        perm.counters['+1/+1'] = (perm.counters['+1/+1'] ?? 0) + rep.finalAmount;
+        events.push(`Laelia, the Blade Reforged gets +1/+1 counter (card exiled from ${fromZone}).`);
+      }
     }
   }
 }
@@ -2293,8 +2628,8 @@ export function checkF2EndBlazeDeathTrigger(
   if (exiled.length > 0) {
     // Choose highest-value playable card from among exiled cards (until end of caster's next turn)
     const chosen = [...exiled].sort((a, b) => (b.card.cmc ?? 0) - (a.card.cmc ?? 0))[0];
-    const aliveCount = Math.max(1, state.players.filter((p) => !p.eliminated).length);
-    setInternalTag(chosen, 'impulse_playable', `${casterId}@${state.turnNumber + aliveCount}`);
+    const expTurn = computeEndOfNextTurnForPlayer(state, casterId);
+    setInternalTag(chosen, 'impulse_playable', `${casterId}@${expTurn}`);
     events.push(
       `End-Blaze Epiphany exiles ${exiled.length} card(s); ${chosen.card.name} may be played until the end of your next turn.`
     );
@@ -2316,6 +2651,11 @@ export function fireF2SurgeToVictoryTrigger(
   const exiledCard = state.cards[exiledId];
   if (!exiledCard || exiledCard.zone !== 'exile') return;
   if (state.stack.length > 40) return;
+  const legality = f2RuntimeHooks.checkFreeCastLegality?.(state, attackerControllerId, exiledCard);
+  if (legality && !legality.allowed) {
+    events.push(`Surge to Victory cannot cast copy of ${exiledCard.card.name} (cast restricted or no legal targets).`);
+    return;
+  }
   const compiled = compileCard(exiledCard.card);
   const resEffs = compiled.effects.filter((e) => e.timing === 'spell_resolution');
   const copyStackItem: StackItem = {
@@ -2327,12 +2667,14 @@ export function fireF2SurgeToVictoryTrigger(
     cardName: exiledCard.card.name,
     card: exiledCard.card,
     abilityText: `Surge to Victory copy of ${exiledCard.card.name}`,
-    targets: [],
+    targets: legality?.targets ? legality.targets.map((t) => ({ ...t })) : [],
     automationTier: compiled.tier,
     compiledEffects: resEffs.length > 0 ? resEffs : compiled.effects,
     createdAtTurn: state.turnNumber,
   };
   state.stack.push(copyStackItem);
+  f2RuntimeHooks.recordSpellCast?.(state, attackerControllerId, exiledCard.card);
+  f2RuntimeHooks.fireSpellCastTriggers?.(state, attackerControllerId, exiledCard, events);
   events.push(`Surge to Victory copies ${exiledCard.card.name} and casts it without paying its mana cost.`);
 }
 
@@ -2351,28 +2693,30 @@ export function fireF2EmberwildeCaptainTrigger(
     const perm = state.cards[bfId];
     if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== monarchId) continue;
     if (lm?.[bfId]?.abilitiesRemoved) continue;
-    if (perm.card.name.trim().toLowerCase() !== 'emberwilde captain') continue;
-    if (state.stack.length > 40) continue;
-    const eff: CompiledCardEffect = {
-      id: `f2_emberwilde_dmg_${state.actionSequence}_${bfId}`,
-      timing: 'triggered',
-      actions: [sh('f2:emberwilde_captain_dmg')],
-      description: 'Whenever an opponent attacks you while you are the monarch, Emberwilde Captain deals damage to that player equal to the number of cards in their hand.',
-      tier: 'scripted',
-    };
-    state.stack.push({
-      id: `stk_f2_emberwilde_${state.actionSequence}_${state.stack.length + 1}_${bfId}`,
-      kind: 'triggered_ability',
-      sourceInstanceId: bfId,
-      controllerId: monarchId,
-      cardName: perm.card.name,
-      card: perm.card,
-      abilityText: eff.description,
-      targets: [{ type: 'player', playerId: attackingPlayerId }],
-      automationTier: 'scripted',
-      compiledEffects: [eff],
-      createdAtTurn: state.turnNumber,
-    });
+    if ((lm?.[bfId]?.activeName ?? perm.card.name).trim().toLowerCase() !== 'emberwilde captain') continue;
+    const copies = f2RuntimeHooks.getTriggerCopies?.(state, perm, 'attacks', bfId, monarchId, lm) ?? 1;
+    for (let ci = 0; ci < copies && state.stack.length <= 40; ci++) {
+      const eff: CompiledCardEffect = {
+        id: `f2_emberwilde_dmg_${state.actionSequence}_${bfId}`,
+        timing: 'triggered',
+        actions: [sh('f2:emberwilde_captain_dmg')],
+        description: 'Whenever an opponent attacks you while you are the monarch, Emberwilde Captain deals damage to that player equal to the number of cards in their hand.',
+        tier: 'scripted',
+      };
+      state.stack.push({
+        id: `stk_f2_emberwilde_${state.actionSequence}_${state.stack.length + 1}_${bfId}${ci > 0 ? `_d${ci}` : ''}`,
+        kind: 'triggered_ability',
+        sourceInstanceId: bfId,
+        controllerId: monarchId,
+        cardName: perm.card.name,
+        card: perm.card,
+        abilityText: eff.description,
+        targets: [{ type: 'player', playerId: attackingPlayerId }],
+        automationTier: 'scripted',
+        compiledEffects: [eff],
+        createdAtTurn: state.turnNumber,
+      });
+    }
     events.push(`Emberwilde Captain triggers against ${attackingPlayerId}.`);
   }
 }
@@ -2447,7 +2791,7 @@ export function executeFdtomlinWaveF2Handler(
       );
       if (target) {
         setInternalTag(target, 'color_override_eot', `B@${state.turnNumber}`);
-        addTempKeywordF2(target, 'Fear');
+        addTempKeywordF2(state, target, 'Fear');
         events.push(`${target.card.name} becomes black and gains fear until end of turn.`);
       }
       cb.drawCards(state, controllerId, 1, events);
@@ -2508,7 +2852,7 @@ export function executeFdtomlinWaveF2Handler(
           }
         }
         const protKw = `Protection from ${colorNameMap[chosenColor]}`;
-        addTempKeywordF2(target, protKw);
+        addTempKeywordF2(state, target, protKw);
         events.push(`${target.card.name} gains ${protKw} until end of turn.`);
       }
       return true;
@@ -2571,12 +2915,13 @@ export function executeFdtomlinWaveF2Handler(
     }
 
     case 'f2:dusk_dawn': {
-      const isDawn = Boolean(
-        selfInst &&
-          (getInternalTagValue(selfInst, 'aftermath_cast') === '1' ||
-            selfInst.activeFaceIndex === 1 ||
-            stackItem.cardName.trim().toLowerCase() === 'dawn')
-      );
+      const isDawn =
+        stackItem.cardName.trim().toLowerCase() === 'dawn' ||
+        Boolean(
+          selfInst &&
+            (getInternalTagValue(selfInst, 'aftermath_cast') === '1' ||
+              selfInst.activeFaceIndex === 1)
+        );
       if (isDawn) {
         const gy = [...(state.zones.graveyards[controllerId] ?? [])];
         let returned = 0;
@@ -2642,7 +2987,11 @@ export function executeFdtomlinWaveF2Handler(
         if (!c || isPhasedOut(c) || c.controllerId !== controllerId) continue;
         if (!(postLm?.[id]?.isCreature ?? isActiveCreature(c, state.turnNumber))) continue;
         if (hasBattlefieldCreatureSubtype(state, c, 'angel', postLm)) continue;
-        setInternalTag(c, 'indestructible_until_next_turn', `${controllerId}@${state.turnNumber}`);
+        setInternalTag(
+          c,
+          'indestructible_until_next_turn',
+          `${controllerId}@${state.turnNumber}@${state.turnNumber}:${state.actionSequence}`
+        );
         buffed += 1;
       }
       events.push(`Emeria's Call creates ${created.length} 4/4 Angel Warrior token(s) and grants indestructible to ${buffed} non-Angel creature(s) until your next turn.`);
@@ -2708,13 +3057,14 @@ export function executeFdtomlinWaveF2Handler(
 
     case 'f2:final_showdown': {
       const modes = stackItem.chosenModes && stackItem.chosenModes.length > 0 ? stackItem.chosenModes : [0];
-      // Execute chosen Spree modes in printed order (0 -> 1 -> 2)!
+      const mode0Seq = state.actionSequence;
+      // Execute chosen Spree modes in printed order (0 -> 1 -> 2) with exact CR 613.7 creation timestamps!
       if (modes.includes(0)) {
         for (const id of state.zones.battlefield) {
           const c = state.cards[id];
           if (!c || isPhasedOut(c)) continue;
           if (!(lm?.[id]?.isCreature ?? isActiveCreature(c, state.turnNumber))) continue;
-          setInternalTag(c, 'abilities_removed_eot', String(state.turnNumber));
+          setInternalTag(c, 'abilities_removed_eot', `${state.turnNumber}:${mode0Seq}`);
         }
         events.push('Final Showdown: All creatures lose all abilities until end of turn.');
       }
@@ -2729,7 +3079,7 @@ export function executeFdtomlinWaveF2Handler(
             .filter((c): c is CardInstance => Boolean(c && !isPhasedOut(c) && c.controllerId === controllerId && isActiveCreature(c, state.turnNumber)))
             .sort((a, b) => (b.isCommander ? 100 : 0) + (b.card.cmc ?? 0) - ((a.isCommander ? 100 : 0) + (a.card.cmc ?? 0)))[0];
         if (ownCrea) {
-          addTempKeywordF2(ownCrea, 'Indestructible');
+          setInternalTag(ownCrea, 'indestructible_eot', `${state.turnNumber}:${mode0Seq + 1}`);
           events.push(`Final Showdown: ${ownCrea.card.name} gains indestructible until end of turn.`);
         }
       }
@@ -2792,14 +3142,8 @@ export function executeFdtomlinWaveF2Handler(
         (targetStackRef ? state.stack.find((s) => s.id === targetStackRef.stackItemId) : undefined) ??
         [...state.stack]
           .reverse()
-          .find(
-            (s) =>
-              s.id !== stackItem.id &&
-              s.kind === 'spell' &&
-              s.card &&
-              (isInstant(s.card) || isSorcery(s.card))
-          );
-      if (targetSpell && targetSpell.card && (isInstant(targetSpell.card) || isSorcery(targetSpell.card))) {
+          .find((s) => s.id !== stackItem.id && isStackSpellInstantOrSorcery(state, s));
+      if (targetSpell && targetSpell.card && isStackSpellInstantOrSorcery(state, targetSpell)) {
         const compiled = compileCard(targetSpell.card);
         const resEff = targetSpell.compiledEffects ?? compiled.effects.filter((e) => e.timing === 'spell_resolution');
         state.stack.push({
@@ -2848,12 +3192,13 @@ export function executeFdtomlinWaveF2Handler(
       }
       const topCard = lib.length > 0 ? state.cards[lib[0]] : undefined;
       if (topCard) {
-        topCard.revealedTo = ['all'];
         const dmg = Math.max(0, topCard.card.cmc ?? 0);
         if (target && dmg > 0) {
           dealNoncombatDamageToPermF2(state, stackItem.sourceInstanceId || null, target, dmg, cb, events);
         }
-        events.push(`Judge Unworthy reveals ${topCard.card.name} (MV ${dmg}) and deals ${dmg} damage to ${target?.card.name ?? 'target'}.`);
+        const revealMsg = `Judge Unworthy reveals ${topCard.card.name} (MV ${dmg}) and deals ${dmg} damage to ${target?.card.name ?? 'target'}.`;
+        events.push(revealMsg);
+        appendLog(state, 'ability', revealMsg, { actorPlayerId: controllerId, cardName: topCard.card.name });
       }
       return true;
     }
@@ -2875,8 +3220,8 @@ export function executeFdtomlinWaveF2Handler(
           return Boolean(att && !isPhasedOut(att) && att.attachedTo === target.instanceId && isAura(att.card));
         });
         if (isEnchCrea || isEnchanted) {
-          addTempKeywordF2(target, 'Hexproof');
-          addTempKeywordF2(target, 'Indestructible');
+          addTempKeywordF2(state, target, 'Hexproof');
+          addTempKeywordF2(state, target, 'Indestructible');
           events.push(`Karametra's Blessing gives ${target.card.name} +2/+2, hexproof, and indestructible until end of turn.`);
         } else {
           events.push(`Karametra's Blessing gives ${target.card.name} +2/+2 until end of turn.`);
@@ -2907,33 +3252,14 @@ export function executeFdtomlinWaveF2Handler(
       const taxCost = parseManaCost(`{${taxAmount}}`);
       const targetPlayer = state.players.find((p) => p.id === targetSpell.controllerId);
       let paid = false;
-      if (targetPlayer) {
-        const tapPlan = computeAutoTapPlan(state, targetPlayer.id, taxCost, 0, 0, lm);
-        if (tapPlan) {
-          for (const tap of tapPlan.taps) {
-            const src = state.cards[tap.instanceId];
-            if (!src) continue;
-            src.tapped = true;
-            if (tap.bundle) {
-              for (const col of tap.bundle) targetPlayer.manaPool[col] += 1;
-            } else {
-              targetPlayer.manaPool[tap.color] += tap.amount;
-            }
-          }
-          const rem = payManaFromPoolForContext(state, targetPlayer, taxCost, 0, 0, null, null, null);
-          if (rem) {
-            targetPlayer.manaPool = rem;
-            paid = true;
-            events.push(`${targetPlayer.name} pays {${taxAmount}} for Lofty Denial.`);
-          }
+      if (targetPlayer && !f2RuntimeHooks.isSpellUncounterable?.(state, targetSpell)) {
+        if (executeAutoTapAndPayF2(state, targetPlayer, taxCost, lm)) {
+          paid = true;
+          events.push(`${targetPlayer.name} pays {${taxAmount}} for Lofty Denial.`);
         }
       }
       if (!paid) {
-        state.stack.splice(targetIdx, 1);
-        if (targetSpell.sourceInstanceId && state.cards[targetSpell.sourceInstanceId]?.zone === 'stack') {
-          moveCardToZone(state, targetSpell.sourceInstanceId, 'graveyard', { events });
-        }
-        events.push(`Lofty Denial counters ${targetSpell.cardName} (tax {${taxAmount}} unpaid).`);
+        counterStackSpellF2(state, targetIdx, 'Lofty Denial', controllerId, cb, events);
       }
       return true;
     }
@@ -2942,28 +3268,19 @@ export function executeFdtomlinWaveF2Handler(
       const targetStackRef = stackItem.targets.find((t): t is { type: 'stack'; stackItemId: string } => t.type === 'stack');
       const targetIdx = targetStackRef
         ? state.stack.findIndex(
-            (s) =>
-              s.id === targetStackRef.stackItemId &&
-              s.kind === 'spell' &&
-              s.card &&
-              (isInstant(s.card) || isSorcery(s.card))
+            (s) => s.id === targetStackRef.stackItemId && isStackSpellInstantOrSorcery(state, s)
           )
         : (() => {
             for (let i = state.stack.length - 1; i >= 0; i--) {
               const s = state.stack[i];
-              if (s.id !== stackItem.id && s.kind === 'spell' && s.card && (isInstant(s.card) || isSorcery(s.card))) {
+              if (s.id !== stackItem.id && isStackSpellInstantOrSorcery(state, s)) {
                 return i;
               }
             }
             return -1;
           })();
       if (targetIdx >= 0) {
-        const targetSpell = state.stack[targetIdx];
-        state.stack.splice(targetIdx, 1);
-        if (targetSpell.sourceInstanceId && state.cards[targetSpell.sourceInstanceId]?.zone === 'stack') {
-          moveCardToZone(state, targetSpell.sourceInstanceId, 'graveyard', { events });
-        }
-        events.push(`Muddle the Mixture counters ${targetSpell.cardName}.`);
+        counterStackSpellF2(state, targetIdx, 'Muddle the Mixture', controllerId, cb, events);
       }
       return true;
     }
@@ -3076,15 +3393,13 @@ export function executeFdtomlinWaveF2Handler(
       if (targetIdx >= 0) {
         const targetSpell = state.stack[targetIdx];
         const silencedPlayerId = targetSpell.controllerId;
-        state.stack.splice(targetIdx, 1);
-        if (targetSpell.sourceInstanceId && state.cards[targetSpell.sourceInstanceId]?.zone === 'stack') {
-          moveCardToZone(state, targetSpell.sourceInstanceId, 'graveyard', { events });
-        }
+        counterStackSpellF2(state, targetIdx, 'Render Silent', controllerId, cb, events);
+        // CR 609.3: Even if target spell can't be countered, its controller STILL can't cast spells this turn!
         const anchor = getStablePlayerTagAnchor(state, silencedPlayerId);
         if (anchor) {
           setInternalTag(anchor, 'player_cant_cast_turn', `${silencedPlayerId}@${state.turnNumber}`);
         }
-        events.push(`Render Silent counters ${targetSpell.cardName}; its controller can't cast spells this turn.`);
+        events.push(`Render Silent: ${silencedPlayerId} can't cast spells this turn.`);
       }
       return true;
     }
@@ -3275,7 +3590,7 @@ export function executeFdtomlinWaveF2Handler(
         target.tempPowerMod += 2;
         target.tempToughnessMod += 2;
         if (hasBattlefieldCreatureSubtype(state, target, 'ally', lm)) {
-          addTempKeywordF2(target, 'Flying');
+          addTempKeywordF2(state, target, 'Flying');
           events.push(`Yip Yip! gives ${target.card.name} (Ally) +2/+2 and flying until end of turn.`);
         } else {
           events.push(`Yip Yip! gives ${target.card.name} +2/+2 until end of turn.`);
@@ -3287,7 +3602,7 @@ export function executeFdtomlinWaveF2Handler(
     // ---- 11 ADVENTURE SPELLS & CREATURE TRIGGERS ----
 
     case 'f2:aquatic_alchemist_trig': {
-      if (selfInst && selfInst.zone === 'battlefield' && getInstantSorceriesCastThisTurn(state, controllerId) === 1) {
+      if (selfInst && selfInst.zone === 'battlefield') {
         selfInst.tempPowerMod += 2;
         events.push(`${selfInst.card.name} gets +2/+0 until end of turn.`);
       }
@@ -3344,19 +3659,28 @@ export function executeFdtomlinWaveF2Handler(
                 c.zone === 'battlefield' &&
                 !isPhasedOut(c) &&
                 c.controllerId === controllerId &&
-                (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber))
+                (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber)) &&
+                canTargetPermanent(state, c.instanceId, controllerId, lm)
             )
         );
       const recipients =
         explicitTargets.length > 0
           ? explicitTargets
-          : state.zones.battlefield
-              .map((id) => state.cards[id])
-              .filter(
-                (c): c is CardInstance =>
-                  Boolean(c && !isPhasedOut(c) && c.controllerId === controllerId && (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber)))
-              )
-              .slice(0, 1);
+          : stackItem.targets.length > 0
+            ? []
+            : state.zones.battlefield
+                .map((id) => state.cards[id])
+                .filter(
+                  (c): c is CardInstance =>
+                    Boolean(
+                      c &&
+                        !isPhasedOut(c) &&
+                        c.controllerId === controllerId &&
+                        (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber)) &&
+                        canTargetPermanent(state, c.instanceId, controllerId, lm)
+                    )
+                )
+                .slice(0, 1);
       if (recipients.length > 0) {
         const base = Math.floor(x / recipients.length);
         let rem = x % recipients.length;
@@ -3407,6 +3731,8 @@ export function executeFdtomlinWaveF2Handler(
               );
       for (const c of targets) {
         c.faceDown = true;
+        c.revealedTo = undefined;
+        removeInternalTag(c, 'revealed_to_all');
         setInternalTag(c, 'granted_subtypes', 'Horror');
         c.visibleToPlayerIds = [c.controllerId];
       }
@@ -3481,7 +3807,11 @@ export function executeFdtomlinWaveF2Handler(
         const c = state.cards[id];
         if (!c || isPhasedOut(c) || c.controllerId !== controllerId) continue;
         if (!hasBattlefieldCreatureSubtype(state, c, 'human', lm)) continue;
-        setInternalTag(c, 'indestructible_until_next_turn', `${controllerId}@${state.turnNumber}`);
+        setInternalTag(
+          c,
+          'indestructible_until_next_turn',
+          `${controllerId}@${state.turnNumber}@${state.turnNumber}:${state.actionSequence}`
+        );
         buffed += 1;
       }
       events.push(`Lupari Shield grants indestructible to ${buffed} Human(s) until your next turn.`);
@@ -3503,7 +3833,7 @@ export function executeFdtomlinWaveF2Handler(
           const c = state.cards[id];
           return Boolean(c && !isPhasedOut(c) && c.controllerId === controllerId && (lm?.[id]?.isCreature ?? isActiveCreature(c, state.turnNumber)));
         }).length;
-        addTempKeywordF2(target, 'Vigilance');
+        addTempKeywordF2(state, target, 'Vigilance');
         target.tempPowerMod += ownCreaCount;
         target.tempToughnessMod += ownCreaCount;
         events.push(`Hare Raising gives ${target.card.name} vigilance and +${ownCreaCount}/+${ownCreaCount} until end of turn.`);
@@ -3521,9 +3851,7 @@ export function executeFdtomlinWaveF2Handler(
     case 'f2:seek_the_beast': {
       const lib = state.zones.libraries[controllerId] ?? [];
       const count = Math.min(2, lib.length);
-      const aliveCount = Math.max(1, state.players.filter((p) => !p.eliminated).length);
-      const activeId = state.players[state.activePlayerIndex]?.id;
-      const expTurn = activeId === controllerId ? state.turnNumber : state.turnNumber + aliveCount;
+      const expTurn = computeNextEndStepTurnForPlayer(state, controllerId);
       const batchKeys = new Set<string>();
       for (let i = 0; i < count; i++) {
         const cid = lib[0];
@@ -3611,6 +3939,13 @@ export function executeFdtomlinWaveF2Handler(
 
     case 'f2:angel_of_serenity_etb': {
       if (!selfInst) return true;
+      const anchor = getStablePlayerTagAnchor(state, controllerId);
+      const etbSnapKey = `f2_etb_seq_${stackItem.id}`;
+      const snapSeq = anchor ? getInternalTagValue(anchor, etbSnapKey) : null;
+      if (anchor && snapSeq !== null) removeInternalTag(anchor, etbSnapKey);
+      const curEtbSeq = getInternalTagValue(selfInst, 'etb_seq');
+      const isSameIncarnation =
+        selfInst.zone === 'battlefield' && (snapSeq === null || curEtbSeq === snapSeq);
       const chosen: CardInstance[] = [];
       for (const ref of stackItem.targets) {
         if (chosen.length >= 3 || ref.type !== 'card') continue;
@@ -3626,7 +3961,7 @@ export function executeFdtomlinWaveF2Handler(
           chosen.push(c);
         }
       }
-      if (chosen.length === 0) {
+      if (chosen.length === 0 && stackItem.targets.length === 0) {
         for (const id of state.zones.battlefield) {
           if (chosen.length >= 3) break;
           if (id === selfInst.instanceId) continue;
@@ -3643,6 +3978,7 @@ export function executeFdtomlinWaveF2Handler(
         }
       }
       const batchKeys = new Set<string>();
+      const linkVal = curEtbSeq ? `${selfInst.instanceId}@${curEtbSeq}` : selfInst.instanceId;
       for (const c of chosen) {
         const fromZone = c.zone;
         const origOwner = c.ownerId;
@@ -3650,8 +3986,10 @@ export function executeFdtomlinWaveF2Handler(
         if (fromZone === 'graveyard') {
           fireF2ExileFromLibOrGyTriggers(state, origOwner, 'graveyard', events, batchKeys);
         }
-        if (state.cards[c.instanceId]?.zone === 'exile') {
-          setInternalTag(state.cards[c.instanceId], 'angel_serenity_exiled_by', selfInst.instanceId);
+        // CR 607.2a / 400.7: Only link exiled cards if Angel of Serenity is STILL the same battlefield incarnation;
+        // if Angel already left/blinked, cards remain exiled permanently!
+        if (isSameIncarnation && state.cards[c.instanceId]?.zone === 'exile') {
+          setInternalTag(state.cards[c.instanceId], 'angel_serenity_exiled_by', linkVal);
         }
       }
       if (chosen.length > 0) {
@@ -3663,12 +4001,28 @@ export function executeFdtomlinWaveF2Handler(
     case 'f2:angel_of_serenity_ltb': {
       const sourceId = stackItem.sourceInstanceId;
       let returned = 0;
-      for (const exId of [...state.zones.exile]) {
-        const exCard = state.cards[exId];
-        if (!exCard || getInternalTagValue(exCard, 'angel_serenity_exiled_by') !== sourceId) continue;
-        removeInternalTag(exCard, 'angel_serenity_exiled_by');
-        moveCardToZone(state, exId, 'hand', { events });
-        returned += 1;
+      if (stackItem.targets.length > 0) {
+        for (const ref of stackItem.targets) {
+          if (ref.type !== 'card') continue;
+          const exCard = state.cards[ref.instanceId];
+          if (!exCard || exCard.zone !== 'exile') continue;
+          removeInternalTag(exCard, 'angel_serenity_exiled_by');
+          moveCardToZone(state, ref.instanceId, 'hand', { events });
+          returned += 1;
+        }
+      } else {
+        // Fallback only for unlinked/legacy tags matching exact sourceId without @seq
+        const lkiSeq = selfInst?.lastKnownInfo?.etbSeq;
+        for (const exId of [...state.zones.exile]) {
+          const exCard = state.cards[exId];
+          const link = exCard ? getInternalTagValue(exCard, 'angel_serenity_exiled_by') : null;
+          if (!exCard || !link) continue;
+          if (link === sourceId || (lkiSeq && link === `${sourceId}@${lkiSeq}`)) {
+            removeInternalTag(exCard, 'angel_serenity_exiled_by');
+            moveCardToZone(state, exId, 'hand', { events });
+            returned += 1;
+          }
+        }
       }
       if (returned > 0) {
         events.push(`Angel of Serenity returns ${returned} exiled card(s) to their owners' hands.`);
@@ -3706,39 +4060,67 @@ export function executeFdtomlinWaveF2Handler(
 
     case 'f2:archmage_of_echoes_cast': {
       const spellRef = stackItem.targets.find((t): t is { type: 'stack'; stackItemId: string } => t.type === 'stack');
-      const targetSpell = spellRef ? state.stack.find((s) => s.id === spellRef.stackItemId) : undefined;
-      if (targetSpell && targetSpell.card && isPermanentCard(targetSpell.card) && state.stack.length <= 40) {
+      const liveSpell = spellRef ? state.stack.find((s) => s.id === spellRef.stackItemId) : undefined;
+      const anchor = getStablePlayerTagAnchor(state, controllerId);
+      const lkiKey = `archmage_lki_${stackItem.id}`;
+      const rawLki = anchor ? getInternalTagValue(anchor, lkiKey) : null;
+      if (anchor && rawLki !== null) removeInternalTag(anchor, lkiKey);
+      let lkiData: {
+        cardId: string;
+        cardName: string;
+        targets: TargetRef[];
+        chosenModes?: number[];
+        xValue?: number;
+      } | null = null;
+      if (rawLki) {
+        try {
+          lkiData = JSON.parse(decodeURIComponent(rawLki));
+        } catch {
+          lkiData = null;
+        }
+      }
+      const copyCard = liveSpell?.card ?? (lkiData?.cardId ? state.cards[lkiData.cardId]?.card : undefined);
+      const copyName = liveSpell?.cardName ?? lkiData?.cardName ?? copyCard?.name;
+      if (copyCard && copyName && isPermanentCard(copyCard) && state.stack.length <= 40) {
         const tokId = nextF2Id(state, 'echo_copy');
-        const baseP = parseStatNumber(targetSpell.card.power);
-        const baseT = parseStatNumber(targetSpell.card.toughness);
+        const baseP = parseStatNumber(copyCard.power);
+        const baseT = parseStatNumber(copyCard.toughness);
         const tokInst = createTokenCardInstance({
           instanceId: tokId,
           controllerId,
-          name: targetSpell.card.name,
+          name: copyName,
           power: baseP,
           toughness: baseT,
-          colors: [...targetSpell.card.colors],
-          typeLine: targetSpell.card.typeLine,
-          keywords: [...targetSpell.card.keywords],
-          oracleText: targetSpell.card.oracleText,
+          colors: [...copyCard.colors],
+          typeLine: copyCard.typeLine,
+          keywords: [...copyCard.keywords],
+          oracleText: copyCard.oracleText,
           turnNumber: state.turnNumber,
         });
         tokInst.zone = 'stack';
         state.cards[tokId] = tokInst;
+        const compiled = compileCard(copyCard);
         state.stack.push({
           id: `stk_echo_copy_${state.actionSequence}_${state.stack.length + 1}_${tokId}`,
           kind: 'spell',
           sourceInstanceId: tokId,
           isCopy: true,
           controllerId,
-          cardName: targetSpell.card.name,
-          card: targetSpell.card,
-          abilityText: `Archmage of Echoes token copy of ${targetSpell.card.name}`,
-          targets: targetSpell.targets.map((t) => ({ ...t })),
-          automationTier: targetSpell.automationTier,
+          cardName: copyName,
+          card: copyCard,
+          abilityText: `Archmage of Echoes token copy of ${copyName}`,
+          targets: (liveSpell?.targets ?? lkiData?.targets ?? []).map((t) => ({ ...t })),
+          chosenModes: liveSpell?.chosenModes
+            ? [...liveSpell.chosenModes]
+            : lkiData?.chosenModes
+              ? [...lkiData.chosenModes]
+              : undefined,
+          xValue: liveSpell?.xValue ?? lkiData?.xValue,
+          automationTier: liveSpell?.automationTier ?? compiled.tier,
+          compiledEffects: liveSpell?.compiledEffects ?? compiled.effects,
           createdAtTurn: state.turnNumber,
         });
-        events.push(`Archmage of Echoes copies ${targetSpell.card.name} (resolves as a token).`);
+        events.push(`Archmage of Echoes copies ${copyName} (resolves as a token).`);
       }
       return true;
     }
@@ -3784,10 +4166,11 @@ export function executeFdtomlinWaveF2Handler(
         true
       );
       if (target) {
-        setInternalTag(target, 'abilities_removed_until_next_turn', `${controllerId}@${state.turnNumber}`);
+        const tsStr = `${state.turnNumber}:${state.actionSequence}`;
+        setInternalTag(target, 'abilities_removed_until_next_turn', `${controllerId}@${state.turnNumber}@${tsStr}`);
         const isCrea = lm?.[target.instanceId]?.isCreature ?? isActiveCreature(target, state.turnNumber);
         if (isCrea) {
-          setInternalTag(target, 'base_pt_until_next_turn', `2/2@${controllerId}@${state.turnNumber}`);
+          setInternalTag(target, 'base_pt_until_next_turn', `2/2@${controllerId}@${state.turnNumber}@${tsStr}`);
         }
         events.push(`Azure Beastbinder strips abilities from ${target.card.name}${isCrea ? ' and sets base P/T to 2/2' : ''} until your next turn.`);
       }
@@ -3797,9 +4180,12 @@ export function executeFdtomlinWaveF2Handler(
     case 'f2:bazaar_trader': {
       const targetPlayerRef = stackItem.targets.find((t): t is { type: 'player'; playerId: string } => t.type === 'player');
       const targetPlayer =
-        (targetPlayerRef ? state.players.find((p) => p.id === targetPlayerRef.playerId && !p.eliminated) : undefined) ??
-        state.players.find((p) => p.id === controllerId) ??
-        null;
+        (targetPlayerRef && canTargetPlayer(state, targetPlayerRef.playerId, controllerId)
+          ? state.players.find((p) => p.id === targetPlayerRef.playerId && !p.eliminated)
+          : undefined) ??
+        (!targetPlayerRef && canTargetPlayer(state, controllerId, controllerId)
+          ? state.players.find((p) => p.id === controllerId)
+          : null);
       const targetPerm = pickTargetPermanentF2(
         state,
         stackItem.targets,
@@ -3816,6 +4202,7 @@ export function executeFdtomlinWaveF2Handler(
       if (targetPlayer && targetPerm) {
         const prevCtrl = targetPerm.controllerId;
         targetPerm.controllerId = targetPlayer.id;
+        removeInternalTag(targetPerm, 'return_control_eot');
         if (prevCtrl !== targetPlayer.id) {
           if (lm?.[targetPerm.instanceId]?.isCreature ?? isActiveCreature(targetPerm, state.turnNumber)) {
             targetPerm.summoningSick = true;
@@ -3878,15 +4265,19 @@ export function executeFdtomlinWaveF2Handler(
     case 'f2:brigid_shoot': {
       const targetPlayerRef = stackItem.targets.find((t): t is { type: 'player'; playerId: string } => t.type === 'player');
       const targetPlayerId =
-        targetPlayerRef?.playerId ??
-        state.players.find((p) => {
-          if (p.id === controllerId || p.eliminated) return false;
-          return (
-            state.combat.attackers.some((a) => state.cards[a.attackerId]?.controllerId === p.id) ||
-            state.combat.blockers.some((b) => state.cards[b.blockerId]?.controllerId === p.id)
-          );
-        })?.id ??
-        state.players.find((p) => p.id !== controllerId && !p.eliminated)?.id;
+        (targetPlayerRef && canTargetPlayer(state, targetPlayerRef.playerId, controllerId)
+          ? targetPlayerRef.playerId
+          : undefined) ??
+        (!targetPlayerRef
+          ? (state.players.find((p) => {
+              if (p.id === controllerId || p.eliminated || !canTargetPlayer(state, p.id, controllerId)) return false;
+              return (
+                state.combat.attackers.some((a) => state.cards[a.attackerId]?.controllerId === p.id) ||
+                state.combat.blockers.some((b) => state.cards[b.blockerId]?.controllerId === p.id)
+              );
+            })?.id ??
+            state.players.find((p) => p.id !== controllerId && !p.eliminated && canTargetPlayer(state, p.id, controllerId))?.id)
+          : undefined);
       if (!targetPlayerId) return true;
       const combatIds = new Set<string>([
         ...state.combat.attackers.map((a) => a.attackerId),
@@ -3962,12 +4353,28 @@ export function executeFdtomlinWaveF2Handler(
       const cardRefs = stackItem.targets
         .filter((t): t is { type: 'card'; instanceId: string } => t.type === 'card')
         .map((t) => state.cards[t.instanceId])
-        .filter((c): c is CardInstance => Boolean(c && c.zone === 'battlefield' && !isPhasedOut(c) && c.controllerId === controllerId));
+        .filter(
+          (c): c is CardInstance =>
+            Boolean(
+              c &&
+                c.zone === 'battlefield' &&
+                !isPhasedOut(c) &&
+                c.controllerId === controllerId &&
+                canTargetPermanent(state, c.instanceId, controllerId, lm)
+            )
+        );
       const attachment =
         cardRefs.find((c) => isAura(c.card) || isEquipment(c.card)) ??
         state.zones.battlefield
           .map((id) => state.cards[id])
-          .find((c) => c && !isPhasedOut(c) && c.controllerId === controllerId && (isAura(c.card) || isEquipment(c.card)));
+          .find(
+            (c) =>
+              c &&
+              !isPhasedOut(c) &&
+              c.controllerId === controllerId &&
+              (isAura(c.card) || isEquipment(c.card)) &&
+              canTargetPermanent(state, c.instanceId, controllerId, lm)
+          );
       const targetCrea =
         cardRefs.find((c) => c.instanceId !== attachment?.instanceId && (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber))) ??
         state.zones.battlefield
@@ -3979,6 +4386,7 @@ export function executeFdtomlinWaveF2Handler(
               !isPhasedOut(c) &&
               c.controllerId === controllerId &&
               (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber)) &&
+              canTargetPermanent(state, c.instanceId, controllerId, lm) &&
               (!attachment || !isAura(attachment.card) || isLegalAuraHost(attachment, c, lm, state.turnNumber, getEffectiveKeywords(state, c.instanceId, lm), state))
           );
       if (attachment && targetCrea) {
@@ -3995,14 +4403,19 @@ export function executeFdtomlinWaveF2Handler(
 
     case 'f2:curious_colossus_etb': {
       const oppRef = stackItem.targets.find((t): t is { type: 'player'; playerId: string } => t.type === 'player');
-      const oppId = oppRef?.playerId ?? state.players.find((p) => p.id !== controllerId && !p.eliminated)?.id;
+      const oppId =
+        (oppRef && canTargetPlayer(state, oppRef.playerId, controllerId) ? oppRef.playerId : undefined) ??
+        (!oppRef
+          ? state.players.find((p) => p.id !== controllerId && !p.eliminated && canTargetPlayer(state, p.id, controllerId))?.id
+          : undefined);
       if (!oppId) return true;
+      const ccTs = `${state.turnNumber}:${state.actionSequence}`;
       let count = 0;
       for (const id of state.zones.battlefield) {
         const c = state.cards[id];
         if (!c || isPhasedOut(c) || c.controllerId !== oppId) continue;
         if (!(lm?.[id]?.isCreature ?? isActiveCreature(c, state.turnNumber))) continue;
-        setInternalTag(c, 'curious_colossus', '1');
+        setInternalTag(c, 'curious_colossus', ccTs);
         count += 1;
       }
       events.push(`Curious Colossus turns ${count} creature(s) into 1/1 Cowards with no abilities.`);
@@ -4037,7 +4450,15 @@ export function executeFdtomlinWaveF2Handler(
     }
 
     case 'f2:deputy_of_detention_etb': {
-      if (!selfInst || selfInst.zone !== 'battlefield') return true;
+      const anchor = getStablePlayerTagAnchor(state, controllerId);
+      const etbSnapKey = `f2_etb_seq_${stackItem.id}`;
+      const snapSeq = anchor ? getInternalTagValue(anchor, etbSnapKey) : null;
+      if (anchor && snapSeq !== null) removeInternalTag(anchor, etbSnapKey);
+      const curEtbSeq = selfInst ? getInternalTagValue(selfInst, 'etb_seq') : null;
+      // CR 610.3 / 400.7: If Deputy of Detention left or blinked before ETB resolved, the duration already ended — exile nothing!
+      if (!selfInst || selfInst.zone !== 'battlefield' || (snapSeq !== null && curEtbSeq !== snapSeq)) {
+        return true;
+      }
       const target = pickTargetPermanentF2(
         state,
         stackItem.targets,
@@ -4046,27 +4467,35 @@ export function executeFdtomlinWaveF2Handler(
         true
       );
       if (target) {
-        const targetNameLow = target.card.name.trim().toLowerCase();
         const targetCtrl = target.controllerId;
-        const toExile = state.zones.battlefield
-          .map((id) => state.cards[id])
-          .filter(
-            (c): c is CardInstance =>
-              Boolean(
-                c &&
-                  !isPhasedOut(c) &&
-                  c.controllerId === targetCtrl &&
-                  !(lm?.[c.instanceId]?.isLand ?? isActiveLand(c)) &&
-                  c.card.name.trim().toLowerCase() === targetNameLow
-              )
-          );
+        // CR 708.2a: Face-down permanents have NO name (never leak hidden front-face name or match other face-down cards!)
+        const toExile: CardInstance[] = target.faceDown
+          ? [target]
+          : (() => {
+              const targetNameLow = (lm?.[target.instanceId]?.activeName ?? target.card.name).trim().toLowerCase();
+              return state.zones.battlefield
+                .map((id) => state.cards[id])
+                .filter(
+                  (c): c is CardInstance =>
+                    Boolean(
+                      c &&
+                        !isPhasedOut(c) &&
+                        !c.faceDown &&
+                        c.controllerId === targetCtrl &&
+                        !(lm?.[c.instanceId]?.isLand ?? isActiveLand(c)) &&
+                        (lm?.[c.instanceId]?.activeName ?? c.card.name).trim().toLowerCase() === targetNameLow
+                    )
+                );
+            })();
+        const linkVal = curEtbSeq ? `${selfInst.instanceId}@${curEtbSeq}` : selfInst.instanceId;
         for (const c of toExile) {
           moveCardToZone(state, c.instanceId, 'exile', { events });
           if (state.cards[c.instanceId]?.zone === 'exile') {
-            setInternalTag(state.cards[c.instanceId], 'exiled_until_leaves', selfInst.instanceId);
+            setInternalTag(state.cards[c.instanceId], 'exiled_until_leaves', linkVal);
           }
         }
-        events.push(`Deputy of Detention exiles ${toExile.length} permanent(s) named ${target.card.name} until it leaves.`);
+        const label = target.faceDown ? 'face-down permanent' : `permanent(s) named ${lm?.[target.instanceId]?.activeName ?? target.card.name}`;
+        events.push(`Deputy of Detention exiles ${toExile.length} ${label} until it leaves.`);
       }
       return true;
     }
@@ -4266,9 +4695,6 @@ export function executeFdtomlinWaveF2Handler(
 
     case 'f2:fomo_delirium_attack': {
       if (!selfInst || selfInst.zone !== 'battlefield') return true;
-      const key = `fomo_atk_t${state.turnNumber}`;
-      if (getInternalTagValue(selfInst, key) === '1') return true;
-      setInternalTag(selfInst, key, '1');
       if (countDeliriumTypesF2(state, controllerId) < 4) return true;
       const target = pickTargetPermanentF2(
         state,
@@ -4305,14 +4731,17 @@ export function executeFdtomlinWaveF2Handler(
     }
 
     case 'f2:flumph_dmg': {
-      cb.drawCards(state, controllerId, 1, events);
       const oppRef = stackItem.targets.find((t): t is { type: 'player'; playerId: string } => t.type === 'player');
       const opp =
-        (oppRef ? state.players.find((p) => p.id === oppRef.playerId && !p.eliminated) : undefined) ??
-        state.players.find((p) => p.id !== controllerId && !p.eliminated);
-      if (opp) {
-        cb.drawCards(state, opp.id, 1, events);
-      }
+        (oppRef && canTargetPlayer(state, oppRef.playerId, controllerId)
+          ? state.players.find((p) => p.id === oppRef.playerId && !p.eliminated)
+          : undefined) ??
+        (!oppRef
+          ? state.players.find((p) => p.id !== controllerId && !p.eliminated && canTargetPlayer(state, p.id, controllerId))
+          : undefined);
+      if (!opp) return true;
+      cb.drawCards(state, controllerId, 1, events);
+      cb.drawCards(state, opp.id, 1, events);
       return true;
     }
 
@@ -4341,7 +4770,15 @@ export function executeFdtomlinWaveF2Handler(
       }
       const { value: shuffledRest, nextSeed } = shuffleArray(topIds, state.rngSeed);
       state.rngSeed = nextSeed;
-      for (const rid of shuffledRest) lib.push(rid);
+      for (const rid of shuffledRest) {
+        const rc = state.cards[rid];
+        if (rc) {
+          rc.revealedTo = undefined;
+          rc.visibleToPlayerIds = undefined;
+          removeInternalTag(rc, 'static_top_reveal');
+        }
+        lib.push(rid);
+      }
       return true;
     }
 
@@ -4550,30 +4987,45 @@ export function executeFdtomlinWaveF2Handler(
     }
 
     case 'f2:hazardroot_herbalist_attacks': {
+      const explicitTarget =
+        stackItem.targets.length > 0
+          ? pickTargetPermanentF2(
+              state,
+              stackItem.targets,
+              controllerId,
+              (c) =>
+                c.controllerId === controllerId &&
+                (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber)),
+              false
+            )
+          : null;
       const target =
-        pickTargetPermanentF2(
-          state,
-          stackItem.targets,
-          controllerId,
-          (c) =>
-            c.controllerId === controllerId &&
-            c.isToken &&
-            (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber)),
-          false
-        ) ??
-        pickTargetPermanentF2(
-          state,
-          stackItem.targets,
-          controllerId,
-          (c) =>
-            c.controllerId === controllerId &&
-            (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber)),
-          false
-        );
+        explicitTarget ??
+        (stackItem.targets.length === 0
+          ? (pickTargetPermanentF2(
+              state,
+              [],
+              controllerId,
+              (c) =>
+                c.controllerId === controllerId &&
+                c.isToken &&
+                (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber)),
+              false
+            ) ??
+            pickTargetPermanentF2(
+              state,
+              [],
+              controllerId,
+              (c) =>
+                c.controllerId === controllerId &&
+                (lm?.[c.instanceId]?.isCreature ?? isActiveCreature(c, state.turnNumber)),
+              false
+            ))
+          : null);
       if (target) {
         target.tempPowerMod += 1;
         if (target.isToken) {
-          addTempKeywordF2(target, 'Deathtouch');
+          addTempKeywordF2(state, target, 'Deathtouch');
           events.push(`Hazardroot Herbalist gives token ${target.card.name} +1/+0 and deathtouch until end of turn.`);
         } else {
           events.push(`Hazardroot Herbalist gives ${target.card.name} +1/+0 until end of turn.`);
@@ -4611,7 +5063,7 @@ export function executeFdtomlinWaveF2Handler(
         false
       );
       if (target) {
-        addTempKeywordF2(target, 'Lifelink');
+        addTempKeywordF2(state, target, 'Lifelink');
         events.push(`Heliod gives ${target.card.name} lifelink until end of turn.`);
       }
       return true;
@@ -4638,24 +5090,9 @@ export function executeFdtomlinWaveF2Handler(
       const desiredX = stackItem.xValue !== undefined && stackItem.xValue > 0 ? stackItem.xValue : poolTotal;
       if (desiredX > 0) {
         const payCost = parseManaCost(`{${desiredX}}`);
-        const tapPlan = computeAutoTapPlan(state, controllerId, payCost, 0, 0, lm);
-        if (tapPlan) {
-          for (const tap of tapPlan.taps) {
-            const src = state.cards[tap.instanceId];
-            if (!src) continue;
-            src.tapped = true;
-            if (tap.bundle) {
-              for (const col of tap.bundle) controller.manaPool[col] += 1;
-            } else {
-              controller.manaPool[tap.color] += tap.amount;
-            }
-          }
-          const rem = payManaFromPoolForContext(state, controller, payCost, 0, 0, null, null, null);
-          if (rem) {
-            controller.manaPool = rem;
-            addCountersF2(state, selfInst, '+1/+1', desiredX, controllerId, cb, events);
-            events.push(`Hero of Leina Tower pays {${desiredX}} and gets ${desiredX} +1/+1 counter(s).`);
-          }
+        if (executeAutoTapAndPayF2(state, controller, payCost, lm)) {
+          addCountersF2(state, selfInst, '+1/+1', desiredX, controllerId, cb, events);
+          events.push(`Hero of Leina Tower pays {${desiredX}} and gets ${desiredX} +1/+1 counter(s).`);
         }
       }
       return true;
@@ -4673,21 +5110,7 @@ export function executeFdtomlinWaveF2Handler(
     case 'f2:interceptor_gy_return': {
       if (!selfInst || selfInst.zone !== 'graveyard') return true;
       const cost = parseManaCost('{2}{B}');
-      const plan = computeAutoTapPlan(state, controllerId, cost, 0, 0, lm);
-      if (!plan) return true;
-      for (const tap of plan.taps) {
-        const src = state.cards[tap.instanceId];
-        if (!src) continue;
-        src.tapped = true;
-        if (tap.bundle) {
-          for (const col of tap.bundle) controller.manaPool[col] += 1;
-        } else {
-          controller.manaPool[tap.color] += tap.amount;
-        }
-      }
-      const rem = payManaFromPoolForContext(state, controller, cost, 0, 0, null, null, null);
-      if (!rem) return true;
-      controller.manaPool = rem;
+      if (!executeAutoTapAndPayF2(state, controller, cost, lm)) return true;
       selfInst.controllerId = controllerId;
       moveCardToZone(state, selfInst.instanceId, 'battlefield', {
         toOwnerId: controllerId,
@@ -4713,13 +5136,23 @@ export function executeFdtomlinWaveF2Handler(
 
     case 'f2:jackdaw_savior_dies': {
       const deadMv = Math.max(0, stackItem.xValue ?? 0);
-      const deadIdRef = stackItem.targets.find((t): t is { type: 'card'; instanceId: string } => t.type === 'card')?.instanceId;
       const gy = state.zones.graveyards[controllerId] ?? [];
-      const candidate = gy
-        .filter((id) => id !== deadIdRef)
-        .map((id) => state.cards[id])
-        .filter((c): c is CardInstance => Boolean(c && isCreature(c.card) && (c.card.cmc ?? 0) < deadMv))
-        .sort((a, b) => (b.card.cmc ?? 0) - (a.card.cmc ?? 0))[0];
+      const explicitRef = stackItem.targets.find((t): t is { type: 'card'; instanceId: string } => t.type === 'card');
+      const explicitCard =
+        explicitRef && gy.includes(explicitRef.instanceId) ? state.cards[explicitRef.instanceId] : undefined;
+      const candidate =
+        explicitCard &&
+        explicitCard.ownerId === controllerId &&
+        isCreature(explicitCard.card) &&
+        (explicitCard.card.cmc ?? 0) < deadMv
+          ? explicitCard
+          : !explicitRef
+            ? gy
+                .filter((id) => id !== stackItem.sourceInstanceId)
+                .map((id) => state.cards[id])
+                .filter((c): c is CardInstance => Boolean(c && isCreature(c.card) && (c.card.cmc ?? 0) < deadMv))
+                .sort((a, b) => (b.card.cmc ?? 0) - (a.card.cmc ?? 0))[0]
+            : undefined;
       if (candidate) {
         candidate.controllerId = controllerId;
         const enterTapped = evaluateEnteredTapped(state, candidate.instanceId).entersTapped;
@@ -4827,6 +5260,12 @@ export function executeFdtomlinWaveF2Handler(
         moveCardToZone(state, pickedId, 'exile', { events, batchedGyLeaveKeys: batchKeys });
         fireF2ExileFromLibOrGyTriggers(state, opp.id, 'graveyard', events, batchKeys);
         if (!isLand(picked.card) && state.stack.length <= 40) {
+          // Verify cast legality (Rule of Law / Drannith Magistrate / Render Silent / legal targets for Auras & targeted spells)
+          const legality = f2RuntimeHooks.checkFreeCastLegality?.(state, controllerId, picked);
+          if (legality && !legality.allowed) {
+            events.push(`Kefka exiles ${picked.card.name} from ${opp.name}'s graveyard (cannot be cast).`);
+            continue;
+          }
           // Cast exiled spell without paying its mana cost!
           moveCardToZone(state, pickedId, 'stack', { events });
           picked.controllerId = controllerId;
@@ -4838,11 +5277,12 @@ export function executeFdtomlinWaveF2Handler(
             controllerId,
             cardName: picked.card.name,
             card: picked.card,
-            targets: [],
+            targets: legality?.targets ? legality.targets.map((t) => ({ ...t })) : [],
             automationTier: compiled.tier,
             compiledEffects: compiled.effects,
             createdAtTurn: state.turnNumber,
           });
+          f2RuntimeHooks.recordSpellCast?.(state, controllerId, picked.card);
           emitF2Trigger(
             cb,
             state,
@@ -4898,6 +5338,22 @@ export function executeFdtomlinWaveF2Handler(
       return true;
     }
 
+    case 'f2:laelia_attacks': {
+      const lib = state.zones.libraries[controllerId] ?? [];
+      const topId = lib[0];
+      const topCard = topId ? state.cards[topId] : undefined;
+      if (topId && topCard) {
+        const batchKeys = new Set<string>();
+        moveCardToZone(state, topId, 'exile', { events, batchedGyLeaveKeys: batchKeys });
+        if (topCard.zone === 'exile') {
+          // "You may play that card this turn." -> expires at end of current turnNumber!
+          setInternalTag(topCard, 'impulse_playable', `${controllerId}@${state.turnNumber}`);
+        }
+        events.push(`Laelia exiles ${topCard.card.name} (playable this turn).`);
+      }
+      return true;
+    }
+
     case 'f2:liesa_return_end_step': {
       const deadRef = stackItem.targets.find((t): t is { type: 'card'; instanceId: string } => t.type === 'card');
       const deadCard = deadRef ? state.cards[deadRef.instanceId] : undefined;
@@ -4911,6 +5367,7 @@ export function executeFdtomlinWaveF2Handler(
     case 'f2:locke_mug': {
       let milledLand = false;
       const lockeId = stackItem.sourceInstanceId;
+      const mugBatchId = `${lockeId}_${state.actionSequence}_${state.stack.length}`;
       for (const p of state.players) {
         if (p.eliminated) continue;
         const lib = state.zones.libraries[p.id] ?? [];
@@ -4922,7 +5379,7 @@ export function executeFdtomlinWaveF2Handler(
         if (isLand(card.card)) {
           milledLand = true;
         } else if (card.zone === 'graveyard') {
-          setInternalTag(card, 'locke_castable', `${controllerId}@${state.turnNumber}@${lockeId}`);
+          setInternalTag(card, 'locke_castable', `${controllerId}@${state.turnNumber}@${mugBatchId}`);
         }
       }
       if (milledLand) {
@@ -5014,7 +5471,11 @@ export function matchesF2Trigger(
       }
       const isAdv = getInternalTagValue(context.spellCard, 'casting_adventure') === '1';
       const advFace = isAdv ? getAdventureFace(context.spellCard.card) : null;
-      const mv = advFace ? parseManaCost(advFace.manaCost).cmc : (context.spellCard.card.cmc ?? 0);
+      const costStr = advFace ? advFace.manaCost : (context.spellCard.card.manaCost ?? '');
+      const parsed = parseManaCost(costStr);
+      // CR 202.3e: On the stack, a spell's mana value includes X multiplied by the number of {X} symbols!
+      const baseMv = advFace ? parsed.cmc : (context.spellCard.card.cmc ?? parsed.cmc);
+      const mv = baseMv + parsed.xCount * Math.max(0, context.xValue ?? 0);
       return mv <= 3;
     }
     case 'f2_appa_exile_cast':
@@ -5149,7 +5610,13 @@ export function matchesF2Trigger(
       const deadWasCrea = src.lastKnownInfo !== undefined ? src.lastKnownInfo.isCreature : isCreature(src.card);
       if (!deadWasCrea) return false;
       if (isSelf) return true;
-      const kws = [...(src.card.keywords ?? []), ...(src.grantedKeywords ?? []), ...(src.tempGrantedKeywords ?? [])];
+      // CR 608.2h: Inspect pre-departure LKI keywords (captures temp-granted Flying like Yip Yip! AND respects Layer-6 ability strips!)
+      const kws =
+        src.lastKnownInfo?.keywords ?? [
+          ...(src.card.keywords ?? []),
+          ...(src.grantedKeywords ?? []),
+          ...(src.tempGrantedKeywords ?? []),
+        ];
       return hasKeyword(kws, 'flying');
     }
     case 'f2_goldvein_hydra_dies':
@@ -5179,6 +5646,8 @@ export function matchesF2Trigger(
 
 /** Context-propagated target builder for Wave F2 `f2_*` triggers (returns null to fall through to default). */
 export function buildF2TriggeredTargets(
+  state: GameState,
+  perm: CardInstance,
   eff: CompiledCardEffect,
   context: F2TriggerContext
 ): TargetRef[] | null {
@@ -5191,9 +5660,19 @@ export function buildF2TriggeredTargets(
     case 'f2_fallen_shinobi_dmg':
     case 'f2_brutal_hordechief_attacks':
       return context.targetPlayerId ? [{ type: 'player', playerId: context.targetPlayerId }] : [];
-    case 'f2_jackdaw_savior_dies':
     case 'f2_liesa_dies':
       return context.sourceInstanceId ? [{ type: 'card', instanceId: context.sourceInstanceId }] : [];
+    case 'f2_jackdaw_savior_dies': {
+      const deadInst = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
+      const deadMv = deadInst?.lastKnownInfo ? deadInst.lastKnownInfo.manaValue : (deadInst?.card.cmc ?? 0);
+      const gy = state.zones.graveyards[perm.controllerId] ?? [];
+      const cand = gy
+        .filter((id) => id !== context.sourceInstanceId)
+        .map((id) => state.cards[id])
+        .filter((c): c is CardInstance => Boolean(c && isCreature(c.card) && (c.card.cmc ?? 0) < deadMv))
+        .sort((a, b) => (b.card.cmc ?? 0) - (a.card.cmc ?? 0))[0];
+      return cand ? [{ type: 'card', instanceId: cand.instanceId }] : [];
+    }
     default:
       return null;
   }

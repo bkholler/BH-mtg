@@ -220,7 +220,7 @@ export function isCreaturePreventedFromAttacking(
         !p.faceDown &&
         !isPhasedOut(p) &&
         !layerMap?.[bfId]?.abilitiesRemoved &&
-        p.card.name.trim().toLowerCase() === 'magus of the moat'
+        (layerMap?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase() === 'magus of the moat'
     );
   });
   if (hasMagusOfTheMoat) {
@@ -230,7 +230,7 @@ export function isCreaturePreventedFromAttacking(
 
   // Lovestruck Beast: "This creature can't attack unless you control a 1/1 creature."
   if (!inst.faceDown && !layerMap?.[inst.instanceId]?.abilitiesRemoved) {
-    const nLow = inst.card.name.trim().toLowerCase();
+    const nLow = (layerMap?.[inst.instanceId]?.activeName ?? inst.card.name).trim().toLowerCase();
     if (nLow === 'lovestruck beast' || nLow === "lovestruck beast // heart's desire") {
       const hasOneOne = state.zones.battlefield.some((bfId) => {
         const p = state.cards[bfId];
@@ -449,7 +449,7 @@ function hasMasakoTheHumorless(
     const p = state.cards[bfId];
     if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== defenderId) continue;
     if (layerMap?.[bfId]?.abilitiesRemoved) continue;
-    if (p.card.name.trim().toLowerCase() === 'masako the humorless') return true;
+    if ((layerMap?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase() === 'masako the humorless') return true;
   }
   return false;
 }
@@ -864,7 +864,7 @@ export function createCombatBlockContext(
       const perm = state.cards[bfId];
       if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
       if (layerMap?.[bfId]?.abilitiesRemoved) continue;
-      const n = perm.card.name.trim().toLowerCase();
+      const n = (layerMap?.[bfId]?.activeName ?? perm.card.name).trim().toLowerCase();
       if (n === 'champion of lambholt') {
         const pt = getPTCached(bfId);
         if (pt) {
@@ -1079,7 +1079,7 @@ export function getBlockIneligibilityReason(
             !p.faceDown &&
             p.controllerId === attacker.controllerId &&
             !layerMap?.[id]?.abilitiesRemoved &&
-            p.card.name.trim().toLowerCase() === 'delney, streetwise lookout'
+            (layerMap?.[id]?.activeName ?? p.card.name).trim().toLowerCase() === 'delney, streetwise lookout'
         );
       });
   if (hasDelney) {
@@ -1092,7 +1092,7 @@ export function getBlockIneligibilityReason(
 
   // Elusive Otter & Locke, Treasure Hunter power-comparison evasion
   if (!attacker.faceDown && !atkChars?.abilitiesRemoved) {
-    const atkNameLow = attacker.card.name.trim().toLowerCase();
+    const atkNameLow = (atkChars?.activeName ?? attacker.card.name).trim().toLowerCase();
     if (atkNameLow === 'elusive otter' || atkNameLow === "elusive otter // grove's bounty") {
       const atkPt = ctx ? ctx.getPT(attackerId) : getEffectivePowerToughness(state, attackerId, layerMap);
       const blkPt = ctx ? ctx.getPT(blockerId) : getEffectivePowerToughness(state, blockerId, layerMap);

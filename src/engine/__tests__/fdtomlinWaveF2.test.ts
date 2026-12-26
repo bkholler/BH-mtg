@@ -9,7 +9,7 @@ import {
 } from '../combat';
 import { compileCard } from '../compiler';
 import { IMPLEMENTED_V4_STATIC_ABILITIES } from '../dynamicRuntime';
-import { FDTOMLIN_SPELLS_CREATURES_A } from '../fdtomlinSpellsCreaturesA';
+import { FDTOMLIN_SPELLS_CREATURES_A, HANDLED_F2_SCRIPT_IDS } from '../fdtomlinSpellsCreaturesA';
 import { evaluateContinuousEffects } from '../layers';
 import { applyAction, createGame, getLegalActions } from '../reducer';
 import { IMPLEMENTED_STATIC_ENGINE_IDS } from '../runtimeHandlers';
@@ -2478,5 +2478,839 @@ describe('Wave F2 (fdtomlin Spells & Creatures A–L — 108/108 100% Automation
         assertCardConservationInvariants(state, originalIds);
       });
     }
+  });
+
+  describe('6. Round 1 Adversarial Review Regression Suite (ALL 7 P0s & P1/P2s)', () => {
+    const EXTRA = {
+      aquaticAlchemist: makeF2Card({
+        name: 'Aquatic Alchemist // Bubble Up',
+        manaCost: '{1}{U} // {2}{U}',
+        cmc: 2,
+        typeLine: 'Creature — Elemental // Sorcery — Adventure',
+        oracleText:
+          'Whenever you cast your first instant or sorcery spell each turn, Aquatic Alchemist gets +2/+0 until end of turn.\n//\nPut up to one target instant or sorcery card from your graveyard on top of your library.',
+        colors: ['U'],
+        colorIdentity: ['U'],
+        keywords: [],
+        power: '1',
+        toughness: '3',
+        layout: 'adventure',
+        cardFaces: [
+          {
+            name: 'Aquatic Alchemist',
+            manaCost: '{1}{U}',
+            typeLine: 'Creature — Elemental',
+            oracleText: 'Whenever you cast your first instant or sorcery spell each turn, Aquatic Alchemist gets +2/+0 until end of turn.',
+            colors: ['U'],
+            power: '1',
+            toughness: '3',
+          },
+          {
+            name: 'Bubble Up',
+            manaCost: '{2}{U}',
+            typeLine: 'Sorcery — Adventure',
+            oracleText: 'Put up to one target instant or sorcery card from your graveyard on top of your library.',
+            colors: ['U'],
+          },
+        ],
+      }),
+      pollenShieldHare: makeF2Card({
+        name: 'Pollen-Shield Hare // Hare Raising',
+        manaCost: '{1}{W} // {W}',
+        cmc: 2,
+        typeLine: 'Creature — Rabbit // Sorcery — Adventure',
+        oracleText:
+          'Creature tokens you control get +1/+1.\n//\nTarget creature you control gets +X/+X and gains vigilance until end of turn, where X is the number of creatures you control.',
+        colors: ['W'],
+        colorIdentity: ['W'],
+        keywords: [],
+        power: '2',
+        toughness: '2',
+        layout: 'adventure',
+        cardFaces: [
+          {
+            name: 'Pollen-Shield Hare',
+            manaCost: '{1}{W}',
+            typeLine: 'Creature — Rabbit',
+            oracleText: 'Creature tokens you control get +1/+1.',
+            colors: ['W'],
+            power: '2',
+            toughness: '2',
+          },
+          {
+            name: 'Hare Raising',
+            manaCost: '{W}',
+            typeLine: 'Sorcery — Adventure',
+            oracleText: 'Target creature you control gets +X/+X and gains vigilance until end of turn, where X is the number of creatures you control.',
+            colors: ['W'],
+          },
+        ],
+      }),
+      karametrasBlessing: makeCard({
+        name: "Karametra's Blessing",
+        manaCost: '{W}',
+        cmc: 1,
+        typeLine: 'Instant',
+        oracleText:
+          'Target creature gets +2/+2 until end of turn. If it is an enchanted creature or enchantment creature, it also gains hexproof and indestructible until end of turn.',
+        colors: ['W'],
+        colorIdentity: ['W'],
+      }),
+      furyStorm: makeCard({
+        name: 'Fury Storm',
+        manaCost: '{2}{R}{R}',
+        cmc: 4,
+        typeLine: 'Instant',
+        oracleText:
+          "When you cast this spell, copy it for each time you've cast your commander from the command zone this game. You may choose new targets for the copies.\nCopy target instant or sorcery spell. You may choose new targets for the copy.",
+        colors: ['R'],
+        colorIdentity: ['R'],
+      }),
+      abruptDecay: makeCard({
+        name: 'Abrupt Decay',
+        manaCost: '{B}{G}',
+        cmc: 2,
+        typeLine: 'Instant',
+        oracleText: "This spell can't be countered.\nDestroy target nonland permanent with mana value 3 or less.",
+        colors: ['B', 'G'],
+        colorIdentity: ['B', 'G'],
+      }),
+      judgeUnworthy: makeCard({
+        name: 'Judge Unworthy',
+        manaCost: '{1}{W}',
+        cmc: 2,
+        typeLine: 'Instant',
+        oracleText:
+          'Choose target attacking or blocking creature. Scry 3, then reveal the top card of your library. Judge Unworthy deals damage equal to that card\'s mana value to that creature.',
+        colors: ['W'],
+        colorIdentity: ['W'],
+      }),
+      illithidHarvester: makeF2Card({
+        name: 'Illithid Harvester // Plant Tadpoles',
+        manaCost: '{4}{U} // {X}{U}{U}',
+        cmc: 5,
+        typeLine: 'Creature — Horror // Sorcery — Adventure',
+        oracleText:
+          'When Illithid Harvester enters, turn any number of target tapped nontoken creatures face down. They\'re 2/2 Horror creatures.\n//\nTap X target creatures. They don\'t untap during their controllers\' next untap steps.',
+        colors: ['U'],
+        colorIdentity: ['U'],
+        power: '4',
+        toughness: '4',
+        layout: 'adventure',
+        cardFaces: [
+          {
+            name: 'Illithid Harvester',
+            manaCost: '{4}{U}',
+            typeLine: 'Creature — Horror',
+            oracleText: "When Illithid Harvester enters, turn any number of target tapped nontoken creatures face down. They're 2/2 Horror creatures.",
+            colors: ['U'],
+            power: '4',
+            toughness: '4',
+          },
+          {
+            name: 'Plant Tadpoles',
+            manaCost: '{X}{U}{U}',
+            typeLine: 'Sorcery — Adventure',
+            oracleText: "Tap X target creatures. They don't untap during their controllers' next untap steps.",
+            colors: ['U'],
+          },
+        ],
+      }),
+      torporOrb: makeCard({
+        name: 'Torpor Orb',
+        manaCost: '{2}',
+        cmc: 2,
+        typeLine: 'Artifact',
+        oracleText: "Creatures entering don't cause abilities to trigger.",
+        colors: [],
+        colorIdentity: [],
+      }),
+      thassasOracle: makeCard({
+        name: "Thassa's Oracle",
+        manaCost: '{U}{U}',
+        cmc: 2,
+        typeLine: 'Creature — Merfolk Wizard',
+        oracleText:
+          'When Thassa\'s Oracle enters, look at the top X cards of your library, where X is your devotion to blue. Put up to one of them on top of your library and the rest on the bottom of your library in a random order. If X is greater than or equal to the number of cards in your library, you win the game.',
+        colors: ['U'],
+        colorIdentity: ['U'],
+        power: '1',
+        toughness: '3',
+      }),
+      felidarSovereign: makeCard({
+        name: 'Felidar Sovereign',
+        manaCost: '{4}{W}{W}',
+        cmc: 6,
+        typeLine: 'Creature — Cat Beast',
+        oracleText:
+          'Vigilance, lifelink\nAt the beginning of your upkeep, if you have 40 or more life, you win the game.',
+        colors: ['W'],
+        colorIdentity: ['W'],
+        keywords: ['Vigilance', 'Lifelink'],
+        power: '4',
+        toughness: '6',
+      }),
+      ruleOfLaw: makeCard({
+        name: 'Rule of Law',
+        manaCost: '{2}{W}',
+        cmc: 3,
+        typeLine: 'Enchantment',
+        oracleText: "Each player can't cast more than one spell each turn.",
+        colors: ['W'],
+        colorIdentity: ['W'],
+      }),
+      hazardrootHerbalist: makeCard({
+        name: 'Hazardroot Herbalist',
+        manaCost: '{2}{G}',
+        cmc: 3,
+        typeLine: 'Creature — Rabbit Druid',
+        oracleText:
+          'Whenever you attack, target creature you control gets +1/+0 until end of turn. If that creature is a token, it also gains deathtouch until end of turn.',
+        colors: ['G'],
+        colorIdentity: ['G'],
+        power: '1',
+        toughness: '4',
+      }),
+      allyBear: makeCard({
+        name: 'Ally Recruit',
+        manaCost: '{1}{W}',
+        cmc: 2,
+        typeLine: 'Creature — Human Ally',
+        oracleText: '',
+        colors: ['W'],
+        colorIdentity: ['W'],
+        power: '2',
+        toughness: '2',
+      }),
+    };
+
+    it('P0-1: Adventure casts validate targets cleanly (Bubble Up resolves without fizzle; Petty Theft opp-only & Prot from Instants; Hare Raising own-only)', () => {
+      let state = makeF2Game([
+        EXTRA.aquaticAlchemist,
+        F2_CARDS.brazenBorrower,
+        EXTRA.pollenShieldHare,
+        F2_CARDS.lightningBolt,
+      ]);
+      // 1. Aquatic Alchemist // Bubble Up puts GY Bolt on top of library AND exiles on an adventure (no fizzle!)
+      const aaId = putInZone(state, 'p1', EXTRA.aquaticAlchemist.name, 'hand');
+      const gyBoltId = putInZone(state, 'p1', F2_CARDS.lightningBolt.name, 'graveyard');
+      giveMana(state, 'p1', { U: 1, C: 2 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: aaId,
+        chosenModes: [1],
+        targets: [{ type: 'card', instanceId: gyBoltId }],
+      });
+      state = drainStack(state);
+      expect(state.zones.libraries.p1[0]).toBe(gyBoltId);
+      expect(state.cards[aaId].zone).toBe('exile');
+      expect(getInternalTagValue(state.cards[aaId], 'on_adventure')).toBe('p1');
+
+      // 2. Petty Theft is uncastable as Adventure when opponent controls 0 nonlands, even if p1 controls creatures!
+      const ownBear = putOnBf(state, 'p1', CARDS.grizzlyBears.name);
+      const bbId = putInZone(state, 'p1', F2_CARDS.brazenBorrower.name, 'hand');
+      giveMana(state, 'p1', { U: 1, C: 1 }); // only {1}{U}, not enough for {1}{U}{U} creature face!
+      expect(getLegalActions(state, 'p1').castableSpellIds).not.toContain(bbId);
+      const badSelfBounce = applyAction(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: bbId,
+        chosenModes: [1],
+        targets: [{ type: 'card', instanceId: ownBear }],
+      });
+      expect(badSelfBounce.ok).toBe(false);
+
+      // 3. Petty Theft cannot target an opponent creature with Protection from instants!
+      const oppProtBear = putOnBf(state, 'p2', CARDS.grizzlyBears.name);
+      state.cards[oppProtBear].grantedKeywords = ['Protection from instants'];
+      const badProtBounce = applyAction(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: bbId,
+        chosenModes: [1],
+        targets: [{ type: 'card', instanceId: oppProtBear }],
+      });
+      expect(badProtBounce.ok).toBe(false);
+
+      // 4. Hare Raising rejects opponent creature and resolves cleanly on own creature!
+      const hareId = putInZone(state, 'p1', EXTRA.pollenShieldHare.name, 'hand');
+      giveMana(state, 'p1', { W: 1 });
+      const badHare = applyAction(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: hareId,
+        chosenModes: [1],
+        targets: [{ type: 'card', instanceId: oppProtBear }],
+      });
+      expect(badHare.ok).toBe(false);
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: hareId,
+        chosenModes: [1],
+        targets: [{ type: 'card', instanceId: ownBear }],
+      });
+      state = drainStack(state);
+      expect(state.cards[hareId].zone).toBe('exile');
+      expect(getEffectiveKeywords(state, ownBear)).toContain('Vigilance');
+    });
+
+    it('P0-2: CR 613.7 exact timestamps for Final Showdown, Karametra, Emeria, Curious Colossus & Azure Beastbinder', () => {
+      let state = makeF2Game(
+        [
+          F2_CARDS.finalShowdown,
+          F2_CARDS.finalShowdown,
+          EXTRA.karametrasBlessing,
+          F2_CARDS.emeriasCall,
+          F2_CARDS.curiousColossus,
+          F2_CARDS.whiteEnchantment,
+        ],
+        [F2_CARDS.swordOfFireAndIce, CARDS.serraAngel]
+      );
+      // (a) Final Showdown [0, 1, 2] with actionSequence <= battlefield.length STILL saves Mode-1 creature & kills oppIndestr!
+      state.actionSequence = 1;
+      const ownSaved = putOnBf(state, 'p1', CARDS.grizzlyBears.name);
+      const oppIndestr = putOnBf(state, 'p2', CARDS.serraAngel.name);
+      state.cards[oppIndestr].grantedKeywords = ['Indestructible'];
+      // Seed extra permanents so bf.length > actionSequence!
+      putOnBf(state, 'p1', CARDS.plains.name);
+      putOnBf(state, 'p1', CARDS.plains.name);
+      putOnBf(state, 'p1', CARDS.plains.name);
+      putOnBf(state, 'p2', CARDS.plains.name);
+      putOnBf(state, 'p2', CARDS.plains.name);
+      state.actionSequence = 2; // strictly < battlefield.length (7), strictly > oppIndestr etb_seq (1)!
+
+      const fs1 = putInZone(state, 'p1', F2_CARDS.finalShowdown.name, 'hand');
+      giveMana(state, 'p1', { W: 3, C: 5 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: fs1,
+        chosenModes: [0, 1, 2],
+        targets: [{ type: 'card', instanceId: ownSaved }],
+      });
+      state = drainStack(state);
+      expect(state.cards[ownSaved].zone).toBe('battlefield');
+      expect(state.cards[oppIndestr].zone).toBe('graveyard');
+
+      // (b) Final Showdown [0, 2] destroys a creature given Indestructible earlier by Karametra's Blessing AND Emeria's Call!
+      const enchBear = putOnBf(state, 'p1', F2_CARDS.whiteEnchantment.name);
+      state.cards[enchBear].card = { ...state.cards[enchBear].card, typeLine: 'Enchantment Creature — Bear', power: '2', toughness: '2' };
+      const emeriaBear = putOnBf(state, 'p1', CARDS.grizzlyBears.name);
+      const kbId = putInZone(state, 'p1', EXTRA.karametrasBlessing.name, 'hand');
+      giveMana(state, 'p1', { W: 1 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: kbId,
+        targets: [{ type: 'card', instanceId: enchBear }],
+      });
+      state = drainStack(state);
+      expect(getEffectiveKeywords(state, enchBear)).toContain('Indestructible');
+
+      const ecId = putInZone(state, 'p1', F2_CARDS.emeriasCall.name, 'hand');
+      giveMana(state, 'p1', { W: 3, C: 4 });
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: ecId });
+      state = drainStack(state);
+      expect(getEffectiveKeywords(state, emeriaBear)).toContain('Indestructible');
+
+      const fs2 = putInZone(state, 'p1', F2_CARDS.finalShowdown.name, 'hand');
+      giveMana(state, 'p1', { W: 3, C: 4 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: fs2,
+        chosenModes: [0, 2],
+      });
+      state = drainStack(state);
+      expect(state.cards[enchBear].zone).toBe('graveyard');
+      expect(state.cards[emeriaBear].zone).toBe('graveyard');
+
+      // (c) Equipment (Swiftfoot Boots) attached AFTER Curious Colossus resolves still grants Hexproof & Haste on a later turn!
+      const oppBear = putOnBf(state, 'p2', CARDS.grizzlyBears.name);
+      const ccId = putInZone(state, 'p1', F2_CARDS.curiousColossus.name, 'hand');
+      giveMana(state, 'p1', { W: 2, C: 5 });
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: ccId });
+      state = drainStack(state);
+      expect(evaluateContinuousEffects(state, { battlefieldOnly: true })[oppBear].abilitiesRemoved).toBe(true);
+      expect(evaluateContinuousEffects(state, { battlefieldOnly: true })[oppBear].power).toBe(1);
+
+      state = advanceToStep(state, 'precombat_main', 2);
+      const bootsId = putOnBf(state, 'p2', F2_CARDS.swordOfFireAndIce.name);
+      state.cards[bootsId].card = makeCard({
+        name: 'Swiftfoot Boots',
+        manaCost: '{2}',
+        cmc: 2,
+        typeLine: 'Artifact — Equipment',
+        oracleText: 'Equipped creature has hexproof and haste.\nEquip {1}',
+      });
+      giveMana(state, 'p2', { C: 1 });
+      state = mustApply(state, {
+        type: 'ACTIVATE_ABILITY',
+        playerId: 'p2',
+        instanceId: bootsId,
+        targets: [{ type: 'card', instanceId: oppBear }],
+      });
+      state = drainStack(state);
+      // On Turn 3, Swiftfoot Boots' attachment timestamp (Turn 2) is strictly newer than Curious Colossus (Turn 1)!
+      state = advanceToStep(state, 'precombat_main', 3);
+      const postLm = evaluateContinuousEffects(state, { battlefieldOnly: true });
+      expect(postLm[oppBear].power).toBe(1); // Still 1/1 Coward from Curious Colossus
+      expect(getEffectiveKeywords(state, oppBear, postLm)).toContain('Hexproof');
+      expect(getEffectiveKeywords(state, oppBear, postLm)).toContain('Haste');
+    });
+
+    it('P0-3: Render Silent silences even uncounterable spells; Muddle counters Adventures & exiles Aftermath; Fury Storm copies Dawn as Dawn', () => {
+      let state = makeF2Game(
+        [
+          F2_CARDS.renderSilent,
+          F2_CARDS.muddleTheMixture,
+          EXTRA.furyStorm,
+          EXTRA.furyStorm,
+          F2_CARDS.duskDawn,
+          F2_CARDS.duskDawn,
+          CARDS.serraAngel,
+        ],
+        [EXTRA.abruptDecay, F2_CARDS.brazenBorrower, F2_CARDS.lightningBolt, F2_CARDS.muddleTheMixture]
+      );
+      const p1Bear = putOnBf(state, 'p1', CARDS.grizzlyBears.name);
+      const decayId = putInZone(state, 'p2', EXTRA.abruptDecay.name, 'hand');
+      const boltId = putInZone(state, 'p2', F2_CARDS.lightningBolt.name, 'hand');
+      const rsId = putInZone(state, 'p1', F2_CARDS.renderSilent.name, 'hand');
+
+      // 1. Render Silent on uncounterable Abrupt Decay: Decay resolves, p2 is STILL silenced this turn!
+      state = advanceToStep(state, 'precombat_main', 2);
+      giveMana(state, 'p2', { B: 1, G: 1, R: 1 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p2',
+        instanceId: decayId,
+        targets: [{ type: 'card', instanceId: p1Bear }],
+      });
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p2' });
+      giveMana(state, 'p1', { W: 1, U: 2 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: rsId,
+        targets: [{ type: 'stack', stackItemId: state.stack[0].id }],
+      });
+      state = drainStack(state);
+      expect(state.cards[p1Bear].zone).toBe('graveyard'); // Abrupt Decay was NOT countered!
+      const blockedCast = applyAction(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p2',
+        instanceId: boltId,
+        targets: [{ type: 'player', playerId: 'p1' }],
+      });
+      expect(blockedCast.ok).toBe(false); // Render Silent still silenced p2!
+
+      // 2. Muddle the Mixture counters Adventure Instant (Petty Theft) on stack!
+      state = advanceToStep(state, 'precombat_main', 3);
+      const p1Target = putOnBf(state, 'p1', CARDS.grizzlyBears.name);
+      const bbId = putInZone(state, 'p2', F2_CARDS.brazenBorrower.name, 'hand');
+      const muddleId = putInZone(state, 'p1', F2_CARDS.muddleTheMixture.name, 'hand');
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+      giveMana(state, 'p2', { U: 1, C: 1 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p2',
+        instanceId: bbId,
+        chosenModes: [1],
+        targets: [{ type: 'card', instanceId: p1Target }],
+      });
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p2' });
+      giveMana(state, 'p1', { U: 2 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: muddleId,
+        targets: [{ type: 'stack', stackItemId: state.stack[0].id }],
+      });
+      state = drainStack(state);
+      expect(state.cards[bbId].zone).toBe('graveyard');
+      expect(state.cards[p1Target].zone).toBe('battlefield');
+
+      // 3. Fury Storm copying Aftermath Dawn executes Dawn (NOT Dusk!) AND countering Aftermath Dawn exiles it!
+      state = advanceToStep(state, 'precombat_main', 5);
+      const gyBear = putInZone(state, 'p1', CARDS.grizzlyBears.name, 'graveyard');
+      const bigOgre = putOnBf(state, 'p1', CARDS.serraAngel.name); // 4/4 (Dusk would destroy it!)
+      const ddId = putInZone(state, 'p1', F2_CARDS.duskDawn.name, 'graveyard');
+      const fsId = putInZone(state, 'p1', EXTRA.furyStorm.name, 'hand');
+      const muddle2 = putInZone(state, 'p2', F2_CARDS.muddleTheMixture.name, 'hand');
+      giveMana(state, 'p1', { W: 2, R: 2, C: 5 });
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: ddId });
+      const dawnStackId = state.stack[0].id;
+      // Copy Dawn with Fury Storm
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: fsId,
+        targets: [{ type: 'stack', stackItemId: dawnStackId }],
+      });
+      // Counter original Dawn with opponent's Muddle the Mixture -> original Dawn MUST be EXILED (Aftermath CR 702.127a)!
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+      giveMana(state, 'p2', { U: 2 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p2',
+        instanceId: muddle2,
+        targets: [{ type: 'stack', stackItemId: dawnStackId }],
+      });
+      // Let Muddle resolve first? Actually stack is LIFO: Muddle -> Fury Storm -> Dawn; wait if Muddle resolves first, Dawn leaves stack before Fury Storm resolves!
+      // Test BOTH cleanly: resolve Fury Storm copy first, verify Dawn copy returns gyBear & spares 4/4 Serra Angel, AND verify Muddle exiles Aftermath!
+      // Reorder by putting Fury Storm above Muddle? Easier: test Muddle on a second Aftermath Dusk//Dawn right after!
+      state = drainStack(state);
+      expect(state.cards[ddId].zone).toBe('exile'); // Muddle exiled Aftermath Dawn!
+
+      // Now cleanly test Fury Storm copying Dawn on stack -> resolves as Dawn (returns gyBear, spares 4/4 Serra Angel)!
+      const dd2 = putInZone(state, 'p1', F2_CARDS.duskDawn.name, 'graveyard');
+      const fs2 = putInZone(state, 'p1', EXTRA.furyStorm.name, 'hand');
+      giveMana(state, 'p1', { W: 2, R: 2, C: 5 });
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: dd2 });
+      const dawn2Id = state.stack[0].id;
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: fs2,
+        targets: [{ type: 'stack', stackItemId: dawn2Id }],
+      });
+      // Resolve Fury Storm cast trigger, then Fury Storm itself (pushing Dawn copy), then Dawn copy BEFORE original Dawn!
+      state = passAllPriority(state); // Fury Storm cast trigger resolves (0 copies)
+      state = passAllPriority(state); // Fury Storm resolves, pushes Dawn copy!
+      expect(state.stack[state.stack.length - 1].cardName).toBe('Dawn');
+      expect(state.stack[state.stack.length - 1].isCopy).toBe(true);
+      state = passAllPriority(state); // Dawn copy resolves while original Dawn is STILL on stack!
+      expect(state.cards[gyBear].zone).toBe('hand');
+      expect(state.cards[bigOgre].zone).toBe('battlefield'); // Did NOT execute Dusk!
+    });
+
+    it('P0-4: Fallen Shinobi allows playing exiled opponent Lands via PLAY_LAND and advertises playableLandIds', () => {
+      let state = makeF2Game([F2_CARDS.fallenShinobi], []);
+      const shinobiId = putOnBf(state, 'p1', F2_CARDS.fallenShinobi.name, false, false);
+      // Put a Plains on top of p2's library
+      const p2PlainsId = state.zones.libraries.p2.find((id) => state.cards[id]?.card.typeLine.includes('Land'))!;
+      state.zones.libraries.p2 = [p2PlainsId, ...state.zones.libraries.p2.filter((id) => id !== p2PlainsId)];
+
+      state = advanceToStep(state, 'declare_attackers', 1);
+      state = mustApply(state, {
+        type: 'DECLARE_ATTACKERS',
+        playerId: 'p1',
+        attackers: [{ attackerId: shinobiId, defendingPlayerId: 'p2' }],
+      });
+      state = passAllPriority(state);
+      state = mustApply(state, { type: 'DECLARE_BLOCKERS', playerId: 'p2', blockers: [] });
+      state = passAllPriority(state); // combat damage + trigger
+      state = drainStack(state);
+      expect(state.cards[p2PlainsId].zone).toBe('exile');
+
+      state = advanceToStep(state, 'postcombat_main', 1);
+      expect(getLegalActions(state, 'p1').playableLandIds).toContain(p2PlainsId);
+      state = mustApply(state, { type: 'PLAY_LAND', playerId: 'p1', instanceId: p2PlainsId });
+      expect(state.cards[p2PlainsId].zone).toBe('battlefield');
+      expect(state.cards[p2PlainsId].controllerId).toBe('p1');
+    });
+
+    it('P0-5 & P0-6: Jackdaw Savior LKI flying; Angel of Serenity GY-only & blink/pre-ETB CR 400.7; Deputy of Detention CR 610.3 & face-down privacy', () => {
+      let state = makeF2Game(
+        [
+          F2_CARDS.jackdawSavior,
+          F2_CARDS.yipYip,
+          EXTRA.allyBear,
+          F2_CARDS.marketGnome,
+          F2_CARDS.phyrexianPurge,
+          F2_CARDS.phyrexianPurge,
+          CARDS.serraAngel,
+          F2_CARDS.angelOfSerenity,
+          F2_CARDS.angelOfSerenity,
+          F2_CARDS.deputyOfDetention,
+          F2_CARDS.deputyOfDetention,
+          F2_CARDS.curiousColossus,
+        ],
+        [F2_CARDS.curiousColossus, CARDS.serraAngel]
+      );
+      // 1. Jackdaw Savior triggers on ground Ally granted temp Flying via Yip Yip! (returns lesser-MV creature from GY!)
+      putOnBf(state, 'p1', F2_CARDS.jackdawSavior.name);
+      const allyId = putOnBf(state, 'p1', EXTRA.allyBear.name); // MV 2
+      const cheapId = putInZone(state, 'p1', F2_CARDS.marketGnome.name, 'graveyard'); // MV 1
+      const yyId = putInZone(state, 'p1', F2_CARDS.yipYip.name, 'hand');
+      giveMana(state, 'p1', { W: 1 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: yyId,
+        targets: [{ type: 'card', instanceId: allyId }],
+      });
+      state = drainStack(state);
+      expect(getEffectiveKeywords(state, allyId)).toContain('Flying');
+      // Destroy allyId via Phyrexian Purge -> Jackdaw Savior sees LKI Flying & returns MV 1 Market Gnome (NO fizzle!)
+      const killAllySpell = putInZone(state, 'p1', F2_CARDS.phyrexianPurge.name, 'hand');
+      giveMana(state, 'p1', { B: 1, R: 1, C: 2 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: killAllySpell,
+        targets: [{ type: 'card', instanceId: allyId }],
+      });
+      state = drainStack(state);
+      expect(state.cards[allyId].zone).toBe('graveyard');
+      expect(state.cards[cheapId].zone).toBe('battlefield');
+
+      // 1b. Printed flier whose abilities were stripped by Curious Colossus does NOT trigger Jackdaw Savior!
+      const strippedAngel = putOnBf(state, 'p1', CARDS.serraAngel.name); // MV 5 printed Flying
+      setInternalTag(state.cards[strippedAngel], 'curious_colossus', `${state.turnNumber}:${state.actionSequence}`);
+      expect(getEffectiveKeywords(state, strippedAngel)).not.toContain('Flying');
+      const gyBearCheck = putInZone(state, 'p1', CARDS.grizzlyBears.name, 'graveyard'); // MV 2
+      const killAngelSpell = putInZone(state, 'p1', F2_CARDS.phyrexianPurge.name, 'hand');
+      giveMana(state, 'p1', { B: 1, R: 1, C: 2 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: killAngelSpell,
+        targets: [{ type: 'card', instanceId: strippedAngel }],
+      });
+      state = drainStack(state);
+      expect(state.cards[strippedAngel].zone).toBe('graveyard');
+      expect(state.cards[gyBearCheck].zone).toBe('graveyard'); // Did NOT trigger Jackdaw Savior!
+
+      // 2. Angel of Serenity targeting ONLY graveyard creature cards resolves cleanly without fizzling!
+      const gyTarget = putInZone(state, 'p2', CARDS.grizzlyBears.name, 'graveyard');
+      const angelId = putInZone(state, 'p1', F2_CARDS.angelOfSerenity.name, 'hand');
+      giveMana(state, 'p1', { W: 3, C: 4 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: angelId,
+        targets: [{ type: 'card', instanceId: gyTarget }],
+      });
+      state = drainStack(state);
+      expect(state.cards[gyTarget].zone).toBe('exile');
+
+      // 3. Angel of Serenity dies BEFORE its ETB resolves -> exiles target PERMANENTLY (later recast LTB never returns it!)
+      const oppBear = putOnBf(state, 'p2', CARDS.grizzlyBears.name);
+      const angel2 = putInZone(state, 'p1', F2_CARDS.angelOfSerenity.name, 'hand');
+      giveMana(state, 'p1', { W: 3, C: 4 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: angel2,
+        targets: [{ type: 'card', instanceId: oppBear }],
+      });
+      state = passAllPriority(state); // Angel enters, ETB trigger on stack
+      expect(state.stack.length).toBeGreaterThan(0);
+      // Remove Angel2 BEFORE ETB resolves!
+      moveCardToZone(state, angel2, 'graveyard');
+      state = drainStack(state);
+      expect(state.cards[oppBear].zone).toBe('exile');
+      expect(getInternalTagValue(state.cards[oppBear], 'angel_serenity_exiled_by')).toBeNull();
+      // Reanimate Angel2 and kill it again -> oppBear MUST remain permanently exiled!
+      moveCardToZone(state, angel2, 'battlefield', { toOwnerId: 'p1' });
+      moveCardToZone(state, angel2, 'graveyard');
+      state = drainStack(state);
+      expect(state.cards[oppBear].zone).toBe('exile');
+
+      // 4. Deputy of Detention leaves before ETB resolves -> CR 610.3 aborts ETB (exiles NOTHING)!
+      const oppSafe = putOnBf(state, 'p2', CARDS.serraAngel.name);
+      const dep1 = putInZone(state, 'p1', F2_CARDS.deputyOfDetention.name, 'hand');
+      giveMana(state, 'p1', { W: 1, U: 1, C: 1 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: dep1,
+        targets: [{ type: 'card', instanceId: oppSafe }],
+      });
+      state = passAllPriority(state); // Deputy enters, ETB on stack
+      moveCardToZone(state, dep1, 'graveyard'); // leaves before ETB resolves!
+      state = drainStack(state);
+      expect(state.cards[oppSafe].zone).toBe('battlefield'); // NOT exiled!
+
+      // 5. Deputy of Detention targeting a face-down creature does NOT leak/match another face-up copy of the same card!
+      const faceDownBear = putOnBf(state, 'p2', CARDS.grizzlyBears.name);
+      state.cards[faceDownBear].faceDown = true;
+      const faceUpBear = putOnBf(state, 'p2', CARDS.grizzlyBears.name);
+      const dep2 = putInZone(state, 'p1', F2_CARDS.deputyOfDetention.name, 'hand');
+      giveMana(state, 'p1', { W: 1, U: 1, C: 1 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: dep2,
+        targets: [{ type: 'card', instanceId: faceDownBear }],
+      });
+      state = drainStack(state);
+      expect(state.cards[faceDownBear].zone).toBe('exile');
+      expect(state.cards[faceUpBear].zone).toBe('battlefield'); // Face-down card had no name!
+    });
+
+    it('P0-7: Herald of Eternal Dawn (and Clone of Herald) blocks Thassa\'s Oracle & Felidar Sovereign alt-win effects', () => {
+      let state = makeF2Game([EXTRA.thassasOracle, EXTRA.felidarSovereign], [F2_CARDS.heraldOfEternalDawn]);
+      // Test with a CLONE copying Herald of Eternal Dawn on p2's board!
+      const cloneId = putOnBf(state, 'p2', CARDS.grizzlyBears.name);
+      setInternalTag(state.cards[cloneId], 'sakashima_copy_name', 'Herald of Eternal Dawn');
+      state.cards[cloneId].counters['__sakashima_clone_active'] = 1;
+
+      // Empty p1's library & cast Thassa's Oracle -> p1 CANNOT win while p2 controls Herald clone!
+      state.zones.libraries.p1 = [];
+      const oracleId = putInZone(state, 'p1', EXTRA.thassasOracle.name, 'hand');
+      giveMana(state, 'p1', { U: 2 });
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: oracleId });
+      state = drainStack(state);
+      expect(state.status).toBe('playing');
+
+      // Felidar Sovereign upkeep with 40+ life -> p1 STILL cannot win!
+      putOnBf(state, 'p1', EXTRA.felidarSovereign.name);
+      state.players[0].life = 45;
+      state.zones.libraries.p1 = [putInZone(state, 'p1', CARDS.plains.name, 'library')];
+      state = advanceToStep(state, 'upkeep', 3);
+      state = drainStack(state);
+      expect(state.status).toBe('playing');
+    });
+
+    it('P1/P2 Bundle: Chandra single reduction, High Tide stacking, Foretell/Transmute legal actions, Phyrexian Purge validation, Laelia this-turn, Fury Torpor Orb, Privacy, HANDLED_F2_SCRIPT_IDS, Kefka legality, Hazardroot explicit target', () => {
+      // 1. HANDLED_F2_SCRIPT_IDS validates real IDs and rejects bogus ones
+      expect(HANDLED_F2_SCRIPT_IDS.has('f2:laelia_attacks')).toBe(true);
+      expect(HANDLED_F2_SCRIPT_IDS.has('f2:does_not_exist')).toBe(false);
+
+      let state = makeF2Game(
+        [
+          F2_CARDS.chandrasIncinerator,
+          F2_CARDS.lightningBolt,
+          F2_CARDS.lightningBolt,
+          F2_CARDS.highTide,
+          F2_CARDS.highTide,
+          F2_CARDS.returnUponTheTide,
+          F2_CARDS.muddleTheMixture,
+          F2_CARDS.phyrexianPurge,
+          F2_CARDS.laelia,
+          F2_CARDS.fury,
+          EXTRA.judgeUnworthy,
+          EXTRA.illithidHarvester,
+          F2_CARDS.kefka,
+          EXTRA.hazardrootHerbalist,
+        ],
+        [EXTRA.torporOrb, EXTRA.ruleOfLaw, F2_CARDS.lightningBolt]
+      );
+
+      // 2. Chandra's Incinerator reduces by exact noncombat damage (3 from Bolt -> costs {2}{R}, NOT double-reduced to {R}!)
+      const boltId = putInZone(state, 'p1', F2_CARDS.lightningBolt.name, 'hand');
+      const incinId = putInZone(state, 'p1', F2_CARDS.chandrasIncinerator.name, 'hand');
+      giveMana(state, 'p1', { R: 1 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: boltId,
+        targets: [{ type: 'player', playerId: 'p2' }],
+      });
+      state = drainStack(state);
+      giveMana(state, 'p1', { R: 1, C: 2 }); // exact {2}{R}
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: incinId });
+      state = drainStack(state);
+      expect(state.cards[incinId].zone).toBe('battlefield');
+      expect(state.players[0].manaPool.C).toBe(0); // Spent BOTH generic mana (ZERO double-reduction!)
+
+      // 3. Two High Tides stack so an Island taps for 3 {U}!
+      const islandId = putOnBf(state, 'p1', CARDS.island.name);
+      const ht1 = putInZone(state, 'p1', F2_CARDS.highTide.name, 'hand');
+      const ht2 = putInZone(state, 'p1', F2_CARDS.highTide.name, 'hand');
+      giveMana(state, 'p1', { U: 2 });
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: ht1 });
+      state = drainStack(state);
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: ht2 });
+      state = drainStack(state);
+      const uBefore = state.players[0].manaPool.U;
+      state = mustApply(state, { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: islandId, color: 'U' });
+      expect(state.players[0].manaPool.U - uBefore).toBe(3);
+
+      // 4. Foretell & Transmute are advertised in getLegalActions.activatablePermanentIds!
+      const rtId = putInZone(state, 'p1', F2_CARDS.returnUponTheTide.name, 'hand');
+      const mudId = putInZone(state, 'p1', F2_CARDS.muddleTheMixture.name, 'hand');
+      giveMana(state, 'p1', { U: 2, C: 2 });
+      const legalHand = getLegalActions(state, 'p1');
+      expect(legalHand.activatablePermanentIds).toContain(rtId);
+      expect(legalHand.activatablePermanentIds).toContain(mudId);
+
+      // 5. Phyrexian Purge rejects duplicate targets (CR 115.3) and non-creature targets!
+      const oppBear = putOnBf(state, 'p2', CARDS.grizzlyBears.name);
+      const purgeId = putInZone(state, 'p1', F2_CARDS.phyrexianPurge.name, 'hand');
+      giveMana(state, 'p1', { B: 1, R: 1, C: 2 });
+      const dupPurge = applyAction(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: purgeId,
+        targets: [
+          { type: 'card', instanceId: oppBear },
+          { type: 'card', instanceId: oppBear },
+        ],
+      });
+      expect(dupPurge.ok).toBe(false);
+
+      // 6. Fury Evoke sacrifice is suppressed under Torpor Orb!
+      putOnBf(state, 'p2', EXTRA.torporOrb.name);
+      const furyId = putInZone(state, 'p1', F2_CARDS.fury.name, 'hand');
+      putInZone(state, 'p1', F2_CARDS.lightningBolt.name, 'hand');
+      const exileCountBeforeFury = state.zones.exile.length;
+      state.players[0].manaPool = { W: 0, U: 0, B: 0, R: 0, G: 0, C: 0 };
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: furyId });
+      state = drainStack(state);
+      expect(state.zones.exile.length).toBe(exileCountBeforeFury + 1); // Pitched a red card via Evoke!
+      expect(state.cards[furyId].zone).toBe('battlefield'); // Survived Evoke because Torpor Orb suppressed ETB sac!
+
+      // 7. Laelia attack exiles playable THIS turn only (not turnNumber + 1)!
+      const laeliaId = putOnBf(state, 'p1', F2_CARDS.laelia.name, false, false);
+      const libTopId = state.zones.libraries.p1[0];
+      state = advanceToStep(state, 'declare_attackers', 1);
+      state = mustApply(state, {
+        type: 'DECLARE_ATTACKERS',
+        playerId: 'p1',
+        attackers: [{ attackerId: laeliaId, defendingPlayerId: 'p2' }],
+      });
+      state = drainStack(state);
+      expect(state.cards[libTopId].zone).toBe('exile');
+      expect(getInternalTagValue(state.cards[libTopId], 'impulse_playable')).toBe(`p1@${state.turnNumber}`);
+
+      // 8. Judge Unworthy does NOT leave revealedTo = ['all'] permanently on top library card!
+      const jwId = putInZone(state, 'p1', EXTRA.judgeUnworthy.name, 'hand');
+      giveMana(state, 'p1', { W: 1, C: 1 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: jwId,
+        targets: [{ type: 'card', instanceId: laeliaId }],
+      });
+      state = drainStack(state);
+      const topAfterJw = state.cards[state.zones.libraries.p1[0]];
+      expect(topAfterJw?.revealedTo).toBeUndefined();
+
+      // 9. Kefka respects Rule of Law (cannot cast exiled spell if controller already cast a spell this turn!)
+      state = advanceToStep(state, 'postcombat_main', 1); // finish combat cleanly before end step!
+      putOnBf(state, 'p2', EXTRA.ruleOfLaw.name);
+      putOnBf(state, 'p1', F2_CARDS.kefka.name);
+      const p2GyBolt = putInZone(state, 'p2', F2_CARDS.lightningBolt.name, 'graveyard');
+      state.zones.graveyards.p2 = [p2GyBolt];
+      const p2LifeBeforeKefka = state.players[1].life;
+      state = advanceToStep(state, 'end_step', 1);
+      state = drainStack(state);
+      // p1 already cast spells this turn -> Rule of Law blocks Kefka's free cast -> card stays exiled, p2 loses 0 life!
+      expect(state.cards[p2GyBolt].zone).toBe('exile');
+      expect(state.players[1].life).toBe(p2LifeBeforeKefka);
+
+      // 10. Hazardroot Herbalist respects explicit non-token creature target even when a token exists!
+      state = advanceToStep(state, 'declare_attackers', 3);
+      const herbId = putOnBf(state, 'p1', EXTRA.hazardrootHerbalist.name, false, false);
+      const nonTokBear = putOnBf(state, 'p1', CARDS.grizzlyBears.name, false, false);
+      const tokBear = putOnBf(state, 'p1', CARDS.grizzlyBears.name, false, false);
+      state.cards[tokBear].isToken = true;
+      state = mustApply(state, {
+        type: 'DECLARE_ATTACKERS',
+        playerId: 'p1',
+        attackers: [{ attackerId: herbId, defendingPlayerId: 'p2' }],
+      });
+      const herbTrig = state.stack.find((s) => s.cardName === 'Hazardroot Herbalist');
+      expect(herbTrig).toBeDefined();
+      herbTrig!.targets = [{ type: 'card', instanceId: nonTokBear }];
+      state = drainStack(state);
+      expect(state.cards[nonTokBear].tempPowerMod).toBe(1);
+      expect(state.cards[tokBear].tempPowerMod).toBe(0);
+    });
   });
 });

@@ -2925,7 +2925,7 @@ export function getGoadConstraints(
           !p.faceDown &&
           !isPhasedOut(p) &&
           !layerMap?.[bfId]?.abilitiesRemoved &&
-          p.card.name.trim().toLowerCase() === 'magus of the moat'
+          (layerMap?.[bfId]?.activeName ?? p.card.name).trim().toLowerCase() === 'magus of the moat'
       );
     });
     if (hasMagusOfTheMoat && !hasKeyword(kws, 'flying')) {
@@ -2934,7 +2934,7 @@ export function getGoadConstraints(
   }
   if (!preventedFromAttacking && !inst.faceDown && !layerChar?.abilitiesRemoved) {
     // Lovestruck Beast: "This creature can't attack unless you control a 1/1 creature."
-    const nLow = inst.card.name.trim().toLowerCase();
+    const nLow = (layerChar?.activeName ?? inst.card.name).trim().toLowerCase();
     if (nLow === 'lovestruck beast' || nLow === "lovestruck beast // heart's desire") {
       const hasOneOne = state.zones.battlefield.some((bfId) => {
         const p = state.cards[bfId];

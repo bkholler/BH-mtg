@@ -10,10 +10,12 @@ import {
 } from './cardUtils';
 import { hasDefenderDeclaredBlockers } from './combat';
 import { compileCard } from './compiler';
+import { getForetellCost } from './fdtomlinSpellsCreaturesA';
 import { collectPlayerManaSources, computeAutoTapPlan, getTotalMana, parseManaCost } from './mana';
 import { isFullManualMode } from './manualActions';
 import {
   canActivateCycling,
+  canActivateTransmute,
   canCastWithEscape,
   canCastWithFlashback,
   getGoadConstraints,
@@ -388,11 +390,19 @@ function hasRedactedOwnHand(state: GameState, playerId: string): boolean {
   return false;
 }
 
-function hasPlayableCyclingInHand(state: GameState, playerId: string): boolean {
+function hasPlayableHandAbility(state: GameState, playerId: string): boolean {
   const handIds = state.zones.hands[playerId] ?? [];
+  const isActive = state.players[state.activePlayerIndex]?.id === playerId;
+  const foretellCost = parseManaCost('{2}');
   for (const id of handIds) {
-    if (canActivateCycling(state, playerId, id)) {
+    if (canActivateCycling(state, playerId, id) || canActivateTransmute(state, playerId, id)) {
       return true;
+    }
+    if (isActive) {
+      const inst = state.cards[id];
+      if (inst && getForetellCost(inst.card) && computeAutoTapPlan(state, playerId, foretellCost, 0, 0)) {
+        return true;
+      }
     }
   }
   return false;
@@ -917,7 +927,7 @@ export function evaluatePriorityAutoYield(
     legal.castableSpellIds.length === 0 &&
     legal.activatablePermanentIds.length === 0 &&
     getTotalMana(player.manaPool) === 0 &&
-    !hasPlayableCyclingInHand(state, playerId) &&
+    !hasPlayableHandAbility(state, playerId) &&
     !hasFreeOrUnmodeledInstantAction(state, player, legal.canTapForManaIds.length > 0)
   ) {
     const top = state.stack.length > 0 ? state.stack[state.stack.length - 1] : null;

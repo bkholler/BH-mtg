@@ -947,14 +947,20 @@ function collectLayer4Effects(
         },
       });
     }
-    if (srcNotes.includes('__curious_colossus:1')) {
+    const ccL4Raw = getStringNoteTag(srcNotes, '__curious_colossus');
+    if (ccL4Raw) {
+      const ccParts = ccL4Raw.split(':');
+      const ccTs: LayerTimestamp =
+        ccParts.length >= 2 && !Number.isNaN(Number(ccParts[0])) && !Number.isNaN(Number(ccParts[1]))
+          ? { turn: Number(ccParts[0]), order: Number(ccParts[1]) }
+          : { turn: state.turnNumber, order: state.actionSequence };
       effects.push({
         id: `L4_curious_colossus_${bfId}`,
         layer: '4',
         sourceInstanceId: bfId,
         sourceName: 'Curious Colossus',
         description: 'Becomes a Coward in addition to its other types.',
-        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+        timestamp: ccTs,
         requiresSourceAbilities: false,
         canCauseDependency: false,
         getAffectedIds: () => [bfId],
@@ -2507,24 +2513,57 @@ function collectLayer6Effects(
       });
     }
 
-    // Final Showdown / Azure Beastbinder / Curious Colossus (Layer 6): spell/trigger-created ability removal
+    // Final Showdown / Azure Beastbinder / Curious Colossus (Layer 6): exact CR 613.7 creation timestamps!
     const l6Notes = src.instance.notes ?? '';
-    if (
-      l6Notes.includes(`__abilities_removed_eot:${state.turnNumber}`) ||
-      l6Notes.includes('__abilities_removed_until_next_turn:') ||
-      l6Notes.includes('__curious_colossus:1')
-    ) {
+    const parseColonTs = (segment: string | undefined, fallbackTurn: number, fallbackOrder: number): LayerTimestamp => {
+      if (segment && segment.includes(':')) {
+        const [tStr, sStr] = segment.split(':');
+        const t = Number(tStr);
+        const s = Number(sStr);
+        if (!Number.isNaN(t) && !Number.isNaN(s)) return { turn: t, order: s };
+      }
+      return { turn: fallbackTurn, order: fallbackOrder };
+    };
+    const abEotRaw = getStringNoteTag(l6Notes, '__abilities_removed_eot');
+    if (abEotRaw) {
+      const abEotTurn = Number(abEotRaw.split(':')[0]);
+      if (abEotTurn === state.turnNumber) {
+        effects.push({
+          id: `L6_f2_final_showdown_remove_${bfId}`,
+          layer: '6',
+          sourceInstanceId: bfId,
+          sourceName: 'Final Showdown',
+          description: 'Loses all abilities until end of turn.',
+          timestamp: parseColonTs(abEotRaw, state.turnNumber, state.actionSequence),
+          requiresSourceAbilities: false,
+          canCauseDependency: true,
+          getAffectedIds: () => [bfId],
+          apply: (wMap) => {
+            const w = wMap.get(bfId);
+            if (!w || w.phasedOut) return;
+            w.abilitiesRemoved = true;
+            w.keywords.clear();
+            w.producedMana = [];
+            w.layerGrantedMana = [];
+          },
+        });
+      }
+    }
+    const abNextRaw = getStringNoteTag(l6Notes, '__abilities_removed_until_next_turn');
+    if (abNextRaw) {
+      const abNextParts = abNextRaw.split('@');
+      const abNextTs = parseColonTs(
+        abNextParts[2],
+        Number(abNextParts[1]) || state.turnNumber,
+        state.actionSequence
+      );
       effects.push({
-        id: `L6_f2_remove_abilities_${bfId}`,
+        id: `L6_f2_azure_remove_${bfId}`,
         layer: '6',
         sourceInstanceId: bfId,
-        sourceName: l6Notes.includes('__curious_colossus:1')
-          ? 'Curious Colossus'
-          : l6Notes.includes('__abilities_removed_until_next_turn:')
-            ? 'Azure Beastbinder'
-            : 'Final Showdown',
-        description: 'Loses all abilities.',
-        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+        sourceName: 'Azure Beastbinder',
+        description: 'Loses all abilities until next turn.',
+        timestamp: abNextTs,
         requiresSourceAbilities: false,
         canCauseDependency: true,
         getAffectedIds: () => [bfId],
@@ -2538,14 +2577,62 @@ function collectLayer6Effects(
         },
       });
     }
-    if (l6Notes.includes('__indestructible_until_next_turn:')) {
+    const ccL6Raw = getStringNoteTag(l6Notes, '__curious_colossus');
+    if (ccL6Raw) {
+      effects.push({
+        id: `L6_f2_curious_colossus_remove_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: 'Curious Colossus',
+        description: 'Loses all abilities.',
+        timestamp: parseColonTs(ccL6Raw, state.turnNumber, state.actionSequence),
+        requiresSourceAbilities: false,
+        canCauseDependency: true,
+        getAffectedIds: () => [bfId],
+        apply: (wMap) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          w.abilitiesRemoved = true;
+          w.keywords.clear();
+          w.producedMana = [];
+          w.layerGrantedMana = [];
+        },
+      });
+    }
+    const indEotRaw = getStringNoteTag(l6Notes, '__indestructible_eot');
+    if (indEotRaw && Number(indEotRaw.split(':')[0]) === state.turnNumber) {
+      effects.push({
+        id: `L6_f2_indestr_eot_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: 'Indestructible Until EOT',
+        description: 'Has indestructible until end of turn.',
+        timestamp: parseColonTs(indEotRaw, state.turnNumber, state.actionSequence),
+        requiresSourceAbilities: false,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          addKeywordToWorking(w, 'Indestructible');
+        },
+      });
+    }
+    const indNextRaw = getStringNoteTag(l6Notes, '__indestructible_until_next_turn');
+    if (indNextRaw) {
+      const indParts = indNextRaw.split('@');
+      const indTs = parseColonTs(
+        indParts[2],
+        Number(indParts[1]) || state.turnNumber,
+        state.actionSequence
+      );
       effects.push({
         id: `L6_f2_indestr_next_turn_${bfId}`,
         layer: '6',
         sourceInstanceId: bfId,
         sourceName: 'Indestructible Until Next Turn',
         description: 'Has indestructible until your next turn.',
-        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 3 },
+        timestamp: indTs,
         requiresSourceAbilities: false,
         canCauseDependency: false,
         getAffectedIds: () => [bfId],
@@ -4471,27 +4558,42 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
         description: 'Sets base power and toughness to 1/1 until end of turn.',
       });
     }
-    // Curious Colossus (Layer 7b): permanent base P/T 1/1
-    if ((src.instance.notes ?? '').includes('__curious_colossus:1')) {
+    // Curious Colossus (Layer 7b): permanent base P/T 1/1 with exact creation timestamp
+    const ccL7Raw = getStringNoteTag(src.instance.notes, '__curious_colossus');
+    if (ccL7Raw) {
+      const ccP = ccL7Raw.split(':');
+      const ccTs: LayerTimestamp =
+        ccP.length >= 2 && !Number.isNaN(Number(ccP[0])) && !Number.isNaN(Number(ccP[1]))
+          ? { turn: Number(ccP[0]), order: Number(ccP[1]) }
+          : { turn: state.turnNumber, order: state.actionSequence };
       setters.push({
         sourceInstanceId: bfId,
         sourceName: 'Curious Colossus',
-        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+        timestamp: ccTs,
         setPower: 1,
         setToughness: 1,
         matches: (t) => !t.phasedOut && t.instance.instanceId === bfId,
         description: 'Sets base power and toughness to 1/1 (Curious Colossus).',
       });
     }
-    // Azure Beastbinder (Layer 7b): base P/T 2/2 until next turn
+    // Azure Beastbinder (Layer 7b): base P/T 2/2 until next turn with exact creation timestamp
     const basePtNext = getStringNoteTag(src.instance.notes, '__base_pt_until_next_turn');
     if (basePtNext) {
       const m = basePtNext.match(/^(\d+)\/(\d+)@/);
       if (m) {
+        const ptParts = basePtNext.split('@');
+        const tsSeg = ptParts[3];
+        let ptTs: LayerTimestamp = { turn: Number(ptParts[2]) || state.turnNumber, order: state.actionSequence };
+        if (tsSeg && tsSeg.includes(':')) {
+          const [tStr, sStr] = tsSeg.split(':');
+          if (!Number.isNaN(Number(tStr)) && !Number.isNaN(Number(sStr))) {
+            ptTs = { turn: Number(tStr), order: Number(sStr) };
+          }
+        }
         setters.push({
           sourceInstanceId: bfId,
           sourceName: 'Azure Beastbinder',
-          timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+          timestamp: ptTs,
           setPower: parseInt(m[1], 10),
           setToughness: parseInt(m[2], 10),
           matches: (t) => !t.phasedOut && t.instance.instanceId === bfId,
