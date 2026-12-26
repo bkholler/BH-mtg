@@ -10624,7 +10624,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           if (
             blitzPlan &&
             (!castAltCosts.blitz.lifeCost ||
-              (player.life > castAltCosts.blitz.lifeCost &&
+              (player.life >= castAltCosts.blitz.lifeCost &&
                 !applyLifeChangeReplacements(next, player.id, -castAltCosts.blitz.lifeCost).blocked))
           ) {
             castAltMode = 'blitz';
@@ -10795,7 +10795,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
         }
       }
       // Cavern of Souls: if Cavern mana matching this creature's chosen type was used to cast it, it can't be countered!
-      if (isCreature(cardInst.card)) {
+      if (isCreature(cardInst.card) && !isAdventureCast) {
         const castAnchor = getStablePlayerTagAnchor(next, player.id);
         const cavernTribe = castAnchor ? getInternalTagValue(castAnchor, `cavern_mana_t${next.turnNumber}`) : null;
         if (cavernTribe && hasInstanceSubtype(next, cardInst, cavernTribe)) {

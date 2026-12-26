@@ -1494,6 +1494,8 @@ export function executeExtendedScriptedHandler(
       c.tempToughnessMod += dt;
       if (kws.length > 0) {
         c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+        c.counters['__temp_kw_turn'] = state.turnNumber;
+        c.counters['__temp_kw_seq'] = state.actionSequence;
       }
     }
     const msg = `${stackItem.cardName} grants ${kws.join(', ') || `${ptStr}`} to ${affected.length} permanent(s) until end of turn.`;
@@ -3331,6 +3333,8 @@ export function executeExtendedScriptedHandler(
         if (c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card) && (c.counters['+1/+1'] ?? 0) > 0) {
           count++;
           c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), 'Indestructible']));
+          c.counters['__temp_kw_turn'] = state.turnNumber;
+          c.counters['__temp_kw_seq'] = state.actionSequence;
         }
       }
       if (count > 0) cb.drawCards(state, controllerId, count, events);
@@ -4133,6 +4137,8 @@ export function executeExtendedScriptedHandler(
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && c.controllerId === controllerId) {
           c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), 'Indestructible']));
+          c.counters['__temp_kw_turn'] = state.turnNumber;
+          c.counters['__temp_kw_seq'] = state.actionSequence;
         }
       }
     } else if (mode === 'abrade') {
@@ -4148,6 +4154,8 @@ export function executeExtendedScriptedHandler(
           c.tempGrantedKeywords = Array.from(
             new Set([...(c.tempGrantedKeywords ?? []), 'Flying', 'Vigilance', 'Double strike', 'Lifelink', 'Indestructible'])
           );
+          c.counters['__temp_kw_turn'] = state.turnNumber;
+          c.counters['__temp_kw_seq'] = state.actionSequence;
         }
       }
     } else if (mode === 'rakdos_charm') {

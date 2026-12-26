@@ -8827,7 +8827,7 @@ function executeAction(
         for (let i = state.stack.length - 1; i >= 0; i--) {
           const item = state.stack[i];
           if (item.kind !== 'spell') continue;
-          if (act.target === 'target_noncreature_spell' && item.card && isCreature(item.card)) {
+          if (act.target === 'target_noncreature_spell' && isStackSpellCreature(state, item)) {
             continue;
           }
           targetIdx = i;
@@ -9083,8 +9083,10 @@ function executeAction(
       const applyPump = (c: CardInstance) => {
         c.tempPowerMod += act.power;
         c.tempToughnessMod += act.toughness;
-        if (act.keywords) {
+        if (act.keywords && act.keywords.length > 0) {
           c.tempGrantedKeywords = [...(c.tempGrantedKeywords ?? []), ...act.keywords];
+          c.counters['__temp_kw_turn'] = state.turnNumber;
+          c.counters['__temp_kw_seq'] = state.actionSequence;
         }
       };
       if (act.target === 'all_own_creatures') {

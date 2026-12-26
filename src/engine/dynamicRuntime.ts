@@ -10090,6 +10090,8 @@ function executeDynamicInternal(
           c.tempToughnessMod += pt.toughness;
           if (kws.length > 0) {
             c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+            c.counters['__temp_kw_turn'] = state.turnNumber;
+            c.counters['__temp_kw_seq'] = state.actionSequence;
           }
           if (grantsUnblockable) {
             setInternalTag(c, 'unblockable_eot', '1');
@@ -13025,6 +13027,8 @@ function executeDynamicInternal(
         emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: serpent.instanceId, actorPlayerId: controllerId }, events);
         if (sourceInst && sourceInst.zone === 'battlefield') {
           sourceInst.tempGrantedKeywords = Array.from(new Set([...(sourceInst.tempGrantedKeywords ?? []), 'Indestructible']));
+          sourceInst.counters['__temp_kw_turn'] = state.turnNumber;
+          sourceInst.counters['__temp_kw_seq'] = state.actionSequence;
         }
         return true;
       }
@@ -13641,6 +13645,8 @@ function executeDynamicInternal(
         moveCardToZone(state, human.instanceId, 'hand', { events });
         if (sourceInst && sourceInst.zone === 'battlefield') {
           sourceInst.tempGrantedKeywords = Array.from(new Set([...(sourceInst.tempGrantedKeywords ?? []), 'Indestructible']));
+          sourceInst.counters['__temp_kw_turn'] = state.turnNumber;
+          sourceInst.counters['__temp_kw_seq'] = state.actionSequence;
         }
         events.push(`Kogla returns ${human.card.name} to hand and gains indestructible until end of turn.`);
         return true;
@@ -15581,6 +15587,8 @@ function executeDynamicInternal(
             .find((c) => c && !isPhasedOut(c) && c.controllerId === controllerId && isCritter(c));
         if (target) {
           target.tempGrantedKeywords = Array.from(new Set([...(target.tempGrantedKeywords ?? []), 'Indestructible']));
+          target.counters['__temp_kw_turn'] = state.turnNumber;
+          target.counters['__temp_kw_seq'] = state.actionSequence;
           events.push(`Swarmyard regenerates ${target.card.name}.`);
         }
         return true;
@@ -16797,6 +16805,8 @@ function executeDynamicInternal(
         const tgt = findTargetPermanentForFilter(state, stackItem.targets, controllerId, stackItem.sourceInstanceId, 'own_creature', false);
         if (tgt) {
           tgt.tempGrantedKeywords = Array.from(new Set([...(tgt.tempGrantedKeywords ?? []), 'Indestructible']));
+          tgt.counters['__temp_kw_turn'] = state.turnNumber;
+          tgt.counters['__temp_kw_seq'] = state.actionSequence;
           setInternalTag(tgt, 'strength_of_will_turn', String(state.turnNumber));
           events.push(`Strength of Will grants ${tgt.card.name} indestructible and damage-to-+1/+1-counters until end of turn.`);
         }
@@ -17633,6 +17643,8 @@ function executeDynamicInternal(
             const c = state.cards[id];
             if (c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card)) {
               c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), 'Indestructible']));
+              c.counters['__temp_kw_turn'] = state.turnNumber;
+              c.counters['__temp_kw_seq'] = state.actionSequence;
             }
           }
         }
@@ -20190,6 +20202,8 @@ function executeDynamicInternal(
       c.tempToughnessMod += pt.toughness;
       if (kws.length > 0) {
         c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+        c.counters['__temp_kw_turn'] = state.turnNumber;
+        c.counters['__temp_kw_seq'] = state.actionSequence;
       }
     }
     return true;
@@ -20200,7 +20214,11 @@ function executeDynamicInternal(
     const grantsUnblockable = kws.some((k) => k.toLowerCase() === 'unblockable');
     const affected = collectAffectedPermanentsForScope(state, controllerId, stackItem, subj, false);
     for (const c of affected) {
-      c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+      if (kws.length > 0) {
+        c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+        c.counters['__temp_kw_turn'] = state.turnNumber;
+        c.counters['__temp_kw_seq'] = state.actionSequence;
+      }
       if (grantsUnblockable) setInternalTag(c, 'unblockable_eot', '1');
     }
     return true;

@@ -2518,8 +2518,8 @@ function collectLayer6Effects(
     const parseColonTs = (segment: string | undefined, fallbackTurn: number, fallbackOrder: number): LayerTimestamp => {
       if (segment && segment.includes(':')) {
         const [tStr, sStr] = segment.split(':');
-        const t = Number(tStr);
-        const s = Number(sStr);
+        const t = parseFloat(tStr);
+        const s = parseFloat(sStr);
         if (!Number.isNaN(t) && !Number.isNaN(s)) return { turn: t, order: s };
       }
       return { turn: fallbackTurn, order: fallbackOrder };

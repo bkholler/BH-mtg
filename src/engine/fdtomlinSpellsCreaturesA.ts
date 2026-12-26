@@ -3064,6 +3064,10 @@ export function executeFdtomlinWaveF2Handler(
           const c = state.cards[id];
           if (!c || isPhasedOut(c)) continue;
           if (!(lm?.[id]?.isCreature ?? isActiveCreature(c, state.turnNumber))) continue;
+          if ((c.tempGrantedKeywords?.length ?? 0) > 0 && c.counters['__temp_kw_turn'] === undefined) {
+            c.counters['__temp_kw_turn'] = state.turnNumber;
+            c.counters['__temp_kw_seq'] = Math.max(0, state.actionSequence - 1);
+          }
           setInternalTag(c, 'abilities_removed_eot', `${state.turnNumber}:${mode0Seq}`);
         }
         events.push('Final Showdown: All creatures lose all abilities until end of turn.');
@@ -3079,7 +3083,7 @@ export function executeFdtomlinWaveF2Handler(
             .filter((c): c is CardInstance => Boolean(c && !isPhasedOut(c) && c.controllerId === controllerId && isActiveCreature(c, state.turnNumber)))
             .sort((a, b) => (b.isCommander ? 100 : 0) + (b.card.cmc ?? 0) - ((a.isCommander ? 100 : 0) + (a.card.cmc ?? 0)))[0];
         if (ownCrea) {
-          setInternalTag(ownCrea, 'indestructible_eot', `${state.turnNumber}:${mode0Seq + 1}`);
+          setInternalTag(ownCrea, 'indestructible_eot', `${state.turnNumber}:${mode0Seq + 0.5}`);
           events.push(`Final Showdown: ${ownCrea.card.name} gains indestructible until end of turn.`);
         }
       }
@@ -4166,6 +4170,10 @@ export function executeFdtomlinWaveF2Handler(
         true
       );
       if (target) {
+        if ((target.tempGrantedKeywords?.length ?? 0) > 0 && target.counters['__temp_kw_turn'] === undefined) {
+          target.counters['__temp_kw_turn'] = state.turnNumber;
+          target.counters['__temp_kw_seq'] = Math.max(0, state.actionSequence - 1);
+        }
         const tsStr = `${state.turnNumber}:${state.actionSequence}`;
         setInternalTag(target, 'abilities_removed_until_next_turn', `${controllerId}@${state.turnNumber}@${tsStr}`);
         const isCrea = lm?.[target.instanceId]?.isCreature ?? isActiveCreature(target, state.turnNumber);
@@ -4415,6 +4423,10 @@ export function executeFdtomlinWaveF2Handler(
         const c = state.cards[id];
         if (!c || isPhasedOut(c) || c.controllerId !== oppId) continue;
         if (!(lm?.[id]?.isCreature ?? isActiveCreature(c, state.turnNumber))) continue;
+        if ((c.tempGrantedKeywords?.length ?? 0) > 0 && c.counters['__temp_kw_turn'] === undefined) {
+          c.counters['__temp_kw_turn'] = state.turnNumber;
+          c.counters['__temp_kw_seq'] = Math.max(0, state.actionSequence - 1);
+        }
         setInternalTag(c, 'curious_colossus', ccTs);
         count += 1;
       }
@@ -5420,6 +5432,7 @@ export interface F2TriggerContext {
   xValue?: number;
   leftGraveyard?: boolean;
   fromLandPlay?: boolean;
+  counteredSpell?: boolean;
 }
 
 /** Exact deterministic trigger predicate for all Wave F2 `f2_*` triggered abilities. */
@@ -5431,6 +5444,8 @@ export function matchesF2Trigger(
   context: F2TriggerContext,
   getLayerMap?: () => Record<string, import('./layers').ComputedCardCharacteristics> | null
 ): boolean {
+  // Countering a spell emits a Baral-only cast_spell notification with `counteredSpell: true`; never fire normal Wave F2 triggers!
+  if (context.counteredSpell) return false;
   const isSelf = context.sourceInstanceId === perm.instanceId;
   const src = context.sourceInstanceId ? state.cards[context.sourceInstanceId] : undefined;
   const getLm = () => (getLayerMap ? getLayerMap() : null);

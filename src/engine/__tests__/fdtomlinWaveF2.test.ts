@@ -3313,4 +3313,159 @@ describe('Wave F2 (fdtomlin Spells & Creatures A–L — 108/108 100% Automation
       expect(state.cards[tokBear].tempPowerMod).toBe(0);
     });
   });
+
+  describe('13. Round 2 Review Regressions (counteredSpell Guard & Non-F2 Temp-Keyword Timestamps)', () => {
+    it('P1-1: countering a spell does NOT re-trigger Elusive Otter, Questing Druid, Don Andres, or Scalding Viper', () => {
+      let state = makeF2Game(
+        [F2_CARDS.elusiveOtter, F2_CARDS.questingDruid, F2_CARDS.donAndres, F2_CARDS.muddleTheMixture],
+        [F2_CARDS.scaldingViper, F2_CARDS.lightningBolt]
+      );
+      const otterId = putOnBf(state, 'p1', F2_CARDS.elusiveOtter.name);
+      const druidId = putOnBf(state, 'p1', F2_CARDS.questingDruid.name);
+      putOnBf(state, 'p1', F2_CARDS.donAndres.name);
+      const muddleId = putInZone(state, 'p1', F2_CARDS.muddleTheMixture.name, 'hand');
+
+      putOnBf(state, 'p2', F2_CARDS.scaldingViper.name);
+      const boltId = putInZone(state, 'p2', F2_CARDS.lightningBolt.name, 'hand');
+
+      // Advance to Bob's main phase so Bob casts Lightning Bolt targeting Alice
+      state = advanceToStep(state, 'precombat_main', 2);
+      giveMana(state, 'p2', { R: 1 });
+      giveMana(state, 'p1', { U: 2 });
+
+      const aliceLifeBefore = state.players.find((p) => p.id === 'p1')!.life;
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p2',
+        instanceId: boltId,
+        targets: [{ type: 'player', playerId: 'p1' }],
+      });
+      const boltStackId = state.stack.find((s) => s.cardName === 'Lightning Bolt')!.id;
+
+      // Bob passes priority -> Alice casts Muddle the Mixture countering Bob's Bolt
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p2' });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: muddleId,
+        targets: [{ type: 'stack', stackItemId: boltStackId }],
+      });
+      state = drainStack(state);
+
+      // Bolt was countered to Bob's graveyard
+      expect(state.cards[boltId].zone).toBe('graveyard');
+      // Elusive Otter: 1/1 base + 1 Prowess trigger (for Muddle ONLY, NOT for countered Bolt) = 2/2!
+      const otterPt = getEffectivePowerToughness(state, otterId);
+      expect(otterPt?.power).toBe(2);
+      expect(otterPt?.toughness).toBe(2);
+      // Questing Druid: exactly 1 +1/+1 counter (for blue Muddle ONLY, NOT for red countered Bolt)!
+      expect(state.cards[druidId].counters['+1/+1'] ?? 0).toBe(1);
+      // Don Andres: 0 Treasures (Alice owns Muddle; countered Bob-owned Bolt MUST NOT trigger Don Andres)!
+      const aliceTreasures = state.zones.battlefield.filter(
+        (id) => state.cards[id]?.controllerId === 'p1' && state.cards[id]?.card.name === 'Treasure'
+      );
+      expect(aliceTreasures.length).toBe(0);
+      // Scalding Viper: dealt exactly 1 damage to Alice (for Muddle ONLY, NOT a second damage for countered Bolt)!
+      expect(state.players.find((p) => p.id === 'p1')!.life).toBe(aliceLifeBefore - 1);
+    });
+
+    it('P1-2: Heroic Intervention & Flawless Maneuver timestamps + back-to-back Final Showdown [0,1] then [0,2]', () => {
+      const heroicIntervention = makeCard({
+        name: 'Heroic Intervention',
+        manaCost: '{1}{G}',
+        cmc: 2,
+        typeLine: 'Instant',
+        oracleText: 'Permanents you control gain hexproof and indestructible until end of turn.',
+        colors: ['G'],
+        colorIdentity: ['G'],
+      });
+      const flawlessManeuver = makeCard({
+        name: 'Flawless Maneuver',
+        manaCost: '{2}{W}',
+        cmc: 3,
+        typeLine: 'Instant',
+        oracleText:
+          'If you control a commander, you may cast this spell without paying its mana cost.\nCreatures you control gain indestructible until end of turn.',
+        colors: ['W'],
+        colorIdentity: ['W'],
+      });
+
+      // (a) Turn 5: Bob resolves Heroic Intervention AND Flawless Maneuver, then Alice resolves Final Showdown [0, 2]
+      let state = makeF2Game(
+        [F2_CARDS.finalShowdown, F2_CARDS.finalShowdown],
+        [heroicIntervention, flawlessManeuver]
+      );
+      state = advanceToStep(state, 'precombat_main', 5);
+      const bobBearId = putOnBf(state, 'p2', CARDS.grizzlyBears.name);
+      const bobAngelId = putOnBf(state, 'p2', CARDS.serraAngel.name);
+      const hiId = putInZone(state, 'p2', heroicIntervention.name, 'hand');
+      const fmId = putInZone(state, 'p2', flawlessManeuver.name, 'hand');
+      const fs1Id = putInZone(state, 'p1', F2_CARDS.finalShowdown.name, 'hand');
+
+      // Alice passes priority so Bob casts Heroic Intervention and Flawless Maneuver on Turn 5
+      giveMana(state, 'p2', { G: 1, W: 1, C: 3 });
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p2', instanceId: hiId });
+      state = drainStack(state);
+      expect(getEffectiveKeywords(state, bobBearId)).toContain('Indestructible');
+      expect(state.cards[bobBearId].counters['__temp_kw_turn']).toBe(5);
+      expect(state.cards[bobBearId].counters['__temp_kw_seq']).toBeDefined();
+
+      // Now Bob also casts Flawless Maneuver on Turn 5
+      state = mustApply(state, { type: 'PASS_PRIORITY', playerId: 'p1' });
+      state = mustApply(state, { type: 'CAST_SPELL', playerId: 'p2', instanceId: fmId });
+      state = drainStack(state);
+      expect(getEffectiveKeywords(state, bobAngelId)).toContain('Indestructible');
+      expect(state.cards[bobAngelId].counters['__temp_kw_turn']).toBe(5);
+
+      // Now Alice casts Final Showdown [0, 2] on Turn 5 -> strips earlier Indestructible and destroys BOTH creatures!
+      giveMana(state, 'p1', { W: 3, C: 4 });
+      state = mustApply(state, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: fs1Id,
+        chosenModes: [0, 2],
+      });
+      state = drainStack(state);
+      expect(state.cards[bobBearId].zone).toBe('graveyard');
+      expect(state.cards[bobAngelId].zone).toBe('graveyard');
+
+      // (b) Back-to-back Final Showdown: #1 [0, 1] saves Alice's creature with fractional sequence (mode0Seq + 0.5),
+      // then immediate #2 [0, 2] strips that Indestructible and destroys it!
+      let state2 = makeF2Game([F2_CARDS.finalShowdown, F2_CARDS.finalShowdown]);
+      const ownBearId = putOnBf(state2, 'p1', CARDS.grizzlyBears.name);
+      const firstFsId = putInZone(state2, 'p1', F2_CARDS.finalShowdown.name, 'hand');
+      const secondFsId = putInZone(state2, 'p1', F2_CARDS.finalShowdown.name, 'hand');
+      expect(firstFsId).not.toBe(secondFsId);
+
+      // Cast Final Showdown #1 with modes [0, 1] targeting ownBearId
+      giveMana(state2, 'p1', { W: 4, C: 6 });
+      state2 = mustApply(state2, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: firstFsId,
+        chosenModes: [0, 1],
+        targets: [{ type: 'card', instanceId: ownBearId }],
+      });
+      state2 = drainStack(state2);
+
+      // ownBearId has Indestructible at fractional timestamp (mode0Seq + 0.5)
+      expect(getEffectiveKeywords(state2, ownBearId)).toContain('Indestructible');
+      const indTag = getInternalTagValue(state2.cards[ownBearId], 'indestructible_eot')!;
+      const mode1Order = parseFloat(indTag.split(':')[1]);
+      expect(mode1Order % 1).toBe(0.5);
+
+      // Immediately cast Final Showdown #2 with modes [0, 2] (even clamping actionSequence to mode0Seq + 1 edge!)
+      state2.actionSequence = Math.floor(mode1Order);
+      state2 = mustApply(state2, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: secondFsId,
+        chosenModes: [0, 2],
+      });
+      // Resolve immediately -> Mode 0 sequence is strictly > mode0Seq + 0.5, so ownBearId loses Indestructible and dies!
+      state2 = drainStack(state2);
+      expect(state2.cards[ownBearId].zone).toBe('graveyard');
+    });
+  });
 });
