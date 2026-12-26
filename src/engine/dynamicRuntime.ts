@@ -194,7 +194,8 @@ export type DynamicRequiredTargetKind =
   | 'any_graveyard_creature'
   | 'any'
   | 'own_creature'
-  | 'own_planeswalker';
+  | 'own_planeswalker'
+  | 'player';
 
 export interface DynamicStaticPTOptions {
   /** Skip star/star CDAs already computed by `layers.ts` (`evaluateCdaStarValue`) to avoid double-counting. */
@@ -1106,6 +1107,21 @@ const VALID_V4_COMMANDS = new Set<string>([
   'f3_weeping_angel_freeze',
   'f3_windshaper_planetar',
   'f3_senu_return',
+  'f3_dihada_p2',
+  'f3_dihada_m3',
+  'f3_dihada_m11',
+  'f3_elspeth_suns_p1',
+  'f3_elspeth_suns_m7',
+  'f3_own_creature_counter_and_kw',
+  'f3_you_and_target_draw',
+  'f3_cant_block_eot',
+  'f3_grant_eot_non_subtype',
+  'f3_counter_if_color',
+  'f3_destroy_perm_if_color',
+  'f3_steal_creature_eot_haste',
+  'f3_destroy_x_art_or_ench',
+  'f3_target_player_gain_2x_life',
+  'f3_each_creature_deals_dmg_to_controller',
   'modular_dies',
   'freeze_tapped_source',
   'elenda_azor_attack',
@@ -2777,6 +2793,31 @@ export function evaluateDynamicMetric(
       const c = state.cards[id];
       if (!c || isPhasedOutFast(c) || c.controllerId !== controllerId || !isCreature(c.card)) continue;
       best = Math.max(best, readPow(c));
+    }
+    return best;
+  }
+  const nonSubMaxPowMatch = m.match(/^max_power_among_non[-_]([a-z]+)_creatures_you_control$/);
+  if (nonSubMaxPowMatch) {
+    const excludedSub = nonSubMaxPowMatch[1].toLowerCase();
+    const lm = hasActiveLayerEffects(state)
+      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+      : null;
+    let best = 0;
+    for (const id of state.zones.battlefield) {
+      const c = state.cards[id];
+      if (!c || isPhasedOutFast(c) || c.controllerId !== controllerId) continue;
+      const isC = lm?.[id] ? lm[id].isCreature : isActiveCreature(c, state.turnNumber);
+      if (!isC) continue;
+      const kws = lm?.[id]?.keywords ?? getEffectiveKeywords(state, id, lm);
+      const isChangeling = hasKeyword(kws, 'changeling') || (!lm?.[id]?.abilitiesRemoved && hasPrintedChangeling(c.card));
+      const hasExcluded =
+        isChangeling ||
+        (lm?.[id]
+          ? lm[id].subtypes.some((s) => s.toLowerCase() === excludedSub)
+          : hasSubtype(c.card, excludedSub, state, controllerId));
+      if (hasExcluded) continue;
+      const pow = lm?.[id]?.power ?? readPow(c);
+      best = Math.max(best, pow);
     }
     return best;
   }
@@ -6068,6 +6109,19 @@ export function getRequiredTargetForDynamicScriptId(
       return 'creature';
     }
     if (cmd === 'f3_selfless_samurai_indestructible') return 'own_creature';
+    if (cmd === 'f3_you_and_target_draw' || cmd === 'f3_target_player_gain_2x_life') return 'player';
+    if (cmd === 'f3_cant_block_eot') return arg1 === 'target_creature' ? 'creature' : null;
+    if (cmd === 'f3_counter_if_color') return 'spell';
+    if (cmd === 'f3_destroy_perm_if_color') return 'permanent';
+    if (cmd === 'f3_steal_creature_eot_haste') return 'creature';
+    if (
+      cmd === 'f3_destroy_x_art_or_ench' ||
+      cmd === 'f3_own_creature_counter_and_kw' ||
+      cmd === 'f3_grant_eot_non_subtype' ||
+      cmd === 'f3_each_creature_deals_dmg_to_controller'
+    ) {
+      return null;
+    }
     if (cmd === 'gain_control') {
       if (arg1 === 'target_creature') return 'creature';
       if (arg1 === 'target_nonland' || arg1 === 'target_nonland_permanent') return 'nonland_permanent';
@@ -10178,6 +10232,9 @@ function executeDynamicInternal(
 
       case 'emblem': {
         const slug = parts.slice(2).join(':') || 'generic_emblem';
+        if (slug === 'elspeth_suns_champion') {
+          return executeDynamicInternal(state, 'v4:f3_elspeth_suns_m7', stackItem, events, cb, depth + 1);
+        }
         const anchor = getPlayerTagAnchor(state, controllerId, stackItem.sourceInstanceId);
         if (anchor) {
           const existing = getPlayerEmblems(state, controllerId);
@@ -17447,18 +17504,24 @@ function executeDynamicInternal(
       }
 
       case 'elspeth_m3_wipe4': {
+        const lm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+        const toDestroy: CardInstance[] = [];
         for (const id of [...state.zones.battlefield]) {
           const c = state.cards[id];
-          if (!c || isPhasedOut(c) || !isCreature(c.card)) continue;
-          const pt = getEffectivePowerToughness(state, id);
-          if (pt && pt.power >= 4 && !hasKeyword(getEffectiveKeywords(state, id), 'indestructible')) {
-            moveCardToZone(state, id, 'graveyard', {
-              events,
-              onDied: (deadId, deadCtrl) =>
-                cb.fireTrigger(state, 'dies', { sourceInstanceId: deadId, actorPlayerId: deadCtrl }, events),
-            });
+          if (!c || isPhasedOut(c)) continue;
+          const isC = lm?.[id] ? lm[id].isCreature : isActiveCreature(c, state.turnNumber);
+          if (!isC) continue;
+          const pt = getEffectivePowerToughness(state, id, lm);
+          if (pt && pt.power >= 4 && !hasKeyword(getEffectiveKeywords(state, id, lm), 'indestructible')) {
+            toDestroy.push(c);
           }
         }
+        if (toDestroy.length > 0) {
+          destroyPermanentsSimultaneously(state, toDestroy, events, cb, controllerId);
+        }
+        events.push(`Elspeth, Sun's Champion (-3) destroys ${toDestroy.length} creature(s) with power 4 or greater.`);
         return true;
       }
 
@@ -17692,6 +17755,8 @@ function executeDynamicInternal(
             }
             tgt.tapped = false;
             tgt.tempGrantedKeywords = Array.from(new Set([...(tgt.tempGrantedKeywords ?? []), 'Haste']));
+            tgt.counters['__temp_kw_turn'] = state.turnNumber;
+            tgt.counters['__temp_kw_seq'] = state.actionSequence;
             stolenId = tgt.instanceId;
             events.push(`Grab the Reins gains control of ${tgt.card.name} until end of turn.`);
           }
@@ -17933,9 +17998,13 @@ function executeDynamicInternal(
         const mode = stackItem.chosenModes?.[0] ?? 0;
         if (mode === 1) {
           const own = findTargetPermanentForFilter(state, stackItem.targets, controllerId, stackItem.sourceInstanceId, 'own_creature', false);
-          if (own) own.tempGrantedKeywords = Array.from(new Set([...(own.tempGrantedKeywords ?? []), 'Hexproof']));
+          if (own) {
+            own.tempGrantedKeywords = Array.from(new Set([...(own.tempGrantedKeywords ?? []), 'Hexproof']));
+            own.counters['__temp_kw_turn'] = state.turnNumber;
+            own.counters['__temp_kw_seq'] = state.actionSequence;
+          }
         } else {
-          const tgt = findTargetPermanentForFilter(state, stackItem.targets, controllerId, stackItem.sourceInstanceId, 'opp_creature', true);
+          const tgt = findTargetPermanentForFilter(state, stackItem.targets, controllerId, stackItem.sourceInstanceId, 'creature', true);
           if (tgt) tgt.tapped = true;
         }
         return true;
@@ -17946,15 +18015,19 @@ function executeDynamicInternal(
         if (mode === 1) {
           cb.drawCards(state, controllerId, 2, events);
           const opp = findTargetPlayer(state, stackItem.targets, controllerId, true);
-          if (opp) cb.drawCards(state, opp.id, 2, events);
+          if (opp && opp.id !== controllerId) cb.drawCards(state, opp.id, 2, events);
         } else {
+          const lm = hasActiveLayerEffects(state)
+            ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+            : null;
           for (const id of state.zones.battlefield) {
             const c = state.cards[id];
-            if (c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card)) {
-              c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), 'Indestructible']));
-              c.counters['__temp_kw_turn'] = state.turnNumber;
-              c.counters['__temp_kw_seq'] = state.actionSequence;
-            }
+            if (!c || isPhasedOut(c) || c.controllerId !== controllerId) continue;
+            const isC = lm?.[id] ? lm[id].isCreature : isActiveCreature(c, state.turnNumber);
+            if (!isC) continue;
+            c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), 'Indestructible']));
+            c.counters['__temp_kw_turn'] = state.turnNumber;
+            c.counters['__temp_kw_seq'] = state.actionSequence;
           }
         }
         return true;
@@ -21907,6 +21980,536 @@ function executeDynamicInternal(
         return true;
       }
 
+      // ---- Dihada, Binder of Wills (ALL 3 Loyalty Abilities) ----
+      case 'f3_dihada_p2': {
+        // +2: Up to one target legendary creature gains vigilance, lifelink, and indestructible until your next turn.
+        const lm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+        const srcProt = buildStackSourceForProtection(sourceInst, stackItem, controllerId);
+        const isLegalLegendaryCreature = (c: CardInstance | undefined): boolean => {
+          if (!c || c.zone !== 'battlefield' || isPhasedOut(c)) return false;
+          const isC = lm?.[c.instanceId] ? lm[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber);
+          if (!isC) return false;
+          const isLeg = lm?.[c.instanceId]
+            ? lm[c.instanceId].supertypes.some((s) => s.toLowerCase() === 'legendary')
+            : isActiveLegendary(c);
+          if (!isLeg) return false;
+          if (!canTargetPermanent(state, c.instanceId, controllerId, lm)) return false;
+          if (srcProt && sourceBlockedByTargetProtection(state, srcProt, c.instanceId, lm)) return false;
+          return true;
+        };
+
+        const explicitRef = stackItem.targets.find((t) => t.type === 'card');
+        let targetCrea: CardInstance | undefined;
+        if (explicitRef && explicitRef.type === 'card') {
+          const cand = state.cards[explicitRef.instanceId];
+          if (isLegalLegendaryCreature(cand)) {
+            targetCrea = cand;
+          } else {
+            // CR 608.2b: Explicit target became illegal or non-legendary -> fizzle cleanly without retargeting!
+            const msg = `Dihada, Binder of Wills (+2) fizzles (target is no longer a legal legendary creature).`;
+            events.push(msg);
+            appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: 'Dihada, Binder of Wills' });
+            return true;
+          }
+        } else if (stackItem.targets.length === 0) {
+          // "Up to one": auto-pick best legendary creature you control (never buff opponent's creature!)
+          targetCrea = state.zones.battlefield
+            .map((id) => state.cards[id])
+            .filter((c): c is CardInstance => Boolean(c && c.controllerId === controllerId && isLegalLegendaryCreature(c)))
+            .sort((a, b) => {
+              const pa = getEffectivePowerToughness(state, a.instanceId, lm)?.power ?? 0;
+              const pb = getEffectivePowerToughness(state, b.instanceId, lm)?.power ?? 0;
+              if (pb !== pa) return pb - pa;
+              return (b.card.cmc ?? 0) - (a.card.cmc ?? 0);
+            })[0];
+        }
+
+        if (targetCrea) {
+          const entry = `${controllerId}@${state.turnNumber}@${state.turnNumber}:${state.actionSequence}@Vigilance+Lifelink+Indestructible`;
+          const prev = getInternalTagValue(targetCrea, 'kws_until_next_turn');
+          setInternalTag(targetCrea, 'kws_until_next_turn', prev ? `${prev}/${entry}` : entry);
+          const msg = `Dihada, Binder of Wills (+2) grants ${targetCrea.card.name} vigilance, lifelink, and indestructible until ${controller.name}'s next turn.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: 'Dihada, Binder of Wills', instanceId: targetCrea.instanceId });
+        } else {
+          const msg = `Dihada, Binder of Wills (+2) chooses zero targets.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: 'Dihada, Binder of Wills' });
+        }
+        return true;
+      }
+
+      case 'f3_dihada_m3': {
+        // -3: Reveal the top four cards of your library. Put any number of legendary cards from among them into your hand
+        // and the rest into your graveyard. Create a Treasure token for each card put into your graveyard this way.
+        const lib = state.zones.libraries[controllerId] ?? [];
+        const topIds = lib.slice(0, Math.min(4, lib.length));
+        if (topIds.length === 0) {
+          events.push(`Dihada, Binder of Wills (-3): ${controller.name}'s library is empty.`);
+          return true;
+        }
+        const revealedNames: string[] = [];
+        let toHandCount = 0;
+        let putIntoGyCount = 0;
+        for (const cid of topIds) {
+          const c = state.cards[cid];
+          if (!c) continue;
+          revealedNames.push(c.card.name);
+          // CR 712.8a: In library, a DFC/MDFC has only its front face's characteristics.
+          const frontTypeLine = (c.card.cardFaces?.[0]?.typeLine ?? c.card.typeLine).toLowerCase();
+          const isLegCard = frontTypeLine.includes('legendary') || isLegendary(c.card);
+          if (isLegCard) {
+            moveCardToZone(state, cid, 'hand', { toOwnerId: controllerId, revealTo: ['all'], events });
+            toHandCount++;
+          } else {
+            moveCardToZone(state, cid, 'graveyard', { events });
+            // Only count cards that ACTUALLY entered the graveyard (honors Rest in Peace / Leyline of the Void!).
+            if (state.cards[cid]?.zone === 'graveyard') {
+              putIntoGyCount++;
+            }
+          }
+        }
+        if (putIntoGyCount > 0) {
+          spawnDynamicTokens(
+            state,
+            controllerId,
+            {
+              count: putIntoGyCount,
+              name: 'Treasure',
+              power: 0,
+              toughness: 0,
+              colors: [],
+              typeLine: 'Token Artifact — Treasure',
+            },
+            events,
+            cb
+          );
+        }
+        const msg = `Dihada, Binder of Wills (-3) reveals ${revealedNames.join(', ')}: puts ${toHandCount} legendary card(s) into hand, ${putIntoGyCount} into graveyard, and creates ${putIntoGyCount} Treasure token(s).`;
+        events.push(msg);
+        appendLog(state, 'zone', msg, { actorPlayerId: controllerId, cardName: 'Dihada, Binder of Wills' });
+        return true;
+      }
+
+      case 'f3_dihada_m11': {
+        // -11: Gain control of all nonland permanents until end of turn. Untap them. They gain haste until end of turn.
+        const lm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+        let affectedCount = 0;
+        let stolenCount = 0;
+        for (const id of state.zones.battlefield) {
+          const c = state.cards[id];
+          if (!c || isPhasedOut(c)) continue;
+          const isLandPerm = lm?.[id] ? lm[id].isLand : isLand(c.card);
+          if (isLandPerm) continue;
+          if (c.controllerId !== controllerId) {
+            if (getInternalTagValue(c, 'return_control_eot') === null) {
+              setInternalTag(c, 'return_control_eot', c.controllerId);
+            }
+            c.controllerId = controllerId;
+            c.summoningSick = true;
+            removePermanentFromCombat(state, c.instanceId);
+            stolenCount++;
+          }
+          c.tapped = false;
+          c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), 'Haste']));
+          c.counters['__temp_kw_turn'] = state.turnNumber;
+          c.counters['__temp_kw_seq'] = state.actionSequence;
+          affectedCount++;
+        }
+        const msg = `Dihada, Binder of Wills (-11) gains control of ${stolenCount} nonland permanent(s), untaps ${affectedCount} nonland permanent(s), and grants them haste until end of turn.`;
+        events.push(msg);
+        appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: 'Dihada, Binder of Wills' });
+        return true;
+      }
+
+      // ---- Elspeth, Sun's Champion (+1 & -7 Emblem) ----
+      case 'f3_elspeth_suns_p1': {
+        spawnDynamicTokens(
+          state,
+          controllerId,
+          {
+            count: 3,
+            name: 'Soldier',
+            power: 1,
+            toughness: 1,
+            colors: ['W'],
+            typeLine: 'Token Creature — Soldier',
+          },
+          events,
+          cb
+        );
+        const msg = `Elspeth, Sun's Champion (+1) creates three 1/1 white Soldier creature tokens.`;
+        events.push(msg);
+        appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: "Elspeth, Sun's Champion" });
+        return true;
+      }
+
+      case 'f3_elspeth_suns_m7': {
+        // -7: You get an emblem with "Creatures you control get +2/+2 and have flying." (stackable!)
+        const anchor = getPlayerTagAnchor(state, controllerId, stackItem.sourceInstanceId);
+        let newCount = 1;
+        if (anchor) {
+          const prevRaw = getInternalTagValue(anchor, 'emblem_elspeth_suns_champion');
+          const prevCount = prevRaw ? Math.max(0, parseInt(prevRaw, 10) || 0) : 0;
+          newCount = prevCount + 1;
+          setInternalTag(anchor, 'emblem_elspeth_suns_champion', String(newCount));
+          const tsToken = `${state.turnNumber}:${state.actionSequence}`;
+          const prevTs = getInternalTagValue(anchor, 'emblem_elspeth_suns_champion_ts');
+          setInternalTag(anchor, 'emblem_elspeth_suns_champion_ts', prevTs ? `${prevTs}/${tsToken}` : tsToken);
+        }
+        controller.emblems = controller.emblems ?? [];
+        controller.emblems.push({
+          id: 'emblem_elspeth_suns_champion',
+          name: "Elspeth, Sun's Champion Emblem",
+          text: 'Creatures you control get +2/+2 and have flying.',
+          sourceCardName: "Elspeth, Sun's Champion",
+        });
+        const msg = `${controller.name} gets an emblem from Elspeth, Sun's Champion ("Creatures you control get +2/+2 and have flying." — total: ${Math.max(newCount, controller.emblems.filter((e) => e.id === 'emblem_elspeth_suns_champion').length)}).`;
+        events.push(msg);
+        appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: "Elspeth, Sun's Champion" });
+        return true;
+      }
+
+      // ---- Modal Parity Handlers (Kayla's Command, Your Temple, Untimely Malfunction, Return of the Wildspeaker, Pyroblast, Grab the Reins, Heliod's Intervention, Rakdos Charm) ----
+      case 'f3_own_creature_counter_and_kw': {
+        // `v4:f3_own_creature_counter_and_kw:<counterType>:<amt>:<kw1+kw2>` (non-targeted "a creature you control")
+        const counterType = (parts[2] ?? '+1/+1').replace(/_/g, ' ');
+        const amt = Math.max(1, parseInt(parts[3] ?? '1', 10) || 1);
+        const kws = (parts[4] ?? 'Double_strike')
+          .split('+')
+          .map((k) => k.replace(/_/g, ' ').trim())
+          .filter(Boolean);
+        const lm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+        let chosen: CardInstance | undefined;
+        const explicitRef = stackItem.targets.find((t) => t.type === 'card');
+        if (explicitRef && explicitRef.type === 'card') {
+          const cand = state.cards[explicitRef.instanceId];
+          if (
+            cand &&
+            cand.zone === 'battlefield' &&
+            !isPhasedOut(cand) &&
+            cand.controllerId === controllerId &&
+            (lm?.[cand.instanceId] ? lm[cand.instanceId].isCreature : isActiveCreature(cand, state.turnNumber))
+          ) {
+            chosen = cand;
+          }
+        }
+        if (!chosen) {
+          chosen = state.zones.battlefield
+            .map((id) => state.cards[id])
+            .filter((c): c is CardInstance => {
+              if (!c || isPhasedOut(c) || c.controllerId !== controllerId) return false;
+              return lm?.[c.instanceId] ? lm[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber);
+            })
+            .sort((a, b) => {
+              const pa = getEffectivePowerToughness(state, a.instanceId, lm)?.power ?? 0;
+              const pb = getEffectivePowerToughness(state, b.instanceId, lm)?.power ?? 0;
+              if (pb !== pa) return pb - pa;
+              return (b.card.cmc ?? 0) - (a.card.cmc ?? 0);
+            })[0];
+        }
+        if (chosen) {
+          applyCountersToPermanent(state, chosen, counterType, amt, controllerId, cb, events);
+          if (kws.length > 0) {
+            chosen.tempGrantedKeywords = Array.from(new Set([...(chosen.tempGrantedKeywords ?? []), ...kws]));
+            chosen.counters['__temp_kw_turn'] = state.turnNumber;
+            chosen.counters['__temp_kw_seq'] = state.actionSequence;
+          }
+          const msg = `${stackItem.cardName} puts ${amt} ${counterType} counter(s) on ${chosen.card.name} and grants it ${kws.join(', ')} until end of turn.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName, instanceId: chosen.instanceId });
+        }
+        return true;
+      }
+
+      case 'f3_you_and_target_draw': {
+        // `v4:f3_you_and_target_draw:<opponent|player>:<amt>`
+        const who = (parts[2] ?? 'opponent').toLowerCase();
+        const amt = Math.max(1, parseInt(parts[3] ?? '2', 10) || 2);
+        const explicitP = stackItem.targets.find((t): t is Extract<TargetRef, { type: 'player' }> => t.type === 'player');
+        let tgtP: PlayerState | null = null;
+        if (explicitP) {
+          const cand = state.players.find((p) => p.id === explicitP.playerId && !p.eliminated);
+          if (cand && (who !== 'opponent' || cand.id !== controllerId)) {
+            tgtP = cand;
+          }
+        } else {
+          tgtP = findTargetPlayer(state, [], controllerId, who === 'opponent');
+        }
+        cb.drawCards(state, controllerId, amt, events);
+        if (tgtP && tgtP.id !== controllerId) {
+          cb.drawCards(state, tgtP.id, amt, events);
+        }
+        events.push(`${stackItem.cardName}: ${controller.name}${tgtP && tgtP.id !== controllerId ? ` and ${tgtP.name}` : ''} each draw ${amt} card(s).`);
+        return true;
+      }
+
+      case 'f3_cant_block_eot': {
+        // `v4:f3_cant_block_eot:<target_creature|up_to_target_creature>:<maxCount>`
+        const maxCount = Math.max(1, parseInt(parts[3] ?? '2', 10) || 2);
+        const lm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+        const srcProt = buildStackSourceForProtection(sourceInst, stackItem, controllerId);
+        const isLegalCrea = (c: CardInstance | undefined): boolean => {
+          if (!c || c.zone !== 'battlefield' || isPhasedOut(c)) return false;
+          const isC = lm?.[c.instanceId] ? lm[c.instanceId].isCreature : isActiveCreature(c, state.turnNumber);
+          if (!isC) return false;
+          if (!canTargetPermanent(state, c.instanceId, controllerId, lm)) return false;
+          if (srcProt && sourceBlockedByTargetProtection(state, srcProt, c.instanceId, lm)) return false;
+          return true;
+        };
+        const chosen: CardInstance[] = [];
+        for (const ref of stackItem.targets) {
+          if (chosen.length >= maxCount) break;
+          if (ref.type !== 'card') continue;
+          const c = state.cards[ref.instanceId];
+          if (c && !chosen.includes(c) && isLegalCrea(c)) chosen.push(c);
+        }
+        if (chosen.length === 0 && stackItem.targets.length === 0) {
+          const oppCreas = state.zones.battlefield
+            .map((id) => state.cards[id])
+            .filter((c): c is CardInstance => Boolean(c && c.controllerId !== controllerId && isLegalCrea(c)))
+            .sort((a, b) => {
+              const pa = getEffectivePowerToughness(state, a.instanceId, lm)?.power ?? 0;
+              const pb = getEffectivePowerToughness(state, b.instanceId, lm)?.power ?? 0;
+              return pb - pa;
+            });
+          chosen.push(...oppCreas.slice(0, maxCount));
+        }
+        for (const c of chosen) {
+          setInternalTag(c, 'cant_block_eot', '1');
+        }
+        if (chosen.length > 0) {
+          const msg = `${stackItem.cardName}: ${chosen.map((c) => c.card.name).join(' and ')} can't block this turn.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
+        }
+        return true;
+      }
+
+      case 'f3_grant_eot_non_subtype': {
+        // `v4:f3_grant_eot_non_subtype:<excludedSubtype>:<kws|none>:<+P/+T>`
+        const excludedSub = (parts[2] ?? 'human').toLowerCase();
+        const kws = parseKeywordList(parts[3]);
+        const pt = parseSignedPT(parts[4] ?? '+3/+3', state, controllerId, stackItem);
+        const lm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+        let count = 0;
+        for (const id of state.zones.battlefield) {
+          const c = state.cards[id];
+          if (!c || isPhasedOut(c) || c.controllerId !== controllerId) continue;
+          const isC = lm?.[id] ? lm[id].isCreature : isActiveCreature(c, state.turnNumber);
+          if (!isC) continue;
+          const effKws = lm?.[id]?.keywords ?? getEffectiveKeywords(state, id, lm);
+          const isChangeling =
+            hasKeyword(effKws, 'changeling') || (!lm?.[id]?.abilitiesRemoved && hasPrintedChangeling(c.card));
+          const hasExcluded =
+            isChangeling ||
+            (lm?.[id]
+              ? lm[id].subtypes.some((s) => s.toLowerCase() === excludedSub)
+              : hasSubtype(c.card, excludedSub, state, controllerId));
+          if (hasExcluded) continue;
+          c.tempPowerMod += pt.power;
+          c.tempToughnessMod += pt.toughness;
+          if (kws.length > 0) {
+            c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+            c.counters['__temp_kw_turn'] = state.turnNumber;
+            c.counters['__temp_kw_seq'] = state.actionSequence;
+          }
+          count++;
+        }
+        events.push(`${stackItem.cardName} buffs ${count} non-${excludedSub} creature(s) until end of turn.`);
+        return true;
+      }
+
+      case 'f3_counter_if_color': {
+        const reqColor = (parts[2] ?? 'U') as ManaColor;
+        const explicitStackRef = stackItem.targets.find((t) => t.type === 'stack');
+        const targetIdx =
+          explicitStackRef && explicitStackRef.type === 'stack'
+            ? state.stack.findIndex((s) => s.id === explicitStackRef.stackItemId && s.kind === 'spell')
+            : state.stack.findIndex((s) => s.id !== stackItem.id && s.kind === 'spell' && s.card?.colors.includes(reqColor));
+        if (targetIdx !== -1) {
+          const targetSpell = state.stack[targetIdx];
+          if (targetSpell.id !== stackItem.id && targetSpell.card?.colors.includes(reqColor)) {
+            const spellOracle = (targetSpell.card.oracleText ?? '').toLowerCase();
+            if (/this\s+spell\s+can't\s+be\s+countered|can't\s+be\s+countered\b/.test(spellOracle)) {
+              const msg = `${stackItem.cardName} cannot counter ${targetSpell.cardName} (can't be countered).`;
+              events.push(msg);
+              appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
+              return true;
+            }
+            const counteredCard = state.cards[targetSpell.sourceInstanceId];
+            state.stack.splice(targetIdx, 1);
+            if (!targetSpell.isCopy && counteredCard) {
+              moveCardToZone(state, targetSpell.sourceInstanceId, 'graveyard', { events });
+            } else if (targetSpell.isCopy && counteredCard?.isToken) {
+              delete state.cards[targetSpell.sourceInstanceId];
+            }
+            const msg = `${stackItem.cardName} counters ${targetSpell.cardName}.`;
+            events.push(msg);
+            appendLog(state, 'cast', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
+            emitTrigger(
+              cb,
+              state,
+              'cast_spell',
+              { actorPlayerId: controllerId, counteredSpell: true, spellCard: counteredCard },
+              events
+            );
+          } else {
+            const msg = `${stackItem.cardName} does nothing (${targetSpell.cardName} is not the required color).`;
+            events.push(msg);
+            appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
+          }
+        }
+        return true;
+      }
+
+      case 'f3_destroy_perm_if_color': {
+        const reqColor = (parts[2] ?? 'U') as ManaColor;
+        const lm = evaluateContinuousEffects(state, { battlefieldOnly: true });
+        const batch = {};
+        const hasReqColor = (c: CardInstance): boolean => {
+          const comp = lm[c.instanceId];
+          const cols = comp ? comp.colors : (c.faceDown ? [] : c.card.colors);
+          return cols.includes(reqColor);
+        };
+        const explicitCardRef = stackItem.targets.find((t) => t.type === 'card');
+        const targetPerm =
+          explicitCardRef && explicitCardRef.type === 'card'
+            ? (() => {
+                const c = state.cards[explicitCardRef.instanceId];
+                return c && c.zone === 'battlefield' && !isPhasedOut(c) ? c : undefined;
+              })()
+            : state.zones.battlefield
+                .map((id) => state.cards[id])
+                .find(
+                  (c) =>
+                    c &&
+                    !isPhasedOut(c) &&
+                    c.controllerId !== controllerId &&
+                    hasReqColor(c) &&
+                    canTargetPermanent(state, c.instanceId, controllerId, lm, batch)
+                );
+        if (targetPerm) {
+          if (!hasReqColor(targetPerm)) {
+            const msg = `${stackItem.cardName} does nothing (${targetPerm.card.name} is not the required color).`;
+            events.push(msg);
+            appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
+            return true;
+          }
+          if (hasKeyword(getEffectiveKeywords(state, targetPerm.instanceId, lm, batch), 'indestructible')) {
+            const msg = `${targetPerm.card.name} is indestructible.`;
+            events.push(msg);
+            appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
+            return true;
+          }
+          destroyPermanentsSimultaneously(state, [targetPerm], events, cb, controllerId);
+          const msg = `${stackItem.cardName} destroys ${targetPerm.card.name}.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName });
+        }
+        return true;
+      }
+
+      case 'f3_steal_creature_eot_haste': {
+        const tgt = findTargetPermanentForFilter(state, stackItem.targets, controllerId, stackItem.sourceInstanceId, 'creature', true);
+        if (tgt && tgt.zone === 'battlefield' && !isPhasedOut(tgt)) {
+          if (tgt.controllerId !== controllerId) {
+            if (getInternalTagValue(tgt, 'return_control_eot') === null) {
+              setInternalTag(tgt, 'return_control_eot', tgt.controllerId);
+            }
+            tgt.controllerId = controllerId;
+            tgt.summoningSick = true;
+            removePermanentFromCombat(state, tgt.instanceId);
+          }
+          tgt.tempGrantedKeywords = Array.from(new Set([...(tgt.tempGrantedKeywords ?? []), 'Haste']));
+          tgt.counters['__temp_kw_turn'] = state.turnNumber;
+          tgt.counters['__temp_kw_seq'] = state.actionSequence;
+          const msg = `${stackItem.cardName} gains control of ${tgt.card.name} and grants it haste until end of turn.`;
+          events.push(msg);
+          appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: stackItem.cardName, instanceId: tgt.instanceId });
+        }
+        return true;
+      }
+
+      case 'f3_destroy_x_art_or_ench': {
+        const x = Math.max(0, stackItem.xValue ?? 0);
+        if (x === 0) return true;
+        const lm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+        const srcProt = buildStackSourceForProtection(sourceInst, stackItem, controllerId);
+        const isArtOrEnch = (c: CardInstance | undefined): boolean => {
+          if (!c || c.zone !== 'battlefield' || isPhasedOut(c)) return false;
+          const isA = lm?.[c.instanceId] ? lm[c.instanceId].isArtifact : isArtifact(c.card);
+          const isE = lm?.[c.instanceId] ? lm[c.instanceId].isEnchantment : isEnchantment(c.card);
+          if (!isA && !isE) return false;
+          if (!canTargetPermanent(state, c.instanceId, controllerId, lm)) return false;
+          if (srcProt && sourceBlockedByTargetProtection(state, srcProt, c.instanceId, lm)) return false;
+          return true;
+        };
+        const chosenTargets: CardInstance[] = [];
+        for (const ref of stackItem.targets) {
+          if (chosenTargets.length >= x) break;
+          if (ref.type !== 'card') continue;
+          const c = state.cards[ref.instanceId];
+          if (c && !chosenTargets.includes(c) && isArtOrEnch(c)) {
+            chosenTargets.push(c);
+          }
+        }
+        if (chosenTargets.length === 0 && stackItem.targets.length === 0) {
+          const oppCands = state.zones.battlefield
+            .map((id) => state.cards[id])
+            .filter((c): c is CardInstance => Boolean(c && c.controllerId !== controllerId && isArtOrEnch(c)));
+          chosenTargets.push(...oppCands.slice(0, x));
+        }
+        const nonIndest = chosenTargets.filter(
+          (c) => !hasKeyword(getEffectiveKeywords(state, c.instanceId, lm), 'indestructible')
+        );
+        if (nonIndest.length > 0) {
+          destroyPermanentsSimultaneously(state, nonIndest, events, cb, controllerId);
+        }
+        return true;
+      }
+
+      case 'f3_target_player_gain_2x_life': {
+        const x = Math.max(0, stackItem.xValue ?? 0);
+        const tgtP = findTargetPlayer(state, stackItem.targets, controllerId, false) ?? controller;
+        if (x > 0 && tgtP) {
+          applyLifeDelta(state, tgtP.id, x * 2, events, cb);
+        }
+        return true;
+      }
+
+      case 'f3_each_creature_deals_dmg_to_controller': {
+        const dmg = Math.max(1, parseInt(parts[2] ?? '1', 10) || 1);
+        const lm = hasActiveLayerEffects(state)
+          ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+          : null;
+        let hitCount = 0;
+        for (const id of [...state.zones.battlefield]) {
+          const c = state.cards[id];
+          if (!c || isPhasedOut(c)) continue;
+          const isC = lm?.[id] ? lm[id].isCreature : isActiveCreature(c, state.turnNumber);
+          if (!isC) continue;
+          const ctrlPlayer = state.players.find((p) => p.id === c.controllerId && !p.eliminated);
+          if (!ctrlPlayer) continue;
+          dealDamageToPlayer(state, c.instanceId, c.controllerId, ctrlPlayer, dmg, events, cb);
+          hitCount++;
+        }
+        events.push(`${stackItem.cardName}: ${hitCount} creature(s) each deal ${dmg} damage to their controller.`);
+        return true;
+      }
+
       case 'modular_dies': {
         const cnt = Math.max(0, sourceInst?.lastKnownInfo?.counters?.['+1/+1'] ?? sourceInst?.counters['+1/+1'] ?? 0);
         if (cnt <= 0) return true;
@@ -22588,7 +23191,10 @@ function executeDynamicInternal(
     const [, subj = 'self', countStr = '1'] = scriptId.split(':');
     const count = Math.max(1, evaluateDynamicMetric(state, controllerId, countStr, stackItem));
     const affected = collectAffectedPermanentsForScope(state, controllerId, stackItem, subj, false);
-    executeExplore(state, controllerId, affected[0] ?? sourceInst ?? null, count, stackItem, events, cb);
+    const exploreTarget = affected[0] ?? (subj.startsWith('target_') ? null : sourceInst ?? null);
+    if (exploreTarget) {
+      executeExplore(state, controllerId, exploreTarget, count, stackItem, events, cb);
+    }
     return true;
   }
   if (scriptId.startsWith('connive:')) {

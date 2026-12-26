@@ -6720,6 +6720,20 @@ function beginNewTurn(state: GameState, events: string[]): void {
           removeInternalTag(inst, 'indestructible_until_next_turn');
         }
       }
+      if (inst.notes?.includes('__kws_until_next_turn:')) {
+        const kwVal = getInternalTagValue(inst, 'kws_until_next_turn');
+        if (kwVal) {
+          const kept = kwVal
+            .split('/')
+            .map((e) => e.trim())
+            .filter((e) => e.length > 0 && e.split('@')[0] !== active.id);
+          if (kept.length === 0) {
+            removeInternalTag(inst, 'kws_until_next_turn');
+          } else if (kept.join('/') !== kwVal) {
+            setInternalTag(inst, 'kws_until_next_turn', kept.join('/'));
+          }
+        }
+      }
       if (inst.notes?.includes('__abilities_removed_until_next_turn:')) {
         const abVal = getInternalTagValue(inst, 'abilities_removed_until_next_turn');
         if (abVal && abVal.split('@')[0] === active.id) {
@@ -7058,6 +7072,7 @@ function completeCleanupAndStartNextTurn(state: GameState, events: string[]): vo
       removeInternalTag(inst, 'clear_granted_subtypes_eot');
     }
     removeInternalTag(inst, 'unblockable_eot');
+    removeInternalTag(inst, 'cant_block_eot');
     removeInternalTag(inst, 'dealt_first_strike_damage');
     removeInternalTag(inst, 'liquimetal_artifact_turn');
     removeInternalTag(inst, 'polymorphists_jest_turn');
@@ -9497,12 +9512,19 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
                 }
               }
             }
+            const modalCardNameLow = stackItem.card.name.trim().toLowerCase();
+            const usesDedicatedScriptedModalForChoice =
+              modalCardNameLow === 'pyroblast' ||
+              modalCardNameLow === 'grab the reins' ||
+              modalCardNameLow === "heliod's intervention" ||
+              modalCardNameLow === 'you see a guard approach' ||
+              modalCardNameLow === 'your temple is under attack';
             const compiledModeEffs = compileModalModeClauses(stackItem.card, modeClauses);
             const hasManualFallback = compiledModeEffs.some((e) => e.actions.some((a) => a.type === 'manual_fallback'));
             const origIsScripted =
               stackItem.automationTier === 'scripted' &&
               Boolean(stackItem.compiledEffects?.some((e) => e.timing === 'spell_resolution'));
-            if (!hasManualFallback || !origIsScripted) {
+            if (!usesDedicatedScriptedModalForChoice && (!hasManualFallback || !origIsScripted)) {
               nextCompiledEffects = compiledModeEffs;
             }
           }
@@ -9551,6 +9573,12 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
           stackItem.chosenModes = chosenIndices;
           if (nextCompiledEffects) {
             stackItem.compiledEffects = nextCompiledEffects;
+            const hasAutomated =
+              nextCompiledEffects.length > 0 &&
+              !nextCompiledEffects.every((e) => e.actions.every((a) => a.type === 'manual_fallback'));
+            if (hasAutomated) {
+              stackItem.requiresManualResolution = false;
+            }
           }
           // Propagate chosen modes & compiled effects to any Unbound Flourishing copies pushed alongside this spell!
           const copyPrefix = `${stackItem.id}_unbound_copy_`;
@@ -10798,6 +10826,7 @@ function applyActionCore(state: GameState, action: GameAction): EngineStepResult
       const usesDedicatedScriptedModal =
         cardNameLowForModal === 'pyroblast' ||
         cardNameLowForModal === 'grab the reins' ||
+        cardNameLowForModal === "heliod's intervention" ||
         cardNameLowForModal === 'you see a guard approach' ||
         cardNameLowForModal === 'your temple is under attack';
       const modalSpec =

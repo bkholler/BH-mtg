@@ -1271,6 +1271,20 @@ function splitIntoClauses(rawText: string): string[] {
     return [restore(masked)];
   }
 
+  // Keep "<subj> explores, then it explores again" unified as ONE clause (e.g. Over the Edge)
+  if (/^[^,]+?\s+explores?,\s*then\s+(?:it|that\s+creature)\s+explores?\s+again\.?$/i.test(masked)) {
+    return [restore(masked)];
+  }
+
+  // Keep "Put <N> <+/-P/T> counter(s) on a creature you control. It gains <kw> until end of turn." unified (e.g. Kayla's Command)
+  if (
+    /^put\s+(?:a|an|\d+|one|two|three|four|five)\s+[+-]\d+\/[+-]\d+\s+counters?\s+on\s+a\s+creature\s+you\s+control\.\s*(?:it|that\s+creature)\s+gains?\s+[a-z\s,]+\s+until\s+end\s+of\s+turn\.?$/i.test(
+      masked
+    )
+  ) {
+    return [restore(masked)];
+  }
+
   // Split by sentence-ending periods or semicolons
   const rawSentences = masked
     .split(/(?:\.\s+|\;\s+)/)
@@ -1564,6 +1578,29 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     }
   }
 
+  // A6. Coordinated counter + keyword grant on a non-targeted creature you control (e.g. Kayla's Command mode #1)
+  const ownCounterAndKwMatch = text.match(
+    /^put\s+(a|an|\d+|one|two|three|four|five)\s+([+-]\d+\/[+-]\d+)\s+counters?\s+on\s+a\s+creature\s+you\s+control\.\s*(?:it|that\s+creature)\s+gains?\s+([a-z\s,]+?)\s+until\s+end\s+of\s+turn$/i
+  );
+  if (ownCounterAndKwMatch) {
+    const amt = parseFixedAmount(ownCounterAndKwMatch[1]) ?? 1;
+    const counterType = ownCounterAndKwMatch[2];
+    const parsedKws = ownCounterAndKwMatch[3]
+      .split(/\s+and\s+|,\s*/i)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((kw) => kw.charAt(0).toUpperCase() + kw.slice(1).toLowerCase())
+      .map((kw) => kw.replace(/\s+/g, '_'));
+    if (parsedKws.length > 0) {
+      return [
+        {
+          type: 'scripted_handler',
+          scriptId: `v4:f3_own_creature_counter_and_kw:${counterType}:${amt}:${parsedKws.join('+')}`,
+        },
+      ];
+    }
+  }
+
   // -------------------------------------------------------------------------
   // B. Keyword Actions (Proliferate, Goad, Fight, Explore, Connive, Populate, Amass, Phase Out, Monarch, Investigate)
   // -------------------------------------------------------------------------
@@ -1639,19 +1676,22 @@ function parseSingleEffectClause(clause: string, card: CardData): CompiledEffect
     return [{ type: 'scripted_handler', scriptId: `fight:${leftId}_vs_${rightId}` }];
   }
 
-  // B7. Explore (strict target validation + optional repeat suffix like "twice" / "three times" / "2 times"!)
+  // B7. Explore (strict target validation + optional repeat suffix like "twice" / "three times" / "2 times" / ", then it explores again"!)
   const exploreMatch = text.match(
-    /^(.+?)\s+explores?(?:\s+(twice|(\d+|one|two|three|four|five)\s+times))?$/i
+    /^(.+?)\s+explores?(?:(?:\s+(twice|(\d+|one|two|three|four|five)\s+times))|(\s*,\s*then\s+(?:it|that\s+creature)\s+explores?\s+again))?$/i
   );
   if (exploreMatch) {
     const subjId = resolveStrictTargetOrSelf(exploreMatch[1], card, { allowOwnBoard: true });
     if (!subjId) return [];
+    const repeatAgain = Boolean(exploreMatch[4]);
     const repeatRaw = exploreMatch[2]?.toLowerCase();
-    const repeatCount = !repeatRaw
-      ? 1
-      : repeatRaw === 'twice'
-        ? 2
-        : (parseFixedAmount(exploreMatch[3]) ?? 1);
+    const repeatCount = repeatAgain
+      ? 2
+      : !repeatRaw
+        ? 1
+        : repeatRaw === 'twice'
+          ? 2
+          : (parseFixedAmount(exploreMatch[3]) ?? 1);
     return [
       {
         type: 'scripted_handler',

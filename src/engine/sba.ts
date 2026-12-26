@@ -2426,6 +2426,7 @@ export function moveCardToZone(
     removeInternalTag(card, 'granted_subtypes');
     removeInternalTag(card, 'clear_granted_subtypes_eot');
     removeInternalTag(card, 'cant_block');
+    removeInternalTag(card, 'cant_block_eot');
     removeInternalTag(card, 'jeska_triple_combat');
     removeInternalTagsByPrefix(card, 'teval_modes_t');
     removeInternalTag(card, 'pt_equals_own_lands');
@@ -2620,6 +2621,7 @@ export function moveCardToZone(
     removeInternalTag(card, 'base_pt_until_next_turn');
     removeInternalTag(card, 'indestructible_eot');
     removeInternalTag(card, 'indestructible_until_next_turn');
+    removeInternalTag(card, 'kws_until_next_turn');
     removeInternalTag(card, 'monstrous');
     removeInternalTag(card, 'fomo_triggered_turn');
     removeInternalTagsByPrefix(card, 'fomo_atk_t');

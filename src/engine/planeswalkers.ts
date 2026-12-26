@@ -580,6 +580,28 @@ export function activateLoyaltyAbility(
       compiledEffects = makeScriptedLoyalty('pw_tasha_m3', 'v4:f1_tasha_m3');
       forcedScripted = true;
     }
+  } else if (pwNameLower === 'dihada, binder of wills') {
+    if (abilityIndex === 0) {
+      compiledEffects = makeScriptedLoyalty('pw_dihada_p2', 'v4:f3_dihada_p2');
+      forcedScripted = true;
+    } else if (abilityIndex === 1) {
+      compiledEffects = makeScriptedLoyalty('pw_dihada_m3', 'v4:f3_dihada_m3');
+      forcedScripted = true;
+    } else if (abilityIndex === 2) {
+      compiledEffects = makeScriptedLoyalty('pw_dihada_m11', 'v4:f3_dihada_m11');
+      forcedScripted = true;
+    }
+  } else if (pwNameLower === "elspeth, sun's champion") {
+    if (abilityIndex === 0) {
+      compiledEffects = makeScriptedLoyalty('pw_elspeth_suns_p1', 'v4:f3_elspeth_suns_p1');
+      forcedScripted = true;
+    } else if (abilityIndex === 1) {
+      compiledEffects = makeScriptedLoyalty('pw_elspeth_suns_m3', 'v4:elspeth_m3_wipe4');
+      forcedScripted = true;
+    } else if (abilityIndex === 2) {
+      compiledEffects = makeScriptedLoyalty('pw_elspeth_suns_m7', 'v4:f3_elspeth_suns_m7');
+      forcedScripted = true;
+    }
   }
   const hasAutomatedEffects =
     compiledEffects.length > 0 &&

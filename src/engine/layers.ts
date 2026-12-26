@@ -2623,6 +2623,81 @@ function getLayerCardStaticMeta(w: WorkingCardState): LayerCardStaticMeta {
   return faceMeta;
 }
 
+function parseColonTimestamp(
+  segment: string | undefined,
+  fallbackTurn: number,
+  fallbackOrder: number
+): LayerTimestamp {
+  if (segment && segment.includes(':')) {
+    const [tStr, sStr] = segment.split(':');
+    const t = parseFloat(tStr);
+    const s = parseFloat(sStr);
+    if (!Number.isNaN(t) && !Number.isNaN(s)) return { turn: t, order: s };
+  }
+  return { turn: fallbackTurn, order: fallbackOrder };
+}
+
+function getElspethSunsChampionEmblemState(
+  state: GameState,
+  playerId: string
+): { count: number; timestamps: LayerTimestamp[]; sourceInstanceId: string | null } {
+  const player = state.players.find((p) => p.id === playerId);
+  if (!player || player.eliminated) {
+    return { count: 0, timestamps: [], sourceInstanceId: null };
+  }
+
+  // Locate stable anchor (matching getStablePlayerTagAnchor: lexicographically smallest commander first)
+  let anchor: CardInstance | null = null;
+  let bestCmdId = '';
+  for (let i = 0; i < player.commanders.length; i++) {
+    const cid = player.commanders[i];
+    const c = state.cards[cid];
+    if (!c || c.isToken || c.ownerId !== playerId || !c.isCommander) continue;
+    if (!anchor || cid < bestCmdId) {
+      anchor = c;
+      bestCmdId = cid;
+    }
+  }
+  let tagRaw = anchor ? getStringNoteTag(anchor.notes, '__emblem_elspeth_suns_champion') : undefined;
+  let tsRaw = anchor ? getStringNoteTag(anchor.notes, '__emblem_elspeth_suns_champion_ts') : undefined;
+  if (tagRaw === undefined) {
+    // Fallback scan for commanderless sandboxes where anchor is a non-commander card owned by playerId
+    let bestCardId = '';
+    for (const id in state.cards) {
+      const c = state.cards[id];
+      if (!c || c.ownerId !== playerId || !c.notes || !c.notes.includes('emblem_elspeth_suns_champion:')) continue;
+      if (!bestCardId || id < bestCardId) {
+        anchor = c;
+        bestCardId = id;
+        tagRaw = getStringNoteTag(c.notes, '__emblem_elspeth_suns_champion');
+        tsRaw = getStringNoteTag(c.notes, '__emblem_elspeth_suns_champion_ts');
+      }
+    }
+  }
+
+  const parsedTagCount = tagRaw !== undefined ? parseInt(tagRaw, 10) : 0;
+  const tagCount = Number.isFinite(parsedTagCount) && parsedTagCount > 0 ? parsedTagCount : 0;
+  const emblemListCount =
+    player.emblems?.filter((e) => e.id === 'emblem_elspeth_suns_champion').length ?? 0;
+  const count = Math.max(tagCount, emblemListCount);
+  if (count <= 0) {
+    return { count: 0, timestamps: [], sourceInstanceId: null };
+  }
+
+  const timestamps: LayerTimestamp[] = [];
+  if (tsRaw) {
+    for (const part of tsRaw.split('/')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      timestamps.push(parseColonTimestamp(trimmed, 0, 0));
+    }
+  }
+  while (timestamps.length < count) {
+    timestamps.push(timestamps[timestamps.length - 1] ?? { turn: 0, order: 0 });
+  }
+  return { count, timestamps, sourceInstanceId: anchor?.instanceId ?? null };
+}
+
 /**
  * Build Layer 6 (Ability-Adding & Ability-Removing) continuous effect descriptors.
  */
@@ -2788,6 +2863,48 @@ function collectLayer6Effects(
           addKeywordToWorking(w, 'Indestructible');
         },
       });
+    }
+    const kwsNextRaw = getStringNoteTag(l6Notes, '__kws_until_next_turn');
+    if (kwsNextRaw) {
+      const entries = kwsNextRaw.split('/').map((e) => e.trim()).filter(Boolean);
+      for (let ei = 0; ei < entries.length; ei++) {
+        const kwParts = entries[ei].split('@');
+        const kwTs = parseColonTs(
+          kwParts[2],
+          Number(kwParts[1]) || state.turnNumber,
+          state.actionSequence
+        );
+        const grantedKws = (kwParts[3] ?? '')
+          .split('+')
+          .map((k) => k.replace(/_/g, ' ').trim())
+          .filter(Boolean);
+        if (grantedKws.length === 0) continue;
+        effects.push({
+          id: `L6_f3_kws_next_turn_${bfId}_${ei}`,
+          layer: '6',
+          sourceInstanceId: bfId,
+          sourceName: 'Keywords Until Next Turn',
+          description: `Has ${grantedKws.join(', ')} until next turn.`,
+          timestamp: kwTs,
+          requiresSourceAbilities: false,
+          canCauseDependency: false,
+          getAffectedIds: () => [bfId],
+          apply: (wMap, recordLog) => {
+            const w = wMap.get(bfId);
+            if (!w || w.phasedOut) return;
+            for (const kw of grantedKws) addKeywordToWorking(w, kw);
+            if (recordLog) {
+              w.appliedEffects.push({
+                layer: '6',
+                sourceInstanceId: bfId,
+                sourceName: 'Keywords Until Next Turn',
+                description: `Grants ${grantedKws.join(', ')} until next turn.`,
+                timestamp: kwTs,
+              });
+            }
+          },
+        });
+      }
     }
 
     // Manual Tabletop Layer 6 "Loses All Abilities" override MUST participate in Layer 6 dependency resolution
@@ -4307,6 +4424,54 @@ function collectLayer6Effects(
               description: 'Grants Haste.',
               timestamp: w.timestamp,
             });
+          }
+        },
+      });
+    }
+  }
+
+  // Elspeth, Sun's Champion (-7) Emblem (Layer 6): "Creatures you control get +2/+2 and have flying."
+  // Emblems exist in the Command Zone (unaffected by Humility stripping abilities; CR 613.7 timestamp order applies!).
+  for (let pi = 0; pi < state.players.length; pi++) {
+    const pl = state.players[pi];
+    if (pl.eliminated) continue;
+    const emb = getElspethSunsChampionEmblemState(state, pl.id);
+    if (emb.count <= 0) continue;
+    for (let ei = 0; ei < emb.timestamps.length; ei++) {
+      const embTs = emb.timestamps[ei];
+      const ownerPlayerId = pl.id;
+      effects.push({
+        id: `L6_emblem_elspeth_suns_champion_${ownerPlayerId}_${ei}`,
+        layer: '6',
+        sourceInstanceId: emb.sourceInstanceId ?? `emblem_elspeth_suns_champion_${ownerPlayerId}`,
+        sourceName: "Elspeth, Sun's Champion Emblem",
+        description: 'Creatures you control have flying.',
+        timestamp: embTs,
+        requiresSourceAbilities: false,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) => {
+          const out: string[] = [];
+          for (const id of state.zones.battlefield) {
+            const w = wMap.get(id);
+            if (!w || w.phasedOut || !isWorkingCreature(w) || w.instance.controllerId !== ownerPlayerId) continue;
+            out.push(id);
+          }
+          return out;
+        },
+        apply: (wMap, recordLog) => {
+          for (const id of state.zones.battlefield) {
+            const w = wMap.get(id);
+            if (!w || w.phasedOut || !isWorkingCreature(w) || w.instance.controllerId !== ownerPlayerId) continue;
+            addKeywordToWorking(w, 'Flying');
+            if (recordLog) {
+              w.appliedEffects.push({
+                layer: '6',
+                sourceInstanceId: emb.sourceInstanceId,
+                sourceName: "Elspeth, Sun's Champion Emblem",
+                description: 'Grants Flying.',
+                timestamp: embTs,
+              });
+            }
           }
         },
       });
@@ -5923,6 +6088,24 @@ function applyLayer7cModifiersAndCounters(
           (t.subtypes.some((s) => s.toLowerCase() === 'elf') || t.keywords.has('changeling')),
       });
     }
+  }
+
+  // Elspeth, Sun's Champion (-7) Emblem (Layer 7c): "Creatures you control get +2/+2 and have flying." (stackable!)
+  for (let pi = 0; pi < state.players.length; pi++) {
+    const pl = state.players[pi];
+    if (pl.eliminated) continue;
+    const emb = getElspethSunsChampionEmblemState(state, pl.id);
+    if (emb.count <= 0) continue;
+    const ownerPlayerId = pl.id;
+    const latestTs = emb.timestamps[emb.timestamps.length - 1] ?? { turn: 0, order: 0 };
+    mods.push({
+      sourceInstanceId: emb.sourceInstanceId ?? `emblem_elspeth_suns_champion_${ownerPlayerId}`,
+      sourceName: "Elspeth, Sun's Champion Emblem",
+      timestamp: latestTs,
+      powerDelta: 2 * emb.count,
+      toughnessDelta: 2 * emb.count,
+      matches: (t) => !t.phasedOut && isWorkingCreature(t) && t.instance.controllerId === ownerPlayerId,
+    });
   }
 
   mods.sort((a, b) => compareTimestamps(a.timestamp, b.timestamp));
