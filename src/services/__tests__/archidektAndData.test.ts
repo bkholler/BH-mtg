@@ -746,6 +746,237 @@ Lands:
     expect(fresh.name).toBe('Boros Angels v2');
     expect(fresh.colorIdentity).toEqual(['W', 'R']);
   });
+
+  it('handles live Archidekt count:-1 unknown user, r.jina.ai 429 & markdown-fenced JSON, HTTPS-only image URLs, colorless commanders, and commander swap/removal refresh edge cases', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+
+    // 1. Live Archidekt HTTP 200 `{ count: -1, results: [], message: "No username ... was found" }` -> 404 error without hitting Stage 2
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          count: -1,
+          next: null,
+          results: [],
+          message: 'No username ghost_user_999 was found',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    await expect(fetchArchidektProfileDecks('ghost_user_999')).rejects.toThrow(
+      /HTTP 404.*No username ghost_user_999 was found/i
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 2. Stage 2 r.jina.ai rate-limit `httpStatus: 429` without warning string -> surfaces HTTP 429 (never HTTP 200!)
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response('<!doctype html><html></html>', { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: 200,
+            data: {
+              httpStatus: 429,
+              content: JSON.stringify({ error: 'Too many requests' }),
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    await expect(fetchArchidektProfileDecks('rate_limited_user')).rejects.toThrow(
+      /HTTP 429.*Too many requests/i
+    );
+
+    // 3. Stage 2 r.jina.ai markdown-fenced JSON + customFeatured HTTPS vs cleartext http:/userinfo rejection
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response('<!doctype html><html></html>', { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            code: 200,
+            data: {
+              httpStatus: 200,
+              content:
+                'Title: Archidekt\n\n```json\n' +
+                JSON.stringify({
+                  count: 3,
+                  next: null,
+                  results: [
+                    {
+                      id: 3001,
+                      name: 'HTTPS Custom Featured',
+                      size: 100,
+                      deckFormat: 3,
+                      colors: { U: 10 },
+                      customFeatured: 'https://cards.scryfall.io/art_crop/front/custom.jpg',
+                    },
+                    {
+                      id: 3002,
+                      name: 'Cleartext HTTP Rejected',
+                      size: 100,
+                      deckFormat: 3,
+                      colors: { R: 10 },
+                      featured: 'http://cards.scryfall.io/art_crop/front/insecure.jpg',
+                    },
+                    {
+                      id: 3003,
+                      name: 'Credentials Rejected',
+                      size: 100,
+                      deckFormat: 3,
+                      colors: { G: 10 },
+                      featured: 'https://user:pass@cards.scryfall.io/art_crop/front/cred.jpg',
+                    },
+                  ],
+                }) +
+                '\n```',
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    const fenced = await fetchArchidektProfileDecks('fenced_user');
+    expect(fenced.decks).toHaveLength(3);
+    expect(fenced.decks[0].featuredImageUrl).toBe(
+      'https://cards.scryfall.io/art_crop/front/custom.jpg'
+    );
+    expect(fenced.decks[1].featuredImageUrl).toBeUndefined();
+    expect(fenced.decks[2].featuredImageUrl).toBeUndefined();
+
+    // 4. Stage 2 non-JSON failure reports Stage 2 failure detail (NOT stale Stage 1 HTML message)
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response('<!doctype html><html></html>', { status: 200 })
+      )
+      .mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503 })
+      );
+    await expect(fetchArchidektProfileDecks('relay_down')).rejects.toThrow(/HTTP 503/);
+
+    // 5. Merge edge cases: commander <-> mainboard swap reports commanderChanged & NOT "already up to date"
+    const baseDeck = {
+      ...SAMPLE_DECKS[0],
+      id: 'deck-swap-test',
+      sourceUrl: 'https://archidekt.com/decks/888001/slug?foo=bar',
+      coverImageUrl: 'https://cards.scryfall.io/art_crop/front/old-aurelia.jpg',
+      commanders: [
+        {
+          cardName: 'Aurelia, the Warleader',
+          quantity: 1,
+          categories: ['Commander'],
+          isCommander: true,
+          card: SAMPLE_CARDS_BY_NAME['Aurelia, the Warleader'],
+        },
+      ],
+      cards: [
+        {
+          cardName: 'Sol Ring',
+          quantity: 1,
+          categories: ['Ramp'],
+          card: SAMPLE_CARDS_BY_NAME['Sol Ring'],
+        },
+        {
+          cardName: 'Meren of Clan Nel Toth',
+          quantity: 1,
+          categories: ['Creatures'],
+          card: SAMPLE_CARDS_BY_NAME['Meren of Clan Nel Toth'],
+        },
+      ],
+    };
+
+    const swapped = mergeRefreshedDeck(baseDeck, {
+      name: 'Swapped Commander',
+      sourceUrl: 'https://archidekt.com/decks/888001/new-slug',
+      commanders: [
+        {
+          cardName: 'Meren of Clan Nel Toth',
+          quantity: 1,
+          categories: ['Commander'],
+          isCommander: true,
+          card: SAMPLE_CARDS_BY_NAME['Meren of Clan Nel Toth'],
+        },
+      ],
+      cards: [
+        {
+          cardName: 'Sol Ring',
+          quantity: 1,
+          categories: ['Ramp'],
+          card: SAMPLE_CARDS_BY_NAME['Sol Ring'],
+        },
+        {
+          cardName: 'Aurelia, the Warleader',
+          quantity: 1,
+          categories: ['Creatures'],
+          card: SAMPLE_CARDS_BY_NAME['Aurelia, the Warleader'],
+        },
+      ],
+      customCategories: ['Commander', 'Ramp', 'Creatures'],
+      unresolvedCards: [],
+      warnings: [],
+    });
+    expect(swapped.addedCards).toBe(0);
+    expect(swapped.removedCards).toBe(0);
+    expect(swapped.commanderChanged).toBe(true);
+    expect(swapped.deck.sourceUrl).toBe('https://archidekt.com/decks/888001');
+    expect(formatRefreshSummary(swapped)).toBe(
+      'Refreshed from Archidekt — commander updated (3 cards)'
+    );
+    expect(swapped.deck.coverImageUrl).not.toBe(baseDeck.coverImageUrl);
+
+    // 6. Removing commander clears stale coverImageUrl completely (no old commander art leaked)
+    const removedCmd = mergeRefreshedDeck(baseDeck, {
+      name: 'Commanderless Draft',
+      sourceUrl: 'https://archidekt.com/decks/888001',
+      commanders: [],
+      cards: [
+        {
+          cardName: 'Sol Ring',
+          quantity: 1,
+          categories: ['Ramp'],
+          card: SAMPLE_CARDS_BY_NAME['Sol Ring'],
+        },
+      ],
+      customCategories: ['Ramp'],
+      unresolvedCards: [],
+      warnings: [],
+    });
+    expect(removedCmd.deck.coverImageUrl).toBeUndefined();
+    expect(removedCmd.commanderChanged).toBe(true);
+
+    // 7. Resolved colorless commander keeps colorIdentity: [] even if mainboard contains colored cards
+    const colorlessDeck = buildDeckFromImportResult({
+      imported: {
+        name: 'Colorless Eldrazi',
+        sourceUrl: 'https://evil.com/decks/123',
+        commanders: [
+          {
+            cardName: 'Sol Ring',
+            quantity: 1,
+            categories: ['Commander'],
+            isCommander: true,
+            card: SAMPLE_CARDS_BY_NAME['Sol Ring'], // colorIdentity: []
+          },
+        ],
+        cards: [
+          {
+            cardName: 'Plains',
+            quantity: 1,
+            categories: ['Lands'],
+            card: SAMPLE_CARDS_BY_NAME['Plains'], // colorIdentity: ['W']
+          },
+        ],
+        customCategories: ['Commander', 'Lands'],
+        unresolvedCards: [],
+        warnings: [],
+      },
+      ownerUid: 'uid-ben',
+      ownerName: 'Ben',
+    });
+    expect(colorlessDeck.colorIdentity).toEqual([]);
+    expect(colorlessDeck.sourceUrl).toBeUndefined(); // invalid foreign sourceUrl stripped
+  });
 });
 
 describe('Deck Service Local Dev Storage & Scryfall Offline Fallback', () => {

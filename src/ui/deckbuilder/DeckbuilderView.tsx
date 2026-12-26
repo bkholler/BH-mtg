@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -132,12 +132,21 @@ export function DeckbuilderView({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [launchingMode, setLaunchingMode] = useState<'solo' | 'bots' | null>(null);
 
-  // Archidekt link & one-click refresh state
-  const [refreshingArchidekt, setRefreshingArchidekt] = useState(false);
-  const [confirmDirtyRefresh, setConfirmDirtyRefresh] = useState(false);
+  // Archidekt link & one-click refresh state (per-deck concurrency safe)
+  const [refreshingDeckId, setRefreshingDeckId] = useState<string | null>(null);
+  const [pendingRefreshUrl, setPendingRefreshUrl] = useState<string | null>(null);
   const [archidektError, setArchidektError] = useState<string | null>(null);
   const [editingArchidektLink, setEditingArchidektLink] = useState(false);
   const [archidektLinkInput, setArchidektLinkInput] = useState('');
+
+  const mountedRef = useRef(true);
+  const selectedDeckIdRef = useRef<string | null>(selectedDeckId);
+  const currentDeckIdsRef = useRef<Set<string>>(new Set());
+  const deletedDeckIdsRef = useRef<Set<string>>(new Set());
+  const refreshTokenRef = useRef(0);
+
+  selectedDeckIdRef.current = selectedDeckId;
+  currentDeckIdsRef.current = new Set(decks.map((d) => d.id));
 
   const [groupBy, setGroupBy] = useState<DeckGroupBy>('category');
   const [newCategoryName, setNewCategoryName] = useState('');
@@ -168,6 +177,7 @@ export function DeckbuilderView({
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
 
   const isOwnDeck = Boolean(draftDeck && draftDeck.ownerUid === user.uid);
+  const isRefreshingCurrent = Boolean(draftDeck && refreshingDeckId === draftDeck.id);
   const currentVisibility: DeckVisibility = getDeckVisibility(draftDeck);
   const linkedArchidektId = useMemo(
     () =>
@@ -185,6 +195,13 @@ export function DeckbuilderView({
   );
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!mobileInspectorOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setMobileInspectorOpen(false);
@@ -193,17 +210,28 @@ export function DeckbuilderView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileInspectorOpen]);
 
-  // Keep selected deck synced when decks/sharedDecks props update (e.g. initial async load)
+  // Keep selected deck synced when decks/sharedDecks props update (e.g. initial async load or deletion)
   useEffect(() => {
     if (!selectedDeckId && allDecks.length > 0) {
-      setSelectedDeckId(allDecks[0].id);
-      setDraftDeck(allDecks[0]);
+      const next = allDecks[0];
+      setSelectedDeckId(next.id);
+      setDraftDeck(next);
       setDirty(false);
+      setPendingRefreshUrl(null);
+      setArchidektError(null);
+      setEditingArchidektLink(false);
+      setArchidektLinkInput('');
+      setInspectedCard(next.commanders[0]?.card ?? next.cards[0]?.card ?? null);
     } else if (selectedDeckId && !allDecks.some((d) => d.id === selectedDeckId)) {
       const next = allDecks[0] ?? null;
       setSelectedDeckId(next?.id ?? null);
       setDraftDeck(next);
       setDirty(false);
+      setPendingRefreshUrl(null);
+      setArchidektError(null);
+      setEditingArchidektLink(false);
+      setArchidektLinkInput('');
+      setInspectedCard(next?.commanders[0]?.card ?? next?.cards[0]?.card ?? null);
     }
   }, [allDecks, selectedDeckId]);
 
@@ -257,7 +285,7 @@ export function DeckbuilderView({
     setDraftDeck(deck);
     setDirty(false);
     setSaveMessage(null);
-    setConfirmDirtyRefresh(false);
+    setPendingRefreshUrl(null);
     setArchidektError(null);
     setEditingArchidektLink(false);
     setArchidektLinkInput('');
@@ -375,25 +403,64 @@ export function DeckbuilderView({
   };
 
   const handleDeleteCurrent = async () => {
-    if (!draftDeck || !isOwnDeck) return;
-    await onDeleteDeck(draftDeck.id);
-    setDirty(false);
+    if (!draftDeck || !isOwnDeck || isRefreshingCurrent) return;
+    const targetId = draftDeck.id;
+    deletedDeckIdsRef.current.add(targetId);
+    try {
+      await onDeleteDeck(targetId);
+      if (mountedRef.current && selectedDeckIdRef.current === targetId) {
+        setDirty(false);
+      }
+    } catch (err) {
+      deletedDeckIdsRef.current.delete(targetId);
+      throw err;
+    }
   };
 
-  const handleImportDeck = async (imported: Deck) => {
+  const handleImportDeck = async (imported: Deck, options?: { select?: boolean }) => {
     const saved = await onSaveDeck(imported);
-    selectDeck(saved);
+    if (!mountedRef.current) return;
+    if (options?.select !== false) {
+      selectDeck(saved);
+    } else if (selectedDeckIdRef.current === saved.id && !dirty) {
+      setDraftDeck(saved);
+      setInspectedCard(saved.commanders[0]?.card ?? saved.cards[0]?.card ?? null);
+    }
   };
 
   const executeArchidektRefresh = async (urlOrId: string) => {
     if (!draftDeck || !isOwnDeck) return;
-    setRefreshingArchidekt(true);
+    const targetDeck = draftDeck;
+    const targetDeckId = targetDeck.id;
+    if (refreshingDeckId === targetDeckId) return;
+
+    const token = ++refreshTokenRef.current;
+    setRefreshingDeckId(targetDeckId);
     setArchidektError(null);
-    setConfirmDirtyRefresh(false);
+    setPendingRefreshUrl(null);
     try {
       const imported = await archidektService.importFromArchidektUrl(urlOrId);
-      const merged = archidektService.mergeRefreshedDeck(draftDeck, imported);
+      if (
+        deletedDeckIdsRef.current.has(targetDeckId) ||
+        !currentDeckIdsRef.current.has(targetDeckId)
+      ) {
+        return;
+      }
+      const merged = archidektService.mergeRefreshedDeck(targetDeck, imported);
+      if (
+        deletedDeckIdsRef.current.has(targetDeckId) ||
+        !currentDeckIdsRef.current.has(targetDeckId)
+      ) {
+        return;
+      }
       const saved = await onSaveDeck(merged.deck);
+      if (
+        !mountedRef.current ||
+        selectedDeckIdRef.current !== targetDeckId ||
+        refreshTokenRef.current !== token
+      ) {
+        return;
+      }
       setDraftDeck(saved);
       setDirty(false);
       setEditingArchidektLink(false);
@@ -401,35 +468,50 @@ export function DeckbuilderView({
       setInspectedCard(saved.commanders[0]?.card ?? saved.cards[0]?.card ?? null);
       setSaveMessage(archidektService.formatRefreshSummary(merged));
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        selectedDeckIdRef.current !== targetDeckId ||
+        refreshTokenRef.current !== token
+      ) {
+        return;
+      }
       setArchidektError(
         err instanceof Error ? err.message : 'Failed to refresh deck from Archidekt.'
       );
     } finally {
-      setRefreshingArchidekt(false);
+      if (mountedRef.current) {
+        setRefreshingDeckId((curr) =>
+          curr === targetDeckId && refreshTokenRef.current === token ? null : curr
+        );
+      }
     }
   };
 
   const handleRequestArchidektRefresh = () => {
-    if (!draftDeck || !isOwnDeck || !linkedArchidektId || refreshingArchidekt) return;
+    if (!draftDeck || !isOwnDeck || !linkedArchidektId || isRefreshingCurrent || saving) return;
     setArchidektError(null);
+    const canonicalUrl = `https://archidekt.com/decks/${linkedArchidektId}`;
     if (dirty) {
-      setConfirmDirtyRefresh(true);
+      setPendingRefreshUrl(canonicalUrl);
       return;
     }
-    void executeArchidektRefresh(`https://archidekt.com/decks/${linkedArchidektId}`);
+    void executeArchidektRefresh(canonicalUrl);
   };
 
   const openLinkEditor = () => {
-    if (!draftDeck || !isOwnDeck) return;
+    if (!draftDeck || !isOwnDeck || isRefreshingCurrent) return;
     setArchidektLinkInput(draftDeck.sourceUrl ?? '');
     setArchidektError(null);
-    setConfirmDirtyRefresh(false);
+    setPendingRefreshUrl(null);
     setEditingArchidektLink(true);
   };
 
   const handleSaveArchidektLinkOnly = async (overrideUrl?: string) => {
-    if (!draftDeck || !isOwnDeck) return;
+    if (!draftDeck || !isOwnDeck || isRefreshingCurrent || saving) return;
+    const targetDeck = draftDeck;
+    const targetDeckId = targetDeck.id;
     const raw = (overrideUrl ?? archidektLinkInput).trim();
+    if (!raw && !linkedArchidektId) return;
     setArchidektError(null);
 
     let nextSourceUrl: string | undefined;
@@ -446,33 +528,47 @@ export function DeckbuilderView({
 
     setSaving(true);
     try {
-      const validationResult = validateDeck(draftDeck);
-      const firstCmd = draftDeck.commanders[0]?.card;
+      if (
+        deletedDeckIdsRef.current.has(targetDeckId) ||
+        !currentDeckIdsRef.current.has(targetDeckId)
+      ) {
+        return;
+      }
+      const validationResult = validateDeck(targetDeck);
+      const firstCmd = targetDeck.commanders[0]?.card;
       const toSave: Deck = {
-        ...draftDeck,
+        ...targetDeck,
         visibility: currentVisibility,
         sourceUrl: nextSourceUrl,
         colorIdentity: validationResult.colorIdentity,
-        coverImageUrl: firstCmd ? getCardImageUrl(firstCmd, 'artCrop') : draftDeck.coverImageUrl,
+        coverImageUrl: firstCmd ? getCardImageUrl(firstCmd, 'artCrop') : targetDeck.coverImageUrl,
         updatedAt: new Date().toISOString(),
       };
       const saved = await onSaveDeck(toSave);
+      if (!mountedRef.current || selectedDeckIdRef.current !== targetDeckId) {
+        return;
+      }
       setDraftDeck(saved);
       setDirty(false);
       setEditingArchidektLink(false);
       setArchidektLinkInput('');
       setSaveMessage(nextSourceUrl ? 'Archidekt link saved' : 'Archidekt link removed');
     } catch (err) {
+      if (!mountedRef.current || selectedDeckIdRef.current !== targetDeckId) {
+        return;
+      }
       setArchidektError(
         err instanceof Error ? err.message : 'Failed to save Archidekt link.'
       );
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
   const handleLinkAndRefresh = () => {
-    if (!draftDeck || !isOwnDeck) return;
+    if (!draftDeck || !isOwnDeck || isRefreshingCurrent || saving) return;
     const trimmed = archidektLinkInput.trim();
     const extracted = archidektService.extractArchidektDeckId(trimmed);
     if (!extracted) {
@@ -481,7 +577,13 @@ export function DeckbuilderView({
       );
       return;
     }
-    void executeArchidektRefresh(`https://archidekt.com/decks/${extracted}`);
+    const canonicalUrl = `https://archidekt.com/decks/${extracted}`;
+    setArchidektError(null);
+    if (dirty) {
+      setPendingRefreshUrl(canonicalUrl);
+      return;
+    }
+    void executeArchidektRefresh(canonicalUrl);
   };
 
   const handleSelectPrinting = async (printing: CardData) => {
@@ -1115,8 +1217,9 @@ export function DeckbuilderView({
             {isOwnDeck && (
               <button
                 type="button"
+                disabled={isRefreshingCurrent}
                 onClick={() => void handleDeleteCurrent()}
-                className="w-full py-2 lg:py-1.5 px-2 min-h-[38px] lg:min-h-0 text-[11px] border flex items-center justify-center gap-1 cursor-pointer"
+                className="w-full py-2 lg:py-1.5 px-2 min-h-[38px] lg:min-h-0 text-[11px] border flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
                 style={{
                   backgroundColor: 'transparent',
                   borderColor: 'var(--border-subtle)',
@@ -1290,8 +1393,9 @@ export function DeckbuilderView({
                         {isOwnDeck && linkedArchidektId && !editingArchidektLink && (
                           <button
                             type="button"
+                            disabled={isRefreshingCurrent}
                             onClick={openLinkEditor}
-                            className="inline-flex items-center gap-1 px-1.5 py-0.5 border cursor-pointer hover:brightness-110"
+                            className="inline-flex items-center gap-1 px-2 sm:px-1.5 py-1.5 sm:py-0.5 min-h-[36px] sm:min-h-0 border cursor-pointer hover:brightness-110 disabled:opacity-50"
                             style={{
                               backgroundColor: 'transparent',
                               borderColor: 'var(--border-subtle)',
@@ -1306,8 +1410,9 @@ export function DeckbuilderView({
                         {isOwnDeck && !linkedArchidektId && !editingArchidektLink && (
                           <button
                             type="button"
+                            disabled={isRefreshingCurrent}
                             onClick={openLinkEditor}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 border cursor-pointer hover:brightness-110"
+                            className="inline-flex items-center gap-1 px-2.5 sm:px-2 py-1.5 sm:py-0.5 min-h-[36px] sm:min-h-0 border cursor-pointer hover:brightness-110 disabled:opacity-50"
                             style={{
                               backgroundColor: 'var(--bg-canvas)',
                               borderColor: 'var(--border-subtle)',
@@ -1433,7 +1538,7 @@ export function DeckbuilderView({
                     {isOwnDeck && linkedArchidektId && (
                       <button
                         type="button"
-                        disabled={refreshingArchidekt || saving}
+                        disabled={isRefreshingCurrent || saving}
                         onClick={handleRequestArchidektRefresh}
                         title={`Re-pull latest decklist from Archidekt #${linkedArchidektId}`}
                         className="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110 disabled:opacity-50"
@@ -1445,17 +1550,17 @@ export function DeckbuilderView({
                         }}
                       >
                         <RefreshCw
-                          className={`w-3.5 h-3.5 ${refreshingArchidekt ? 'animate-spin' : ''}`}
+                          className={`w-3.5 h-3.5 ${isRefreshingCurrent ? 'animate-spin' : ''}`}
                           style={{ color: 'var(--accent-primary)' }}
                         />
-                        {refreshingArchidekt ? 'Refreshing...' : 'Refresh from Archidekt'}
+                        {isRefreshingCurrent ? 'Refreshing...' : 'Refresh from Archidekt'}
                       </button>
                     )}
 
                     {isOwnDeck && (
                       <button
                         type="button"
-                        disabled={saving || refreshingArchidekt}
+                        disabled={saving || isRefreshingCurrent}
                         onClick={() => void handleSave()}
                         className="flex-1 sm:flex-none px-3.5 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                         style={{
@@ -1506,7 +1611,7 @@ export function DeckbuilderView({
                         type="text"
                         aria-label="Archidekt deck URL or ID"
                         value={archidektLinkInput}
-                        disabled={refreshingArchidekt || saving}
+                        disabled={isRefreshingCurrent || saving}
                         onChange={(e) => setArchidektLinkInput(e.target.value)}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter') {
@@ -1526,7 +1631,7 @@ export function DeckbuilderView({
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                         <button
                           type="button"
-                          disabled={refreshingArchidekt || saving || !archidektLinkInput.trim()}
+                          disabled={isRefreshingCurrent || saving || !archidektLinkInput.trim()}
                           onClick={handleLinkAndRefresh}
                           className="px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-xs font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
                           style={{
@@ -1536,13 +1641,17 @@ export function DeckbuilderView({
                           }}
                         >
                           <RefreshCw
-                            className={`w-3 h-3 ${refreshingArchidekt ? 'animate-spin' : ''}`}
+                            className={`w-3 h-3 ${isRefreshingCurrent ? 'animate-spin' : ''}`}
                           />
-                          {refreshingArchidekt ? 'Refreshing...' : 'Link & Refresh'}
+                          {isRefreshingCurrent ? 'Refreshing...' : 'Link & Refresh'}
                         </button>
                         <button
                           type="button"
-                          disabled={refreshingArchidekt || saving}
+                          disabled={
+                            isRefreshingCurrent ||
+                            saving ||
+                            (!archidektLinkInput.trim() && !linkedArchidektId)
+                          }
                           onClick={() => void handleSaveArchidektLinkOnly()}
                           className="px-2.5 py-1.5 min-h-[36px] sm:min-h-0 text-xs border cursor-pointer disabled:opacity-50"
                           style={{
@@ -1557,7 +1666,7 @@ export function DeckbuilderView({
                         {linkedArchidektId && (
                           <button
                             type="button"
-                            disabled={refreshingArchidekt || saving}
+                            disabled={isRefreshingCurrent || saving}
                             onClick={() => void handleSaveArchidektLinkOnly('')}
                             className="px-2 py-1.5 min-h-[36px] sm:min-h-0 text-xs border cursor-pointer disabled:opacity-50"
                             style={{
@@ -1572,7 +1681,7 @@ export function DeckbuilderView({
                         )}
                         <button
                           type="button"
-                          disabled={refreshingArchidekt}
+                          disabled={isRefreshingCurrent}
                           onClick={() => {
                             setEditingArchidektLink(false);
                             setArchidektError(null);
@@ -1599,8 +1708,8 @@ export function DeckbuilderView({
                   </div>
                 )}
 
-                {/* Inline Unsaved-Edits Refresh Confirmation (Owner Only) */}
-                {isOwnDeck && confirmDirtyRefresh && linkedArchidektId && (
+                {/* Inline Unsaved-Edits Refresh Confirmation (Owner Only — works for both Refresh & Link & Refresh) */}
+                {isOwnDeck && pendingRefreshUrl && (
                   <div
                     role="alertdialog"
                     aria-label="Confirm Archidekt refresh"
@@ -1623,12 +1732,8 @@ export function DeckbuilderView({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        disabled={refreshingArchidekt}
-                        onClick={() =>
-                          void executeArchidektRefresh(
-                            `https://archidekt.com/decks/${linkedArchidektId}`
-                          )
-                        }
+                        disabled={isRefreshingCurrent}
+                        onClick={() => void executeArchidektRefresh(pendingRefreshUrl)}
                         className="px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs font-medium cursor-pointer disabled:opacity-50"
                         style={{
                           backgroundColor: 'var(--status-warning)',
@@ -1640,7 +1745,7 @@ export function DeckbuilderView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setConfirmDirtyRefresh(false)}
+                        onClick={() => setPendingRefreshUrl(null)}
                         className="px-2.5 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-xs border cursor-pointer"
                         style={{
                           backgroundColor: 'var(--bg-canvas)',
@@ -1678,7 +1783,7 @@ export function DeckbuilderView({
                       type="button"
                       onClick={() => setArchidektError(null)}
                       aria-label="Dismiss Archidekt error"
-                      className="p-0.5 cursor-pointer shrink-0 hover:opacity-80"
+                      className="p-1.5 sm:p-0.5 min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 flex items-center justify-center cursor-pointer shrink-0 hover:opacity-80"
                       style={{ color: 'var(--text-secondary)' }}
                     >
                       <X className="w-3.5 h-3.5" />
@@ -1739,7 +1844,7 @@ export function DeckbuilderView({
                     {isOwnDeck && linkedArchidektId && (
                       <button
                         type="button"
-                        disabled={refreshingArchidekt || saving}
+                        disabled={isRefreshingCurrent || saving}
                         onClick={() => {
                           setMobileActionsOpen(false);
                           handleRequestArchidektRefresh();
@@ -1753,10 +1858,10 @@ export function DeckbuilderView({
                         }}
                       >
                         <RefreshCw
-                          className={`w-3 h-3 ${refreshingArchidekt ? 'animate-spin' : ''}`}
+                          className={`w-3 h-3 ${isRefreshingCurrent ? 'animate-spin' : ''}`}
                           style={{ color: 'var(--accent-primary)' }}
                         />
-                        {refreshingArchidekt ? 'Refreshing...' : 'Refresh Archidekt'}
+                        {isRefreshingCurrent ? 'Refreshing...' : 'Refresh Archidekt'}
                       </button>
                     )}
                     <button
@@ -1790,8 +1895,9 @@ export function DeckbuilderView({
                     {isOwnDeck && (
                       <button
                         type="button"
+                        disabled={isRefreshingCurrent}
                         onClick={() => void handleDeleteCurrent()}
-                        className="flex-1 min-w-[96px] min-h-[40px] px-2.5 py-1.5 text-xs border flex items-center justify-center gap-1 cursor-pointer"
+                        className="flex-1 min-w-[96px] min-h-[40px] px-2.5 py-1.5 text-xs border flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
                         style={{
                           backgroundColor: 'transparent',
                           borderColor: 'var(--border-subtle)',

@@ -27,7 +27,7 @@ export interface ArchidektImportModalProps {
   user: UserProfile;
   existingDecks?: Deck[];
   onClose: () => void;
-  onImportDeck: (deck: Deck) => Promise<void>;
+  onImportDeck: (deck: Deck, options?: { select?: boolean }) => Promise<void>;
 }
 
 const SAMPLE_EXPORT_PLACEHOLDER = `1x Aurelia, the Warleader [Commander{top}]
@@ -118,14 +118,35 @@ export function ArchidektImportModal({
 
   const cancelBatchRef = useRef(false);
   const mountedRef = useRef(true);
+  const activeTabRef = useRef<'url' | 'profile' | 'text'>(tab);
+  const urlRequestIdRef = useRef(0);
+  const textRequestIdRef = useRef(0);
+  const profileRequestIdRef = useRef(0);
+
+  activeTabRef.current = tab;
+
+  const isBusy = loading || profileLoading || saving || batchRunning;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       cancelBatchRef.current = true;
+      urlRequestIdRef.current += 1;
+      textRequestIdRef.current += 1;
+      profileRequestIdRef.current += 1;
     };
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isBusy) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isBusy, onClose]);
 
   const existingDeckByArchidektId = useMemo(() => {
     const map = new Map<string, Deck>();
@@ -173,30 +194,58 @@ export function ArchidektImportModal({
     [visibleProfileDecks, selectedProfileIds]
   );
 
+  const switchTab = (nextTab: 'url' | 'profile' | 'text') => {
+    if (isBusy || nextTab === tab) return;
+    urlRequestIdRef.current += 1;
+    textRequestIdRef.current += 1;
+    profileRequestIdRef.current += 1;
+    setTab(nextTab);
+    setError(null);
+    setPreview(null);
+  };
+
   const handleParseUrl = async (e: FormEvent) => {
     e.preventDefault();
-    if (!urlInput.trim()) return;
+    if (!urlInput.trim() || isBusy) return;
+    const reqId = ++urlRequestIdRef.current;
     setLoading(true);
     setError(null);
     setPreview(null);
     try {
       const result = await archidektService.importFromArchidektUrl(urlInput.trim());
+      if (
+        !mountedRef.current ||
+        urlRequestIdRef.current !== reqId ||
+        activeTabRef.current !== 'url'
+      ) {
+        return;
+      }
       setPreview(result);
       setFinalName(result.name || 'Imported Archidekt Deck');
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        urlRequestIdRef.current !== reqId ||
+        activeTabRef.current !== 'url'
+      ) {
+        return;
+      }
       setError(
         err instanceof Error
           ? err.message
           : 'Failed to fetch from Archidekt. Try pasting the Archidekt text export instead.'
       );
     } finally {
-      setLoading(false);
+      if (mountedRef.current && urlRequestIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   };
 
   const handleParseText = async (e: FormEvent) => {
     e.preventDefault();
-    if (!textInput.trim()) return;
+    if (!textInput.trim() || isBusy) return;
+    const reqId = ++textRequestIdRef.current;
     setLoading(true);
     setError(null);
     setPreview(null);
@@ -205,18 +254,35 @@ export function ArchidektImportModal({
         textInput,
         customDeckName.trim() || undefined
       );
+      if (
+        !mountedRef.current ||
+        textRequestIdRef.current !== reqId ||
+        activeTabRef.current !== 'text'
+      ) {
+        return;
+      }
       setPreview(result);
       setFinalName(result.name || customDeckName.trim() || 'Imported Deck');
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        textRequestIdRef.current !== reqId ||
+        activeTabRef.current !== 'text'
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to parse decklist text.');
     } finally {
-      setLoading(false);
+      if (mountedRef.current && textRequestIdRef.current === reqId) {
+        setLoading(false);
+      }
     }
   };
 
   const handleFetchProfile = async (e: FormEvent) => {
     e.preventDefault();
-    if (!profileInput.trim() || batchRunning) return;
+    if (!profileInput.trim() || batchRunning || saving || loading) return;
+    const reqId = ++profileRequestIdRef.current;
     setProfileLoading(true);
     setError(null);
     setProfileResult(null);
@@ -225,6 +291,13 @@ export function ArchidektImportModal({
     setBatchProgress(null);
     try {
       const result = await archidektService.fetchArchidektProfileDecks(profileInput.trim());
+      if (
+        !mountedRef.current ||
+        profileRequestIdRef.current !== reqId ||
+        activeTabRef.current !== 'profile'
+      ) {
+        return;
+      }
       const hasCommanderDecks = result.decks.some((d) => d.isCommander);
       const defaultCommanderOnly = hasCommanderDecks;
       const initialVisible = defaultCommanderOnly
@@ -235,18 +308,27 @@ export function ArchidektImportModal({
       setCommanderOnly(defaultCommanderOnly);
       setSelectedProfileIds(new Set(initialVisible.map((d) => d.id)));
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        profileRequestIdRef.current !== reqId ||
+        activeTabRef.current !== 'profile'
+      ) {
+        return;
+      }
       setError(
         err instanceof Error
           ? err.message
           : 'Failed to load decks from Archidekt profile.'
       );
     } finally {
-      setProfileLoading(false);
+      if (mountedRef.current && profileRequestIdRef.current === reqId) {
+        setProfileLoading(false);
+      }
     }
   };
 
   const handleConfirmImport = async (mode: 'new' | 'refresh') => {
-    if (!preview) return;
+    if (!preview || saving) return;
     setSaving(true);
     setError(null);
     try {
@@ -254,7 +336,7 @@ export function ArchidektImportModal({
         const merged = archidektService.mergeRefreshedDeck(matchedExistingDeck, preview, {
           nameOverride: finalName.trim() || undefined,
         });
-        await onImportDeck(merged.deck);
+        await onImportDeck(merged.deck, { select: true });
       } else {
         const newDeck = archidektService.buildDeckFromImportResult({
           imported: preview,
@@ -263,13 +345,19 @@ export function ArchidektImportModal({
           visibility,
           nameOverride: finalName.trim() || undefined,
         });
-        await onImportDeck(newDeck);
+        await onImportDeck(newDeck, { select: true });
       }
-      onClose();
+      if (mountedRef.current) {
+        onClose();
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save imported deck.');
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : 'Failed to save imported deck.');
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -321,19 +409,22 @@ export function ArchidektImportModal({
     let failed = 0;
     let cancelled = false;
 
+    const markRemainingCancelled = (startIndex: number) => {
+      if (!mountedRef.current) return;
+      setDeckStatuses((prev) => {
+        const next = { ...prev };
+        for (let j = startIndex; j < queue.length; j += 1) {
+          next[queue[j].id] = { state: 'cancelled' };
+        }
+        return next;
+      });
+    };
+
     for (let i = 0; i < queue.length; i += 1) {
       const summary = queue[i];
       if (cancelBatchRef.current) {
         cancelled = true;
-        if (mountedRef.current) {
-          setDeckStatuses((prev) => {
-            const next = { ...prev };
-            for (let j = i; j < queue.length; j += 1) {
-              next[queue[j].id] = { state: 'cancelled' };
-            }
-            return next;
-          });
-        }
+        markRemainingCancelled(i);
         break;
       }
 
@@ -353,22 +444,14 @@ export function ArchidektImportModal({
         const imported = await archidektService.importFromArchidektUrl(summary.sourceUrl);
         if (cancelBatchRef.current) {
           cancelled = true;
-          if (mountedRef.current) {
-            setDeckStatuses((prev) => {
-              const next = { ...prev };
-              for (let j = i; j < queue.length; j += 1) {
-                next[queue[j].id] = { state: 'cancelled' };
-              }
-              return next;
-            });
-          }
+          markRemainingCancelled(i);
           break;
         }
 
         const existingMatch = existingDeckByArchidektId.get(summary.id);
         if (existingMatch && updateExistingInPlace) {
           const merged = archidektService.mergeRefreshedDeck(existingMatch, imported);
-          await onImportDeck(merged.deck);
+          await onImportDeck(merged.deck, { select: false });
           updatedExisting += 1;
           if (mountedRef.current) {
             setDeckStatuses((prev) => ({
@@ -383,7 +466,7 @@ export function ArchidektImportModal({
             ownerName: user.displayName,
             visibility: profileVisibility,
           });
-          await onImportDeck(built);
+          await onImportDeck(built, { select: false });
           importedNew += 1;
           if (mountedRef.current) {
             setDeckStatuses((prev) => ({
@@ -393,6 +476,11 @@ export function ArchidektImportModal({
           }
         }
       } catch (err) {
+        if (cancelBatchRef.current) {
+          cancelled = true;
+          markRemainingCancelled(i);
+          break;
+        }
         failed += 1;
         const message = err instanceof Error ? err.message : 'Failed to import deck';
         if (mountedRef.current) {
@@ -465,16 +553,17 @@ export function ArchidektImportModal({
 
         {/* 3 Clean Responsive Tabs */}
         <div
+          role="tablist"
+          aria-label="Archidekt import methods"
           className="px-3 sm:px-5 pt-2.5 sm:pt-3 border-b grid grid-cols-3 sm:flex gap-1 sm:gap-2"
           style={{ borderColor: 'var(--border-subtle)' }}
         >
           <button
             type="button"
-            disabled={batchRunning}
-            onClick={() => {
-              setTab('url');
-              setError(null);
-            }}
+            role="tab"
+            aria-selected={tab === 'url'}
+            disabled={isBusy}
+            onClick={() => switchTab('url')}
             className="px-2 sm:px-3 py-2 min-h-[40px] sm:min-h-0 text-xs font-medium flex items-center justify-center sm:justify-start gap-1.5 border-b-2 text-center leading-tight cursor-pointer disabled:opacity-50"
             style={{
               borderColor: tab === 'url' ? 'var(--accent-primary)' : 'transparent',
@@ -486,11 +575,10 @@ export function ArchidektImportModal({
           </button>
           <button
             type="button"
-            disabled={batchRunning}
-            onClick={() => {
-              setTab('profile');
-              setError(null);
-            }}
+            role="tab"
+            aria-selected={tab === 'profile'}
+            disabled={isBusy}
+            onClick={() => switchTab('profile')}
             className="px-2 sm:px-3 py-2 min-h-[40px] sm:min-h-0 text-xs font-medium flex items-center justify-center sm:justify-start gap-1.5 border-b-2 text-center leading-tight cursor-pointer disabled:opacity-50"
             style={{
               borderColor: tab === 'profile' ? 'var(--accent-primary)' : 'transparent',
@@ -502,11 +590,10 @@ export function ArchidektImportModal({
           </button>
           <button
             type="button"
-            disabled={batchRunning}
-            onClick={() => {
-              setTab('text');
-              setError(null);
-            }}
+            role="tab"
+            aria-selected={tab === 'text'}
+            disabled={isBusy}
+            onClick={() => switchTab('text')}
             className="px-2 sm:px-3 py-2 min-h-[40px] sm:min-h-0 text-xs font-medium flex items-center justify-center sm:justify-start gap-1.5 border-b-2 text-center leading-tight cursor-pointer disabled:opacity-50"
             style={{
               borderColor: tab === 'text' ? 'var(--accent-primary)' : 'transparent',
@@ -529,9 +616,10 @@ export function ArchidektImportModal({
                 <input
                   type="text"
                   value={urlInput}
+                  disabled={isBusy}
                   onChange={(e) => setUrlInput(e.target.value)}
                   placeholder="https://archidekt.com/decks/1234567/my-commander-deck or 1234567"
-                  className="w-full px-3 py-2 text-sm border outline-none"
+                  className="w-full px-3 py-2 text-sm border outline-none disabled:opacity-60"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-strong)',
@@ -550,7 +638,7 @@ export function ArchidektImportModal({
                 </span>
                 <button
                   type="submit"
-                  disabled={loading || !urlInput.trim()}
+                  disabled={isBusy || !urlInput.trim()}
                   className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3.5 py-2 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
                   style={{
                     backgroundColor: 'var(--accent-primary)',
@@ -575,7 +663,7 @@ export function ArchidektImportModal({
                   <input
                     type="text"
                     value={profileInput}
-                    disabled={batchRunning}
+                    disabled={batchRunning || saving || loading}
                     onChange={(e) => setProfileInput(e.target.value)}
                     placeholder="https://archidekt.com/u/fdtomlin or fdtomlin"
                     className="w-full px-3 py-2 text-sm border outline-none disabled:opacity-60"
@@ -597,7 +685,7 @@ export function ArchidektImportModal({
                   </span>
                   <button
                     type="submit"
-                    disabled={profileLoading || batchRunning || !profileInput.trim()}
+                    disabled={batchRunning || saving || loading || !profileInput.trim()}
                     className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3.5 py-2 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
                     style={{
                       backgroundColor: 'var(--accent-primary)',
@@ -654,7 +742,7 @@ export function ArchidektImportModal({
                             type="button"
                             disabled={batchRunning || visibleProfileDecks.length === 0}
                             onClick={handleSelectAllVisible}
-                            className="px-2 py-1 text-[11px] border cursor-pointer disabled:opacity-50"
+                            className="px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] border cursor-pointer disabled:opacity-50"
                             style={{
                               backgroundColor: 'var(--bg-canvas)',
                               borderColor: 'var(--border-subtle)',
@@ -668,7 +756,7 @@ export function ArchidektImportModal({
                             type="button"
                             disabled={batchRunning || selectedVisibleDecks.length === 0}
                             onClick={handleClearVisible}
-                            className="px-2 py-1 text-[11px] border cursor-pointer disabled:opacity-50"
+                            className="px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] border cursor-pointer disabled:opacity-50"
                             style={{
                               backgroundColor: 'var(--bg-canvas)',
                               borderColor: 'var(--border-subtle)',
@@ -705,8 +793,9 @@ export function ArchidektImportModal({
                           <button
                             type="button"
                             disabled={batchRunning}
+                            aria-pressed={profileVisibility === 'private'}
                             onClick={() => setProfileVisibility('private')}
-                            className="px-2 py-1 text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            className="px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
                             style={{
                               backgroundColor:
                                 profileVisibility === 'private'
@@ -725,8 +814,9 @@ export function ArchidektImportModal({
                           <button
                             type="button"
                             disabled={batchRunning}
+                            aria-pressed={profileVisibility === 'public'}
                             onClick={() => setProfileVisibility('public')}
-                            className="px-2 py-1 text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                            className="px-2.5 sm:px-2 py-1.5 sm:py-1 min-h-[36px] sm:min-h-0 text-[11px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-50"
                             style={{
                               backgroundColor:
                                 profileVisibility === 'public'
@@ -898,7 +988,7 @@ export function ArchidektImportModal({
 
                       {/* Live Progress Bar */}
                       {batchRunning && batchProgress && (
-                        <div className="space-y-1.5 pt-1">
+                        <div className="space-y-1.5 pt-1" role="status" aria-live="polite">
                           <div className="flex items-center justify-between gap-2 text-xs">
                             <span className="truncate" style={{ color: 'var(--text-primary)' }}>
                               Importing {batchProgress.current} / {batchProgress.total}: &ldquo;
@@ -908,7 +998,7 @@ export function ArchidektImportModal({
                               type="button"
                               disabled={batchCancelling}
                               onClick={handleCancelBatch}
-                              className="px-2 py-0.5 text-[11px] border cursor-pointer shrink-0 disabled:opacity-50"
+                              className="px-2.5 sm:px-2 py-1.5 sm:py-0.5 min-h-[36px] sm:min-h-0 text-[11px] border cursor-pointer shrink-0 disabled:opacity-50"
                               style={{
                                 backgroundColor: 'var(--bg-canvas)',
                                 borderColor: 'var(--status-damage)',
@@ -921,6 +1011,7 @@ export function ArchidektImportModal({
                           </div>
                           <div
                             role="progressbar"
+                            aria-label="Profile batch import progress"
                             aria-valuenow={batchProgress.current}
                             aria-valuemin={0}
                             aria-valuemax={batchProgress.total}
@@ -944,6 +1035,8 @@ export function ArchidektImportModal({
                       {/* Batch Completion Summary */}
                       {!batchRunning && batchSummary && (
                         <div
+                          role="status"
+                          aria-live="polite"
                           className="p-2.5 border text-xs flex flex-wrap items-center justify-between gap-2"
                           style={{
                             backgroundColor: 'var(--bg-canvas)',
@@ -1013,9 +1106,10 @@ export function ArchidektImportModal({
                 <input
                   type="text"
                   value={customDeckName}
+                  disabled={isBusy}
                   onChange={(e) => setCustomDeckName(e.target.value)}
                   placeholder="My Commander Brew"
-                  className="w-full px-3 py-2 text-sm border outline-none"
+                  className="w-full px-3 py-2 text-sm border outline-none disabled:opacity-60"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-strong)',
@@ -1032,9 +1126,10 @@ export function ArchidektImportModal({
                 <textarea
                   rows={8}
                   value={textInput}
+                  disabled={isBusy}
                   onChange={(e) => setTextInput(e.target.value)}
                   placeholder={SAMPLE_EXPORT_PLACEHOLDER}
-                  className="w-full px-3 py-2 text-xs border outline-none resize-y"
+                  className="w-full px-3 py-2 text-xs border outline-none resize-y disabled:opacity-60"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-strong)',
@@ -1048,7 +1143,7 @@ export function ArchidektImportModal({
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  disabled={loading || !textInput.trim()}
+                  disabled={isBusy || !textInput.trim()}
                   className="w-full sm:w-auto min-h-[42px] sm:min-h-0 px-3.5 py-2 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                   style={{
                     backgroundColor: 'var(--accent-primary)',
@@ -1086,11 +1181,9 @@ export function ArchidektImportModal({
                 {tab === 'url' && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setTab('text');
-                      setError(null);
-                    }}
-                    className="underline cursor-pointer"
+                    disabled={isBusy}
+                    onClick={() => switchTab('text')}
+                    className="underline cursor-pointer disabled:opacity-50"
                     style={{ color: 'var(--accent-hover)' }}
                   >
                     Switch to Decklist Text
@@ -1150,8 +1243,9 @@ export function ArchidektImportModal({
                 <input
                   type="text"
                   value={finalName}
+                  disabled={saving}
                   onChange={(e) => setFinalName(e.target.value)}
-                  className="w-full px-3 py-2 sm:py-1.5 text-sm border outline-none min-h-[40px] sm:min-h-0"
+                  className="w-full px-3 py-2 sm:py-1.5 text-sm border outline-none min-h-[40px] sm:min-h-0 disabled:opacity-60"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',
@@ -1177,8 +1271,10 @@ export function ArchidektImportModal({
                 >
                   <button
                     type="button"
+                    disabled={saving}
+                    aria-pressed={visibility === 'private'}
                     onClick={() => setVisibility('private')}
-                    className="px-2 sm:px-2.5 py-1.5 sm:py-1 min-h-[38px] sm:min-h-0 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                    className="px-2 sm:px-2.5 py-1.5 sm:py-1 min-h-[38px] sm:min-h-0 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                     style={{
                       backgroundColor:
                         visibility === 'private' ? 'var(--bg-elevated)' : 'transparent',
@@ -1194,8 +1290,10 @@ export function ArchidektImportModal({
                   </button>
                   <button
                     type="button"
+                    disabled={saving}
+                    aria-pressed={visibility === 'public'}
                     onClick={() => setVisibility('public')}
-                    className="px-2 sm:px-2.5 py-1.5 sm:py-1 min-h-[38px] sm:min-h-0 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                    className="px-2 sm:px-2.5 py-1.5 sm:py-1 min-h-[38px] sm:min-h-0 text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                     style={{
                       backgroundColor:
                         visibility === 'public' ? 'rgba(34, 197, 94, 0.16)' : 'transparent',
@@ -1260,8 +1358,9 @@ export function ArchidektImportModal({
               <div className="flex flex-wrap justify-end gap-2 pt-1">
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={() => setPreview(null)}
-                  className="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs border cursor-pointer"
+                  className="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 text-xs border cursor-pointer disabled:opacity-50"
                   style={{
                     backgroundColor: 'var(--bg-canvas)',
                     borderColor: 'var(--border-subtle)',

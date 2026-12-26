@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom/vitest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { CardData, Deck, DeckImportResult, UserProfile } from '@/types';
 import { archidektService } from '@/services';
 import { ArchidektImportModal } from '@/ui/deckbuilder/ArchidektImportModal';
@@ -246,7 +246,7 @@ describe('ArchidektImportModal — Profile Batch Import & Deck URL Refresh', () 
     );
 
     // Switch to Archidekt Profile tab
-    fireEvent.click(screen.getByRole('button', { name: /Archidekt Profile/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Archidekt Profile/i }));
     const profileInput = screen.getByLabelText(/Archidekt Profile URL or Username/i);
     fireEvent.change(profileInput, { target: { value: 'https://archidekt.com/u/fdtomlin' } });
     expect(screen.getByText(/Valid Archidekt profile detected: @fdtomlin/i)).toBeInTheDocument();
@@ -420,7 +420,7 @@ describe('ArchidektImportModal — Profile Batch Import & Deck URL Refresh', () 
       />
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /Archidekt Profile/i }));
+    fireEvent.click(screen.getByRole('tab', { name: /Archidekt Profile/i }));
     fireEvent.change(screen.getByLabelText(/Archidekt Profile URL or Username/i), {
       target: { value: 'fdtomlin' },
     });
@@ -441,6 +441,108 @@ describe('ArchidektImportModal — Profile Batch Import & Deck URL Refresh', () 
     expect(screen.getByText(/Failed: Deck is private/i)).toBeInTheDocument();
     expect(onImportDeck).toHaveBeenCalledTimes(1);
     expect(onImportDeck.mock.calls[0][0].name).toBe('Public Deck');
+  });
+
+  it('discards out-of-order stale profile fetch responses when a newer search completes first', async () => {
+    let resolveFirst!: (val: {
+      username: string;
+      totalCount: number;
+      decks: Array<{
+        id: string;
+        name: string;
+        sourceUrl: string;
+        size: number;
+        deckFormat: number;
+        isCommander: boolean;
+        colorIdentity: Array<'W' | 'U' | 'B' | 'R' | 'G'>;
+        ownerUsername: string;
+      }>;
+    }) => void;
+    let resolveSecond!: typeof resolveFirst;
+
+    const fetchSpy = vi
+      .spyOn(archidektService, 'fetchArchidektProfileDecks')
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          })
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSecond = resolve;
+          })
+      );
+
+    render(
+      <ArchidektImportModal
+        user={TEST_USER}
+        existingDecks={[]}
+        onClose={vi.fn()}
+        onImportDeck={vi.fn(async (_deck: Deck) => undefined)}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Archidekt Profile/i }));
+    const input = screen.getByLabelText(/Archidekt Profile URL or Username/i);
+
+    // Trigger first slow request
+    fireEvent.change(input, { target: { value: 'slow_user' } });
+    fireEvent.click(screen.getByRole('button', { name: /Find Decks/i }));
+
+    // Tabs must be disabled while profile fetch is in flight
+    expect(screen.getByRole('tab', { name: /Deck URL \/ ID/i })).toBeDisabled();
+
+    // Immediately trigger second request before first resolves
+    fireEvent.change(input, { target: { value: 'fast_user' } });
+    fireEvent.click(screen.getByRole('button', { name: /Find Decks/i }));
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Resolve second request first
+    resolveSecond({
+      username: 'fast_user',
+      totalCount: 1,
+      decks: [
+        {
+          id: '7001',
+          name: 'Fast User Commander',
+          sourceUrl: 'https://archidekt.com/decks/7001',
+          size: 100,
+          deckFormat: 3,
+          isCommander: true,
+          colorIdentity: ['U'],
+          ownerUsername: 'fast_user',
+        },
+      ],
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Fast User Commander/i)).toBeInTheDocument();
+    });
+
+    // Now resolve stale first request -> must NOT overwrite fast_user's result!
+    resolveFirst({
+      username: 'slow_user',
+      totalCount: 1,
+      decks: [
+        {
+          id: '6001',
+          name: 'Stale Slow Deck',
+          sourceUrl: 'https://archidekt.com/decks/6001',
+          size: 100,
+          deckFormat: 3,
+          isCommander: true,
+          colorIdentity: ['R'],
+          ownerUsername: 'slow_user',
+        },
+      ],
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Fast User Commander/i)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Stale Slow Deck/i)).not.toBeInTheDocument();
   });
 });
 
@@ -640,5 +742,177 @@ describe('DeckbuilderView — One-Click Archidekt Refresh & Link Management', ()
 
     fireEvent.click(screen.getByRole('button', { name: /Dismiss Archidekt error/i }));
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('requires inline dirty-edit confirmation for Link & Refresh on an unlinked dirty deck', async () => {
+    const unlinkedDeck = makeDeck({
+      id: 'deck-unlinked-dirty',
+      sourceUrl: undefined,
+      name: 'Manual Brew',
+    });
+    const onSaveDeck = vi.fn(async (d: Deck) => d);
+    const importSpy = vi
+      .spyOn(archidektService, 'importFromArchidektUrl')
+      .mockResolvedValueOnce(
+        makeImportResult({
+          name: 'Remote Archidekt Deck',
+          sourceUrl: 'https://archidekt.com/decks/444555',
+        })
+      );
+
+    render(
+      <DeckbuilderView
+        user={TEST_USER}
+        decks={[unlinkedDeck]}
+        onSaveDeck={onSaveDeck}
+        onDeleteDeck={vi.fn(async () => undefined)}
+        onQuickSoloGoldfish={vi.fn(async () => undefined)}
+        onQuickBotPod={vi.fn(async () => undefined)}
+      />
+    );
+
+    // Make unsaved local edit
+    fireEvent.change(screen.getByLabelText('Deck name'), {
+      target: { value: 'Unsaved Manual Edit' },
+    });
+    expect(screen.getByText(/Unsaved changes/i)).toBeInTheDocument();
+
+    // Open link editor -> Save Link Only disabled while input is empty and deck is unlinked
+    fireEvent.click(screen.getByRole('button', { name: /Link Archidekt URL/i }));
+    expect(screen.getByRole('button', { name: /Save Link Only/i })).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText(/Archidekt deck URL or ID/i), {
+      target: { value: 'https://archidekt.com/decks/444555' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Link & Refresh/i }));
+
+    // Must ask confirmation before overwriting unsaved local edits
+    const confirmBox = screen.getByRole('alertdialog', { name: /Confirm Archidekt refresh/i });
+    expect(importSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(within(confirmBox).getByRole('button', { name: /Confirm Refresh/i }));
+
+    await waitFor(() => {
+      expect(onSaveDeck).toHaveBeenCalledTimes(1);
+    });
+    expect(onSaveDeck.mock.calls[0][0].sourceUrl).toBe('https://archidekt.com/decks/444555');
+    expect(screen.getByDisplayValue('Remote Archidekt Deck')).toBeInTheDocument();
+  });
+
+  it('does not clobber Deck B or disable Deck B controls when switching decks mid-refresh, and disables Delete Deck while refreshing', async () => {
+    const deckA = makeDeck({
+      id: 'deck-a',
+      name: 'Deck A',
+      sourceUrl: 'https://archidekt.com/decks/1001',
+    });
+    const deckB = makeDeck({
+      id: 'deck-b',
+      name: 'Deck B',
+      sourceUrl: 'https://archidekt.com/decks/2002',
+    });
+
+    let resolveDeckA!: (res: DeckImportResult) => void;
+    vi.spyOn(archidektService, 'importFromArchidektUrl').mockImplementationOnce(
+      () =>
+        new Promise<DeckImportResult>((resolve) => {
+          resolveDeckA = resolve;
+        })
+    );
+    const onSaveDeck = vi.fn(async (d: Deck) => d);
+
+    render(
+      <DeckbuilderView
+        user={TEST_USER}
+        decks={[deckA, deckB]}
+        onSaveDeck={onSaveDeck}
+        onDeleteDeck={vi.fn(async () => undefined)}
+        onQuickSoloGoldfish={vi.fn(async () => undefined)}
+        onQuickBotPod={vi.fn(async () => undefined)}
+      />
+    );
+
+    // Start refreshing Deck A -> Delete Deck must be disabled while Deck A is refreshing
+    fireEvent.click(screen.getByRole('button', { name: /Refresh from Archidekt/i }));
+    expect(screen.getByRole('button', { name: /Delete Deck/i })).toBeDisabled();
+
+    // Switch to Deck B while Deck A's refresh is still in flight
+    fireEvent.click(screen.getByText('Deck B'));
+    expect(screen.getByDisplayValue('Deck B')).toBeInTheDocument();
+    // Deck B's Refresh & Delete buttons remain enabled!
+    expect(screen.getByRole('button', { name: /Refresh from Archidekt/i })).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: /Delete Deck/i })).not.toBeDisabled();
+
+    // Now Deck A's refresh resolves -> must save Deck A without overwriting Deck B's UI state!
+    resolveDeckA(
+      makeImportResult({
+        name: 'Deck A Refreshed Late',
+        sourceUrl: 'https://archidekt.com/decks/1001',
+      })
+    );
+
+    await waitFor(() => {
+      expect(onSaveDeck).toHaveBeenCalledTimes(1);
+    });
+    expect(onSaveDeck.mock.calls[0][0].id).toBe('deck-a');
+    expect(screen.getByDisplayValue('Deck B')).toBeInTheDocument();
+    expect(screen.queryByText(/Refreshed from Archidekt/i)).not.toBeInTheDocument();
+  });
+
+  it('aborts saving and never resurrects a deck if it is deleted while a refresh is in flight', async () => {
+    const deckA = makeDeck({
+      id: 'deck-a-del',
+      name: 'Deck A To Delete',
+      sourceUrl: 'https://archidekt.com/decks/1001',
+    });
+    const deckB = makeDeck({
+      id: 'deck-b-stay',
+      name: 'Deck B Stays',
+      sourceUrl: 'https://archidekt.com/decks/2002',
+    });
+
+    let resolveRefresh!: (res: DeckImportResult) => void;
+    vi.spyOn(archidektService, 'importFromArchidektUrl').mockImplementationOnce(
+      () =>
+        new Promise<DeckImportResult>((resolve) => {
+          resolveRefresh = resolve;
+        })
+    );
+    const onSaveDeck = vi.fn(async (d: Deck) => d);
+
+    const { rerender } = render(
+      <DeckbuilderView
+        user={TEST_USER}
+        decks={[deckA, deckB]}
+        onSaveDeck={onSaveDeck}
+        onDeleteDeck={vi.fn(async () => undefined)}
+        onQuickSoloGoldfish={vi.fn(async () => undefined)}
+        onQuickBotPod={vi.fn(async () => undefined)}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Refresh from Archidekt/i }));
+
+    // Deck A is removed while its Archidekt refresh is still pending
+    rerender(
+      <DeckbuilderView
+        user={TEST_USER}
+        decks={[deckB]}
+        onSaveDeck={onSaveDeck}
+        onDeleteDeck={vi.fn(async () => undefined)}
+        onQuickSoloGoldfish={vi.fn(async () => undefined)}
+        onQuickBotPod={vi.fn(async () => undefined)}
+      />
+    );
+
+    expect(screen.getByDisplayValue('Deck B Stays')).toBeInTheDocument();
+
+    // Resolve Deck A's stale refresh -> must NOT call onSaveDeck to resurrect Deck A!
+    await act(async () => {
+      resolveRefresh(makeImportResult({ name: 'Resurrected Deck A' }));
+      await Promise.resolve();
+    });
+
+    expect(onSaveDeck).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue('Deck B Stays')).toBeInTheDocument();
   });
 });

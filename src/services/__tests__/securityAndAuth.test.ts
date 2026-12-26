@@ -2,6 +2,13 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ALLOWED_ARCHIDEKT_DECK_PROXY_KEY,
+  ALLOWED_ARCHIDEKT_PROFILE_PROXY_KEY,
+  archidektProxyGuardMiddleware,
+  bypassDisallowedProxyRequest,
+  isAllowedArchidektProxyUrl,
+} from '@/services/archidektProxyGuard';
+import {
   ACCESS_DENIED_MESSAGE,
   UNVERIFIED_EMAIL_MESSAGE,
   authService,
@@ -446,6 +453,8 @@ describe('Archidekt SSRF & URL Sanitization Guard', () => {
       'user\\admin',
       'user\nX-Injected: true',
       'user\u0000',
+      '127.0.0.1',
+      '169.254.169.254',
     ];
 
     for (const input of maliciousProfileInputs) {
@@ -456,16 +465,79 @@ describe('Archidekt SSRF & URL Sanitization Guard', () => {
     }
   });
 
-  it('enforces tightly bounded single-deck and profile proxy allowlists in vite.config.ts', () => {
+  it('enforces tightly bounded single-deck and profile proxy allowlists in vite.config.ts across BOTH dev and preview servers', () => {
     const viteConfigText = readFileSync(resolve(process.cwd(), 'vite.config.ts'), 'utf8');
+    expect(viteConfigText).toContain('configureServer(server)');
+    expect(viteConfigText).toContain('configurePreviewServer(server)');
     expect(viteConfigText).toContain(
-      'ALLOWED_ARCHIDEKT_DECK_PATH = /^\\/decks\\/\\d{1,12}(?:\\/small)?\\/?$/'
+      "server.middlewares.use('/api/archidekt', archidektProxyGuardMiddleware)"
     );
-    expect(viteConfigText).toContain(
-      'ALLOWED_ARCHIDEKT_PROFILE_PATH =\n  /^\\/decks\\/v3\\/\\?ownerUsername=[A-Za-z0-9_.-]{1,64}&pageSize=(?:[1-9]|[1-4]\\d|50)&page=[1-9]\\d{0,2}$/'
-    );
-    expect(viteConfigText).toMatch(/rawUrl\.includes\('\.\.'\)/);
-    expect(viteConfigText).toMatch(/req\.method === 'GET' \|\| req\.method === 'HEAD'/);
+    expect(viteConfigText).toContain('bypass: bypassDisallowedProxyRequest');
+    expect(viteConfigText).toContain('[ALLOWED_ARCHIDEKT_PROFILE_PROXY_KEY]');
+    expect(viteConfigText).toContain('[ALLOWED_ARCHIDEKT_DECK_PROXY_KEY]');
+
+    const profileProxyRegex = new RegExp(ALLOWED_ARCHIDEKT_PROFILE_PROXY_KEY);
+    const deckProxyRegex = new RegExp(ALLOWED_ARCHIDEKT_DECK_PROXY_KEY);
+
+    const invokeGuard = (method: string, url: string) => {
+      const res = {
+        statusCode: 200,
+        headers: {} as Record<string, string>,
+        body: '',
+        setHeader(k: string, v: string) {
+          this.headers[k] = String(v);
+        },
+        end(chunk?: string) {
+          this.body = chunk ?? '';
+        },
+      };
+      const next = vi.fn();
+      archidektProxyGuardMiddleware({ method, url }, res, next);
+      return { res, next };
+    };
+
+    // Allowed GET / HEAD requests pass middleware, bypass check, and Vite proxy regexes
+    const allowedCases: Array<[string, string, 'deck' | 'profile']> = [
+      ['GET', '/decks/123456/', 'deck'],
+      ['HEAD', '/decks/123456/small', 'deck'],
+      ['GET', '/decks/v3/?ownerUsername=fdtomlin&pageSize=50&page=1', 'profile'],
+      ['HEAD', '/decks/v3/?ownerUsername=john.doe&pageSize=1&page=10', 'profile'],
+    ];
+    for (const [method, url, kind] of allowedCases) {
+      const { res, next } = invokeGuard(method, url);
+      expect(next, `Should allow ${method} ${url}`).toHaveBeenCalledTimes(1);
+      expect(res.statusCode).toBe(200);
+      expect(isAllowedArchidektProxyUrl(url)).toBe(true);
+      expect(bypassDisallowedProxyRequest({ method, url: `/api/archidekt${url}` })).toBeUndefined();
+      const targetRegex = kind === 'deck' ? deckProxyRegex : profileProxyRegex;
+      expect(targetRegex.test(`/api/archidekt${url}`)).toBe(true);
+    }
+
+    // Disallowed methods, traversals, dot-usernames, and extra query params receive 403 and bypass=false
+    const blockedCases: Array<[string, string]> = [
+      ['POST', '/decks/123456/'],
+      ['POST', '/decks/v3/?ownerUsername=fdtomlin&pageSize=50&page=1'],
+      ['DELETE', '/decks/123456/'],
+      ['GET', '/decks/123456/?extra=1'],
+      ['GET', '/decks/v3/?ownerUsername=..&pageSize=50&page=1'],
+      ['GET', '/decks/v3/?ownerUsername=.hidden&pageSize=50&page=1'],
+      ['GET', '/decks/v3/?ownerUsername=trailing.&pageSize=50&page=1'],
+      ['GET', '/decks/v3/?ownerUsername=a..b&pageSize=50&page=1'],
+      ['GET', '/decks/v3/?ownerUsername=fdtomlin&pageSize=50&page=1&extra=1'],
+      ['GET', '/decks/v3/?ownerUsername=fdtomlin&pageSize=51&page=1'],
+      ['GET', '/decks/v3/?ownerUsername=fdtomlin%26evil=1&pageSize=50&page=1'],
+      ['GET', '/decks/../../etc/passwd'],
+    ];
+    for (const [method, url] of blockedCases) {
+      const { res, next } = invokeGuard(method, url);
+      expect(next, `Should block ${method} ${url}`).not.toHaveBeenCalled();
+      expect(res.statusCode, `Should return 403 for ${method} ${url}`).toBe(403);
+      expect(bypassDisallowedProxyRequest({ method, url: `/api/archidekt${url}` })).toBe(false);
+      if (method === 'GET') {
+        expect(profileProxyRegex.test(`/api/archidekt${url}`)).toBe(false);
+        expect(deckProxyRegex.test(`/api/archidekt${url}`)).toBe(false);
+      }
+    }
   });
 });
 

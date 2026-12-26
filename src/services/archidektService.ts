@@ -151,6 +151,7 @@ function isValidArchidektUsernameValue(value: string): boolean {
   if (!BARE_ARCHIDEKT_USERNAME_REGEX.test(value)) return false;
   if (value === '.' || value === '..' || value.includes('..')) return false;
   if (value.startsWith('.') || value.endsWith('.')) return false;
+  if (/^\d+(?:\.\d+){3}$/.test(value)) return false;
   return true;
 }
 
@@ -225,6 +226,7 @@ interface ArchidektApiProfileDeckItem {
   deckFormat?: number;
   colors?: Record<string, number>;
   featured?: string;
+  customFeatured?: string;
   updatedAt?: string;
   owner?: { username?: string } | string;
 }
@@ -236,27 +238,117 @@ interface ArchidektApiProfileResponse {
   results?: ArchidektApiProfileDeckItem[];
   error?: string;
   detail?: string;
+  message?: string;
 }
 
-function sanitizeHttpImageUrl(url?: string | null): string | undefined {
+function sanitizeHttpsImageUrl(url?: string | null): string | undefined {
   if (!url || typeof url !== 'string') return undefined;
   const trimmed = url.trim();
   if (!trimmed) return undefined;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.toString();
-    }
-    return undefined;
+    if (parsed.protocol !== 'https:') return undefined;
+    if (parsed.username !== '' || parsed.password !== '') return undefined;
+    return parsed.toString();
   } catch {
     return undefined;
   }
+}
+
+function canonicalizeArchidektSourceUrl(sourceUrl?: string): string | undefined {
+  if (!sourceUrl) return undefined;
+  const id = extractArchidektDeckId(sourceUrl);
+  return id ? `https://archidekt.com/decks/${id}` : undefined;
+}
+
+/**
+ * Extract a balanced JSON object from raw text, markdown code fences (```json ... ```),
+ * or `r.jina.ai` plain-text/markdown responses (`Title: ... Markdown Content: {...}`).
+ */
+function extractJsonObjectFromText(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) return trimmed;
+
+  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fencedMatch?.[1]) {
+    const inner = fencedMatch[1].trim();
+    if (inner.startsWith('{')) return inner;
+  }
+
+  const start = trimmed.indexOf('{');
+  if (start < 0) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return trimmed.slice(start, i + 1);
+      }
+    }
+  }
+  return null;
 }
 
 function isValidArchidektProfilePayload(value: unknown): value is ArchidektApiProfileResponse {
   if (!value || typeof value !== 'object') return false;
   const obj = value as Record<string, unknown>;
   return Array.isArray(obj.results);
+}
+
+function classifyArchidektProfilePayload(
+  payload: ArchidektApiProfileResponse
+):
+  | { kind: 'ok'; data: ArchidektApiProfileResponse }
+  | { kind: 'upstream_error'; status: number; message?: string } {
+  const results = Array.isArray(payload.results) ? payload.results : [];
+  const hasNegativeCount = typeof payload.count === 'number' && payload.count < 0;
+  const hasNoUsernameMessage =
+    results.length === 0 &&
+    typeof payload.message === 'string' &&
+    /no username/i.test(payload.message);
+
+  if (hasNegativeCount || hasNoUsernameMessage) {
+    const rawMsg =
+      typeof payload.message === 'string' && payload.message.trim()
+        ? payload.message
+        : 'Archidekt user not found.';
+    return {
+      kind: 'upstream_error',
+      status: 404,
+      message: sanitizeImportText(rawMsg, 200),
+    };
+  }
+
+  return { kind: 'ok', data: payload };
+}
+
+function extractRecordErrorMessage(record: Record<string, unknown>): string | null {
+  const candidates = [record.error, record.detail, record.readableMessage, record.message];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return sanitizeImportText(candidate, 200);
+    }
+  }
+  return null;
 }
 
 async function parseArchidektProfileResponseBody(
@@ -280,7 +372,16 @@ async function parseArchidektProfileResponseBody(
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    return { kind: 'not_archidekt_json', detail: 'invalid JSON response' };
+    // Attempt markdown / r.jina.ai plain-text JSON unwrap
+    const extractedJson = extractJsonObjectFromText(trimmed);
+    if (!extractedJson) {
+      return { kind: 'not_archidekt_json', detail: 'invalid JSON response' };
+    }
+    try {
+      parsed = JSON.parse(extractedJson);
+    } catch {
+      return { kind: 'not_archidekt_json', detail: 'invalid JSON response' };
+    }
   }
 
   if (parsed && typeof parsed === 'object') {
@@ -294,50 +395,66 @@ async function parseArchidektProfileResponseBody(
         httpStatus?: number;
       };
       const warningStatus = extractHttpStatusFromWarning(dataObj.warning);
+      const relayHttpStatus =
+        typeof dataObj.httpStatus === 'number' && dataObj.httpStatus >= 400
+          ? dataObj.httpStatus
+          : null;
+      const upstreamStatus = warningStatus ?? relayHttpStatus;
       const innerText = typeof dataObj.content === 'string' ? dataObj.content.trim() : '';
+      const innerJsonText = extractJsonObjectFromText(innerText);
 
-      if (innerText.startsWith('{')) {
+      if (innerJsonText) {
         try {
-          const inner = JSON.parse(innerText) as unknown;
+          const inner = JSON.parse(innerJsonText) as unknown;
           if (isValidArchidektProfilePayload(inner)) {
-            return { kind: 'ok', data: inner };
+            const classified = classifyArchidektProfilePayload(inner);
+            if (classified.kind === 'upstream_error') {
+              return classified;
+            }
+            if (upstreamStatus === null) {
+              return classified;
+            }
           }
           const innerRecord =
             inner && typeof inner === 'object' ? (inner as Record<string, unknown>) : null;
-          const innerErr =
-            typeof innerRecord?.error === 'string' && innerRecord.error.trim()
-              ? innerRecord.error.trim()
-              : typeof innerRecord?.detail === 'string' && innerRecord.detail.trim()
-                ? innerRecord.detail.trim()
-                : null;
+          const innerErr = innerRecord ? extractRecordErrorMessage(innerRecord) : null;
           if (innerErr) {
             return {
               kind: 'upstream_error',
-              status: warningStatus ?? (typeof dataObj.httpStatus === 'number' ? dataObj.httpStatus : 404),
+              status: upstreamStatus ?? 404,
               message: innerErr,
             };
           }
         } catch {
-          // Fall through to warning check
+          // Fall through to status check
         }
       }
 
-      if (warningStatus && warningStatus >= 400) {
-        return { kind: 'upstream_error', status: warningStatus, message: dataObj.warning };
+      if (upstreamStatus !== null) {
+        return {
+          kind: 'upstream_error',
+          status: upstreamStatus,
+          message: sanitizeImportText(dataObj.warning ?? `Upstream HTTP ${upstreamStatus}`, 200),
+        };
       }
       return { kind: 'not_archidekt_json', detail: 'relay response did not contain profile JSON' };
     }
 
-    if (isValidArchidektProfilePayload(parsed)) {
-      return { kind: 'ok', data: parsed };
+    // Handle top-level r.jina.ai error JSON (`{ code >= 400, message / readableMessage }`)
+    if (typeof record.code === 'number' && record.code >= 400) {
+      const relayErr = extractRecordErrorMessage(record) ?? `Relay HTTP ${record.code}`;
+      return {
+        kind: 'upstream_error',
+        status: record.code,
+        message: relayErr,
+      };
     }
 
-    const topErr =
-      typeof record.error === 'string' && record.error.trim()
-        ? record.error.trim()
-        : typeof record.detail === 'string' && record.detail.trim()
-          ? record.detail.trim()
-          : null;
+    if (isValidArchidektProfilePayload(parsed)) {
+      return classifyArchidektProfilePayload(parsed);
+    }
+
+    const topErr = extractRecordErrorMessage(record);
     if (topErr) {
       return {
         kind: 'upstream_error',
@@ -355,7 +472,14 @@ async function fetchArchidektProfilePage(
   page: number,
   pageSize: number
 ): Promise<ArchidektApiProfileResponse> {
-  const queryPath = `/decks/v3/?ownerUsername=${username}&pageSize=${pageSize}&page=${page}`;
+  const safeUsername = extractArchidektUsername(username);
+  if (!safeUsername) {
+    throw new Error('Invalid Archidekt profile username.');
+  }
+  const safePage = Number.isInteger(page) && page >= 1 && page <= 999 ? page : 1;
+  const safePageSize = Number.isInteger(pageSize) && pageSize >= 1 && pageSize <= 50 ? pageSize : 50;
+
+  const queryPath = `/decks/v3/?ownerUsername=${encodeURIComponent(safeUsername)}&pageSize=${safePageSize}&page=${safePage}`;
   const proxyBase = getArchidektProxyBase();
   const primaryEndpoint = `${proxyBase}${queryPath}`;
   const relayEndpoint = `${ARCHIDEKT_PUBLIC_RELAY_BASE}${queryPath}`;
@@ -380,7 +504,7 @@ async function fetchArchidektProfilePage(
     }
     if (parsed.kind === 'upstream_error') {
       throw new Error(
-        `Archidekt returned HTTP ${parsed.status} for profile @${username}${parsed.message ? ` (${parsed.message})` : ''}. Check that the username is correct and has public decks.`
+        `Archidekt returned HTTP ${parsed.status} for profile @${safeUsername}${parsed.message ? ` (${parsed.message})` : ''}. Check that the username is correct and has public decks.`
       );
     }
     if (!primaryResponse.ok && primaryResponse.status !== 404) {
@@ -403,12 +527,10 @@ async function fetchArchidektProfilePage(
       }
       if (parsedRelay.kind === 'upstream_error') {
         throw new Error(
-          `Archidekt returned HTTP ${parsedRelay.status} for profile @${username}${parsedRelay.message ? ` (${parsedRelay.message})` : ''}. Check that the username is correct and has public decks.`
+          `Archidekt returned HTTP ${parsedRelay.status} for profile @${safeUsername}${parsedRelay.message ? ` (${parsedRelay.message})` : ''}. Check that the username is correct and has public decks.`
         );
       }
-      if (!relayResponse.ok) {
-        lastFailureDetail = `HTTP ${relayResponse.status}`;
-      }
+      lastFailureDetail = !relayResponse.ok ? `HTTP ${relayResponse.status}` : parsedRelay.detail;
     } catch (err) {
       if (err instanceof Error && err.message.startsWith('Archidekt returned HTTP')) {
         throw err;
@@ -420,7 +542,7 @@ async function fetchArchidektProfilePage(
   }
 
   throw new Error(
-    `Could not fetch Archidekt profile @${username} (${lastFailureDetail}). Make sure the username is valid and the profile has public decks.`
+    `Could not fetch Archidekt profile @${safeUsername} (${sanitizeImportText(lastFailureDetail, 200)}). Make sure the username is valid and the profile has public decks.`
   );
 }
 
@@ -451,10 +573,12 @@ export async function fetchArchidektProfileDecks(
       totalCount = Math.max(0, Math.floor(pageData.count));
     }
 
+    let addedOnPage = 0;
     for (const item of results) {
       const idStr = String(item.id ?? '').trim();
       if (!PURE_DECK_ID_REGEX.test(idStr) || seenIds.has(idStr)) continue;
       seenIds.add(idStr);
+      addedOnPage += 1;
 
       const deckFormat =
         typeof item.deckFormat === 'number' && Number.isFinite(item.deckFormat)
@@ -482,7 +606,7 @@ export async function fetchArchidektProfileDecks(
         deckFormat,
         isCommander: deckFormat === ARCHIDEKT_COMMANDER_FORMAT_ID,
         colorIdentity,
-        featuredImageUrl: sanitizeHttpImageUrl(item.featured),
+        featuredImageUrl: sanitizeHttpsImageUrl(item.featured || item.customFeatured),
         updatedAt:
           typeof item.updatedAt === 'string' && item.updatedAt.trim()
             ? item.updatedAt.trim()
@@ -491,7 +615,8 @@ export async function fetchArchidektProfileDecks(
       });
     }
 
-    if (!pageData.next || results.length === 0) {
+    const hasNext = typeof pageData.next === 'string' && pageData.next.trim().length > 0;
+    if (!hasNext || results.length === 0 || addedOnPage === 0) {
       break;
     }
     if (page === MAX_PROFILE_PAGES) {
@@ -509,12 +634,14 @@ export async function fetchArchidektProfileDecks(
 
 function deriveDeckColorIdentity(commanders: DeckCardEntry[], cards: DeckCardEntry[]): ManaColor[] {
   const identitySet = new Set<ManaColor>();
-  for (const cmd of commanders) {
-    for (const c of cmd.card?.colorIdentity ?? []) {
-      identitySet.add(c);
+  const hasResolvedCommander = commanders.some((c) => Boolean(c.card));
+  if (hasResolvedCommander) {
+    for (const cmd of commanders) {
+      for (const c of cmd.card?.colorIdentity ?? []) {
+        identitySet.add(c);
+      }
     }
-  }
-  if (identitySet.size === 0) {
+  } else {
     for (const entry of cards) {
       for (const c of entry.card?.colorIdentity ?? []) {
         identitySet.add(c);
@@ -524,8 +651,11 @@ function deriveDeckColorIdentity(commanders: DeckCardEntry[], cards: DeckCardEnt
   return WUBRG_ORDER.filter((c) => identitySet.has(c));
 }
 
-function deriveCoverImageUrl(commanders: DeckCardEntry[], fallbackUrl?: string): string | undefined {
-  const firstCmd = commanders[0]?.card;
+function deriveCoverImageUrl(commanders: DeckCardEntry[]): string | undefined {
+  const lead = commanders[0];
+  if (!lead) return undefined;
+
+  const firstCmd = lead.card;
   if (firstCmd) {
     const candidates = [
       firstCmd.imageUris?.artCrop,
@@ -535,14 +665,16 @@ function deriveCoverImageUrl(commanders: DeckCardEntry[], fallbackUrl?: string):
       firstCmd.imageUris?.small,
     ];
     for (const candidate of candidates) {
-      const safe = sanitizeHttpImageUrl(candidate);
+      const safe = sanitizeHttpsImageUrl(candidate);
       if (safe) return safe;
     }
     if (firstCmd.name) {
       return getScryfallImageUris(firstCmd.name).artCrop;
     }
   }
-  return sanitizeHttpImageUrl(fallbackUrl);
+
+  const fallbackName = lead.cardName.trim();
+  return fallbackName ? getScryfallImageUris(fallbackName).artCrop : undefined;
 }
 
 function countCardsByLowerName(
@@ -556,6 +688,14 @@ function countCardsByLowerName(
     counts.set(key, (counts.get(key) ?? 0) + Math.max(0, entry.quantity));
   }
   return counts;
+}
+
+function getCommanderSignature(commanders: DeckCardEntry[]): string {
+  return commanders
+    .map((c) => `${c.cardName.trim().toLowerCase()}:${Math.max(0, c.quantity)}`)
+    .filter((entry) => !entry.startsWith(':'))
+    .sort()
+    .join('|');
 }
 
 export interface BuildDeckFromImportParams {
@@ -589,7 +729,7 @@ export function buildDeckFromImportResult(params: BuildDeckFromImportParams): De
     commanders: imported.commanders,
     cards: imported.cards,
     customCategories,
-    sourceUrl: imported.sourceUrl,
+    sourceUrl: canonicalizeArchidektSourceUrl(imported.sourceUrl),
     colorIdentity: deriveDeckColorIdentity(imported.commanders, imported.cards),
     coverImageUrl: deriveCoverImageUrl(imported.commanders),
     createdAt: now,
@@ -602,6 +742,7 @@ export interface MergeRefreshedDeckResult {
   addedCards: number;
   removedCards: number;
   changedCards: number;
+  commanderChanged: boolean;
 }
 
 /**
@@ -631,6 +772,8 @@ export function mergeRefreshedDeck(
     }
   }
   const changedCards = addedCards + removedCards;
+  const commanderChanged =
+    getCommanderSignature(existing.commanders) !== getCommanderSignature(imported.commanders);
 
   const customCategories = Array.from(
     new Set([
@@ -654,9 +797,11 @@ export function mergeRefreshedDeck(
     commanders: imported.commanders,
     cards: imported.cards,
     customCategories,
-    sourceUrl: imported.sourceUrl ?? existing.sourceUrl,
+    sourceUrl:
+      canonicalizeArchidektSourceUrl(imported.sourceUrl) ??
+      canonicalizeArchidektSourceUrl(existing.sourceUrl),
     colorIdentity: deriveDeckColorIdentity(imported.commanders, imported.cards),
-    coverImageUrl: deriveCoverImageUrl(imported.commanders, existing.coverImageUrl),
+    coverImageUrl: deriveCoverImageUrl(imported.commanders),
     createdAt: existing.createdAt,
     updatedAt: now,
   };
@@ -666,6 +811,7 @@ export function mergeRefreshedDeck(
     addedCards,
     removedCards,
     changedCards,
+    commanderChanged,
   };
 }
 
@@ -675,9 +821,13 @@ export function formatRefreshSummary(result: MergeRefreshedDeckResult): string {
     result.deck.commanders.reduce((sum, c) => sum + c.quantity, 0) +
     result.deck.cards.reduce((sum, c) => sum + c.quantity, 0);
   if (result.addedCards === 0 && result.removedCards === 0) {
+    if (result.commanderChanged) {
+      return `Refreshed from Archidekt — commander updated (${totalCards} cards)`;
+    }
     return `Refreshed from Archidekt — already up to date (${totalCards} cards)`;
   }
-  return `Refreshed from Archidekt (+${result.addedCards} added, -${result.removedCards} removed, ${totalCards} cards)`;
+  const cmdNote = result.commanderChanged ? ', commander updated' : '';
+  return `Refreshed from Archidekt (+${result.addedCards} added, -${result.removedCards} removed${cmdNote}, ${totalCards} cards)`;
 }
 
 interface ArchidektApiCategory {
@@ -814,7 +964,7 @@ function isValidArchidektDeckPayload(value: unknown): value is ArchidektApiDeckR
 
 function extractHttpStatusFromWarning(warning?: string): number | null {
   if (!warning) return null;
-  const m = warning.match(/\b(401|403|404|410|429|500|502|503)\b/);
+  const m = warning.match(/\b(400|401|403|404|410|429|500|502|503|504|52[0-6])\b/);
   return m ? parseInt(m[1], 10) : null;
 }
 
@@ -844,7 +994,15 @@ async function parseArchidektResponseBody(
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    return { kind: 'not_archidekt_json', detail: 'invalid JSON response' };
+    const extractedJson = extractJsonObjectFromText(trimmed);
+    if (!extractedJson) {
+      return { kind: 'not_archidekt_json', detail: 'invalid JSON response' };
+    }
+    try {
+      parsed = JSON.parse(extractedJson);
+    } catch {
+      return { kind: 'not_archidekt_json', detail: 'invalid JSON response' };
+    }
   }
 
   if (parsed && typeof parsed === 'object') {
@@ -858,48 +1016,71 @@ async function parseArchidektResponseBody(
         httpStatus?: number;
       };
       const warningStatus = extractHttpStatusFromWarning(dataObj.warning);
+      const relayHttpStatus =
+        typeof dataObj.httpStatus === 'number' && dataObj.httpStatus >= 400
+          ? dataObj.httpStatus
+          : null;
+      const upstreamStatus = warningStatus ?? relayHttpStatus;
       const innerText = typeof dataObj.content === 'string' ? dataObj.content.trim() : '';
 
-      if (innerText.startsWith('{')) {
-        try {
-          const inner = JSON.parse(innerText) as unknown;
-          if (isValidArchidektDeckPayload(inner)) {
-            return { kind: 'ok', data: inner };
-          }
-          const innerRecord =
-            inner && typeof inner === 'object' ? (inner as Record<string, unknown>) : null;
-          if (innerRecord && typeof innerRecord.error === 'string' && innerRecord.error.trim()) {
-            return {
-              kind: 'upstream_error',
-              status: warningStatus ?? (typeof dataObj.httpStatus === 'number' ? dataObj.httpStatus : 404),
-              message: innerRecord.error.trim(),
-            };
-          }
-        } catch {
-          // Fall through to warning check
-        }
-      } else if (innerText.startsWith('<')) {
+      if (innerText.startsWith('<')) {
         const htmlDeck = extractArchidektDeckFromHtml(innerText);
         if (htmlDeck && Array.isArray(htmlDeck.cards)) {
           return { kind: 'ok', data: htmlDeck };
         }
+      } else {
+        const innerJsonText = extractJsonObjectFromText(innerText);
+        if (innerJsonText) {
+          try {
+            const inner = JSON.parse(innerJsonText) as unknown;
+            if (isValidArchidektDeckPayload(inner) && upstreamStatus === null) {
+              return { kind: 'ok', data: inner };
+            }
+            const innerRecord =
+              inner && typeof inner === 'object' ? (inner as Record<string, unknown>) : null;
+            const innerErr = innerRecord ? extractRecordErrorMessage(innerRecord) : null;
+            if (innerErr) {
+              return {
+                kind: 'upstream_error',
+                status: upstreamStatus ?? 404,
+                message: innerErr,
+              };
+            }
+          } catch {
+            // Fall through to status check
+          }
+        }
       }
 
-      if (warningStatus && warningStatus >= 400) {
-        return { kind: 'upstream_error', status: warningStatus, message: dataObj.warning };
+      if (upstreamStatus !== null) {
+        return {
+          kind: 'upstream_error',
+          status: upstreamStatus,
+          message: sanitizeImportText(dataObj.warning ?? `Upstream HTTP ${upstreamStatus}`, 200),
+        };
       }
       return { kind: 'not_archidekt_json', detail: 'relay response did not contain deck JSON' };
+    }
+
+    if (typeof record.code === 'number' && record.code >= 400) {
+      const relayErr = extractRecordErrorMessage(record) ?? `Relay HTTP ${record.code}`;
+      return {
+        kind: 'upstream_error',
+        status: record.code,
+        message: relayErr,
+      };
     }
 
     if (isValidArchidektDeckPayload(parsed)) {
       return { kind: 'ok', data: parsed };
     }
 
-    if (typeof record.error === 'string' && record.error.trim()) {
+    const topErr = extractRecordErrorMessage(record);
+    if (topErr) {
       return {
         kind: 'upstream_error',
         status: response.status >= 400 ? response.status : 404,
-        message: record.error.trim(),
+        message: topErr,
       };
     }
   }
@@ -932,7 +1113,7 @@ async function fetchArchidektDeckData(deckId: string): Promise<ArchidektApiDeckR
     }
     if (parsed.kind === 'upstream_error') {
       throw new Error(
-        `Archidekt returned HTTP ${parsed.status} for deck #${deckId}${parsed.message ? ` (${parsed.message})` : ''}. Make sure the deck is public, or use Extras → Export Deck → Text and paste it in the "Paste Archidekt Decklist Text" tab.`
+        `Archidekt returned HTTP ${parsed.status} for deck #${deckId}${parsed.message ? ` (${parsed.message})` : ''}. Make sure the deck is public, or use Extras → Export Deck → Text and paste it in the "Decklist Text" tab.`
       );
     }
     if (!primaryResponse.ok && primaryResponse.status !== 404) {
@@ -957,12 +1138,10 @@ async function fetchArchidektDeckData(deckId: string): Promise<ArchidektApiDeckR
       }
       if (parsedRelay.kind === 'upstream_error') {
         throw new Error(
-          `Archidekt returned HTTP ${parsedRelay.status} for deck #${deckId}${parsedRelay.message ? ` (${parsedRelay.message})` : ''}. Make sure the deck is public, or use Extras → Export Deck → Text and paste it in the "Paste Archidekt Decklist Text" tab.`
+          `Archidekt returned HTTP ${parsedRelay.status} for deck #${deckId}${parsedRelay.message ? ` (${parsedRelay.message})` : ''}. Make sure the deck is public, or use Extras → Export Deck → Text and paste it in the "Decklist Text" tab.`
         );
       }
-      if (!relayResponse.ok) {
-        lastFailureDetail = `HTTP ${relayResponse.status}`;
-      }
+      lastFailureDetail = !relayResponse.ok ? `HTTP ${relayResponse.status}` : parsedRelay.detail;
     } catch (err) {
       if (err instanceof Error && err.message.startsWith('Archidekt returned HTTP')) {
         throw err;
@@ -974,7 +1153,7 @@ async function fetchArchidektDeckData(deckId: string): Promise<ArchidektApiDeckR
   }
 
   throw new Error(
-    `Could not fetch Archidekt deck #${deckId} (${lastFailureDetail}). Tip: In Archidekt, choose Extras → Export Deck → Text and paste it into the "Paste Archidekt Decklist Text" tab.`
+    `Could not fetch Archidekt deck #${deckId} (${sanitizeImportText(lastFailureDetail, 200)}). Tip: In Archidekt, choose Extras → Export Deck → Text and paste it into the "Decklist Text" tab.`
   );
 }
 

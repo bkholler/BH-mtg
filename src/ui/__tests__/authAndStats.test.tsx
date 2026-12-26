@@ -341,9 +341,12 @@ describe('DeckbuilderView', () => {
     // Open Archidekt Import Modal
     fireEvent.click(screen.getByRole('button', { name: /Import from Archidekt/i }));
     expect(screen.getByRole('dialog', { name: /Import from Archidekt/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Deck URL \/ ID/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Archidekt Profile/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Decklist Text/i })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /Deck URL \/ ID/i })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+    expect(screen.getByRole('tab', { name: /Archidekt Profile/i })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /Decklist Text/i })).toBeInTheDocument();
   });
 
   it('opens Alt-Art printing picker modal and persists chosen printing onto the deck', async () => {
