@@ -9,9 +9,8 @@ import type {
 export const PUZZLE_PROGRESS_STORAGE_KEY = 'bh-mtg.puzzle-progress.v1';
 
 export interface DailyCompletionEntry {
-  easy?: boolean;
-  medium?: boolean;
   hard?: boolean;
+  brutal?: boolean;
   /** Puzzle IDs solved on this UTC date (daily or archive). */
   solvedIds?: string[];
 }
@@ -53,7 +52,7 @@ function parseUtcDateToDayNumber(dateIso: string): number | null {
 }
 
 function hasDailyCompletion(entry: DailyCompletionEntry | undefined): boolean {
-  return Boolean(entry && (entry.easy || entry.medium || entry.hard));
+  return Boolean(entry && (entry.hard || entry.brutal));
 }
 
 function computeStreaks(
@@ -133,9 +132,8 @@ function normalizeProgress(raw: unknown): PuzzleProgress {
         ? e.solvedIds.filter((x): x is string => typeof x === 'string')
         : undefined;
       dailyCompletions[dateKey] = {
-        easy: e.easy === true ? true : undefined,
-        medium: e.medium === true ? true : undefined,
         hard: e.hard === true ? true : undefined,
+        brutal: e.brutal === true ? true : undefined,
         solvedIds: solvedIds && solvedIds.length > 0 ? Array.from(new Set(solvedIds)) : undefined,
       };
     }
@@ -194,10 +192,9 @@ export function getSolvedTodayCount(
 ): number {
   const entry = progress.dailyCompletions[daily.dateIso];
   let count = 0;
-  const tiers: Array<{ key: PuzzleDifficulty; puzzle: PuzzleDefinition | null }> = [
-    { key: 'easy', puzzle: daily.easy },
-    { key: 'medium', puzzle: daily.medium },
+  const tiers: Array<{ key: PuzzleDifficulty; puzzle: PuzzleDefinition }> = [
     { key: 'hard', puzzle: daily.hard },
+    { key: 'brutal', puzzle: daily.brutal },
   ];
   for (const { key, puzzle } of tiers) {
     if (!puzzle) continue;
@@ -227,14 +224,11 @@ export function computeNextPuzzleProgress(
     solvedIds: nextSolvedIds,
   };
 
-  if (daily.easy && puzzle.id === daily.easy.id) {
-    nextDay.easy = true;
-  }
-  if (daily.medium && puzzle.id === daily.medium.id) {
-    nextDay.medium = true;
-  }
   if (daily.hard && puzzle.id === daily.hard.id) {
     nextDay.hard = true;
+  }
+  if (daily.brutal && puzzle.id === daily.brutal.id) {
+    nextDay.brutal = true;
   }
 
   const dailyCompletions: Record<string, DailyCompletionEntry> = {
@@ -298,16 +292,15 @@ export function pickNextPuzzle(
   daily: DailyPuzzleSet,
   progress: PuzzleProgress
 ): PuzzleDefinition | null {
-  // 1. Prefer the next puzzle not yet solved today in today's Daily Trio (Easy -> Medium -> Hard)
+  // 1. Prefer the next puzzle not yet solved today in today's Daily Duo (Hard -> Brutal)
   const entry = progress.dailyCompletions[daily.dateIso];
-  const dailyTiers: Array<{ key: PuzzleDifficulty; puzzle: PuzzleDefinition | null }> = [
-    { key: 'easy', puzzle: daily.easy },
-    { key: 'medium', puzzle: daily.medium },
+  const dailyTiers: Array<{ key: PuzzleDifficulty; puzzle: PuzzleDefinition }> = [
     { key: 'hard', puzzle: daily.hard },
+    { key: 'brutal', puzzle: daily.brutal },
   ];
   const unsolvedDaily = dailyTiers.find(
     ({ key, puzzle }) =>
-      puzzle !== null && puzzle.id !== currentPuzzle.id && !Boolean(entry?.[key])
+      puzzle.id !== currentPuzzle.id && !Boolean(entry?.[key])
   )?.puzzle;
   if (unsolvedDaily) return unsolvedDaily;
 

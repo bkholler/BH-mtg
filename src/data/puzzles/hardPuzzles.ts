@@ -55,10 +55,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
   // =========================================================================
   {
     id: 'hard-01',
-    title: 'Tide of Unbound Mana',
+    title: 'Rising Tide',
     difficulty: 'hard',
     theme: 'High Tide Untap Mana Engine',
-    summary: 'Two opponents cling to 11 life behind colossal walls while you hold zero attackers—supercharge your Islands with High Tide instead.',
+    summary: 'Two opponents cling to 11 life behind colossal walls while you control zero creatures. Find lethal before the turn ends.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -126,10 +126,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-02',
-    title: 'Threshold of the Coffers',
+    title: 'Shallow Grave, Deep Vault',
     difficulty: 'hard',
     theme: 'Threshold Cabal Ritual + Urborg Coffers',
-    summary: 'Your graveyard holds only 4 cards—3 shy of Threshold—and your Cabal Coffers sees barely two Swamps.',
+    summary: 'Two opponents sit at 33 life while your graveyard holds only four cards and your lands look far short of lethal.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -195,10 +195,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-03',
-    title: 'Citadel of Ten Sacrifices',
+    title: 'The Citadel’s Price',
     difficulty: 'hard',
     theme: 'Chatterfang + Parallel Lives + Bolas’s Citadel',
-    summary: 'Three Commander opponents sit at 20 life each behind insurmountable blockers, but Bolas’s Citadel hungers for ten offerings.',
+    summary: 'Three Commander opponents sit at 20 life each behind towering blockers while you hold only two small tokens on the battlefield.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -268,10 +268,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-04',
-    title: 'Veyran’s Ritual Storm',
+    title: 'Sparks in the Storm',
     difficulty: 'hard',
     theme: 'Trigger Doubler + Birgi/Storm-Kiln Storm',
-    summary: 'You hold a fistful of red rituals and Grapeshot against two sturdy opponents—order your engine pieces or run dry.',
+    summary: 'Two opponents sit at 25 and 20 life while your hand holds a volatile cluster of spells and only four lands sit untapped.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -330,10 +330,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-05',
-    title: 'Dramatic Elfball Crescendo',
+    title: 'Emerald Crescendo',
     difficulty: 'hard',
     theme: 'Elf Mana Engine + Dramatic Reversal + Finale Craterhoof',
-    summary: 'Two opponents sit behind sturdy walls at 11 and 10 life. Sequence your Elves BEFORE tapping your big mana producers and untapping with Dramatic Reversal.',
+    summary: 'Two opponents sit behind sturdy walls at 11 and 10 life while you control only three lands and a modest green board.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -410,10 +410,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
   // =========================================================================
   {
     id: 'hard-06',
-    title: 'The Blood-Bond Cascade',
+    title: 'Blood Debt',
     difficulty: 'hard',
     theme: 'Vito + Exquisite Blood Infinite Drain',
-    summary: 'Avacyn protects your opponent at 9 life, and you have just enough fast mana to assemble ONE half of the classic black combo—choose wisely.',
+    summary: 'Avacyn and Wall of Omens guard your opponent at 9 life while your board holds zero attackers and tight mana.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -469,10 +469,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-07',
-    title: 'Heliod’s Radiant Sharpshooter',
+    title: 'Halved by the Raider',
     difficulty: 'hard',
     theme: 'Heliod + Archangel of Thune + Sharpshooter vs. Vorinclex',
-    summary: 'Your opponent’s Vorinclex cuts all your +1/+1 counters in half (down to zero!) while three tokens guard the ground.',
+    summary: 'Your opponent sits at 20 life behind Vorinclex and three Soldier tokens while you control only three Plains.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -577,10 +577,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-08',
-    title: 'Parun vs. Sheoldred’s Tax',
+    title: 'Parun’s Razor Edge',
     difficulty: 'hard',
     theme: 'Niv-Mizzet + Veyran Survival Burn Chain',
-    summary: 'You sit at just 5 life beneath an opposing Sheoldred, the Apocalypse—chaining card draw right now will drain you to zero before your spells resolve.',
+    summary: 'You cling to 5 life across from a 22-life opponent controlling Sheoldred, the Apocalypse. One careless draw ends your game.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -636,10 +636,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-09',
-    title: 'Kiki-Jiki’s Conscripted Legion',
+    title: 'After the Dust Settles',
     difficulty: 'hard',
     theme: 'Postcombat Main Rituals + Terror of the Peaks + Kiki-Conscripts Combo',
-    summary: 'Combat has already ended in your Postcombat Main Phase, so hasty tokens cannot attack. Chain exact ritual mana to deploy Terror of the Peaks before starting the Kiki-Conscripts loop!',
+    summary: 'Combat has already ended in your Postcombat Main Phase, leaving only two Mountains untapped against a 12-life opponent behind Avacyn.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'postcombat_main',
@@ -696,10 +696,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-10',
-    title: 'Dualcaster’s Stack Echo',
+    title: 'Echoes on the Stack',
     difficulty: 'hard',
     theme: 'Hold Priority + Dualcaster Mage Spell Copy',
-    summary: 'A single copy of Gray Merchant of Asphodel falls far short—boost your black devotion FIRST, then hold priority on the stack to copy your own Twinflame!',
+    summary: 'Two opponents sit at 14 life behind Avacyn and Elder Gargaroth while you control four lands and a single creature.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -758,10 +758,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-11',
-    title: 'Godo’s Endless Warlord',
+    title: 'Count to Eleven',
     difficulty: 'hard',
     theme: 'cEDH 11-Mana Godo + Helm of the Host',
-    summary: 'Godo waits in the Command Zone with Helm of the Host buried in your library. Count the classic 11-mana red ritual sequence to sweep both seats.',
+    summary: 'Two opponents sit at 6 life (one holding five cards in hand) while your Commander waits in the Command Zone and Helm of the Host lies in your library.',
     objective: 'Win the game this turn.',
     turnNumber: 5,
     initialStep: 'precombat_main',
@@ -877,10 +877,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-12',
-    title: 'Venomous Sharpshooter Wipe',
+    title: 'Four Walls of Steel',
     difficulty: 'hard',
     theme: 'Shadowspear + Goblin Sharpshooter + Basilisk Collar',
-    summary: 'Avacyn grants your opponent’s four massive blockers Indestructible. Strip their armor, lace Sharpshooter with venom, and clear the entire field.',
+    summary: 'Your opponent sits at 13 life behind Avacyn, Gigantosaurus, Elder Gargaroth, and Hornet Queen while you control just three Swamps.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -961,10 +961,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
   // =========================================================================
   {
     id: 'hard-13',
-    title: 'Panharmonicon Devotion Engine',
+    title: 'Devotion at Twenty-Eight',
     difficulty: 'hard',
     theme: 'Panharmonicon + Gray Merchant + Reanimate Loop',
-    summary: 'Three opponents sit comfortably at 28 life behind towering blockers. Double your black devotion triggers—and reuse Gray Merchant—using every single drop of mana.',
+    summary: 'Three opponents sit comfortably at 28 life each behind towering blockers while you hold zero attackers on board.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -1037,10 +1037,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-14',
-    title: 'Kokusho’s Triple Requiem',
+    title: 'Evening Star’s Requiem',
     difficulty: 'hard',
     theme: 'Zero-X Meathook + Kokusho Sac/Reanimate Chain',
-    summary: 'Two opponents stand at 18 life behind impenetrable defenses. Sequence your sweeper at X=0 and chain two reanimation spells to drain both seats to zero.',
+    summary: 'Two opponents stand at 18 life behind massive blockers while you sit at 8 life with four Swamps and a single Dragon.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -1122,10 +1122,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-15',
-    title: 'Exponential Squirrel Storm',
+    title: 'Swarm at Thirty-Four',
     difficulty: 'hard',
     theme: 'Doubling Season + Chatterfang + Second Harvest',
-    summary: 'Three opponents sit at 34 life each. Use Ashnod’s Altar to bootstrap Doubling Season and Chatterfang BEFORE unleashing your token explosion.',
+    summary: 'Three opponents sit at 34 life each behind colossal defenses while you control three 1/1 Goblins and eight lands.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -1217,10 +1217,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-16',
-    title: 'Triple Combat Warleader',
+    title: 'Forty Life, One Turn',
     difficulty: 'hard',
     theme: 'Aurelia + Isshin Triple Combat (Exact 21 Commander Damage)',
-    summary: 'Table Boss sits at 40 life behind Elder Gargaroth while Pod Rival hides at 18 life behind Wall of Omens. Two combats aren’t enough—unlock three!',
+    summary: 'Table Boss sits at 40 life behind Elder Gargaroth while Pod Rival waits at 18 life behind Wall of Omens.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -1321,10 +1321,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-17',
-    title: 'Twin Peaks of Terror',
+    title: 'Peaks of Terror',
     difficulty: 'hard',
     theme: 'Panharmonicon + Twinflame + Terror of the Peaks + Ghalta',
-    summary: 'Two opponents sit at 34 and 24 life behind giant walls. Multiply your Terror of the Peaks triggers BEFORE slamming a two-mana Ghalta!',
+    summary: 'Two opponents sit at 34 and 24 life behind giant blockers while you control six lands, Sol Ring, and two creatures.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -1383,10 +1383,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
   // =========================================================================
   {
     id: 'hard-18',
-    title: 'Bog Before the Living Dead',
+    title: 'Crowded Graveyards',
     difficulty: 'hard',
     theme: 'Bojuka Bog Graveyard Hate + Living Death',
-    summary: 'Your opponent’s graveyard is packed with Avacyn, Hornet Queen, and Elder Gargaroth—casting Living Death prematurely hands them the game!',
+    summary: 'Your opponent sits at 10 life with three blockers in play and three massive threats waiting in their graveyard.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -1447,10 +1447,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-19',
-    title: 'Entomb, Witness & Reanimate',
+    title: 'Echoes from the Grave',
     difficulty: 'hard',
     theme: 'Golgari Graveyard Toolbox (Entomb + Reanimate + Animate Dead + Eternal Witness)',
-    summary: 'Gray Merchant of Asphodel is still sitting in your library while two opponents guard 21 life each. Tutor, reanimate, sacrifice, and loop it THREE times!',
+    summary: 'Two opponents sit at 21 life behind Avacyn and Elder Gargaroth while Gray Merchant of Asphodel remains buried in your library.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -1536,10 +1536,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-20',
-    title: 'Meathook Aristocrats Wipe',
+    title: 'Crowded Table, Tight Mana',
     difficulty: 'hard',
     theme: 'Mayhem Devil + Ashnod’s Altar + The Meathook Massacre',
-    summary: 'All three Commander opponents cling to 16 life across a crowded table. Choose the right sweeper, fuel X with Ashnod’s Altar, and stack your death triggers.',
+    summary: 'All three Commander opponents cling to 16 life across a crowded table while you hold five lands and a delicate board.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -1614,10 +1614,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-21',
-    title: 'Clamping into the Combo',
+    title: 'Digging in the Dark',
     difficulty: 'hard',
     theme: 'Skullclamp + Pitiless Plunderer + Ashnod’s Altar',
-    summary: 'Your hand holds only a decoy Shock, yet you know your top four library cards are Dark Ritual, Lotus Petal, Sol Ring, and Exsanguinate. Dig for them without wasting your tokens!',
+    summary: 'Two opponents sit at 11 life behind massive walls. Your hand holds only Shock, and your library’s top four cards are Dark Ritual, Lotus Petal, Sol Ring, and Exsanguinate.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -1721,10 +1721,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-22',
-    title: 'Morbid Slip Through Elesh Norn',
+    title: 'Under the Cenobite’s Gaze',
     difficulty: 'hard',
     theme: 'Morbid Tragic Slip vs. Avacyn + Elesh Norn Lock',
-    summary: 'Avacyn grants Elesh Norn Indestructible while Elesh Norn shrinks your team by -2/-2. Crack the lock in the exact legal order!',
+    summary: 'Your opponent sits at 9 life behind both Avacyn, Angel of Hope and Elesh Norn, Grand Cenobite while you hold only three Swamps.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -1795,10 +1795,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
   // =========================================================================
   {
     id: 'hard-23',
-    title: 'Strip the Indestructible Aegis',
+    title: 'The Indestructible Aegis',
     difficulty: 'hard',
     theme: 'Shadowspear Strip + Heroic Intervention + Wrath of God',
-    summary: 'Avacyn shields your opponent’s army with Indestructible while Carnage Tyrant shrugs off targeted removal with Hexproof.',
+    summary: 'Your opponent sits at 12 life behind Avacyn, Carnage Tyrant, and Hornet Queen while you control seven lands and two heavy hitters.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -1860,10 +1860,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-24',
-    title: 'Bait the Blue Mage',
+    title: 'Open Islands',
     difficulty: 'hard',
     theme: 'Counterspell Baiting & Multi-Opponent Trample Split',
-    summary: 'The Blue Control Mage holds two untapped Islands and Counterspell while Pod Rival waits at 8 life. Jamming Overrun straight into open blue mana loses the game.',
+    summary: 'The Blue Control Mage holds two untapped Islands and live countermagic at 13 life while Pod Rival sits at 8 life behind Savannah Lions.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -1931,10 +1931,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-25',
-    title: 'Free Guardianship Counterwar',
+    title: 'Four Untapped Islands',
     difficulty: 'hard',
     theme: '5-Spell Commander Counterwar + Veyran Magecraft + Fiery Emancipation',
-    summary: 'The Blue Control Mage holds FOUR untapped Islands with BOTH Counterspell AND Negate in hand! Win a 5-spell stack war where every counterspell also pumps your Commander for exact lethal.',
+    summary: 'The Blue Control Mage sits at 24 life behind Avacyn with four untapped Islands and live stack interaction waiting in hand.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -2005,7 +2005,7 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
     title: 'The 51-Life Razor’s Edge',
     difficulty: 'hard',
     theme: 'Self-Pump Swords to Plowshares + Aetherflux Reservoir Math',
-    summary: 'Your opponent sits at 50 life behind Avacyn while you sit at 35 life with Aetherflux Reservoir. Activating Reservoir at 50 life kills YOU—find a way to cross 51!',
+    summary: 'Your opponent sits at 50 life behind Avacyn and Wall of Omens while you sit at 35 life with three lands and Aetherflux Reservoir.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -2066,10 +2066,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-27',
-    title: 'Snap Your Own Merchant',
+    title: 'Merchant’s Second Encore',
     difficulty: 'hard',
     theme: 'High Tide + Self-Snap ETB Reuse + Devotion Boost',
-    summary: 'Gray Merchant of Asphodel is already sitting on your battlefield while two opponents wait at 9 life behind Avacyn and Elder Gargaroth.',
+    summary: 'Two opponents sit at 9 life behind Avacyn and Elder Gargaroth while your board holds five lands and a lone Gray Merchant.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -2137,10 +2137,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
   // =========================================================================
   {
     id: 'hard-28',
-    title: 'Vorinclex’s Phyrexian Contagion',
+    title: 'Zero to Ten',
     difficulty: 'hard',
     theme: 'Vorinclex Poison & Proliferate Doubling + Flux Channeler',
-    summary: 'All three Commander opponents sit untouched at 40 life and ZERO poison counters. Cast your counter doubler first and infect the entire table from 0 to 10 in one turn!',
+    summary: 'All three Commander opponents sit untouched at 40 life and zero poison counters behind massive blockers.',
     objective: 'Win via 10 Poison Counters on all three opponents this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -2210,10 +2210,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-29',
-    title: 'Thrummingbird’s Double Contagion',
+    title: 'Reach in the Skies',
     difficulty: 'hard',
     theme: 'Zero-to-Ten Poison Sequencing (Prologue + Flux Channeler + Inexorable Tide + Double Strike Thrummingbird)',
-    summary: 'Your opponent sits completely healthy at 40 life and 0 poison behind a Reach Elder Gargaroth. Order your first poison counter BEFORE your proliferate engines and double up Thrummingbird in the air!',
+    summary: 'Your opponent sits untouched at 40 life and zero poison behind Elder Gargaroth and Wall of Omens.',
     objective: 'Win via 10 Poison Counters this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -2287,10 +2287,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
   // =========================================================================
   {
     id: 'hard-30',
-    title: 'Sword & Assault Endless Combat',
+    title: 'Two Colors, Two Seats',
     difficulty: 'hard',
     theme: 'Sword of Feast and Famine Protection + Untap + Karlach Extra Combat',
-    summary: 'Two opponents stand at 14 life each behind color-coded walls, and you have just enough mana for ONE combat—unless Sword of Feast and Famine untaps your lands!',
+    summary: 'Two opponents sit at 14 life each behind different blockers while you control six lands, Sunhome, and a single warrior.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -2378,10 +2378,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-31',
-    title: 'Chandra’s Lifelink Ignition',
+    title: 'Fourteen Life Against Fifty',
     difficulty: 'hard',
     theme: 'Ghalta Cost-Reduction Pump + Lifelink Chandra’s Ignition + Aetherflux Reservoir',
-    summary: 'You sit at just 14 life—nowhere near enough to fire Aetherflux Reservoir—and Ghalta is stuck in hand at 7 total power on board while three opponents tower at 15, 15, and 50 life!',
+    summary: 'You sit at 14 life across from three opponents at 15, 15, and 50 life with limited mana and an Aetherflux Reservoir on board.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -2467,7 +2467,7 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
     title: 'Three Paths to Victory',
     difficulty: 'hard',
     theme: '4-Player Pod Triple Wincon (21 Commander + 10 Poison + 0 Life)',
-    summary: 'Three Commander opponents—each vulnerable to a completely different rule of Magic! Eliminate one by 21 Commander Damage, one by 10 Poison, and one by 0 Life in a single turn.',
+    summary: 'Three Commander opponents sit at wildly different life, poison, and commander-damage totals behind tailored blockers.',
     objective: 'Eliminate all three opponents via three different win conditions this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -2556,10 +2556,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-33',
-    title: 'Warleader’s Stolen Triple Assault',
+    title: 'Borrowed Wings',
     difficulty: 'hard',
     theme: 'CR 800.4a Elimination Order + Aurelia & Isshin Triple Combat',
-    summary: 'Under Commander multiplayer rules (CR 800.4a), eliminating Table Boss too early causes their stolen Zetalpa, Primal Dawn to leave the game immediately—sequence your three Vigilance combats to survive the rule!',
+    summary: 'Table Boss sits at 29 life with Zetalpa, Primal Dawn while Pod Rival guards 25 life behind Vampire Nighthawk. Remember how multiplayer ownership rules behave when a player leaves the game.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',

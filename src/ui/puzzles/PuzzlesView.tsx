@@ -2,7 +2,6 @@ import { useMemo, useState } from 'react';
 import {
   Calendar,
   CheckCircle2,
-  Clock,
   Flame,
   Play,
   Puzzle,
@@ -14,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import type { PuzzleDefinition, PuzzleDifficulty } from '@/types';
-import { ALL_PUZZLES, EASY_PUZZLES, HARD_PUZZLES, MEDIUM_PUZZLES, getDailyPuzzles } from '@/data';
+import { ALL_PUZZLES, BRUTAL_PUZZLES, HARD_PUZZLES, getDailyPuzzles } from '@/data';
 import {
   getEffectiveStreak,
   getSolvedTodayCount,
@@ -48,29 +47,21 @@ export const DIFFICULTY_STYLES: Record<
     ctaText: string;
   }
 > = {
-  easy: {
-    label: 'Easy',
-    color: 'var(--status-success)',
-    softBg: 'rgba(34, 197, 94, 0.14)',
-    border: 'rgba(34, 197, 94, 0.42)',
-    ctaBg: 'var(--status-success)',
-    ctaText: '#08120c',
-  },
-  medium: {
-    label: 'Medium',
+  hard: {
+    label: 'Hard',
     color: 'var(--status-warning)',
     softBg: 'rgba(251, 191, 36, 0.14)',
     border: 'rgba(251, 191, 36, 0.44)',
     ctaBg: 'var(--status-warning)',
     ctaText: '#141004',
   },
-  hard: {
-    label: 'Hard',
-    color: 'var(--status-damage)',
-    softBg: 'rgba(248, 113, 113, 0.14)',
-    border: 'rgba(248, 113, 113, 0.44)',
-    ctaBg: 'var(--status-damage)',
-    ctaText: '#180909',
+  brutal: {
+    label: 'Brutal',
+    color: '#f43f5e',
+    softBg: 'rgba(244, 63, 94, 0.16)',
+    border: 'rgba(244, 63, 94, 0.48)',
+    ctaBg: '#f43f5e',
+    ctaText: '#ffffff',
   },
 };
 
@@ -87,10 +78,14 @@ function getHighlightCardNames(puzzle: PuzzleDefinition, limit = 3): string[] {
   return names;
 }
 
-function puzzleMatchesQuery(puzzle: PuzzleDefinition, normalizedQuery: string): boolean {
+function puzzleMatchesQuery(
+  puzzle: PuzzleDefinition,
+  normalizedQuery: string,
+  solved: boolean
+): boolean {
   if (!normalizedQuery) return true;
   if (puzzle.title.toLowerCase().includes(normalizedQuery)) return true;
-  if (puzzle.theme.toLowerCase().includes(normalizedQuery)) return true;
+  if (solved && puzzle.theme.toLowerCase().includes(normalizedQuery)) return true;
   if (puzzle.summary.toLowerCase().includes(normalizedQuery)) return true;
   if (puzzle.id.toLowerCase().includes(normalizedQuery)) return true;
   for (const c of puzzle.player.cards) {
@@ -116,9 +111,8 @@ export function PuzzlesView({ dateIso, progress: progressProp, onLaunchPuzzle }:
   const daily = useMemo(() => getDailyPuzzles(dateIso), [dateIso]);
   const dailyIdSet = useMemo(() => {
     const set = new Set<string>();
-    if (daily.easy) set.add(daily.easy.id);
-    if (daily.medium) set.add(daily.medium.id);
-    if (daily.hard) set.add(daily.hard.id);
+    set.add(daily.hard.id);
+    set.add(daily.brutal.id);
     return set;
   }, [daily]);
 
@@ -126,10 +120,7 @@ export function PuzzlesView({ dateIso, progress: progressProp, onLaunchPuzzle }:
     () => getSolvedTodayCount(progress, daily),
     [progress, daily]
   );
-  const availableDailyCount = useMemo(
-    () => [daily.easy, daily.medium, daily.hard].filter(Boolean).length,
-    [daily]
-  );
+  const availableDailyCount = 2;
   const activeStreak = useMemo(
     () => getEffectiveStreak(progress, daily.dateIso),
     [progress, daily.dateIso]
@@ -152,21 +143,19 @@ export function PuzzlesView({ dateIso, progress: progressProp, onLaunchPuzzle }:
       const solved = isPuzzleSolved(progress, puzzle.id);
       if (statusFilter === 'solved' && !solved) return false;
       if (statusFilter === 'unsolved' && solved) return false;
-      return puzzleMatchesQuery(puzzle, normalizedQuery);
+      return puzzleMatchesQuery(puzzle, normalizedQuery, solved);
     });
   }, [difficultyFilter, statusFilter, progress, normalizedQuery]);
 
-  const dailySlots: Array<{ difficulty: PuzzleDifficulty; puzzle: PuzzleDefinition | null }> = [
-    { difficulty: 'easy', puzzle: daily.easy },
-    { difficulty: 'medium', puzzle: daily.medium },
+  const dailySlots: Array<{ difficulty: PuzzleDifficulty; puzzle: PuzzleDefinition }> = [
     { difficulty: 'hard', puzzle: daily.hard },
+    { difficulty: 'brutal', puzzle: daily.brutal },
   ];
 
   const difficultyCounts: Record<DifficultyFilter, number> = {
     all: ALL_PUZZLES.length,
-    easy: EASY_PUZZLES.length,
-    medium: MEDIUM_PUZZLES.length,
     hard: HARD_PUZZLES.length,
+    brutal: BRUTAL_PUZZLES.length,
   };
 
   const hasActiveFilters =
@@ -257,25 +246,21 @@ export function PuzzlesView({ dateIso, progress: progressProp, onLaunchPuzzle }:
                   : 'var(--text-primary)',
               borderRadius: 'var(--radius-md)',
             }}
-            title={
-              availableDailyCount < 3
-                ? `${availableDailyCount} of 3 daily tiers currently available`
-                : 'Daily puzzles solved today'
-            }
+            title="Daily puzzles solved today"
           >
             <Trophy className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>{solvedTodayCount} / 3 Solved Today</span>
+            <span>{solvedTodayCount} / 2 Solved Today</span>
           </div>
         </div>
       </section>
 
-      {/* Section 1: Today's Daily Trio */}
-      <section aria-labelledby="daily-trio-heading" className="space-y-3">
+      {/* Section 1: Today's Daily Duo */}
+      <section aria-labelledby="daily-duo-heading" className="space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2">
             <Sparkles className="w-4 h-4" style={{ color: 'var(--accent-primary)' }} />
-            <h2 id="daily-trio-heading" className="text-sm sm:text-base font-semibold">
-              Today&apos;s Daily Trio
+            <h2 id="daily-duo-heading" className="text-sm sm:text-base font-semibold">
+              Today&apos;s Daily Duo
             </h2>
           </div>
           <span className="text-xs" style={{ color: 'var(--text-muted)' }}>
@@ -283,81 +268,12 @@ export function PuzzlesView({ dateIso, progress: progressProp, onLaunchPuzzle }:
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 sm:gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4">
           {dailySlots.map(({ difficulty, puzzle }) => {
             const style = DIFFICULTY_STYLES[difficulty];
-
-            if (!puzzle) {
-              return (
-                <article
-                  key={`daily-${difficulty}-empty`}
-                  data-testid={`daily-card-${difficulty}`}
-                  className="border p-4 flex flex-col justify-between gap-4 opacity-80"
-                  style={{
-                    backgroundColor: 'var(--bg-surface)',
-                    borderColor: 'var(--border-subtle)',
-                    borderRadius: 'var(--radius-lg)',
-                  }}
-                >
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className="inline-flex items-center px-2 py-0.5 text-[11px] font-bold uppercase tracking-wider border"
-                        style={{
-                          backgroundColor: style.softBg,
-                          borderColor: style.border,
-                          color: style.color,
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                      >
-                        {style.label}
-                      </span>
-                      <span
-                        className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 border"
-                        style={{
-                          backgroundColor: 'var(--bg-canvas)',
-                          borderColor: 'var(--border-subtle)',
-                          color: 'var(--text-muted)',
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                      >
-                        <Clock className="w-3 h-3" aria-hidden="true" />
-                        Coming Soon
-                      </span>
-                    </div>
-
-                    <div className="space-y-1">
-                      <h3 className="text-base font-semibold" style={{ color: 'var(--text-primary)' }}>
-                        {style.label} Daily Challenge
-                      </h3>
-                      <p className="text-xs leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
-                        {difficulty === 'medium'
-                          ? '33 multi-step Commander combo & stack-interaction puzzles are on the way.'
-                          : '33 master-level sequencing, layer, and multiplayer lethal puzzles are on the way.'}
-                      </p>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled
-                    className="w-full min-h-[40px] px-3 py-2 text-xs font-semibold flex items-center justify-center gap-1.5 border opacity-60 cursor-not-allowed"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      borderColor: 'var(--border-subtle)',
-                      color: 'var(--text-muted)',
-                      borderRadius: 'var(--radius-md)',
-                    }}
-                  >
-                    <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-                    Coming Soon
-                  </button>
-                </article>
-              );
-            }
-
             const solvedToday = Boolean(progress.dailyCompletions[daily.dateIso]?.[difficulty]);
             const solvedInArchive = !solvedToday && isPuzzleSolved(progress, puzzle.id);
+            const solvedAny = solvedToday || solvedInArchive;
             const oppSummary =
               puzzle.opponents.length === 1
                 ? `${puzzle.opponents[0].name} (${puzzle.opponents[0].life} life)`
@@ -388,18 +304,33 @@ export function PuzzlesView({ dateIso, progress: progressProp, onLaunchPuzzle }:
                       >
                         {style.label}
                       </span>
-                      <span
-                        className="text-[11px] px-2 py-0.5 border truncate max-w-[180px]"
-                        style={{
-                          backgroundColor: 'var(--bg-elevated)',
-                          borderColor: 'var(--border-subtle)',
-                          color: 'var(--text-secondary)',
-                          borderRadius: 'var(--radius-sm)',
-                        }}
-                        title={puzzle.theme}
-                      >
-                        {puzzle.theme}
-                      </span>
+                      {solvedAny ? (
+                        <span
+                          data-testid={`daily-theme-${difficulty}`}
+                          className="text-[11px] px-2 py-0.5 border truncate max-w-[220px]"
+                          style={{
+                            backgroundColor: 'var(--bg-elevated)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-secondary)',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                          title={puzzle.theme}
+                        >
+                          {puzzle.theme}
+                        </span>
+                      ) : (
+                        <span
+                          className="text-[11px] px-2 py-0.5 border italic"
+                          style={{
+                            backgroundColor: 'var(--bg-canvas)',
+                            borderColor: 'var(--border-subtle)',
+                            color: 'var(--text-muted)',
+                            borderRadius: 'var(--radius-sm)',
+                          }}
+                        >
+                          Theme revealed on solve
+                        </span>
+                      )}
                     </div>
 
                     {solvedToday ? (
@@ -569,7 +500,7 @@ export function PuzzlesView({ dateIso, progress: progressProp, onLaunchPuzzle }:
                 borderRadius: 'var(--radius-md)',
               }}
             >
-              {(['all', 'easy', 'medium', 'hard'] as DifficultyFilter[]).map((diff) => {
+              {(['all', 'hard', 'brutal'] as DifficultyFilter[]).map((diff) => {
                 const active = difficultyFilter === diff;
                 const label =
                   diff === 'all' ? 'All' : DIFFICULTY_STYLES[diff].label;
@@ -650,7 +581,7 @@ export function PuzzlesView({ dateIso, progress: progressProp, onLaunchPuzzle }:
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search title, theme, or card name..."
+                placeholder="Search title, card name, or ID..."
                 aria-label="Search puzzles"
                 className="w-full pl-8 pr-8 py-1.5 text-xs border focus:outline-none"
                 style={{
@@ -788,9 +719,15 @@ export function PuzzlesView({ dateIso, progress: progressProp, onLaunchPuzzle }:
 
                     <div className="space-y-0.5">
                       <h3 className="text-sm font-semibold leading-snug">{puzzle.title}</h3>
-                      <p className="text-[11px] font-medium" style={{ color: 'var(--accent-hover)' }}>
-                        {puzzle.theme}
-                      </p>
+                      {solved && (
+                        <p
+                          data-testid={`archive-theme-${puzzle.id}`}
+                          className="text-[11px] font-medium"
+                          style={{ color: 'var(--accent-hover)' }}
+                        >
+                          {puzzle.theme}
+                        </p>
+                      )}
                       <p
                         className="text-xs leading-relaxed line-clamp-2"
                         style={{ color: 'var(--text-secondary)' }}

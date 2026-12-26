@@ -1,7 +1,7 @@
 import type { CardData } from './card';
 import type { GameAction, GameState, ManaPool } from './game';
 
-export type PuzzleDifficulty = 'easy' | 'medium' | 'hard';
+export type PuzzleDifficulty = 'hard' | 'brutal';
 
 export type PuzzleZone = 'battlefield' | 'hand' | 'graveyard' | 'exile' | 'command' | 'library';
 
@@ -66,9 +66,8 @@ export interface PuzzleDefinition {
 /** Deterministic daily selection across difficulty tiers for a UTC date (`YYYY-MM-DD`). */
 export interface DailyPuzzleSet {
   dateIso: string;
-  easy: PuzzleDefinition;
-  medium: PuzzleDefinition | null;
-  hard: PuzzleDefinition | null;
+  hard: PuzzleDefinition;
+  brutal: PuzzleDefinition;
 }
 
 /** Live evaluation of a puzzle session's progress. */

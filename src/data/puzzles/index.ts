@@ -1,18 +1,15 @@
 import type { DailyPuzzleSet, PuzzleDefinition } from '@/types';
-import { EASY_PUZZLES } from './easyPuzzles';
-import { MEDIUM_PUZZLES } from './mediumPuzzles';
 import { HARD_PUZZLES } from './hardPuzzles';
+import { BRUTAL_PUZZLES } from './brutalPuzzles';
 
 export { PUZZLE_CARD_CATALOG, getPuzzleCardLookup, getPuzzleCardByName } from './puzzleCards';
-export { EASY_PUZZLES } from './easyPuzzles';
-export { MEDIUM_PUZZLES } from './mediumPuzzles';
 export { HARD_PUZZLES } from './hardPuzzles';
+export { BRUTAL_PUZZLES } from './brutalPuzzles';
 
-/** Complete library of all Commander puzzles across Easy, Medium, and Hard tiers. */
+/** Complete library of all Commander puzzles across Hard and Brutal tiers. */
 export const ALL_PUZZLES: PuzzleDefinition[] = [
-  ...EASY_PUZZLES,
-  ...MEDIUM_PUZZLES,
   ...HARD_PUZZLES,
+  ...BRUTAL_PUZZLES,
 ];
 
 const PUZZLES_BY_ID: Record<string, PuzzleDefinition> = {};
@@ -20,7 +17,7 @@ for (const puzzle of ALL_PUZZLES) {
   PUZZLES_BY_ID[puzzle.id] = puzzle;
 }
 
-/** Look up a puzzle definition by its canonical ID (e.g. `'easy-01'`). */
+/** Look up a puzzle definition by its canonical ID (e.g. `'hard-01'` or `'brutal-01'`). */
 export function getPuzzleById(id: string): PuzzleDefinition | undefined {
   return PUZZLES_BY_ID[id];
 }
@@ -52,26 +49,18 @@ function dateIsoToIndex(dateIso: string): number {
 }
 
 /**
- * Deterministically select the daily Easy, Medium, and Hard Commander puzzles for a UTC date (`YYYY-MM-DD`).
+ * Deterministically select the daily Hard and Brutal Commander puzzles for a UTC date (`YYYY-MM-DD`).
  */
 export function getDailyPuzzles(dateIso?: string): DailyPuzzleSet {
   const resolvedDate = (dateIso && dateIso.trim().length > 0 ? dateIso.trim() : getTodayUtcDateIso());
   const dayIndex = dateIsoToIndex(resolvedDate);
 
-  const easy = EASY_PUZZLES[dayIndex % EASY_PUZZLES.length];
-  const medium =
-    MEDIUM_PUZZLES.length > 0
-      ? MEDIUM_PUZZLES[(dayIndex + 7) % MEDIUM_PUZZLES.length]
-      : null;
-  const hard =
-    HARD_PUZZLES.length > 0
-      ? HARD_PUZZLES[(dayIndex + 17) % HARD_PUZZLES.length]
-      : null;
+  const hard = HARD_PUZZLES[dayIndex % HARD_PUZZLES.length];
+  const brutal = BRUTAL_PUZZLES[(dayIndex + 7) % BRUTAL_PUZZLES.length];
 
   return {
     dateIso: resolvedDate,
-    easy,
-    medium,
     hard,
+    brutal,
   };
 }

@@ -2535,16 +2535,19 @@ export function GameTableView({
                 >
                   {puzzle.title}
                 </span>
-                <span
-                  className="hidden lg:inline-block px-1.5 py-0.5 rounded text-[10px] border truncate max-w-[180px]"
-                  style={{
-                    backgroundColor: 'var(--bg-elevated)',
-                    borderColor: 'var(--border-subtle)',
-                    color: 'var(--text-secondary)',
-                  }}
-                >
-                  {puzzle.theme}
-                </span>
+                {(isSolved || puzzleSolutionOpen) && (
+                  <span
+                    data-testid="puzzle-hud-theme"
+                    className="hidden lg:inline-block px-1.5 py-0.5 rounded text-[10px] border truncate max-w-[180px]"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    {puzzle.theme}
+                  </span>
+                )}
                 <span
                   className="text-[11px] truncate max-w-[240px] sm:max-w-none"
                   style={{ color: 'var(--text-secondary)' }}
