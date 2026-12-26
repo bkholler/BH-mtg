@@ -179,7 +179,7 @@ export function HandAndZonesDock({
         data-testid="mana-pool-bar"
         className="flex flex-nowrap md:flex-wrap items-center justify-between gap-2 px-2 sm:px-3 py-1 sm:py-1.5 border-b mtg-chrome-subbar mtg-mana-bar overflow-x-auto no-scrollbar md:overflow-visible"
       >
-        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 md:flex-wrap">
+        <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 md:shrink md:min-w-0 md:flex-wrap">
           <span
             className="hidden sm:inline text-[10px] font-semibold uppercase tracking-wider mr-1"
             style={{ color: 'var(--text-muted)' }}
@@ -248,11 +248,11 @@ export function HandAndZonesDock({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 md:flex-wrap">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 md:shrink md:min-w-0 md:flex-wrap">
           <div
             className={
               showCompactZones
-                ? 'flex items-center gap-1.5 shrink-0'
+                ? 'flex items-center gap-1.5 shrink-0 md:shrink md:min-w-0 md:flex-wrap'
                 : 'flex md:hidden items-center gap-1.5 shrink-0'
             }
           >

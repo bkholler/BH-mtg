@@ -10,6 +10,8 @@ export interface TablePanelSizes {
   sidebarWidth: number;
   /** The Stack scrollable list height in px. */
   stackHeight: number;
+  /** True when the user explicitly expanded an empty Stack panel on desktop. */
+  stackEmptyExpanded: boolean;
   /** Card Inspector full Scryfall image max-height in px. */
   inspectorImageMaxHeight: number;
   /** Game Log & Chat height in px. */
@@ -18,7 +20,7 @@ export interface TablePanelSizes {
   handHeight: number;
   /** Mana Pool utility bar minimum height in px (drives mana chip scaling). */
   manaBarHeight: number;
-  /** Opponents Strip total target height in px (Focus layout). */
+  /** Opponents Strip target height in px (`0` = smart auto, `64..380` explicit). */
   opponentsHeight: number;
   /** Left Flank (Artifacts / Enchantments / Planeswalkers / Custom Groups) width in px (`0` = smart auto). */
   leftFlankWidth: number;
@@ -32,7 +34,7 @@ export interface TablePanelSizes {
   quadColSplitPct: number;
 }
 
-export type PanelSizeKey = keyof TablePanelSizes;
+export type PanelSizeKey = Exclude<keyof TablePanelSizes, 'stackEmptyExpanded'>;
 
 export interface PanelSizeBound {
   min: number;
@@ -47,19 +49,22 @@ export const PANEL_SIZE_BOUNDS: Record<PanelSizeKey, PanelSizeBound> = {
   stackHeight: { min: 44, max: 420, default: 152 },
   inspectorImageMaxHeight: { min: 120, max: 560, default: 260 },
   logHeight: { min: 36, max: 480, default: 180 },
-  handHeight: { min: 96, max: 340, default: 178 },
+  handHeight: { min: 116, max: 340, default: 204 },
   manaBarHeight: { min: 28, max: 112, default: 36 },
-  opponentsHeight: { min: 64, max: 380, default: 156 },
-  leftFlankWidth: { min: 110, max: 440, default: 0, allowAutoZero: true },
-  rightFlankWidth: { min: 108, max: 280, default: 140 },
+  opponentsHeight: { min: 64, max: 380, default: 0, allowAutoZero: true },
+  leftFlankWidth: { min: 136, max: 440, default: 0, allowAutoZero: true },
+  rightFlankWidth: { min: 124, max: 280, default: 140 },
   landsHeight: { min: 72, max: 360, default: 0, allowAutoZero: true },
   quadRowSplitPct: { min: 25, max: 75, default: 50 },
   quadColSplitPct: { min: 25, max: 75, default: 50 },
 };
 
+const NUMERIC_PANEL_KEYS: PanelSizeKey[] = Object.keys(PANEL_SIZE_BOUNDS) as PanelSizeKey[];
+
 export const DEFAULT_PANEL_SIZES: TablePanelSizes = {
   sidebarWidth: PANEL_SIZE_BOUNDS.sidebarWidth.default,
   stackHeight: PANEL_SIZE_BOUNDS.stackHeight.default,
+  stackEmptyExpanded: false,
   inspectorImageMaxHeight: PANEL_SIZE_BOUNDS.inspectorImageMaxHeight.default,
   logHeight: PANEL_SIZE_BOUNDS.logHeight.default,
   handHeight: PANEL_SIZE_BOUNDS.handHeight.default,
@@ -84,37 +89,52 @@ export function clampPanelSize<K extends PanelSizeKey>(key: K, value: number): n
   return clampNumber(value, bound.min, bound.max);
 }
 
-export function sanitizePanelSizes(raw: Partial<Record<PanelSizeKey, unknown>> | null | undefined): TablePanelSizes {
+export function sanitizePanelSizes(
+  raw: Partial<Record<keyof TablePanelSizes, unknown>> | null | undefined,
+): TablePanelSizes {
   if (!raw || typeof raw !== 'object') {
     return { ...DEFAULT_PANEL_SIZES };
   }
   const result: TablePanelSizes = { ...DEFAULT_PANEL_SIZES };
-  (Object.keys(DEFAULT_PANEL_SIZES) as PanelSizeKey[]).forEach((key) => {
+  NUMERIC_PANEL_KEYS.forEach((key) => {
     const val = raw[key];
     if (typeof val === 'number' && Number.isFinite(val)) {
       result[key] = clampPanelSize(key, val);
     }
   });
+  if (typeof raw.stackEmptyExpanded === 'boolean') {
+    result.stackEmptyExpanded = raw.stackEmptyExpanded;
+  }
   return result;
 }
 
 export function hasCustomPanelSizes(sizes: TablePanelSizes): boolean {
-  return (Object.keys(DEFAULT_PANEL_SIZES) as PanelSizeKey[]).some(
-    (key) => sizes[key] !== DEFAULT_PANEL_SIZES[key],
+  return (
+    sizes.stackEmptyExpanded !== DEFAULT_PANEL_SIZES.stackEmptyExpanded ||
+    NUMERIC_PANEL_KEYS.some((key) => sizes[key] !== DEFAULT_PANEL_SIZES[key])
   );
 }
 
-/** Derive proportional hand card dimensions from the resizable Hand tray height (desktop lg+). */
+/**
+ * Derive proportional hand card dimensions from the resizable Hand tray height (desktop lg+).
+ * Budgeted strictly against vertical tray padding + fan drop (~34–36px) and Arena card chrome (~56px)
+ * so cards never clip off the bottom at any height from `min` to `max`.
+ */
 export function computeHandCardMetrics(handHeight: number): {
   fullCardWidth: number;
   arenaCardWidth: number;
   arenaArtHeight: number;
 } {
   const clamped = clampPanelSize('handHeight', handHeight);
-  // Calibrated so default 178px matches original desktop sizing (~122px Full, ~148px Arena, 78px Art)
-  const fullCardWidth = clampNumber((clamped - 10) * 0.725, 64, 236);
-  const arenaCardWidth = clampNumber(clamped * 0.83, 104, 268);
-  const arenaArtHeight = clampNumber(clamped * 0.44, 38, 156);
+  // Guarantees 1.4 * fullCardWidth + 36 <= clamped across [116..340] (120px at default 204px)
+  const fullCardWidth = clampNumber(Math.floor((clamped - 36) / 1.4), 56, 216);
+  // Guarantees 56 (Arena header+footer chrome) + arenaArtHeight + 36 (tray chrome) <= clamped
+  const arenaArtHeight = clampNumber(
+    Math.min(Math.floor(clamped - 92), Math.round(clamped * 0.45)),
+    24,
+    168,
+  );
+  const arenaCardWidth = clampNumber(Math.round(clamped * 0.72), 104, 246);
   return { fullCardWidth, arenaCardWidth, arenaArtHeight };
 }
 
@@ -194,6 +214,8 @@ export interface TablePanelLayoutApi {
   sizes: TablePanelSizes;
   /** Update a single panel size immediately during active drag (no storage write until commit). */
   previewPanelSize: <K extends PanelSizeKey>(key: K, value: number) => void;
+  /** Update multiple panel fields immediately during active drag (no storage write until commit). */
+  previewPatch: (patch: Partial<TablePanelSizes>) => void;
   /** Commit and persist a single panel size (e.g. on drag end or keyboard nudge). */
   commitPanelSize: <K extends PanelSizeKey>(key: K, value: number) => void;
   /** Update and immediately persist a single panel size. */
@@ -213,15 +235,18 @@ export interface TablePanelLayoutApi {
 
 /**
  * Persistent tabletop panel layout hook synchronized across components via `bh-mtg:panel-layout-changed`.
+ * Pass `enabled = false` when a parent already provides a shared `TablePanelLayoutApi` to avoid duplicate window listeners.
  */
-export function useTablePanelLayout(): TablePanelLayoutApi {
-  const [sizes, setSizes] = useState<TablePanelSizes>(() => readStoredPanelSizes());
+export function useTablePanelLayout(enabled = true): TablePanelLayoutApi {
+  const [sizes, setSizes] = useState<TablePanelSizes>(() =>
+    enabled ? readStoredPanelSizes() : { ...DEFAULT_PANEL_SIZES },
+  );
   const [isResizing, setIsResizing] = useState(false);
   const sizesRef = useRef<TablePanelSizes>(sizes);
   sizesRef.current = sizes;
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (!enabled || typeof window === 'undefined') return;
     const handleSync = (e: Event) => {
       const detail = (e as CustomEvent<TablePanelSizes>).detail;
       if (detail && typeof detail === 'object') {
@@ -232,12 +257,18 @@ export function useTablePanelLayout(): TablePanelLayoutApi {
     };
     window.addEventListener(PANEL_LAYOUT_SYNC_EVENT, handleSync);
     return () => window.removeEventListener(PANEL_LAYOUT_SYNC_EVENT, handleSync);
-  }, []);
+  }, [enabled]);
 
   const previewPanelSize = useCallback(<K extends PanelSizeKey>(key: K, value: number) => {
     const clamped = clampPanelSize(key, value);
     if (sizesRef.current[key] === clamped) return;
     const next: TablePanelSizes = { ...sizesRef.current, [key]: clamped };
+    sizesRef.current = next;
+    setSizes(next);
+  }, []);
+
+  const previewPatch = useCallback((patch: Partial<TablePanelSizes>) => {
+    const next = sanitizePanelSizes({ ...sizesRef.current, ...patch });
     sizesRef.current = next;
     setSizes(next);
   }, []);
@@ -272,7 +303,11 @@ export function useTablePanelLayout(): TablePanelLayoutApi {
   );
 
   const resetPanelSize = useCallback((key: PanelSizeKey) => {
-    const next: TablePanelSizes = { ...sizesRef.current, [key]: DEFAULT_PANEL_SIZES[key] };
+    const next: TablePanelSizes = {
+      ...sizesRef.current,
+      [key]: DEFAULT_PANEL_SIZES[key],
+      ...(key === 'stackHeight' ? { stackEmptyExpanded: false } : {}),
+    };
     sizesRef.current = next;
     setSizes(next);
     broadcastPanelSizes(next);
@@ -289,6 +324,7 @@ export function useTablePanelLayout(): TablePanelLayoutApi {
   return {
     sizes,
     previewPanelSize,
+    previewPatch,
     commitPanelSize,
     setPanelSize,
     updateSizes,

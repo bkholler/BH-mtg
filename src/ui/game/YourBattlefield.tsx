@@ -1564,7 +1564,7 @@ export function YourBattlefield({
           Center Arena: Creatures (Frontline ABOVE) + Lands (Backline BELOW)
           Right Flank: Command Zone + Stacked Library Pile + Graveyard & Exile
          ================================================================= */}
-      <div className="flex-1 min-h-0 overflow-y-auto p-1.5 md:p-2">
+      <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-x-auto p-1.5 md:p-2">
         <div className="min-h-full flex flex-col lg:flex-row gap-1.5 md:gap-2">
           {/* LEFT FLANK: Compact drop-rails when empty, smoothly expanding when populated or dragging (placed below Creatures/Lands on <lg so frontline is immediately visible!) */}
           <div
@@ -1761,7 +1761,7 @@ export function YourBattlefield({
           )}
 
           {/* CENTER ARENA: Creatures Frontline (ABOVE) + Lands Backline (BELOW) — top priority on mobile/tablet! */}
-          <div className="order-1 lg:order-3 flex-1 min-w-0 flex flex-col justify-between gap-1.5 md:gap-2">
+          <div className="order-1 lg:order-3 flex-1 min-w-0 lg:min-w-[260px] flex flex-col justify-between gap-1.5 md:gap-2">
             {/* CREATURES FRONTLINE */}
             <div
               {...makeTrayDropHandlers('creatures', { kind: 'zone', zone: 'creatures' })}
@@ -1806,8 +1806,8 @@ export function YourBattlefield({
                 ))}
             </div>
 
-            {/* Draggable Creatures <-> Lands Horizontal Splitter (desktop lg+) */}
-            {onResizeLandsHeight && (
+            {/* Draggable Creatures <-> Lands Horizontal Splitter (desktop lg+; hidden while Lands is collapsed) */}
+            {onResizeLandsHeight && !collapsedZones.lands && (
               <ResizeHandle
                 orientation="horizontal"
                 variant="subtle-bar"
@@ -1835,9 +1835,9 @@ export function YourBattlefield({
               {...makeTrayDropHandlers('lands', { kind: 'zone', zone: 'lands' })}
               data-drop-tray="lands"
               data-testid="bf-lands-tray"
-              data-custom-height={landsHeight > 0 ? 'true' : 'false'}
+              data-custom-height={landsHeight > 0 && !collapsedZones.lands ? 'true' : 'false'}
               style={
-                landsHeight > 0
+                landsHeight > 0 && !collapsedZones.lands
                   ? ({ '--bf-lands-h': `${landsHeight}px` } as React.CSSProperties)
                   : undefined
               }

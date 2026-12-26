@@ -43,6 +43,7 @@ import { getActiveCardFaceDisplay } from './manualPresets';
 import {
   DEFAULT_PANEL_SIZES,
   PANEL_SIZE_BOUNDS,
+  readStoredPanelSizes,
   useTablePanelLayout,
   type TablePanelLayoutApi,
 } from './panelLayout';
@@ -125,7 +126,7 @@ export function RightSidebar({
   isSpectator = false,
 }: RightSidebarProps): React.JSX.Element {
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
-  const internalLayout = useTablePanelLayout();
+  const internalLayout = useTablePanelLayout(!panelLayout);
   const layout = panelLayout ?? internalLayout;
   const { sizes } = layout;
   const [localResizing, setLocalResizing] = useState(false);
@@ -150,6 +151,50 @@ export function RightSidebar({
 
   // Stack rendered LIFO (top of stack first!)
   const lifoStack = useMemo(() => [...gameState.stack].reverse(), [gameState.stack]);
+  const showEmptyStackBody = lifoStack.length === 0 && sizes.stackEmptyExpanded;
+
+  const handleStackResizePreview = useCallback(
+    (next: number) => {
+      if (lifoStack.length > 0) {
+        layout.previewPanelSize('stackHeight', next);
+        return;
+      }
+      if (!sizes.stackEmptyExpanded) {
+        if (next <= PANEL_SIZE_BOUNDS.stackHeight.min) return;
+        layout.previewPatch({ stackHeight: next, stackEmptyExpanded: true });
+        return;
+      }
+      if (next <= PANEL_SIZE_BOUNDS.stackHeight.min) {
+        layout.previewPatch({
+          stackHeight: DEFAULT_PANEL_SIZES.stackHeight,
+          stackEmptyExpanded: false,
+        });
+        return;
+      }
+      layout.previewPatch({ stackHeight: next, stackEmptyExpanded: true });
+    },
+    [layout, lifoStack.length, sizes.stackEmptyExpanded],
+  );
+
+  const handleStackResizeCommit = useCallback(
+    (finalVal: number) => {
+      if (lifoStack.length > 0) {
+        layout.commitPanelSize('stackHeight', finalVal);
+        return;
+      }
+      if (finalVal <= PANEL_SIZE_BOUNDS.stackHeight.min) {
+        if (sizes.stackEmptyExpanded || readStoredPanelSizes().stackEmptyExpanded) {
+          layout.updateSizes({
+            stackHeight: DEFAULT_PANEL_SIZES.stackHeight,
+            stackEmptyExpanded: false,
+          });
+        }
+        return;
+      }
+      layout.updateSizes({ stackHeight: finalVal, stackEmptyExpanded: true });
+    },
+    [layout, lifoStack.length, sizes.stackEmptyExpanded],
+  );
 
   // Inspected card instance
   const inspectedInstance = inspectedCardId ? gameState.cards[inspectedCardId] : undefined;
@@ -327,7 +372,10 @@ export function RightSidebar({
           className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-1.5"
           style={{
             backgroundColor: 'var(--bg-elevated)',
-            borderBottom: lifoStack.length > 0 ? '1px solid var(--border-subtle)' : undefined,
+            borderBottom:
+              lifoStack.length > 0 || showEmptyStackBody
+                ? '1px solid var(--border-subtle)'
+                : undefined,
           }}
         >
           <div className="flex items-center gap-1.5 min-w-0">
@@ -451,10 +499,10 @@ export function RightSidebar({
           </div>
         )}
 
-        {lifoStack.length === 0 && sizes.stackHeight !== DEFAULT_PANEL_SIZES.stackHeight && (
+        {showEmptyStackBody && (
           <div
             data-testid="stack-panel-body"
-            className="hidden lg:flex items-center justify-center px-3 py-2 text-center text-[11px] overflow-y-auto"
+            className="hidden lg:flex items-center justify-center px-3 py-2 text-center text-[11px] overflow-y-auto lg:max-h-[38vh]"
             style={{ height: `${sizes.stackHeight}px`, color: 'var(--text-muted)' }}
           >
             The stack is empty.
@@ -464,7 +512,7 @@ export function RightSidebar({
         {lifoStack.length > 0 && (
         <div
           data-testid="stack-panel-body"
-          className={`overflow-y-auto p-2 space-y-1.5 ${
+          className={`overflow-y-auto lg:max-h-[38vh] p-2 space-y-1.5 ${
             showMobileStack ? 'mtg-right-sidebar-panel-mobile-fill' : ''
           }`}
           style={{ height: `${sizes.stackHeight}px` }}
@@ -777,17 +825,21 @@ export function RightSidebar({
         variant="bar"
         label="Resize stack height"
         title="Drag up or down to resize Stack panel"
-        value={sizes.stackHeight}
+        value={
+          lifoStack.length === 0 && !sizes.stackEmptyExpanded
+            ? PANEL_SIZE_BOUNDS.stackHeight.min
+            : sizes.stackHeight
+        }
         min={PANEL_SIZE_BOUNDS.stackHeight.min}
         max={PANEL_SIZE_BOUNDS.stackHeight.max}
         direction={1}
         getStartValue={() =>
-          lifoStack.length === 0 && sizes.stackHeight === DEFAULT_PANEL_SIZES.stackHeight
+          lifoStack.length === 0 && !sizes.stackEmptyExpanded
             ? PANEL_SIZE_BOUNDS.stackHeight.min
             : sizes.stackHeight
         }
-        onChange={(next) => layout.previewPanelSize('stackHeight', next)}
-        onCommit={(finalVal) => layout.commitPanelSize('stackHeight', finalVal)}
+        onChange={handleStackResizePreview}
+        onCommit={handleStackResizeCommit}
         onReset={() => layout.resetPanelSize('stackHeight')}
         onDragStateChange={handleResizeStateChange}
         className="border-t-0"
@@ -902,11 +954,8 @@ export function RightSidebar({
                       src={fullImg}
                       alt={face.name}
                       draggable={false}
-                      className="w-auto max-w-[min(100%,460px)] h-auto rounded-[9px] border shadow-xl object-contain mtg-inspector-preview-img"
-                      style={{
-                        maxHeight: `${sizes.inspectorImageMaxHeight}px`,
-                        borderColor: 'var(--border-subtle)',
-                      }}
+                      className="w-auto max-w-[min(100%,460px)] max-h-[260px] h-auto rounded-[9px] border shadow-xl object-contain mtg-inspector-preview-img"
+                      style={{ borderColor: 'var(--border-subtle)' }}
                     />
                   </div>
                   <ResizeHandle
@@ -1086,7 +1135,7 @@ export function RightSidebar({
 
       {/* 3. ULTRA-COMPACT RESIZABLE GAME LOG + TABLE CHAT PANEL */}
       <div
-        className={`flex-col overflow-hidden shrink-0 ${
+        className={`flex-col overflow-hidden shrink-0 lg:max-h-[42vh] ${
           isMobileSheetOpen
             ? showMobileLog
               ? 'flex mtg-right-sidebar-panel-mobile-fill'

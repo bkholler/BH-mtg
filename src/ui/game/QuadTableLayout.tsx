@@ -1719,9 +1719,11 @@ export function QuadTableLayout({
         className={`mtg-quad-bottom-row lg:min-h-0 grid gap-1.5 sm:gap-2.5 ${
           bottomSeats.length === 1
             ? 'grid-cols-1'
-            : putColHandleInBottom
-              ? 'grid-cols-1 sm:grid-cols-2 mtg-quad-two-col-with-handle'
-              : 'grid-cols-1 sm:grid-cols-2 mtg-quad-two-col'
+            : bottomSeats.length === 2
+              ? putColHandleInBottom
+                ? 'grid-cols-1 sm:grid-cols-2 mtg-quad-two-col-with-handle'
+                : 'grid-cols-1 sm:grid-cols-2 mtg-quad-two-col'
+              : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'
         }`}
       >
         {putColHandleInBottom ? (

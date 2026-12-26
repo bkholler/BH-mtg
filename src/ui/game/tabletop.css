@@ -111,6 +111,7 @@
 @media (min-width: 1024px) {
   .mtg-right-sidebar {
     width: var(--sidebar-w, 336px);
+    max-width: min(var(--sidebar-w, 336px), calc(100vw - 520px));
   }
 
   .mtg-inspector-preview-img {
@@ -128,28 +129,24 @@
   }
 
   .mtg-hand-tray {
-    height: var(--hand-tray-h, 178px);
+    height: min(var(--hand-tray-h, 204px), 36vh);
+    max-height: 36vh;
   }
 
   .mtg-hand-card-full {
-    width: var(--hand-card-w, 122px);
+    width: min(var(--hand-card-w, 120px), calc((36vh - 36px) * 5 / 7));
   }
 
   .mtg-hand-card-arena {
-    width: var(--hand-arena-w, 148px);
+    width: var(--hand-arena-w, 147px);
   }
 
   .mtg-hand-card-arena-art {
-    height: var(--hand-arena-art-h, 78px);
+    height: min(var(--hand-arena-art-h, 92px), max(24px, calc(36vh - 92px)));
   }
 
   .mtg-opponents-strip .mtg-opp-mini-preview {
-    max-height: var(--opp-preview-h, 116px);
-  }
-
-  .mtg-opponents-strip[data-opponents-resized='true'] .mtg-opp-mini-preview {
-    height: var(--opp-preview-h, 116px);
-    max-height: var(--opp-preview-h, 116px);
+    max-height: min(var(--opp-preview-h, 116px), 32vh);
   }
 
   .mtg-opponents-strip[data-opponents-compact='true'] .mtg-opp-mini-preview {
@@ -195,9 +192,9 @@
   }
 }
 
-/* Harmonized resize handle affordances across Obsidian Matte & Rustic Wood themes */
+/* Harmonized resize handle affordances across Obsidian Matte & Rustic Wood themes (do NOT set position here so edge-left/edge-top Tailwind .absolute never gets overridden!) */
 .mtg-resize-handle {
-  position: relative;
+  touch-action: none;
 }
 
 .mtg-resize-handle .mtg-resize-grip {

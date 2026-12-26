@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import React from 'react';
 import '@testing-library/jest-dom/vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +19,7 @@ import {
   PANEL_SIZE_BOUNDS,
   readStoredPanelSizes,
   resetPanelSizes,
+  ResizeHandle,
   sanitizePanelSizes,
   useTablePanelLayout,
   writeStoredPanelSizes,
@@ -120,10 +123,11 @@ function makePlayer(
   };
 }
 
-function buildFourPlayerFixture(options?: { withStack?: boolean }): {
+function buildPodFixture(options?: { withStack?: boolean; playerCount?: number }): {
   room: GameRoom;
   state: GameState;
 } {
+  const playerCount = options?.playerCount ?? 4;
   const commanderCard = makeCard({
     name: 'Atraxa, Praetors\' Voice',
     manaCost: '{G}{W}{U}{B}',
@@ -192,6 +196,30 @@ function buildFourPlayerFixture(options?: { withStack?: boolean }): {
   const cBfBear = makeInstance('c-bf-bear', bear, 'p1', 'battlefield');
   const cOppBear = makeInstance('c-opp-bear', bear, 'p2', 'battlefield');
 
+  const names = ['Ben', 'Forest', 'Alex', 'Sam', 'Taylor', 'Morgan'];
+  const players: PlayerState[] = Array.from({ length: playerCount }, (_, i) => {
+    const id = `p${i + 1}`;
+    if (i === 0) {
+      return makePlayer(id, names[i], i, {
+        isBot: false,
+        commanders: [cCmd.instanceId],
+        manaPool: { W: 1, U: 2, B: 0, R: 1, G: 0, C: 2 },
+      });
+    }
+    return makePlayer(id, names[i] ?? `Player ${i + 1}`, i);
+  });
+
+  const libraries: Record<string, string[]> = {};
+  const hands: Record<string, string[]> = {};
+  const graveyards: Record<string, string[]> = {};
+  const command: Record<string, string[]> = {};
+  for (const p of players) {
+    libraries[p.id] = [];
+    hands[p.id] = p.id === 'p1' ? [cHandIsland.instanceId, cHandBolt.instanceId] : [];
+    graveyards[p.id] = [];
+    command[p.id] = p.id === 'p1' ? [cCmd.instanceId] : [];
+  }
+
   const stack = options?.withStack
     ? [
         {
@@ -215,16 +243,7 @@ function buildFourPlayerFixture(options?: { withStack?: boolean }): {
     format: 'commander',
     status: 'playing',
     settings: { ...DEFAULT_GAME_SETTINGS },
-    players: [
-      makePlayer('p1', 'Ben', 0, {
-        isBot: false,
-        commanders: [cCmd.instanceId],
-        manaPool: { W: 1, U: 2, B: 0, R: 1, G: 0, C: 2 },
-      }),
-      makePlayer('p2', 'Forest', 1),
-      makePlayer('p3', 'Alex', 2),
-      makePlayer('p4', 'Sam', 3),
-    ],
+    players,
     activePlayerIndex: 0,
     priorityPlayerIndex: 0,
     turnNumber: 3,
@@ -241,22 +260,17 @@ function buildFourPlayerFixture(options?: { withStack?: boolean }): {
       [cOppBear.instanceId]: cOppBear,
     },
     zones: {
-      libraries: { p1: [], p2: [], p3: [], p4: [] },
-      hands: {
-        p1: [cHandIsland.instanceId, cHandBolt.instanceId],
-        p2: [],
-        p3: [],
-        p4: [],
-      },
+      libraries,
+      hands,
       battlefield: [
         cBfSol.instanceId,
         cBfLand.instanceId,
         cBfBear.instanceId,
         cOppBear.instanceId,
       ],
-      graveyards: { p1: [], p2: [], p3: [], p4: [] },
+      graveyards,
       exile: [],
-      command: { p1: [cCmd.instanceId], p2: [], p3: [], p4: [] },
+      command,
     },
     stack,
     combat: { active: false, attackers: [], blockers: [], damageAssigned: false },
@@ -284,7 +298,7 @@ function buildFourPlayerFixture(options?: { withStack?: boolean }): {
     hostUid: 'p1',
     hostName: 'Ben',
     status: 'playing',
-    maxPlayers: 4,
+    maxPlayers: Math.max(4, playerCount),
     isSoloGoldfish: false,
     settings: state.settings,
     actionSequence: 4,
@@ -316,7 +330,7 @@ function dragVertical(handle: HTMLElement, fromX: number, toX: number): void {
   fireEvent.mouseUp(window);
 }
 
-describe('panelLayout persistence, clamping, migration & cross-component sync', () => {
+describe('panelLayout persistence, clamping, migration, CSS cascade & math invariants', () => {
   it('returns canonical defaults, clamps bounds cleanly, and preserves auto-zero sentinels', () => {
     expect(readStoredPanelSizes()).toEqual(DEFAULT_PANEL_SIZES);
     expect(hasCustomPanelSizes(DEFAULT_PANEL_SIZES)).toBe(false);
@@ -325,12 +339,16 @@ describe('panelLayout persistence, clamping, migration & cross-component sync', 
     expect(clampPanelSize('sidebarWidth', 9999)).toBe(PANEL_SIZE_BOUNDS.sidebarWidth.max);
     expect(clampPanelSize('handHeight', 10)).toBe(PANEL_SIZE_BOUNDS.handHeight.min);
     expect(clampPanelSize('handHeight', 900)).toBe(PANEL_SIZE_BOUNDS.handHeight.max);
+    expect(clampPanelSize('rightFlankWidth', 50)).toBe(124);
     expect(clampPanelSize('quadRowSplitPct', 5)).toBe(25);
     expect(clampPanelSize('quadRowSplitPct', 95)).toBe(75);
 
-    // 0 means smart auto for leftFlankWidth and landsHeight; non-zero values clamp to min..max
+    // 0 means smart auto for opponentsHeight, leftFlankWidth, and landsHeight; non-zero values clamp to min..max
+    expect(clampPanelSize('opponentsHeight', 0)).toBe(0);
+    expect(clampPanelSize('opponentsHeight', 20)).toBe(64);
+    expect(clampPanelSize('opponentsHeight', 999)).toBe(380);
     expect(clampPanelSize('leftFlankWidth', 0)).toBe(0);
-    expect(clampPanelSize('leftFlankWidth', 40)).toBe(110);
+    expect(clampPanelSize('leftFlankWidth', 40)).toBe(136);
     expect(clampPanelSize('leftFlankWidth', 800)).toBe(440);
     expect(clampPanelSize('landsHeight', 0)).toBe(0);
     expect(clampPanelSize('landsHeight', 20)).toBe(72);
@@ -339,22 +357,33 @@ describe('panelLayout persistence, clamping, migration & cross-component sync', 
     const sanitized = sanitizePanelSizes({
       sidebarWidth: 500,
       stackHeight: Number.NaN,
+      stackEmptyExpanded: true,
       logHeight: -10,
       handHeight: 300,
       quadColSplitPct: 90,
     });
     expect(sanitized.sidebarWidth).toBe(500);
     expect(sanitized.stackHeight).toBe(DEFAULT_PANEL_SIZES.stackHeight);
+    expect(sanitized.stackEmptyExpanded).toBe(true);
     expect(sanitized.logHeight).toBe(PANEL_SIZE_BOUNDS.logHeight.min);
     expect(sanitized.handHeight).toBe(300);
     expect(sanitized.quadColSplitPct).toBe(75);
     expect(hasCustomPanelSizes(sanitized)).toBe(true);
   });
 
-  it('computes proportional hand card and mana bar scaling metrics', () => {
-    const smallHand = computeHandCardMetrics(96);
-    const defaultHand = computeHandCardMetrics(178);
-    const largeHand = computeHandCardMetrics(340);
+  it('guarantees zero bottom clipping for Full Card and Arena hand metrics across the entire [min..max] range', () => {
+    const { min, max, default: def } = PANEL_SIZE_BOUNDS.handHeight;
+    for (let h = min; h <= max; h += 1) {
+      const { fullCardWidth, arenaArtHeight } = computeHandCardMetrics(h);
+      // Full card aspect 5:7 -> height = 1.4 * width; + 34px tray chrome + fan dropY MUST fit inside h
+      expect(1.4 * fullCardWidth + 34).toBeLessThanOrEqual(h);
+      // Arena card chrome (56px) + art height + 34px tray chrome MUST fit inside h
+      expect(56 + arenaArtHeight + 34).toBeLessThanOrEqual(h);
+    }
+
+    const smallHand = computeHandCardMetrics(min);
+    const defaultHand = computeHandCardMetrics(def);
+    const largeHand = computeHandCardMetrics(max);
     expect(smallHand.fullCardWidth).toBeLessThan(defaultHand.fullCardWidth);
     expect(defaultHand.fullCardWidth).toBeLessThan(largeHand.fullCardWidth);
     expect(smallHand.arenaCardWidth).toBeLessThan(defaultHand.arenaCardWidth);
@@ -368,6 +397,15 @@ describe('panelLayout persistence, clamping, migration & cross-component sync', 
     expect(largeMana.chipFontPx).toBeGreaterThan(defaultMana.chipFontPx);
     expect(largeMana.chipPadXPx).toBeGreaterThan(defaultMana.chipPadXPx);
     expect(largeMana.chipPadYPx).toBeGreaterThan(defaultMana.chipPadYPx);
+  });
+
+  it('prevents unlayered .mtg-resize-handle CSS from overriding Tailwind v4 .absolute positioning', () => {
+    const cssPath = path.resolve(__dirname, '../tabletop.css');
+    const cssSource = fs.readFileSync(cssPath, 'utf8');
+    const handleRuleMatch = cssSource.match(/\.mtg-resize-handle\s*\{[^}]*\}/);
+    expect(handleRuleMatch).not.toBeNull();
+    expect(handleRuleMatch![0]).not.toMatch(/position\s*:\s*relative/i);
+    expect(handleRuleMatch![0]).toMatch(/touch-action\s*:\s*none/i);
   });
 
   it('persists sizes, migrates legacy bh-mtg:sidebar-layout, and syncs live hooks via CustomEvent', () => {
@@ -424,7 +462,7 @@ describe('panelLayout persistence, clamping, migration & cross-component sync', 
 
 describe('Resizable Tabletop Panels in GameTableView', () => {
   it('resizes Right Sidebar width, Stack height, Card Inspector preview height, and Game Log height via drag, keyboard, and double-click reset', () => {
-    const { room, state } = buildFourPlayerFixture({ withStack: true });
+    const { room, state } = buildPodFixture({ withStack: true });
     render(
       <GameTableView
         room={room}
@@ -436,9 +474,12 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
       />,
     );
 
-    // 1. Right Sidebar width (drag + keyboard ArrowLeft/ArrowRight/Shift/Home + double-click reset)
+    // 1. Right Sidebar width (edge-left positioning + drag + keyboard ArrowLeft/ArrowRight/Shift/Home + double-click reset)
     const sidebar = screen.getByLabelText('Stack, Card Inspector and Game Log');
     const widthHandle = screen.getByRole('separator', { name: /Resize sidebar width/i });
+    expect(widthHandle.className).toContain('absolute');
+    expect(widthHandle.className).not.toContain('relative');
+    expect(widthHandle.className).not.toContain('-ml-1');
     expect(sidebar.style.getPropertyValue('--sidebar-w')).toBe('336px');
 
     dragVertical(widthHandle, 800, 650);
@@ -468,20 +509,23 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
     fireEvent.doubleClick(stackHandle);
     expect(stackBody.style.height).toBe('152px');
 
-    // 3. Card Inspector preview image height (default inspected card is commander Atraxa with Scryfall image)
+    // 3. Card Inspector preview image height (CSS var scoped to lg+, no inline maxHeight overriding mobile!)
+    const previewContainer = screen.getByTestId('inspector-card-preview');
     const previewImg = screen.getByTestId('inspector-preview-image');
     const previewHandle = screen.getByRole('separator', { name: /Resize card preview height/i });
-    expect(previewImg.style.maxHeight).toBe('260px');
+    expect(previewContainer.style.getPropertyValue('--inspector-img-max-h')).toBe('260px');
+    expect(previewImg.style.maxHeight).toBe('');
     expect(previewImg.className).not.toContain('max-w-[236px]');
+    expect(previewImg.className).toContain('mtg-inspector-preview-img');
 
     dragHorizontal(previewHandle, 300, 440);
-    expect(previewImg.style.maxHeight).toBe('400px');
+    expect(previewContainer.style.getPropertyValue('--inspector-img-max-h')).toBe('400px');
 
     // Clamps to max 560px and double-click resets
     dragHorizontal(previewHandle, 300, 900);
-    expect(previewImg.style.maxHeight).toBe('560px');
+    expect(previewContainer.style.getPropertyValue('--inspector-img-max-h')).toBe('560px');
     fireEvent.doubleClick(previewHandle);
-    expect(previewImg.style.maxHeight).toBe('260px');
+    expect(previewContainer.style.getPropertyValue('--inspector-img-max-h')).toBe('260px');
 
     // 4. Game Log height
     const logHandle = screen.getByRole('separator', { name: /Resize game log height/i });
@@ -494,8 +538,8 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
     expect(logBox.style.height).toBe('180px');
   });
 
-  it('keeps the Stack resize handle available even when the stack is empty and expands/resets cleanly', () => {
-    const { room, state } = buildFourPlayerFixture({ withStack: false });
+  it('handles Empty Stack cleanly: ignores zero-drag click & upward drag, expands past 152px without flicker, supports ArrowDown progression, and collapses cleanly', () => {
+    const { room, state } = buildPodFixture({ withStack: false });
     render(
       <GameTableView
         room={room}
@@ -510,17 +554,47 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
     const stackHandle = screen.getByRole('separator', { name: /Resize stack height/i });
     expect(screen.queryByTestId('stack-panel-body')).not.toBeInTheDocument();
 
-    // Drag down from compact empty header -> expands empty stack box to 114px (44 + 70)
+    // Zero-drag click must NOT open empty stack or write to storage
+    fireEvent.mouseDown(stackHandle, { button: 0, clientX: 400, clientY: 120 });
+    fireEvent.mouseUp(window);
+    expect(screen.queryByTestId('stack-panel-body')).not.toBeInTheDocument();
+
+    // Dragging UP or pressing ArrowUp while collapsed must remain compact
+    dragHorizontal(stackHandle, 120, 80);
+    expect(screen.queryByTestId('stack-panel-body')).not.toBeInTheDocument();
+    fireEvent.keyDown(stackHandle, { key: 'ArrowUp' });
+    expect(screen.queryByTestId('stack-panel-body')).not.toBeInTheDocument();
+
+    // Keyboard ArrowDown expands cleanly and progresses without looping (44 -> 56 -> 68)
+    fireEvent.keyDown(stackHandle, { key: 'ArrowDown' });
+    expect(screen.getByTestId('stack-panel-body').style.height).toBe('56px');
+    fireEvent.keyDown(stackHandle, { key: 'ArrowDown' });
+    expect(screen.getByTestId('stack-panel-body').style.height).toBe('68px');
+
+    // Dragging continuously to exactly 152px and beyond MUST stay visible with zero flicker
+    fireEvent.mouseDown(stackHandle, { button: 0, clientX: 400, clientY: 120 });
+    fireEvent.mouseMove(window, { clientX: 400, clientY: 204 }); // 68 + 84 = 152px
+    expect(screen.getByTestId('stack-panel-body').style.height).toBe('152px');
+    fireEvent.mouseMove(window, { clientX: 400, clientY: 252 }); // 68 + 132 = 200px
+    expect(screen.getByTestId('stack-panel-body').style.height).toBe('200px');
+    fireEvent.mouseUp(window);
+    expect(readStoredPanelSizes().stackEmptyExpanded).toBe(true);
+    expect(readStoredPanelSizes().stackHeight).toBe(200);
+
+    // Dragging back up to min (<= 44px) collapses empty stack cleanly
+    dragHorizontal(stackHandle, 250, 20);
+    expect(screen.queryByTestId('stack-panel-body')).not.toBeInTheDocument();
+    expect(readStoredPanelSizes().stackEmptyExpanded).toBe(false);
+
+    // Re-expand and verify double-click reset collapses back to default
     dragHorizontal(stackHandle, 120, 190);
     expect(screen.getByTestId('stack-panel-body').style.height).toBe('114px');
-
-    // Double-click resets back to default (compact empty header)
     fireEvent.doubleClick(stackHandle);
     expect(screen.queryByTestId('stack-panel-body')).not.toBeInTheDocument();
   });
 
-  it('resizes Hand Dock (scaling hand card width proportionally), Mana Pool bar, and Opponents Strip', () => {
-    const { room, state } = buildFourPlayerFixture();
+  it('resizes Hand Dock (scaling hand card width proportionally), Mana Pool bar, and Opponents Strip (auto-zero + z-30 focus elevation)', () => {
+    const { room, state } = buildPodFixture();
     render(
       <GameTableView
         room={room}
@@ -532,21 +606,23 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
       />,
     );
 
-    // 1. Hand Dock height & proportional card scaling
+    // 1. Hand Dock height & proportional card scaling (edge-top must keep absolute positioning)
     const dock = screen.getByLabelText('Mana Pool and Hand');
     const handHandle = screen.getByRole('separator', { name: /Resize hand dock height/i });
-    expect(dock.style.getPropertyValue('--hand-tray-h')).toBe('178px');
+    expect(handHandle.className).toContain('absolute');
+    expect(handHandle.className).not.toContain('relative');
+    expect(dock.style.getPropertyValue('--hand-tray-h')).toBe('204px');
     const defaultCardW = Number.parseInt(dock.style.getPropertyValue('--hand-card-w'), 10);
 
-    // Drag UP to enlarge Hand box (+100px -> 278px)
+    // Drag UP to enlarge Hand box (+100px -> 304px)
     dragHorizontal(handHandle, 700, 600);
-    expect(dock.style.getPropertyValue('--hand-tray-h')).toBe('278px');
+    expect(dock.style.getPropertyValue('--hand-tray-h')).toBe('304px');
     const enlargedCardW = Number.parseInt(dock.style.getPropertyValue('--hand-card-w'), 10);
     expect(enlargedCardW).toBeGreaterThan(defaultCardW);
 
     // Double-click resets Hand height & card width
     fireEvent.doubleClick(handHandle);
-    expect(dock.style.getPropertyValue('--hand-tray-h')).toBe('178px');
+    expect(dock.style.getPropertyValue('--hand-tray-h')).toBe('204px');
     expect(Number.parseInt(dock.style.getPropertyValue('--hand-card-w'), 10)).toBe(defaultCardW);
 
     // 2. Mana Pool bar height & chip scale
@@ -563,15 +639,24 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
     expect(dock.style.getPropertyValue('--mana-bar-h')).toBe('36px');
     expect(dock.style.getPropertyValue('--mana-chip-fs')).toBe('11px');
 
-    // 3. Opponents Strip height (expand + compact collapse + double-click reset)
+    // 3. Opponents Strip height (starts smart auto=0, expands, collapses compact, resets, elevates to z-30 on focus)
     const oppStrip = screen.getByLabelText('Opponents');
     const oppHandle = screen.getByRole('separator', { name: /Resize opponents height/i });
-    expect(oppStrip.style.getPropertyValue('--opp-strip-h')).toBe('156px');
+    expect(oppStrip.getAttribute('data-opponents-resized')).toBe('false');
     expect(oppStrip.getAttribute('data-opponents-compact')).toBe('false');
+    expect(oppStrip.style.getPropertyValue('--opp-preview-h')).toBe('116px');
+    expect(oppStrip.className).toContain('z-20');
 
-    // Drag DOWN to enlarge Opponents area (+94px -> 250px)
+    // Zero-drag click preserves auto mode (opponentsHeight === 0)
+    fireEvent.mouseDown(oppHandle, { button: 0, clientX: 400, clientY: 200 });
+    fireEvent.mouseUp(window);
+    expect(oppStrip.getAttribute('data-opponents-resized')).toBe('false');
+    expect(readStoredPanelSizes().opponentsHeight).toBe(0);
+
+    // Drag DOWN from fallback 156px -> 250px (--opp-preview-h = 250 - 68 = 182px)
     dragHorizontal(oppHandle, 200, 294);
     expect(oppStrip.style.getPropertyValue('--opp-strip-h')).toBe('250px');
+    expect(oppStrip.style.getPropertyValue('--opp-preview-h')).toBe('182px');
     expect(oppStrip.getAttribute('data-opponents-resized')).toBe('true');
 
     // Drag UP to collapse Opponents area down to compact header strip (<= 84px -> clamped to 64px)
@@ -579,14 +664,19 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
     expect(oppStrip.style.getPropertyValue('--opp-strip-h')).toBe('64px');
     expect(oppStrip.getAttribute('data-opponents-compact')).toBe('true');
 
-    // Double-click resets
+    // Double-click resets back to auto (0)
     fireEvent.doubleClick(oppHandle);
-    expect(oppStrip.style.getPropertyValue('--opp-strip-h')).toBe('156px');
+    expect(oppStrip.getAttribute('data-opponents-resized')).toBe('false');
     expect(oppStrip.getAttribute('data-opponents-compact')).toBe('false');
+    expect(oppStrip.style.getPropertyValue('--opp-preview-h')).toBe('116px');
+
+    // Pinning an opponent focus board elevates OpponentsStrip stacking context to z-30 (above Hand dock z-20)
+    fireEvent.click(screen.getByRole('button', { name: /Pin board for Forest/i }));
+    expect(oppStrip.className).toContain('z-30');
   });
 
-  it('resizes Your Battlefield internal zones (Artifacts/Enchantments flank, Lands backline, Command Zone/Piles flank)', () => {
-    const { room, state } = buildFourPlayerFixture();
+  it('resizes Your Battlefield internal zones and cleanly disables locked Lands height when Lands is collapsed', () => {
+    const { room, state } = buildPodFixture();
     render(
       <GameTableView
         room={room}
@@ -598,11 +688,15 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
       />,
     );
 
-    // 1. Left Flank (Artifacts & Enchantments) — starts auto, drags to explicit px, resets to auto
+    // 1. Left Flank (Artifacts & Enchantments) — zero-drag click keeps auto, drag sets explicit px, double-click resets
     const leftFlank = screen.getByTestId('bf-left-flank');
     const leftHandle = screen.getByRole('separator', {
       name: /Resize artifacts and enchantments width/i,
     });
+    expect(leftFlank.getAttribute('data-custom-width')).toBe('false');
+
+    fireEvent.mouseDown(leftHandle, { button: 0, clientX: 220, clientY: 300 });
+    fireEvent.mouseUp(window);
     expect(leftFlank.getAttribute('data-custom-width')).toBe('false');
 
     // Has Sol Ring in artifacts so auto fallback start width is 212px; drag +88px -> 300px
@@ -613,7 +707,7 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
     fireEvent.doubleClick(leftHandle);
     expect(leftFlank.getAttribute('data-custom-width')).toBe('false');
 
-    // 2. Lands Backline height — starts auto, drags UP to increase Lands height, resets to auto
+    // 2. Lands Backline height — drag sets explicit height, collapsing Lands unlocks height & hides splitter
     const landsTray = screen.getByTestId('bf-lands-tray');
     const landsHandle = screen.getByRole('separator', { name: /Resize lands height/i });
     expect(landsTray.getAttribute('data-custom-height')).toBe('false');
@@ -623,7 +717,17 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
     expect(landsTray.getAttribute('data-custom-height')).toBe('true');
     expect(landsTray.style.getPropertyValue('--bf-lands-h')).toBe('200px');
 
-    fireEvent.doubleClick(landsHandle);
+    // Collapse Lands -> unlocks height and hides Lands resize handle
+    fireEvent.click(screen.getByRole('button', { name: /Lands \(1\)/i }));
+    expect(landsTray.getAttribute('data-custom-height')).toBe('false');
+    expect(screen.queryByRole('separator', { name: /Resize lands height/i })).not.toBeInTheDocument();
+
+    // Expand Lands -> restores saved 200px height and resize handle
+    fireEvent.click(screen.getByRole('button', { name: /Lands \(1\)/i }));
+    expect(landsTray.getAttribute('data-custom-height')).toBe('true');
+    expect(landsTray.style.getPropertyValue('--bf-lands-h')).toBe('200px');
+
+    fireEvent.doubleClick(screen.getByRole('separator', { name: /Resize lands height/i }));
     expect(landsTray.getAttribute('data-custom-height')).toBe('false');
 
     // 3. Right Flank (Command Zone & Piles) — starts 140px, drags LEFT to widen, resets to 140px
@@ -640,9 +744,9 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
     expect(rightFlank.style.getPropertyValue('--bf-right-w')).toBe('140px');
   });
 
-  it('resizes 4-Player Quad Layout rows and columns splitters, clamps to 25..75%, and resets on double-click', () => {
-    const { room, state } = buildFourPlayerFixture();
-    render(
+  it('resizes 4-Player Quad Layout rows/columns splitters and preserves 3-column bottom row in 6-Player Quad', () => {
+    const { room, state } = buildPodFixture({ playerCount: 4 });
+    const fourPlayer = render(
       <GameTableView
         room={room}
         gameState={state}
@@ -693,10 +797,29 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
 
     fireEvent.doubleClick(colHandle);
     expect(quadSection.getAttribute('data-quad-col-split')).toBe('50');
+
+    fourPlayer.unmount();
+
+    // 3. 6-Player Quad (3 top seats + 3 bottom seats): bottom row MUST use lg:grid-cols-3, NOT mtg-quad-two-col!
+    const sixPod = buildPodFixture({ playerCount: 6 });
+    render(
+      <GameTableView
+        room={sixPod.room}
+        gameState={sixPod.state}
+        myPlayerId="p1"
+        isHost
+        onDispatchAction={vi.fn()}
+        onExitGame={vi.fn()}
+      />,
+    );
+    const bottomRow = screen.getByTestId('quad-bottom-row');
+    expect(bottomRow.className).toContain('lg:grid-cols-3');
+    expect(bottomRow.className).not.toContain('mtg-quad-two-col');
+    expect(screen.queryByRole('separator', { name: /Resize quad columns split/i })).not.toBeInTheDocument();
   });
 
-  it('persists resized panels across remount and resets ALL panels via Settings "Reset Panel Sizes"', () => {
-    const { room, state } = buildFourPlayerFixture({ withStack: true });
+  it('persists resized panels across remount and resets ALL panels via Settings "Reset Panel Sizes" and "Reset Defaults"', () => {
+    const { room, state } = buildPodFixture({ withStack: true });
     const firstRender = render(
       <GameTableView
         room={room}
@@ -742,7 +865,7 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
         .style.height,
     ).toBe('240px');
     expect(screen.getByLabelText('Mana Pool and Hand').style.getPropertyValue('--hand-tray-h')).toBe(
-      '238px',
+      '264px',
     );
     expect(screen.getByLabelText('Mana Pool and Hand').style.getPropertyValue('--mana-bar-h')).toBe(
       '72px',
@@ -768,12 +891,12 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
         .style.height,
     ).toBe('180px');
     expect(screen.getByLabelText('Mana Pool and Hand').style.getPropertyValue('--hand-tray-h')).toBe(
-      '178px',
+      '204px',
     );
     expect(screen.getByLabelText('Mana Pool and Hand').style.getPropertyValue('--mana-bar-h')).toBe(
       '36px',
     );
-    expect(screen.getByLabelText('Opponents').style.getPropertyValue('--opp-strip-h')).toBe('156px');
+    expect(screen.getByLabelText('Opponents').getAttribute('data-opponents-resized')).toBe('false');
     expect(screen.getByTestId('bf-right-flank').style.getPropertyValue('--bf-right-w')).toBe(
       '140px',
     );
@@ -792,8 +915,8 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
     ).toBe('336px');
   });
 
-  it('supports touch dragging, keeps every handle desktop-only (hidden lg:flex), and cleans up window listeners on unmount mid-drag', () => {
-    const { room, state } = buildFourPlayerFixture({ withStack: true });
+  it('supports touch dragging with ghost-mouse suppression, keeps handles desktop-only, and cleans up listeners + drag state on mid-drag unmount', () => {
+    const { room, state } = buildPodFixture({ withStack: true });
     const { unmount } = render(
       <GameTableView
         room={room}
@@ -805,33 +928,40 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
       />,
     );
 
-    // Every resize separator stays hidden on mobile/tablet (<lg)
+    // Every resize separator stays hidden on mobile/tablet (<lg) and disables browser touch pan
     const allSeparators = screen.getAllByRole('separator');
     expect(allSeparators.length).toBeGreaterThanOrEqual(8);
     for (const sep of allSeparators) {
       expect(sep.className).toContain('hidden');
       expect(sep.className).toContain('lg:flex');
+      expect(sep.className).toContain('touch-none');
     }
 
-    // Touch drag on Hand dock handle works cleanly
+    // Touch drag on Hand dock handle works cleanly AND suppresses synthesized ghost mousedown within 800ms
     const dock = screen.getByLabelText('Mana Pool and Hand');
     const handHandle = screen.getByRole('separator', { name: /Resize hand dock height/i });
     fireEvent.touchStart(handHandle, { touches: [{ clientX: 400, clientY: 700 }] });
     fireEvent.touchMove(window, { touches: [{ clientX: 400, clientY: 650 }] });
     fireEvent.touchEnd(window);
-    expect(dock.style.getPropertyValue('--hand-tray-h')).toBe('228px');
+    expect(dock.style.getPropertyValue('--hand-tray-h')).toBe('254px');
 
-    // Start a mouse drag AND unmount mid-drag -> subsequent window mousemove/mouseup must throw zero errors
+    // Synthesized mousedown right after touchEnd must be ignored (no duplicate drag!)
+    fireEvent.mouseDown(handHandle, { button: 0, clientX: 400, clientY: 650 });
+    fireEvent.mouseMove(window, { clientX: 400, clientY: 500 });
+    fireEvent.mouseUp(window);
+    expect(dock.style.getPropertyValue('--hand-tray-h')).toBe('254px');
+
+    // Start a mouse drag AND unmount mid-drag -> window events must NOT mutate storage or throw
+    const sidebarBefore = readStoredPanelSizes().sidebarWidth;
     const widthHandle = screen.getByRole('separator', { name: /Resize sidebar width/i });
     fireEvent.mouseDown(widthHandle, { button: 0, clientX: 800, clientY: 200 });
     unmount();
 
-    expect(() => {
-      fireEvent.mouseMove(window, { clientX: 600, clientY: 200 });
-      fireEvent.mouseUp(window);
-    }).not.toThrow();
+    fireEvent.mouseMove(window, { clientX: 600, clientY: 200 });
+    fireEvent.mouseUp(window);
+    expect(readStoredPanelSizes().sidebarWidth).toBe(sidebarBefore);
 
-    // Start a touch drag AND unmount mid-drag -> subsequent window touchmove/touchend must throw zero errors
+    // Start a touch drag AND unmount mid-drag -> window touch events must NOT mutate storage
     const second = render(
       <GameTableView
         room={room}
@@ -842,13 +972,42 @@ describe('Resizable Tabletop Panels in GameTableView', () => {
         onExitGame={vi.fn()}
       />,
     );
+    const oppBefore = readStoredPanelSizes().opponentsHeight;
     const oppHandle = screen.getByRole('separator', { name: /Resize opponents height/i });
     fireEvent.touchStart(oppHandle, { touches: [{ clientX: 400, clientY: 200 }] });
     second.unmount();
 
-    expect(() => {
-      fireEvent.touchMove(window, { touches: [{ clientX: 400, clientY: 320 }] });
-      fireEvent.touchEnd(window);
-    }).not.toThrow();
+    fireEvent.touchMove(window, { touches: [{ clientX: 400, clientY: 320 }] });
+    fireEvent.touchEnd(window);
+    expect(readStoredPanelSizes().opponentsHeight).toBe(oppBefore);
+
+    // Direct ResizeHandle mid-drag unmount MUST notify parent onDragStateChange(false) and ignore subsequent window events
+    const onChange = vi.fn();
+    const onCommit = vi.fn();
+    const onDragStateChange = vi.fn();
+    const isolated = render(
+      <ResizeHandle
+        orientation="vertical"
+        label="Isolated splitter"
+        value={300}
+        min={200}
+        max={500}
+        onChange={onChange}
+        onCommit={onCommit}
+        onReset={vi.fn()}
+        onDragStateChange={onDragStateChange}
+      />,
+    );
+    const sep = screen.getByRole('separator', { name: /Isolated splitter/i });
+    fireEvent.mouseDown(sep, { button: 0, clientX: 300, clientY: 100 });
+    expect(onDragStateChange).toHaveBeenCalledWith(true);
+
+    isolated.unmount();
+    expect(onDragStateChange).toHaveBeenLastCalledWith(false);
+
+    fireEvent.mouseMove(window, { clientX: 450, clientY: 100 });
+    fireEvent.mouseUp(window);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(onCommit).not.toHaveBeenCalled();
   });
 });

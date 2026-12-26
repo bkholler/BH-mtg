@@ -86,8 +86,10 @@ export interface OpponentsStripProps {
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
-  /** Resizable desktop strip target height in px (Focus layout). */
+  /** Resizable desktop strip target height in px (`0` = smart auto, `64..380` explicit). */
   stripHeight?: number;
+  /** Optional ref attached to the root Opponents `<section>` for measuring live height before drag. */
+  stripRef?: React.RefObject<HTMLElement | null>;
   isSpectator?: boolean;
   activePingsByPlayer?: Record<string, RoomTablePing>;
 }
@@ -161,6 +163,7 @@ export function OpponentsStrip({
   onOpenZoneViewer,
   onDispatchAction,
   stripHeight = DEFAULT_PANEL_SIZES.opponentsHeight,
+  stripRef,
   isSpectator = false,
   activePingsByPlayer,
 }: OpponentsStripProps): React.JSX.Element {
@@ -1088,22 +1091,23 @@ export function OpponentsStrip({
     );
   };
 
-  const opponentPreviewHeight = Math.max(0, stripHeight - 40);
-  const isCompactOpponents = stripHeight <= 84;
-  const isResizedOpponents = stripHeight !== DEFAULT_PANEL_SIZES.opponentsHeight;
+  const isResizedOpponents = stripHeight > 0;
+  const isCompactOpponents = stripHeight > 0 && stripHeight <= 84;
+  const opponentPreviewHeight = stripHeight === 0 ? 116 : Math.max(40, stripHeight - 68);
 
   return (
     <section
+      ref={stripRef}
       aria-label="Opponents"
       data-opponents-compact={isCompactOpponents ? 'true' : 'false'}
       data-opponents-resized={isResizedOpponents ? 'true' : 'false'}
       onTouchStart={() => {
         lastTouchAtRef.current = Date.now();
       }}
-      className="relative z-20 border-b px-2 py-1 md:px-2.5 md:py-1.5 shrink-0 space-y-1 mtg-opponents-strip"
+      className={`relative ${focusedOpponent ? 'z-30' : 'z-20'} border-b px-2 py-1 md:px-2.5 md:py-1.5 shrink-0 space-y-1 mtg-opponents-strip`}
       style={
         {
-          '--opp-strip-h': `${stripHeight}px`,
+          ...(stripHeight > 0 ? { '--opp-strip-h': `${stripHeight}px` } : {}),
           '--opp-preview-h': `${opponentPreviewHeight}px`,
           borderColor: 'rgba(255, 255, 255, 0.08)',
         } as React.CSSProperties

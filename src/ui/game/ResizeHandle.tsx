@@ -68,6 +68,7 @@ export function ResizeHandle({
 }: ResizeHandleProps): React.JSX.Element {
   const [dragging, setDragging] = useState(false);
   const cleanupRef = useRef<(() => void) | null>(null);
+  const lastTouchAtRef = useRef(0);
   const onChangeRef = useRef(onChange);
   const onCommitRef = useRef(onCommit);
   const onDragStateChangeRef = useRef(onDragStateChange);
@@ -82,6 +83,7 @@ export function ResizeHandle({
       if (cleanupRef.current) {
         cleanupRef.current();
         cleanupRef.current = null;
+        onDragStateChangeRef.current?.(false);
       }
     };
   }, []);
@@ -102,6 +104,8 @@ export function ResizeHandle({
   const handleMouseDown = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (e.button !== 0) return;
+      // Suppress browser-synthesized mouse events immediately following touch interaction
+      if (Date.now() - lastTouchAtRef.current < 800) return;
       e.preventDefault();
       e.stopPropagation();
 
@@ -111,13 +115,19 @@ export function ResizeHandle({
       const startPos = orientation === 'vertical' ? e.clientX : e.clientY;
       const startVal = resolveStartValue();
       let latestVal = startVal;
+      let didMove = false;
 
       setDragging(true);
       onDragStateChangeRef.current?.(true);
 
       const handleMouseMove = (moveEvent: MouseEvent) => {
         const currentPos = orientation === 'vertical' ? moveEvent.clientX : moveEvent.clientY;
-        const nextVal = computeNext(startVal, currentPos - startPos);
+        const deltaPx = currentPos - startPos;
+        if (deltaPx !== 0) {
+          didMove = true;
+        }
+        if (!didMove) return;
+        const nextVal = computeNext(startVal, deltaPx);
         latestVal = nextVal;
         onChangeRef.current(nextVal);
       };
@@ -126,7 +136,9 @@ export function ResizeHandle({
         cleanup();
         setDragging(false);
         onDragStateChangeRef.current?.(false);
-        onCommitRef.current?.(latestVal);
+        if (didMove) {
+          onCommitRef.current?.(latestVal);
+        }
       };
 
       const cleanup = () => {
@@ -147,6 +159,7 @@ export function ResizeHandle({
   const handleTouchStart = useCallback(
     (e: React.TouchEvent<HTMLDivElement>) => {
       if (e.touches.length !== 1) return;
+      lastTouchAtRef.current = Date.now();
       e.stopPropagation();
 
       cleanupRef.current?.();
@@ -155,6 +168,7 @@ export function ResizeHandle({
       const startPos = orientation === 'vertical' ? touch.clientX : touch.clientY;
       const startVal = resolveStartValue();
       let latestVal = startVal;
+      let didMove = false;
 
       setDragging(true);
       onDragStateChangeRef.current?.(true);
@@ -166,16 +180,24 @@ export function ResizeHandle({
           moveEvent.preventDefault();
         }
         const currentPos = orientation === 'vertical' ? moveTouch.clientX : moveTouch.clientY;
-        const nextVal = computeNext(startVal, currentPos - startPos);
+        const deltaPx = currentPos - startPos;
+        if (deltaPx !== 0) {
+          didMove = true;
+        }
+        if (!didMove) return;
+        const nextVal = computeNext(startVal, deltaPx);
         latestVal = nextVal;
         onChangeRef.current(nextVal);
       };
 
       const finishTouch = () => {
+        lastTouchAtRef.current = Date.now();
         cleanup();
         setDragging(false);
         onDragStateChangeRef.current?.(false);
-        onCommitRef.current?.(latestVal);
+        if (didMove) {
+          onCommitRef.current?.(latestVal);
+        }
       };
 
       const cleanup = () => {
@@ -237,19 +259,19 @@ export function ResizeHandle({
 
   const variantClasses = (() => {
     if (variant === 'edge-left') {
-      return 'absolute inset-y-0 left-0 w-2 -ml-1 z-30 cursor-col-resize';
+      return 'absolute inset-y-0 left-0 w-2 z-30 cursor-col-resize';
     }
     if (variant === 'edge-top') {
       return 'absolute inset-x-0 top-0 h-2 -mt-1 z-30 cursor-row-resize';
     }
     if (variant === 'subtle-bar') {
       return isVertical
-        ? 'w-2 shrink-0 cursor-col-resize rounded-sm'
-        : 'h-2 shrink-0 cursor-row-resize rounded-sm';
+        ? 'relative w-2 shrink-0 cursor-col-resize rounded-sm'
+        : 'relative h-2 shrink-0 cursor-row-resize rounded-sm';
     }
     return isVertical
-      ? 'w-2 shrink-0 cursor-col-resize mtg-sidebar-splitter border-x'
-      : 'h-2 shrink-0 cursor-row-resize mtg-sidebar-splitter border-y';
+      ? 'relative w-2 shrink-0 cursor-col-resize mtg-sidebar-splitter border-x'
+      : 'relative h-2 shrink-0 cursor-row-resize mtg-sidebar-splitter border-y';
   })();
 
   const ariaValueNow = value > 0 ? clampNumber(value, min, max) : min;
@@ -272,7 +294,7 @@ export function ResizeHandle({
       onTouchStart={handleTouchStart}
       onKeyDown={handleKeyDown}
       onDoubleClick={handleDoubleClick}
-      className={`hidden lg:flex items-center justify-center group select-none mtg-resize-handle focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-hover)] transition-colors ${variantClasses} ${className}`}
+      className={`hidden lg:flex items-center justify-center group select-none touch-none mtg-resize-handle focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-hover)] transition-colors ${variantClasses} ${className}`}
     >
       {isVertical ? (
         <GripVertical

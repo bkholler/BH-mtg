@@ -193,6 +193,7 @@ export function GameTableView({
   const { prefs, updatePrefs, applyPreset, resetPrefs } = useTableDisplayPrefs();
   // Persistent resizable tabletop panel dimensions (Sidebar, Stack, Inspector, Log, Hand, Mana, Opponents, Battlefield, Quad)
   const panelLayout = useTablePanelLayout();
+  const opponentsStripRef = useRef<HTMLElement | null>(null);
 
   // Spectators can locally switch which seat sits at the bottom of Focus view
   const [localSpectatedSeatId, setLocalSpectatedSeatId] = useState<string>(myPlayerId);
@@ -3103,6 +3104,7 @@ export function GameTableView({
                 onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
                 onDispatchAction={safeDispatchAction}
                 stripHeight={panelLayout.sizes.opponentsHeight}
+                stripRef={opponentsStripRef}
                 isSpectator={isSpectator}
                 activePingsByPlayer={activePingsByPlayer}
               />
@@ -3116,6 +3118,13 @@ export function GameTableView({
                   min={PANEL_SIZE_BOUNDS.opponentsHeight.min}
                   max={PANEL_SIZE_BOUNDS.opponentsHeight.max}
                   direction={1}
+                  getStartValue={() => {
+                    if (panelLayout.sizes.opponentsHeight > 0) {
+                      return panelLayout.sizes.opponentsHeight;
+                    }
+                    const measured = opponentsStripRef.current?.getBoundingClientRect().height ?? 0;
+                    return measured > 0 ? Math.round(measured) : 156;
+                  }}
                   onChange={(next) => panelLayout.previewPanelSize('opponentsHeight', next)}
                   onCommit={(finalVal) => panelLayout.commitPanelSize('opponentsHeight', finalVal)}
                   onReset={() => panelLayout.resetPanelSize('opponentsHeight')}
