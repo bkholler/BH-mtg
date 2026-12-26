@@ -2383,12 +2383,13 @@ function getPlayerCastOrActivateRestriction(
     ) {
       return "Activated abilities of creatures you control can't be activated (Drana and Linvala).";
     }
-    // Steel Golem: You can't cast creature spells.
+    // Steel Golem: You can't cast creature spells (Adventure halves are Instant/Sorcery spells!).
     if (
       n === 'steel golem' &&
       p.controllerId === playerId &&
       kind === 'cast' &&
       subjectCard &&
+      !isAdventureCast &&
       isCreature(subjectCard.card)
     ) {
       return "You can't cast creature spells (Steel Golem).";
@@ -8322,6 +8323,9 @@ function applyReducerPlayerDamage(
     return;
   }
   if (dmgRep.prevented || dmgRep.finalAmount <= 0) {
+    if (dmgRep.nineLivesId) {
+      applyNineLivesPreventCounter(state, dmgRep.nineLivesId, events);
+    }
     if (dmgRep.prevented && amount > 0) {
       firePreventedPlayerDamageTriggers(state, player.id, amount, events);
     }

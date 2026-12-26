@@ -2126,3 +2126,247 @@ describe('Wave F3: Round 1 Adversarial Audit Regressions (P0-1..P0-7 & P1-8..P1-
     expect(getEffectivePowerToughness(stProtAbil, warriorId)).toMatchObject({ power: 4, toughness: 4 });
   });
 });
+
+// ============================================================================
+// 11. ROUND 3 FINAL AUDIT REGRESSIONS (ALL 7 SURGICAL P1s)
+// ============================================================================
+describe('Wave F3: Round 3 Final Audit Regressions (All 7 P1s)', () => {
+  it('R3-P1-1: Summon: Esper Valigarmanda ETB Chapter I respects Humility & Vorinclex AND binds epoch on ETB against pre-resolution blink', () => {
+    // 1. Entering under Humility -> Chapter I does NOT trigger (GY instant stays in GY)
+    let stHum = setupMainPhase(2);
+    const gyHum = addCard(stHum, mkCard({ name: 'Opt', manaCost: '{U}', cmc: 1, typeLine: 'Instant', oracleText: 'Draw a card.', colors: ['U'] }), 'graveyard', 'p1');
+    addCard(
+      stHum,
+      mkCard({ name: 'Humility', manaCost: '{2}{W}{W}', cmc: 4, typeLine: 'Enchantment', oracleText: 'All creatures lose all abilities and have base power and toughness 1/1.', colors: ['W'] }),
+      'battlefield',
+      'p2'
+    );
+    const valHum = addCard(
+      stHum,
+      mkCard({ name: 'Summon: Esper Valigarmanda', manaCost: '{3}{R}', cmc: 4, typeLine: 'Enchantment Creature — Saga Drake', power: '4', toughness: '4', colors: ['R'], keywords: ['Flying', 'Haste'] }),
+      'hand',
+      'p1'
+    );
+    stHum = resolveAllStack(applyAction(stHum, { type: 'CAST_SPELL', playerId: 'p1', instanceId: valHum }).state);
+    expect(stHum.cards[gyHum].zone).toBe('graveyard');
+
+    // 2. Entering under opponent Vorinclex -> 0 lore counters, Chapter I does NOT trigger!
+    let stVor = setupMainPhase(2);
+    const gyVor = addCard(stVor, mkCard({ name: 'Opt', manaCost: '{U}', cmc: 1, typeLine: 'Instant', oracleText: 'Draw a card.', colors: ['U'] }), 'graveyard', 'p1');
+    addCard(
+      stVor,
+      mkCard({
+        name: 'Vorinclex, Monstrous Raider',
+        manaCost: '{4}{G}{G}',
+        cmc: 6,
+        typeLine: 'Legendary Creature — Phyrexian Praetor',
+        power: '6',
+        toughness: '6',
+        colors: ['G'],
+        oracleText: 'If an opponent would put one or more counters on a permanent or player, they put half that many of each of those kinds of counters on that permanent or player instead, rounded down.',
+      }),
+      'battlefield',
+      'p2'
+    );
+    const valVor = addCard(
+      stVor,
+      mkCard({ name: 'Summon: Esper Valigarmanda', manaCost: '{3}{R}', cmc: 4, typeLine: 'Enchantment Creature — Saga Drake', power: '4', toughness: '4', colors: ['R'], keywords: ['Flying', 'Haste'] }),
+      'hand',
+      'p1'
+    );
+    stVor = resolveAllStack(applyAction(stVor, { type: 'CAST_SPELL', playerId: 'p1', instanceId: valVor }).state);
+    expect(stVor.cards[valVor].counters['lore'] ?? 0).toBe(0);
+    expect(stVor.cards[gyVor].zone).toBe('graveyard');
+
+    // 3. Blinking Valigarmanda BEFORE Chapter I resolves -> Chapter I binds epoch #1, so incarnation #2 (epoch #2) CANNOT cast the exiled spell!
+    let stBlink = setupMainPhase(2);
+    const gyBlink = addCard(stBlink, mkCard({ name: 'Brainstorm', manaCost: '{U}', cmc: 1, typeLine: 'Instant', oracleText: 'Draw three cards.', colors: ['U'] }), 'graveyard', 'p1');
+    const valBlink = addCard(
+      stBlink,
+      mkCard({ name: 'Summon: Esper Valigarmanda', manaCost: '{3}{R}', cmc: 4, typeLine: 'Enchantment Creature — Saga Drake', power: '4', toughness: '4', colors: ['R'], keywords: ['Flying', 'Haste'] }),
+      'hand',
+      'p1'
+    );
+    stBlink = applyAction(stBlink, { type: 'CAST_SPELL', playerId: 'p1', instanceId: valBlink }).state;
+    // Resolve Valigarmanda creature spell ONLY -> puts Chapter I (bound to epoch #1) on stack
+    stBlink = applyAction(stBlink, { type: 'PASS_PRIORITY', playerId: 'p1' }).state;
+    stBlink = applyAction(stBlink, { type: 'PASS_PRIORITY', playerId: 'p2' }).state;
+    expect(stBlink.cards[valBlink].zone).toBe('battlefield');
+    expect(stBlink.stack.length).toBeGreaterThanOrEqual(1);
+    const epoch1 = getInternalTagValue(stBlink.cards[valBlink], 'valigarmanda_epoch');
+    // Blink Valigarmanda BEFORE Chapter I resolves -> epoch #2!
+    moveCardToZone(stBlink, valBlink, 'exile', {});
+    moveCardToZone(stBlink, valBlink, 'battlefield', { toOwnerId: 'p1' });
+    const epoch2 = getInternalTagValue(stBlink.cards[valBlink], 'valigarmanda_epoch');
+    expect(epoch2).not.toBe(epoch1);
+    // Now resolve Chapter I from incarnation #1 -> exiles Brainstorm tagged with epoch #1!
+    stBlink = resolveAllStack(stBlink);
+    expect(stBlink.cards[gyBlink].zone).toBe('exile');
+    expect(getInternalTagValue(stBlink.cards[gyBlink], 'valigarmanda_exiled_by')).toBe(`${valBlink}@${epoch1}`);
+    // Advance incarnation #2 to Chapter II -> Brainstorm from epoch #1 MUST NOT become castable!
+    stBlink.cards[valBlink].counters['lore'] = 1;
+    stBlink.step = 'draw';
+    stBlink.phase = 'beginning';
+    stBlink = resolveAllStack(advanceToStep(stBlink, 'precombat_main'));
+    expect(getLegalActions(stBlink, 'p1').castableSpellIds).not.toContain(gyBlink);
+  });
+
+  it('R3-P1-2: Steel Golem blocks creature face of Adventure cards while ALLOWING Adventure instant/sorcery half (Brazen Borrower // Petty Theft)', () => {
+    let state = setupMainPhase(2);
+    addCard(state, mkCard({ name: 'Steel Golem', manaCost: '{3}', cmc: 3, typeLine: 'Artifact Creature — Golem', power: '3', toughness: '4' }), 'battlefield', 'p1');
+    const oppTargetId = addCard(state, mkCard({ name: 'Opp Artifact', manaCost: '{2}', cmc: 2, typeLine: 'Artifact' }), 'battlefield', 'p2');
+    const borrowerId = addCard(
+      state,
+      mkCard({
+        name: 'Brazen Borrower // Petty Theft',
+        manaCost: '{1}{U}{U}',
+        cmc: 3,
+        typeLine: 'Creature — Faerie Rogue // Instant — Adventure',
+        power: '3',
+        toughness: '1',
+        colors: ['U'],
+        keywords: ['Flash', 'Flying'],
+        layout: 'adventure',
+        oracleText: "Flash\nFlying\nBrazen Borrower can block only creatures with flying.\n// Return target nonland permanent an opponent controls to its owner's hand.",
+        cardFaces: [
+          {
+            name: 'Brazen Borrower',
+            manaCost: '{1}{U}{U}',
+            typeLine: 'Creature — Faerie Rogue',
+            oracleText: 'Flash\nFlying\nBrazen Borrower can block only creatures with flying.',
+            power: '3',
+            toughness: '1',
+            colors: ['U'],
+          },
+          {
+            name: 'Petty Theft',
+            manaCost: '{1}{U}',
+            typeLine: 'Instant — Adventure',
+            oracleText: "Return target nonland permanent an opponent controls to its owner's hand.",
+            colors: ['U'],
+          },
+        ],
+      }),
+      'hand',
+      'p1'
+    );
+    // Adventure instant half IS legal despite Steel Golem!
+    expect(getLegalActions(state, 'p1').castableSpellIds).toContain(borrowerId);
+    // Cast Petty Theft (Adventure half) targeting oppTargetId -> bounces Opp Artifact & exiles on Adventure!
+    const castAdv = applyAction(state, {
+      type: 'CAST_SPELL',
+      playerId: 'p1',
+      instanceId: borrowerId,
+      targets: [{ type: 'card', instanceId: oppTargetId }],
+    });
+    expect(castAdv.ok).toBe(true);
+    state = resolveAllStack(castAdv.state);
+    expect(state.cards[oppTargetId].zone).toBe('hand');
+    expect(state.cards[borrowerId].zone).toBe('exile');
+    // Creature half from exile (on_adventure) IS still blocked by Steel Golem!
+    expect(getLegalActions(state, 'p1').castableSpellIds).not.toContain(borrowerId);
+    expect(applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: borrowerId }).ok).toBe(false);
+  });
+
+  it('R3-P1-3: Topplegeist Delirium counts BOTH halves of Split/Aftermath cards at trigger time (CR 709.4)', () => {
+    let state = setupMainPhase(2);
+    addCard(state, mkCard({ name: 'Topplegeist', manaCost: '{W}', cmc: 1, typeLine: 'Creature — Spirit', power: '1', toughness: '1', colors: ['W'], keywords: ['Flying'] }), 'battlefield', 'p1');
+    const oppCrea = addCard(state, mkCard({ name: 'Opp Giant', power: '4', toughness: '4' }), 'battlefield', 'p2');
+    // 1 Land + 1 Creature + 1 Split card (Instant // Sorcery) = 4 card types!
+    addCard(state, mkLand('Plains', 'W'), 'graveyard', 'p1');
+    addCard(state, mkCard({ name: 'Dead Bear', typeLine: 'Creature — Bear', power: '2', toughness: '2' }), 'graveyard', 'p1');
+    addCard(
+      state,
+      mkCard({
+        name: 'Wear // Tear',
+        manaCost: '{1}{R} // {W}',
+        cmc: 3,
+        typeLine: 'Instant // Sorcery',
+        layout: 'split',
+        oracleText: 'Destroy target artifact. // Destroy target enchantment.',
+        colors: ['R', 'W'],
+      }),
+      'graveyard',
+      'p1'
+    );
+    // Advance to p2's upkeep -> Topplegeist Delirium triggers and taps Opp Giant!
+    state = advanceToStep(state, 'end_step');
+    state = advanceToStep(state, 'upkeep');
+    expect(state.players[state.activePlayerIndex].id).toBe('p2');
+    state = resolveAllStack(state);
+    expect(state.cards[oppCrea].tapped).toBe(true);
+  });
+
+  it('R3-P1-4: Seasoned Warrenguard checks token at trigger time (CR 508.3a) — 0 tokens pushes no trigger; removing token in response still grants +2/+0', () => {
+    // 1. Attacking with 0 tokens -> NO trigger pushed onto stack
+    let stNoTok = setupMainPhase(2);
+    const wg1 = addCard(stNoTok, mkCard({ name: 'Seasoned Warrenguard', manaCost: '{W}', cmc: 1, typeLine: 'Creature — Rabbit Warrior', power: '1', toughness: '2', colors: ['W'] }), 'battlefield', 'p1');
+    stNoTok.phase = 'combat';
+    stNoTok.step = 'declare_attackers';
+    stNoTok = applyAction(stNoTok, { type: 'DECLARE_ATTACKERS', playerId: 'p1', attackers: [{ attackerId: wg1, defendingPlayerId: 'p2' }] }).state;
+    expect(stNoTok.stack.length).toBe(0);
+    expect(getEffectivePowerToughness(stNoTok, wg1)).toMatchObject({ power: 1, toughness: 2 });
+
+    // 2. Attacking while controlling a token -> trigger goes on stack; destroying token before resolution STILL grants +2/+0!
+    let stTok = setupMainPhase(2);
+    const wg2 = addCard(stTok, mkCard({ name: 'Seasoned Warrenguard', manaCost: '{W}', cmc: 1, typeLine: 'Creature — Rabbit Warrior', power: '1', toughness: '2', colors: ['W'] }), 'battlefield', 'p1');
+    const tokId = addCard(stTok, mkCard({ name: 'Treasure', typeLine: 'Token Artifact — Treasure' }), 'battlefield', 'p1', { isToken: true });
+    stTok.phase = 'combat';
+    stTok.step = 'declare_attackers';
+    stTok = applyAction(stTok, { type: 'DECLARE_ATTACKERS', playerId: 'p1', attackers: [{ attackerId: wg2, defendingPlayerId: 'p2' }] }).state;
+    expect(stTok.stack.length).toBe(1);
+    // Destroy the token in response before Warrenguard trigger resolves!
+    moveCardToZone(stTok, tokId, 'graveyard', {});
+    stTok = resolveAllStack(stTok);
+    expect(getEffectivePowerToughness(stTok, wg2)).toMatchObject({ power: 3, toughness: 2 });
+  });
+
+  it('R3-P1-5: Skyhunter Strike Force Lieutenant requires controlling YOUR OWN commander (not a stolen opponent commander)', () => {
+    let state = setupMainPhase(2);
+    addCard(state, mkCard({ name: 'Skyhunter Strike Force', manaCost: '{2}{W}', cmc: 3, typeLine: 'Creature — Cat Knight', power: '2', toughness: '2', colors: ['W'], keywords: ['Flying', 'Melee'] }), 'battlefield', 'p1');
+    // Stolen opponent's commander (ownerId='p2', controllerId='p1')
+    addCard(state, mkCard({ name: 'Stolen Opp Cmd', typeLine: 'Legendary Creature — Dragon', power: '4', toughness: '4', canBeCommander: true }), 'battlefield', 'p2', { controllerId: 'p1', isCommander: true });
+    const allyBear = addCard(state, mkCard({ name: 'Ally Bear', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    state.phase = 'combat';
+    state.step = 'declare_attackers';
+    state = resolveAllStack(applyAction(state, { type: 'DECLARE_ATTACKERS', playerId: 'p1', attackers: [{ attackerId: allyBear, defendingPlayerId: 'p2' }] }).state);
+    // Stolen opponent commander does NOT enable Lieutenant -> Ally Bear stays 2/2!
+    expect(getEffectivePowerToughness(state, allyBear)).toMatchObject({ power: 2, toughness: 2 });
+  });
+
+  it('R3-P1-6: Clone copying Metropolis Reformer gains life when dealt noncombat spell damage', () => {
+    let state = setupMainPhase(2);
+    addCard(state, mkCard({ name: 'Metropolis Reformer', manaCost: '{2}{W}', cmc: 3, typeLine: 'Creature — Angel Cleric', power: '2', toughness: '3', colors: ['W'], keywords: ['Flying', 'Vigilance'] }), 'battlefield', 'p2');
+    const sdId = addCard(state, mkCard({ name: 'Stunt Double', manaCost: '{3}{U}', cmc: 4, typeLine: 'Creature — Shapeshifter', power: '0', toughness: '0', colors: ['U'], keywords: ['Flash'] }), 'hand', 'p1');
+    state = resolveAllStack(applyAction(state, { type: 'CAST_SPELL', playerId: 'p1', instanceId: sdId }).state);
+    expect(evaluateCardCharacteristics(state, sdId)?.activeName).toBe('Metropolis Reformer');
+    // Deal 2 noncombat damage to the Clone via Shock -> p1 gains 2 life!
+    state.priorityPlayerIndex = 1;
+    const shockId = addCard(state, mkCard({ name: 'Shock', manaCost: '{R}', cmc: 1, typeLine: 'Instant', oracleText: 'Shock deals 2 damage to any target.', colors: ['R'] }), 'hand', 'p2');
+    state = resolveAllStack(applyAction(state, { type: 'CAST_SPELL', playerId: 'p2', instanceId: shockId, targets: [{ type: 'card', instanceId: sdId }] }).state);
+    expect(state.players[0].life).toBe(42);
+  });
+
+  it('R3-P1-7: Layer 5 CR 613.7 timestamp merge — later Mycosynth Lattice overrides earlier Scuttlemutt, and later Scuttlemutt overrides earlier Mycosynth Lattice', () => {
+    // 1. Scuttlemutt resolves FIRST (seq S1 -> Black), THEN Mycosynth Lattice enters LATER (seq S2 > S1 -> Colorless wins!)
+    let st1 = setupMainPhase(2);
+    const mutt1 = addCard(st1, mkCard({ name: 'Scuttlemutt', manaCost: '{3}', cmc: 3, typeLine: 'Artifact Creature — Scarecrow', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    const bear1 = addCard(st1, mkCard({ name: 'Grizzly Bears', manaCost: '{1}{G}', cmc: 2, typeLine: 'Creature — Bear', power: '2', toughness: '2', colors: ['G'] }), 'battlefield', 'p1');
+    st1 = resolveAllStack(applyAction(st1, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: mutt1, effectId: 'f3_scuttlemutt_color', targets: [{ type: 'card', instanceId: bear1 }] }).state);
+    expect(evaluateCardCharacteristics(st1, bear1)?.colors).toEqual(['B']);
+    // Now cast Mycosynth Lattice LATER -> enters with higher etb_seq -> bear1 becomes Colorless []!
+    const lat1 = addCard(st1, mkCard({ name: 'Mycosynth Lattice', manaCost: '{6}', cmc: 6, typeLine: 'Artifact', oracleText: 'All permanents are artifacts in addition to their other types. All cards that aren\'t on the battlefield, spells, and permanents are colorless.' }), 'hand', 'p1');
+    st1 = resolveAllStack(applyAction(st1, { type: 'CAST_SPELL', playerId: 'p1', instanceId: lat1 }).state);
+    expect(evaluateCardCharacteristics(st1, bear1)?.colors).toEqual([]);
+
+    // 2. Mycosynth Lattice enters FIRST (seq S1 -> Colorless), THEN Scuttlemutt resolves LATER (seq S2 > S1 -> Black wins!)
+    let st2 = setupMainPhase(2);
+    const mutt2 = addCard(st2, mkCard({ name: 'Scuttlemutt', manaCost: '{3}', cmc: 3, typeLine: 'Artifact Creature — Scarecrow', power: '2', toughness: '2' }), 'battlefield', 'p1');
+    const bear2 = addCard(st2, mkCard({ name: 'Grizzly Bears', manaCost: '{1}{G}', cmc: 2, typeLine: 'Creature — Bear', power: '2', toughness: '2', colors: ['G'] }), 'battlefield', 'p1');
+    const lat2 = addCard(st2, mkCard({ name: 'Mycosynth Lattice', manaCost: '{6}', cmc: 6, typeLine: 'Artifact', oracleText: 'All permanents are artifacts in addition to their other types. All cards that aren\'t on the battlefield, spells, and permanents are colorless.' }), 'hand', 'p1');
+    st2 = resolveAllStack(applyAction(st2, { type: 'CAST_SPELL', playerId: 'p1', instanceId: lat2 }).state);
+    expect(evaluateCardCharacteristics(st2, bear2)?.colors).toEqual([]);
+    st2 = resolveAllStack(applyAction(st2, { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: mutt2, effectId: 'f3_scuttlemutt_color', targets: [{ type: 'card', instanceId: bear2 }] }).state);
+    expect(evaluateCardCharacteristics(st2, bear2)?.colors).toEqual(['B']);
+  });
+});

@@ -6942,12 +6942,13 @@ export function handleNoncombatCreatureDamageHooks(
 ): void {
   if (amount <= 0 || damagedInst.zone !== 'battlefield' || damagedInst.faceDown) return;
   fireF2CreatureDamagedHooks(state, damagedInst, amount, events);
-  const low = damagedInst.card.name.trim().toLowerCase();
+  const needsLayerCheck =
+    (damagedInst.counters?.['__sakashima_clone_active'] ?? 0) > 0 ||
+    hasActiveLayerEffects(state, damagedInst.instanceId);
+  const lm = needsLayerCheck ? evaluateContinuousEffects(state, { battlefieldOnly: true }) : null;
+  if (lm?.[damagedInst.instanceId]?.abilitiesRemoved) return;
+  const low = (lm?.[damagedInst.instanceId]?.activeName ?? damagedInst.card.name).trim().toLowerCase();
   if (low !== 'stuffy doll' && low !== 'apex altisaur' && low !== 'metropolis reformer') return;
-  if (hasActiveLayerEffects(state, damagedInst.instanceId)) {
-    const lm = evaluateContinuousEffects(state, { battlefieldOnly: true });
-    if (lm[damagedInst.instanceId]?.abilitiesRemoved) return;
-  }
   if (low === 'metropolis reformer') {
     if (state.stack.length <= 40) {
       state.stack.push({
@@ -21116,15 +21117,10 @@ function executeDynamicInternal(
       }
 
       case 'f3_seasoned_warrenguard': {
+        // CR 508.3a: Token control is checked at trigger time ("attacks while you control a token"); buff resolves unconditionally!
         if (!sourceInst || sourceInst.zone !== 'battlefield' || isPhasedOut(sourceInst)) return true;
-        const hasToken = state.zones.battlefield.some((bid) => {
-          const b = state.cards[bid];
-          return Boolean(b && !isPhasedOut(b) && b.controllerId === controllerId && b.isToken);
-        });
-        if (hasToken) {
-          sourceInst.tempPowerMod += 2;
-          events.push(`Seasoned Warrenguard gets +2/+0 until end of turn.`);
-        }
+        sourceInst.tempPowerMod += 2;
+        events.push(`Seasoned Warrenguard gets +2/+0 until end of turn.`);
         return true;
       }
 

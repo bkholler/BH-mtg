@@ -1824,7 +1824,6 @@ function canBotPayActivatedEffect(
 ): boolean {
   if (perm.zone !== 'battlefield') return false;
   if (eff.timing !== 'activated') return false;
-  if (perm.zone !== 'battlefield') return false;
   if (!effectBelongsToActiveFace(perm, eff, compileCard(perm.card).effects)) return false;
   if (eff.id.startsWith('ext_act:')) {
     const parts = eff.id.split(':');

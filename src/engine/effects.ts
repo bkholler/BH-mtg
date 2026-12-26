@@ -3125,8 +3125,12 @@ export function matchesScriptedTrigger(
       return claimAttackBatchOnce(state, perm, eff.id);
     }
     if (nameLower === 'seasoned warrenguard') {
-      // Non-intervening-if: "Whenever this creature attacks, it gets +2/+0 until end of turn if you control a token."
-      return isSelf;
+      // CR 508.3a: "Whenever this creature attacks while you control a token, it gets +2/+0 until end of turn."
+      if (!isSelf) return false;
+      return state.zones.battlefield.some((bid) => {
+        const b = state.cards[bid];
+        return Boolean(b && !isPhasedOut(b) && b.controllerId === perm.controllerId && b.isToken);
+      });
     }
     if (nameLower === 'selfless samurai') {
       const atkCount =
@@ -3926,7 +3930,9 @@ export function matchesScriptedTrigger(
       for (const gid of gyIds) {
         const gc = state.cards[gid];
         if (!gc) continue;
-        const tl = gc.card.typeLine.split('//')[0].toLowerCase();
+        // CR 709.4: Split and Aftermath cards in graveyard have the combined card types of both halves!
+        const isSplitLike = gc.card.layout === 'split' || gc.card.layout === 'aftermath';
+        const tl = (isSplitLike ? gc.card.typeLine : gc.card.typeLine.split('//')[0]).toLowerCase();
         for (const dt of DELIRIUM_TYPES) {
           if (new RegExp(`\\b${dt}\\b`).test(tl)) {
             cardTypesFound.add(dt === 'tribal' ? 'kindred' : dt);
@@ -5965,58 +5971,6 @@ export function fireProsperPactBoonTriggers(
   }
 }
 
-/** Setzer, Wandering Gambler: "Whenever you win a coin flip, create two tapped Treasure tokens." */
-export function fireSetzerCoinWinTriggers(
-  state: GameState,
-  winnerPlayerId: string,
-  events: string[]
-): void {
-  if (state.status !== 'playing' || state.settings.rulesMode === 'full_manual') return;
-  const lm =
-    hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
-      ? evaluateContinuousEffects(state, { battlefieldOnly: true })
-      : null;
-  for (const bfId of state.zones.battlefield) {
-    const perm = state.cards[bfId];
-    if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== winnerPlayerId) continue;
-    if (lm?.[bfId]?.abilitiesRemoved) continue;
-    if ((lm?.[bfId]?.activeName ?? perm.card.name).trim().toLowerCase() !== 'setzer, wandering gambler') continue;
-    if (state.stack.length > 40) break;
-    const eff: CompiledCardEffect = {
-      id: `f3_setzer_win_${state.actionSequence}_${state.stack.length}`,
-      timing: 'triggered',
-      actions: [
-        {
-          type: 'create_token',
-          count: 2,
-          name: 'Treasure',
-          power: 0,
-          toughness: 0,
-          colors: [],
-          typeLine: 'Token Artifact — Treasure',
-          tapped: true,
-        },
-      ],
-      description: 'Whenever you win a coin flip, create two tapped Treasure tokens.',
-      tier: 'scripted',
-    };
-    state.stack.push({
-      id: `stk_setzer_win_${state.actionSequence}_${state.stack.length + 1}_${bfId}`,
-      kind: 'triggered_ability',
-      sourceInstanceId: bfId,
-      controllerId: perm.controllerId,
-      cardName: perm.card.name,
-      card: perm.card,
-      abilityText: eff.description,
-      targets: [],
-      automationTier: 'scripted',
-      compiledEffects: [eff],
-      createdAtTurn: state.turnNumber,
-    });
-    events.push(`Setzer, Wandering Gambler triggers (create two tapped Treasure tokens).`);
-  }
-}
-
 /**
  * Fire triggered abilities across battlefield permanents in APNAP order,
  * pushing matching `StackItem`s onto `state.stack`.
@@ -6983,7 +6937,9 @@ export function fireTriggers(
           );
           const ownCommanderOnBf = state.zones.battlefield.some((cid) => {
             const cm = state.cards[cid];
-            return Boolean(cm && !isPhasedOut(cm) && cm.isCommander && cm.controllerId === perm.controllerId);
+            return Boolean(
+              cm && !isPhasedOut(cm) && cm.isCommander && cm.controllerId === perm.controllerId && cm.ownerId === perm.controllerId
+            );
           });
           const otherSkyhunterCount = ownCommanderOnBf
             ? state.zones.battlefield.filter((sid) => {
@@ -9985,7 +9941,11 @@ function hasAnyLegalTargetOnResolution(
     e.actions.some((a) => a.type === 'scripted_handler' && a.scriptId === 'f2:petty_theft')
   );
   const isGyInstSorcSpell = effects.some((e) =>
-    e.actions.some((a) => a.type === 'scripted_handler' && (a.scriptId === 'f2:bubble_up' || a.scriptId === 'f2:surge_to_victory'))
+    e.actions.some(
+      (a) =>
+        a.type === 'scripted_handler' &&
+        (a.scriptId === 'f2:bubble_up' || a.scriptId === 'f2:surge_to_victory' || a.scriptId === 'v4:f3_songcrafter_mage')
+    )
   );
   const srcCardInstForProt: CardInstance | undefined =
     state.cards[stackItem.sourceInstanceId] ??
@@ -10831,26 +10791,45 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
             setInternalTag(cardInst, 'chosen_color', chosenCol);
           }
 
-          // CR 714.3a: Sagas enter with a lore counter and trigger Chapter I immediately
+          // CR 714.3a: Sagas enter with a lore counter and trigger Chapter I immediately (respecting Vorinclex & Humility/Layer-6 abilitiesRemoved + CR 400.7 epoch binding!)
           if (cardInst.card.typeLine.toLowerCase().includes('saga')) {
             const rep = applyCounterReplacements(state, enteredId, 'lore', 1, 'etb');
-            cardInst.counters['lore'] = (cardInst.counters['lore'] ?? 0) + rep.finalAmount;
-            const sagaCompiled = compileCard(cardInst.card);
-            for (const se of sagaCompiled.effects) {
-              if (se.id.startsWith('saga_ch_1') || se.id.includes('_ch1_')) {
-                state.stack.push({
-                  id: `stk_saga_etb_${state.actionSequence}_${state.stack.length + 1}_${enteredId}`,
-                  kind: 'triggered_ability',
-                  sourceInstanceId: enteredId,
-                  controllerId: item.controllerId,
-                  cardName: cardInst.card.name,
-                  card: cardInst.card,
-                  abilityText: se.description,
-                  targets: [],
-                  automationTier: se.tier,
-                  compiledEffects: [se],
-                  createdAtTurn: state.turnNumber,
-                });
+            if (rep.finalAmount > 0) {
+              cardInst.counters['lore'] = (cardInst.counters['lore'] ?? 0) + rep.finalAmount;
+            }
+            const sagaEtbLayerMap =
+              hasActiveLayerEffects(state) || boardMayHaveAbilityRemoval(state)
+                ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+                : null;
+            const sagaAbilitiesRemoved = Boolean(cardInst.faceDown || sagaEtbLayerMap?.[enteredId]?.abilitiesRemoved);
+            if (rep.finalAmount > 0 && !sagaAbilitiesRemoved) {
+              const sagaEpoch = getInternalTagValue(cardInst, 'valigarmanda_epoch') ?? '0';
+              const sagaCompiled = compileCard(cardInst.card);
+              for (const se of sagaCompiled.effects) {
+                if (se.id.startsWith('saga_ch_1') || se.id.includes('_ch1_')) {
+                  const boundSe: CompiledCardEffect = {
+                    ...se,
+                    actions: se.actions.map((act) =>
+                      act.type === 'scripted_handler' && act.scriptId === 'v4:f3_valigarmanda_ch1'
+                        ? { ...act, scriptId: `${act.scriptId}:${sagaEpoch}` }
+                        : act
+                    ),
+                  };
+                  state.stack.push({
+                    id: `stk_saga_etb_${state.actionSequence}_${state.stack.length + 1}_${enteredId}`,
+                    kind: 'triggered_ability',
+                    sourceInstanceId: enteredId,
+                    controllerId: item.controllerId,
+                    cardName: cardInst.card.name,
+                    card: cardInst.card,
+                    abilityText: boundSe.description,
+                    targets: [],
+                    xValue: rep.finalAmount,
+                    automationTier: boundSe.tier,
+                    compiledEffects: [boundSe],
+                    createdAtTurn: state.turnNumber,
+                  });
+                }
               }
             }
           }

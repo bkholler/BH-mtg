@@ -2260,21 +2260,64 @@ function collectLayer4Effects(
 function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardState>): void {
   const colorChangers: Array<{
     src: WorkingCardState;
-    kind: 'mycosynth_lattice' | 'kenriths_transformation' | 'song_of_the_dryads' | 'oko_elk';
+    kind:
+      | 'mycosynth_lattice'
+      | 'kenriths_transformation'
+      | 'song_of_the_dryads'
+      | 'oko_elk'
+      | 'color_override_eot'
+      | 'shadow_dragon_eot';
     ts?: LayerTimestamp;
+    overrideColors?: ManaColor[];
   }> = [];
 
+  let colorOverrideL5Re: RegExp | null = null;
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
     if (!src || src.phasedOut) continue;
-    if (getStringNoteTag(src.instance.notes, '__oko_elk') === '1') {
-      const elkTurn = getNumericNoteTag(src.instance.notes, '__oko_elk_turn') ?? src.timestamp.turn;
-      const elkSeq = getNumericNoteTag(src.instance.notes, '__oko_elk_seq') ?? src.timestamp.order;
-      colorChangers.push({
-        src,
-        kind: 'oko_elk',
-        ts: { turn: elkTurn, order: elkSeq, subOrder: src.bfIndex },
-      });
+    const notes = src.instance.notes;
+    if (notes) {
+      if (getStringNoteTag(notes, '__oko_elk') === '1') {
+        const elkTurn = getNumericNoteTag(notes, '__oko_elk_turn') ?? src.timestamp.turn;
+        const elkSeq = getNumericNoteTag(notes, '__oko_elk_seq') ?? src.timestamp.order;
+        colorChangers.push({
+          src,
+          kind: 'oko_elk',
+          ts: { turn: elkTurn, order: elkSeq, subOrder: src.bfIndex },
+        });
+      }
+      if (notes.includes('color_override_eot:')) {
+        const colorMatch = notes.match(
+          (colorOverrideL5Re ??= new RegExp(`color_override_eot:([WUBRG,]+)[@:]${state.turnNumber}(?:@(\\d+))?(?:\\s*\\||$)`))
+        );
+        if (colorMatch) {
+          const parsedCols = colorMatch[1]
+            .split(',')
+            .map((c) => c.trim())
+            .filter((c): c is ManaColor => c === 'W' || c === 'U' || c === 'B' || c === 'R' || c === 'G');
+          if (parsedCols.length > 0) {
+            const cSeq = colorMatch[2] ? parseInt(colorMatch[2], 10) : state.actionSequence;
+            colorChangers.push({
+              src,
+              kind: 'color_override_eot',
+              ts: { turn: state.turnNumber, order: cSeq, subOrder: src.bfIndex },
+              overrideColors: sortManaColors(parsedCols, false),
+            });
+          }
+        }
+      }
+      const sdColRaw = getStringNoteTag(notes, '__shadow_dragon_eot');
+      if (sdColRaw) {
+        const [sdTurnStr, sdSeqStr] = sdColRaw.split('@');
+        if (sdTurnStr === String(state.turnNumber)) {
+          const sdSeq = sdSeqStr ? parseInt(sdSeqStr, 10) : state.actionSequence + 1;
+          colorChangers.push({
+            src,
+            kind: 'shadow_dragon_eot',
+            ts: { turn: state.turnNumber, order: sdSeq, subOrder: src.bfIndex },
+          });
+        }
+      }
     }
     if (src.abilitiesRemoved || src.instance.faceDown) continue;
     const low = src.activeName.trim().toLowerCase();
@@ -2297,6 +2340,28 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
         sourceInstanceId: eff.src.instance.instanceId,
         sourceName: 'Oko, Thief of Crowns',
         description: 'Becomes green.',
+        timestamp: eff.ts ?? eff.src.timestamp,
+      });
+      continue;
+    }
+    if (eff.kind === 'color_override_eot' && eff.overrideColors) {
+      eff.src.colors = eff.overrideColors.slice();
+      eff.src.appliedEffects.push({
+        layer: '5',
+        sourceInstanceId: eff.src.instance.instanceId,
+        sourceName: 'Color override',
+        description: `Becomes ${eff.overrideColors.join('/')} until end of turn.`,
+        timestamp: eff.ts ?? eff.src.timestamp,
+      });
+      continue;
+    }
+    if (eff.kind === 'shadow_dragon_eot') {
+      addUnique(eff.src.colors, 'R');
+      eff.src.appliedEffects.push({
+        layer: '5',
+        sourceInstanceId: eff.src.instance.instanceId,
+        sourceName: 'Shadow Puppeteers',
+        description: 'Becomes red in addition to its other colors until end of turn.',
         timestamp: eff.ts ?? eff.src.timestamp,
       });
       continue;
@@ -2342,10 +2407,9 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
   }
 
   // Animated creature lands color, Imprisoned in the Moon (colorless), Polymorphist's Jest (blue),
-  // Grave Betrayal (black), and Distorting Lens / Touch of Darkness (EOT color override) — single O(B) pass!
+  // and Grave Betrayal (black) — single O(B) pass!
   const polyJestTag = `polymorphists_jest_turn:${state.turnNumber}`;
   let animLandL5Re: RegExp | null = null;
-  let colorOverrideL5Re: RegExp | null = null;
   for (const bfId of state.zones.battlefield) {
     const src = working.get(bfId);
     if (!src || src.phasedOut) continue;
@@ -2377,45 +2441,6 @@ function applyLayer5Effects(state: GameState, working: Map<string, WorkingCardSt
     }
     if (notes.includes('grave_betrayal_zombie:1')) {
       addUnique(src.colors, 'B');
-    }
-    // Apply Layer 5 EOT color-changing effects (Scuttlemutt override + Shadow Puppeteers add-red) in exact CR 613.7 timestamp order!
-    const l5Ops: Array<{ seq: number; apply: () => void }> = [];
-    if (notes.includes('color_override_eot:')) {
-      const colorMatch = notes.match(
-        (colorOverrideL5Re ??= new RegExp(`color_override_eot:([WUBRG,]+)[@:]${state.turnNumber}(?:@(\\d+))?(?:\\s*\\||$)`))
-      );
-      if (colorMatch) {
-        const parsedCols = colorMatch[1]
-          .split(',')
-          .map((c) => c.trim())
-          .filter((c): c is ManaColor => c === 'W' || c === 'U' || c === 'B' || c === 'R' || c === 'G');
-        if (parsedCols.length > 0) {
-          const cSeq = colorMatch[2] ? parseInt(colorMatch[2], 10) : state.actionSequence;
-          l5Ops.push({
-            seq: cSeq,
-            apply: () => {
-              src.colors = sortManaColors(parsedCols, false);
-            },
-          });
-        }
-      }
-    }
-    const sdColRaw = getStringNoteTag(notes, '__shadow_dragon_eot');
-    if (sdColRaw) {
-      const [sdTurnStr, sdSeqStr] = sdColRaw.split('@');
-      if (sdTurnStr === String(state.turnNumber)) {
-        const sdSeq = sdSeqStr ? parseInt(sdSeqStr, 10) : state.actionSequence + 1;
-        l5Ops.push({
-          seq: sdSeq,
-          apply: () => {
-            addUnique(src.colors, 'R');
-          },
-        });
-      }
-    }
-    if (l5Ops.length > 0) {
-      l5Ops.sort((a, b) => a.seq - b.seq);
-      for (const op of l5Ops) op.apply();
     }
   }
 }

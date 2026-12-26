@@ -114,12 +114,13 @@ function handleExtNoncombatCreatureDamageHooks(
 ): void {
   if (amount <= 0 || damagedInst.zone !== 'battlefield' || damagedInst.faceDown) return;
   fireF2CreatureDamagedHooks(state, damagedInst, amount, events ?? []);
-  const low = damagedInst.card.name.trim().toLowerCase();
+  const needsLayerCheck =
+    (damagedInst.counters?.['__sakashima_clone_active'] ?? 0) > 0 ||
+    hasActiveLayerEffects(state, damagedInst.instanceId);
+  const lm = needsLayerCheck ? evaluateContinuousEffects(state, { battlefieldOnly: true }) : null;
+  if (lm?.[damagedInst.instanceId]?.abilitiesRemoved) return;
+  const low = (lm?.[damagedInst.instanceId]?.activeName ?? damagedInst.card.name).trim().toLowerCase();
   if (low !== 'stuffy doll' && low !== 'apex altisaur' && low !== 'metropolis reformer') return;
-  if (hasActiveLayerEffects(state, damagedInst.instanceId)) {
-    const lm = evaluateContinuousEffects(state, { battlefieldOnly: true });
-    if (lm[damagedInst.instanceId]?.abilitiesRemoved) return;
-  }
   if (low === 'metropolis reformer') {
     if (state.stack.length <= 40) {
       state.stack.push({
