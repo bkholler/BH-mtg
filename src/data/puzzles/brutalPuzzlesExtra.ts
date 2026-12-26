@@ -57,32 +57,33 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
     id: 'brutal-18',
     title: 'Blood Before the Grave',
     difficulty: 'brutal',
-    theme: 'Reanimate SBA Suicide Trap + Teysa Karlov + Self-Targeted Infernal Grasp',
+    theme: 'Reanimate SBA Suicide Trap + Teysa Karlov + Self-Targeted Murder & Infernal Grasp',
     summary:
-      'You teeter at 4 life while two opponents sit comfortably at 24 behind towering blockers. Your graveyard holds immense power, but grabbing the cheapest recursion first kills you on the spot—and sweeping the whole board loses your multiplier.',
+      'You teeter at 4 life while two opponents sit comfortably at 24 behind towering blockers. Your graveyard holds immense power, yet one misstep on life total or sequencing ends your turn cold.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Casting Reanimate at 4 life is instant suicide! Use Animate Dead on Kokusho FIRST, cast Teysa Karlov BEFORE sacrificing Kokusho to Ashnod’s Altar so you surge to 26 life with {C}{C} floating, THEN safely Reanimate Kokusho and destroy ONLY Kokusho with Infernal Grasp so Teysa stays alive to double the lethal triggers!',
+    hint: 'Casting Reanimate at 4 life is instant suicide! Use Animate Dead on Kokusho FIRST, cast Teysa Karlov BEFORE destroying YOUR OWN Kokusho with Murder so you surge to 26 life, THEN safely Reanimate Kokusho and destroy ONLY Kokusho with Infernal Grasp (never Languish, which kills Teysa while leaving Kokusho alive at 1/1!).',
     explanation:
-      'Cast Dark Ritual ({B} -> {B}{B}{B}), then Animate Dead ({1}{B}) targeting Kokusho, the Evening Star—never Reanimate first, since losing 6 life at 4 life kills you immediately via State-Based Actions! Next cast Teysa Karlov ({2}{W}{B}) while Kokusho is already on board, then sacrifice Kokusho to Ashnod’s Altar (+{C}{C}): Teysa doubles both Kokusho (-10 each, +20 life) and Bastion of Remembrance (-2 each, +2 life), vaulting you to 26 life while dropping both opponents to 12. Now safely cast Reanimate ({B}) on Kokusho (26 -> 20 life) and cast Infernal Grasp ({1}{B}, paying {C} from Altar + your last Swamp) targeting YOUR OWN Kokusho—skipping the Toxic Deluge decoy (which kills Teysa alongside Kokusho!) and Swords to Plowshares (which exiles for 0 death triggers!). With Teysa still on the battlefield, Kokusho (-10 each) and Bastion (-2 each) deal exact 12 lethal to both seats.',
+      'Cast Dark Ritual ({B} -> {B}{B}{B}) and tap Sol Ring (+{C}{C}), then cast Animate Dead ({1}{B}) targeting Kokusho, the Evening Star—never Reanimate first, since losing 6 life at 4 life kills you immediately via State-Based Actions! Next cast Teysa Karlov ({2}{W}{B}) while Kokusho is already on board, then cast Murder ({1}{B}{B}) targeting YOUR OWN Kokusho: Teysa doubles both Kokusho (-10 each, +20 life) and Bastion of Remembrance (-2 each, +2 life), vaulting you to 26 life while dropping both opponents to 12. Now safely cast Reanimate ({B}) on Kokusho (26 -> 20 life) and cast Infernal Grasp ({1}{B}, 20 -> 18 life) targeting YOUR OWN Kokusho—skipping Languish (which kills 2/4 Teysa while leaving 5/5 Kokusho alive at 1/1!) and Swords to Plowshares (which exiles for 0 death triggers!). With Teysa still on the battlefield, Kokusho (-10 each) and Bastion (-2 each) deal exact 12 lethal to both seats.',
     player: {
       id: P1,
       name: 'Challenger',
       life: 4,
       cards: [
-        ...lands('Swamp', 5, 'p1_swp'),
+        ...lands('Swamp', 7, 'p1_swp'),
         ...lands('Plains', 1, 'p1_pln'),
-        { id: 'p1_altar', cardName: "Ashnod's Altar", zone: 'battlefield' },
+        { id: 'p1_sol', cardName: 'Sol Ring', zone: 'battlefield' },
         { id: 'p1_bastion', cardName: 'Bastion of Remembrance', zone: 'battlefield' },
         { id: 'p1_kokusho', cardName: 'Kokusho, the Evening Star', zone: 'graveyard' },
         { id: 'p1_gary', cardName: 'Gray Merchant of Asphodel', zone: 'graveyard' },
         { id: 'p1_dr', cardName: 'Dark Ritual', zone: 'hand' },
         { id: 'p1_animate', cardName: 'Animate Dead', zone: 'hand' },
         { id: 'p1_teysa', cardName: 'Teysa Karlov', zone: 'hand' },
+        { id: 'p1_murder', cardName: 'Murder', zone: 'hand' },
         { id: 'p1_reanim', cardName: 'Reanimate', zone: 'hand' },
         { id: 'p1_grasp', cardName: 'Infernal Grasp', zone: 'hand' },
-        { id: 'p1_deluge', cardName: 'Toxic Deluge', zone: 'hand' },
+        { id: 'p1_languish', cardName: 'Languish', zone: 'hand' },
         { id: 'p1_swords', cardName: 'Swords to Plowshares', zone: 'hand' },
         { id: 'p1_nw', cardName: "Night's Whisper", zone: 'hand' },
       ],
@@ -104,24 +105,19 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
     solution: [
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
       pass(), // +BBB
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' }, // +CC
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_animate', targets: [{ type: 'card', instanceId: 'p1_kokusho' }] },
       pass(), // resolve Animate Dead
       pass(), // resolve Animate Dead ETB -> Kokusho enters
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_teysa' },
       pass(), // resolve Teysa Karlov
-      {
-        type: 'ACTIVATE_ABILITY',
-        playerId: P1,
-        instanceId: 'p1_altar',
-        effectId: 'ashnods_altar_sac_mana',
-        targets: [{ type: 'card', instanceId: 'p1_kokusho' }],
-      },
-      pass(), // Altar resolves -> +CC, 2x Kokusho + 2x Bastion on stack
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_murder', targets: [{ type: 'card', instanceId: 'p1_kokusho' }] },
+      pass(), // Murder destroys own Kokusho -> 2x Kokusho + 2x Bastion on stack
       pass(), pass(), pass(), pass(), // resolve all 4 triggers (opps 24 -> 12, P1 4 -> 26)
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_reanim', targets: [{ type: 'card', instanceId: 'p1_kokusho' }] },
       pass(), // resolve Reanimate -> Kokusho enters, P1 loses 6 life (26 -> 20)
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_grasp', targets: [{ type: 'card', instanceId: 'p1_kokusho' }] },
-      pass(), // Infernal Grasp kills own Kokusho while Teysa lives!
+      pass(), // Infernal Grasp kills own Kokusho (P1: 20 -> 18) while Teysa lives!
       pass(), pass(), pass(), pass(), // 2x Kokusho (-10) + 2x Bastion (-2) -> BOTH DEAD AT EXACT 0!
     ],
     maxStepsHint: 6,
@@ -243,7 +239,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
         { id: 'p1_karmic', cardName: 'Karmic Guide', zone: 'hand' },
         { id: 'p1_reanim', cardName: 'Reanimate', zone: 'hand' },
         { id: 'p1_animate', cardName: 'Animate Dead', zone: 'hand' },
-        { id: 'p1_victimize', cardName: 'Victimize', zone: 'hand' },
+        { id: 'p1_damnation', cardName: 'Damnation', zone: 'hand' },
         { id: 'p1_murder', cardName: 'Murder', zone: 'hand' },
         { id: 'p1_swords', cardName: 'Swords to Plowshares', zone: 'hand' },
       ],
@@ -279,16 +275,40 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       pass(), // Trigger 1 returns Kokusho (top of GY!)
       pass(), // Trigger 2 returns Gray Merchant -> 2 Gary ETB triggers!
       pass(), pass(), // 2 Gary drains (-10 -> 23)
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_altar', effectId: 'ashnods_altar_sac_mana' },
+      {
+        type: 'ACTIVATE_ABILITY',
+        playerId: P1,
+        instanceId: 'p1_altar',
+        effectId: 'ashnods_altar_sac_mana',
+        targets: [{ type: 'card', instanceId: 'p1_karmic' }],
+      },
       pass(), pass(), // sac Karmic Guide -> Bastion (-1 -> 22)
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_altar', effectId: 'ashnods_altar_sac_mana' },
+      {
+        type: 'ACTIVATE_ABILITY',
+        playerId: P1,
+        instanceId: 'p1_altar',
+        effectId: 'ashnods_altar_sac_mana',
+        targets: [{ type: 'card', instanceId: 'p1_kokusho' }],
+      },
       pass(), pass(), pass(), // sac Kokusho -> Kokusho (-5) + Bastion (-1) -> 16
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_altar', effectId: 'ashnods_altar_sac_mana' },
+      {
+        type: 'ACTIVATE_ABILITY',
+        playerId: P1,
+        instanceId: 'p1_altar',
+        effectId: 'ashnods_altar_sac_mana',
+        targets: [{ type: 'card', instanceId: 'p1_gary' }],
+      },
       pass(), pass(), // sac Gary -> Bastion (-1 -> 15)
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_reanim', targets: [{ type: 'card', instanceId: 'p1_gary' }] },
       pass(), // Reanimate Gary -> 2 Gary ETBs (-6 -> 9)
       pass(), pass(),
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_altar', effectId: 'ashnods_altar_sac_mana' },
+      {
+        type: 'ACTIVATE_ABILITY',
+        playerId: P1,
+        instanceId: 'p1_altar',
+        effectId: 'ashnods_altar_sac_mana',
+        targets: [{ type: 'card', instanceId: 'p1_gary' }],
+      },
       pass(), pass(), // sac Gary -> Bastion (-1 -> 8)
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_animate', targets: [{ type: 'card', instanceId: 'p1_gary' }] },
       pass(), // Animate Dead resolves -> ETB
@@ -300,60 +320,66 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
 
   {
     id: 'brutal-21',
-    title: 'Ten Offerings for the Citadel',
+    title: 'Ten Offerings',
     difficulty: 'brutal',
     theme: 'Skullclamp Dig + Parallel Lives + Chatterfang + Mayhem Devil + Bolas’s Citadel',
     summary:
-      'Three opponents tower at 30, 20, and 20 life behind massive defenders. Your board holds barely two tiny tokens, nowhere near ten offerings—dig carefully without starving your own altar.',
+      'Three opponents tower at 31, 21, and 21 life behind massive defenders. Your board holds barely three tiny tokens—dig carefully without starving your own mana or sacrifice count.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Equip Skullclamp to ONLY ONE Goblin token to draw the two missing combo cards and mint a Treasure (do NOT crack it!). Use Dark Ritual, Parallel Lives, Chatterfang, and Mayhem Devil BEFORE casting your token spell, then sacrifice ten nonland permanents to Bolas’s Citadel.',
+    hint: 'Equip Skullclamp to ONLY ONE Goblin token to draw the two missing combo cards (clamping a second token burns your exact mana budget for Bolas’s Citadel!). Cast Dark Ritual, Parallel Lives, Chatterfang, Mayhem Devil, Krenko’s Command, and Bolas’s Citadel, then sacrifice all ten creature tokens.',
     explanation:
-      'Equip Skullclamp ({1}) to your first Goblin token only (clamping both leaves you short of 10 expendable nonlands!). Its death triggers Zulaport Cutthroat (-1 each -> 29, 19, 19), Pitiless Plunderer (1 Treasure—save it as your 10th sacrifice!), and Skullclamp (drawing Krenko’s Command and Mayhem Devil). Cast Dark Ritual (+{B}{B}{B}), tap Sol Ring, and deploy Parallel Lives ({3}{G}), Chatterfang ({2}{G}), and Mayhem Devil ({1}{B}{R}) FIRST, then cast Krenko’s Command ({1}{R})—generating 4 Goblins + 4 Squirrels to join your surviving Goblin and Treasure for exact 10 expendable tokens (keeping Zulaport and Mayhem Devil alive!). Activate Bolas’s Citadel sacrificing all 10 tokens: 10 Citadel drain + 9 Zulaport triggers kill both 20-life seats, while 10 Mayhem Devil sacrifice triggers finish the 30-life Boss!',
+      'Equip Skullclamp ({1}) to your first Goblin token ONLY (clamping a second Goblin wastes 1 mana out of your exact 19-mana budget, leaving you unable to cast Bolas’s Citadel alongside the full engine!). Its death triggers Zulaport Cutthroat (-1 each -> 30, 20, 20) and Skullclamp (drawing Krenko’s Command and Mayhem Devil). Cast Dark Ritual (+{B}{B}{B}), tap Sol Ring and Mana Vault, and deploy Parallel Lives ({3}{G}), Chatterfang ({2}{G}), and Mayhem Devil ({1}{B}{R}) FIRST, then cast Krenko’s Command ({1}{R})—generating 4 Goblins + 4 Squirrels to join your two surviving Goblins for exact 10 creature tokens! Finally cast Bolas’s Citadel ({3}{B}{B}{B}) from hand and activate it sacrificing all 10 creature tokens: 10 Citadel drain + 10 Zulaport triggers eliminate both 21-life seats, while 10 Mayhem Devil sacrifice triggers finish the 31-life Table Boss!',
     player: {
       id: P1,
       name: 'Challenger',
       life: 14,
       cards: [
-        ...lands('Forest', 4, 'p1_for'),
-        ...lands('Swamp', 3, 'p1_swp'),
+        ...lands('Forest', 3, 'p1_for'),
+        ...lands('Swamp', 7, 'p1_swp'),
         ...lands('Mountain', 2, 'p1_mtn'),
         { id: 'p1_sol', cardName: 'Sol Ring', zone: 'battlefield' },
+        { id: 'p1_vault', cardName: 'Mana Vault', zone: 'battlefield' },
         { id: 'p1_clamp', cardName: 'Skullclamp', zone: 'battlefield' },
-        { id: 'p1_citadel', cardName: "Bolas's Citadel", zone: 'battlefield' },
-        { id: 'p1_plunderer', cardName: 'Pitiless Plunderer', zone: 'battlefield' },
         { id: 'p1_zulaport', cardName: 'Zulaport Cutthroat', zone: 'battlefield' },
         creatureToken('p1_tok_1', 'Goblin', 1, 1, ['R'], 'Token Creature — Goblin'),
         creatureToken('p1_tok_2', 'Goblin', 1, 1, ['R'], 'Token Creature — Goblin'),
+        creatureToken('p1_tok_3', 'Goblin', 1, 1, ['R'], 'Token Creature — Goblin'),
         { id: 'p1_dr', cardName: 'Dark Ritual', zone: 'hand' },
         { id: 'p1_plives', cardName: 'Parallel Lives', zone: 'hand' },
         { id: 'p1_chatter', cardName: 'Chatterfang, Squirrel General', zone: 'hand' },
+        { id: 'p1_citadel', cardName: "Bolas's Citadel", zone: 'hand' },
         { id: 'p1_damnation', cardName: 'Damnation', zone: 'hand' },
         { id: 'p1_bolt', cardName: 'Lightning Bolt', zone: 'hand' },
         { id: 'p1_shock', cardName: 'Shock', zone: 'hand' },
         { id: 'p1_kcmd', cardName: "Krenko's Command", zone: 'library' },
         { id: 'p1_devil', cardName: 'Mayhem Devil', zone: 'library' },
-        { id: 'p1_lib_swp', cardName: 'Swamp', zone: 'library' },
+        { id: 'p1_lib_1', cardName: 'Swamp', zone: 'library' },
+        { id: 'p1_lib_2', cardName: 'Swamp', zone: 'library' },
+        { id: 'p1_lib_3', cardName: 'Swamp', zone: 'library' },
+        { id: 'p1_lib_4', cardName: 'Swamp', zone: 'library' },
+        { id: 'p1_lib_5', cardName: 'Swamp', zone: 'library' },
+        { id: 'p1_lib_6', cardName: 'Swamp', zone: 'library' },
       ],
     },
     opponents: [
       {
         id: P2,
         name: 'Table Boss',
-        life: 30,
+        life: 31,
         cards: [{ id: 'p2_avacyn', cardName: 'Avacyn, Angel of Hope', zone: 'battlefield' }],
       },
       {
         id: P3,
         name: 'Pod Rival',
-        life: 20,
+        life: 21,
         cards: [{ id: 'p3_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' }],
       },
       {
         id: P4,
         name: 'Pod Schemer',
-        life: 20,
+        life: 21,
         cards: [{ id: 'p4_queen', cardName: 'Hornet Queen', zone: 'battlefield' }],
       },
     ],
@@ -366,10 +392,11 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
         targets: [{ type: 'card', instanceId: 'p1_tok_1' }],
       },
       pass(), // equip resolves -> tok_1 dies!
-      pass(), pass(), pass(), // Zulaport (-1 each), Plunderer (Treasure), Skullclamp (draw Krenko's Command + Mayhem Devil)
+      pass(), pass(), // Zulaport (-1 each -> 30, 20, 20), Skullclamp (draw Krenko's Command + Mayhem Devil)
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
-      pass(), // +BBB (exact 13 mana total!)
+      pass(), // +BBB (exact 18 mana remaining!)
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vault' },
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_plives' },
       pass(),
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_chatter' },
@@ -377,14 +404,16 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_devil' },
       pass(),
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_kcmd' },
-      pass(), // 4 Goblins + 4 Squirrels + tok_2 + Treasure = 10 tokens!
+      pass(), // 4 Goblins + 4 Squirrels + tok_2 + tok_3 = 10 creature tokens!
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_citadel' },
+      pass(), // Bolas's Citadel resolves from hand!
       { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_citadel', effectId: 't5_bolas_citadel_drain' },
-      pass(), // Citadel resolves -> 10 tokens sacrificed!
+      pass(), // Citadel resolves -> 10 creature tokens sacrificed!
       pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
       pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
       pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
     ],
-    maxStepsHint: 7,
+    maxStepsHint: 8,
   },
 
   {
@@ -393,7 +422,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
     difficulty: 'brutal',
     theme: 'Doubling Season + Parallel Lives + Teysa Karlov + Twinflame Legend-Rule Explosion',
     summary:
-      'All three Commander opponents still sit at a full 40 starting life behind formidable walls. You control only a single legendary Dragon—exploit the Legend Rule itself to wipe the entire pod from 40 to 0 in one stroke.',
+      'All three Commander opponents still sit at a full 40 starting life behind formidable walls. You control only a single legendary Dragon—find a way to wipe the entire pod from 40 to 0 in one stroke.',
     objective: 'Win the game this turn.',
     turnNumber: 8,
     initialStep: 'precombat_main',
@@ -405,7 +434,8 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       name: 'Challenger',
       life: 14,
       cards: [
-        ...lands('Forest', 3, 'p1_for'),
+        ...lands('Forest', 2, 'p1_for'),
+        ...lands('Island', 1, 'p1_isl'),
         ...lands('Swamp', 2, 'p1_swp'),
         ...lands('Plains', 1, 'p1_pln'),
         ...lands('Mountain', 1, 'p1_mtn'),
@@ -459,17 +489,17 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
 
   {
     id: 'brutal-23',
-    title: 'Gears of the Marionette',
+    title: 'Five Lands, Twenty-Four Life',
     difficulty: 'brutal',
-    theme: 'Marionette Apprentice + Pitiless Plunderer + Chatterfang + Ashnod’s Altar + Meathook Sweep',
+    theme: 'Marionette Apprentice + Pitiless Plunderer + Chatterfang + Self-Targeted Kills + Meathook Sweep',
     summary:
-      'Three opponents cling to 24 life behind impenetrable blockers while your lands produce barely four mana. Sequence your aristocrat engine, sacrifices, and sweeper down to the last life point.',
+      'Three opponents cling to 24 life behind impenetrable blockers while your lands produce barely five mana.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Tap Forest and one Swamp to cast Marionette Apprentice BEFORE sacrificing any tokens—leaving two Swamps open for The Meathook Massacre! Sacrificing both Goblins mints Treasures AND Squirrels; then sweep your entire board at X=3 to trigger Zulaport, Marionette, and Meathook simultaneously.',
+    hint: 'Cast Dark Ritual and Marionette Apprentice FIRST, then destroy YOUR OWN two Goblin tokens with Shock and Tragic Slip—Pitiless Plunderer + Chatterfang refund every spent mana as a Treasure while replacing each Goblin with a Squirrel, setting up an exact X=3 Meathook Massacre sweep!',
     explanation:
-      'Tap Forest and one Swamp to cast Marionette Apprentice ({1}{B}) FIRST—leaving two Swamps untapped for The Meathook Massacre! Chatterfang pairs its 1/1 Servo with a 1/1 Squirrel. Sacrifice both Goblin tokens to Ashnod’s Altar (+{C}{C}{C}{C}), draining 4 each via Marionette Apprentice and Zulaport Cutthroat while Pitiless Plunderer + Chatterfang mint 2 Treasures and 2 more Squirrels! Finally spend {C}{C}{C} and both remaining Swamps on The Meathook Massacre at X=3, wiping all 7 remaining creatures (Servo, 3 Squirrels, Zulaport, Chatterfang, Marionette) simultaneously: Zulaport (-7), Marionette (-6 for other creatures), and Meathook (-7) drain exact 20 more for a 24-life full-pod wipe!',
+      'Tap Swamp #1 for Dark Ritual (+{B}{B}{B}) and spend Forest + {B} to cast Marionette Apprentice ({1}{B}) FIRST—Chatterfang pairs its 1/1 Servo with a 1/1 Squirrel! Next tap Mountain to cast Shock ({R}) targeting YOUR OWN Goblin #1: Zulaport (-1) and Marionette (-1) drain 2 each (24 -> 22) while Pitiless Plunderer + Chatterfang refund the mana with Treasure #1 + Squirrel #2! Spend {B} to cast Tragic Slip targeting YOUR OWN Goblin #2: Zulaport (-1) and Marionette (-1) drain 2 more (22 -> 20) while minting Treasure #2 + Squirrel #3! Finally tap your two remaining Swamps and crack both Treasures alongside your floating {B} (= exact 5 mana) to cast The Meathook Massacre at X=3: all 7 remaining ≤3-toughness creatures (Servo, 3 Squirrels, Zulaport, Chatterfang, Marionette) die simultaneously for 7 (Zulaport) + 6 (Marionette) + 7 (Meathook) = exact 20 lethal to all three seats!',
     player: {
       id: P1,
       name: 'Challenger',
@@ -477,18 +507,19 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       cards: [
         ...lands('Swamp', 3, 'p1_swp'),
         ...lands('Forest', 1, 'p1_for'),
-        { id: 'p1_altar', cardName: "Ashnod's Altar", zone: 'battlefield' },
+        ...lands('Mountain', 1, 'p1_mtn'),
         creatureToken('p1_tok_1', 'Goblin', 1, 1, ['R'], 'Token Creature — Goblin'),
         creatureToken('p1_tok_2', 'Goblin', 1, 1, ['R'], 'Token Creature — Goblin'),
         { id: 'p1_plunderer', cardName: 'Pitiless Plunderer', zone: 'battlefield' },
         { id: 'p1_chatter', cardName: 'Chatterfang, Squirrel General', zone: 'battlefield' },
         { id: 'p1_zulaport', cardName: 'Zulaport Cutthroat', zone: 'battlefield' },
+        { id: 'p1_dr', cardName: 'Dark Ritual', zone: 'hand' },
         { id: 'p1_marionette', cardName: 'Marionette Apprentice', zone: 'hand' },
+        { id: 'p1_shock', cardName: 'Shock', zone: 'hand' },
+        { id: 'p1_slip', cardName: 'Tragic Slip', zone: 'hand' },
         { id: 'p1_meathook', cardName: 'The Meathook Massacre', zone: 'hand' },
         { id: 'p1_damnation', cardName: 'Damnation', zone: 'hand' },
         { id: 'p1_murder', cardName: 'Murder', zone: 'hand' },
-        { id: 'p1_bolt', cardName: 'Lightning Bolt', zone: 'hand' },
-        { id: 'p1_nw', cardName: "Night's Whisper", zone: 'hand' },
       ],
     },
     opponents: [
@@ -512,23 +543,30 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       },
     ],
     solution: [
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
+      pass(), // +BBB
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_1' },
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' },
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_marionette' },
       pass(), // resolves -> ETB creates Servo + Squirrel!
       pass(), // resolve ETB
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_altar', effectId: 'ashnods_altar_sac_mana' },
-      pass(), pass(), pass(), pass(), // sac tok_1 (+2C) -> Zulaport (-1), Marionette (-1), Plunderer (Treasure + Squirrel)
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_altar', effectId: 'ashnods_altar_sac_mana' },
-      pass(), pass(), pass(), pass(), // sac tok_2 (+2C) -> Zulaport (-1), Marionette (-1), Plunderer (Treasure + Squirrel)
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_shock', targets: [{ type: 'card', instanceId: 'p1_tok_1' }] },
+      pass(), pass(), pass(), pass(), // Shock kills tok_1 -> Zulaport (-1), Marionette (-1), Plunderer (Treasure #1 + Squirrel #2)
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_slip', targets: [{ type: 'card', instanceId: 'p1_tok_2' }] },
+      pass(), pass(), pass(), pass(), // Tragic Slip kills tok_2 -> Zulaport (-1), Marionette (-1), Plunderer (Treasure #2 + Squirrel #3)
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_3' },
+      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_32_7_41_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
+      pass(),
+      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_49_7_42_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
+      pass(),
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_meathook', xValue: 3 },
       pass(), // Meathook resolves -> ETB -3/-3
       pass(), // -3/-3 wipes Servo, 3 Squirrels, Zulaport, Chatterfang, Marionette!
       pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
       pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
-      pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
+      pass(), pass(), pass(), pass(), pass(), pass(), pass(),
     ],
-    maxStepsHint: 4,
+    maxStepsHint: 6,
   },
 
   // =========================================================================
@@ -610,17 +648,17 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
 
   {
     id: 'brutal-25',
-    title: 'Blood Beneath the Glacier',
+    title: 'Rewriting the Terrain',
     difficulty: 'brutal',
     theme: 'CR 613.8 Blood Moon vs. Glacial Chasm & Urborg/Cabal Coffers',
     summary:
-      'Table Boss hides at 13 life behind an icy land that prevents all damage, while a rival waits at 13 behind a towering blocker. Every single land you control is nonbasic—sequence your mana before rewriting the terrain.',
+      'Table Boss hides at 13 life behind an icy land that prevents all damage, while a rival waits at 13 behind a towering blocker. Every single land you control is nonbasic—sequence your mana before changing the board.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Glacial Chasm prevents all combat and spell damage—and none of your removal hits lands! Activate Cabal Coffers (using Ancient Tomb) and cast your +3/+3 green pump BEFORE casting Blood Moon: Blood Moon shuts off Glacial Chasm AND converts your own untapped Urborg and Breeding Pool into Mountains for double red!',
+    hint: 'Glacial Chasm prevents all combat and spell damage—and none of your removal hits lands! Activate Cabal Coffers (using Ancient Tomb) and cast your +3/+3 green pump BEFORE casting Blood Moon: Blood Moon shuts off Glacial Chasm AND converts your own untapped Urborg and Blood Crypt into Mountains for double red!',
     explanation:
-      'Under CR 613.8, Blood Moon always overrides Urborg, Tomb of Yawgmoth and strips Cabal Coffers as soon as it resolves. Tap Ancient Tomb (+{C}{C}, -2 life) FIRST to activate Cabal Coffers (+6 {B} while Urborg makes all 6 nonbasic lands Swamps!). Next tap Stomping Ground for {G} to cast Giant Growth on Gigantosaurus (10/10 -> 13/13; Might of Old Krosa leaves both seats at 1 life!). Tap Steam Vents for {R} plus {B}{B} from your pool to cast Blood Moon ({2}{R}): Blood Moon turns Table Boss’s Glacial Chasm into a basic Mountain (removing its damage-prevention shield!) AND turns your remaining untapped Urborg and Breeding Pool into Mountains producing {R}{R}! Spend {R}{R} plus {B}{B}{B} on Chandra’s Ignition targeting 13/13 Gigantosaurus for exact 13 unprevented lethal to BOTH opponents!',
+      'Under CR 613.8, Blood Moon always overrides Urborg, Tomb of Yawgmoth and strips Cabal Coffers as soon as it resolves. Tap Ancient Tomb (+{C}{C}, -2 life) FIRST to activate Cabal Coffers (+6 {B} while Urborg makes all 6 nonbasic lands Swamps!). Next tap Stomping Ground for {G} to cast Giant Growth on Gigantosaurus (10/10 -> 13/13; Rancor gives only +2/+0 and leaves both seats at 1 life!). Tap Steam Vents for {R} plus {B}{B} from your pool to cast Blood Moon ({2}{R}): Blood Moon turns Table Boss’s Glacial Chasm into a basic Mountain (removing its damage-prevention shield!) AND turns your remaining untapped Urborg and Blood Crypt into Mountains producing {R}{R}! Spend {R}{R} plus {B}{B}{B} on Chandra’s Ignition targeting 13/13 Gigantosaurus for exact 13 unprevented lethal to BOTH opponents!',
     player: {
       id: P1,
       name: 'Challenger',
@@ -631,12 +669,12 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
         { id: 'p1_coffers', cardName: 'Cabal Coffers', zone: 'battlefield' },
         { id: 'p1_stomping', cardName: 'Stomping Ground', zone: 'battlefield' },
         { id: 'p1_vents', cardName: 'Steam Vents', zone: 'battlefield' },
-        { id: 'p1_pool', cardName: 'Breeding Pool', zone: 'battlefield' },
+        { id: 'p1_crypt', cardName: 'Blood Crypt', zone: 'battlefield' },
         { id: 'p1_giga', cardName: 'Gigantosaurus', zone: 'battlefield' },
         { id: 'p1_moon', cardName: 'Blood Moon', zone: 'hand' },
         { id: 'p1_lantern', cardName: 'Chromatic Lantern', zone: 'hand' },
         { id: 'p1_giant', cardName: 'Giant Growth', zone: 'hand' },
-        { id: 'p1_krosa', cardName: 'Might of Old Krosa', zone: 'hand' },
+        { id: 'p1_rancor', cardName: 'Rancor', zone: 'hand' },
         { id: 'p1_ignition', cardName: "Chandra's Ignition", zone: 'hand' },
         { id: 'p1_claim', cardName: "Nature's Claim", zone: 'hand' },
         { id: 'p1_murder', cardName: 'Murder', zone: 'hand' },
@@ -667,9 +705,9 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       pass(), // Gigantosaurus -> 13/13!
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vents', color: 'R' },
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_moon' },
-      pass(), // Blood Moon resolves -> Glacial Chasm loses damage prevention; Urborg & Pool become Mountains!
+      pass(), // Blood Moon resolves -> Glacial Chasm loses damage prevention; Urborg & Crypt become Mountains!
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_urborg', color: 'R' },
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_pool', color: 'R' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_crypt', color: 'R' },
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_ignition', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
       pass(), // Chandra's Ignition deals exact 13 unprevented lethal to BOTH opponents!
     ],
@@ -700,7 +738,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
         ...lands('Plains', 1, 'p1_pln'),
         { id: 'p1_spear', cardName: 'Shadowspear', zone: 'battlefield' },
         { id: 'p1_altar', cardName: "Ashnod's Altar", zone: 'battlefield' },
-        { id: 'p1_citadel', cardName: "Bolas's Citadel", zone: 'battlefield' },
+        { id: 'p1_dreams', cardName: 'Underworld Dreams', zone: 'battlefield' },
         { id: 'p1_exq', cardName: 'Exquisite Blood', zone: 'battlefield' },
         { id: 'p1_bastion', cardName: 'Bastion of Remembrance', zone: 'battlefield' },
         { id: 'p1_gary', cardName: 'Gray Merchant of Asphodel', zone: 'library' },
@@ -711,7 +749,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
         { id: 'p1_reanim', cardName: 'Reanimate', zone: 'hand' },
         { id: 'p1_animate', cardName: 'Animate Dead', zone: 'hand' },
         { id: 'p1_anguished', cardName: 'Anguished Unmaking', zone: 'hand' },
-        { id: 'p1_swords', cardName: 'Swords to Plowshares', zone: 'hand' },
+        { id: 'p1_murder', cardName: 'Murder', zone: 'hand' },
       ],
     },
     opponents: [
@@ -746,7 +784,13 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       pass(), // Gary enters
       pass(), // Gary ETB (devotion 7 -> P2 16->9, P3 16->9)
       pass(), pass(), // Exquisite Blood triggers
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_altar', effectId: 'ashnods_altar_sac_mana' },
+      {
+        type: 'ACTIVATE_ABILITY',
+        playerId: P1,
+        instanceId: 'p1_altar',
+        effectId: 'ashnods_altar_sac_mana',
+        targets: [{ type: 'card', instanceId: 'p1_gary' }],
+      },
       pass(), // Altar (+2C) -> Bastion (-1 -> 8, 8)
       pass(), pass(), pass(), // Bastion + Exquisite Blood
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_animate', targets: [{ type: 'card', instanceId: 'p1_gary' }] },
@@ -759,7 +803,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
 
   {
     id: 'brutal-27',
-    title: 'The Depths of Solemnity',
+    title: 'Frozen Ice, Endless Poison',
     difficulty: 'brutal',
     theme: 'Exploiting Opponent’s Indestructible Solemnity via CR 603.8 Dark Depths + Pump + Chandra’s Ignition',
     summary:
@@ -769,7 +813,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
     initialStep: 'precombat_main',
     hint: 'Every poison and proliferate spell in your hand is completely blanked by Solemnity, and Avacyn makes Solemnity indestructible! Instead, exploit YOUR OPPONENT’S Solemnity by playing Dark Depths for an instant 20/20 Marit Lage, pump it to 23 power for one green mana, and cast Chandra’s Ignition.',
     explanation:
-      'Prologue to Phyresis, Contentious Plan, and Walking Ballista are all completely neutralized by Solemnity ("Players can’t get counters. Counters can’t be put on artifacts, creatures, enchantments, or lands"), and Nature’s Claim cannot destroy Solemnity while Avacyn grants it Indestructible. Instead, play Dark Depths as your land for turn! Under your opponent’s Solemnity, Dark Depths enters with ZERO ice counters—immediately triggering CR 603.8 to sacrifice itself and create a 20/20 Flying Indestructible Marit Lage token! Next cast Giant Growth ({G}) on Marit Lage (+3/+3 -> 23/23; Might of Old Krosa leaves both seats at 1 life, and Titanic Growth leaves you 1 mana short!), then cast Chandra’s Ignition ({3}{R}{R}) targeting Marit Lage to deal exact 23 lethal to both opponents simultaneously!',
+      'Prologue to Phyresis, Contentious Plan, and Walking Ballista are all completely neutralized by Solemnity ("Players can’t get counters. Counters can’t be put on artifacts, creatures, enchantments, or lands"), and Nature’s Claim cannot destroy Solemnity while Avacyn grants it Indestructible. Instead, play Dark Depths as your land for turn! Under your opponent’s Solemnity, Dark Depths enters with ZERO ice counters—immediately firing its CR 603.8 state trigger to sacrifice itself and create a 20/20 Flying Indestructible Marit Lage token! Next cast Giant Growth ({G}) on Marit Lage (+3/+3 -> 23/23; Rancor gives only +2/+0 leaving both seats at 1 life, and Titanic Growth leaves you 1 mana short!), then cast Chandra’s Ignition ({3}{R}{R}) targeting Marit Lage to deal exact 23 lethal to both opponents simultaneously!',
     player: {
       id: P1,
       name: 'Challenger',
@@ -777,8 +821,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       cards: [
         ...lands('Mountain', 3, 'p1_mtn'),
         ...lands('Forest', 1, 'p1_for'),
-        ...lands('Island', 1, 'p1_isl'),
-        ...lands('Swamp', 1, 'p1_swp'),
+        ...lands('Island', 2, 'p1_isl'),
         { id: 'p1_bastion_land', cardName: "Karn's Bastion", zone: 'battlefield', tapped: true },
         { id: 'p1_depths', cardName: 'Dark Depths', zone: 'hand' },
         { id: 'p1_giant', cardName: 'Giant Growth', zone: 'hand' },
@@ -787,7 +830,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
         { id: 'p1_cplan', cardName: 'Contentious Plan', zone: 'hand' },
         { id: 'p1_ballista', cardName: 'Walking Ballista', zone: 'hand' },
         { id: 'p1_claim', cardName: "Nature's Claim", zone: 'hand' },
-        { id: 'p1_krosa', cardName: 'Might of Old Krosa', zone: 'hand' },
+        { id: 'p1_rancor', cardName: 'Rancor', zone: 'hand' },
         { id: 'p1_titanic', cardName: 'Titanic Growth', zone: 'hand' },
         { id: 'p1_fling', cardName: 'Fling', zone: 'hand' },
       ],
@@ -812,7 +855,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       },
     ],
     solution: [
-      { type: 'PLAY_LAND', playerId: P1, instanceId: 'p1_depths' }, // enters with 0 ice counters -> SBA creates Marit Lage!
+      { type: 'PLAY_LAND', playerId: P1, instanceId: 'p1_depths' }, // enters with 0 ice counters -> CR 603.8 state trigger creates Marit Lage!
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_giant', targets: [{ type: 'card', instanceId: 'tok_marit_1_35' }] },
       pass(), // Marit Lage -> 23/23!
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_ignition', targets: [{ type: 'card', instanceId: 'tok_marit_1_35' }] },
@@ -841,7 +884,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       cards: [
         ...lands('Mountain', 2, 'p1_mtn'),
         ...lands('Swamp', 4, 'p1_swp'),
-        { id: 'p1_citadel', cardName: "Bolas's Citadel", zone: 'battlefield' },
+        { id: 'p1_dreams', cardName: 'Underworld Dreams', zone: 'battlefield' },
         { id: 'p1_exq', cardName: 'Exquisite Blood', zone: 'battlefield' },
         { id: 'p1_gy1', cardName: 'Opt', zone: 'graveyard' },
         { id: 'p1_gy2', cardName: 'Ponder', zone: 'graveyard' },
@@ -905,21 +948,22 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
   // =========================================================================
   {
     id: 'brutal-29',
-    title: 'The Electromancer’s High Tide',
+    title: 'Every Drop of Mana',
     difficulty: 'brutal',
-    theme: 'Goblin Electromancer Cost Reduction + High Tide + Rituals + Frantic Search + Snap + Dramatic Reversal',
+    theme: 'Birgi Mana Engine + High Tide + Rituals + Frantic Search + Snap + Dramatic Reversal',
     summary:
-      'Two opponents wait at 23 life behind impenetrable walls while you hold zero attackers and barely four lands. Every generic mana saved, every red ritual, and every untap window must align with zero waste.',
+      'Two opponents wait at 24 life behind impenetrable walls while you hold zero attackers and barely four lands. Every drop of mana must align with zero waste.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
-    hint: 'Cast Goblin Electromancer FIRST so all six instants and sorceries (Frantic Search, Pyretic Ritual, Desperate Ritual, Seething Song, Snap, and Dramatic Reversal) cost {1} less! Then cast High Tide BEFORE untapping your two Islands and Mountain, chain all three discounted red rituals, bounce an opposing creature with Snap, untap your rocks with Dramatic Reversal, and cast Exsanguinate for exact X=23.',
+    hint: 'Deploy Birgi, God of Storytelling FIRST so every single instant and sorcery in your chain refunds {R}! Then cast High Tide BEFORE untapping your two Islands and Mountain with Frantic Search, chain all three red rituals, bounce an opposing creature with Snap, untap your rocks with Dramatic Reversal, and fire Exsanguinate for exact X=24.',
     explanation:
-      'Deploy Goblin Electromancer ({U}{R}) FIRST—its {1} discount saves 6 total mana across your entire instant/sorcery chain (skipping it leaves you 4 mana short!). Cast High Tide ({U}) on your second Island, float {C}{C} from Sol Ring and {U} from Arcane Signet, and cast discounted Frantic Search ({1}{U}) to untap both Islands and Mountain! Tap both High Tide Islands (+4 {U}) and Mountain (+{R}), then chain discounted Pyretic Ritual ({R} -> +3 {R}), Desperate Ritual ({R} -> +3 {R}), and Seething Song ({1}{R} -> +5 {R}) for 9 {R}. Cast discounted Snap ({U}) bouncing Elder Gargaroth to untap both High Tide Islands (+4 {U}), tap Mana Vault (+3 {C}), and cast discounted Dramatic Reversal ({U}) untapping Sol Ring, Mana Vault, and Arcane Signet for +6 more mana! Tap your Swamp to reach exact 25 mana and cast Exsanguinate for X=23 ({23}{B}{B}) to drain both opponents to exact 0 with zero mana left over!',
+      'Tap Sol Ring (+{C}{C}) and Mountain (+{R}) to deploy Birgi, God of Storytelling ({2}{R}) FIRST—its {R} refund on each of your next 7 spells nets +4 mana over skipping it! Cast High Tide ({U} via Island #1, Birgi +{R}), tap Island #2 (+{U}{U}) and spend {U}{U}{R} on Frantic Search (Birgi +{R}, untapping both Islands and Mountain!). Tap both High Tide Islands (+4 {U}) and Mountain (+{R}), then chain Pyretic Ritual ({1}{R} -> +3 {R} + Birgi {R}), Desperate Ritual (+3 {R} + Birgi {R}), and Seething Song (+5 {R} + Birgi {R}) for 9 {R}. Cast Snap ({1}{U}, Birgi +{R}) bouncing Elder Gargaroth to untap both High Tide Islands (+4 {U}), tap Mana Vault (+3 {C}) and Arcane Signet (+{B}), then cast Dramatic Reversal ({1}{U}, Birgi +{R}) untapping Sol Ring, Mana Vault, and Arcane Signet! Tap all three freshly untapped rocks plus your Swamp for exact 26 mana and fire Exsanguinate for X=24 ({24}{B}{B}) to drain both opponents to exact 0!',
     player: {
       id: P1,
       name: 'Challenger',
       life: 14,
+      landPlaysRemaining: 0,
       cards: [
         ...lands('Island', 2, 'p1_isl'),
         ...lands('Mountain', 1, 'p1_mtn'),
@@ -927,7 +971,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
         { id: 'p1_sol', cardName: 'Sol Ring', zone: 'battlefield' },
         { id: 'p1_vault', cardName: 'Mana Vault', zone: 'battlefield' },
         { id: 'p1_signet', cardName: 'Arcane Signet', zone: 'battlefield' },
-        { id: 'p1_electro', cardName: 'Goblin Electromancer', zone: 'hand' },
+        { id: 'p1_birgi', cardName: 'Birgi, God of Storytelling // Harnfel, Horn of Bounty', zone: 'hand' },
         { id: 'p1_ht', cardName: 'High Tide', zone: 'hand' },
         { id: 'p1_fs', cardName: 'Frantic Search', zone: 'hand' },
         { id: 'p1_pyretic', cardName: 'Pyretic Ritual', zone: 'hand' },
@@ -946,54 +990,56 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       {
         id: P2,
         name: 'Table Boss',
-        life: 23,
+        life: 24,
         cards: [{ id: 'p2_avacyn', cardName: 'Avacyn, Angel of Hope', zone: 'battlefield' }],
       },
       {
         id: P3,
         name: 'Pod Rival',
-        life: 23,
+        life: 24,
         cards: [{ id: 'p3_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' }],
       },
     ],
     solution: [
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_electro' },
-      pass(), // Electromancer resolves (uses Island 1 + Mountain 1)
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_ht' },
-      pass(), // High Tide resolves (uses Island 2)
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' }, // +2C
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_signet', color: 'U' }, // +1U
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_fs' }, // costs {1}{U} -> leaves 1C, untaps Island 1, Island 2, Mountain 1!
-      pass(),
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_1' }, // +UU
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_2' }, // +UU
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_1' }, // +R
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_pyretic' }, // costs {R} -> +3R
-      pass(),
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_desp' }, // costs {R} -> +3R (5R)
-      pass(),
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_song' }, // costs {1}{R} -> uses 1C + 1R, +5R (9R!)
-      pass(),
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_snap', targets: [{ type: 'card', instanceId: 'p3_gargaroth' }] }, // costs {U} -> 3U left, untaps Island 1 & Island 2!
-      pass(),
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_1' }, // +UU
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_2' }, // +UU (7U)
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_1' }, // +1R
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_birgi' },
+      pass(), // Birgi resolves!
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_ht' },
+      pass(), pass(), // Birgi +1R, High Tide resolves!
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_2' }, // +2U
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_fs' }, // pays {2}{U} (2U + 1R), untaps Isl 1, Isl 2, Mtn 1!
+      pass(), pass(), // Birgi +1R, Frantic Search resolves
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_1' }, // +2U
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_2' }, // +2U
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_1' }, // +1R (pool: 4U + 2R)
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_pyretic' },
+      pass(), pass(), // Birgi +1R, Pyretic +3R (pool: 4U + 4R)
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_desp' },
+      pass(), pass(), // Birgi +1R, Desperate +3R (pool: 4U + 6R)
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_song' },
+      pass(), pass(), // Birgi +1R, Seething Song +5R (pool: 4U + 9R)
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_snap', targets: [{ type: 'card', instanceId: 'p3_gargaroth' }] },
+      pass(), pass(), // Birgi +1R, Snap untaps Isl 1 & Isl 2 (pool: 3U + 9R)
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_1' }, // +2U
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_2' }, // +2U (pool: 7U + 9R)
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vault' }, // +3C
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dramatic' }, // costs {U} -> 6U + 9R + 3C = 18, untaps Sol + Vault + Signet!
-      pass(),
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_signet', color: 'B' }, // +1B
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dramatic' },
+      pass(), pass(), // Birgi +1R, Dramatic Reversal untaps Sol Ring, Vault, Signet!
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' }, // +2C
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vault' }, // +3C
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_signet', color: 'B' }, // +1B
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' }, // +1B (total: 6U + 9R + 8C + 2B = 25 exact!)
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_exsang', xValue: 23 },
-      pass(),
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' }, // +1B (total: 26 exact!)
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_exsang', xValue: 24 },
+      pass(), pass(), // Birgi +1R, Exsanguinate X=24 -> exact 0 lethal!
     ],
     maxStepsHint: 10,
   },
 
   {
     id: 'brutal-30',
-    title: 'Twin Medallions, Twin Storms',
+    title: 'Order of the Storm',
     difficulty: 'brutal',
     theme: 'Jet & Ruby Medallions + Cabal Ritual Threshold + Critical Storm Finisher Ordering',
     summary:
@@ -1029,8 +1075,8 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
         { id: 'p1_crash', cardName: 'Crash Through', zone: 'hand' },
         { id: 'p1_tendrils', cardName: 'Tendrils of Agony', zone: 'hand' },
         { id: 'p1_grape', cardName: 'Grapeshot', zone: 'hand' },
-        { id: 'p1_sib', cardName: 'Sign in Blood', zone: 'hand' },
-        { id: 'p1_bolt', cardName: 'Lightning Bolt', zone: 'hand' },
+        { id: 'p1_cs', cardName: 'Counterspell', zone: 'hand' },
+        { id: 'p1_wrath', cardName: 'Wrath of God', zone: 'hand' },
       ],
     },
     opponents: [
@@ -1081,37 +1127,37 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
 
   {
     id: 'brutal-31',
-    title: 'Faithmender’s Razor Edge',
+    title: 'Eighty Points of Grace',
     difficulty: 'brutal',
-    theme: 'Helm of Awakening Cost Reduction + Rhox Faithmender Lifegain Doubling + Exact 101-Life Double Reservoir',
+    theme: 'Helm of Awakening Discount + Rhox Faithmender + Sanguine Bond + Vito Self-Swords 80-Life Drain',
     summary:
-      'Two opponents stand untouched at 50 life each behind towering walls while you sit at 39 life. You must cross 101 life to fire twice and survive at 1 life—and destroying your own reducer too early runs you dry.',
+      'Your opponent towers at 80 life behind an indestructible fortress while your mana is stretched to the exact limit. Find an exact eighty-point finish this turn.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Cast Helm of Awakening FIRST to discount Rhox Faithmender ({2}{W}) and Titanic Growth ({G})! Deploy Rhox Faithmender BEFORE any lifegain spell, stack all three pumps on YOUR OWN Gigantosaurus (20/20!) before exiling it with Swords to Plowshares (+40 life!), THEN destroy your own Helm of Awakening with Nature’s Claim (+8 life!) and cast Crash Through (+2) to hit EXACT 101 life!',
+    hint: 'Cast Helm of Awakening FIRST to discount Rhox Faithmender ({2}{W}), Sanguine Bond ({2}{B}{B}), AND Titanic Growth ({G})—saving 3 mana across an exact 13-mana chain! Deploy BOTH Rhox Faithmender and Sanguine Bond BEFORE stacking all three pumps onto YOUR OWN Gigantosaurus (20/20) and exiling it with Swords to Plowshares (+40 life → 40 Vito + 40 Sanguine Bond = exact 80!).',
     explanation:
-      'To pay 50 life TWICE into Aetherflux Reservoir and survive on 1 life, you must reach EXACT 101 life with zero wasted mana! Cast Helm of Awakening ({2}, Reservoir +1 -> 40) FIRST so Rhox Faithmender drops to {2}{W} and Titanic Growth drops to {G}. Deploy Rhox Faithmender ({2}{W}, Reservoir +1 -> 41) BEFORE gaining any life—now every lifegain event is doubled! Pump YOUR OWN Gigantosaurus with Giant Growth ({G}, +2 -> 43, 13/13), discounted Titanic Growth ({G}, +2 -> 45, 17/17), and Brute Force ({R}, +2 -> 47, 20/20), then exile your own 20/20 Gigantosaurus with Swords to Plowshares ({W}, Reservoir +2 -> 49, doubled Swords +40 -> 89 life!). Now that Helm has already discounted your spells, destroy YOUR OWN Helm of Awakening with Nature’s Claim ({G}, Reservoir +2 -> 91, doubled Claim +8 -> 99 life!) and cast Crash Through ({R}, Reservoir +2 -> EXACT 101 LIFE!). Pay 50 life twice into Aetherflux Reservoir to annihilate both 50-life opponents and survive at literally 1 life!',
+      'Without Helm of Awakening, casting Rhox Faithmender (4) + Sanguine Bond (5) + Giant Growth (1) + Titanic Growth (2) + Brute Force (1) + Swords to Plowshares (1) costs 14 mana—1 more than your 13 total mana! Tap Sol Ring (+{C}{C}) to cast Helm of Awakening ({2}) FIRST, discounting Rhox Faithmender to {2}{W}, Sanguine Bond to {2}{B}{B}, and Titanic Growth to {G} (total cost: exact 13 mana!). Deploy Rhox Faithmender and Sanguine Bond BEFORE gaining any life, pump YOUR OWN Gigantosaurus with Giant Growth (13/13), discounted Titanic Growth (17/17), and Brute Force (20/20), then exile your own 20/20 Gigantosaurus with Swords to Plowshares ({W})! Rhox Faithmender doubles 20 → 40 life gained, triggering BOTH Vito, Thorn of the Dusk Rose (-40) AND Sanguine Bond (-40) for exact 80 lethal!',
     player: {
       id: P1,
       name: 'Challenger',
-      life: 39,
+      life: 16,
       cards: [
+        { id: 'p1_sol', cardName: 'Sol Ring', zone: 'battlefield' },
         ...lands('Plains', 2, 'p1_pln'),
-        ...lands('Forest', 3, 'p1_for'),
-        ...lands('Mountain', 2, 'p1_mtn'),
-        ...lands('Swamp', 4, 'p1_swp'),
-        { id: 'p1_res', cardName: 'Aetherflux Reservoir', zone: 'battlefield' },
+        ...lands('Forest', 2, 'p1_for'),
+        ...lands('Mountain', 1, 'p1_mtn'),
+        ...lands('Swamp', 6, 'p1_swp'),
+        { id: 'p1_vito', cardName: 'Vito, Thorn of the Dusk Rose', zone: 'battlefield' },
         { id: 'p1_giga', cardName: 'Gigantosaurus', zone: 'battlefield' },
         { id: 'p1_helm', cardName: 'Helm of Awakening', zone: 'hand' },
         { id: 'p1_faith', cardName: 'Rhox Faithmender', zone: 'hand' },
+        { id: 'p1_bond', cardName: 'Sanguine Bond', zone: 'hand' },
         { id: 'p1_giant', cardName: 'Giant Growth', zone: 'hand' },
         { id: 'p1_titanic', cardName: 'Titanic Growth', zone: 'hand' },
         { id: 'p1_brute', cardName: 'Brute Force', zone: 'hand' },
         { id: 'p1_swords', cardName: 'Swords to Plowshares', zone: 'hand' },
         { id: 'p1_claim', cardName: "Nature's Claim", zone: 'hand' },
-        { id: 'p1_crash', cardName: 'Crash Through', zone: 'hand' },
-        { id: 'p1_bolt', cardName: 'Lightning Bolt', zone: 'hand' },
         { id: 'p1_murder', cardName: 'Murder', zone: 'hand' },
       ],
     },
@@ -1119,74 +1165,72 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       {
         id: P2,
         name: 'Table Boss',
-        life: 50,
-        cards: [{ id: 'p2_avacyn', cardName: 'Avacyn, Angel of Hope', zone: 'battlefield' }],
-      },
-      {
-        id: P3,
-        name: 'Pod Rival',
-        life: 50,
-        cards: [{ id: 'p3_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' }],
+        life: 80,
+        cards: [
+          { id: 'p2_avacyn', cardName: 'Avacyn, Angel of Hope', zone: 'battlefield' },
+          { id: 'p2_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' },
+        ],
       },
     ],
     solution: [
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' },
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_helm' },
+      pass(), // Helm resolves (-1 to all spells!)
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' },
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_helm' },
-      pass(), pass(), // Reservoir (+1 -> 40), Helm resolves
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_3' },
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_4' },
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_pln_1' },
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_faith' }, // costs {2}{W} with Helm!
-      pass(), pass(), // Reservoir (+1 -> 41), Faithmender resolves
+      pass(), // Rhox Faithmender resolves (doubles lifegain!)
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_3' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_4' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_5' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_6' },
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_bond' }, // costs {2}{B}{B} with Helm!
+      pass(), // Sanguine Bond resolves!
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_giant', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-      pass(), pass(), // Reservoir (+2 -> 43), Giga 13/13
+      pass(), // Giga 13/13
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_titanic', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-      pass(), pass(), // Reservoir (+2 -> 45), Giga 17/17
+      pass(), // Giga 17/17 (costs {G} with Helm!)
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_brute', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-      pass(), pass(), // Reservoir (+2 -> 47), Giga 20/20
+      pass(), // Giga 20/20
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_swords', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-      pass(), pass(), // Reservoir (+2 -> 49), Swords (+40 -> 89!)
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_claim', targets: [{ type: 'card', instanceId: 'p1_helm' }] },
-      pass(), pass(), // Reservoir (+2 -> 91), Claim (+8 -> 99!)
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_crash' },
-      pass(), pass(), // Reservoir (+2 -> EXACT 101!), Crash Through
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_res', effectId: 'ext_act:2', targets: [{ type: 'player', playerId: P2 }] },
-      pass(), // 50 dmg -> P2 dies! (51 life left)
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_res', effectId: 'ext_act:2', targets: [{ type: 'player', playerId: P3 }] },
-      pass(), // 50 dmg -> P3 dies! (survives at EXACT 1 life!)
+      pass(), // Swords exiles 20/20 Giga -> Faithmender doubles to +40 life -> Vito + Sanguine Bond on stack!
+      pass(), // Vito (-40 -> 40)
+      pass(), // Sanguine Bond (-40 -> 0 EXACT LETHAL!)
     ],
-    maxStepsHint: 10,
+    maxStepsHint: 7,
   },
 
   {
     id: 'brutal-32',
-    title: 'Offer Yourself to the Storm',
+    title: 'The Mirror Gambit',
     difficulty: 'brutal',
-    theme: 'Self-Counter An Offer You Can’t Refuse Mana Ramp + Baiting & Winning the Stack War',
+    theme: 'Parallel Lives + Self-Counter An Offer You Can’t Refuse (4 Treasures) + Winning the Stack War',
     summary:
-      'A blue control mage sits at 8 life holding two untapped Islands and countermagic while a rival waits at 8. You are short on mana for lethal—and answering their counterspell with the wrong spell hands them the mana to stop you.',
+      'A blue control mage sits at 10 life holding two untapped Islands and live blue interaction while a rival waits at 10. You come up two mana short of lethal—and winning the stack war cleanly is the only way through.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
-    hint: 'Cast Lotus Petal, hold priority, and target YOUR OWN Lotus Petal with An Offer You Can’t Refuse to mint two Treasures! When the Blue Mage taps out to Counterspell your Offer, answer with Swan Song (never letting them gain Treasures for Negate!)—then crack both Treasures and drain the whole table for exact 8!',
+    hint: 'Cracking Lotus Petal gives only 1 mana (leaving you 2 mana short of X=10 Exsanguinate!). Cast Lotus Petal, HOLD PRIORITY, and counter YOUR OWN Lotus Petal with An Offer You Can’t Refuse—Parallel Lives doubles the 2 Treasures into FOUR Treasures! When the Blue Mage taps out to Counterspell your Offer, answer with Swan Song so your Offer resolves!',
     explanation:
-      'Simply cracking Lotus Petal gives only 1 mana (leaving you 1 short of X=8 Exsanguinate!). Instead, cast Lotus Petal ({0}) and IMMEDIATELY hold priority to cast An Offer You Can’t Refuse ({U}) targeting YOUR OWN Lotus Petal on the stack! When the Blue Control Mage taps both Islands to Counterspell your Offer, immediately answer with Swan Song ({U}) targeting their Counterspell: they receive only a 2/2 Bird (stranding Negate in hand with 0 mana!), and your Offer resolves to counter your own Lotus Petal—giving YOU two Treasure tokens! Now tap Sol Ring (+2C), Mana Vault (+3C), cast Dark Ritual (+3B), crack both Treasures (+2 mana -> exact 10 total mana!), and cast an uncontested Exsanguinate for X=8 to finish both 8-life opponents cleanly!',
+      'Simply cracking Lotus Petal gives only 1 mana (10 total mana after winning a counterwar -> max Exsanguinate X=8, leaving both 10-life opponents at 2!). Instead, exploit Parallel Lives on your board: cast Lotus Petal ({0}) and IMMEDIATELY hold priority to cast An Offer You Can’t Refuse ({U}) targeting YOUR OWN Lotus Petal on the stack! When the Blue Control Mage taps both Islands to Counterspell your Offer, immediately answer with Swan Song ({U}) targeting their Counterspell: they receive only a 2/2 Bird (stranding Negate in hand with 0 mana!), and your Offer resolves to counter your own Lotus Petal—giving YOU FOUR Treasure tokens via Parallel Lives! Now tap Sol Ring (+2C), Mana Vault (+3C), cast Dark Ritual (+3B), crack all 4 Treasures (+4B -> exact 12 total mana!), and fire an uncontested Exsanguinate for X=10 ({10}{B}{B}) to eliminate both 10-life opponents at exact 0!',
     player: {
       id: P1,
       name: 'Challenger',
       life: 14,
+      landPlaysRemaining: 0,
       cards: [
         ...lands('Island', 2, 'p1_isl'),
         ...lands('Swamp', 1, 'p1_swp'),
         { id: 'p1_sol', cardName: 'Sol Ring', zone: 'battlefield' },
         { id: 'p1_vault', cardName: 'Mana Vault', zone: 'battlefield' },
+        { id: 'p1_plives', cardName: 'Parallel Lives', zone: 'battlefield' },
         { id: 'p1_petal', cardName: 'Lotus Petal', zone: 'hand' },
         { id: 'p1_offer', cardName: "An Offer You Can't Refuse", zone: 'hand' },
         { id: 'p1_swan', cardName: 'Swan Song', zone: 'hand' },
         { id: 'p1_dr', cardName: 'Dark Ritual', zone: 'hand' },
         { id: 'p1_exsang', cardName: 'Exsanguinate', zone: 'hand' },
-        { id: 'p1_opt', cardName: 'Opt', zone: 'hand' },
+        { id: 'p1_unsummon', cardName: 'Unsummon', zone: 'hand' },
         { id: 'p1_shock', cardName: 'Shock', zone: 'hand' },
       ],
     },
@@ -1194,7 +1238,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       {
         id: P2,
         name: 'Blue Control Mage',
-        life: 8,
+        life: 10,
         cards: [
           ...lands('Island', 2, 'p2_isl'),
           { id: 'p2_cs', cardName: 'Counterspell', zone: 'hand' },
@@ -1204,7 +1248,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       {
         id: P3,
         name: 'Pod Rival',
-        life: 8,
+        life: 10,
         cards: [{ id: 'p3_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' }],
       },
     ],
@@ -1214,17 +1258,21 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       pass(), // P2 taps both Islands to Counterspell our Offer! (stk_4_p2_cs)
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_swan', targets: [{ type: 'stack', stackItemId: 'stk_4_p2_cs' }] },
       pass(), // Swan Song counters Counterspell -> P2 gets a 2/2 Bird, 0 mana left!
-      pass(), // An Offer You Can't Refuse counters our Lotus Petal -> WE get 2 Treasures!
+      pass(), // An Offer You Can't Refuse counters our Lotus Petal -> Parallel Lives gives WE 4 Treasures!
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' },
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vault' },
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
       pass(), // +3B (pool: 5C + 3B = 8)
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'rtok_13_6_9_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
+      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'rtok_13_6_10_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
       pass(),
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'rtok_13_6_10_1', effectId: 'ext_act:1', manaColorChoice: 'B' },
-      pass(), // pool: 5C + 3B + 2 = 10 exact!
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_exsang', xValue: 8 },
-      pass(), // uncontested Exsanguinate X=8 -> BOTH OPPONENTS DIE AT EXACT 0!
+      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'rtok_13_6_11_1', effectId: 'ext_act:1', manaColorChoice: 'B' },
+      pass(),
+      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'rtok_13_6_12_2', effectId: 'ext_act:1', manaColorChoice: 'B' },
+      pass(),
+      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'rtok_13_6_13_3', effectId: 'ext_act:1', manaColorChoice: 'B' },
+      pass(), // pool: 5C + 3B + 4B = 12 exact!
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_exsang', xValue: 10 },
+      pass(), // uncontested Exsanguinate X=10 -> BOTH OPPONENTS DIE AT EXACT 0!
     ],
     maxStepsHint: 7,
   },
@@ -1235,13 +1283,13 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
     difficulty: 'brutal',
     theme: 'Nyx Lotus Devotion Stacking + Snap + Dramatic Reversal Untap + Craterhoof Stampede',
     summary:
-      'Three Commander opponents tower at 31, 26, and 30 life behind flying and reach walls. Your devotional artifact sees barely four green pips—stack devotion in exact order before untapping to hit exact lethal across all three seats.',
+      'Three Commander opponents tower at 27, 22, and 26 life behind flying and reach walls while your board starts barely developed.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Tap your Forests and Elves manually so Nyx Lotus stays untapped until Steel Leaf Champion and Leatherback Baloth push green devotion to 10! Tap Nyx Lotus (+10 {G}), cast Gigantosaurus (15 devotion!), cast Snap bouncing Avacyn (untapping Island!), THEN cast Dramatic Reversal to untap Nyx Lotus (+15 {G}) for Finale of Devastation (Craterhoof) + Overwhelming Stampede!',
+    hint: 'Tap your six Forests manually so Nyx Lotus stays untapped until Steel Leaf Champion and Leatherback Baloth push green devotion to 8! Tap Nyx Lotus (+8 {G}), cast Gigantosaurus (13 devotion AND 10 power!), cast Snap bouncing Avacyn (untapping Island + Forest!), THEN cast Dramatic Reversal to untap Nyx Lotus (+13 {G}) for Craterhoof Behemoth + Overwhelming Stampede!',
     explanation:
-      'Tap your four Forests plus Llanowar Elves and Elvish Mystic to cast Steel Leaf Champion ({G}{G}{G}) and Leatherback Baloth ({G}{G}{G}) FIRST—vaulting your green devotion from 4 to 10 while keeping Nyx Lotus untapped! Tap Nyx Lotus for +10 {G}, spend {G}{G}{G}{G}{G} on Gigantosaurus (surging green devotion to 15 AND setting greatest power to 10!), then cast Snap ({1}{U}) bouncing Avacyn (clearing Table Boss’s blocker AND untapping Island!). Cast Dramatic Reversal ({1}{U}) to untap Nyx Lotus, tap Nyx Lotus a SECOND time for +15 {G}, cast Finale of Devastation for X=8 ({8}{G}{G}) putting Craterhoof Behemoth onto the battlefield (+8/+8 and Trample across all 8 creatures, lifting Gigantosaurus to 18/18!), and finish with Overwhelming Stampede (+18/+18 and Trample more!). Attack with 31/31 Craterhoof at Table Boss (exact 31!), 32/32 Trample Elder Gargaroth into 6/6 Elder Gargaroth at Pod Rival (32 - 6 = exact 26!), and 32/32 First Strike Flying Trample Akroma into 2/2 Hornet Queen at Pod Schemer (32 - 2 = exact 30!)—sweeping all three seats on exact damage!',
+      'Tap your six Forests to cast Steel Leaf Champion ({G}{G}{G}) and Leatherback Baloth ({G}{G}{G}) FIRST—vaulting green devotion from 2 to 8 while keeping Nyx Lotus untapped! Tap Nyx Lotus for +8 {G}, spend {G}{G}{G}{G}{G} on Gigantosaurus (surging green devotion to 13 AND setting greatest power to 10!), then cast Snap ({1}{U}) bouncing Avacyn (clearing Table Boss’s blocker AND untapping Island and a Forest!). Cast Dramatic Reversal ({1}{U}) to untap Nyx Lotus, tap Nyx Lotus a SECOND time for +13 {G}, cast Craterhoof Behemoth ({5}{G}{G}{G}, +6/+6 and Trample across all 6 creatures, lifting Gigantosaurus to 16/16!), and finish with Overwhelming Stampede ({3}{G}{G}, +16/+16 and Trample more!). Attack with your three non-summoning-sick creatures: 27/27 Haste Trample Craterhoof at Table Boss (exact 27!), 28/28 Trample Elder Gargaroth into 6/6 Elder Gargaroth at Pod Rival (28 - 6 = exact 22!), and 28/28 First Strike Flying Trample Akroma into 2/2 Hornet Queen at Pod Schemer (28 - 2 = exact 26!)—sweeping all three seats on exact damage!',
     player: {
       id: P1,
       name: 'Challenger',
@@ -1249,9 +1297,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       cards: [
         { id: 'p1_lotus', cardName: 'Nyx Lotus', zone: 'battlefield' },
         ...lands('Island', 1, 'p1_isl'),
-        ...lands('Forest', 4, 'p1_for'),
-        { id: 'p1_llanowar', cardName: 'Llanowar Elves', zone: 'battlefield' },
-        { id: 'p1_mystic', cardName: 'Elvish Mystic', zone: 'battlefield' },
+        ...lands('Forest', 6, 'p1_for'),
         { id: 'p1_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' },
         { id: 'p1_akroma', cardName: 'Akroma, Angel of Wrath', zone: 'battlefield' },
         { id: 'p1_steelleaf', cardName: 'Steel Leaf Champion', zone: 'hand' },
@@ -1259,11 +1305,10 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
         { id: 'p1_giga', cardName: 'Gigantosaurus', zone: 'hand' },
         { id: 'p1_dramatic', cardName: 'Dramatic Reversal', zone: 'hand' },
         { id: 'p1_snap', cardName: 'Snap', zone: 'hand' },
-        { id: 'p1_finale', cardName: 'Finale of Devastation', zone: 'hand' },
+        { id: 'p1_hoof', cardName: 'Craterhoof Behemoth', zone: 'hand' },
         { id: 'p1_stampede', cardName: 'Overwhelming Stampede', zone: 'hand' },
         { id: 'p1_overrun', cardName: 'Overrun', zone: 'hand' },
-        { id: 'p1_giant', cardName: 'Giant Growth', zone: 'hand' },
-        { id: 'p1_hoof', cardName: 'Craterhoof Behemoth', zone: 'library' },
+        { id: 'p1_unsummon', cardName: 'Unsummon', zone: 'hand' },
         { id: 'p1_lib_for', cardName: 'Forest', zone: 'library' },
       ],
     },
@@ -1271,19 +1316,19 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       {
         id: P2,
         name: 'Table Boss',
-        life: 31,
+        life: 27,
         cards: [{ id: 'p2_avacyn', cardName: 'Avacyn, Angel of Hope', zone: 'battlefield' }],
       },
       {
         id: P3,
         name: 'Pod Rival',
-        life: 26,
+        life: 22,
         cards: [{ id: 'p3_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' }],
       },
       {
         id: P4,
         name: 'Pod Schemer',
-        life: 30,
+        life: 26,
         cards: [{ id: 'p4_queen', cardName: 'Hornet Queen', zone: 'battlefield' }],
       },
     ],
@@ -1292,25 +1337,25 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_2' },
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_3' },
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_steelleaf' },
-      pass(), // devotion 7
+      pass(), // devotion 5
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_4' },
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_llanowar' },
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mystic' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_5' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_6' },
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_baloth' },
-      pass(), // devotion 10!
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_lotus', color: 'G' }, // +10G!
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_giga' }, // -5G -> 5G left, devotion 15!
+      pass(), // devotion 8!
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_lotus', color: 'G' }, // +8G!
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_giga' }, // -5G -> 3G left, devotion 13!
       pass(),
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_snap', targets: [{ type: 'card', instanceId: 'p2_avacyn' }] }, // bounces Avacyn, untaps Island + Forest!
       pass(),
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dramatic' }, // -1U -1G -> untaps Nyx Lotus + Elves!
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dramatic' }, // -1U -1G -> untaps Nyx Lotus!
       pass(),
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_lotus', color: 'G' }, // +15G!
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_finale', xValue: 8 },
-      pass(), // Craterhoof enters -> +8/+8 Trample!
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_lotus', color: 'G' }, // +13G!
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_hoof' },
+      pass(), // Craterhoof enters -> +6/+6 Trample!
       pass(), // resolve Craterhoof ETB!
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_stampede' },
-      pass(), // Overwhelming Stampede -> +18/+18 Trample!
+      pass(), // Overwhelming Stampede -> +16/+16 Trample!
       pass(), // -> beginning_of_combat
       pass(), // -> declare_attackers
       {
@@ -1324,8 +1369,8 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       },
       pass(), // resolve Elder Gargaroth attack trigger
       pass(), // -> declare_blockers
-      pass(), // -> first_strike_damage (Akroma kills P4 at exact 30!)
-      pass(), // -> combat_damage (Hoof kills P2 at exact 31, Gargaroth kills P3 at exact 26!)
+      pass(), // -> first_strike_damage (Akroma kills P4 at exact 26!)
+      pass(), // -> combat_damage (Hoof kills P2 at exact 27, Gargaroth kills P3 at exact 22!)
       pass(),
     ],
     maxStepsHint: 8,

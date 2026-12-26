@@ -25,6 +25,21 @@ function runCustomLine(puzzle: PuzzleDefinition, actions: GameAction[]) {
   return verifyPuzzleSolution({ ...puzzle, solution: actions }, CARD_LOOKUP);
 }
 
+/**
+ * Execute a tempting naive / trap line and assert EVERY SINGLE ACTION executed legally
+ * (`failedStepIndex === undefined`, `stepsExecuted === actions.length`) yet FAILED to solve!
+ */
+function runLegalTrapLine(puzzle: PuzzleDefinition, actions: GameAction[]) {
+  const res = runCustomLine(puzzle, actions);
+  expect(
+    res.failedStepIndex,
+    `Trap on ${puzzle.id} failed illegally at step ${res.failedStepIndex}: ${res.error}`
+  ).toBeUndefined();
+  expect(res.stepsExecuted).toBe(actions.length);
+  expect(res.outcome).not.toBe('solved');
+  return res;
+}
+
 describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', () => {
   it('contains all Hard and Brutal puzzles with unique IDs, rich metadata, and 100% resolved cards in PUZZLE_CARD_CATALOG', () => {
     expect(HARD_PUZZLES.length).toBe(33);
@@ -93,6 +108,31 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
     }
     expect(seenHard.size).toBe(HARD_PUZZLES.length);
     expect(seenBrutal.size).toBe(BRUTAL_PUZZLES.length);
+  });
+
+  it('enforces strict zero-spoiler titles and summaries across all 33 Brutal puzzles (no hidden hand/library card leaks)', () => {
+    const basicLandNames = new Set(['plains', 'island', 'swamp', 'mountain', 'forest', 'wastes']);
+    for (const puzzle of BRUTAL_PUZZLES) {
+      const titleLower = puzzle.title.toLowerCase();
+      const summaryLower = puzzle.summary.toLowerCase();
+      const hiddenCards = [
+        ...puzzle.player.cards.filter((c) => c.zone === 'hand' || c.zone === 'library'),
+        ...puzzle.opponents.flatMap((o) => o.cards.filter((c) => c.zone === 'hand')),
+      ];
+      for (const pl of hiddenCards) {
+        if (pl.isToken) continue;
+        const frontName = pl.cardName.split(' // ')[0].trim().toLowerCase();
+        if (frontName.length < 4 || basicLandNames.has(frontName)) continue;
+        expect(
+          titleLower.includes(frontName),
+          `${puzzle.id} title "${puzzle.title}" leaks hidden card "${pl.cardName}"`
+        ).toBe(false);
+        expect(
+          summaryLower.includes(frontName),
+          `${puzzle.id} summary leaks hidden card "${pl.cardName}"`
+        ).toBe(false);
+      }
+    }
   });
 
   it('preserves explicit library top-at-index-0 ordering, padLibrary: true below explicit cards, command-zone isCommander defaulting, attachedToId, commanderTax, and custom playerName', () => {
@@ -605,43 +645,61 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
     expect(r21.finalState.cards['p1_altar']?.tapped, bfSummary).toBe(false);
   });
 
-  describe('Brutal Trap-Line Verification (Categories 1–3)', () => {
+  describe('Brutal Trap-Line Verification (Categories 1–3, All 17 Puzzles Covered Legally)', () => {
     const pass = (playerId = 'p1'): GameAction => ({ type: 'PASS_PRIORITY', playerId });
 
-    it('brutal-01 trap: casting Dark Ritual before baiting An Offer You Can’t Refuse gets countered and falls short', () => {
+    it('brutal-01 trap: casting Dark Ritual before baiting An Offer You Can’t Refuse gets countered, capping max Exsanguinate at X=6 (short of 10)', () => {
       const p = getPuzzleById('brutal-01')!;
-      const res = runCustomLine(p, [
+      const res = runLegalTrapLine(p, [
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_dr' },
-        pass(), // P2 counters Dark Ritual with An Offer You Can't Refuse (GY=6, NO Threshold!)
+        pass(), // P2 counters Dark Ritual with An Offer You Can't Refuse (GY=6, NO Threshold, spawns 2 Treasures)
         pass(),
-        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_cr' },
-        pass(), // Only +3B without Threshold!
-        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_exsang', xValue: 10 },
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_cr' }, // auto-taps mtn_1 + swp_2 -> +3B (no Threshold!)
+        pass(),
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_swp_3' },
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_sol' },
+        { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: 'rtok_6_6_8_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
+        pass(),
+        { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: 'rtok_6_6_9_1', effectId: 'ext_act:1', manaColorChoice: 'B' },
+        pass(),
+        // Max affordable mana = 3B + 1B + 2C + 2B = 8 -> max Exsanguinate X=6!
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_exsang', xValue: 6 },
+        pass(),
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.zones.graveyards['p1']).toContain('p1_dr');
+      expect(res.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(4);
+      expect(res.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(4);
     });
 
-    it('brutal-02 trap: casting Dark Ritual before Grand Abolisher walks into opponent countermagic', () => {
+    it('brutal-02 trap: casting Dark Ritual before Grand Abolisher gets countered (stranding Exquisite Blood), and skipping Dark Ritual runs out of red mana for Bolt', () => {
       const p = getPuzzleById('brutal-02')!;
-      const res = runCustomLine(p, [
+      // Trap A: Lead with Dark Ritual before Grand Abolisher -> P2 counters Dark Ritual, leaving 0 {B} for Exquisite Blood!
+      const countered = runLegalTrapLine(p, [
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_dr' },
         pass(), // P2 counters Dark Ritual!
         pass(),
+      ]);
+      expect(countered.finalState.zones.graveyards['p1']).toContain('p1_dr');
+      expect(
+        applyAction(countered.finalState, { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_eb' }).ok
+      ).toBe(false);
+
+      // Trap B: Cast Grand Abolisher, then skip Dark Ritual -> casting Exquisite Blood taps ALL remaining mana including Mountain!
+      const noRitual = runLegalTrapLine(p, [
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_abolisher' },
+        pass(),
         { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_sol' },
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_eb' },
-        pass(), // P2 counters Exquisite Blood with second counterspell!
         pass(),
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
-      expect(res.finalState.zones.battlefield).not.toContain('p1_eb');
+      expect(noRitual.finalState.cards['p1_mtn_1']?.tapped).toBe(true);
+      expect(noRitual.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(12);
     });
 
-    it('brutal-03 trap: casting Reverberate on uncounterable Dovin’s Veto fails to save Chandra’s Ignition', () => {
+    it('brutal-03 trap: casting Reverberate on uncounterable Dovin’s Veto (or skipping Reverberate on Counterspell) fails legally', () => {
       const p = getPuzzleById('brutal-03')!;
-      const res = runCustomLine(p, [
+      // Trap A: Cast Deflecting Swat on Dovin's Veto, then pass when P2 Counterspells Swat (skipping Reverberate)
+      const noReverb = runLegalTrapLine(p, [
         { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_sol' },
         {
           type: 'CAST_SPELL',
@@ -649,27 +707,46 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
           instanceId: 'p1_ignition',
           targets: [{ type: 'card', instanceId: 'p1_giga' }],
         },
-        pass(), // P2 casts uncounterable Dovin's Veto (stk_4_p2_veto)
+        pass(), // P2 casts Dovin's Veto (stk_4_p2_veto)
+        {
+          type: 'CAST_SPELL',
+          playerId: 'p1',
+          instanceId: 'p1_swat',
+          targets: [{ type: 'stack', stackItemId: 'stk_4_p2_veto' }],
+        },
+        pass(), // P2 casts Counterspell targeting Deflecting Swat
+        pass(), // Counterspell resolves -> counters Deflecting Swat!
+        pass(), // Dovin's Veto resolves -> counters Chandra's Ignition!
+      ]);
+      expect(noReverb.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(20);
+      expect(noReverb.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(20);
+
+      // Trap B: Cast Reverberate on uncounterable Dovin's Veto instead of Deflecting Swat
+      const reverbVeto = runLegalTrapLine(p, [
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_sol' },
+        {
+          type: 'CAST_SPELL',
+          playerId: 'p1',
+          instanceId: 'p1_ignition',
+          targets: [{ type: 'card', instanceId: 'p1_giga' }],
+        },
+        pass(), // P2 casts Dovin's Veto
         {
           type: 'CAST_SPELL',
           playerId: 'p1',
           instanceId: 'p1_reverb',
           targets: [{ type: 'stack', stackItemId: 'stk_4_p2_veto' }],
         },
-        pass(), // Reverberate resolves (or gets countered); Dovin's Veto cannot be countered!
-        pass(),
-        pass(),
-        pass(),
-        pass(),
+        pass(), // P2 Counterspells Reverberate
+        pass(), // Counterspell resolves
+        pass(), // Dovin's Veto counters Chandra's Ignition!
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
-      expect(res.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(20);
+      expect(reverbVeto.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(20);
     });
 
-    it('brutal-04 trap: flashing Dualcaster Mage before clearing Negate leaves only one Gray Merchant copy (opponents survive)', () => {
+    it('brutal-04 trap: flashing Dualcaster Mage before clearing Negate leaves opponents alive', () => {
       const p = getPuzzleById('brutal-04')!;
-      const res = runCustomLine(p, [
+      const res = runLegalTrapLine(p, [
         {
           type: 'CAST_SPELL',
           playerId: 'p1',
@@ -677,7 +754,6 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
           targets: [{ type: 'card', instanceId: 'p1_gary' }],
         },
         pass(), // P2 casts Negate on Twinflame!
-        // Trap: flash Dualcaster Mage instead of Fierce Guardianship -> copies Negate instead of Twinflame!
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_dual' },
         pass(),
         pass(),
@@ -687,35 +763,35 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
         pass(),
         pass(),
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((pl) => pl.id === 'p2')?.life).toBeGreaterThan(0);
     });
 
-    it('brutal-05 trap: Culling the Weak is illegal with 0 creatures, and leading with Dark Ritual into Swan Song falls short', () => {
+    it('brutal-05 trap: Culling the Weak is illegal with 0 creatures, and leading with Dark Ritual into Swan Song caps Exsanguinate at X=6', () => {
       const p = getPuzzleById('brutal-05')!;
       const illegalCull = runCustomLine(p, [{ type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_cull' }]);
       expect(illegalCull.ok).toBe(false);
       expect(illegalCull.error).toMatch(/sacrificing a creature/i);
 
-      const drFirst = runCustomLine(p, [
+      // Legal trap: Dark Ritual first -> Swan Song gives Bird -> Culling the Weak (+4B) -> tap remaining Swamp, Sol Ring, Mountain -> max Exsanguinate X=6!
+      const drFirst = runLegalTrapLine(p, [
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_dr' },
-        pass(), // P2 counters Dark Ritual with Swan Song -> gives 2/2 Bird, but Dark Ritual is gone!
+        pass(), // P2 counters Dark Ritual with Swan Song -> gives 2/2 Bird!
         pass(),
-        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_cull' },
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_cull' }, // taps p1_swp_2, sacs Bird -> +4B!
         pass(),
-        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_swp_2' },
         { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_swp_3' },
         { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_sol' },
-        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_exsang', xValue: 8 },
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_mtn_1' },
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_exsang', xValue: 6 },
+        pass(),
       ]);
-      expect(drFirst.ok).toBe(false);
-      expect(drFirst.outcome).not.toBe('solved');
+      expect(drFirst.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(2);
+      expect(drFirst.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(2);
     });
 
-    it('brutal-06 trap: attempting self-Offer without baiting Counterspell first gets countered and fails', () => {
+    it('brutal-06 trap: attempting self-Offer without baiting Counterspell first gets countered, capping max Exsanguinate at X=5', () => {
       const p = getPuzzleById('brutal-06')!;
-      const res = runCustomLine(p, [
+      const res = runLegalTrapLine(p, [
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_bauble' },
         {
           type: 'CAST_SPELL',
@@ -724,19 +800,24 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
           targets: [{ type: 'stack', stackItemId: 'stk_1_p1_bauble' }],
         },
         pass(), // P2 counters An Offer You Can't Refuse with Counterspell!
+        pass(), // Counterspell resolves (GY=5, no Treasures)
+        pass(), // Bauble resolves onto battlefield
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_cr' }, // auto-taps mtn_1 + swp_1 -> +3B (no Threshold!)
         pass(),
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_swp_2' },
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_swp_3' },
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_sol' },
+        // Pool: 5B + 2C = 7 -> max affordable Exsanguinate X=5!
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_exsang', xValue: 5 },
         pass(),
-        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_cr' },
-        pass(),
-        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_exsang', xValue: 8 },
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
+      expect(res.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(3);
+      expect(res.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(3);
     });
 
     it('brutal-07 trap: destroying own Torpor Orb with Abrade instead of Nature’s Claim leaves P1 at 2 life so Reanimate kills P1', () => {
       const p = getPuzzleById('brutal-07')!;
-      const res = runCustomLine(p, [
+      const res = runLegalTrapLine(p, [
         {
           type: 'CAST_SPELL',
           playerId: 'p1',
@@ -753,11 +834,10 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
         },
         pass(), // Reanimate loses 5 life at 2 life -> P1 dies to SBA!
       ]);
-      expect(res.ok).toBe(false);
       expect(res.outcome).toBe('failed_lost');
     });
 
-    it('brutal-08 trap: Aetherflux Reservoir is blocked under own Platinum Emperion, and unpumped Swords leaves P1 below 51 life', () => {
+    it('brutal-08 trap: Aetherflux Reservoir is blocked under own Platinum Emperion, and unpumped Swords leaves P1 at 48 life (49 with Elves < 51)', () => {
       const p = getPuzzleById('brutal-08')!;
       // Trap A: Try to pay 50 life while Platinum Emperion is still on the battlefield
       const blocked = runCustomLine(p, [
@@ -771,32 +851,26 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
       ]);
       expect(blocked.ok).toBe(false);
 
-      // Trap B: Exile own Platinum Emperion without pumping it first (41 + 8 = 49 < 51!)
-      const unpumped = runCustomLine(p, [
+      // Trap B: Exile own Platinum Emperion without pumping it first (40 + 8 = 48 -> even casting Llanowar Elves only reaches 49 < 51!)
+      const unpumped = runLegalTrapLine(p, [
         {
           type: 'CAST_SPELL',
           playerId: 'p1',
           instanceId: 'p1_stp',
           targets: [{ type: 'card', instanceId: 'p1_emperion' }],
         },
-        pass(),
-        pass(), // Life is 49 -> cannot survive or pay 50!
-        {
-          type: 'ACTIVATE_ABILITY',
-          playerId: 'p1',
-          instanceId: 'p1_res',
-          effectId: 'ext_act:2',
-          targets: [{ type: 'player', playerId: 'p2' }],
-        },
-        pass(),
+        pass(), // Reservoir trigger blocked by Emperion
+        pass(), // Swords exiles Emperion and grants +8 (40 -> 48 life)
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_elves' },
+        pass(), // Reservoir +1 (48 -> 49 life, still < 50!)
+        pass(), // Llanowar Elves resolves
       ]);
-      expect(unpumped.ok).toBe(false);
-      expect(unpumped.outcome).not.toBe('solved');
+      expect(unpumped.finalState.players.find((pl) => pl.id === 'p1')?.life).toBeLessThan(50);
     });
 
     it('brutal-09 trap: sacrificing Kokusho while own Rest in Peace is in play exiles it with zero drain triggers', () => {
       const p = getPuzzleById('brutal-09')!;
-      const res = runCustomLine(p, [
+      const res = runLegalTrapLine(p, [
         {
           type: 'ACTIVATE_ABILITY',
           playerId: 'p1',
@@ -806,8 +880,6 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
         },
         pass(),
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.zones.exile).toContain('p1_kokusho');
       expect(res.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(14);
       expect(res.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(14);
@@ -815,7 +887,7 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
 
     it('brutal-10 trap: Toxic Deluge at X=4 leaves Indestructible Gisela alive (halving damage), X=6 leaves opponent at 1 life, and X=7 kills P1', () => {
       const p = getPuzzleById('brutal-10')!;
-      const x4 = runCustomLine(p, [
+      const x4 = runLegalTrapLine(p, [
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_deluge', xValue: 4 },
         pass(),
         {
@@ -836,12 +908,10 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
         pass(),
         pass(),
       ]);
-      expect(x4.ok).toBe(false);
-      expect(x4.outcome).not.toBe('solved');
       expect(x4.finalState.zones.battlefield).toContain('p2_gisela');
       expect(x4.finalState.players.find((pl) => pl.id === 'p2')?.life).toBeGreaterThan(0);
 
-      const x6 = runCustomLine(p, [
+      const x6 = runLegalTrapLine(p, [
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_deluge', xValue: 6 },
         pass(),
         {
@@ -862,43 +932,223 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
         pass(),
         pass(),
       ]);
-      expect(x6.ok).toBe(false);
-      expect(x6.outcome).not.toBe('solved');
       expect(x6.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(1);
 
-      const x7 = runCustomLine(p, [
+      const x7 = runLegalTrapLine(p, [
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_deluge', xValue: 7 },
         pass(),
       ]);
-      expect(x7.ok).toBe(false);
       expect(x7.outcome).toBe('failed_lost');
     });
 
-    it('brutal-11 trap: shooting Lightning Bolt directly at Table Boss instead of own Stuffy Doll leaves Table Boss alive', () => {
+    it('brutal-11 trap: Bolt to face (leaves P2 at 6), Shock to Doll (leaves P2 at 4), and Blasphemous Act first all fail legally', () => {
       const p = getPuzzleById('brutal-11')!;
-      const res = runCustomLine(p, [
+      // Trap A: Bolt to P2 face -> 4 + 6 + 52 = 62 -> P2 survives at 6!
+      const boltFace = runLegalTrapLine(p, [
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_fodder' },
-        pass(),
-        pass(),
-        pass(),
-        {
-          type: 'CAST_SPELL',
-          playerId: 'p1',
-          instanceId: 'p1_bolt',
-          targets: [{ type: 'player', playerId: 'p2' }],
-        },
+        pass(), pass(), pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_bolt', targets: [{ type: 'player', playerId: 'p2' }] },
         pass(),
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_blasphemous' },
         pass(),
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
+      expect(boltFace.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(6);
+
+      // Trap B: Shock to own Stuffy Doll instead of Bolt -> 4 + 8 + 52 = 64 -> P2 survives at 4!
+      const shockDoll = runLegalTrapLine(p, [
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_fodder' },
+        pass(), pass(), pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_shock', targets: [{ type: 'card', instanceId: 'p1_doll' }] },
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_blasphemous' },
+        pass(),
+      ]);
+      expect(shockDoll.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(4);
+
+      // Trap C: Blasphemous Act first ({2}{R}, 3 Mountains) -> only 1 Mountain left, Pod Rival survives!
+      const actFirst = runLegalTrapLine(p, [
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_blasphemous' },
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_bolt', targets: [{ type: 'card', instanceId: 'p1_doll' }] },
+        pass(),
+      ]);
+      expect(actFirst.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(4);
+      expect(actFirst.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(4);
+    });
+
+    it('brutal-12 trap: equipping Basilisk Collar to Questing Beast instead of Commander Ghalta leaves Table Boss alive at 14 Commander damage', () => {
+      const p = getPuzzleById('brutal-12')!;
+      const res = runLegalTrapLine(p, [
+        {
+          type: 'ACTIVATE_ABILITY',
+          playerId: 'p1',
+          instanceId: 'p1_collar',
+          effectId: 'ext_kw:equip:2',
+          targets: [{ type: 'card', instanceId: 'p1_qbeast' }],
+        },
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_rancor', targets: [{ type: 'card', instanceId: 'p1_qbeast' }] },
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_gg', targets: [{ type: 'card', instanceId: 'p1_qbeast' }] },
+        pass(),
+        pass(),
+        pass(),
+        {
+          type: 'DECLARE_ATTACKERS',
+          playerId: 'p1',
+          attackers: [
+            { attackerId: 'p1_ghalta', defendingPlayerId: 'p2' },
+            { attackerId: 'p1_qbeast', defendingPlayerId: 'p3' },
+            { attackerId: 'p1_slc', defendingPlayerId: 'p4' },
+          ],
+        },
+        pass(),
+        pass(),
+        pass(),
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_shock', targets: [{ type: 'player', playerId: 'p4' }] },
+        pass(),
+      ]);
+      const p2 = res.finalState.players.find((pl) => pl.id === 'p2');
+      expect(p2?.eliminated).toBe(false);
+      expect(p2?.commanderDamageTaken['p1_ghalta']).toBe(14);
+    });
+
+    it('brutal-13 trap: equipping Sword of Feast and Famine to Aurelia instead of Steel Hellkite leaves Table Boss alive', () => {
+      const p = getPuzzleById('brutal-13')!;
+      const res = runLegalTrapLine(p, [
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_mtn_1' },
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_mtn_2' },
+        {
+          type: 'ACTIVATE_ABILITY',
+          playerId: 'p1',
+          instanceId: 'p1_sword',
+          effectId: 'ext_kw:equip:3',
+          targets: [{ type: 'card', instanceId: 'p1_aurelia' }],
+        },
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_path', targets: [{ type: 'card', instanceId: 'p4_avacyn' }] },
+        pass(),
+        pass(),
+        pass(),
+        {
+          type: 'DECLARE_ATTACKERS',
+          playerId: 'p1',
+          attackers: [
+            { attackerId: 'p1_aurelia', defendingPlayerId: 'p2' },
+            { attackerId: 'p1_hellkite', defendingPlayerId: 'p3' },
+          ],
+        },
+        pass(), // Aurelia trigger
+        pass(), // declare_blockers
+        pass(), // combat_damage (Aurelia only deals 5 -> P2 at 2! Sword untaps lands)
+        pass(), // Sword trigger
+        pass(), // end_of_combat #1
+        pass(), // beginning_of_combat #2
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_brute', targets: [{ type: 'card', instanceId: 'p1_aurelia' }] },
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_tbr', targets: [{ type: 'card', instanceId: 'p1_aurelia' }] },
+        pass(),
+        pass(), // declare_attackers #2
+        {
+          type: 'DECLARE_ATTACKERS',
+          playerId: 'p1',
+          attackers: [
+            { attackerId: 'p1_aurelia', defendingPlayerId: 'p4' },
+            { attackerId: 'p1_hellkite', defendingPlayerId: 'p3' },
+          ],
+        },
+        pass(), // declare_blockers #2
+        pass(), // first_strike_damage #2
+        pass(), // combat_damage #2 (P2 still alive at 2, P4 alive at 6+16=22? Wait P4 dies, P2 survives at 2!)
+      ]);
       expect(res.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(2);
+    });
+
+    it('brutal-14 trap: wasting Lightning Bolt on Vampire Nighthawk leaves only Shock (4 doubled) for Seat 3, leaving Seat 3 alive at 2 life', () => {
+      const p = getPuzzleById('brutal-14')!;
+      const res = runLegalTrapLine(p, [
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_unsummon', targets: [{ type: 'card', instanceId: 'p4_avacyn' }] },
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_bolt', targets: [{ type: 'card', instanceId: 'p4_nighthawk' }] },
+        pass(),
+        pass(),
+        pass(),
+        {
+          type: 'DECLARE_ATTACKERS',
+          playerId: 'p1',
+          attackers: [
+            { attackerId: 'p1_akroma', defendingPlayerId: 'p3' },
+            { attackerId: 'p1_gisela', defendingPlayerId: 'p4' },
+          ],
+        },
+        pass(),
+        pass(),
+        pass(),
+        pass(),
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_shock', targets: [{ type: 'player', playerId: 'p3' }] },
+        pass(), // Shock doubled = 4 -> P3: 6 -> 2!
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_prologue' },
+        pass(),
+        { type: 'ACTIVATE_ABILITY', playerId: 'p1', instanceId: 'p1_bastion', effectId: 'ext_act:2' },
+        pass(),
+      ]);
+      expect(res.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(2);
+    });
+
+    it('brutal-15 trap: skipping Slayers’ Stronghold in Combat #2 leaves Seat 3 alive at 2 life with strictly zero Combat #3', () => {
+      const p = getPuzzleById('brutal-15')!;
+      const res = runLegalTrapLine(p, [
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_mtn_1' },
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_pln_1' },
+        {
+          type: 'ACTIVATE_ABILITY',
+          playerId: 'p1',
+          instanceId: 'p1_sword',
+          effectId: 'ext_kw:equip:3',
+          targets: [{ type: 'card', instanceId: 'p1_slc' }],
+        },
+        pass(),
+        pass(),
+        pass(),
+        {
+          type: 'DECLARE_ATTACKERS',
+          playerId: 'p1',
+          attackers: [
+            { attackerId: 'p1_slc', defendingPlayerId: 'p2' },
+            { attackerId: 'p1_aurelia', defendingPlayerId: 'p4' },
+          ],
+        },
+        pass(), // Aurelia trigger
+        pass(), // declare_blockers #1
+        pass(), // combat_damage #1
+        pass(), // Sword trigger
+        pass(), // end_of_combat #1
+        pass(), // beginning_of_combat #2
+        // Trap: skip Slayers' Stronghold!
+        pass(), // declare_attackers #2
+        {
+          type: 'DECLARE_ATTACKERS',
+          playerId: 'p1',
+          attackers: [
+            { attackerId: 'p1_slc', defendingPlayerId: 'p3' },
+            { attackerId: 'p1_aurelia', defendingPlayerId: 'p4' },
+          ],
+        },
+        pass(), // declare_blockers #2
+        pass(), // combat_damage #2 (SLC deals only 7 -> P3 at 2 life!)
+        pass(), // Sword trigger #2
+        pass(), // -> end_of_combat #2
+        pass(), // -> postcombat_main (NO Combat #3!)
+      ]);
+      expect(res.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(2);
+      expect(res.finalState.step).toBe('postcombat_main');
     });
 
     it('brutal-16 trap: swapping Berserk onto Elder Gargaroth lets Wurmcoil Engine gain 6 Lifelink life and save Seat 4', () => {
       const p = getPuzzleById('brutal-16')!;
-      const res = runCustomLine(p, [
+      const res = runLegalTrapLine(p, [
         { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_overrun' },
         pass(),
         {
@@ -932,14 +1182,12 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
         pass(),
         pass(),
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((pl) => pl.id === 'p4')?.life).toBe(4);
     });
 
-    it('brutal-17 trap: casting Berserk BEFORE equipping Blackblade Reforged yields only 11 power and leaves all three seats alive', () => {
+    it('brutal-17 trap: casting Berserk BEFORE equipping Blackblade Reforged yields only 10 power, and spending {R} on Brute Force strands Fling', () => {
       const p = getPuzzleById('brutal-17')!;
-      const res = runCustomLine(p, [
+      const res = runLegalTrapLine(p, [
         {
           type: 'CAST_SPELL',
           playerId: 'p1',
@@ -956,7 +1204,7 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
           effectId: 't5_blackblade_equip',
           targets: [{ type: 'card', instanceId: 'p1_aurelia' }],
         },
-        pass(), // 6 + 5 = 11 (NOT 16!)
+        pass(), // 6 + 4 = 10 (NOT 14!)
         pass(),
         pass(),
         {
@@ -987,11 +1235,9 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
         },
         pass(),
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((pl) => pl.id === 'p2')?.eliminated).toBe(false);
-      expect(res.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(5);
-      expect(res.finalState.players.find((pl) => pl.id === 'p4')?.life).toBe(5);
+      expect(res.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(4);
+      expect(res.finalState.players.find((pl) => pl.id === 'p4')?.life).toBe(4);
     });
   });
 

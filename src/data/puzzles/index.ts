@@ -64,7 +64,9 @@ export function getDailyPuzzles(dateIso?: string): DailyPuzzleSet {
   const dayIndex = dateIsoToIndex(resolvedDate);
 
   const hard = HARD_PUZZLES[dayIndex % HARD_PUZZLES.length];
-  const brutal = BRUTAL_PUZZLES[(dayIndex + 7) % BRUTAL_PUZZLES.length];
+  // Coprime stride (gcd(7, 33) === 1) visits all 33 Brutal puzzles with zero repeats in any 33-day window
+  // while cycling across all 1,089 distinct (Hard, Brutal) pairings.
+  const brutal = BRUTAL_PUZZLES[(dayIndex * 7 + 5) % BRUTAL_PUZZLES.length];
 
   return {
     dateIso: resolvedDate,

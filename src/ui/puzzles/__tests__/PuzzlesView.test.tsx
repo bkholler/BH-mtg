@@ -105,6 +105,7 @@ describe('puzzleProgress persistence, legacy migration, streak math & solution f
         'hard-01': '2026-05-02T12:00:00.000Z',
       },
       dailyCompletions: {
+        '2026-04-30': { easy: true },
         '2026-05-01': { easy: true, medium: true, solvedIds: ['easy-01', 'medium-02'] },
         '2026-05-02': { hard: true, solvedIds: ['hard-01'] },
       },
@@ -117,6 +118,8 @@ describe('puzzleProgress persistence, legacy migration, streak math & solution f
     const loaded = loadPuzzleProgress();
     expect(loaded.bestStreak).toBe(6);
     expect(loaded.solvedPuzzles['hard-01']).toBe('2026-05-02T12:00:00.000Z');
+    // Legacy-only empty dailyCompletions entries (no hard/brutal/solvedIds) are omitted cleanly
+    expect(loaded.dailyCompletions['2026-04-30']).toBeUndefined();
 
     // Legacy day with ONLY easy/medium flags does NOT count toward current Hard/Brutal daily completions
     const day1 = getDailyPuzzles('2026-05-01');
@@ -163,7 +166,7 @@ describe('puzzleProgress persistence, legacy migration, streak math & solution f
     expect(reloaded.solvedPuzzles[day1.hard.id]).toBeTruthy();
   });
 
-  it('formats puzzle solution actions into readable card & target names without raw internal IDs', () => {
+  it('formats puzzle solution actions into readable card & target names without raw internal IDs (including dynamic tokens across all 66 puzzles)', () => {
     const brutal08 = getPuzzleById('brutal-08')!;
     const steps = formatPuzzleSolutionSteps(brutal08);
     expect(steps.length).toBeGreaterThanOrEqual(3);
@@ -172,6 +175,17 @@ describe('puzzleProgress persistence, legacy migration, streak math & solution f
     expect(steps.some((s) => /Activate Aetherflux Reservoir targeting Table Boss/i.test(s))).toBe(true);
     expect(steps.join(' ')).not.toContain('p1_emperion');
     expect(steps.join(' ')).not.toContain('p1_stp');
+
+    // Dynamic mid-solution token IDs format cleanly as Treasure / Marit Lage tokens (zero raw tok_/rtok_ IDs across all 66 puzzles!)
+    const b01Steps = formatPuzzleSolutionSteps(getPuzzleById('brutal-01')!).join(' ');
+    expect(b01Steps).toContain('Treasure token');
+    const b27Steps = formatPuzzleSolutionSteps(getPuzzleById('brutal-27')!).join(' ');
+    expect(b27Steps).toContain('Marit Lage token');
+
+    for (const puzzle of ALL_PUZZLES) {
+      const joined = formatPuzzleSolutionSteps(puzzle).join('\n');
+      expect(joined, `${puzzle.id} leaked raw dynamic token ID`).not.toMatch(/\br?tok_[a-z0-9_]+\b/i);
+    }
   });
 
   it('does NOT count prior archive solves as Solved Today and allows earning today’s Daily Streak on replay', () => {
@@ -464,7 +478,7 @@ describe('PuzzlesView Daily Duo, Spoiler Protection, Archive Filters & Mobile La
 });
 
 describe('Live Engine Integration: Spoiler-Free HUD, Hint/Solution, Fail/Reset & Solve Brutal Puzzle in GameTableView', () => {
-  it('launches Double-Dipped Voodoo Blaze (brutal-11), hides theme until Solution/Solved, handles Turn Ended + Reset, and plays the real winning line to Solved + localStorage persistence', async () => {
+  it('launches Four Mountains, Sixty-Eight Life (brutal-11), hides theme until Solution/Solved, handles Turn Ended + Reset, and plays the real winning line to Solved + localStorage persistence', async () => {
     const whitelist = authService.getLocalDevWhitelist();
     const friend = whitelist[0];
     const b11 = getPuzzleById('brutal-11')!;
@@ -487,20 +501,20 @@ describe('Live Engine Integration: Spoiler-Free HUD, Hint/Solution, Fail/Reset &
       expect(screen.getByTestId('puzzles-view')).toBeInTheDocument();
     });
 
-    // 3. Search brutal-11 ("Double-Dipped Voodoo Blaze") and launch it into GameTableView
+    // 3. Search brutal-11 ("Four Mountains, Sixty-Eight Life") and launch it into GameTableView
     fireEvent.change(screen.getByLabelText('Search puzzles'), {
-      target: { value: 'Double-Dipped Voodoo Blaze' },
+      target: { value: 'Four Mountains, Sixty-Eight Life' },
     });
     const b11Card = screen.getByTestId('archive-card-brutal-11');
     expect(within(b11Card).queryByText(b11.theme)).not.toBeInTheDocument();
-    fireEvent.click(within(b11Card).getByRole('button', { name: /Play puzzle: Double-Dipped Voodoo Blaze/i }));
+    fireEvent.click(within(b11Card).getByRole('button', { name: /Play puzzle: Four Mountains, Sixty-Eight Life/i }));
 
     // 4. Verify Puzzle Mode HUD Banner appears inside GameTableView AND hides puzzle.theme before solve!
     await waitFor(() => {
       expect(screen.getByTestId('puzzle-hud-banner')).toBeInTheDocument();
     });
     const hud = screen.getByTestId('puzzle-hud-banner');
-    expect(within(hud).getByText('Double-Dipped Voodoo Blaze')).toBeInTheDocument();
+    expect(within(hud).getByText('Four Mountains, Sixty-Eight Life')).toBeInTheDocument();
     expect(within(hud).getByText(/Win the game this turn\./i)).toBeInTheDocument();
     expect(within(hud).queryByTestId('puzzle-hud-theme')).not.toBeInTheDocument();
     expect(within(hud).queryByText(b11.theme)).not.toBeInTheDocument();
@@ -651,13 +665,13 @@ describe('Live Engine Integration: Spoiler-Free HUD, Hint/Solution, Fail/Reset &
       fireEvent.click(btn);
     };
 
-    // Solve #1: brutal-11 ("Double-Dipped Voodoo Blaze")
+    // Solve #1: brutal-11 ("Four Mountains, Sixty-Eight Life")
     fireEvent.change(screen.getByLabelText('Search puzzles'), {
-      target: { value: 'Double-Dipped Voodoo Blaze' },
+      target: { value: 'Four Mountains, Sixty-Eight Life' },
     });
     fireEvent.click(
       within(screen.getByTestId('archive-card-brutal-11')).getByRole('button', {
-        name: /Play puzzle: Double-Dipped Voodoo Blaze/i,
+        name: /Play puzzle: Four Mountains, Sixty-Eight Life/i,
       }),
     );
     await waitFor(() => {
@@ -805,5 +819,81 @@ describe('Live Engine Integration: Spoiler-Free HUD, Hint/Solution, Fail/Reset &
       expect(screen.getByRole('button', { name: /Attack All/i })).toBeInTheDocument();
     });
     expect(screen.getByTitle('Request host-approved undo')).toBeDisabled();
+  });
+
+  it('clicking Next Puzzle with Solution panel open never leaks Solution or theme onto the next unsolved puzzle', async () => {
+    const whitelist = authService.getLocalDevWhitelist();
+    const friend = whitelist[0];
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText(friend.email)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText(friend.email));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Daily Puzzles/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Daily Puzzles/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('puzzles-view')).toBeInTheDocument();
+    });
+
+    // Launch brutal-11, open Solution panel, then solve it and click Next Puzzle
+    fireEvent.change(screen.getByLabelText('Search puzzles'), {
+      target: { value: 'Four Mountains, Sixty-Eight Life' },
+    });
+    fireEvent.click(
+      within(screen.getByTestId('archive-card-brutal-11')).getByRole('button', {
+        name: /Play puzzle: Four Mountains, Sixty-Eight Life/i,
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId('puzzle-hud-banner')).toBeInTheDocument();
+    });
+
+    // Open Solution panel while on brutal-11
+    fireEvent.click(within(screen.getByTestId('puzzle-hud-banner')).getByRole('button', { name: /^Solution$/i }));
+    expect(screen.getByTestId('puzzle-solution-panel')).toBeInTheDocument();
+
+    // Solve brutal-11 while Solution panel is still open
+    const priorityRegion = document.querySelector(
+      '[data-tutorial-target="table-priority-controls"]',
+    ) as HTMLElement;
+    const clickPass = () => {
+      const btn = within(priorityRegion).getByRole('button', {
+        name: /Pass \/ Resolve|To Combat|To Attackers|Skip Combat|To Blockers|To First Strike|To Damage|End Combat|To Main 2|End Turn|Pass Turn|Pass Priority/i,
+      });
+      fireEvent.click(btn);
+    };
+    const handDock = screen.getByLabelText('Mana Pool and Hand');
+    fireEvent.click(within(handDock).getByAltText('Dragon Fodder'));
+    clickPass();
+    clickPass();
+    clickPass();
+    fireEvent.click(within(handDock).getByAltText('Lightning Bolt'));
+    fireEvent.click(screen.getByAltText('Stuffy Doll'));
+    clickPass();
+    fireEvent.click(within(handDock).getByAltText('Blasphemous Act'));
+    clickPass();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('puzzle-solved-banner')).toBeInTheDocument();
+    });
+
+    // Click Next Puzzle while Solution panel was open -> next puzzle MUST start with Solution & Theme hidden!
+    fireEvent.click(
+      within(screen.getByTestId('puzzle-solved-banner')).getByRole('button', {
+        name: /Next Puzzle/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('puzzle-solved-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('puzzle-solution-panel')).not.toBeInTheDocument();
+    expect(within(screen.getByTestId('puzzle-hud-banner')).queryByTestId('puzzle-hud-theme')).not.toBeInTheDocument();
   });
 });

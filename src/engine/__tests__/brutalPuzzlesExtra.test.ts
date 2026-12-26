@@ -35,6 +35,21 @@ function runCustomLine(id: string, actions: GameAction[]) {
   return verifyPuzzleSolution({ ...puzzle, solution: actions }, CARD_LOOKUP);
 }
 
+/**
+ * Execute a tempting trap line and verify EVERY SINGLE STEP executes legally
+ * (`failedStepIndex === undefined`, `stepsExecuted === actions.length`) yet FAILS to solve!
+ */
+function runLegalTrapLine(id: string, actions: GameAction[]) {
+  const res = runCustomLine(id, actions);
+  expect(
+    res.failedStepIndex,
+    `Trap on ${id} failed illegally at step ${res.failedStepIndex}: ${res.error}`
+  ).toBeUndefined();
+  expect(res.stepsExecuted).toBe(actions.length);
+  expect(res.outcome).not.toBe('solved');
+  return res;
+}
+
 describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
   it('contains all 16 unique brutal puzzles (brutal-18..33) with authentic Scryfall cards, rich decoys, and zero spoiler leaks in summary', () => {
     expect(BRUTAL_PUZZLES_EXTRA.length).toBe(16);
@@ -73,17 +88,25 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
       // Every extra puzzle is registered in unified BRUTAL_PUZZLES & getPuzzleById
       expect(getPuzzleById(p.id)).toBe(p);
 
-      // Spoiler-free summary check: NEVER name any key card from player's hand or library in summary
+      // Spoiler-free title & summary check: NEVER name any hidden card from player's hand/library or opponents' hands
+      const titleLower = p.title.toLowerCase();
       const summaryLower = p.summary.toLowerCase();
-      for (const pl of p.player.cards) {
-        if (pl.zone === 'hand' || pl.zone === 'library') {
-          const frontName = pl.cardName.split(' // ')[0].trim().toLowerCase();
-          if (frontName.length >= 4 && !basicLandNames.has(frontName)) {
-            expect(
-              summaryLower.includes(frontName),
-              `${p.id} summary leaks hand/library card "${pl.cardName}"`
-            ).toBe(false);
-          }
+      const hiddenCards = [
+        ...p.player.cards.filter((c) => c.zone === 'hand' || c.zone === 'library'),
+        ...p.opponents.flatMap((o) => o.cards.filter((c) => c.zone === 'hand')),
+      ];
+      for (const pl of hiddenCards) {
+        if (pl.isToken) continue;
+        const frontName = pl.cardName.split(' // ')[0].trim().toLowerCase();
+        if (frontName.length >= 4 && !basicLandNames.has(frontName)) {
+          expect(
+            titleLower.includes(frontName),
+            `${p.id} title "${p.title}" leaks hidden card "${pl.cardName}"`
+          ).toBe(false);
+          expect(
+            summaryLower.includes(frontName),
+            `${p.id} summary leaks hidden card "${pl.cardName}"`
+          ).toBe(false);
         }
       }
     }
@@ -172,9 +195,9 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
     });
   });
 
-  describe('Concrete Trap & Naive Line Assertions (20+ tempting wrong lines proven to FAIL)', () => {
+  describe('Concrete Trap & Naive Line Assertions (All 16 Batch 2 Puzzles Proven to FAIL Legally)', () => {
     it('brutal-18 trap A: casting Reanimate on Kokusho first at 4 life immediately kills you via SBA', () => {
-      const res = runCustomLine('brutal-18', [
+      const res = runLegalTrapLine('brutal-18', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_reanim', targets: [{ type: 'card', instanceId: 'p1_kokusho' }] },
         pass(),
       ]);
@@ -182,27 +205,25 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
       expect(res.finalState.players[0].life).toBeLessThanOrEqual(0);
     });
 
-    it('brutal-18 trap B: casting Toxic Deluge (X=5) instead of Infernal Grasp kills Teysa early and leaves opponents at 5 life', () => {
-      const res = runCustomLine('brutal-18', [
+    it('brutal-18 trap B: casting Languish (-4/-4) kills 2/4 Teysa while leaving 5/5 Kokusho alive at 1/1 (zero Kokusho triggers)', () => {
+      const res = runLegalTrapLine('brutal-18', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
         pass(),
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_animate', targets: [{ type: 'card', instanceId: 'p1_kokusho' }] },
         pass(), pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_teysa' },
         pass(),
-        { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_altar', effectId: 'ashnods_altar_sac_mana' },
-        pass(), pass(), pass(), pass(), pass(),
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_reanim', targets: [{ type: 'card', instanceId: 'p1_kokusho' }] },
-        pass(),
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_deluge', xValue: 5 },
-        pass(), pass(), pass(), pass(), pass(),
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_languish' },
+        pass(), pass(), pass(), // Languish kills 2/4 Teysa (Bastion triggers), Kokusho survives at 1/1!
       ]);
-      expect(res.outcome).not.toBe('solved');
-      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBeGreaterThan(0);
+      expect(res.finalState.cards['p1_teysa']?.zone).toBe('graveyard');
+      expect(res.finalState.cards['p1_kokusho']?.zone).toBe('battlefield');
+      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBeGreaterThan(20);
     });
 
     it('brutal-19 trap: casting Damnation instead of Living Death bounces off Avacyn and misses Mayhem Devil triggers', () => {
-      const res = runCustomLine('brutal-19', [
+      const res = runLegalTrapLine('brutal-19', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
         pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_pyretic' },
@@ -217,12 +238,11 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_damnation' },
         pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((p) => p.id === P2)?.life).toBeGreaterThan(0);
     });
 
     it('brutal-20 trap: casting Karmic Guide BEFORE Panharmonicon misses the doubled reanimation and falls short', () => {
-      const res = runCustomLine('brutal-20', [
+      const res = runLegalTrapLine('brutal-20', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
         pass(),
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' },
@@ -233,19 +253,22 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_reanim', targets: [{ type: 'card', instanceId: 'p1_gary' }] },
         pass(), pass(), pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((p) => p.id === P2)?.life).toBeGreaterThan(0);
     });
 
-    it('brutal-21 trap: clamping BOTH Goblin tokens leaves fewer than 10 expendable tokens for Bolas’s Citadel', () => {
-      const res = runCustomLine('brutal-21', [
+    it('brutal-21 trap: clamping BOTH Goblin tokens safely draws without decking out, yet burns 1 mana leaving you unable to afford Bolas’s Citadel alongside the full engine', () => {
+      // Every legal step executes cleanly without deckout (library has 8 cards)
+      const legalPrefix = runLegalTrapLine('brutal-21', [
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' },
         { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_clamp', effectId: 'skullclamp_equip', targets: [{ type: 'card', instanceId: 'p1_tok_1' }] },
-        pass(), pass(), pass(), pass(),
+        pass(), pass(), pass(),
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
         { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_clamp', effectId: 'skullclamp_equip', targets: [{ type: 'card', instanceId: 'p1_tok_2' }] },
-        pass(), pass(), pass(), pass(),
+        pass(), pass(), pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
         pass(),
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vault' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_plives' },
         pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_chatter' },
@@ -255,47 +278,54 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_kcmd' },
         pass(),
       ]);
-      // Clamping the 2nd Goblin spent 1 extra mana so Krenko's Command cannot even be cast!
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
+      expect(legalPrefix.finalState.players[0].eliminated).toBe(false);
+      // Only 5 mana left -> Bolas's Citadel ({3}{B}{B}{B} = 6) cannot be cast!
+      const castCitadel = applyAction(legalPrefix.finalState, { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_citadel' });
+      expect(castCitadel.ok).toBe(false);
     });
 
-    it('brutal-22 trap: casting nonlegendary Spark Double on Kokusho never triggers the Legend Rule (opponents stay at 40)', () => {
-      const res = runCustomLine('brutal-22', [
+    it('brutal-22 trap: casting nonlegendary Spark Double on Kokusho resolves legally with zero Legend Rule deaths (opponents stay at 40)', () => {
+      const res = runLegalTrapLine('brutal-22', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
         pass(),
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dseason' },
         pass(),
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_teysa' },
-        pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_spark', targets: [{ type: 'card', instanceId: 'p1_kokusho' }] },
         pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(40);
+      expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(40);
+      expect(res.finalState.players.find((p) => p.id === P4)?.life).toBe(40);
     });
 
-    it('brutal-23 trap: casting Damnation instead of The Meathook Massacre misses Meathook drain and leaves all 3 opponents alive', () => {
-      const res = runCustomLine('brutal-23', [
+    it('brutal-23 trap: skipping self-Tragic Slip on Goblin #2 leaves all three opponents alive at 2 life after Meathook X=3', () => {
+      const res = runLegalTrapLine('brutal-23', [
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
+        pass(),
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_1' },
-        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_marionette' },
         pass(), pass(),
-        { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_altar', effectId: 'ashnods_altar_sac_mana' },
-        pass(), pass(), pass(), pass(),
-        { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_altar', effectId: 'ashnods_altar_sac_mana' },
-        pass(), pass(), pass(), pass(),
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_damnation' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_shock', targets: [{ type: 'card', instanceId: 'p1_tok_1' }] },
+        pass(), pass(), pass(), pass(), // +Treasure #1 + Squirrel #2 (opps at 22)
+        // Trap: skip self-Tragic Slip on tok_2 and sweep Meathook X=3 directly!
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_3' },
+        { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_32_7_41_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
+        pass(),
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_meathook', xValue: 3 },
+        pass(), pass(),
         pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
         pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
+        pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
-      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBeGreaterThan(0);
+      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(2);
+      expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(2);
+      expect(res.finalState.players.find((p) => p.id === P4)?.life).toBe(2);
     });
 
     it('brutal-24 trap A: casting Wrath of God WITHOUT Dress Down bounces off Avacyn’s Indestructible (all opposing lock pieces survive)', () => {
-      const res = runCustomLine('brutal-24', [
+      const res = runLegalTrapLine('brutal-24', [
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_1' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_2' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_heroic' },
@@ -303,51 +333,74 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_wrath' },
         pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.cards['p2_emperion']?.zone).toBe('battlefield');
       expect(res.finalState.cards['p2_avacyn']?.zone).toBe('battlefield');
       expect(res.finalState.cards['p2_norn']?.zone).toBe('battlefield');
     });
 
     it('brutal-24 trap B: casting Exsanguinate while Platinum Emperion is active changes P2’s life by 0', () => {
-      const res = runCustomLine('brutal-24', [
+      const res = runLegalTrapLine('brutal-24', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_exsang', xValue: 6 },
         pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(12);
     });
 
-    it('brutal-25 trap A: casting Giant Growth + Chandra’s Ignition WITHOUT Blood Moon is completely prevented by Glacial Chasm', () => {
-      const res = runCustomLine('brutal-25', [
+    it('brutal-25 trap A: casting Giant Growth + Chandra’s Ignition legally WITHOUT Blood Moon kills P3 but is completely prevented by Glacial Chasm on P2', () => {
+      const res = runLegalTrapLine('brutal-25', [
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_tomb' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_coffers' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_stomping', color: 'G' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_giant', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
         pass(),
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vents', color: 'R' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_crypt', color: 'R' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_ignition', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
         pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(13);
+      expect(res.finalState.players.find((p) => p.id === P3)?.eliminated).toBe(true);
     });
 
     it('brutal-25 trap B: casting Blood Moon BEFORE activating Cabal Coffers overrides Urborg and strips Coffers (CR 613.8)', () => {
-      const res = runCustomLine('brutal-25', [
+      const legalPrefix = runLegalTrapLine('brutal-25', [
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_tomb' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vents', color: 'R' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_moon' },
         pass(),
-        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_coffers' },
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_giant', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_coffers' }, // taps as Mountain (+1R) instead of Coffers!
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
+      // Every nonbasic is now a Mountain -> zero {G} available for Giant Growth!
+      const castGiant = applyAction(legalPrefix.finalState, {
+        type: 'CAST_SPELL',
+        playerId: P1,
+        instanceId: 'p1_giant',
+        targets: [{ type: 'card', instanceId: 'p1_giga' }],
+      });
+      expect(castGiant.ok).toBe(false);
+    });
+
+    it('brutal-25 trap C: pumping Gigantosaurus with Rancor (+2/+0) instead of Giant Growth (+3/+3) leaves both seats at 1 life', () => {
+      const res = runLegalTrapLine('brutal-25', [
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_tomb' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_coffers' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_stomping', color: 'G' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_rancor', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
+        pass(),
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vents', color: 'R' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_moon' },
+        pass(),
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_urborg', color: 'R' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_crypt', color: 'R' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_ignition', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
+        pass(),
+      ]);
+      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(1);
+      expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(1);
     });
 
     it('brutal-26 trap: trying to destroy Rest in Peace and Hushbringer WITHOUT Shadowspear fails against Avacyn’s Indestructible', () => {
-      const res = runCustomLine('brutal-26', [
+      const res = runLegalTrapLine('brutal-26', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_claim', targets: [{ type: 'card', instanceId: 'p2_rip' }] },
         pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_bolt', targets: [{ type: 'card', instanceId: 'p2_hush' }] },
@@ -355,49 +408,45 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_entomb' },
         pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.cards['p2_rip']?.zone).toBe('battlefield');
       expect(res.finalState.cards['p2_hush']?.zone).toBe('battlefield');
       // Rest in Peace exiled Gray Merchant instead of putting it into the graveyard!
       expect(res.finalState.cards['p1_gary']?.zone).toBe('exile');
     });
 
-    it('brutal-27 trap A: casting Prologue to Phyresis & Contentious Plan at 9 poison is completely blocked by Solemnity', () => {
-      const res = runCustomLine('brutal-27', [
+    it('brutal-27 trap A: casting BOTH Prologue to Phyresis & Contentious Plan legally at 9 poison is completely blocked by Solemnity', () => {
+      const res = runLegalTrapLine('brutal-27', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_prologue' },
         pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_cplan' },
         pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((p) => p.id === P2)?.poison).toBe(9);
       expect(res.finalState.players.find((p) => p.id === P3)?.poison).toBe(9);
     });
 
-    it('brutal-27 trap B: pumping Marit Lage with Might of Old Krosa (+2/+2) leaves both opponents alive at 1 life', () => {
-      const res = runCustomLine('brutal-27', [
+    it('brutal-27 trap B: pumping Marit Lage with Rancor (+2/+0) leaves both opponents alive at 1 life', () => {
+      const res = runLegalTrapLine('brutal-27', [
         { type: 'PLAY_LAND', playerId: P1, instanceId: 'p1_depths' },
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_krosa', targets: [{ type: 'card', instanceId: 'tok_marit_1_35' }] },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_rancor', targets: [{ type: 'card', instanceId: 'tok_marit_1_35' }] },
         pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_ignition', targets: [{ type: 'card', instanceId: 'tok_marit_1_35' }] },
         pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(1);
       expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(1);
     });
 
     it('brutal-28 trap A: casting Entomb BEFORE killing Dauthi Voidwalker exiles Gray Merchant with a void counter', () => {
-      const res = runCustomLine('brutal-28', [
+      const res = runLegalTrapLine('brutal-28', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_entomb' },
         pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.cards['p1_gary']?.zone).toBe('exile');
     });
 
     it('brutal-28 trap B: reanimating Gray Merchant while Elesh Norn, Mother of Machines lives suppresses all ETB drain', () => {
-      const res = runCustomLine('brutal-28', [
+      const res = runLegalTrapLine('brutal-28', [
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_bolt', targets: [{ type: 'card', instanceId: 'p2_arbiter' }] },
         pass(),
@@ -408,12 +457,11 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_reanim', targets: [{ type: 'card', instanceId: 'p1_gary' }] },
         pass(), pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(12);
     });
 
-    it('brutal-29 trap: chaining High Tide + rituals + untaps WITHOUT Goblin Electromancer leaves you 4 mana short of lethal X=23', () => {
-      const res = runCustomLine('brutal-29', [
+    it('brutal-29 trap: chaining High Tide + rituals + untaps WITHOUT Birgi caps Exsanguinate at X=20 (4 short of 24)', () => {
+      const res = runLegalTrapLine('brutal-29', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_ht' },
         pass(),
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_2' },
@@ -441,12 +489,12 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vault' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_signet', color: 'B' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' },
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_exsang', xValue: 23 },
+        // Total mana without Birgi = 21 -> max Exsanguinate X=19!
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_exsang', xValue: 19 },
         pass(),
       ]);
-      // Without Electromancer's 6-mana cumulative discount, Exsanguinate X=23 cannot be afforded!
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
+      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(5);
+      expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(5);
     });
 
     it('brutal-30 trap: reversing the Storm finisher order (Grapeshot first, Tendrils second) leaves P3 alive at 1 life', () => {
@@ -455,87 +503,97 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         (a) => a.type === 'CAST_SPELL' && a.instanceId === 'p1_tendrils'
       );
       const prefix = p30.solution.slice(0, tendrilsIdx);
-      const res = runCustomLine('brutal-30', [
+      const res = runLegalTrapLine('brutal-30', [
         ...prefix,
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_grape', targets: [{ type: 'player', playerId: P3 }] },
         pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_tendrils', targets: [{ type: 'player', playerId: P2 }] },
         pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(1);
     });
 
-    it('brutal-31 trap A: exiling Gigantosaurus BEFORE Rhox Faithmender leaves you short of 101 life so firing twice kills YOU', () => {
-      const res = runCustomLine('brutal-31', [
-        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' },
-        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
+    it('brutal-31 trap A: exiling Gigantosaurus BEFORE Rhox Faithmender drains only 40 instead of 80', () => {
+      const res = runLegalTrapLine('brutal-31', [
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_helm' },
-        pass(), pass(),
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_giant', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-        pass(), pass(),
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_titanic', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-        pass(), pass(),
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_brute', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-        pass(), pass(),
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_swords', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-        pass(), pass(),
-        { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_res', effectId: 'ext_act:2', targets: [{ type: 'player', playerId: P2 }] },
         pass(),
-        { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_res', effectId: 'ext_act:2', targets: [{ type: 'player', playerId: P3 }] },
-      ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
-    });
-
-    it('brutal-31 trap B: destroying Helm of Awakening with Nature’s Claim BEFORE Rhox Faithmender costs you the discount', () => {
-      const res = runCustomLine('brutal-31', [
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_helm' },
-        pass(), pass(),
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_claim', targets: [{ type: 'card', instanceId: 'p1_helm' }] },
-        pass(), pass(),
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_faith' },
-        pass(), pass(),
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_3' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_4' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_bond' },
+        pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_giant', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-        pass(), pass(),
+        pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_titanic', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-        pass(), pass(),
+        pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_brute', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
-        pass(), pass(),
+        pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_swords', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
+        pass(), pass(), pass(), // +20 life -> Vito (-20) + Sanguine Bond (-20) -> P2 at 40!
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
+      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(40);
     });
 
-    it('brutal-32 trap: cracking Lotus Petal directly (without self-Offering) leaves you short of X=8 Exsanguinate', () => {
-      const res = runCustomLine('brutal-32', [
+    it('brutal-31 trap B: skipping Helm of Awakening runs 1 mana short (forcing you to skip Brute Force, draining only 68 < 80)', () => {
+      const res = runLegalTrapLine('brutal-31', [
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_pln_1' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_faith' }, // full {3}{W} = 4 mana!
+        pass(),
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_3' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_4' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_5' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_6' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_bond' }, // full {3}{B}{B} = 5 mana!
+        pass(),
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_giant', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
+        pass(),
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_1' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_2' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_titanic', targets: [{ type: 'card', instanceId: 'p1_giga' }] }, // full {1}{G} uses remaining Forest + Mountain, saving Plains #2!
+        pass(),
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_swords', targets: [{ type: 'card', instanceId: 'p1_giga' }] },
+        pass(), pass(), pass(), // 17/17 -> +34 life -> Vito (-34) + Sanguine Bond (-34) = 68 -> P2 survives at 12!
+      ]);
+      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(12);
+    });
+
+    it('brutal-32 trap: cracking Lotus Petal directly (without Parallel Lives self-Offering) caps Exsanguinate at X=8 (leaving both 10-life seats at 2)', () => {
+      const res = runLegalTrapLine('brutal-32', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_petal' },
-        pass(),
+        pass(), // P2 lets Petal resolve
         { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_petal', effectId: 'ext_act:1', manaColorChoice: 'B' },
         pass(),
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
+        pass(), // P2 taps both Islands to Counterspell Dark Ritual (stk_11_p2_cs)!
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_swan', targets: [{ type: 'stack', stackItemId: 'stk_11_p2_cs' }] },
+        pass(), // Swan Song counters Counterspell!
+        pass(), // Dark Ritual resolves (+3B)
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_sol' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_vault' },
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
-        pass(),
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_isl_2' },
+        // Max total mana = 3B + 1B + 2C + 3C + 1U = 10 -> max Exsanguinate X=8!
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_exsang', xValue: 8 },
+        pass(),
       ]);
-      expect(res.ok).toBe(false);
-      expect(res.outcome).not.toBe('solved');
+      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(2);
+      expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(2);
     });
 
-    it('brutal-33 trap: skipping Gigantosaurus before Overwhelming Stampede falls 4 damage short on all three seats', () => {
-      const res = runCustomLine('brutal-33', [
+    it('brutal-33 trap: skipping Gigantosaurus before Overwhelming Stampede falls short across all three seats', () => {
+      const res = runLegalTrapLine('brutal-33', [
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_1' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_2' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_3' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_steelleaf' },
         pass(),
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_4' },
-        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_llanowar' },
-        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mystic' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_5' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_6' },
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_baloth' },
         pass(),
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_lotus', color: 'G' },
@@ -544,7 +602,7 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dramatic' },
         pass(),
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_lotus', color: 'G' },
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_finale', xValue: 8 },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_hoof' },
         pass(), pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_stampede' },
         pass(),
@@ -560,7 +618,6 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         },
         pass(), pass(), pass(), pass(), pass(),
       ]);
-      expect(res.outcome).not.toBe('solved');
       expect(res.finalState.players.find((p) => p.id === P2)?.life).toBeGreaterThan(0);
       expect(res.finalState.players.find((p) => p.id === P3)?.life).toBeGreaterThan(0);
       expect(res.finalState.players.find((p) => p.id === P4)?.life).toBeGreaterThan(0);

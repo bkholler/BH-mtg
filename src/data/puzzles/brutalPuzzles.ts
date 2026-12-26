@@ -34,7 +34,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
   // =========================================================================
   {
     id: 'brutal-01',
-    title: 'An Offer Accepted',
+    title: 'The Sixth Grave',
     difficulty: 'brutal',
     theme: 'Baiting An Offer You Can’t Refuse for Treasures + Threshold',
     summary:
@@ -133,14 +133,14 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
     initialStep: 'precombat_main',
     hint: 'Your opponent holds Negate, Swan Song, and An Offer You Can’t Refuse—every single one counters only noncreature spells! Deploy Grand Abolisher FIRST to silence them for the entire turn, then assemble Exquisite Blood + Lightning Bolt with Vito.',
     explanation:
-      'Attempting to fight through three live noncreature counterspells with your lone Swan Song decoy fails immediately. Instead, tap both Plains to cast Grand Abolisher ({W}{W}): as a creature spell, none of Negate, Swan Song, or An Offer You Can’t Refuse can even target it! Once Grand Abolisher lands, opponents cannot cast spells for the rest of your turn. Now safely cast Dark Ritual ({B} → {B}{B}{B}), tap Sol Ring + Swamp to cast Exquisite Blood ({4}{B}), and fire Lightning Bolt ({R}) at your opponent—triggering the Vito, Thorn of the Dusk Rose + Exquisite Blood drain loop for exact lethal.',
+      'Attempting to fight through three live noncreature counterspells with your lone Swan Song decoy fails immediately. Instead, tap both Plains to cast Grand Abolisher ({W}{W}): as a creature spell, none of Negate, Swan Song, or An Offer You Can’t Refuse can even target it! Once Grand Abolisher lands, opponents cannot cast spells for the rest of your turn. Now safely cast Dark Ritual ({B} → {B}{B}{B}), tap Sol Ring to cast Exquisite Blood ({4}{B}), and fire Lightning Bolt ({R}) at your opponent—triggering the Vito, Thorn of the Dusk Rose + Exquisite Blood drain loop for exact lethal.',
     player: {
       id: P1,
       name: 'Challenger',
       life: 14,
       cards: [
         ...lands('Plains', 2, 'p1_pln'),
-        ...lands('Swamp', 2, 'p1_swp'),
+        ...lands('Swamp', 1, 'p1_swp'),
         ...lands('Mountain', 1, 'p1_mtn'),
         ...lands('Island', 1, 'p1_isl'),
         { id: 'p1_sol', cardName: 'Sol Ring', zone: 'battlefield' },
@@ -194,11 +194,11 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
 
   {
     id: 'brutal-03',
-    title: 'Uncounterable Veto, Mono-Red Answer',
+    title: 'Crimson Stack War',
     difficulty: 'brutal',
     theme: 'Deflecting Swat vs. Uncounterable Dovin’s Veto + Reverberate Counterwar',
     summary:
-      'One opponent sits at 20 life behind Avacyn with open white-blue mana and multiple live counterspells, while a second waits behind Elder Gargaroth. Only one exact mono-red stack sequence resolves.',
+      'One opponent sits at 20 life behind Avacyn with open white-blue mana and a guarded hand, while a second waits behind Elder Gargaroth. Only one exact mono-red stack sequence resolves.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -222,7 +222,8 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         { id: 'p1_ignition', cardName: "Chandra's Ignition", zone: 'hand' },
         { id: 'p1_swat', cardName: 'Deflecting Swat', zone: 'hand' },
         { id: 'p1_reverb', cardName: 'Reverberate', zone: 'hand' },
-        { id: 'p1_bolt', cardName: 'Lightning Bolt', zone: 'hand' },
+        { id: 'p1_blasp', cardName: 'Blasphemous Act', zone: 'hand' },
+        { id: 'p1_fling', cardName: 'Fling', zone: 'hand' },
       ],
     },
     opponents: [
@@ -278,17 +279,17 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
 
   {
     id: 'brutal-04',
-    title: 'Clear the Stack, Then Echo',
+    title: 'Twin Shadows on the Stack',
     difficulty: 'brutal',
     theme: 'Mid-Stack Fierce Guardianship + Responding to Own Twinflame with Dualcaster Mage',
     summary:
-      'Two opponents sit at 20 life behind Avacyn and Elder Gargaroth while open blue mana threatens Negate. You hold only five Mountains—enough for one exact stack sequence.',
+      'Two opponents sit at 20 life behind Avacyn and Elder Gargaroth while open blue mana guards the stack. You hold only five Mountains—enough for one exact sequence.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
-    hint: 'Don’t waste a Mountain baiting Negate with Shock, and don’t flash Dualcaster Mage while Negate is on top of the stack! Cast Twinflame, counter Negate with FREE Fierce Guardianship, let ONLY Fierce Guardianship resolve, THEN flash Dualcaster Mage while Twinflame is still waiting on the stack!',
+    hint: 'Don’t waste a Mountain baiting with Shock, and make sure Negate is countered first so Twinflame isn’t stopped! Cast Twinflame, counter Negate with FREE Fierce Guardianship, let Fierce Guardianship resolve while Twinflame is still on the stack, THEN respond to your own Twinflame by flashing Dualcaster Mage!',
     explanation:
-      'Baiting Negate with Shock leaves only 4 Mountains—not enough for both Twinflame ({1}{R}) and Dualcaster Mage ({1}{R}{R}). Flashing Dualcaster Mage while Negate sits on top copies Negate instead of Twinflame, yielding only one Gray Merchant (10 total drain, leaving both opponents at 10!). Instead: (1) Cast Twinflame ({1}{R}) targeting Gray Merchant and pass priority so Blue Control Mage taps out for Negate. (2) Counter Negate with FREE Fierce Guardianship ({0} via Commander Ayara) and pass ONCE so Fierce Guardianship resolves, removing Negate while Twinflame STILL waits on the stack! (3) Now flash Dualcaster Mage ({1}{R}{R}) to copy Twinflame: two Gray Merchants enter (10 drain + 12 drain with Ayara = 22 lethal to both 20-life opponents!).',
+      'Baiting with Shock leaves only 4 Mountains—not enough for both Twinflame ({1}{R}) and Dualcaster Mage ({1}{R}{R}). Instead: (1) Cast Twinflame ({1}{R}) targeting Gray Merchant and pass priority so Blue Control Mage taps out for Negate. (2) Counter Negate with FREE Fierce Guardianship ({0} via Commander Ayara) so Twinflame stays safe, and pass ONCE so Fierce Guardianship resolves and clears Negate while Twinflame STILL waits on the stack! (3) Now respond to your own Twinflame by flashing Dualcaster Mage ({1}{R}{R}) to copy Twinflame: two Gray Merchants enter (10 drain + 12 drain with Ayara = 22 lethal to both 20-life opponents!).',
     player: {
       id: P1,
       name: 'Challenger',
@@ -350,15 +351,14 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
       pass(), // Ayara/Gary trigger #1
       pass(), // Ayara/Gary trigger #2 (both opps at 10!)
       pass(), // Original Twinflame resolves -> Gary #3 enters -> Gary + Ayara triggers!
-      pass(), // Ayara/Gary trigger #3
-      pass(), // Ayara/Gary trigger #4 (both opps DEAD!)
+      pass(), // Ayara/Gary trigger #3 (both opps DEAD!)
     ],
     maxStepsHint: 3,
   },
 
   {
     id: 'brutal-05',
-    title: 'Borrowed Bird of Prey',
+    title: 'Empty Board, Open Island',
     difficulty: 'brutal',
     theme: 'Baiting Swan Song to Create Sacrifice Fodder for Culling the Weak',
     summary:
@@ -426,7 +426,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
 
   {
     id: 'brutal-06',
-    title: 'Counter Your Own Bauble',
+    title: 'Self-Inflicted Windfall',
     difficulty: 'brutal',
     theme: 'Bait Counterspell + Hold-Priority Self-Offer Ramp & Threshold',
     summary:
@@ -524,17 +524,17 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
   // =========================================================================
   {
     id: 'brutal-07',
-    title: 'The Quiet Orb on Your Side',
+    title: 'Silenced at Two Life',
     difficulty: 'brutal',
     theme: 'Nature’s Claim on Own Torpor Orb (+4 Life to Survive Reanimate) + Panharmonicon Gary',
     summary:
-      'You cling to just 2 life while two opponents sit at 12 life behind Avacyn and Elder Gargaroth. Gray Merchant of Asphodel lies in your graveyard, yet two separate obstacles block your win.',
+      'You cling to just 2 life while two opponents sit at 12 life behind Avacyn and Elder Gargaroth. A black creature waits in your graveyard, yet two separate obstacles block your win.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
     hint: 'Your own Torpor Orb shuts off Gray Merchant’s ETB, AND Reanimate costs 5 life (lethal at 2 life!). Destroy YOUR OWN Torpor Orb with Nature’s Claim (NOT Abrade!) to both lift the ETB lock AND gain 4 life (2 → 6) so you survive Reanimate at 1 life!',
     explanation:
-      'Torpor Orb is symmetric, silencing your own Gray Merchant of Asphodel. Destroying Torpor Orb with Abrade leaves you at 2 life—so casting Reanimate on 5-MV Gray Merchant drops you to -3 life and loses the game on the spot! Instead, cast Nature’s Claim ({G}) targeting YOUR OWN Torpor Orb: it destroys your own stax piece AND gives you 4 life (2 → 6)! Now cast Reanimate ({B}) targeting Gray Merchant of Asphodel in your graveyard: you lose 5 life (surviving at exact 1 life!) and Panharmonicon doubles Gary’s 6-devotion ETB (6 + 6 = 12) to eliminate both opponents at exact 0.',
+      'Torpor Orb is symmetric, silencing your own Gray Merchant of Asphodel. Destroying Torpor Orb with Abrade leaves you at 2 life—so casting Reanimate on 5-MV Gray Merchant drops you to -3 life and loses the game on the spot! Instead, cast Nature’s Claim ({G}) targeting YOUR OWN Torpor Orb: it destroys your own stax piece AND gives you 4 life (2 → 6)! Now cast Reanimate ({B}) targeting Gray Merchant of Asphodel in your graveyard: you lose 5 life (surviving at exact 1 life!) and Panharmonicon doubles Gary’s 6-devotion ETB: the first trigger drains 6 from each opponent and heals you for 12 (triggering Vito, Thorn of the Dusk Rose to finish Table Boss!), and the second Gary trigger drains the final 6 from Pod Rival for exact lethal.',
     player: {
       id: P1,
       name: 'Challenger',
@@ -545,7 +545,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         ...lands('Swamp', 1, 'p1_swp'),
         { id: 'p1_orb', cardName: 'Torpor Orb', zone: 'battlefield' },
         { id: 'p1_pan', cardName: 'Panharmonicon', zone: 'battlefield' },
-        { id: 'p1_citadel', cardName: "Bolas's Citadel", zone: 'battlefield' },
+        { id: 'p1_dreams', cardName: 'Underworld Dreams', zone: 'battlefield' },
         { id: 'p1_vito', cardName: 'Vito, Thorn of the Dusk Rose', zone: 'battlefield' },
         { id: 'p1_gary', cardName: 'Gray Merchant of Asphodel', zone: 'graveyard' },
         { id: 'p1_claim', cardName: "Nature's Claim", zone: 'hand' },
@@ -599,27 +599,28 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
     difficulty: 'brutal',
     theme: 'Self-Pump + Swords to Plowshares on Own Platinum Emperion + Aetherflux Reservoir',
     summary:
-      'Your opponent sits at 50 life behind Avacyn and Elder Gargaroth while you sit at 41 life with Platinum Emperion and Aetherflux Reservoir.',
+      'Your opponent sits at 50 life behind Avacyn and Elder Gargaroth while you sit at 40 life with Platinum Emperion and Aetherflux Reservoir.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Platinum Emperion stops your life total from changing—meaning you can’t gain life OR pay 50 life! Pump YOUR OWN Platinum Emperion with Giant Growth first (to 11/11), then exile it with Swords to Plowshares so it leaves the battlefield just in time for you to gain 11 life (41 → 52) and fire Aetherflux Reservoir.',
+    hint: 'Platinum Emperion stops your life total from changing—meaning you can’t gain life OR pay 50 life! Pump YOUR OWN Platinum Emperion with Giant Growth first (to 11/11), then exile it with Swords to Plowshares so it leaves the battlefield just in time for you to gain 11 life (40 → 51) and fire Aetherflux Reservoir at exact 1 life.',
     explanation:
-      'While Platinum Emperion is on the battlefield, CR 119.4 forbids paying 50 life to Aetherflux Reservoir and blocks all Reservoir cast-trigger lifegain. Path to Exile removes Platinum Emperion but leaves you stuck at 41 life. Instead, cast Giant Growth ({G}) targeting YOUR OWN Platinum Emperion (making it 11/11; Reservoir’s +1 is blocked), then cast Swords to Plowshares ({W}) targeting your own 11/11 Platinum Emperion! Under CR 608.2c, Swords exiles Platinum Emperion FIRST and THEN grants you 11 life (41 → 52)! With Platinum Emperion gone and 52 life in reserve, activate Aetherflux Reservoir paying 50 life (surviving at 2) to vaporize your 50-life opponent.',
+      'While Platinum Emperion is on the battlefield, CR 119.4 forbids paying 50 life to Aetherflux Reservoir and blocks every Reservoir cast-trigger lifegain. Path to Exile removes Platinum Emperion but leaves you stuck at 40 life, and exiling an unpumped 8/8 Platinum Emperion leaves you at 48 life (short of surviving a 50-life payment!). Instead, cast Giant Growth ({G}) targeting YOUR OWN Platinum Emperion (making it 11/11; Reservoir’s cast trigger resolves for 0 while Emperion is on board), then cast Swords to Plowshares ({W}) targeting your own 11/11 Platinum Emperion (Reservoir’s cast trigger again resolves for 0 while Emperion is still on board)! Under CR 608.2c, Swords exiles Platinum Emperion FIRST and THEN grants you 11 life (40 → 51 exact)! Now activate Aetherflux Reservoir paying 50 life (surviving at exact 1 life) to vaporize your 50-life opponent.',
     player: {
       id: P1,
       name: 'Challenger',
-      life: 41,
+      life: 40,
       cards: [
         ...lands('Forest', 1, 'p1_for'),
         ...lands('Plains', 1, 'p1_pln'),
-        ...lands('Mountain', 1, 'p1_mtn'),
+        ...lands('Swamp', 1, 'p1_swp'),
         { id: 'p1_emperion', cardName: 'Platinum Emperion', zone: 'battlefield' },
         { id: 'p1_res', cardName: 'Aetherflux Reservoir', zone: 'battlefield' },
         { id: 'p1_gg', cardName: 'Giant Growth', zone: 'hand' },
         { id: 'p1_stp', cardName: 'Swords to Plowshares', zone: 'hand' },
         { id: 'p1_path', cardName: 'Path to Exile', zone: 'hand' },
-        { id: 'p1_bolt', cardName: 'Lightning Bolt', zone: 'hand' },
+        { id: 'p1_elves', cardName: 'Llanowar Elves', zone: 'hand' },
+        { id: 'p1_murder', cardName: 'Murder', zone: 'hand' },
       ],
     },
     opponents: [
@@ -664,7 +665,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
 
   {
     id: 'brutal-09',
-    title: 'Unrest in Peace',
+    title: 'The Symmetrical Seal',
     difficulty: 'brutal',
     theme: 'Disenchanting Own Rest in Peace to Unlock Dies Triggers & Reanimate',
     summary:
@@ -746,7 +747,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
 
   {
     id: 'brutal-10',
-    title: 'Exact Number in the Deluge',
+    title: 'One Integer Between Life and Death',
     difficulty: 'brutal',
     theme: 'Exact X=5 Toxic Deluge vs. Indestructible Gisela + Double-Strike Trample Math',
     summary:
@@ -808,24 +809,24 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
 
   {
     id: 'brutal-11',
-    title: 'Double-Dipped Voodoo Blaze',
+    title: 'Four Mountains, Sixty-Eight Life',
     difficulty: 'brutal',
     theme: 'Self-Bolt Stuffy Doll Double-Dip + Dragon Fodder Blasphemous Act Discount',
     summary:
-      'Table Boss towers at 64 life behind three massive threats while Pod Rival clings to 4 life—and you hold only four Mountains and zero attackers.',
+      'Table Boss towers at 68 life behind five defenders while Pod Rival clings to 4 life—and you hold only four Mountains and zero attackers.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Dictate of the Twin Gods doubles damage BOTH going INTO Stuffy Doll AND coming OUT of Stuffy Doll (4× total!). Cast Dragon Fodder first to kill Pod Rival via Impact Tremors AND discount Blasphemous Act to {R}, then Bolt YOUR OWN Stuffy Doll (12 damage!) before casting Blasphemous Act (52 damage!).',
+    hint: 'Dictate of the Twin Gods doubles damage BOTH going INTO Stuffy Doll AND coming OUT of Stuffy Doll (4× total!). Cast Dragon Fodder first to kill Pod Rival via Impact Tremors (and deal 4 to Table Boss) AND discount Blasphemous Act to {R}, then Bolt YOUR OWN Stuffy Doll (12 damage!) before casting Blasphemous Act (52 damage!).',
     explanation:
-      'Six creatures are currently on the battlefield, so Blasphemous Act costs {2}{R}—casting it first burns 3 of your 4 Mountains and leaves one opponent alive. Shooting Lightning Bolt directly at Table Boss deals only 3 × 2 = 6 (leaving them at 6!). Instead: (1) Cast Dragon Fodder ({1}{R}) FIRST: two Goblins enter, triggering Impact Tremors twice (doubled by Dictate of the Twin Gods to 4 exact lethal on Pod Rival!) AND raising total creatures from 6 → 8 so Blasphemous Act drops to {R}! (2) Cast Lightning Bolt ({R}) targeting YOUR OWN Stuffy Doll: Dictate doubles 3 → 6 into Indestructible Stuffy Doll, and Stuffy Doll’s redirect doubles 6 → 12 into Table Boss (64 → 52)! (3) Cast Blasphemous Act ({R}): 13 × 2 = 26 into Stuffy Doll → 26 × 2 = 52 exact lethal to Table Boss!',
+      'Six creatures are currently on the battlefield, so Blasphemous Act costs {2}{R}—casting it first burns 3 of your 4 Mountains and leaves one opponent alive. Shooting Lightning Bolt at Table Boss directly deals only 6 (4 + 6 + 52 = 62 < 68), and casting Shock at Stuffy Doll deals only 8 (4 + 8 + 52 = 64 < 68)! Instead: (1) Cast Dragon Fodder ({1}{R}) FIRST: two Goblins enter, triggering Impact Tremors twice (doubled by Dictate of the Twin Gods to 4 exact lethal on Pod Rival AND 4 to Table Boss: 68 → 64!) while raising total creatures from 6 → 8 so Blasphemous Act drops to {R}! (2) Cast Lightning Bolt ({R}) targeting YOUR OWN tapped Stuffy Doll: Dictate doubles 3 → 6 into Indestructible Stuffy Doll, and Stuffy Doll’s redirect doubles 6 → 12 into Table Boss (64 → 52)! (3) Cast Blasphemous Act ({R}): 13 × 2 = 26 into Stuffy Doll → 26 × 2 = 52 exact lethal to Table Boss (4 + 12 + 52 = exact 68)!',
     player: {
       id: P1,
       name: 'Challenger',
       life: 14,
       cards: [
         ...lands('Mountain', 4, 'p1_mtn'),
-        { id: 'p1_doll', cardName: 'Stuffy Doll', zone: 'battlefield' },
+        { id: 'p1_doll', cardName: 'Stuffy Doll', zone: 'battlefield', tapped: true },
         { id: 'p1_dictate', cardName: 'Dictate of the Twin Gods', zone: 'battlefield' },
         { id: 'p1_tremors', cardName: 'Impact Tremors', zone: 'battlefield' },
         { id: 'p1_fodder', cardName: 'Dragon Fodder', zone: 'hand' },
@@ -838,7 +839,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
       {
         id: P2,
         name: 'Table Boss',
-        life: 64,
+        life: 68,
         cards: [
           { id: 'p2_avacyn', cardName: 'Avacyn, Angel of Hope', zone: 'battlefield' },
           { id: 'p2_tyrant', cardName: 'Carnage Tyrant', zone: 'battlefield' },
@@ -857,17 +858,17 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
     solution: [
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_fodder' },
       pass(), // Dragon Fodder -> 2 Goblins enter (creatures: 6->8, Blasphemous Act costs {R}!) -> 2 Impact Tremors triggers
-      pass(), // Impact Tremors #1 (2 dmg each -> P3: 2, P2: 62)
-      pass(), // Impact Tremors #2 (2 dmg each -> P3: 0 DEAD!, P2: 60)
+      pass(), // Impact Tremors #1 (2 dmg each -> P3: 2, P2: 66)
+      pass(), // Impact Tremors #2 (2 dmg each -> P3: 0 DEAD!, P2: 64)
       {
         type: 'CAST_SPELL',
         playerId: P1,
         instanceId: 'p1_bolt',
         targets: [{ type: 'card', instanceId: 'p1_doll' }],
       },
-      pass(), // Bolt hits Stuffy Doll for 6 -> Stuffy Doll deals 12 to P2 (60 -> 48)!
+      pass(), // Bolt hits Stuffy Doll for 6 -> Stuffy Doll deals 12 to P2 (64 -> 52)!
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_blasphemous' },
-      pass(), // Blasphemous Act hits Stuffy Doll for 26 -> Stuffy Doll deals 52 to P2 (48 -> -4 DEAD!)
+      pass(), // Blasphemous Act hits Stuffy Doll for 26 -> Stuffy Doll deals 52 to P2 (52 -> 0 EXACT LETHAL!)
     ],
     maxStepsHint: 3,
   },
@@ -979,31 +980,36 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
 
   {
     id: 'brutal-13',
-    title: 'The Embercleave Flash Relay',
+    title: 'Two Combats, One Carrier',
     difficulty: 'brutal',
-    theme: '4-Player Pod Sword of Feast and Famine Untap + Karlach Extra Combat + Combat-Step Embercleave',
+    theme: '4-Player Pod Sword of Feast and Famine Untap + Aurelia Extra Combat + Combat-Step Double Strike',
     summary:
-      'Three opponents guard 7 life, 12 life, and 40 life (with 9 prior Commander damage) behind flyers and lifelinkers. You hold six lands and an expensive red Equipment.',
+      'Three opponents guard 7 life, 7 life, and 40 life (with 6 prior Commander damage) behind flyers and lifelinkers. You hold only three lands—every untap and attacker assignment must click.',
     objective: 'Eliminate all three opponents this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Equip Sword of Feast and Famine to Steel Hellkite (NOT Lyra!) and exile Seat 4’s Avacyn in Precombat Main (spending 3 of your 6 lands). After Steel Hellkite kills Seat 2 and untaps all six lands (while Karlach triggers Combat #2), flash Embercleave onto Commander Lyra in Combat #2!',
+    hint: 'Equip Sword of Feast and Famine to Steel Hellkite (NOT Aurelia!) and exile Seat 4’s Avacyn in Precombat Main (tapping all three lands!). In Combat 1, Steel Hellkite kills Seat 2 and untaps all three lands while Commander Aurelia hits Seat 4 for 3 (6 → 9 Cmd) and triggers Combat #2—then cast Brute Force + Temur Battle Rage on Commander Aurelia in Combat #2!',
     explanation:
-      'Equip Sword of Feast and Famine ({2}) to Steel Hellkite (7/7 Flying Protection from Black & Green) and cast Path to Exile ({W}) on Pod Schemer’s Avacyn (leaving only 3 lands untapped—not enough for Embercleave!). In Combat 1, Steel Hellkite bypasses Table Boss’s Green Hornet Queen and Black Vampire Nighthawk for exact 7 lethal AND untaps all six lands, Commander Lyra hits Pod Rival for 5 (12 → 7), and Karlach, Fury of Avernus untaps both attackers and creates Combat #2! In Combat 2, attack with Commander Lyra (at Pod Schemer) and 7/7 Steel Hellkite (at Pod Rival), then use your freshly untapped six lands to flash in Embercleave attaching to Commander Lyra (6/6 Flying Double Strike Trample = 12 Commander Damage → 9 + 12 = exact 21!) while 7/7 Steel Hellkite finishes Pod Rival at exact 7!',
+      'Tap both Mountains to equip Sword of Feast and Famine ({2}) to Steel Hellkite (7/7 Flying Protection from Black & Green) and tap Plains to cast Path to Exile ({W}) on Pod Schemer’s Avacyn—leaving zero untapped lands! In Combat 1, Steel Hellkite bypasses Table Boss’s Green Hornet Queen and Black Vampire Nighthawk for exact 7 lethal AND untaps all three lands, while Commander Aurelia, the Warleader flies over to hit Pod Schemer for 3 Commander Damage (6 → 9 Cmd) and triggers strictly one extra combat phase (untapping Steel Hellkite)! In Combat 2, declare Aurelia at Pod Schemer and 7/7 Steel Hellkite at Pod Rival (over ground blockers), then spend your three freshly untapped lands on Brute Force ({R}, making Aurelia 6/7) and Temur Battle Rage ({1}{R}, giving 6/7 Aurelia Double Strike and Trample via Ferocious): Aurelia deals 6 + 6 = 12 Commander Damage (9 + 12 = exact 21!) while 7/7 Steel Hellkite finishes Pod Rival at exact 7!',
     player: {
       id: P1,
       name: 'Challenger',
       life: 14,
       cards: [
-        ...lands('Mountain', 4, 'p1_mtn'),
-        ...lands('Plains', 2, 'p1_pln'),
-        { id: 'p1_lyra', cardName: 'Lyra Dawnbringer', zone: 'battlefield', isCommander: true },
-        { id: 'p1_karlach', cardName: 'Karlach, Fury of Avernus', zone: 'battlefield' },
+        ...lands('Mountain', 2, 'p1_mtn'),
+        ...lands('Plains', 1, 'p1_pln'),
+        {
+          id: 'p1_aurelia',
+          cardName: 'Aurelia, the Warleader',
+          zone: 'battlefield',
+          isCommander: true,
+        },
         { id: 'p1_hellkite', cardName: 'Steel Hellkite', zone: 'battlefield' },
         { id: 'p1_sword', cardName: 'Sword of Feast and Famine', zone: 'battlefield' },
         { id: 'p1_path', cardName: 'Path to Exile', zone: 'hand' },
-        { id: 'p1_cleave', cardName: 'Embercleave', zone: 'hand' },
-        { id: 'p1_bolt', cardName: 'Lightning Bolt', zone: 'hand' },
+        { id: 'p1_brute', cardName: 'Brute Force', zone: 'hand' },
+        { id: 'p1_tbr', cardName: 'Temur Battle Rage', zone: 'hand' },
+        { id: 'p1_shock', cardName: 'Shock', zone: 'hand' },
       ],
     },
     opponents: [
@@ -1019,7 +1025,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
       {
         id: P3,
         name: 'Pod Rival',
-        life: 12,
+        life: 7,
         cards: [
           { id: 'p3_wall', cardName: 'Wall of Omens', zone: 'battlefield' },
           { id: 'p3_wurmcoil', cardName: 'Wurmcoil Engine', zone: 'battlefield' },
@@ -1029,11 +1035,13 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         id: P4,
         name: 'Pod Schemer',
         life: 40,
-        commanderDamageTaken: { p1_lyra: 9 },
+        commanderDamageTaken: { p1_aurelia: 6 },
         cards: [{ id: 'p4_avacyn', cardName: 'Avacyn, Angel of Hope', zone: 'battlefield' }],
       },
     ],
     solution: [
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_1' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_2' },
       {
         type: 'ACTIVATE_ABILITY',
         playerId: P1,
@@ -1048,7 +1056,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         instanceId: 'p1_path',
         targets: [{ type: 'card', instanceId: 'p4_avacyn' }],
       },
-      pass(), // Exile P4's Avacyn!
+      pass(), // Exile P4's Avacyn! (all 3 lands tapped!)
       pass(), // -> beginning_of_combat #1
       pass(), // -> declare_attackers #1
       {
@@ -1056,34 +1064,41 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         playerId: P1,
         attackers: [
           { attackerId: 'p1_hellkite', defendingPlayerId: P2 },
-          { attackerId: 'p1_lyra', defendingPlayerId: P3 },
+          { attackerId: 'p1_aurelia', defendingPlayerId: P4 },
         ],
       },
-      pass(), // Karlach trigger -> untaps attackers + First Strike + Extra Combat #2!
+      pass(), // Aurelia trigger -> untaps creatures + queues strictly 1 extra combat (#2)!
       pass(), // -> declare_blockers #1
-      pass(), // -> first_strike_damage #1 (Hellkite 7 -> P2: 0 DEAD! + Sword untap; Lyra 5 -> P3: 7!)
-      pass(), // Sword trigger -> all 4 lands untap!
-      pass(), // -> combat_damage #1
+      pass(), // -> combat_damage #1 (Hellkite 7 -> P2: 0 DEAD! + Sword untap; Aurelia 3 -> P4: 9 Cmd!)
+      pass(), // Sword trigger -> all 3 lands untap!
       pass(), // -> end_of_combat #1
       pass(), // -> beginning_of_combat #2
+      {
+        type: 'CAST_SPELL',
+        playerId: P1,
+        instanceId: 'p1_brute',
+        targets: [{ type: 'card', instanceId: 'p1_aurelia' }],
+      },
+      pass(), // Brute Force -> Aurelia 6/7!
+      {
+        type: 'CAST_SPELL',
+        playerId: P1,
+        instanceId: 'p1_tbr',
+        targets: [{ type: 'card', instanceId: 'p1_aurelia' }],
+      },
+      pass(), // Temur Battle Rage -> Aurelia 6/7 Flying Double Strike Trample!
       pass(), // -> declare_attackers #2
       {
         type: 'DECLARE_ATTACKERS',
         playerId: P1,
         attackers: [
-          { attackerId: 'p1_lyra', defendingPlayerId: P4 },
+          { attackerId: 'p1_aurelia', defendingPlayerId: P4 },
           { attackerId: 'p1_hellkite', defendingPlayerId: P3 },
         ],
       },
-      // 6 freshly untapped lands cast Embercleave at instant speed!
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_cleave' },
-      pass(), // Embercleave resolves -> ETB attach trigger on stack!
-      pass(), // Embercleave attaches to Commander Lyra (6/6 Double Strike Trample!)
-      pass(), // Karlach trigger #2
       pass(), // -> declare_blockers #2
-      pass(), // -> first_strike_damage #2 (Lyra 6 -> P4: 15 Cmd; Hellkite 7 -> P3: 0 DEAD! + Sword trigger)
-      pass(), // Sword trigger #2
-      pass(), // -> combat_damage #2 (Lyra 6 -> P4: 21 Cmd DEAD!)
+      pass(), // -> first_strike_damage #2 (Aurelia 6 -> P4: 15 Cmd!)
+      pass(), // -> combat_damage #2 (Aurelia 6 -> P4: 21 Cmd DEAD!; Hellkite 7 -> P3: 0 DEAD!)
     ],
     maxStepsHint: 6,
   },
@@ -1094,21 +1109,21 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
     difficulty: 'brutal',
     theme: '4-Player Pod Gisela Doubling + Exact Shock/Bolt Assignment + Poison + Commander',
     summary:
-      'Three opponents sit at 40 life (7 poison), 18 life (guarded by Wurmcoil Engine), and 40 life (11 Commander damage). Every removal spell and attacker has only one right seat.',
+      'Three opponents sit at 40 life (8 poison), 18 life (guarded by Wurmcoil Engine), and 40 life (11 Commander damage behind two flying defenders). Every mana and removal spell has only one right seat.',
     objective: 'Eliminate all three opponents via three distinct win conditions this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Gisela doubles damage to opposing creatures too—so Shock deals 4 damage to kill Seat 4’s Vampire Nighthawk, saving Lightning Bolt (doubled to 6!) for Seat 3’s life total! Bounce Seat 2’s Reach Elder Gargaroth, connect with Vampire Nighthawk to add poison with Fynn, then double-proliferate.',
+    hint: 'Gisela doubles damage to opposing creatures too—so Shock ({R}) deals 4 damage to kill Seat 4’s Vampire Nighthawk (saving Lightning Bolt’s 6 doubled damage for Seat 3 AND saving 1 mana over Abrade!). Bounce Seat 4’s Avacyn with Unsummon, swing in the air for Commander and life pressure, then finish Seat 2 with Prologue to Phyresis + Karn’s Bastion.',
     explanation:
-      'Don’t waste Lightning Bolt on Seat 4’s 2/3 Vampire Nighthawk—Gisela, Blade of Goldnight doubles Shock from 2 to 4 damage! Cast Unsummon ({U}) bouncing Seat 2’s Reach Elder Gargaroth and Shock ({R}) destroying Seat 4’s Vampire Nighthawk. In combat: send flying Deathtouch Vampire Nighthawk at Seat 2 (Fynn adds poison: 7 → 8!), flying Akroma at Seat 3 right over ground Wurmcoil Engine (6 × 2 = 12, dropping Seat 3 from 18 → 6—never send ground Typhoid Rats into Lifelink Wurmcoil!), and Commander Gisela at Seat 4 (5 × 2 = 10 Commander Damage → 11 + 10 = exact 21!). In Postcombat Main, cast Lightning Bolt at Seat 3 (3 × 2 = exact 6 lethal!), cast Contentious Plan (8 → 9 poison), and activate Karn’s Bastion (9 → exact 10 poison!).',
+      'You have exact 10 lands (9 mana + Karn’s Bastion). Don’t waste Lightning Bolt on Seat 4’s 2/3 Vampire Nighthawk (leaving Shock=4 two points short on Seat 3!) or Abrade ({1}{R}, leaving you 1 mana short of Karn’s Bastion!): Gisela, Blade of Goldnight doubles Shock ({R}) from 2 to 4 damage to kill Vampire Nighthawk for 1 mana! Cast Unsummon ({U}) bouncing Seat 4’s Indestructible Avacyn. In combat: fly Akroma over Seat 3’s ground Wurmcoil Engine for 6 × 2 = 12 (18 → 6) and fly Commander Gisela unblocked into Seat 4 for 5 × 2 = 10 Commander Damage (11 + 10 = exact 21!). In Postcombat Main, cast Lightning Bolt ({R}) at Seat 3 (3 × 2 = exact 6 lethal!), cast Prologue to Phyresis ({1}{U}) giving Seat 2 their 9th poison counter, and tap your final 4 lands + Karn’s Bastion to proliferate Seat 2 to exact 10 poison!',
     player: {
       id: P1,
       name: 'Challenger',
       life: 14,
       cards: [
-        ...lands('Island', 3, 'p1_isl'),
+        ...lands('Island', 2, 'p1_isl'),
         ...lands('Mountain', 2, 'p1_mtn'),
-        ...lands('Plains', 4, 'p1_pln'),
+        ...lands('Plains', 5, 'p1_pln'),
         { id: 'p1_bastion', cardName: "Karn's Bastion", zone: 'battlefield' },
         {
           id: 'p1_gisela',
@@ -1117,13 +1132,12 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
           isCommander: true,
         },
         { id: 'p1_akroma', cardName: 'Akroma, Angel of Wrath', zone: 'battlefield' },
-        { id: 'p1_fynn', cardName: 'Fynn, the Fangbearer', zone: 'battlefield' },
-        { id: 'p1_nighthawk', cardName: 'Vampire Nighthawk', zone: 'battlefield' },
-        { id: 'p1_rats', cardName: 'Typhoid Rats', zone: 'battlefield' },
         { id: 'p1_unsummon', cardName: 'Unsummon', zone: 'hand' },
         { id: 'p1_shock', cardName: 'Shock', zone: 'hand' },
         { id: 'p1_bolt', cardName: 'Lightning Bolt', zone: 'hand' },
-        { id: 'p1_cplan', cardName: 'Contentious Plan', zone: 'hand' },
+        { id: 'p1_prologue', cardName: 'Prologue to Phyresis', zone: 'hand' },
+        { id: 'p1_abrade', cardName: 'Abrade', zone: 'hand' },
+        { id: 'p1_wrath', cardName: 'Wrath of God', zone: 'hand' },
       ],
     },
     opponents: [
@@ -1131,7 +1145,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         id: P2,
         name: 'Toxic Fortress',
         life: 40,
-        poison: 7,
+        poison: 8,
         cards: [
           { id: 'p2_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' },
           { id: 'p2_wall', cardName: 'Wall of Omens', zone: 'battlefield' },
@@ -1148,7 +1162,10 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         name: 'Sky Sentinel',
         life: 40,
         commanderDamageTaken: { p1_gisela: 11 },
-        cards: [{ id: 'p4_nighthawk', cardName: 'Vampire Nighthawk', zone: 'battlefield' }],
+        cards: [
+          { id: 'p4_avacyn', cardName: 'Avacyn, Angel of Hope', zone: 'battlefield' },
+          { id: 'p4_nighthawk', cardName: 'Vampire Nighthawk', zone: 'battlefield' },
+        ],
       },
     ],
     solution: [
@@ -1156,9 +1173,9 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         type: 'CAST_SPELL',
         playerId: P1,
         instanceId: 'p1_unsummon',
-        targets: [{ type: 'card', instanceId: 'p2_gargaroth' }],
+        targets: [{ type: 'card', instanceId: 'p4_avacyn' }],
       },
-      pass(), // Bounce P2's Reach Elder Gargaroth!
+      pass(), // Bounce P4's Indestructible Avacyn!
       {
         type: 'CAST_SPELL',
         playerId: P1,
@@ -1172,15 +1189,13 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         type: 'DECLARE_ATTACKERS',
         playerId: P1,
         attackers: [
-          { attackerId: 'p1_nighthawk', defendingPlayerId: P2 },
           { attackerId: 'p1_akroma', defendingPlayerId: P3 },
           { attackerId: 'p1_gisela', defendingPlayerId: P4 },
         ],
       },
       pass(), // -> declare_blockers
       pass(), // -> first_strike_damage (Akroma 12 -> P3: 6; Gisela 10 -> P4: 21 Cmd DEAD!)
-      pass(), // -> combat_damage (Nighthawk -> Fynn triggers!)
-      pass(), // Fynn trigger -> P2: 8 poison!
+      pass(), // -> combat_damage
       pass(), // -> end_of_combat
       pass(), // -> postcombat_main
       {
@@ -1190,34 +1205,32 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         targets: [{ type: 'player', playerId: P3 }],
       },
       pass(), // Gisela doubles Bolt to 6 -> P3: 0 DEAD!
-      pass(), // -> end_of_combat
-      pass(), // -> postcombat_main
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_cplan' },
-      pass(), // Contentious Plan -> P2: 9 poison!
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_prologue' },
+      pass(), // Prologue to Phyresis -> P2: 9 poison!
       {
         type: 'ACTIVATE_ABILITY',
         playerId: P1,
         instanceId: 'p1_bastion',
         effectId: 'ext_act:2',
       },
-      pass(), // Karn's Bastion Proliferates -> P2: 10 POISON DEAD!
+      pass(), // Karn's Bastion proliferates -> P2: 10 POISON DEAD!
     ],
-    maxStepsHint: 7,
+    maxStepsHint: 6,
   },
 
   {
     id: 'brutal-15',
-    title: 'Stronghold Evasion Relay',
+    title: 'Three Lands, Three Walls',
     difficulty: 'brutal',
-    theme: '4-Player Pod Sword Carrier Selection + Karlach Extra Combat + Slayers’ Stronghold',
+    theme: '4-Player Pod Sword Carrier Selection + Aurelia Extra Combat + Slayers’ Stronghold',
     summary:
-      'Three opponents sit at 7, 9, and 10 life behind mismatched walls while you control only three lands, Karlach, and an unequipped Sword of Feast and Famine.',
+      'Three opponents sit at 7, 9, and 6 life behind mismatched walls while you control only three lands and an unequipped Sword of Feast and Famine.',
     objective: 'Eliminate all three opponents this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Only ONE of your creatures can bypass BOTH Seat 2’s small blockers AND Seat 3’s green walls! Equip Sword of Feast and Famine to Steel Leaf Champion (NOT Lyra, Elder Gargaroth, or Karlach!), untap all three lands in Combat 1, then activate Slayers’ Stronghold in Combat 2 for exact 9 lethal on Seat 3.',
+    hint: 'Only ONE of your creatures can bypass BOTH Seat 2’s small blockers AND Seat 3’s green walls! Equip Sword of Feast and Famine to Steel Leaf Champion (NOT Aurelia or Elder Gargaroth!), untap all three lands in Combat 1 while Aurelia queues Combat 2, then activate Slayers’ Stronghold in Combat 2 for exact 9 lethal on Seat 3.',
     explanation:
-      'Equipping Sword of Feast and Famine ({2}) to Lyra leaves Seat 4 alive behind Gigantosaurus, while equipping Elder Gargaroth or Karlach lets Seat 2’s White Wall of Omens block and stop lethal. Instead, tap Plains and Mountain to equip Sword of Feast and Famine onto Steel Leaf Champion (7/6, Protection from Black & Green AND unblockable by creatures with power ≤ 2!). In Combat 1, Steel Leaf Champion bypasses Seat 2’s Wall of Omens (0/4) and Vampire Nighthawk (2/3) for exact 7 lethal while untapping all three lands, Lyra hits Seat 4 for 5 (10 → 5), and Karlach untaps both attackers and queues Combat #2! In Beginning of Combat #2, activate Slayers’ Stronghold ({R}{W}, {T}) using your freshly untapped lands to pump Steel Leaf Champion to 9/6: it walks past Seat 3’s green blockers for exact 9 while Lyra finishes Seat 4 for exact 5!',
+      'Equipping Sword of Feast and Famine ({2}) to Elder Gargaroth lets Seat 2’s White Wall of Omens block and stop lethal, while equipping Aurelia leaves Seat 2 alive at 2 life. Instead, tap Plains and Mountain to equip Sword of Feast and Famine onto Steel Leaf Champion (7/6, Protection from Black & Green AND unblockable by creatures with power ≤ 2!). In Combat 1, Steel Leaf Champion bypasses Seat 2’s Wall of Omens (0/4) and Vampire Nighthawk (2/3) for exact 7 lethal while untapping all three lands, and Aurelia, the Warleader flies over Seat 4’s Gigantosaurus for 3 (6 → 3) while untapping Steel Leaf Champion and queueing strictly one extra combat phase (#2)! In Beginning of Combat #2, activate Slayers’ Stronghold ({R}{W}, {T}) using your freshly untapped lands to pump Steel Leaf Champion to 9/6: it walks past Seat 3’s green blockers for exact 9 while Aurelia finishes Seat 4 for exact 3!',
     player: {
       id: P1,
       name: 'Challenger',
@@ -1226,10 +1239,9 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         ...lands('Mountain', 1, 'p1_mtn'),
         ...lands('Plains', 1, 'p1_pln'),
         { id: 'p1_stronghold', cardName: "Slayers' Stronghold", zone: 'battlefield' },
-        { id: 'p1_karlach', cardName: 'Karlach, Fury of Avernus', zone: 'battlefield' },
+        { id: 'p1_aurelia', cardName: 'Aurelia, the Warleader', zone: 'battlefield' },
         { id: 'p1_sword', cardName: 'Sword of Feast and Famine', zone: 'battlefield' },
         { id: 'p1_slc', cardName: 'Steel Leaf Champion', zone: 'battlefield' },
-        { id: 'p1_lyra', cardName: 'Lyra Dawnbringer', zone: 'battlefield' },
         { id: 'p1_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' },
       ],
     },
@@ -1255,7 +1267,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
       {
         id: P4,
         name: 'Pod Schemer',
-        life: 10,
+        life: 6,
         cards: [{ id: 'p4_giga', cardName: 'Gigantosaurus', zone: 'battlefield' }],
       },
     ],
@@ -1277,14 +1289,13 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         playerId: P1,
         attackers: [
           { attackerId: 'p1_slc', defendingPlayerId: P2 },
-          { attackerId: 'p1_lyra', defendingPlayerId: P4 },
+          { attackerId: 'p1_aurelia', defendingPlayerId: P4 },
         ],
       },
-      pass(), // Karlach trigger -> untaps attackers + First Strike + Extra Combat #2!
+      pass(), // Aurelia trigger -> untaps creatures + queues strictly 1 extra combat (#2)!
       pass(), // -> declare_blockers #1
-      pass(), // -> first_strike_damage #1 (SLC 7 -> P2: 0 DEAD! + Sword untap; Lyra 5 -> P4: 5!)
+      pass(), // -> combat_damage #1 (SLC 7 -> P2: 0 DEAD! + Sword untap; Aurelia 3 -> P4: 3!)
       pass(), // Sword trigger -> all 3 lands untap!
-      pass(), // -> combat_damage #1
       pass(), // -> end_of_combat #1
       pass(), // -> beginning_of_combat #2
       {
@@ -1301,19 +1312,18 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         playerId: P1,
         attackers: [
           { attackerId: 'p1_slc', defendingPlayerId: P3 },
-          { attackerId: 'p1_lyra', defendingPlayerId: P4 },
+          { attackerId: 'p1_aurelia', defendingPlayerId: P4 },
         ],
       },
       pass(), // -> declare_blockers #2
-      pass(), // -> first_strike_damage #2 (Lyra 5 -> P4: 0 DEAD!)
-      pass(), // -> combat_damage #2 (SLC 9 -> P3: 0 DEAD!)
+      pass(), // -> combat_damage #2 (SLC 9 -> P3: 0 DEAD!; Aurelia 3 -> P4: 0 DEAD!)
     ],
     maxStepsHint: 5,
   },
 
   {
     id: 'brutal-16',
-    title: 'First Strike vs. Lifelink Math',
+    title: 'Swap the Tricks, Lose the Table',
     difficulty: 'brutal',
     theme: '4-Player Pod Overrun + Temur Battle Rage (First Strike Kills Wurmcoil Before Lifelink) vs. Berserk',
     summary:
@@ -1401,24 +1411,24 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
 
   {
     id: 'brutal-17',
-    title: 'Sixteen Three Ways',
+    title: 'Fourteen Three Ways',
     difficulty: 'brutal',
     theme: '4-Player Pod Equip-Before-Berserk Scaling + Aurelia Double Combat + Postcombat Fling',
     summary:
-      'Three opponents wait at 40 life (5 Commander damage), 16 life (behind Reach Elder Gargaroth), and 16 life (behind Gigantosaurus). Order your scaling wrong—or spend one mana on a decoy—and the table survives.',
+      'Three opponents wait at 40 life (7 Commander damage), 14 life (behind Reach Elder Gargaroth), and 14 life (behind Gigantosaurus). Order your scaling wrong—or spend one mana on a decoy—and the table survives.',
     objective: 'Eliminate all three opponents this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Equip Blackblade Reforged to Commander Aurelia FIRST (+5/+5 → 8/9), THEN cast Berserk to double her to 16/9—the reverse order yields only 11 power! Don’t waste mana on Brute Force: kill Seat 2 in Combat 1 (21 Cmd), Seat 4 in Combat 2 (16 life), then Fling 16-power Aurelia past Reach Elder Gargaroth at Seat 3!',
+    hint: 'Equip Blackblade Reforged to Commander Aurelia FIRST (+4/+4 → 7/8), THEN cast Berserk to double her to 14/8—the reverse order yields only 10 power! Don’t waste mana on Brute Force: kill Seat 2 in Combat 1 (21 Cmd), Seat 4 in Combat 2 (14 life), then Fling 14-power Aurelia past Reach Elder Gargaroth at Seat 3!',
     explanation:
-      'Order matters critically: casting Berserk before equipping Blackblade Reforged gives only 3 × 2 + 5 = 11 power (short against every seat!), and spending {R} on Brute Force leaves you 1 mana short of Fling! Instead, tap Sol Ring and one Mountain to equip Blackblade Reforged ({3}) onto Commander Aurelia, the Warleader (+5/+5 from your five lands → 8/9), then cast Berserk ({G}) to double Aurelia to 16/9 with Trample until end of turn (saving exact {1}{R} for Fling—Berserk’s sacrifice happens at the end step, AFTER both combats and Postcombat Main!). In Combat 1, fly over Table Boss’s Wall of Omens for 5 + 16 = exact 21 Commander Damage while triggering Combat 2. In Combat 2, fly over Pod Schemer’s ground Gigantosaurus for exact 16 lethal. Finally, in Postcombat Main, cast Fling ({1}{R}) sacrificing 16/9 Aurelia to deal exact 16 lethal straight past Pod Rival’s Reach Elder Gargaroth!',
+      'You have exact 6 mana across Sol Ring and four lands. Order matters critically: casting Berserk before equipping Blackblade Reforged gives only 3 × 2 + 4 = 10 power (short against every seat!), and spending {R} on Brute Force leaves you 1 mana short of Fling! Instead, tap Sol Ring and one Forest to equip Blackblade Reforged ({3}) onto Commander Aurelia, the Warleader (+4/+4 from your four lands → 7/8), then tap your other Forest to cast Berserk ({G}) doubling Aurelia to 14/8 with Trample until end of turn (saving both Mountains for Fling—Berserk destroys the creature at the end step, AFTER both combats and Postcombat Main!). In Combat 1, fly over Table Boss’s Wall of Omens for 7 + 14 = exact 21 Commander Damage while triggering Combat 2. In Combat 2, fly over Pod Schemer’s ground Gigantosaurus for exact 14 lethal. Finally, in Postcombat Main, cast Fling ({1}{R}) sacrificing 14/8 Aurelia to deal exact 14 lethal straight past Pod Rival’s Reach Elder Gargaroth!',
     player: {
       id: P1,
       name: 'Challenger',
       life: 14,
       cards: [
         { id: 'p1_sol', cardName: 'Sol Ring', zone: 'battlefield' },
-        ...lands('Mountain', 3, 'p1_mtn'),
+        ...lands('Mountain', 2, 'p1_mtn'),
         ...lands('Forest', 2, 'p1_for'),
         {
           id: 'p1_aurelia',
@@ -1438,19 +1448,19 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         id: P2,
         name: 'Table Boss',
         life: 40,
-        commanderDamageTaken: { p1_aurelia: 5 },
+        commanderDamageTaken: { p1_aurelia: 7 },
         cards: [{ id: 'p2_wall', cardName: 'Wall of Omens', zone: 'battlefield' }],
       },
       {
         id: P3,
         name: 'Pod Rival',
-        life: 16,
+        life: 14,
         cards: [{ id: 'p3_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' }],
       },
       {
         id: P4,
         name: 'Pod Schemer',
-        life: 16,
+        life: 14,
         cards: [{ id: 'p4_giga', cardName: 'Gigantosaurus', zone: 'battlefield' }],
       },
     ],
@@ -1464,14 +1474,14 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         effectId: 't5_blackblade_equip',
         targets: [{ type: 'card', instanceId: 'p1_aurelia' }],
       },
-      pass(), // Equip Blackblade Reforged (+5/+5 -> Aurelia 8/9!)
+      pass(), // Equip Blackblade Reforged (+4/+4 -> Aurelia 7/8!)
       {
         type: 'CAST_SPELL',
         playerId: P1,
         instanceId: 'p1_berserk',
         targets: [{ type: 'card', instanceId: 'p1_aurelia' }],
       },
-      pass(), // Berserk doubles Aurelia (8 -> 16/9 Trample until end of turn!)
+      pass(), // Berserk doubles Aurelia (7 -> 14/8 Trample until end of turn!)
       pass(), // -> beginning_of_combat #1
       pass(), // -> declare_attackers #1
       {
@@ -1481,7 +1491,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
       },
       pass(), // Aurelia attack trigger -> queues Combat #2!
       pass(), // -> declare_blockers #1
-      pass(), // -> combat_damage #1 (Aurelia 16 -> P2: 5+16=21 Cmd DEAD!)
+      pass(), // -> combat_damage #1 (Aurelia 14 -> P2: 7+14=21 Cmd DEAD!)
       pass(), // -> end_of_combat #1
       pass(), // -> beginning_of_combat #2
       pass(), // -> declare_attackers #2
@@ -1491,7 +1501,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         attackers: [{ attackerId: 'p1_aurelia', defendingPlayerId: P4 }],
       },
       pass(), // -> declare_blockers #2
-      pass(), // -> combat_damage #2 (Aurelia 16 -> P4: 0 DEAD!)
+      pass(), // -> combat_damage #2 (Aurelia 14 -> P4: 0 DEAD!)
       pass(), // -> end_of_combat #2
       pass(), // -> postcombat_main
       {
@@ -1500,7 +1510,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         instanceId: 'p1_fling',
         targets: [{ type: 'player', playerId: P3 }],
       },
-      pass(), // Fling sacrifices 16-power Aurelia -> P3: 0 EXACT LETHAL!
+      pass(), // Fling sacrifices 14-power Aurelia -> P3: 0 EXACT LETHAL!
     ],
     maxStepsHint: 5,
   },

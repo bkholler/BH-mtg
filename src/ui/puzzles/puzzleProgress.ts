@@ -131,11 +131,17 @@ function normalizeProgress(raw: unknown): PuzzleProgress {
       const solvedIds = Array.isArray(e.solvedIds)
         ? e.solvedIds.filter((x): x is string => typeof x === 'string')
         : undefined;
-      dailyCompletions[dateKey] = {
-        hard: e.hard === true ? true : undefined,
-        brutal: e.brutal === true ? true : undefined,
-        solvedIds: solvedIds && solvedIds.length > 0 ? Array.from(new Set(solvedIds)) : undefined,
-      };
+      const hard = e.hard === true ? true : undefined;
+      const brutal = e.brutal === true ? true : undefined;
+      const dedupSolvedIds =
+        solvedIds && solvedIds.length > 0 ? Array.from(new Set(solvedIds)) : undefined;
+      if (hard || brutal || dedupSolvedIds) {
+        dailyCompletions[dateKey] = {
+          hard,
+          brutal,
+          solvedIds: dedupSolvedIds,
+        };
+      }
     }
   }
 
@@ -340,7 +346,18 @@ export function formatPuzzleSolutionSteps(puzzle: PuzzleDefinition): string[] {
     }
   }
 
-  const describeCard = (id: string): string => cardNameById.get(id) ?? id;
+  const describeCard = (id: string, action?: GameAction): string => {
+    const known = cardNameById.get(id);
+    if (known) return known;
+    if (/^tok_marit_/i.test(id)) return 'Marit Lage token';
+    if (/^r?tok_/i.test(id)) {
+      if (action && action.type === 'ACTIVATE_ABILITY' && action.manaColorChoice) {
+        return 'Treasure token';
+      }
+      return 'Token';
+    }
+    return id;
+  };
   const describeSeat = (id: string): string => seatNameById.get(id) ?? id;
   const describeTarget = (t: TargetRef): string => {
     if (t.type === 'player') return describeSeat(t.playerId);
@@ -372,7 +389,7 @@ export function formatPuzzleSolutionSteps(puzzle: PuzzleDefinition): string[] {
         return parts.join(' ');
       }
       case 'ACTIVATE_ABILITY': {
-        const name = describeCard(action.instanceId);
+        const name = describeCard(action.instanceId, action);
         const parts: string[] = [`Activate ${name}`];
         if (action.targets && action.targets.length > 0) {
           parts.push(`targeting ${action.targets.map(describeTarget).join(', ')}`);

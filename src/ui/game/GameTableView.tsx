@@ -880,17 +880,15 @@ export function GameTableView({
   const [libraryContextMenu, setLibraryContextMenu] = useState<LibraryContextMenuState | null>(null);
   const [dismissedPeekIds, setDismissedPeekIds] = useState<string[]>([]);
   const [minimizedManualChoice, setMinimizedManualChoice] = useState(false);
-  const [puzzleHintOpen, setPuzzleHintOpen] = useState(false);
-  const [puzzleSolutionOpen, setPuzzleSolutionOpen] = useState(false);
-
-  useEffect(() => {
-    setPuzzleHintOpen(false);
-    setPuzzleSolutionOpen(false);
-  }, [puzzleSession?.puzzle.id]);
+  const [puzzleHintOpenForId, setPuzzleHintOpenForId] = useState<string | null>(null);
+  const [puzzleSolutionOpenForId, setPuzzleSolutionOpenForId] = useState<string | null>(null);
+  const activePuzzleId = puzzleSession?.puzzle.id ?? null;
+  const puzzleHintOpen = Boolean(activePuzzleId && puzzleHintOpenForId === activePuzzleId);
+  const puzzleSolutionOpen = Boolean(activePuzzleId && puzzleSolutionOpenForId === activePuzzleId);
 
   useEffect(() => {
     if (puzzleSession?.outcome === 'solved') {
-      setPuzzleHintOpen(false);
+      setPuzzleHintOpenForId(null);
     }
   }, [puzzleSession?.outcome]);
 
@@ -2576,7 +2574,11 @@ export function GameTableView({
                   <button
                     type="button"
                     aria-expanded={puzzleHintOpen && !isSolved}
-                    onClick={() => setPuzzleHintOpen((prev) => !prev)}
+                    onClick={() =>
+                      setPuzzleHintOpenForId((prev) =>
+                        prev === puzzle.id ? null : puzzle.id,
+                      )
+                    }
                     className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer"
                     style={
                       puzzleHintOpen
@@ -2615,7 +2617,11 @@ export function GameTableView({
                 <button
                   type="button"
                   aria-expanded={puzzleSolutionOpen}
-                  onClick={() => setPuzzleSolutionOpen((prev) => !prev)}
+                  onClick={() =>
+                    setPuzzleSolutionOpenForId((prev) =>
+                      prev === puzzle.id ? null : puzzle.id,
+                    )
+                  }
                   className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer"
                   style={
                     puzzleSolutionOpen
@@ -2675,7 +2681,7 @@ export function GameTableView({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setPuzzleHintOpen(false)}
+                  onClick={() => setPuzzleHintOpenForId(null)}
                   aria-label="Hide hint"
                   className="p-0.5 rounded hover:bg-white/10 cursor-pointer shrink-0"
                   style={{ color: 'var(--text-secondary)' }}
@@ -2706,7 +2712,7 @@ export function GameTableView({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setPuzzleSolutionOpen(false)}
+                    onClick={() => setPuzzleSolutionOpenForId(null)}
                     aria-label="Hide solution"
                     className="p-0.5 rounded hover:bg-white/10 cursor-pointer shrink-0"
                     style={{ color: 'var(--text-secondary)' }}
@@ -2847,7 +2853,7 @@ export function GameTableView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPuzzleHintOpen(true)}
+                    onClick={() => setPuzzleHintOpenForId(puzzle.id)}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-semibold border cursor-pointer"
                     style={{
                       backgroundColor: 'rgba(251, 191, 36, 0.16)',

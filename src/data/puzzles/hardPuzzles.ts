@@ -758,10 +758,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-11',
-    title: 'Count to Eleven',
+    title: 'Warlord’s Summit',
     difficulty: 'hard',
     theme: 'cEDH 11-Mana Godo + Helm of the Host',
-    summary: 'Two opponents sit at 6 life (one holding five cards in hand) while your Commander waits in the Command Zone and Helm of the Host lies in your library.',
+    summary: 'Two opponents sit at 6 life (one holding five cards in hand) while your Commander waits in the Command Zone with no attackers on your side.',
     objective: 'Win the game this turn.',
     turnNumber: 5,
     initialStep: 'precombat_main',
@@ -2002,7 +2002,7 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-26',
-    title: 'The 51-Life Razor’s Edge',
+    title: 'Edge of the Abyss',
     difficulty: 'hard',
     theme: 'Self-Pump Swords to Plowshares + Aetherflux Reservoir Math',
     summary: 'Your opponent sits at 50 life behind Avacyn and Wall of Omens while you sit at 35 life with three lands and Aetherflux Reservoir.',
@@ -2066,10 +2066,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-27',
-    title: 'Merchant’s Second Encore',
+    title: 'Obsidian Encore',
     difficulty: 'hard',
     theme: 'High Tide + Self-Snap ETB Reuse + Devotion Boost',
-    summary: 'Two opponents sit at 9 life behind Avacyn and Elder Gargaroth while your board holds five lands and a lone Gray Merchant.',
+    summary: 'Two opponents sit at 9 life behind Avacyn and Elder Gargaroth while your board holds five lands and a lone creature.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
@@ -2556,10 +2556,10 @@ export const HARD_PUZZLES: PuzzleDefinition[] = [
 
   {
     id: 'hard-33',
-    title: 'Borrowed Wings',
+    title: 'Skyward Reckoning',
     difficulty: 'hard',
     theme: 'CR 800.4a Elimination Order + Aurelia & Isshin Triple Combat',
-    summary: 'Table Boss sits at 29 life with Zetalpa, Primal Dawn while Pod Rival guards 25 life behind Vampire Nighthawk. Remember how multiplayer ownership rules behave when a player leaves the game.',
+    summary: 'Table Boss sits at 29 life with Zetalpa, Primal Dawn while Pod Rival guards 25 life behind Vampire Nighthawk. Seat elimination order decides everything.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
