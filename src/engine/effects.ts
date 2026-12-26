@@ -57,6 +57,13 @@ import {
   pushKeyToTheCityUntapTrigger,
   recordStackAffectedId,
 } from './dynamicRuntime';
+import {
+  buildF2TriggeredTargets,
+  checkF2EndBlazeDeathTrigger,
+  fireF2ExileFromLibOrGyTriggers,
+  matchesF2Trigger,
+  recordNoncombatDamageToOpponent,
+} from './fdtomlinSpellsCreaturesA';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import { parseManaCost } from './mana';
 import { damagePlaneswalker } from './planeswalkers';
@@ -220,6 +227,9 @@ registerZoneTriggerHooks({
       { sourceInstanceId: instanceId, actorPlayerId: ownerId, leftGraveyard: true, batchedTriggerKeys: batchedGyLeaveKeys },
       events
     );
+  },
+  onExiledFromLibOrGy: (state, ownerId, fromZone, events, batchedKeys) => {
+    fireF2ExileFromLibOrGyTriggers(state, ownerId, fromZone, events, batchedKeys);
   },
   onDiedDefault: (state, instanceId, previousControllerId, events, previousActiveFaceIndex) => {
     fireTriggers(
@@ -2609,6 +2619,9 @@ export function matchesScriptedTrigger(
   context: TriggerContext,
   getLayerMap?: LazyLayerMapGetter
 ): boolean {
+  if (eff.id.startsWith('f2_')) {
+    return matchesF2Trigger(state, perm, eff, condition, context, getLayerMap);
+  }
   const nameLower = perm.card.name.toLowerCase();
   const desc = (eff.description ?? '').toLowerCase();
   const isSelf = context.sourceInstanceId === perm.instanceId;
@@ -4668,6 +4681,7 @@ const TRIGGER_DOUBLER_NAMES = new Set<string>([
   'delney, streetwise lookout',
   'annie joins up',
   'gandalf the white',
+  'cloud, midgar mercenary',
 ]);
 
 /**
@@ -4819,6 +4833,18 @@ function computeTriggerCopies(
       (isLegendary(srcCard.card) || isArtifact(srcCard.card))
     ) {
       copies += 1;
+    } else if (bName === 'cloud, midgar mercenary') {
+      const cloudEquipped = state.zones.battlefield.some((eqId) => {
+        const eq = state.cards[eqId];
+        return Boolean(eq && !isPhasedOut(eq) && eq.attachedTo === b.instanceId && isEquipment(eq.card));
+      });
+      if (
+        cloudEquipped &&
+        (perm.instanceId === b.instanceId ||
+          (perm.attachedTo === b.instanceId && isEquipment(perm.card)))
+      ) {
+        copies += 1;
+      }
     }
   }
 
@@ -4905,6 +4931,10 @@ function buildTriggeredTargets(
     }
   }
 
+  if (eff.id.startsWith('f2_')) {
+    const f2Targets = buildF2TriggeredTargets(eff, context);
+    if (f2Targets !== null) return f2Targets;
+  }
   const targets: TargetRef[] = [];
   const descLower = (eff.description ?? '').toLowerCase();
   const refsContextPlayer = triggerReferencesContextPlayer(eff);
@@ -5248,7 +5278,8 @@ export function fireTapOpponentCreatureTriggers(
   state: GameState,
   actorPlayerId: string,
   tappedInstanceId: string,
-  events: string[]
+  events: string[],
+  options?: { fromAttacking?: boolean }
 ): void {
   if (state.status !== 'playing' || state.settings.rulesMode === 'full_manual') return;
   const tapped = state.cards[tappedInstanceId];
@@ -5256,6 +5287,9 @@ export function fireTapOpponentCreatureTriggers(
   const layerMap = hasActiveLayerEffects(state)
     ? evaluateContinuousEffects(state, { battlefieldOnly: true })
     : null;
+  const tappedIsCreature = layerMap?.[tappedInstanceId]
+    ? layerMap[tappedInstanceId].isCreature
+    : isActiveCreature(tapped, state.turnNumber);
 
   for (const bfId of state.zones.battlefield) {
     const perm = state.cards[bfId];
@@ -5263,7 +5297,12 @@ export function fireTapOpponentCreatureTriggers(
     if (layerMap?.[bfId]?.abilitiesRemoved) continue;
     const n = perm.card.name.trim().toLowerCase();
 
-    if (n === 'hylda of the icy crown' && perm.controllerId === actorPlayerId && tapped.controllerId !== actorPlayerId) {
+    if (
+      !options?.fromAttacking &&
+      n === 'hylda of the icy crown' &&
+      perm.controllerId === actorPlayerId &&
+      tapped.controllerId !== actorPlayerId
+    ) {
       if (state.stack.length <= 40) {
         const eff: CompiledCardEffect = {
           id: `hylda_tap_trig_${state.actionSequence}_${state.stack.length}`,
@@ -5289,6 +5328,7 @@ export function fireTapOpponentCreatureTriggers(
         events.push(`Hylda of the Icy Crown triggers!`);
       }
     } else if (
+      !options?.fromAttacking &&
       n === 'sharae of numbing depths' &&
       perm.controllerId === actorPlayerId &&
       tapped.controllerId !== actorPlayerId
@@ -5318,7 +5358,7 @@ export function fireTapOpponentCreatureTriggers(
         });
         events.push(`Sharae of Numbing Depths triggers (draw a card).`);
       }
-    } else if (n === 'rhoda, geist avenger' && tapped.controllerId !== perm.controllerId) {
+    } else if (!options?.fromAttacking && n === 'rhoda, geist avenger' && tappedIsCreature && tapped.controllerId !== perm.controllerId) {
       const cRep = applyCounterReplacements(state, bfId, '+1/+1', 1, 'effect', {
         actingPlayerId: perm.controllerId,
       });
@@ -5338,7 +5378,28 @@ export function fireTapOpponentCreatureTriggers(
           events
         );
       }
+    } else if (n === "gideon's avenger" && tappedIsCreature && tapped.controllerId !== perm.controllerId) {
+      const rep = applyCounterReplacements(state, bfId, '+1/+1', 1, 'effect', {
+        actingPlayerId: perm.controllerId,
+      });
+      if (rep.finalAmount > 0) {
+        perm.counters['+1/+1'] = (perm.counters['+1/+1'] ?? 0) + rep.finalAmount;
+        events.push(`Gideon's Avenger gets ${rep.finalAmount} +1/+1 counter(s).`);
+        fireTriggers(
+          state,
+          'counters_put',
+          {
+            sourceInstanceId: bfId,
+            actorPlayerId: perm.controllerId,
+            counterType: '+1/+1',
+            counterAmount: rep.finalAmount,
+            xValue: rep.finalAmount,
+          },
+          events
+        );
+      }
     } else if (
+      !options?.fromAttacking &&
       n === 'solitary sanctuary' &&
       perm.controllerId === actorPlayerId &&
       tapped.controllerId !== actorPlayerId
@@ -5367,7 +5428,7 @@ export function fireTapOpponentCreatureTriggers(
         });
         events.push(`Solitary Sanctuary triggers (+1/+1 counter on target creature you control).`);
       }
-    } else if (n === 'verity circle' && tapped.controllerId !== perm.controllerId) {
+    } else if (!options?.fromAttacking && n === 'verity circle' && tappedIsCreature && tapped.controllerId !== perm.controllerId) {
       if (state.stack.length <= 40) {
         const eff: CompiledCardEffect = {
           id: `f1_verity_circle_tap_${state.actionSequence}_${state.stack.length}`,
@@ -5541,6 +5602,10 @@ export function fireTriggers(
 
   // CR 702.152a Blitz: "When this creature dies, draw a card." (respects Hushbringer/Teysa/Drivnod via computeTriggerCopies!)
   if (condition === 'dies' && context.sourceInstanceId) {
+    const deadCardForWatch = state.cards[context.sourceInstanceId];
+    if (deadCardForWatch) {
+      checkF2EndBlazeDeathTrigger(state, deadCardForWatch, events);
+    }
     const deadBlitz = state.cards[context.sourceInstanceId];
     if (deadBlitz && getInternalTagValue(deadBlitz, 'died_with_blitz') === '1') {
       removeInternalTag(deadBlitz, 'died_with_blitz');
@@ -5840,6 +5905,12 @@ export function fireTriggers(
               continue;
             }
             setInternalTag(tagTarget, 'scourge_extra_combat_turn', String(state.turnNumber));
+          }
+          if (condition === 'attacks' && eff.id === 'f2_fomo_delirium') {
+            if (getInternalTagValue(tagTarget, 'fomo_triggered_turn') === String(state.turnNumber)) {
+              continue;
+            }
+            setInternalTag(tagTarget, 'fomo_triggered_turn', String(state.turnNumber));
           }
 
           // Kaalia of the Vast: "Whenever Kaalia of the Vast attacks an opponent" — does not trigger when attacking a Planeswalker
@@ -6623,7 +6694,7 @@ export function fireTriggers(
             cardName: deadCard.card.name,
             card: deadCard.card,
             abilityText: eff.description,
-            targets: [],
+            targets: eff.id === 'f2_jackdaw_savior_dies' ? [{ type: 'card', instanceId: deadCard.instanceId }] : [],
             xValue: selfDiesXValue,
             automationTier: eff.tier,
             compiledEffects: [eff],
@@ -6913,6 +6984,7 @@ export function fireTriggers(
         if (/\bwhenever\s+another\b|\bopponent\b/.test(dLow)) continue;
         if (/\bleaves?\s+(?:your|a|an\s+opponent's)\s+graveyard\b/.test(dLow)) continue;
         if (
+          eff.id !== 'f2_angel_of_serenity_ltb' &&
           /(?:when|whenever)\s+[^,]*(?:\bput\s+into\s+exile\b|\bis\s+exiled\b)/i.test(dLow) &&
           leftCard.zone !== 'exile'
         ) {
@@ -8187,6 +8259,7 @@ function executeAction(
         events.push(`${stackItem.cardName} deals ${rep.finalAmount} damage to ${p.name}.`);
         fireSpiritLinkDamageTriggers(state, stackItem.sourceInstanceId, rep.finalAmount, events);
         fireSunDropletDamageTriggers(state, p.id, rep.finalAmount, events);
+        recordNoncombatDamageToOpponent(state, controllerId, p.id, rep.finalAmount, events);
         applyNoMercyAndDissipationField(state, stackItem.sourceInstanceId, p.id, events);
       };
 
@@ -8706,7 +8779,17 @@ function executeAction(
         const counteredCard = state.cards[countered.sourceInstanceId];
         state.stack.splice(targetIdx, 1);
         if (countered.kind === 'spell' && !countered.isCopy && counteredCard) {
-          moveCardToZone(state, countered.sourceInstanceId, 'graveyard', { events });
+          const counteredAftermath = getInternalTagValue(counteredCard, 'aftermath_cast') === '1';
+          removeInternalTag(counteredCard, 'casting_adventure');
+          removeInternalTag(counteredCard, 'aftermath_cast');
+          counteredCard.activeFaceIndex = undefined;
+          const exiledByFb =
+            counteredAftermath || (flashbackExileHook ? flashbackExileHook(state, countered.sourceInstanceId, events) : false);
+          if (counteredAftermath) {
+            moveCardToZone(state, countered.sourceInstanceId, 'exile', { events });
+          } else if (!exiledByFb) {
+            moveCardToZone(state, countered.sourceInstanceId, 'graveyard', { events });
+          }
         } else if (countered.kind === 'spell' && countered.isCopy && counteredCard?.isToken) {
           delete state.cards[countered.sourceInstanceId];
         }
@@ -9436,7 +9519,9 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
     Boolean(cardInst && cardInst.isToken && isPermanentCard(cardInst.card));
 
   if ((isRealSpellCard || isSyntheticPermSpellCopy) && cardInst) {
-    if (isPermanentCard(cardInst.card)) {
+    const isCastingAdventure = getInternalTagValue(cardInst, 'casting_adventure') === '1';
+    const isAftermathCast = getInternalTagValue(cardInst, 'aftermath_cast') === '1';
+    if (isPermanentCard(cardInst.card) && !isCastingAdventure) {
       // CR 303.4g / 608.2b: Aura spells with an illegal or missing target fizzle straight to graveyard WITHOUT entering battlefield or firing ETB!
       // Graveyard-reanimation Auras ("Enchant creature card in a graveyard": Animate Dead / Dance of the Dead / Necromancy)
       // target a graveyard creature card and attach via their ETB trigger rather than a battlefield host.
@@ -9601,6 +9686,7 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
             string,
             {
               ownOnly: boolean;
+              oppOnly?: boolean;
               allowCreature: boolean;
               allowArtifact: boolean;
               allowEnchantment: boolean;
@@ -9609,6 +9695,7 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
               excludeAura?: boolean;
               mvCapByManaSpent?: boolean;
               extraType?: 'artifact' | 'illusion' | 'bird' | 'spirit';
+              extraSubtypes?: string[];
               extraKw?: string;
               nonLegendary?: boolean;
               keepOwnName?: boolean;
@@ -9616,8 +9703,9 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
               extraPlus1OrLoyalty?: boolean;
             }
           > = {
-            'glasspool mimic': { ownOnly: true, allowCreature: true, allowArtifact: false, allowEnchantment: false, allowPlaneswalker: false, allowAnyNonland: false },
-            'glasspool mimic // glasspool shore': { ownOnly: true, allowCreature: true, allowArtifact: false, allowEnchantment: false, allowPlaneswalker: false, allowAnyNonland: false },
+            'glasspool mimic': { ownOnly: true, allowCreature: true, allowArtifact: false, allowEnchantment: false, allowPlaneswalker: false, allowAnyNonland: false, extraSubtypes: ['Shapeshifter', 'Rogue'] },
+            'glasspool mimic // glasspool shore': { ownOnly: true, allowCreature: true, allowArtifact: false, allowEnchantment: false, allowPlaneswalker: false, allowAnyNonland: false, extraSubtypes: ['Shapeshifter', 'Rogue'] },
+            'malleable impostor': { ownOnly: false, oppOnly: true, allowCreature: true, allowArtifact: false, allowEnchantment: false, allowPlaneswalker: false, allowAnyNonland: false, extraSubtypes: ['Faerie', 'Shapeshifter'], extraKw: 'Flying' },
             'mirror image': { ownOnly: true, allowCreature: true, allowArtifact: false, allowEnchantment: false, allowPlaneswalker: false, allowAnyNonland: false },
             'sakashima of a thousand faces': { ownOnly: true, allowCreature: true, allowArtifact: false, allowEnchantment: false, allowPlaneswalker: false, allowAnyNonland: false },
             'sakashima the impostor': { ownOnly: false, allowCreature: true, allowArtifact: false, allowEnchantment: false, allowPlaneswalker: false, allowAnyNonland: false, keepOwnName: true, forceLegendary: true },
@@ -9648,6 +9736,7 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
               const cand = state.cards[bid];
               if (!cand || isPhasedOut(cand)) continue;
               if (cloneRule.ownOnly && cand.controllerId !== item.controllerId) continue;
+              if (cloneRule.oppOnly && cand.controllerId === item.controllerId) continue;
               if (cloneRule.excludeAura && isActiveAura(cand)) continue;
               const cChars = cloneHostLm?.[bid];
               const isCreaCand = cChars ? cChars.isCreature : isActiveCreature(cand, state.turnNumber);
@@ -9680,6 +9769,11 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
                 if (cloneRule.extraType === 'illusion') copiedSubs.push('Illusion');
                 if (cloneRule.extraType === 'bird') copiedSubs.push('Bird');
                 if (cloneRule.extraType === 'spirit') copiedSubs.push('Spirit');
+                if (cloneRule.extraSubtypes) {
+                  for (const es of cloneRule.extraSubtypes) {
+                    if (!copiedSubs.includes(es)) copiedSubs.push(es);
+                  }
+                }
                 const fdTypeLine = `${cloneRule.forceLegendary ? 'Legendary ' : ''}${copiedCardTypes.join(' ')}${copiedSubs.length > 0 ? ` — ${copiedSubs.join(' ')}` : ''}`;
                 cardInst.counters['__sakashima_clone_active'] = 1;
                 setInternalTag(cardInst, 'clone_card_types', copiedCardTypes.join(','));
@@ -9733,6 +9827,11 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
                 if (cloneRule.extraType === 'illusion' && !copiedSubtypes.includes('Illusion')) copiedSubtypes.push('Illusion');
                 if (cloneRule.extraType === 'bird' && !copiedSubtypes.includes('Bird')) copiedSubtypes.push('Bird');
                 if (cloneRule.extraType === 'spirit' && !copiedSubtypes.includes('Spirit')) copiedSubtypes.push('Spirit');
+                if (cloneRule.extraSubtypes) {
+                  for (const es of cloneRule.extraSubtypes) {
+                    if (!copiedSubtypes.includes(es)) copiedSubtypes.push(es);
+                  }
+                }
 
                 const hostBaseLeg = hostIsClone
                   ? (getInternalTagValue(bestHost, 'clone_is_legendary') ?? getInternalTagValue(bestHost, 'sakashima_copy_legendary') ?? (leftWords.includes('Legendary') ? '1' : '0')) === '1'
@@ -10107,6 +10206,36 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
               }
             }
           }
+          const castFromHandForEtb = getInternalTagValue(cardInst, 'cast_from_hand') === '1';
+          removeInternalTag(cardInst, 'cast_from_hand');
+          if (getInternalTagValue(cardInst, 'evoke_cast') === '1') {
+            removeInternalTag(cardInst, 'evoke_cast');
+            setInternalTag(cardInst, 'evoke_pending', '1');
+            if (state.stack.length <= 40) {
+              state.stack.push({
+                id: `stk_evoke_sac_${state.actionSequence}_${state.stack.length + 1}_${enteredId}`,
+                kind: 'triggered_ability',
+                sourceInstanceId: enteredId,
+                controllerId: item.controllerId,
+                cardName: cardInst.card.name,
+                card: cardInst.card,
+                abilityText: `Evoke — When ${cardInst.card.name} enters, if its evoke cost was paid, its controller sacrifices it.`,
+                targets: [],
+                automationTier: 'scripted',
+                compiledEffects: [
+                  {
+                    id: `evoke_sac_${enteredId}`,
+                    timing: 'triggered',
+                    trigger: 'etb',
+                    actions: [{ type: 'scripted_handler', scriptId: 'evoke_sacrifice' }],
+                    description: `Sacrifice ${cardInst.card.name} (Evoke).`,
+                    tier: 'scripted',
+                  },
+                ],
+                createdAtTurn: state.turnNumber,
+              });
+            }
+          }
           fireTriggers(
             state,
             'etb',
@@ -10117,6 +10246,7 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
               xValue: item.xValue,
               enteredFromCast: !item.isCopy,
               wasCast: !item.isCopy,
+              castFromZone: castFromHandForEtb ? 'hand' : undefined,
               manaSpent: castManaSpentForEtb,
             },
             events
@@ -10150,10 +10280,14 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
       // CR 608.2b: If spell had explicit targets and ALL targets became illegal, the entire spell fizzles!
       if (!hasAnyLegalTargetOnResolution(state, item, effects)) {
         if (state.cards[cardInst.instanceId]?.zone === 'stack') {
-          const exiledByFlashback = flashbackExileHook
-            ? flashbackExileHook(state, cardInst.instanceId, events)
-            : false;
-          if (!exiledByFlashback) {
+          removeInternalTag(cardInst, 'casting_adventure');
+          removeInternalTag(cardInst, 'aftermath_cast');
+          cardInst.activeFaceIndex = undefined;
+          const exiledByFlashback =
+            isAftermathCast || (flashbackExileHook ? flashbackExileHook(state, cardInst.instanceId, events) : false);
+          if (isAftermathCast) {
+            moveCardToZone(state, cardInst.instanceId, 'exile', { events });
+          } else if (!exiledByFlashback) {
             moveCardToZone(state, cardInst.instanceId, 'graveyard', { events });
           }
         }
@@ -10196,11 +10330,23 @@ export function resolveTopOfStack(state: GameState): EffectExecutionResult {
         }
 
         if (state.cards[cardInst.instanceId]?.zone === 'stack') {
-          const exiledByFlashback = flashbackExileHook
-            ? flashbackExileHook(state, cardInst.instanceId, events)
-            : false;
-          if (!exiledByFlashback) {
-            moveCardToZone(state, cardInst.instanceId, 'graveyard', { events });
+          removeInternalTag(cardInst, 'casting_adventure');
+          removeInternalTag(cardInst, 'aftermath_cast');
+          cardInst.activeFaceIndex = undefined;
+          if (isCastingAdventure) {
+            moveCardToZone(state, cardInst.instanceId, 'exile', { events });
+            if (state.cards[cardInst.instanceId]?.zone === 'exile') {
+              setInternalTag(cardInst, 'on_adventure', item.controllerId);
+            }
+          } else if (isAftermathCast) {
+            moveCardToZone(state, cardInst.instanceId, 'exile', { events });
+          } else {
+            const exiledByFlashback = flashbackExileHook
+              ? flashbackExileHook(state, cardInst.instanceId, events)
+              : false;
+            if (!exiledByFlashback) {
+              moveCardToZone(state, cardInst.instanceId, 'graveyard', { events });
+            }
           }
         }
         const msg = `${cardInst.card.name} resolves.`;

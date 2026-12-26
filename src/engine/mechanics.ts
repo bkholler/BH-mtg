@@ -2916,6 +2916,38 @@ export function getGoadConstraints(
     }
   }
 
+  if (!preventedFromAttacking) {
+    // Magus of the Moat: "Creatures without flying can't attack."
+    const hasMagusOfTheMoat = state.zones.battlefield.some((bfId) => {
+      const p = state.cards[bfId];
+      return Boolean(
+        p &&
+          !p.faceDown &&
+          !isPhasedOut(p) &&
+          !layerMap?.[bfId]?.abilitiesRemoved &&
+          p.card.name.trim().toLowerCase() === 'magus of the moat'
+      );
+    });
+    if (hasMagusOfTheMoat && !hasKeyword(kws, 'flying')) {
+      preventedFromAttacking = true;
+    }
+  }
+  if (!preventedFromAttacking && !inst.faceDown && !layerChar?.abilitiesRemoved) {
+    // Lovestruck Beast: "This creature can't attack unless you control a 1/1 creature."
+    const nLow = inst.card.name.trim().toLowerCase();
+    if (nLow === 'lovestruck beast' || nLow === "lovestruck beast // heart's desire") {
+      const hasOneOne = state.zones.battlefield.some((bfId) => {
+        const p = state.cards[bfId];
+        if (!p || isPhasedOut(p) || p.controllerId !== inst.controllerId) return false;
+        const isCrea = layerMap?.[bfId] ? layerMap[bfId].isCreature : isActiveCreature(p, state.turnNumber);
+        if (!isCrea) return false;
+        const pt = getEffectivePowerToughness(state, bfId, layerMap);
+        return Boolean(pt && pt.power === 1 && pt.toughness === 1);
+      });
+      if (!hasOneOne) preventedFromAttacking = true;
+    }
+  }
+
   const ableToAttack =
     aliveOpponents.length > 0 &&
     !inst.tapped &&

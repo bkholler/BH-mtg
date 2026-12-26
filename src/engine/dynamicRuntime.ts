@@ -70,6 +70,12 @@ import {
   type ExtendedRuntimeCallbacks,
 } from './runtimeHandlers';
 import {
+  executeFdtomlinWaveF2Handler,
+  fireF2CreatureDamagedHooks,
+  getRequiredTargetForF2ScriptId,
+  recordNoncombatDamageToOpponent,
+} from './fdtomlinSpellsCreaturesA';
+import {
   appendLog,
   canTargetPermanent,
   canTargetPlayer,
@@ -575,6 +581,51 @@ export const IMPLEMENTED_V4_STATIC_ABILITIES: ReadonlySet<string> = new Set<stri
   'toughness_damage',
   'galazeth_artifact_mana',
   'mmmenon_artifact_mana',
+  // Wave F2 `fdtomlin` live static mechanics
+  'splice_onto_arcane',
+  'aftermath',
+  'elusive_otter_evasion',
+  'spree',
+  'foil_alt_cost',
+  'lovestruck_beast_attack_cond',
+  'phyrexian_purge_life_cost',
+  'adventure_creature',
+  'foretell_3_b',
+  'cast_only_opp_combat',
+  'tiered',
+  'archetype_of_courage',
+  'azure_beastbinder_evasion',
+  'body_of_knowledge_dmg_draw',
+  'chandras_incinerator_noncombat',
+  'cloud_midgar_doubler',
+  'codsworth_commander_ward',
+  'crypt_ghast_swamp_mana',
+  'daxos_devotion_toughness',
+  'delney_evasion',
+  'don_andres_anthem',
+  'elvish_champion_lord',
+  'elvish_mariner_scry',
+  'emberwilde_captain_monarch',
+  'feasting_troll_king_gy',
+  'flumph_dmg_draw',
+  'fog_bank_prevent',
+  'freestrider_lookout_crime',
+  'gideons_avenger_tap',
+  'grand_arbiter_tax',
+  'hardbristle_bandit_crime',
+  'cant_lose_opps_cant_win',
+  'second_spell_cost_reduce_1',
+  'cant_be_blocked_by_more_than_one',
+  'hungering_hydra_dmg_counters',
+  'interceptor_gy_attack',
+  'ravenous',
+  'kefka_own_turn_indestructible',
+  'laelia_exile_counter',
+  'locke_skulk',
+  'magus_of_the_moat',
+  'malignus_cda_unpreventable',
+  'market_gnome_craft_exile',
+  'masako_tapped_block',
 ]);
 
 /** True if a `v4:static:ability:<slug>` is backed by genuine live runtime behavior. */
@@ -1200,6 +1251,9 @@ function isRecognizedInnerScriptId(scriptId: string, depth = 0): boolean {
   }
   if (trimmed.startsWith('v4:noop:')) {
     return trimmed.slice('v4:noop:'.length).trim().length > 0;
+  }
+  if (trimmed.startsWith('f2:')) {
+    return trimmed.slice(3).trim().length > 0;
   }
   if (trimmed.startsWith('v4:')) {
     const cmd = trimmed.split(':')[1] ?? '';
@@ -3301,6 +3355,7 @@ const LAYER_HANDLED_CDA_PATTERNS: readonly RegExp[] = [
   /differently named lands you control/i,
   /permanents of the chosen color your opponents control/i,
   /equal to the number of (?:white|blue|black|red|green) permanents (?:you control|on the battlefield)/i,
+  /toughness is equal to your devotion to white/i,
 ];
 
 const LAYER_NON_TRIBE_CDA_NOUNS = new Set([
@@ -5857,6 +5912,9 @@ export function getRequiredTargetForDynamicScriptId(
   scriptId: string
 ): DynamicRequiredTargetKind | null {
   if (!scriptId) return null;
+  if (scriptId.startsWith('f2:')) {
+    return getRequiredTargetForF2ScriptId(scriptId);
+  }
 
   // Combinators
   if (scriptId.startsWith('v4:multi:')) {
@@ -6793,6 +6851,7 @@ export function handleNoncombatCreatureDamageHooks(
   cb: DynamicRuntimeCallbacks
 ): void {
   if (amount <= 0 || damagedInst.zone !== 'battlefield' || damagedInst.faceDown) return;
+  fireF2CreatureDamagedHooks(state, damagedInst, amount, events);
   const low = damagedInst.card.name.trim().toLowerCase();
   if (low !== 'stuffy doll' && low !== 'apex altisaur') return;
   if (hasActiveLayerEffects(state, damagedInst.instanceId)) {
@@ -6974,6 +7033,7 @@ function dealDamageToPlayer(
   if (sourceInstanceId) cb.onSpiritLinkDamage?.(state, sourceInstanceId, rep.finalAmount, events);
   cb.onSunDropletDamage?.(state, targetPlayer.id, rep.finalAmount, events);
   applyDynamicNoMercyAndDissipation(state, sourceInstanceId, targetPlayer.id, events, cb);
+  recordNoncombatDamageToOpponent(state, controllerId, targetPlayer.id, rep.finalAmount, events);
   return rep.finalAmount;
 }
 
@@ -9547,6 +9607,9 @@ function executeDynamicInternal(
   depth: number
 ): boolean {
   if (!scriptId || depth > 10) return false;
+  if (scriptId.startsWith('f2:')) {
+    return executeFdtomlinWaveF2Handler(state, scriptId, stackItem, events, cb);
+  }
   const controllerId = stackItem.controllerId;
   const controller = state.players.find((p) => p.id === controllerId);
   if (!controller) return false;

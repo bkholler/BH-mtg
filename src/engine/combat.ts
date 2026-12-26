@@ -32,8 +32,15 @@ import {
   drawCardsForPlayer,
   fireSpiritLinkDamageTriggers,
   fireSunDropletDamageTriggers,
+  fireTapOpponentCreatureTriggers,
   fireTriggers,
 } from './effects';
+import {
+  fireF2CreatureDamagedHooks,
+  fireF2EmberwildeCaptainTrigger,
+  fireF2InterceptorGyAttackTrigger,
+  fireF2SurgeToVictoryTrigger,
+} from './fdtomlinSpellsCreaturesA';
 import { evaluateContinuousEffects, type ComputedCardCharacteristics } from './layers';
 import {
   computeAutoTapPlan,
@@ -205,6 +212,38 @@ export function isCreaturePreventedFromAttacking(
   inst: CardInstance,
   layerMap?: Record<string, ComputedCardCharacteristics> | null
 ): boolean {
+  // Magus of the Moat: "Creatures without flying can't attack."
+  const hasMagusOfTheMoat = state.zones.battlefield.some((bfId) => {
+    const p = state.cards[bfId];
+    return Boolean(
+      p &&
+        !p.faceDown &&
+        !isPhasedOut(p) &&
+        !layerMap?.[bfId]?.abilitiesRemoved &&
+        p.card.name.trim().toLowerCase() === 'magus of the moat'
+    );
+  });
+  if (hasMagusOfTheMoat) {
+    const kws = getEffectiveKeywords(state, inst.instanceId, layerMap);
+    if (!hasKeyword(kws, 'flying')) return true;
+  }
+
+  // Lovestruck Beast: "This creature can't attack unless you control a 1/1 creature."
+  if (!inst.faceDown && !layerMap?.[inst.instanceId]?.abilitiesRemoved) {
+    const nLow = inst.card.name.trim().toLowerCase();
+    if (nLow === 'lovestruck beast' || nLow === "lovestruck beast // heart's desire") {
+      const hasOneOne = state.zones.battlefield.some((bfId) => {
+        const p = state.cards[bfId];
+        if (!p || isPhasedOut(p) || p.controllerId !== inst.controllerId) return false;
+        const isCrea = layerMap?.[bfId] ? layerMap[bfId].isCreature : isActiveCreature(p, state.turnNumber);
+        if (!isCrea) return false;
+        const pt = getEffectivePowerToughness(state, bfId, layerMap);
+        return Boolean(pt && pt.power === 1 && pt.toughness === 1);
+      });
+      if (!hasOneOne) return true;
+    }
+  }
+
   if (!inst.faceDown && !layerMap?.[inst.instanceId]?.abilitiesRemoved) {
     const oracle = getActiveOracleText(inst).replace(/\([^)]*\)/g, '');
     const selfPat = getSelfCombatSubjectPattern(inst);
@@ -400,6 +439,49 @@ export function getEligibleAttackers(
   return eligible;
 }
 
+/** Check whether `defenderId` controls an active Masako the Humorless (tapped creatures may block). */
+function hasMasakoTheHumorless(
+  state: GameState,
+  defenderId: string,
+  layerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  for (const bfId of state.zones.battlefield) {
+    const p = state.cards[bfId];
+    if (!p || isPhasedOut(p) || p.faceDown || p.controllerId !== defenderId) continue;
+    if (layerMap?.[bfId]?.abilitiesRemoved) continue;
+    if (p.card.name.trim().toLowerCase() === 'masako the humorless') return true;
+  }
+  return false;
+}
+
+/** Check whether an attacker cannot be blocked by more than one creature (e.g. Hungering Hydra, Alpha Authority). */
+function isSingleBlockerOnlyAttacker(
+  state: GameState,
+  attackerId: string,
+  layerMap?: Record<string, ComputedCardCharacteristics> | null
+): boolean {
+  const atk = state.cards[attackerId];
+  if (!atk || atk.faceDown || isPhasedOut(atk)) return false;
+  if (!layerMap?.[attackerId]?.abilitiesRemoved) {
+    const nLow = atk.card.name.trim().toLowerCase();
+    if (nLow === 'hungering hydra') return true;
+    const oracle = getActiveFaceOracleText(atk).toLowerCase();
+    if (/can't be blocked by more than one creature/.test(oracle)) return true;
+  }
+  return state.zones.battlefield.some((id) => {
+    const att = state.cards[id];
+    if (!att || att.faceDown || isPhasedOut(att) || att.attachedTo !== attackerId) return false;
+    if (layerMap?.[id]?.abilitiesRemoved) return false;
+    const nLow = att.card.name.trim().toLowerCase();
+    return (
+      nLow === 'alpha authority' ||
+      /(?:enchanted|equipped)\s+creature[^.\n]*\bcan't\s+be\s+blocked\s+by\s+more\s+than\s+one\s+creature\b/i.test(
+        getActiveOracleText(att)
+      )
+    );
+  });
+}
+
 /** Return all creature instanceIds controlled by `playerId` legally able to block an incoming attacker. */
 export function getEligibleBlockers(
   state: GameState,
@@ -422,13 +504,14 @@ export function getEligibleBlockers(
       : hasActiveLayerEffects(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
+  const masakoActive = hasMasakoTheHumorless(state, playerId, layerMap);
   const candidateBlockers: string[] = [];
   for (const id of state.zones.battlefield) {
     const inst = state.cards[id];
     if (!inst || isPhasedOut(inst) || inst.controllerId !== playerId) continue;
     const isCrea = layerMap?.[id] ? layerMap[id].isCreature : isActiveCreature(inst, state.turnNumber);
     if (!isCrea) continue;
-    if (inst.tapped) continue;
+    if (inst.tapped && !masakoActive) continue;
     candidateBlockers.push(id);
   }
   if (candidateBlockers.length === 0) return [];
@@ -694,6 +777,8 @@ export interface CombatBlockContext {
   defenderHasLandSubtype: (defenderId: string, subtype: string) => boolean;
   getChampionOfLambholtMinPower: (attackerControllerId: string) => number;
   hasTetsukoForController: (attackerControllerId: string) => boolean;
+  hasDelneyForController: (attackerControllerId: string) => boolean;
+  hasMasakoForController: (defenderId: string) => boolean;
   isNonFlyingCantBlockThisTurn: () => boolean;
 }
 
@@ -756,6 +841,8 @@ export function createCombatBlockContext(
   const blockReadBatch = {};
   let championMinPowerByController: Map<string, number> | null = null;
   let tetsukoControllers: Set<string> | null = null;
+  let delneyControllers: Set<string> | null = null;
+  let masakoControllers: Set<string> | null = null;
   let nonFlyingCantBlockCached: boolean | null = null;
 
   const getPTCached = (instanceId: string) => {
@@ -770,6 +857,8 @@ export function createCombatBlockContext(
   const initGlobalEvasionScans = (): void => {
     championMinPowerByController = new Map<string, number>();
     tetsukoControllers = new Set<string>();
+    delneyControllers = new Set<string>();
+    masakoControllers = new Set<string>();
     for (let i = 0; i < state.zones.battlefield.length; i++) {
       const bfId = state.zones.battlefield[i];
       const perm = state.cards[bfId];
@@ -784,6 +873,10 @@ export function createCombatBlockContext(
         }
       } else if (n === 'tetsuko umezawa, fugitive') {
         tetsukoControllers.add(perm.controllerId);
+      } else if (n === 'delney, streetwise lookout') {
+        delneyControllers.add(perm.controllerId);
+      } else if (n === 'masako the humorless') {
+        masakoControllers.add(perm.controllerId);
       }
     }
   };
@@ -808,6 +901,14 @@ export function createCombatBlockContext(
     hasTetsukoForController(attackerControllerId: string): boolean {
       if (tetsukoControllers === null) initGlobalEvasionScans();
       return tetsukoControllers!.has(attackerControllerId);
+    },
+    hasDelneyForController(attackerControllerId: string): boolean {
+      if (delneyControllers === null) initGlobalEvasionScans();
+      return delneyControllers!.has(attackerControllerId);
+    },
+    hasMasakoForController(defenderId: string): boolean {
+      if (masakoControllers === null) initGlobalEvasionScans();
+      return masakoControllers!.has(defenderId);
     },
     isNonFlyingCantBlockThisTurn(): boolean {
       if (nonFlyingCantBlockCached === null) {
@@ -844,7 +945,6 @@ export function getBlockIneligibilityReason(
   if (!blocker || !attacker) return 'Invalid creature';
   if (blocker.zone !== 'battlefield' || attacker.zone !== 'battlefield') return 'Not on battlefield';
   if (isPhasedOut(blocker) || isPhasedOut(attacker)) return 'Phased out';
-  if (blocker.tapped) return 'Tapped';
 
   const layerMap = ctx
     ? ctx.layerMap
@@ -853,6 +953,12 @@ export function getBlockIneligibilityReason(
       : hasActiveLayerEffects(state)
         ? evaluateContinuousEffects(state, { battlefieldOnly: true })
         : null;
+  if (blocker.tapped) {
+    const masakoActive = ctx
+      ? ctx.hasMasakoForController(blocker.controllerId)
+      : hasMasakoTheHumorless(state, blocker.controllerId, layerMap);
+    if (!masakoActive) return 'Tapped';
+  }
   const atkChars = layerMap?.[attackerId] ?? null;
   const blkChars = layerMap?.[blockerId] ?? null;
   if ((blkChars && !blkChars.isCreature) || (atkChars && !atkChars.isCreature)) {
@@ -959,6 +1065,46 @@ export function getBlockIneligibilityReason(
     const atkPt = ctx ? ctx.getPT(attackerId) : getEffectivePowerToughness(state, attackerId, layerMap);
     if (atkPt && (atkPt.power <= 1 || atkPt.toughness <= 1)) {
       return 'Unblockable (Tetsuko Umezawa)';
+    }
+  }
+
+  // Delney, Streetwise Lookout: "Creatures you control with power 2 or less can't be blocked by creatures with power 3 or greater."
+  const hasDelney = ctx
+    ? ctx.hasDelneyForController(attacker.controllerId)
+    : state.zones.battlefield.some((id) => {
+        const p = state.cards[id];
+        return Boolean(
+          p &&
+            !isPhasedOut(p) &&
+            !p.faceDown &&
+            p.controllerId === attacker.controllerId &&
+            !layerMap?.[id]?.abilitiesRemoved &&
+            p.card.name.trim().toLowerCase() === 'delney, streetwise lookout'
+        );
+      });
+  if (hasDelney) {
+    const atkPt = ctx ? ctx.getPT(attackerId) : getEffectivePowerToughness(state, attackerId, layerMap);
+    const blkPt = ctx ? ctx.getPT(blockerId) : getEffectivePowerToughness(state, blockerId, layerMap);
+    if (atkPt && blkPt && atkPt.power <= 2 && blkPt.power >= 3) {
+      return 'Delney, Streetwise Lookout (power ≤ 2 cannot be blocked by power ≥ 3)';
+    }
+  }
+
+  // Elusive Otter & Locke, Treasure Hunter power-comparison evasion
+  if (!attacker.faceDown && !atkChars?.abilitiesRemoved) {
+    const atkNameLow = attacker.card.name.trim().toLowerCase();
+    if (atkNameLow === 'elusive otter' || atkNameLow === "elusive otter // grove's bounty") {
+      const atkPt = ctx ? ctx.getPT(attackerId) : getEffectivePowerToughness(state, attackerId, layerMap);
+      const blkPt = ctx ? ctx.getPT(blockerId) : getEffectivePowerToughness(state, blockerId, layerMap);
+      if (atkPt && blkPt && blkPt.power < atkPt.power) {
+        return 'Elusive Otter (lesser power cannot block)';
+      }
+    } else if (atkNameLow === 'locke, treasure hunter') {
+      const atkPt = ctx ? ctx.getPT(attackerId) : getEffectivePowerToughness(state, attackerId, layerMap);
+      const blkPt = ctx ? ctx.getPT(blockerId) : getEffectivePowerToughness(state, blockerId, layerMap);
+      if (atkPt && blkPt && blkPt.power > atkPt.power) {
+        return 'Locke, Treasure Hunter (greater power cannot block)';
+      }
     }
   }
 
@@ -1432,12 +1578,27 @@ export function executeDeclareAttackers(
       const inst = state.cards[atk.attackerId];
       if (inst) setInternalTag(inst, 'attacked_this_turn', String(state.turnNumber));
     }
+    // Gideon's Avenger triggers when an opponent's creature becomes tapped to attack (excludes Rhoda/Hylda/Sharae).
+    for (const tappedAtk of preTappedAttackers) {
+      fireTapOpponentCreatureTriggers(state, playerId, tappedAtk.instanceId, events, { fromAttacking: true });
+    }
   }
 
   // CR 508.1m: Fire attack triggers after attackers are declared and tapped
   const attackBatchKeys = new Set<string>();
+  const defendingPlayersAttackedDirectly = new Set<string>();
+  let attackingLegendaryCount = 0;
   for (const atk of combatAttackers) {
-    if (!state.cards[atk.attackerId]) continue;
+    const atkInst = state.cards[atk.attackerId];
+    if (!atkInst) continue;
+    if (!atk.defendingPlaneswalkerId) {
+      defendingPlayersAttackedDirectly.add(atk.defendingPlayerId);
+    }
+    const isLegAtk =
+      !atkInst.faceDown &&
+      (postDeclareLayerMap?.[atk.attackerId]?.supertypes?.includes('Legendary') ??
+        atkInst.card.typeLine.toLowerCase().includes('legendary'));
+    if (isLegAtk) attackingLegendaryCount++;
     fireTriggers(
       state,
       'attacks',
@@ -1448,6 +1609,16 @@ export function executeDeclareAttackers(
         attackingPlaneswalker: Boolean(atk.defendingPlaneswalkerId),
         batchedTriggerKeys: attackBatchKeys,
       },
+      events
+    );
+  }
+  if (combatAttackers.length > 0) {
+    fireF2EmberwildeCaptainTrigger(state, playerId, defendingPlayersAttackedDirectly, events);
+    fireF2InterceptorGyAttackTrigger(
+      state,
+      playerId,
+      attackingLegendaryCount,
+      combatAttackers[0]?.defendingPlayerId,
       events
     );
   }
@@ -1502,28 +1673,28 @@ export function executeDeclareBlockers(
   const seenBlockers = new Set<string>();
   const blockerBlockCount = new Map<string, number>();
   const blockersPerAttacker = new Map<string, string[]>();
-  const blockCtx = declarations.length > 0 ? createCombatBlockContext(state) : null;
+  const blockCtx = incomingForPlayer.length > 0 ? createCombatBlockContext(state) : null;
 
   // Enforce Silent Arbiter (max 1 blocker) & attacking Mirri, Weatherlight Duelist (max 1 blocker per opponent)
+  const activeAtkId = state.players[state.activePlayerIndex]?.id;
+  const hasSilentArbiter = state.zones.battlefield.some((id) => {
+    const p = state.cards[id];
+    return Boolean(
+      p &&
+        !isPhasedOut(p) &&
+        !p.faceDown &&
+        !blockCtx?.layerMap?.[id]?.abilitiesRemoved &&
+        p.card.name.trim().toLowerCase() === 'silent arbiter'
+    );
+  });
+  const mirriAttacking =
+    Boolean(activeAtkId && activeAtkId !== playerId) &&
+    Object.values(state.cards).some((c) => {
+      const v = getInternalTagValue(c, 'mirri_single_blocker_turn');
+      return v === `${state.turnNumber}:${activeAtkId}` || (v === String(state.turnNumber) && c.controllerId === activeAtkId);
+    });
   if (declarations.length > 0) {
     const uniqueBlockers = new Set(declarations.map((d) => d.blockerId));
-    const hasSilentArbiter = state.zones.battlefield.some((id) => {
-      const p = state.cards[id];
-      return Boolean(
-        p &&
-          !isPhasedOut(p) &&
-          !p.faceDown &&
-          !blockCtx?.layerMap?.[id]?.abilitiesRemoved &&
-          p.card.name.trim().toLowerCase() === 'silent arbiter'
-      );
-    });
-    const activeAtkId = state.players[state.activePlayerIndex]?.id;
-    const mirriAttacking =
-      Boolean(activeAtkId && activeAtkId !== playerId) &&
-      Object.values(state.cards).some((c) => {
-        const v = getInternalTagValue(c, 'mirri_single_blocker_turn');
-        return v === `${state.turnNumber}:${activeAtkId}` || (v === String(state.turnNumber) && c.controllerId === activeAtkId);
-      });
     if ((hasSilentArbiter || mirriAttacking) && uniqueBlockers.size > 1) {
       return {
         ok: false,
@@ -1582,7 +1753,7 @@ export function executeDeclareBlockers(
     blockersPerAttacker.set(decl.blockingAttackerId, arr);
   }
 
-  // Enforce Menace (0 or >=2 blockers) AND Alpha Authority / "can't be blocked by more than one creature" (<=1 blocker)!
+  // Enforce Menace (0 or >=2 blockers) AND single-blocker cap (Alpha Authority / Hungering Hydra / "can't be blocked by more than one creature")!
   for (const [attackerId, blkIds] of blockersPerAttacker) {
     if (blkIds.length > 1) {
       const hasMaxOneBlocker = state.zones.battlefield.some((id) => {
@@ -1612,6 +1783,69 @@ export function executeDeclareBlockers(
         ok: false,
         error: `${aName} has Menace and cannot be blocked by fewer than two creatures.`,
       };
+    }
+    if (blkIds.length > 1 && isSingleBlockerOnlyAttacker(state, attackerId, blockCtx?.layerMap)) {
+      const aName = state.cards[attackerId]?.card.name ?? attackerId;
+      return {
+        ok: false,
+        error: `${aName} cannot be blocked by more than one creature.`,
+      };
+    }
+  }
+
+  // Enforce Brutal Hordechief ("Creatures your opponents control block this turn if able.")
+  const oppsMustBlock =
+    Boolean(activeAtkId && activeAtkId !== playerId && incomingForPlayer.length > 0) &&
+    Object.values(state.cards).some(
+      (c) => getInternalTagValue(c, 'opps_must_block_turn') === `${activeAtkId}@${state.turnNumber}`
+    );
+  if (oppsMustBlock && blockCtx) {
+    const eligibleBlks = getEligibleBlockers(state, playerId, blockCtx.layerMap, blockCtx);
+    const unusedElig = eligibleBlks.filter((bid) => !seenBlockers.has(bid));
+    if (hasSilentArbiter || mirriAttacking) {
+      if (seenBlockers.size === 0 && unusedElig.length > 0) {
+        const hasSingleLegal = incomingForPlayer.some((atk) => {
+          const atkKws = blockCtx.getKeywords(atk.attackerId);
+          if (hasKeyword(atkKws, 'menace')) return false;
+          return unusedElig.some(
+            (bid) => getBlockIneligibilityReason(state, bid, atk.attackerId, blockCtx.layerMap, blockCtx) === null
+          );
+        });
+        if (hasSingleLegal) {
+          return {
+            ok: false,
+            error: 'At least one creature able to block must block this turn (Brutal Hordechief).',
+          };
+        }
+      }
+    } else if (unusedElig.length > 0) {
+      for (const bid of unusedElig) {
+        const canAssignLegally = incomingForPlayer.some((atk) => {
+          if (getBlockIneligibilityReason(state, bid, atk.attackerId, blockCtx.layerMap, blockCtx) !== null) {
+            return false;
+          }
+          const curAssigned = blockersPerAttacker.get(atk.attackerId)?.length ?? 0;
+          if (curAssigned >= 1 && isSingleBlockerOnlyAttacker(state, atk.attackerId, blockCtx.layerMap)) {
+            return false;
+          }
+          const atkKws = blockCtx.getKeywords(atk.attackerId);
+          if (hasKeyword(atkKws, 'menace') && curAssigned === 0) {
+            if (isSingleBlockerOnlyAttacker(state, atk.attackerId, blockCtx.layerMap)) return false;
+            return unusedElig.some(
+              (otherBid) =>
+                otherBid !== bid &&
+                getBlockIneligibilityReason(state, otherBid, atk.attackerId, blockCtx.layerMap, blockCtx) === null
+            );
+          }
+          return true;
+        });
+        if (canAssignLegally) {
+          return {
+            ok: false,
+            error: 'All creatures able to block must block this turn (Brutal Hordechief).',
+          };
+        }
+      }
     }
   }
 
@@ -2670,6 +2904,11 @@ export function resolveCombatDamage(
         });
       }
     }
+
+    // Wave F2 damaged creature hooks (Body of Knowledge, Flumph, Hungering Hydra)
+    if (!hookBlocked && dmg.amount > 0) {
+      fireF2CreatureDamagedHooks(state, inst, dmg.amount, events);
+    }
   }
 
   for (const [pwId, dmg] of damageToPlaneswalkers) {
@@ -2812,6 +3051,7 @@ export function resolveCombatDamage(
   for (const pd of actuallyDamagedPlayers) {
     handleMonarchCombatTransfer(state, pd.sourceControllerId, pd.playerId, events);
     fireSunDropletDamageTriggers(state, pd.playerId, pd.amount, events);
+    fireF2SurgeToVictoryTrigger(state, pd.sourceControllerId, events);
     fireTriggers(
       state,
       'deals_combat_damage_to_player',

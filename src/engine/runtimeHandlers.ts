@@ -30,6 +30,11 @@ import {
   isSorcery,
 } from './cardUtils';
 import { evaluateCardCharacteristics, evaluateContinuousEffects } from './layers';
+import {
+  fireF2CreatureDamagedHooks,
+  getTurnNoncombatDamageToOpponents,
+  recordNoncombatDamageToOpponent,
+} from './fdtomlinSpellsCreaturesA';
 import { parseManaCost } from './mana';
 import {
   applyCounterReplacements,
@@ -107,6 +112,7 @@ function handleExtNoncombatCreatureDamageHooks(
   cb?: ExtendedRuntimeCallbacks
 ): void {
   if (amount <= 0 || damagedInst.zone !== 'battlefield' || damagedInst.faceDown) return;
+  fireF2CreatureDamagedHooks(state, damagedInst, amount, events ?? []);
   const low = damagedInst.card.name.trim().toLowerCase();
   if (low !== 'stuffy doll' && low !== 'apex altisaur') return;
   if (hasActiveLayerEffects(state, damagedInst.instanceId)) {
@@ -254,6 +260,10 @@ function applyExtPlayerDamage(
     targetPlayer.life += lifeRep.finalDelta;
     recordTurnLifeChange(state, targetPlayer.id, lifeRep.finalDelta);
     if (cb && events) emitLoseLifeIfNegative(cb, state, targetPlayer.id, lifeRep.finalDelta, events);
+  }
+  const srcCtrlId = sourceId ? state.cards[sourceId]?.controllerId : undefined;
+  if (srcCtrlId && events) {
+    recordNoncombatDamageToOpponent(state, srcCtrlId, targetPlayer.id, rep.finalAmount, events);
   }
   return rep.finalAmount;
 }
@@ -938,6 +948,8 @@ export function getExtendedSpellCostReduction(
       const pt = getEffectivePowerToughness(state, id, evalMap);
       if (pt) reduction += Math.max(0, pt.power);
     }
+  } else if (nameLower === "chandra's incinerator") {
+    reduction += getTurnNoncombatDamageToOpponents(state, player.id);
   }
 
   // Battlefield static cost reducers controlled by player (or global like Helm of Awakening)
@@ -973,6 +985,13 @@ export function getExtendedSpellCostReduction(
     if (pName === 'nightscape familiar') {
       // Blue spells and red spells you cast cost {1} less to cast.
       if (colors.includes('U') || colors.includes('R')) {
+        reduction += 1;
+      }
+      continue;
+    }
+    if (pName === 'highspire bell-ringer') {
+      // The second spell you cast each turn costs {1} less to cast.
+      if ((player.cardsCastThisTurn ?? 0) === 1) {
         reduction += 1;
       }
       continue;

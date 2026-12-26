@@ -772,6 +772,29 @@ function resolveCursePlayerId(state: GameState, curse: CardInstance): string | n
   return null;
 }
 
+/** Pure Layer-safe devotion counter (counts `{C}` and hybrid/phyrexian pips across face-up phased-in battlefield permanents). */
+function computeLayerDevotion(state: GameState, playerId: string, color: ManaColor): number {
+  let total = 0;
+  for (const id of state.zones.battlefield) {
+    const inst = state.cards[id];
+    if (!inst || checkPhasedOut(inst) || inst.faceDown || inst.controllerId !== playerId) continue;
+    const raw =
+      (inst.activeFaceIndex !== undefined ? inst.card.cardFaces?.[inst.activeFaceIndex]?.manaCost : undefined) ??
+      inst.card.manaCost ??
+      '';
+    const frontRaw = raw.includes(' // ') ? raw.split(' // ')[0] : raw;
+    const tokenRe = /\{([^}]+)\}/g;
+    let m: RegExpExecArray | null;
+    while ((m = tokenRe.exec(frontRaw)) !== null) {
+      const sym = m[1].trim().toUpperCase();
+      if (sym === color || (sym.includes('/') && sym.split('/').includes(color))) {
+        total += 1;
+      }
+    }
+  }
+  return total;
+}
+
 /**
  * Build Layer 4 (Type-Changing) continuous effect descriptors from active battlefield permanents.
  */
@@ -920,6 +943,25 @@ function collectLayer4Effects(
           const w = wMap.get(bfId);
           if (!w || w.phasedOut) return;
           addUnique(w.subtypes, 'Spirit');
+          w.canonicalTypeLine = null;
+        },
+      });
+    }
+    if (srcNotes.includes('__curious_colossus:1')) {
+      effects.push({
+        id: `L4_curious_colossus_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: 'Curious Colossus',
+        description: 'Becomes a Coward in addition to its other types.',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+        requiresSourceAbilities: false,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          addUnique(w.subtypes, 'Coward');
           w.canonicalTypeLine = null;
         },
       });
@@ -1844,6 +1886,74 @@ function collectLayer4Effects(
       }
       continue;
     }
+
+    // Heliod, Sun-Crowned (and Theros mono-white God devotion < 5): "As long as your devotion to white is less than five, Heliod isn't a creature."
+    if (lowerName === 'heliod, sun-crowned') {
+      const devW = computeLayerDevotion(state, src.instance.controllerId, 'W');
+      if (devW < 5) {
+        effects.push({
+          id: `L4_heliod_devotion_${bfId}`,
+          layer: '4',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: `Not a creature while devotion to white (${devW}) is less than 5.`,
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: () => [bfId],
+          apply: (wMap) => {
+            const w = wMap.get(bfId);
+            if (!w || w.phasedOut) return;
+            w.cardTypes = w.cardTypes.filter((t) => t !== 'Creature');
+            w.canonicalTypeLine = null;
+            w.layer4StrippedCreature = true;
+          },
+        });
+      }
+      continue;
+    }
+
+    // Don Andres, the Renegade (Layer 4): Each creature you control but don't own is a Pirate in addition to its other types.
+    if (lowerName === 'don andres, the renegade') {
+      effects.push({
+        id: `L4_don_andres_pirate_${bfId}`,
+        layer: '4',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: "Each creature you control but don't own is a Pirate in addition to its other types.",
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) =>
+          state.zones.battlefield.filter((id) => {
+            const w = wMap.get(id);
+            return Boolean(
+              w &&
+                !w.phasedOut &&
+                isWorkingCreature(w) &&
+                w.instance.controllerId === src.instance.controllerId &&
+                w.instance.ownerId !== src.instance.controllerId
+            );
+          }),
+        apply: (wMap) => {
+          for (const id of state.zones.battlefield) {
+            const w = wMap.get(id);
+            if (
+              !w ||
+              w.phasedOut ||
+              !isWorkingCreature(w) ||
+              w.instance.controllerId !== src.instance.controllerId ||
+              w.instance.ownerId === src.instance.controllerId
+            ) {
+              continue;
+            }
+            addUnique(w.subtypes, 'Pirate');
+            w.canonicalTypeLine = null;
+          }
+        },
+      });
+      continue;
+    }
   }
 
   // Instance-local Layer 4 effects: Enduring Vitality returned as Enchantment-only, Beorn's Bear subtype grant, animated creature lands
@@ -2397,6 +2507,56 @@ function collectLayer6Effects(
       });
     }
 
+    // Final Showdown / Azure Beastbinder / Curious Colossus (Layer 6): spell/trigger-created ability removal
+    const l6Notes = src.instance.notes ?? '';
+    if (
+      l6Notes.includes(`__abilities_removed_eot:${state.turnNumber}`) ||
+      l6Notes.includes('__abilities_removed_until_next_turn:') ||
+      l6Notes.includes('__curious_colossus:1')
+    ) {
+      effects.push({
+        id: `L6_f2_remove_abilities_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: l6Notes.includes('__curious_colossus:1')
+          ? 'Curious Colossus'
+          : l6Notes.includes('__abilities_removed_until_next_turn:')
+            ? 'Azure Beastbinder'
+            : 'Final Showdown',
+        description: 'Loses all abilities.',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+        requiresSourceAbilities: false,
+        canCauseDependency: true,
+        getAffectedIds: () => [bfId],
+        apply: (wMap) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          w.abilitiesRemoved = true;
+          w.keywords.clear();
+          w.producedMana = [];
+          w.layerGrantedMana = [];
+        },
+      });
+    }
+    if (l6Notes.includes('__indestructible_until_next_turn:')) {
+      effects.push({
+        id: `L6_f2_indestr_next_turn_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: 'Indestructible Until Next Turn',
+        description: 'Has indestructible until your next turn.',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 3 },
+        requiresSourceAbilities: false,
+        canCauseDependency: false,
+        getAffectedIds: () => [bfId],
+        apply: (wMap) => {
+          const w = wMap.get(bfId);
+          if (!w || w.phasedOut) return;
+          addKeywordToWorking(w, 'Indestructible');
+        },
+      });
+    }
+
     // Manual Tabletop Layer 6 "Loses All Abilities" override MUST participate in Layer 6 dependency resolution
     // so stripping abilities from static granters (e.g. Avacyn, Angel of Hope) suppresses their grants!
     if (hasManualAbilitiesRemoved(src.instance, state.turnNumber)) {
@@ -2740,6 +2900,135 @@ function collectLayer6Effects(
           }
         },
       });
+      continue;
+    }
+
+    // Don Andres, the Renegade (Layer 6): stolen creatures have Menace and Deathtouch
+    if (lowerName === 'don andres, the renegade') {
+      effects.push({
+        id: `L6_don_andres_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: "Creatures you control but don't own have menace and deathtouch.",
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) =>
+          state.zones.battlefield.filter((id) => {
+            const w = wMap.get(id);
+            return Boolean(
+              w &&
+                !w.phasedOut &&
+                isWorkingCreature(w) &&
+                w.instance.controllerId === src.instance.controllerId &&
+                w.instance.ownerId !== src.instance.controllerId
+            );
+          }),
+        apply: (wMap) => {
+          for (const id of state.zones.battlefield) {
+            const w = wMap.get(id);
+            if (
+              !w ||
+              w.phasedOut ||
+              !isWorkingCreature(w) ||
+              w.instance.controllerId !== src.instance.controllerId ||
+              w.instance.ownerId === src.instance.controllerId
+            ) {
+              continue;
+            }
+            addKeywordToWorking(w, 'Menace');
+            addKeywordToWorking(w, 'Deathtouch');
+          }
+        },
+      });
+      continue;
+    }
+
+    // Elvish Champion (Layer 6): Other Elf creatures have forestwalk.
+    if (lowerName === 'elvish champion') {
+      effects.push({
+        id: `L6_elvish_champion_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Other Elf creatures have forestwalk.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) =>
+          state.zones.battlefield.filter((id) => {
+            if (id === bfId) return false;
+            const w = wMap.get(id);
+            return Boolean(
+              w &&
+                !w.phasedOut &&
+                isWorkingCreature(w) &&
+                (w.subtypes.some((s) => s.toLowerCase() === 'elf') || w.keywords.has('changeling'))
+            );
+          }),
+        apply: (wMap) => {
+          for (const id of state.zones.battlefield) {
+            if (id === bfId) continue;
+            const w = wMap.get(id);
+            if (!w || w.phasedOut || !isWorkingCreature(w)) continue;
+            if (w.subtypes.some((s) => s.toLowerCase() === 'elf') || w.keywords.has('changeling')) {
+              addKeywordToWorking(w, 'Forestwalk');
+            }
+          }
+        },
+      });
+      continue;
+    }
+
+    // Codsworth, Handy Helper (Layer 6): Commanders you control have ward {2}.
+    if (lowerName === 'codsworth, handy helper') {
+      effects.push({
+        id: `L6_codsworth_ward_${bfId}`,
+        layer: '6',
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        description: 'Commanders you control have ward {2}.',
+        timestamp: src.timestamp,
+        requiresSourceAbilities: true,
+        canCauseDependency: false,
+        getAffectedIds: (wMap) =>
+          state.zones.battlefield.filter((id) => {
+            const w = wMap.get(id);
+            return Boolean(w && !w.phasedOut && w.instance.controllerId === src.instance.controllerId && w.instance.isCommander);
+          }),
+        apply: (wMap) => {
+          for (const id of state.zones.battlefield) {
+            const w = wMap.get(id);
+            if (!w || w.phasedOut || w.instance.controllerId !== src.instance.controllerId || !w.instance.isCommander) continue;
+            addKeywordToWorking(w, 'Ward {2}');
+          }
+        },
+      });
+      continue;
+    }
+
+    // Kefka, Dancing Mad (Layer 6): During your turn, Kefka has indestructible.
+    if (lowerName === 'kefka, dancing mad') {
+      const activePlayerId = state.players[state.activePlayerIndex]?.id;
+      if (activePlayerId === src.instance.controllerId) {
+        effects.push({
+          id: `L6_kefka_indestr_${bfId}`,
+          layer: '6',
+          sourceInstanceId: bfId,
+          sourceName: src.activeName,
+          description: 'During your turn, Kefka has indestructible.',
+          timestamp: src.timestamp,
+          requiresSourceAbilities: true,
+          canCauseDependency: false,
+          getAffectedIds: () => [bfId],
+          apply: (wMap) => {
+            const w = wMap.get(bfId);
+            if (!w || w.phasedOut) return;
+            addKeywordToWorking(w, 'Indestructible');
+          },
+        });
+      }
       continue;
     }
 
@@ -4074,6 +4363,11 @@ function evaluateCdaStarValue(
     }
   }
 
+  // Daxos, Blessed by the Sun: toughness is equal to your devotion to white
+  if (lowerName === 'daxos, blessed by the sun' || /toughness is equal to your devotion to white/i.test(oracle)) {
+    return computeLayerDevotion(state, controllerId, 'W');
+  }
+
   return null;
 }
 
@@ -4176,6 +4470,34 @@ function applyLayer7bBasePT(state: GameState, working: Map<string, WorkingCardSt
         matches: (t) => !t.phasedOut && t.instance.instanceId === bfId,
         description: 'Sets base power and toughness to 1/1 until end of turn.',
       });
+    }
+    // Curious Colossus (Layer 7b): permanent base P/T 1/1
+    if ((src.instance.notes ?? '').includes('__curious_colossus:1')) {
+      setters.push({
+        sourceInstanceId: bfId,
+        sourceName: 'Curious Colossus',
+        timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+        setPower: 1,
+        setToughness: 1,
+        matches: (t) => !t.phasedOut && t.instance.instanceId === bfId,
+        description: 'Sets base power and toughness to 1/1 (Curious Colossus).',
+      });
+    }
+    // Azure Beastbinder (Layer 7b): base P/T 2/2 until next turn
+    const basePtNext = getStringNoteTag(src.instance.notes, '__base_pt_until_next_turn');
+    if (basePtNext) {
+      const m = basePtNext.match(/^(\d+)\/(\d+)@/);
+      if (m) {
+        setters.push({
+          sourceInstanceId: bfId,
+          sourceName: 'Azure Beastbinder',
+          timestamp: { turn: state.turnNumber, order: state.zones.battlefield.length + src.bfIndex + 1 },
+          setPower: parseInt(m[1], 10),
+          setToughness: parseInt(m[2], 10),
+          matches: (t) => !t.phasedOut && t.instance.instanceId === bfId,
+          description: `Sets base power and toughness to ${m[1]}/${m[2]} until next turn.`,
+        });
+      }
     }
 
     if (src.instance.faceDown) continue;
@@ -4913,6 +5235,38 @@ function applyLayer7cModifiersAndCounters(
             (scope === 'all creatures' || t.instance.controllerId !== src.instance.controllerId),
         });
       }
+    }
+
+    // Don Andres, the Renegade (Layer 7c): stolen creatures get +2/+2
+    if (lowerName === 'don andres, the renegade') {
+      mods.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        powerDelta: 2,
+        toughnessDelta: 2,
+        matches: (t) =>
+          !t.phasedOut &&
+          isWorkingCreature(t) &&
+          t.instance.controllerId === src.instance.controllerId &&
+          t.instance.ownerId !== src.instance.controllerId,
+      });
+    }
+
+    // Elvish Champion (Layer 7c): Other Elf creatures get +1/+1
+    if (lowerName === 'elvish champion') {
+      mods.push({
+        sourceInstanceId: bfId,
+        sourceName: src.activeName,
+        timestamp: src.timestamp,
+        powerDelta: 1,
+        toughnessDelta: 1,
+        matches: (t) =>
+          !t.phasedOut &&
+          t.instance.instanceId !== bfId &&
+          isWorkingCreature(t) &&
+          (t.subtypes.some((s) => s.toLowerCase() === 'elf') || t.keywords.has('changeling')),
+      });
     }
   }
 

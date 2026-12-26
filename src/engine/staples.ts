@@ -2,6 +2,7 @@ import type { CardData, CompiledCardEffect, ManaColor } from '@/types';
 import { getCommandersTop1000Effects } from './commandersTop1000';
 import { getCommandersTop2000Effects } from './commandersTop2000';
 import { getFdtomlinNonCreatureEffects } from './fdtomlinNonCreatures';
+import { getFdtomlinSpellsCreaturesAEffects } from './fdtomlinSpellsCreaturesA';
 import { getExtraScriptedStapleEffects } from './staplesExtra';
 import { getTop2000StapleEffects } from './staplesTop2000';
 import { getTop500StapleEffects } from './staplesTop500';
@@ -664,9 +665,10 @@ export function getScriptedStapleEffects(card: CardData): CompiledCardEffect[] |
     ];
   }
 
-  // Fallback to expanded EDHREC staples, Wave F1 non-creatures & Top-2,100 Commanders registries
+  // Fallback to Wave F1 non-creatures, Wave F2 spells & creatures A-L, expanded EDHREC staples & Top-2,100 Commanders registries
   return (
     getFdtomlinNonCreatureEffects(card) ??
+    getFdtomlinSpellsCreaturesAEffects(card) ??
     getExtraScriptedStapleEffects(card) ??
     getTop500StapleEffects(card) ??
     getTop2000StapleEffects(card) ??

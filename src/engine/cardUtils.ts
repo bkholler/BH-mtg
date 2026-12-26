@@ -1109,6 +1109,12 @@ const GLOBAL_LAYER_EFFECT_NAMES = new Set<string>([
   'cursed mirror',
   'indestructibility',
   'minas morgul, dark fortress',
+  'heliod, sun-crowned',
+  'daxos, blessed by the sun',
+  'don andres, the renegade',
+  'elvish champion',
+  'kefka, dancing mad',
+  'codsworth, handy helper',
 ]);
 
 const LAYER_ORACLE_PATTERN =
@@ -1268,7 +1274,12 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             inst.notes.includes('__whacker_p') ||
             inst.notes.includes('__chosen_land_type:') ||
             inst.notes.includes('__granted_subtypes:') ||
-            inst.notes.includes('__pt_equals_own_lands:1')))
+            inst.notes.includes('__pt_equals_own_lands:1') ||
+            inst.notes.includes('curious_colossus:') ||
+            inst.notes.includes('abilities_removed_eot:') ||
+            inst.notes.includes('abilities_removed_until_next_turn:') ||
+            inst.notes.includes('base_pt_until_next_turn:') ||
+            inst.notes.includes('indestructible_until_next_turn:')))
       ) {
         return true;
       }
@@ -1314,7 +1325,12 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             perm.notes.includes('__whacker_p') ||
             perm.notes.includes('__chosen_land_type:') ||
             perm.notes.includes('__granted_subtypes:') ||
-            perm.notes.includes('__pt_equals_own_lands:1'))
+            perm.notes.includes('__pt_equals_own_lands:1') ||
+            perm.notes.includes('curious_colossus:') ||
+            perm.notes.includes('abilities_removed_eot:') ||
+            perm.notes.includes('abilities_removed_until_next_turn:') ||
+            perm.notes.includes('base_pt_until_next_turn:') ||
+            perm.notes.includes('indestructible_until_next_turn:'))
       )
     ) {
       return true;
@@ -1392,6 +1408,9 @@ export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
             perm.notes.includes('__granted_subtypes:') ||
             perm.notes.includes('__pt_equals_own_lands:1') ||
             perm.notes.includes('abilities_removed') ||
+            perm.notes.includes('curious_colossus:') ||
+            perm.notes.includes('base_pt_until_next_turn:') ||
+            perm.notes.includes('indestructible_until_next_turn:') ||
             perm.notes.includes('dress_down') ||
             perm.notes.includes('elk'))
       )

@@ -951,6 +951,10 @@ export function getManaSourceInfo(
     isLandCard &&
     ((layerChars?.subtypes ?? []).some((s) => s.toLowerCase() === 'island') ||
       /\bisland\b/i.test(effectiveTypeLineLower));
+  const isSwampLand =
+    isLandCard &&
+    ((layerChars?.subtypes ?? []).some((s) => s.toLowerCase() === 'swamp') ||
+      /\bswamp\b/i.test(effectiveTypeLineLower));
 
   const applyHighTideIfIsland = (info: ManaSourceInfo | null): ManaSourceInfo | null => {
     if (!info) return null;
@@ -965,6 +969,29 @@ export function getManaSourceInfo(
           res = {
             ...res,
             highTideBonusBlue: (res.highTideBonusBlue ?? 0) + htCount,
+          };
+        }
+      }
+    }
+    if (isSwampLand) {
+      // Crypt Ghast: "Whenever you tap a Swamp for mana, add an additional {B}."
+      let ghastCount = 0;
+      for (const bfId of state.zones.battlefield) {
+        const perm = state.cards[bfId];
+        if (!perm || isPhasedOut(perm) || perm.faceDown || perm.controllerId !== playerId) continue;
+        if (resolvedBoardLayerMap?.[bfId]?.abilitiesRemoved) continue;
+        if ((resolvedBoardLayerMap?.[bfId]?.activeName ?? perm.card.name).trim().toLowerCase() === 'crypt ghast') {
+          ghastCount += 1;
+        }
+      }
+      if (ghastCount > 0) {
+        if (res.colors.length === 1 && res.colors[0] === 'B' && !res.producesMultiBundle) {
+          res = { ...res, amount: res.amount + ghastCount };
+        } else {
+          const extraBs: ManaColor[] = Array(ghastCount).fill('B');
+          res = {
+            ...res,
+            bonusMana: [...(res.bonusMana ?? []), ...extraBs],
           };
         }
       }
