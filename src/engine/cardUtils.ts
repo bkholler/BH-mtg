@@ -1266,7 +1266,33 @@ function getCardStaticFlags(card: CardData): CardStaticFlags {
  * manual keyword removals, or P/T switches).
  * Preserves 100% exact Layer 1–7 semantics while avoiding O(B^3) work on ordinary boards!
  */
+function hasElspethSunsChampionEmblem(state: GameState): boolean {
+  for (let i = 0; i < state.players.length; i++) {
+    const p = state.players[i];
+    if (p.eliminated) continue;
+    if (p.emblems?.some((e) => e.id === 'emblem_elspeth_suns_champion')) return true;
+    for (let j = 0; j < p.commanders.length; j++) {
+      const cmd = state.cards[p.commanders[j]];
+      if (cmd?.notes && cmd.notes.includes('emblem_elspeth_suns_champion:')) return true;
+    }
+    const gy = state.zones.graveyards[p.id];
+    if (gy) {
+      for (let j = 0; j < gy.length; j++) {
+        const c = state.cards[gy[j]];
+        if (c?.notes && c.notes.includes('emblem_elspeth_suns_champion:')) return true;
+      }
+    }
+  }
+  const bf = state.zones.battlefield;
+  for (let i = 0; i < bf.length; i++) {
+    const perm = state.cards[bf[i]];
+    if (perm?.notes && perm.notes.includes('emblem_elspeth_suns_champion:')) return true;
+  }
+  return false;
+}
+
 export function hasActiveLayerEffects(state: GameState, instanceId?: string): boolean {
+  if (hasElspethSunsChampionEmblem(state)) return true;
   if (instanceId) {
     const inst = state.cards[instanceId];
     if (inst) {
@@ -1315,6 +1341,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             inst.notes.includes('base_pt_until_next_turn:') ||
             inst.notes.includes('indestructible_eot:') ||
             inst.notes.includes('indestructible_until_next_turn:') ||
+            inst.notes.includes('kws_until_next_turn:') ||
             inst.notes.includes('__weeping_angel_not_creature_eot:') ||
             inst.notes.includes('__sorceress_queen_eot:') ||
             inst.notes.includes('__pupu_base_pow_eot:') ||
@@ -1371,6 +1398,7 @@ export function hasActiveLayerEffects(state: GameState, instanceId?: string): bo
             perm.notes.includes('base_pt_until_next_turn:') ||
             perm.notes.includes('indestructible_eot:') ||
             perm.notes.includes('indestructible_until_next_turn:') ||
+            perm.notes.includes('kws_until_next_turn:') ||
             perm.notes.includes('__weeping_angel_not_creature_eot:') ||
             perm.notes.includes('__sorceress_queen_eot:') ||
             perm.notes.includes('__pupu_base_pow_eot:') ||
@@ -1409,6 +1437,7 @@ const PURE_LAND_SUBTYPE_LAYER_NAMES = new Set([
  * affect creature toughness, damage, indestructible, deathtouch, planeswalker loyalty, or abilities!
  */
 export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
+  if (hasElspethSunsChampionEmblem(state)) return true;
   const bf = state.zones.battlefield;
   const cards = state.cards;
   let hasPureLandSubtypeSource = false;
@@ -1456,6 +1485,7 @@ export function hasActiveSbaRelevantLayerEffects(state: GameState): boolean {
             perm.notes.includes('base_pt_until_next_turn:') ||
             perm.notes.includes('indestructible_eot:') ||
             perm.notes.includes('indestructible_until_next_turn:') ||
+            perm.notes.includes('kws_until_next_turn:') ||
             perm.notes.includes('dress_down') ||
             perm.notes.includes('elk'))
       )

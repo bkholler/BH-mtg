@@ -1416,6 +1416,7 @@ export function getRequiredTargetForExtendedScriptId(
   | 'any_graveyard_creature'
   | 'any'
   | 'own_creature'
+  | 'player'
   | null {
   if (
     scriptId === 'snakeskin_veil' ||
@@ -1473,6 +1474,9 @@ export function getRequiredTargetForExtendedScriptId(
   }
   if (scriptId === 'copy_target_spell') {
     return 'spell';
+  }
+  if (scriptId === 'exile_graveyard:target_player' || scriptId === 'exile_graveyard:target_players_graveyard') {
+    return 'player';
   }
   return null;
 }
