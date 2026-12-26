@@ -70,11 +70,20 @@ import {
   type ExtendedRuntimeCallbacks,
 } from './runtimeHandlers';
 import {
+  executeFdtomlinWaveF2Handler,
+  fireF2CreatureDamagedHooks,
+  getRequiredTargetForF2ScriptId,
+  getTurnNoncombatDamageToOpponents,
+  HANDLED_F2_SCRIPT_IDS,
+  recordNoncombatDamageToOpponent,
+} from './fdtomlinSpellsCreaturesA';
+import {
   appendLog,
   canTargetPermanent,
   canTargetPlayer,
   checkWinCondition,
   eliminatePlayer,
+  playerCantWinGame,
   getCardsDrawnThisTurn,
   getDescendedThisTurn,
   getInstantSorceriesCastThisTurn,
@@ -575,6 +584,51 @@ export const IMPLEMENTED_V4_STATIC_ABILITIES: ReadonlySet<string> = new Set<stri
   'toughness_damage',
   'galazeth_artifact_mana',
   'mmmenon_artifact_mana',
+  // Wave F2 `fdtomlin` live static mechanics
+  'splice_onto_arcane',
+  'aftermath',
+  'elusive_otter_evasion',
+  'spree',
+  'foil_alt_cost',
+  'lovestruck_beast_attack_cond',
+  'phyrexian_purge_life_cost',
+  'adventure_creature',
+  'foretell_3_b',
+  'cast_only_opp_combat',
+  'tiered',
+  'archetype_of_courage',
+  'azure_beastbinder_evasion',
+  'body_of_knowledge_dmg_draw',
+  'chandras_incinerator_noncombat',
+  'cloud_midgar_doubler',
+  'codsworth_commander_ward',
+  'crypt_ghast_swamp_mana',
+  'daxos_devotion_toughness',
+  'delney_evasion',
+  'don_andres_anthem',
+  'elvish_champion_lord',
+  'elvish_mariner_scry',
+  'emberwilde_captain_monarch',
+  'feasting_troll_king_gy',
+  'flumph_dmg_draw',
+  'fog_bank_prevent',
+  'freestrider_lookout_crime',
+  'gideons_avenger_tap',
+  'grand_arbiter_tax',
+  'hardbristle_bandit_crime',
+  'cant_lose_opps_cant_win',
+  'second_spell_cost_reduce_1',
+  'cant_be_blocked_by_more_than_one',
+  'hungering_hydra_dmg_counters',
+  'interceptor_gy_attack',
+  'ravenous',
+  'kefka_own_turn_indestructible',
+  'laelia_exile_counter',
+  'locke_skulk',
+  'magus_of_the_moat',
+  'malignus_cda_unpreventable',
+  'market_gnome_craft_exile',
+  'masako_tapped_block',
 ]);
 
 /** True if a `v4:static:ability:<slug>` is backed by genuine live runtime behavior. */
@@ -1200,6 +1254,9 @@ function isRecognizedInnerScriptId(scriptId: string, depth = 0): boolean {
   }
   if (trimmed.startsWith('v4:noop:')) {
     return trimmed.slice('v4:noop:'.length).trim().length > 0;
+  }
+  if (trimmed.startsWith('f2:')) {
+    return HANDLED_F2_SCRIPT_IDS.has(trimmed);
   }
   if (trimmed.startsWith('v4:')) {
     const cmd = trimmed.split(':')[1] ?? '';
@@ -3301,6 +3358,7 @@ const LAYER_HANDLED_CDA_PATTERNS: readonly RegExp[] = [
   /differently named lands you control/i,
   /permanents of the chosen color your opponents control/i,
   /equal to the number of (?:white|blue|black|red|green) permanents (?:you control|on the battlefield)/i,
+  /toughness is equal to your devotion to white/i,
 ];
 
 const LAYER_NON_TRIBE_CDA_NOUNS = new Set([
@@ -5540,11 +5598,9 @@ export function evaluateDynamicCostReduction(
       } else if (/amount\s+of\s+life\s+you\s+gained\s+this\s+turn/i.test(xPhrase)) {
         reduction += Math.max(0, state.turnStats?.lifeGainedByPlayer?.[player.id] ?? 0);
       } else if (/noncombat\s+damage\s+dealt\s+to\s+your\s+opponents\s+this\s+turn/i.test(xPhrase)) {
-        let oppLost = 0;
-        for (const p of state.players) {
-          if (p.id !== player.id) oppLost += Math.max(0, state.turnStats?.lifeLostByPlayer?.[p.id] ?? 0);
+        if (!skipExt) {
+          reduction += getTurnNoncombatDamageToOpponents(state, player.id);
         }
-        reduction += oppLost;
       } else if (/cards\s+in\s+your\s+graveyard\s+that\s+are\s+instant/i.test(xPhrase)) {
         reduction += (state.zones.graveyards[player.id] ?? []).filter((id) => {
           const c = state.cards[id];
@@ -5857,6 +5913,9 @@ export function getRequiredTargetForDynamicScriptId(
   scriptId: string
 ): DynamicRequiredTargetKind | null {
   if (!scriptId) return null;
+  if (scriptId.startsWith('f2:')) {
+    return getRequiredTargetForF2ScriptId(scriptId);
+  }
 
   // Combinators
   if (scriptId.startsWith('v4:multi:')) {
@@ -6793,6 +6852,7 @@ export function handleNoncombatCreatureDamageHooks(
   cb: DynamicRuntimeCallbacks
 ): void {
   if (amount <= 0 || damagedInst.zone !== 'battlefield' || damagedInst.faceDown) return;
+  fireF2CreatureDamagedHooks(state, damagedInst, amount, events);
   const low = damagedInst.card.name.trim().toLowerCase();
   if (low !== 'stuffy doll' && low !== 'apex altisaur') return;
   if (hasActiveLayerEffects(state, damagedInst.instanceId)) {
@@ -6974,6 +7034,7 @@ function dealDamageToPlayer(
   if (sourceInstanceId) cb.onSpiritLinkDamage?.(state, sourceInstanceId, rep.finalAmount, events);
   cb.onSunDropletDamage?.(state, targetPlayer.id, rep.finalAmount, events);
   applyDynamicNoMercyAndDissipation(state, sourceInstanceId, targetPlayer.id, events, cb);
+  recordNoncombatDamageToOpponent(state, controllerId, targetPlayer.id, rep.finalAmount, events);
   return rep.finalAmount;
 }
 
@@ -8883,12 +8944,13 @@ function executeImpulse(
           : state.players.filter((p) => p.id === controllerId && !p.eliminated);
 
   let exiled = 0;
+  const batchKeys = new Set<string>();
   for (const p of players) {
     for (let i = 0; i < amount; i++) {
       const topId = state.zones.libraries[p.id]?.[0];
       if (!topId) break;
       const inst = state.cards[topId];
-      moveCardToZone(state, topId, 'exile', { events });
+      moveCardToZone(state, topId, 'exile', { events, batchedGyLeaveKeys: batchKeys });
       if (inst && inst.zone === 'exile') {
         setInternalTag(inst, 'impulse_playable', `${controllerId}@${state.turnNumber + 1}`);
       }
@@ -9547,6 +9609,9 @@ function executeDynamicInternal(
   depth: number
 ): boolean {
   if (!scriptId || depth > 10) return false;
+  if (scriptId.startsWith('f2:')) {
+    return executeFdtomlinWaveF2Handler(state, scriptId, stackItem, events, cb);
+  }
   const controllerId = stackItem.controllerId;
   const controller = state.players.find((p) => p.id === controllerId);
   if (!controller) return false;
@@ -10025,6 +10090,8 @@ function executeDynamicInternal(
           c.tempToughnessMod += pt.toughness;
           if (kws.length > 0) {
             c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+            c.counters['__temp_kw_turn'] = state.turnNumber;
+            c.counters['__temp_kw_seq'] = state.actionSequence;
           }
           if (grantsUnblockable) {
             setInternalTag(c, 'unblockable_eot', '1');
@@ -11937,7 +12004,7 @@ function executeDynamicInternal(
 
       case 'simic_ascendancy_upkeep': {
         if (!sourceInst || sourceInst.zone !== 'battlefield') return true;
-        if ((sourceInst.counters['growth'] ?? 0) >= 20) {
+        if ((sourceInst.counters['growth'] ?? 0) >= 20 && !playerCantWinGame(state, controllerId)) {
           state.status = 'finished';
           state.winnerId = controllerId;
           const msg = `${controller.name} wins the game with Simic Ascendancy (20+ growth counters)!`;
@@ -12007,7 +12074,7 @@ function executeDynamicInternal(
           if (!c || isPhasedOut(c) || c.controllerId !== controllerId) continue;
           if (lm?.[bid] ? lm[bid].isArtifact : isArtifact(c.card)) ownArts++;
         }
-        if (ownArts >= 20) {
+        if (ownArts >= 20 && !playerCantWinGame(state, controllerId)) {
           state.status = 'finished';
           state.winnerId = controllerId;
           const msg = `${controller.name} wins the game with Hellkite Tyrant (${ownArts} artifacts)!`;
@@ -12212,10 +12279,18 @@ function executeDynamicInternal(
       }
 
       case 'high_tide': {
-        // High Tide: do NOT dump fake mana immediately on cast; mark active turn flag!
-        const anchor = sourceInst ?? getPlayerTagAnchor(state, controllerId);
+        // High Tide: stack multiple resolutions on the same turn (`${turn}:${count}`) so each copy adds +{U} per Island!
+        const anchor = getStablePlayerTagAnchor(state, controllerId) ?? sourceInst ?? getPlayerTagAnchor(state, controllerId);
         if (anchor) {
-          setInternalTag(anchor, 'high_tide_turn', String(state.turnNumber));
+          const turnStr = String(state.turnNumber);
+          const prevRaw = getInternalTagValue(anchor, 'high_tide_turn');
+          let prevCount = 0;
+          if (prevRaw === turnStr) {
+            prevCount = 1;
+          } else if (prevRaw && prevRaw.startsWith(`${turnStr}:`)) {
+            prevCount = parseInt(prevRaw.slice(turnStr.length + 1), 10) || 0;
+          }
+          setInternalTag(anchor, 'high_tide_turn', `${turnStr}:${prevCount + 1}`);
         }
         events.push('High Tide active until end of turn: Islands add an additional {U} when tapped for mana.');
         return true;
@@ -12952,6 +13027,8 @@ function executeDynamicInternal(
         emitTrigger(cb, state, 'sacrifice', { sourceInstanceId: serpent.instanceId, actorPlayerId: controllerId }, events);
         if (sourceInst && sourceInst.zone === 'battlefield') {
           sourceInst.tempGrantedKeywords = Array.from(new Set([...(sourceInst.tempGrantedKeywords ?? []), 'Indestructible']));
+          sourceInst.counters['__temp_kw_turn'] = state.turnNumber;
+          sourceInst.counters['__temp_kw_seq'] = state.actionSequence;
         }
         return true;
       }
@@ -13568,6 +13645,8 @@ function executeDynamicInternal(
         moveCardToZone(state, human.instanceId, 'hand', { events });
         if (sourceInst && sourceInst.zone === 'battlefield') {
           sourceInst.tempGrantedKeywords = Array.from(new Set([...(sourceInst.tempGrantedKeywords ?? []), 'Indestructible']));
+          sourceInst.counters['__temp_kw_turn'] = state.turnNumber;
+          sourceInst.counters['__temp_kw_seq'] = state.actionSequence;
         }
         events.push(`Kogla returns ${human.card.name} to hand and gains indestructible until end of turn.`);
         return true;
@@ -15508,6 +15587,8 @@ function executeDynamicInternal(
             .find((c) => c && !isPhasedOut(c) && c.controllerId === controllerId && isCritter(c));
         if (target) {
           target.tempGrantedKeywords = Array.from(new Set([...(target.tempGrantedKeywords ?? []), 'Indestructible']));
+          target.counters['__temp_kw_turn'] = state.turnNumber;
+          target.counters['__temp_kw_seq'] = state.actionSequence;
           events.push(`Swarmyard regenerates ${target.card.name}.`);
         }
         return true;
@@ -15830,7 +15911,7 @@ function executeDynamicInternal(
       }
 
       case 'felidar_sovereign': {
-        if (controller.life >= 40) {
+        if (controller.life >= 40 && !playerCantWinGame(state, controllerId)) {
           state.status = 'finished';
           state.winnerId = controllerId;
           state.winnerIds = [controllerId];
@@ -16724,6 +16805,8 @@ function executeDynamicInternal(
         const tgt = findTargetPermanentForFilter(state, stackItem.targets, controllerId, stackItem.sourceInstanceId, 'own_creature', false);
         if (tgt) {
           tgt.tempGrantedKeywords = Array.from(new Set([...(tgt.tempGrantedKeywords ?? []), 'Indestructible']));
+          tgt.counters['__temp_kw_turn'] = state.turnNumber;
+          tgt.counters['__temp_kw_seq'] = state.actionSequence;
           setInternalTag(tgt, 'strength_of_will_turn', String(state.turnNumber));
           events.push(`Strength of Will grants ${tgt.card.name} indestructible and damage-to-+1/+1-counters until end of turn.`);
         }
@@ -16835,7 +16918,7 @@ function executeDynamicInternal(
       }
 
       case 'triskaidekaphile_upkeep': {
-        if ((state.zones.hands[controllerId]?.length ?? 0) === 13) {
+        if ((state.zones.hands[controllerId]?.length ?? 0) === 13 && !playerCantWinGame(state, controllerId)) {
           state.status = 'finished';
           state.winnerId = controllerId;
           state.winnerIds = [controllerId];
@@ -17560,6 +17643,8 @@ function executeDynamicInternal(
             const c = state.cards[id];
             if (c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card)) {
               c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), 'Indestructible']));
+              c.counters['__temp_kw_turn'] = state.turnNumber;
+              c.counters['__temp_kw_seq'] = state.actionSequence;
             }
           }
         }
@@ -20117,6 +20202,8 @@ function executeDynamicInternal(
       c.tempToughnessMod += pt.toughness;
       if (kws.length > 0) {
         c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+        c.counters['__temp_kw_turn'] = state.turnNumber;
+        c.counters['__temp_kw_seq'] = state.actionSequence;
       }
     }
     return true;
@@ -20127,7 +20214,11 @@ function executeDynamicInternal(
     const grantsUnblockable = kws.some((k) => k.toLowerCase() === 'unblockable');
     const affected = collectAffectedPermanentsForScope(state, controllerId, stackItem, subj, false);
     for (const c of affected) {
-      c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+      if (kws.length > 0) {
+        c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+        c.counters['__temp_kw_turn'] = state.turnNumber;
+        c.counters['__temp_kw_seq'] = state.actionSequence;
+      }
       if (grantsUnblockable) setInternalTag(c, 'unblockable_eot', '1');
     }
     return true;

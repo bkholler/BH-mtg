@@ -133,6 +133,14 @@ export interface ZoneTriggerHooks {
     events: string[],
     batchedGyLeaveKeys?: Set<string>
   ) => void;
+  /** Hook fired when a card is put into exile from a player's library or graveyard (e.g. Laelia, the Blade Reforged). */
+  onExiledFromLibOrGy?: (
+    state: GameState,
+    ownerId: string,
+    fromZone: ZoneType,
+    events: string[],
+    batchedKeys?: Set<string>
+  ) => void;
   /** Hook fired when a permanent returns to the battlefield via internal zone cleanup (e.g. Sheltered by Ghosts LTB). */
   onEnteredBattlefield?: (
     state: GameState,
@@ -2124,6 +2132,8 @@ export function moveCardToZone(
       for (const [ck, cv] of Object.entries(card.counters)) {
         if (!ck.startsWith('__') && cv > 0) countersCopy[ck] = cv;
       }
+      const lkiKws = getEffectiveKeywords(state, instanceId, bfLayerMap);
+      const lkiEtbSeq = getInternalTagValue(card, 'etb_seq') ?? undefined;
       lkiSnapshot = {
         power: lkiPt ? Math.max(0, lkiPt.power) : Math.max(0, parseStatNumber(card.card.power)),
         toughness: lkiPt ? Math.max(0, lkiPt.toughness) : Math.max(0, parseStatNumber(card.card.toughness)),
@@ -2134,6 +2144,8 @@ export function moveCardToZone(
         activeFaceIndex: card.activeFaceIndex ?? 0,
         controllerId: previousControllerId,
         counters: Object.keys(countersCopy).length > 0 ? countersCopy : undefined,
+        keywords: lkiKws.length > 0 ? lkiKws : [],
+        etbSeq: lkiEtbSeq,
       };
     }
   }
@@ -2218,10 +2230,12 @@ export function moveCardToZone(
         ltbReanimateSacHostId = prevAttachedTo;
       }
     }
-    // Collect any permanents exiled "until this permanent leaves the battlefield" (e.g. Sheltered by Ghosts)
+    // Collect any permanents exiled "until this permanent leaves the battlefield" (e.g. Sheltered by Ghosts, Deputy of Detention)
+    const leavingEtbSeq = getInternalTagValue(card, 'etb_seq');
     for (const exId of state.zones.exile) {
       const exCard = state.cards[exId];
-      if (exCard && getInternalTagValue(exCard, 'exiled_until_leaves') === instanceId) {
+      const exLink = exCard ? getInternalTagValue(exCard, 'exiled_until_leaves') : null;
+      if (exLink === instanceId || (leavingEtbSeq && exLink === `${instanceId}@${leavingEtbSeq}`)) {
         ltbExileReturns.push(exId);
       }
     }
@@ -2501,16 +2515,40 @@ export function moveCardToZone(
     }
   }
 
-  // Clear stale `exiled_until_leaves`, `exiled_by_gisa` & Madness castability whenever a card leaves exile (CR 400.7)
+  // Clear stale `exiled_until_leaves`, `exiled_by_gisa`, `airbend_cast_cost`, `foretold_by`, `on_adventure` & Madness castability whenever a card leaves exile (CR 400.7)
   if (fromZone === 'exile' && replacedZone !== 'exile') {
     removeInternalTag(card, 'exiled_until_leaves');
     removeInternalTag(card, 'exiled_by_gisa');
+    removeInternalTag(card, 'angel_serenity_exiled_by');
+    removeInternalTag(card, 'airbend_cast_cost');
+    removeInternalTag(card, 'foretold_by');
+    removeInternalTag(card, 'on_adventure');
     removeInternalTag(card, 'madness_castable_turn');
     removeInternalTag(card, 'madness_owner');
   }
-  // Clear delayed `grave_betrayal_pending` whenever a card leaves the graveyard before end step (CR 400.7)
+  // Clear delayed `grave_betrayal_pending`, `liesa_return_end_step`, `locke_castable` whenever a card leaves the graveyard (CR 400.7)
   if (fromZone === 'graveyard' && replacedZone !== 'graveyard') {
     removeInternalTag(card, 'grave_betrayal_pending');
+    removeInternalTag(card, 'liesa_return_end_step');
+    removeInternalTag(card, 'locke_castable');
+  }
+  // Clear battlefield-only Wave F2 continuous effect & per-turn object tags on departure (CR 400.7)
+  if (fromZone === 'battlefield' && replacedZone !== 'battlefield') {
+    removeInternalTag(card, 'curious_colossus');
+    removeInternalTag(card, 'abilities_removed_eot');
+    removeInternalTag(card, 'abilities_removed_until_next_turn');
+    removeInternalTag(card, 'base_pt_until_next_turn');
+    removeInternalTag(card, 'indestructible_eot');
+    removeInternalTag(card, 'indestructible_until_next_turn');
+    removeInternalTag(card, 'monstrous');
+    removeInternalTag(card, 'fomo_triggered_turn');
+    removeInternalTagsByPrefix(card, 'fomo_atk_t');
+    removeInternalTagsByPrefix(card, 'crime_used_t');
+    removeInternalTagsByPrefix(card, 'deep_gnome_t');
+    removeInternalTagsByPrefix(card, 'harvestrite_res_t');
+    if (replacedZone !== 'graveyard') {
+      removeInternalTag(card, 'end_blaze_watch');
+    }
   }
 
   const runLtbExileAndReanimateCleanup = (): void => {
@@ -2828,6 +2866,8 @@ export function moveCardToZone(
     removeInternalTag(card, 'cast_colors_spent');
     removeInternalTag(card, 'cavern_uncounterable');
     removeInternalTag(card, 'mistrise_uncounterable');
+    removeInternalTag(card, 'casting_adventure');
+    removeInternalTag(card, 'aftermath_cast');
     if (finalZone !== 'battlefield') {
       removeInternalTag(card, 'cast_dash_turn');
       removeInternalTag(card, 'cast_blitz_turn');
@@ -2835,6 +2875,8 @@ export function moveCardToZone(
       removeInternalTag(card, 'squad_paid');
       removeInternalTag(card, 'gift_promised');
       removeInternalTag(card, 'gift_pending_kind');
+      removeInternalTag(card, 'cast_from_hand');
+      removeInternalTag(card, 'evoke_cast');
     }
   }
 
@@ -2871,6 +2913,19 @@ export function moveCardToZone(
       state,
       instanceId,
       card.ownerId,
+      options.events ?? [],
+      options.batchedGyLeaveKeys
+    );
+  }
+  if (
+    (fromZone === 'library' || fromZone === 'graveyard') &&
+    finalZone === 'exile' &&
+    !options.isManualOverride
+  ) {
+    zoneTriggerHooks?.onExiledFromLibOrGy?.(
+      state,
+      card.ownerId,
+      fromZone,
       options.events ?? [],
       options.batchedGyLeaveKeys
     );
@@ -3179,6 +3234,66 @@ export function eliminatePlayer(
   }
 }
 
+/** CR 101.2 / 104.3a: Check if `playerId` controls Herald of Eternal Dawn, Platinum Angel, or equipped Cloudsteel Kirin ("You can't lose the game"). */
+export function playerCantLoseGame(
+  state: GameState,
+  playerId: string,
+  layerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+): boolean {
+  const resolvedLm =
+    layerMap !== undefined
+      ? layerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  for (const bfId of state.zones.battlefield) {
+    const inst = state.cards[bfId];
+    if (!inst || isPhasedOut(inst) || inst.faceDown) continue;
+    if (resolvedLm?.[bfId]?.abilitiesRemoved) continue;
+    const low = (resolvedLm?.[bfId]?.activeName ?? inst.card.name).trim().toLowerCase();
+    if ((low === 'herald of eternal dawn' || low === 'platinum angel') && inst.controllerId === playerId) {
+      return true;
+    }
+    if (low === 'cloudsteel kirin' && inst.attachedTo) {
+      const host = state.cards[inst.attachedTo];
+      if (host && host.zone === 'battlefield' && !isPhasedOut(host) && host.controllerId === playerId) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** CR 101.2: Check if any opponent of `playerId` controls Herald of Eternal Dawn, Platinum Angel, or equipped Cloudsteel Kirin ("your opponents can't win the game"). */
+export function playerCantWinGame(
+  state: GameState,
+  playerId: string,
+  layerMap?: ReturnType<typeof evaluateContinuousEffects> | null
+): boolean {
+  const resolvedLm =
+    layerMap !== undefined
+      ? layerMap
+      : hasActiveLayerEffects(state)
+        ? evaluateContinuousEffects(state, { battlefieldOnly: true })
+        : null;
+  for (const bfId of state.zones.battlefield) {
+    const inst = state.cards[bfId];
+    if (!inst || isPhasedOut(inst) || inst.faceDown) continue;
+    if (resolvedLm?.[bfId]?.abilitiesRemoved) continue;
+    const low = (resolvedLm?.[bfId]?.activeName ?? inst.card.name).trim().toLowerCase();
+    if ((low === 'herald of eternal dawn' || low === 'platinum angel') && inst.controllerId !== playerId) {
+      return true;
+    }
+    if (low === 'cloudsteel kirin' && inst.attachedTo) {
+      const host = state.cards[inst.attachedTo];
+      if (host && host.zone === 'battlefield' && !isPhasedOut(host) && host.controllerId !== playerId) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /** Check and apply win condition for multiplayer (2+ players) or solo concession/elimination. */
 export function checkWinCondition(state: GameState, events: string[]): boolean {
   if (state.status === 'finished') return true;
@@ -3198,6 +3313,9 @@ export function checkWinCondition(state: GameState, events: string[]): boolean {
   }
 
   if (alive.length <= 1) {
+    if (alive.length === 1 && playerCantWinGame(state, alive[0].id)) {
+      return false;
+    }
     state.status = 'finished';
     state.completedAt = new Date().toISOString();
     if (alive.length === 1) {
@@ -3234,6 +3352,12 @@ export function runStateBasedActions(
     // 1. Player elimination checks: life <= 0 (704.5a), deck-out (704.5b), poison >= threshold (704.5c), commander damage >= 21 (704.6c)
     for (const player of state.players) {
       if (player.eliminated) continue;
+      if (playerCantLoseGame(state, player.id)) {
+        if (player.eliminatedReason === 'deck_out') {
+          player.eliminatedReason = undefined;
+        }
+        continue;
+      }
 
       if (player.eliminatedReason === 'deck_out') {
         eliminatePlayer(state, player, 'deck_out', events);
@@ -3398,6 +3522,8 @@ export function runStateBasedActions(
         for (const [ck, cv] of Object.entries(dyingInst.counters)) {
           if (!ck.startsWith('__') && cv > 0) countersCopy[ck] = cv;
         }
+        const preKws = getEffectiveKeywords(state, d.id, layerMap);
+        const preEtbSeq = getInternalTagValue(dyingInst, 'etb_seq') ?? undefined;
         preDeathLkiMap.set(d.id, {
           power: lkiPt ? Math.max(0, lkiPt.power) : Math.max(0, parseStatNumber(dyingInst.card.power)),
           toughness: lkiPt ? Math.max(0, lkiPt.toughness) : Math.max(0, parseStatNumber(dyingInst.card.toughness)),
@@ -3408,6 +3534,8 @@ export function runStateBasedActions(
           activeFaceIndex: dyingInst.activeFaceIndex ?? 0,
           controllerId: d.prevCtrl,
           counters: Object.keys(countersCopy).length > 0 ? countersCopy : undefined,
+          keywords: preKws.length > 0 ? preKws : [],
+          etbSeq: preEtbSeq,
         });
       }
 

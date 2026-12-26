@@ -30,6 +30,11 @@ import {
   isSorcery,
 } from './cardUtils';
 import { evaluateCardCharacteristics, evaluateContinuousEffects } from './layers';
+import {
+  fireF2CreatureDamagedHooks,
+  getTurnNoncombatDamageToOpponents,
+  recordNoncombatDamageToOpponent,
+} from './fdtomlinSpellsCreaturesA';
 import { parseManaCost } from './mana';
 import {
   applyCounterReplacements,
@@ -48,6 +53,7 @@ import {
   getSpellCopiesCreatedThisTurn,
   getStablePlayerTagAnchor,
   hasNonlandLeftThisTurn,
+  playerCantWinGame,
   moveCardToZone,
   recordCreatureDamagedBySource,
   recordSpellCopyCreatedThisTurn,
@@ -107,6 +113,7 @@ function handleExtNoncombatCreatureDamageHooks(
   cb?: ExtendedRuntimeCallbacks
 ): void {
   if (amount <= 0 || damagedInst.zone !== 'battlefield' || damagedInst.faceDown) return;
+  fireF2CreatureDamagedHooks(state, damagedInst, amount, events ?? []);
   const low = damagedInst.card.name.trim().toLowerCase();
   if (low !== 'stuffy doll' && low !== 'apex altisaur') return;
   if (hasActiveLayerEffects(state, damagedInst.instanceId)) {
@@ -254,6 +261,10 @@ function applyExtPlayerDamage(
     targetPlayer.life += lifeRep.finalDelta;
     recordTurnLifeChange(state, targetPlayer.id, lifeRep.finalDelta);
     if (cb && events) emitLoseLifeIfNegative(cb, state, targetPlayer.id, lifeRep.finalDelta, events);
+  }
+  const srcCtrlId = sourceId ? state.cards[sourceId]?.controllerId : undefined;
+  if (srcCtrlId && events) {
+    recordNoncombatDamageToOpponent(state, srcCtrlId, targetPlayer.id, rep.finalAmount, events);
   }
   return rep.finalAmount;
 }
@@ -938,6 +949,8 @@ export function getExtendedSpellCostReduction(
       const pt = getEffectivePowerToughness(state, id, evalMap);
       if (pt) reduction += Math.max(0, pt.power);
     }
+  } else if (nameLower === "chandra's incinerator") {
+    reduction += getTurnNoncombatDamageToOpponents(state, player.id);
   }
 
   // Battlefield static cost reducers controlled by player (or global like Helm of Awakening)
@@ -945,7 +958,7 @@ export function getExtendedSpellCostReduction(
     const perm = state.cards[id];
     if (!perm || isPhasedOut(perm) || perm.faceDown) continue;
     if (evalMap?.[id]?.abilitiesRemoved) continue;
-    const pName = perm.card.name.toLowerCase();
+    const pName = (evalMap?.[id]?.activeName ?? perm.card.name).toLowerCase();
     const isOwn = perm.controllerId === player.id;
 
     if (pName === 'helm of awakening') {
@@ -973,6 +986,13 @@ export function getExtendedSpellCostReduction(
     if (pName === 'nightscape familiar') {
       // Blue spells and red spells you cast cost {1} less to cast.
       if (colors.includes('U') || colors.includes('R')) {
+        reduction += 1;
+      }
+      continue;
+    }
+    if (pName === 'highspire bell-ringer') {
+      // The second spell you cast each turn costs {1} less to cast.
+      if ((player.cardsCastThisTurn ?? 0) === 1) {
         reduction += 1;
       }
       continue;
@@ -1474,6 +1494,8 @@ export function executeExtendedScriptedHandler(
       c.tempToughnessMod += dt;
       if (kws.length > 0) {
         c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), ...kws]));
+        c.counters['__temp_kw_turn'] = state.turnNumber;
+        c.counters['__temp_kw_seq'] = state.actionSequence;
       }
     }
     const msg = `${stackItem.cardName} grants ${kws.join(', ') || `${ptStr}`} to ${affected.length} permanent(s) until end of turn.`;
@@ -3311,6 +3333,8 @@ export function executeExtendedScriptedHandler(
         if (c && !isPhasedOut(c) && c.controllerId === controllerId && isCreature(c.card) && (c.counters['+1/+1'] ?? 0) > 0) {
           count++;
           c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), 'Indestructible']));
+          c.counters['__temp_kw_turn'] = state.turnNumber;
+          c.counters['__temp_kw_seq'] = state.actionSequence;
         }
       }
       if (count > 0) cb.drawCards(state, controllerId, count, events);
@@ -4113,6 +4137,8 @@ export function executeExtendedScriptedHandler(
         const c = state.cards[id];
         if (c && !isPhasedOut(c) && c.controllerId === controllerId) {
           c.tempGrantedKeywords = Array.from(new Set([...(c.tempGrantedKeywords ?? []), 'Indestructible']));
+          c.counters['__temp_kw_turn'] = state.turnNumber;
+          c.counters['__temp_kw_seq'] = state.actionSequence;
         }
       }
     } else if (mode === 'abrade') {
@@ -4128,6 +4154,8 @@ export function executeExtendedScriptedHandler(
           c.tempGrantedKeywords = Array.from(
             new Set([...(c.tempGrantedKeywords ?? []), 'Flying', 'Vigilance', 'Double strike', 'Lifelink', 'Indestructible'])
           );
+          c.counters['__temp_kw_turn'] = state.turnNumber;
+          c.counters['__temp_kw_seq'] = state.actionSequence;
         }
       }
     } else if (mode === 'rakdos_charm') {
@@ -4503,7 +4531,7 @@ export function executeExtendedScriptedHandler(
         events.push(msg);
         appendLog(state, 'ability', msg, { actorPlayerId: controllerId, cardName: "Thassa's Oracle" });
       }
-      if (dev >= lib.length) {
+      if (dev >= lib.length && !playerCantWinGame(state, controllerId)) {
         state.winnerIds = [controllerId];
         state.status = 'finished';
         const winMsg = `${controller.name} wins the game via Thassa's Oracle (devotion ${dev} >= library ${lib.length})!`;

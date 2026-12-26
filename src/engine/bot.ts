@@ -1687,6 +1687,7 @@ function canBotPayActivatedEffect(
   sortedManaSources?: readonly ManaSourceInfo[]
 ): boolean {
   if (eff.timing !== 'activated') return false;
+  if (perm.zone !== 'battlefield') return false;
   if (!effectBelongsToActiveFace(perm, eff, compileCard(perm.card).effects)) return false;
   if (eff.id.startsWith('ext_act:')) {
     const parts = eff.id.split(':');
@@ -2065,12 +2066,27 @@ function computeBotBlockers(
     const priorCmdDmg = attackingPlayer && isCommander ? (bot.commanderDamageTaken[atk.attackerId] ?? 0) : 0;
     const isCmdLethal = attackingPlayer && isCommander && priorCmdDmg + playerDmg >= cmdThreshold;
     const isPoisonLethal = attackingPlayer && poison > 0 && bot.poison + poison >= poisonThreshold;
-    const maxOnePerAttacker = state.zones.battlefield.some((aid) => {
-      const a = state.cards[aid];
-      if (!a || isPhasedOut(a) || a.faceDown || a.attachedTo !== atk.attackerId) return false;
-      if (boardLayerMap?.[aid]?.abilitiesRemoved) return false;
-      return a.card.name.trim().toLowerCase() === 'alpha authority';
-    });
+    const atkCardInst = state.cards[atk.attackerId];
+    const maxOnePerAttacker =
+      state.zones.battlefield.some((aid) => {
+        const a = state.cards[aid];
+        if (!a || isPhasedOut(a) || a.faceDown || a.attachedTo !== atk.attackerId) return false;
+        if (boardLayerMap?.[aid]?.abilitiesRemoved) return false;
+        const nLow = a.card.name.trim().toLowerCase();
+        return (
+          nLow === 'alpha authority' ||
+          /(?:enchanted|equipped)\s+creature[^.\n]*\bcan't\s+be\s+blocked\s+by\s+more\s+than\s+one\s+creature\b/i.test(
+            getActiveOracleLower(a)
+          )
+        );
+      }) ||
+      Boolean(
+        atkCardInst &&
+          !atkCardInst.faceDown &&
+          !st?.abilitiesRemoved &&
+          (atkCardInst.card.name.trim().toLowerCase() === 'hungering hydra' ||
+            /can't be blocked by more than one creature/.test(st?.activeOracleLower ?? getActiveOracleLower(atkCardInst)))
+      );
     return {
       atk,
       attackerId: atk.attackerId,
@@ -2122,6 +2138,74 @@ function computeBotBlockers(
       });
     })();
 
+  const activeAtkId = state.players[state.activePlayerIndex]?.id;
+  const oppsMustBlock =
+    Boolean(activeAtkId && activeAtkId !== bot.id) &&
+    Object.values(state.cards).some(
+      (c) => getInternalTagValue(c, 'opps_must_block_turn') === `${activeAtkId}@${state.turnNumber}`
+    );
+
+  const finalizeBlocks = (
+    chosen: Array<{ blockerId: string; blockingAttackerId: string }>
+  ): Array<{ blockerId: string; blockingAttackerId: string }> => {
+    if (!oppsMustBlock) return chosen;
+    const used = new Set(chosen.map((b) => b.blockerId));
+    const counts = new Map<string, number>();
+    for (const b of chosen) {
+      counts.set(b.blockingAttackerId, (counts.get(b.blockingAttackerId) ?? 0) + 1);
+    }
+    const result = [...chosen];
+    if (maxOneBlocker) {
+      if (result.length === 0) {
+        for (const a of atkMeta) {
+          if (a.menace) continue;
+          const cand = (legalBlockersByAttacker.get(a.attackerId) ?? []).find((bid) => !used.has(bid));
+          if (cand) {
+            result.push({ blockerId: cand, blockingAttackerId: a.attackerId });
+            break;
+          }
+        }
+      }
+      return result;
+    }
+    const unused = sortedBlockersAsc.filter((bid) => !used.has(bid));
+    for (const bid of unused) {
+      if (used.has(bid)) continue;
+      const directAtk = atkMeta.find((a) => {
+        if (!canBlock(bid, a.attackerId)) return false;
+        const cur = counts.get(a.attackerId) ?? 0;
+        if (a.maxOnePerAttacker && cur >= 1) return false;
+        if (a.menace && cur === 0) return false;
+        return true;
+      });
+      if (directAtk) {
+        result.push({ blockerId: bid, blockingAttackerId: directAtk.attackerId });
+        used.add(bid);
+        counts.set(directAtk.attackerId, (counts.get(directAtk.attackerId) ?? 0) + 1);
+        continue;
+      }
+      const menaceAtk = atkMeta.find((a) => {
+        if (!a.menace || a.maxOnePerAttacker) return false;
+        if ((counts.get(a.attackerId) ?? 0) > 0) return false;
+        if (!canBlock(bid, a.attackerId)) return false;
+        return unused.some((other) => other !== bid && !used.has(other) && canBlock(other, a.attackerId));
+      });
+      if (menaceAtk) {
+        const partner = unused.find(
+          (other) => other !== bid && !used.has(other) && canBlock(other, menaceAtk.attackerId)
+        )!;
+        result.push(
+          { blockerId: bid, blockingAttackerId: menaceAtk.attackerId },
+          { blockerId: partner, blockingAttackerId: menaceAtk.attackerId }
+        );
+        used.add(bid);
+        used.add(partner);
+        counts.set(menaceAtk.attackerId, 2);
+      }
+    }
+    return result;
+  };
+
   if (maxOneBlocker) {
     // Only single non-Menace blocks are legal! Pick the single best block.
     const sorted = [...atkMeta]
@@ -2142,16 +2226,16 @@ function computeBotBlockers(
           return !sim.dyingBlockerIds.includes(bid) || sim.attackerDies;
         }) ?? ((isLethalIncoming && a.attackingPlayer) || a.isCmdLethal ? cands[0] : undefined);
       if (fav) {
-        return [{ blockerId: fav, blockingAttackerId: a.attackerId }];
+        return finalizeBlocks([{ blockerId: fav, blockingAttackerId: a.attackerId }]);
       }
     }
-    return [];
+    return finalizeBlocks([]);
   }
 
   // TIER 1: CASUAL — Only blocks to survive or prevent direct lethal; skips complex favorable trades/double-blocks
   if (difficulty === 'casual') {
     if (!isLethalIncoming) {
-      return [];
+      return finalizeBlocks([]);
     }
     const sorted = [...atkMeta]
       .filter((a) => a.attackingPlayer)
@@ -2192,7 +2276,7 @@ function computeBotBlockers(
         if (sim.damageToPlayer === 0) remainingPoison -= a.poison;
       }
     }
-    return blocks;
+    return finalizeBlocks(blocks);
   }
 
   // TIER 2: STANDARD — Balanced favorable blocking + Menace double-blocks + chump when lethal
@@ -2209,8 +2293,7 @@ function computeBotBlockers(
         (bid) => !usedBlockers.has(bid)
       );
       if (candidates.length === 0) continue;
-      if (a.menace && a.maxOnePerAttacker) continue;
-      if (a.menace && candidates.length < 2) continue;
+      if (a.menace && (a.maxOnePerAttacker || candidates.length < 2)) continue;
 
       if (a.menace) {
         if ((isLethalIncoming && a.attackingPlayer) || a.isCmdLethal || a.power >= 4) {
@@ -2241,7 +2324,7 @@ function computeBotBlockers(
         usedBlockers.add(chosenBlocker);
       }
     }
-    return blocks;
+    return finalizeBlocks(blocks);
   }
 
   // TIER 3: COMPETITIVE — Sharp combat math: kills/survives/gang-blocks + incremental lethal prevention
@@ -2376,7 +2459,7 @@ function computeBotBlockers(
       if (unusedCands.length === 0) continue;
 
       if (a.menace && currentAssigned.length === 0) {
-        if (unusedCands.length < 2) continue;
+        if (a.maxOnePerAttacker || unusedCands.length < 2) continue;
         const pair = [unusedCands[0], unusedCands[1]];
         const nextSim = simulateCombatBlock(ctx, a.attackerId, pair);
         const saved =
@@ -2466,7 +2549,7 @@ function computeBotBlockers(
       blocks.push({ blockerId, blockingAttackerId: attackerId });
     }
   }
-  return blocks;
+  return finalizeBlocks(blocks);
 }
 
 /**

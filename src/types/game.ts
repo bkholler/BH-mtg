@@ -46,6 +46,8 @@ export interface CardLastKnownInfo {
   activeFaceIndex: number;
   controllerId: string;
   counters?: Record<string, number>;
+  keywords?: string[];
+  etbSeq?: string;
 }
 
 /** Runtime instance of a card (or token) inside an active game. */

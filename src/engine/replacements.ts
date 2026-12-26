@@ -392,10 +392,21 @@ export function getActiveCombatFogSource(state: GameState): string | null {
 function isDamageUnpreventable(
   state: GameState,
   computed: Record<string, ComputedCardCharacteristics>,
-  isCombat = false
+  isCombat = false,
+  sourceInstanceId: string | null = null
 ): boolean {
   const extended = state as GameState & { damageCantBePreventedThisTurn?: boolean };
   if (extended.damageCantBePreventedThisTurn === true) return true;
+
+  // Malignus: "Damage that would be dealt by this creature can't be prevented."
+  if (sourceInstanceId) {
+    const srcInst = state.cards[sourceInstanceId];
+    const srcComp = computed[sourceInstanceId];
+    if (srcInst && !srcInst.faceDown && !isPhasedOut(srcInst) && !srcComp?.abilitiesRemoved) {
+      const sLow = (srcComp?.activeName ?? srcInst.card.name).trim().toLowerCase();
+      if (sLow === 'malignus') return true;
+    }
+  }
 
   for (const bfId of state.zones.battlefield) {
     const inst = state.cards[bfId];
@@ -645,6 +656,8 @@ const DAMAGE_REPLACEMENT_BF_NAMES = new Set([
   'spiked corridor',
   'torture pit',
   'sword of wealth and power',
+  'fog bank',
+  'malignus',
 ]);
 
 const LIFE_REPLACEMENT_BF_NAMES = new Set([
@@ -669,6 +682,7 @@ const ENTERED_TAPPED_BF_NAMES = new Set([
   'frozen aether',
   'loxodon gatekeeper',
   'authority of the consuls',
+  "kinjalli's sunwing",
   'thalia, heretic cathar',
   'root maze',
   'mycosynth lattice',
@@ -1640,7 +1654,9 @@ export function applyDamageReplacements(
           n.includes('comeuppance_turn:') ||
           n.includes('judgment_of_alexander_turn:') ||
           n.includes('judgment_alex_turn:') ||
-          n.includes('jeska_triple_combat:'))
+          n.includes('jeska_triple_combat:') ||
+          n.includes('prevent_all_dmg_player_turn:') ||
+          n.includes('prevent_combat_dmg_player_pws_turn:'))
     );
   });
   if (!battlefieldHasAnyNamed(state, DAMAGE_REPLACEMENT_BF_NAMES) && !hasAnyStaggerOrCustomPrev) {
@@ -1679,7 +1695,7 @@ export function applyDamageReplacements(
     includeInstanceIds: sourceInstanceId ? [sourceInstanceId] : undefined,
   });
   const activePerms = getActiveBattlefieldPermanents(state, computed);
-  const unpreventable = isDamageUnpreventable(state, computed, isCombat);
+  const unpreventable = isDamageUnpreventable(state, computed, isCombat, sourceInstanceId);
 
   // 1. Prevention effects on original target (CR 615 & CR 616.1: affected player chooses prevention
   //    like Teferi's Protection / The One Ring / Glacial Chasm / Solitary Confinement / Fog BEFORE
@@ -1756,6 +1772,34 @@ export function applyDamageReplacements(
           prevented: true,
           appliedSources: ['Protection'],
         };
+      }
+    }
+
+    // Fog Bank: Prevent all combat damage that would be dealt to and dealt by this creature.
+    if (isCombat) {
+      if (target.kind === 'creature') {
+        const tInst = state.cards[target.id];
+        if (
+          tInst &&
+          !tInst.faceDown &&
+          !isPhasedOut(tInst) &&
+          !computed[target.id]?.abilitiesRemoved &&
+          (computed[target.id]?.activeName ?? tInst.card.name).trim().toLowerCase() === 'fog bank'
+        ) {
+          return { finalAmount: 0, prevented: true, appliedSources: ['Fog Bank'] };
+        }
+      }
+      if (sourceInstanceId) {
+        const sInst = state.cards[sourceInstanceId];
+        if (
+          sInst &&
+          !sInst.faceDown &&
+          !isPhasedOut(sInst) &&
+          !computed[sourceInstanceId]?.abilitiesRemoved &&
+          (computed[sourceInstanceId]?.activeName ?? sInst.card.name).trim().toLowerCase() === 'fog bank'
+        ) {
+          return { finalAmount: 0, prevented: true, appliedSources: ['Fog Bank'] };
+        }
       }
     }
 
@@ -1897,6 +1941,25 @@ export function applyDamageReplacements(
             prevented: true,
             appliedSources: ['Judgment of Alexander'],
           };
+        }
+      }
+      // Riot Control: prevent all damage that would be dealt to caster this turn
+      const riotTag = readInternalTag(notes, 'prevent_all_dmg_player_turn');
+      if (riotTag !== null && riotTag.endsWith(`@${turnStr}`)) {
+        const riotPlayerId = riotTag.split('@')[0];
+        if (target.kind === 'player' && target.id === riotPlayerId) {
+          return { finalAmount: 0, prevented: true, appliedSources: ['Riot Control'] };
+        }
+      }
+      // Take the Bait: prevent all combat damage that would be dealt to caster and planeswalkers they control this turn
+      const baitTag = readInternalTag(notes, 'prevent_combat_dmg_player_pws_turn');
+      if (isCombat && baitTag !== null && baitTag.endsWith(`@${turnStr}`)) {
+        const baitPlayerId = baitTag.split('@')[0];
+        if (
+          (target.kind === 'player' && target.id === baitPlayerId) ||
+          (target.kind === 'creature' && targetPrevIsPw && targetInstPrev?.controllerId === baitPlayerId)
+        ) {
+          return { finalAmount: 0, prevented: true, appliedSources: ['Take the Bait'] };
         }
       }
     }
@@ -2557,7 +2620,7 @@ export function evaluateEnteredTapped(
         continue;
       }
 
-      if (lowerName === 'authority of the consuls' && isOpponent && isCrea) {
+      if ((lowerName === 'authority of the consuls' || lowerName === "kinjalli's sunwing") && isOpponent && isCrea) {
         appliedSources.push(perm.card.name);
         continue;
       }
