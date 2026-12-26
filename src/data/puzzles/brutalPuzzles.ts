@@ -28,7 +28,7 @@ function lands(
  * - Category 2 (`brutal-07` to `brutal-11`): Self-Targeting, Symmetric Stax & Rules Jujitsu
  * - Category 3 (`brutal-12` to `brutal-17`): Brutal 4-Player Multi-Opponent Math
  */
-export const BRUTAL_PUZZLES: PuzzleDefinition[] = [
+export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
   // =========================================================================
   // CATEGORY 1: COUNTERSPELL BAITING & STACK WARS (brutal-01 to brutal-06)
   // =========================================================================

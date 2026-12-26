@@ -28,8 +28,8 @@ function runCustomLine(puzzle: PuzzleDefinition, actions: GameAction[]) {
 describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', () => {
   it('contains all Hard and Brutal puzzles with unique IDs, rich metadata, and 100% resolved cards in PUZZLE_CARD_CATALOG', () => {
     expect(HARD_PUZZLES.length).toBe(33);
-    expect(BRUTAL_PUZZLES.length).toBeGreaterThanOrEqual(17);
-    expect(ALL_PUZZLES.length).toBe(HARD_PUZZLES.length + BRUTAL_PUZZLES.length);
+    expect(BRUTAL_PUZZLES.length).toBe(33);
+    expect(ALL_PUZZLES.length).toBe(66);
 
     const seenIds = new Set<string>();
     const seenTitles = new Set<string>();
@@ -1010,10 +1010,23 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
         expect(oppState?.eliminated).toBe(false);
       }
 
-      // 1. Passing priority repeatedly without taking puzzle actions must NOT solve the puzzle
+      // 1. Passing priority repeatedly (including resolving cleanup hand-size discard when >7 cards) must NOT solve the puzzle
       let idleState = initial;
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 40; i++) {
         if (checkPuzzleOutcome(idleState, puzzle) !== 'in_progress') break;
+        if (idleState.pendingChoice && idleState.pendingChoice.playerId === puzzle.player.id) {
+          const minSel = idleState.pendingChoice.minSelections ?? 0;
+          const selectedIds = idleState.pendingChoice.options.slice(0, minSel).map((o) => o.id);
+          const cRes = applyAction(idleState, {
+            type: 'RESOLVE_CHOICE',
+            playerId: puzzle.player.id,
+            choiceId: idleState.pendingChoice.id,
+            selectedIds,
+          });
+          if (!cRes.ok) break;
+          idleState = advanceOpponentPriority(cRes.state, puzzle.player.id).state;
+          continue;
+        }
         const res = applyAction(idleState, { type: 'PASS_PRIORITY', playerId: puzzle.player.id });
         if (!res.ok) break;
         idleState = advanceOpponentPriority(res.state, puzzle.player.id).state;

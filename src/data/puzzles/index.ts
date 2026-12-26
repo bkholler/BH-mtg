@@ -1,10 +1,18 @@
 import type { DailyPuzzleSet, PuzzleDefinition } from '@/types';
 import { HARD_PUZZLES } from './hardPuzzles';
-import { BRUTAL_PUZZLES } from './brutalPuzzles';
+import { BRUTAL_PUZZLES_CORE } from './brutalPuzzles';
+import { BRUTAL_PUZZLES_EXTRA } from './brutalPuzzlesExtra';
 
 export { PUZZLE_CARD_CATALOG, getPuzzleCardLookup, getPuzzleCardByName } from './puzzleCards';
 export { HARD_PUZZLES } from './hardPuzzles';
-export { BRUTAL_PUZZLES } from './brutalPuzzles';
+export { BRUTAL_PUZZLES_CORE } from './brutalPuzzles';
+export { BRUTAL_PUZZLES_EXTRA } from './brutalPuzzlesExtra';
+
+/** Complete Brutal tier library (`brutal-01` through `brutal-33`, 33 engine-verified puzzles). */
+export const BRUTAL_PUZZLES: PuzzleDefinition[] = [
+  ...BRUTAL_PUZZLES_CORE,
+  ...BRUTAL_PUZZLES_EXTRA,
+];
 
 /** Complete library of all Commander puzzles across Hard and Brutal tiers. */
 export const ALL_PUZZLES: PuzzleDefinition[] = [
