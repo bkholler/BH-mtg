@@ -107,11 +107,127 @@
   background-size: auto, 420px 240px, auto, auto, auto;
 }
 
-/* Responsive desktop resizable right sidebar width */
+/* Responsive desktop resizable tabletop panels (lg+ only; preserves compact mobile/tablet layouts untouched) */
 @media (min-width: 1024px) {
   .mtg-right-sidebar {
     width: var(--sidebar-w, 336px);
   }
+
+  .mtg-inspector-preview-img {
+    max-height: var(--inspector-img-max-h, 260px);
+  }
+
+  .mtg-mana-bar {
+    min-height: var(--mana-bar-h, 36px);
+  }
+
+  .mtg-mana-chip {
+    font-size: var(--mana-chip-fs, 11px);
+    padding-inline: var(--mana-chip-px, 8px);
+    padding-block: var(--mana-chip-py, 2px);
+  }
+
+  .mtg-hand-tray {
+    height: var(--hand-tray-h, 178px);
+  }
+
+  .mtg-hand-card-full {
+    width: var(--hand-card-w, 122px);
+  }
+
+  .mtg-hand-card-arena {
+    width: var(--hand-arena-w, 148px);
+  }
+
+  .mtg-hand-card-arena-art {
+    height: var(--hand-arena-art-h, 78px);
+  }
+
+  .mtg-opponents-strip .mtg-opp-mini-preview {
+    max-height: var(--opp-preview-h, 116px);
+  }
+
+  .mtg-opponents-strip[data-opponents-resized='true'] .mtg-opp-mini-preview {
+    height: var(--opp-preview-h, 116px);
+    max-height: var(--opp-preview-h, 116px);
+  }
+
+  .mtg-opponents-strip[data-opponents-compact='true'] .mtg-opp-mini-preview {
+    display: none;
+  }
+
+  .mtg-bf-left-flank[data-custom-width='true'] {
+    width: var(--bf-left-w);
+  }
+
+  .mtg-bf-right-flank {
+    width: var(--bf-right-w, 140px);
+  }
+
+  .mtg-bf-cmd-card {
+    width: clamp(80px, calc(var(--bf-right-w, 140px) - 52px), 176px);
+  }
+
+  .mtg-bf-lands-tray[data-custom-height='true'] {
+    height: var(--bf-lands-h);
+    flex-shrink: 0;
+    overflow-y: auto;
+  }
+
+  .mtg-quad-top-row {
+    flex: var(--quad-top-fr, 50) 1 0%;
+    min-height: 0;
+  }
+
+  .mtg-quad-bottom-row {
+    flex: var(--quad-bottom-fr, 50) 1 0%;
+    min-height: 0;
+  }
+
+  .mtg-quad-two-col {
+    grid-template-columns: var(--quad-col-template, 50fr 50fr);
+    column-gap: 10px;
+  }
+
+  .mtg-quad-two-col-with-handle {
+    grid-template-columns: var(--quad-col-handle-template, 50fr 10px 50fr);
+    column-gap: 0;
+  }
+}
+
+/* Harmonized resize handle affordances across Obsidian Matte & Rustic Wood themes */
+.mtg-resize-handle {
+  position: relative;
+}
+
+.mtg-resize-handle .mtg-resize-grip {
+  color: var(--text-muted);
+}
+
+.mtg-resize-handle:hover,
+.mtg-resize-handle:focus-visible,
+.mtg-resize-handle[data-dragging='true'] {
+  background-color: var(--mtg-accent-soft-bg, rgba(59, 130, 246, 0.22));
+  border-color: var(--mtg-accent-border, rgba(96, 165, 250, 0.55));
+}
+
+.mtg-resize-handle:hover .mtg-resize-grip,
+.mtg-resize-handle:focus-visible .mtg-resize-grip,
+.mtg-resize-handle[data-dragging='true'] .mtg-resize-grip {
+  color: var(--accent-hover);
+}
+
+.mtg-table-canvas[data-table-theme='rustic'] .mtg-resize-handle:hover,
+.mtg-table-canvas[data-table-theme='rustic'] .mtg-resize-handle:focus-visible,
+.mtg-table-canvas[data-table-theme='rustic'] .mtg-resize-handle[data-dragging='true'] {
+  background-color: rgba(232, 170, 91, 0.24);
+  border-color: rgba(232, 188, 118, 0.58);
+}
+
+.mtg-table-canvas[data-table-theme='rustic'] .mtg-resize-handle:hover .mtg-resize-grip,
+.mtg-table-canvas[data-table-theme='rustic'] .mtg-resize-handle:focus-visible .mtg-resize-grip,
+.mtg-table-canvas[data-table-theme='rustic'] .mtg-resize-handle[data-dragging='true'] .mtg-resize-grip {
+  color: #f5d39b;
 }
 
 /* Hide native scrollbars on compact horizontal touch rails (Phase Rail, Opponents, Hand Dock) */

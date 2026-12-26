@@ -6,6 +6,7 @@ import {
   Layers,
   LayoutGrid,
   Monitor,
+  Move,
   OctagonAlert,
   Palette,
   RotateCcw,
@@ -28,12 +29,15 @@ import {
   type TableDisplayPrefs,
   type TableViewPreset,
 } from './displayPrefs';
+import { resetPanelSizes } from './panelLayout';
 
 export interface TableSettingsPopoverProps {
   prefs: TableDisplayPrefs;
   onUpdatePrefs: (patch: Partial<TableDisplayPrefs>) => void;
   onApplyPreset: (preset: TableViewPreset) => void;
   onResetPrefs?: () => void;
+  /** Optional callback to reset all custom resizable tabletop panel dimensions. */
+  onResetPanelSizes?: () => void;
   /** Optional per-player opt-in toggle allowing whitelisted spectators to view this player's hand. */
   allowSpectatorHandView?: boolean;
   onToggleSpectatorHandView?: (allow: boolean) => void;
@@ -50,6 +54,7 @@ export function TableSettingsPopover({
   onUpdatePrefs,
   onApplyPreset,
   onResetPrefs,
+  onResetPanelSizes,
   allowSpectatorHandView = false,
   onToggleSpectatorHandView,
   gameState,
@@ -117,8 +122,17 @@ export function TableSettingsPopover({
     }
   };
 
+  const handleResetPanelSizes = () => {
+    if (onResetPanelSizes) {
+      onResetPanelSizes();
+    } else {
+      resetPanelSizes();
+    }
+  };
+
   const handleResetDefaults = () => {
     onResetPrefs?.();
+    handleResetPanelSizes();
     if (onDispatchAction && myPlayerId) {
       onDispatchAction({
         type: 'SET_PLAYER_PREFERENCES',
@@ -889,6 +903,39 @@ export function TableSettingsPopover({
                 <span>Gameplay SFX</span>
               </button>
             </div>
+          </div>
+
+          {/* 12. Resizable Tabletop Panels */}
+          <div
+            className="space-y-1.5 pt-2 border-t"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <Move className="w-3 h-3" />
+                Panel Sizes
+              </span>
+              <button
+                type="button"
+                onClick={handleResetPanelSizes}
+                className="inline-flex items-center gap-1 rounded px-2 py-1 sm:py-0.5 text-[10px] font-medium cursor-pointer hover:brightness-110"
+                style={{
+                  backgroundColor: 'var(--bg-canvas)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+                title="Restore all resizable tabletop panels to their default sizes"
+              >
+                <RotateCcw className="w-2.5 h-2.5" />
+                Reset Panel Sizes
+              </button>
+            </div>
+            <p className="text-[10px] leading-snug" style={{ color: 'var(--text-muted)' }}>
+              Drag any panel border to resize · Double-click a border to reset.
+            </p>
           </div>
 
           {/* Footer: Reset Defaults */}

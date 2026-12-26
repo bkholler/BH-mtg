@@ -125,6 +125,7 @@ export interface TopControlBarProps {
   onUpdatePrefs: (patch: Partial<TableDisplayPrefs>) => void;
   onApplyPreset: (preset: TableViewPreset) => void;
   onResetPrefs?: () => void;
+  onResetPanelSizes?: () => void;
   onToggleAssist: () => void;
   mobileSidebarTab?: MobileSidebarTab | null;
   onToggleMobileSidebar?: (tab: MobileSidebarTab) => void;
@@ -163,6 +164,7 @@ export function TopControlBar({
   onUpdatePrefs,
   onApplyPreset,
   onResetPrefs,
+  onResetPanelSizes,
   onToggleAssist,
   mobileSidebarTab = null,
   onToggleMobileSidebar,
@@ -1302,6 +1304,7 @@ export function TopControlBar({
             onUpdatePrefs={onUpdatePrefs}
             onApplyPreset={onApplyPreset}
             onResetPrefs={onResetPrefs}
+            onResetPanelSizes={onResetPanelSizes}
             allowSpectatorHandView={allowSpectatorHandView}
             onToggleSpectatorHandView={isSpectator ? undefined : onToggleSpectatorHandView}
             gameState={gameState}

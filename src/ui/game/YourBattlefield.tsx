@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -68,6 +68,8 @@ import {
   type SpellTargetPromptSpec,
 } from './helpers';
 import { PlayerMarkersBar } from './PlayerMarkersBar';
+import { DEFAULT_PANEL_SIZES, PANEL_SIZE_BOUNDS } from './panelLayout';
+import { ResizeHandle } from './ResizeHandle';
 import { SeatPingBubble } from './tablePings';
 
 const EMPTY_ID_SET = new Set<string>();
@@ -138,6 +140,18 @@ export interface YourBattlefieldProps {
   onCardContextMenu?: (e: React.MouseEvent, instance: CardInstance) => void;
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onDispatchAction: (action: GameAction) => void;
+  /** Resizable desktop battlefield zone dimensions & callbacks (Focus layout, lg+). */
+  leftFlankWidth?: number;
+  rightFlankWidth?: number;
+  landsHeight?: number;
+  onResizeLeftFlank?: (width: number) => void;
+  onCommitLeftFlank?: (width: number) => void;
+  onResizeRightFlank?: (width: number) => void;
+  onCommitRightFlank?: (width: number) => void;
+  onResizeLandsHeight?: (height: number) => void;
+  onCommitLandsHeight?: (height: number) => void;
+  onResetFieldZone?: (zone: 'leftFlankWidth' | 'rightFlankWidth' | 'landsHeight') => void;
+  onResizeStateChange?: (active: boolean) => void;
   /** Optional read-only spectator mode flag & active table ping speech bubble for this seat. */
   isSpectator?: boolean;
   activePing?: RoomTablePing | null;
@@ -194,6 +208,17 @@ export function YourBattlefield({
   onCardContextMenu,
   onLibraryContextMenu,
   onDispatchAction,
+  leftFlankWidth = DEFAULT_PANEL_SIZES.leftFlankWidth,
+  rightFlankWidth = DEFAULT_PANEL_SIZES.rightFlankWidth,
+  landsHeight = DEFAULT_PANEL_SIZES.landsHeight,
+  onResizeLeftFlank,
+  onCommitLeftFlank,
+  onResizeRightFlank,
+  onCommitRightFlank,
+  onResizeLandsHeight,
+  onCommitLandsHeight,
+  onResetFieldZone,
+  onResizeStateChange,
   isSpectator = false,
   activePing = null,
 }: YourBattlefieldProps): React.JSX.Element {
@@ -202,6 +227,8 @@ export function YourBattlefield({
   const [dragOverTray, setDragOverTray] = useState<string | null>(null);
   const [dragOverField, setDragOverField] = useState(false);
   const [cardOrder, setCardOrder] = useState<string[]>([]);
+  const leftFlankRef = useRef<HTMLDivElement | null>(null);
+  const landsTrayRef = useRef<HTMLDivElement | null>(null);
 
   const cmdLongPress = useItemTouchLongPress<CardInstance>(
     onCardContextMenu
@@ -1541,15 +1568,25 @@ export function YourBattlefield({
         <div className="min-h-full flex flex-col lg:flex-row gap-1.5 md:gap-2">
           {/* LEFT FLANK: Compact drop-rails when empty, smoothly expanding when populated or dragging (placed below Creatures/Lands on <lg so frontline is immediately visible!) */}
           <div
-            className={`order-2 lg:order-1 ${
-              grouped.artifacts.length === 0 &&
-              grouped.enchantments.length === 0 &&
-              grouped.customGroups.length === 0 &&
-              grouped.other.length === 0 &&
-              !isDraggingBoardCard
-                ? 'lg:w-[138px] xl:w-[148px]'
-                : 'lg:w-[192px] xl:w-[212px]'
-            } shrink-0 grid grid-cols-2 lg:flex lg:flex-col gap-1.5 transition-all`}
+            ref={leftFlankRef}
+            data-testid="bf-left-flank"
+            data-custom-width={leftFlankWidth > 0 ? 'true' : 'false'}
+            style={
+              leftFlankWidth > 0
+                ? ({ '--bf-left-w': `${leftFlankWidth}px` } as React.CSSProperties)
+                : undefined
+            }
+            className={`order-2 lg:order-1 mtg-bf-left-flank ${
+              leftFlankWidth > 0
+                ? ''
+                : grouped.artifacts.length === 0 &&
+                    grouped.enchantments.length === 0 &&
+                    grouped.customGroups.length === 0 &&
+                    grouped.other.length === 0 &&
+                    !isDraggingBoardCard
+                  ? 'lg:w-[138px] xl:w-[148px]'
+                  : 'lg:w-[192px] xl:w-[212px]'
+            } shrink-0 grid grid-cols-2 lg:flex lg:flex-col gap-1.5 transition-colors`}
           >
             {/* Custom Groups (when player tags or drops permanents into custom groups) */}
             {grouped.customGroups.map(([groupName, cards]) => {
@@ -1692,8 +1729,39 @@ export function YourBattlefield({
             )}
           </div>
 
+          {/* Draggable Left Flank <-> Center Arena Vertical Splitter (desktop lg+) */}
+          {onResizeLeftFlank && (
+            <ResizeHandle
+              orientation="vertical"
+              variant="subtle-bar"
+              label="Resize artifacts and enchantments width"
+              title="Drag left or right to resize Artifacts & Enchantments column"
+              value={leftFlankWidth}
+              min={PANEL_SIZE_BOUNDS.leftFlankWidth.min}
+              max={PANEL_SIZE_BOUNDS.leftFlankWidth.max}
+              direction={1}
+              getStartValue={() => {
+                if (leftFlankWidth > 0) return leftFlankWidth;
+                const measured = leftFlankRef.current?.getBoundingClientRect().width ?? 0;
+                if (measured > 0) return Math.round(measured);
+                const hasLeftContent =
+                  grouped.artifacts.length > 0 ||
+                  grouped.enchantments.length > 0 ||
+                  grouped.customGroups.length > 0 ||
+                  grouped.other.length > 0 ||
+                  isDraggingBoardCard;
+                return hasLeftContent ? 212 : 148;
+              }}
+              onChange={onResizeLeftFlank}
+              onCommit={onCommitLeftFlank}
+              onReset={() => onResetFieldZone?.('leftFlankWidth')}
+              onDragStateChange={onResizeStateChange}
+              className="lg:order-2"
+            />
+          )}
+
           {/* CENTER ARENA: Creatures Frontline (ABOVE) + Lands Backline (BELOW) — top priority on mobile/tablet! */}
-          <div className="order-1 lg:order-2 flex-1 min-w-0 flex flex-col justify-between gap-1.5 md:gap-2">
+          <div className="order-1 lg:order-3 flex-1 min-w-0 flex flex-col justify-between gap-1.5 md:gap-2">
             {/* CREATURES FRONTLINE */}
             <div
               {...makeTrayDropHandlers('creatures', { kind: 'zone', zone: 'creatures' })}
@@ -1738,11 +1806,42 @@ export function YourBattlefield({
                 ))}
             </div>
 
+            {/* Draggable Creatures <-> Lands Horizontal Splitter (desktop lg+) */}
+            {onResizeLandsHeight && (
+              <ResizeHandle
+                orientation="horizontal"
+                variant="subtle-bar"
+                label="Resize lands height"
+                title="Drag up or down to resize Lands vs Creatures split"
+                value={landsHeight}
+                min={PANEL_SIZE_BOUNDS.landsHeight.min}
+                max={PANEL_SIZE_BOUNDS.landsHeight.max}
+                direction={-1}
+                getStartValue={() => {
+                  if (landsHeight > 0) return landsHeight;
+                  const measured = landsTrayRef.current?.getBoundingClientRect().height ?? 0;
+                  return measured > 0 ? Math.round(measured) : 124;
+                }}
+                onChange={onResizeLandsHeight}
+                onCommit={onCommitLandsHeight}
+                onReset={() => onResetFieldZone?.('landsHeight')}
+                onDragStateChange={onResizeStateChange}
+              />
+            )}
+
             {/* LANDS BACKLINE (BELOW CREATURES) */}
             <div
+              ref={landsTrayRef}
               {...makeTrayDropHandlers('lands', { kind: 'zone', zone: 'lands' })}
               data-drop-tray="lands"
-              className={`rounded-[var(--radius-md)] p-1.5 md:p-2 mtg-zone-tray flex flex-col gap-1.5 transition-all ${
+              data-testid="bf-lands-tray"
+              data-custom-height={landsHeight > 0 ? 'true' : 'false'}
+              style={
+                landsHeight > 0
+                  ? ({ '--bf-lands-h': `${landsHeight}px` } as React.CSSProperties)
+                  : undefined
+              }
+              className={`rounded-[var(--radius-md)] p-1.5 md:p-2 mtg-zone-tray mtg-bf-lands-tray flex flex-col gap-1.5 transition-colors ${
                 dragOverTray === 'lands' ? 'ring-2 ring-sky-400/80 bg-sky-500/15' : ''
               }`}
             >
@@ -1794,8 +1893,31 @@ export function YourBattlefield({
             </div>
           </div>
 
+          {/* Draggable Center Arena <-> Right Flank Vertical Splitter (desktop lg+) */}
+          {onResizeRightFlank && (
+            <ResizeHandle
+              orientation="vertical"
+              variant="subtle-bar"
+              label="Resize command zone and piles width"
+              title="Drag left or right to resize Command Zone & Piles column"
+              value={rightFlankWidth}
+              min={PANEL_SIZE_BOUNDS.rightFlankWidth.min}
+              max={PANEL_SIZE_BOUNDS.rightFlankWidth.max}
+              direction={-1}
+              onChange={onResizeRightFlank}
+              onCommit={onCommitRightFlank}
+              onReset={() => onResetFieldZone?.('rightFlankWidth')}
+              onDragStateChange={onResizeStateChange}
+              className="lg:order-4"
+            />
+          )}
+
           {/* RIGHT FLANK: Command Zone + Physical Stacked Library Pile + Graveyard & Exile (hidden on <md where Hand Dock shows compact zones for 100% battlefield width!) */}
-          <div className="hidden md:flex order-3 lg:order-3 lg:w-[132px] xl:w-[142px] shrink-0 flex-row lg:flex-col gap-1.5 items-start lg:items-stretch">
+          <div
+            data-testid="bf-right-flank"
+            style={{ '--bf-right-w': `${rightFlankWidth}px` } as React.CSSProperties}
+            className="hidden md:flex order-3 lg:order-5 mtg-bf-right-flank shrink-0 flex-row lg:flex-col gap-1.5 items-start lg:items-stretch"
+          >
             {/* Command Zone */}
             <div className="rounded-[var(--radius-md)] p-1.5 mtg-zone-tray space-y-1 flex-1 lg:flex-none">
               <div className="flex items-center justify-between gap-1">
@@ -1862,7 +1984,7 @@ export function YourBattlefield({
                           clearCardDrag();
                           onCardDragChange?.(null);
                         }}
-                        className={`w-[88px] rounded-[6px] border overflow-hidden flex flex-col transition-all ${
+                        className={`w-[88px] mtg-bf-cmd-card rounded-[6px] border overflow-hidden flex flex-col transition-all ${
                           !isSpectator && inCmdZone
                             ? 'cursor-grab active:cursor-grabbing'
                             : inCmdZone

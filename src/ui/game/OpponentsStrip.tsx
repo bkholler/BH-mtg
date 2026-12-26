@@ -46,6 +46,7 @@ import {
   type DraftAttackTarget,
 } from './helpers';
 import { PlayerMarkersBar } from './PlayerMarkersBar';
+import { DEFAULT_PANEL_SIZES } from './panelLayout';
 import { SeatPingBubble } from './tablePings';
 
 export interface OpponentsStripProps {
@@ -85,6 +86,8 @@ export interface OpponentsStripProps {
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
+  /** Resizable desktop strip target height in px (Focus layout). */
+  stripHeight?: number;
   isSpectator?: boolean;
   activePingsByPlayer?: Record<string, RoomTablePing>;
 }
@@ -157,6 +160,7 @@ export function OpponentsStrip({
   onLibraryContextMenu,
   onOpenZoneViewer,
   onDispatchAction,
+  stripHeight = DEFAULT_PANEL_SIZES.opponentsHeight,
   isSpectator = false,
   activePingsByPlayer,
 }: OpponentsStripProps): React.JSX.Element {
@@ -1084,14 +1088,26 @@ export function OpponentsStrip({
     );
   };
 
+  const opponentPreviewHeight = Math.max(0, stripHeight - 40);
+  const isCompactOpponents = stripHeight <= 84;
+  const isResizedOpponents = stripHeight !== DEFAULT_PANEL_SIZES.opponentsHeight;
+
   return (
     <section
       aria-label="Opponents"
+      data-opponents-compact={isCompactOpponents ? 'true' : 'false'}
+      data-opponents-resized={isResizedOpponents ? 'true' : 'false'}
       onTouchStart={() => {
         lastTouchAtRef.current = Date.now();
       }}
-      className="relative z-20 border-b px-2 py-1 md:px-2.5 md:py-1.5 shrink-0 space-y-1"
-      style={{ borderColor: 'rgba(255, 255, 255, 0.08)' }}
+      className="relative z-20 border-b px-2 py-1 md:px-2.5 md:py-1.5 shrink-0 space-y-1 mtg-opponents-strip"
+      style={
+        {
+          '--opp-strip-h': `${stripHeight}px`,
+          '--opp-preview-h': `${opponentPreviewHeight}px`,
+          borderColor: 'rgba(255, 255, 255, 0.08)',
+        } as React.CSSProperties
+      }
     >
       <div className={`flex flex-nowrap overflow-x-auto no-scrollbar gap-2 pb-0.5 md:pb-0 md:grid md:overflow-visible ${gridColsClass}`}>
         {opponents.map(renderOpponentCard)}

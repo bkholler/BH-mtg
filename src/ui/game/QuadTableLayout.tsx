@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -60,6 +60,8 @@ import {
   type DraftAttackTarget,
 } from './helpers';
 import { PlayerMarkersBar } from './PlayerMarkersBar';
+import { DEFAULT_PANEL_SIZES, PANEL_SIZE_BOUNDS } from './panelLayout';
+import { ResizeHandle } from './ResizeHandle';
 import { SeatPingBubble } from './tablePings';
 import type { PendingCastDraft } from './YourBattlefield';
 
@@ -118,6 +120,16 @@ export interface QuadTableLayoutProps {
   onLibraryContextMenu?: (e: React.MouseEvent, targetPlayerId: string) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
+  /** Resizable desktop Quad row/column split percentages (25..75%, default 50%). */
+  rowSplitPct?: number;
+  colSplitPct?: number;
+  onResizeRowSplit?: (pct: number) => void;
+  onCommitRowSplit?: (pct: number) => void;
+  onResetRowSplit?: () => void;
+  onResizeColSplit?: (pct: number) => void;
+  onCommitColSplit?: (pct: number) => void;
+  onResetColSplit?: () => void;
+  onResizeStateChange?: (active: boolean) => void;
   isSpectator?: boolean;
   activePingsByPlayer?: Record<string, RoomTablePing>;
 }
@@ -179,10 +191,20 @@ export function QuadTableLayout({
   onLibraryContextMenu,
   onOpenZoneViewer,
   onDispatchAction,
+  rowSplitPct = DEFAULT_PANEL_SIZES.quadRowSplitPct,
+  colSplitPct = DEFAULT_PANEL_SIZES.quadColSplitPct,
+  onResizeRowSplit,
+  onCommitRowSplit,
+  onResetRowSplit,
+  onResizeColSplit,
+  onCommitColSplit,
+  onResetColSplit,
+  onResizeStateChange,
   isSpectator = false,
   activePingsByPlayer,
 }: QuadTableLayoutProps): React.JSX.Element {
   const [dragOverZone, setDragOverZone] = useState<string | null>(null);
+  const quadSectionRef = useRef<HTMLElement | null>(null);
   const quadCmdLongPress = useItemTouchLongPress<CardInstance>(
     onCardContextMenu
       ? (cmd, { clientX, clientY }) => {
@@ -1138,25 +1160,103 @@ export function QuadTableLayout({
     );
   };
 
+  const topHasTwoCols = topSeats.length === 2;
+  const bottomHasTwoCols = bottomSeats.length === 2;
+  const putColHandleInBottom = bottomHasTwoCols && Boolean(onResizeColSplit);
+  const putColHandleInTop = !bottomHasTwoCols && topHasTwoCols && Boolean(onResizeColSplit);
+
+  const renderColSplitter = () => (
+    <ResizeHandle
+      orientation="vertical"
+      variant="subtle-bar"
+      label="Resize quad columns split"
+      title="Drag left or right to resize left vs right Quad columns"
+      value={colSplitPct}
+      min={PANEL_SIZE_BOUNDS.quadColSplitPct.min}
+      max={PANEL_SIZE_BOUNDS.quadColSplitPct.max}
+      step={2}
+      largeStep={5}
+      unit="%"
+      direction={1}
+      pixelsToDelta={(deltaPx) => {
+        const width = quadSectionRef.current?.getBoundingClientRect().width || 1000;
+        return (deltaPx / width) * 100;
+      }}
+      onChange={(next) => onResizeColSplit?.(next)}
+      onCommit={onCommitColSplit}
+      onReset={() => onResetColSplit?.()}
+      onDragStateChange={onResizeStateChange}
+      className="w-full h-full"
+    />
+  );
+
   return (
     <section
+      ref={quadSectionRef}
       aria-label="4-Player Full Quad Commander Table"
       className="flex-1 min-h-0 flex flex-col gap-1.5 sm:gap-2 p-1.5 sm:p-2.5 overflow-y-auto lg:overflow-hidden"
       data-layout-mode="quad"
+      data-quad-row-split={rowSplitPct}
+      data-quad-col-split={colSplitPct}
+      style={
+        {
+          '--quad-top-fr': String(rowSplitPct),
+          '--quad-bottom-fr': String(100 - rowSplitPct),
+          '--quad-col-template': `${colSplitPct}fr ${100 - colSplitPct}fr`,
+          '--quad-col-handle-template': `${colSplitPct}fr 10px ${100 - colSplitPct}fr`,
+        } as React.CSSProperties
+      }
     >
       {/* Top Quadrants (Lands on outer top edge, Creatures facing center clash hub) */}
       {topSeats.length > 0 && (
         <div
-          className={`lg:flex-1 lg:min-h-0 grid gap-1.5 sm:gap-2.5 ${
+          data-testid="quad-top-row"
+          className={`mtg-quad-top-row lg:min-h-0 grid gap-1.5 sm:gap-2.5 ${
             topSeats.length === 1
               ? 'grid-cols-1'
               : topSeats.length === 2
-                ? 'grid-cols-1 sm:grid-cols-2'
+                ? putColHandleInTop
+                  ? 'grid-cols-1 sm:grid-cols-2 mtg-quad-two-col-with-handle'
+                  : 'grid-cols-1 sm:grid-cols-2 mtg-quad-two-col'
                 : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3'
           }`}
         >
-          {topSeats.map((p) => renderQuadrant(p, true))}
+          {putColHandleInTop ? (
+            <>
+              {renderQuadrant(topSeats[0], true)}
+              {renderColSplitter()}
+              {renderQuadrant(topSeats[1], true)}
+            </>
+          ) : (
+            topSeats.map((p) => renderQuadrant(p, true))
+          )}
         </div>
+      )}
+
+      {/* Draggable Horizontal Row Split Handle between Top Quadrants & Bottom Quadrants (desktop lg+) */}
+      {topSeats.length > 0 && bottomSeats.length > 0 && onResizeRowSplit && (
+        <ResizeHandle
+          orientation="horizontal"
+          variant="subtle-bar"
+          label="Resize quad rows split"
+          title="Drag up or down to resize top vs bottom Quad rows"
+          value={rowSplitPct}
+          min={PANEL_SIZE_BOUNDS.quadRowSplitPct.min}
+          max={PANEL_SIZE_BOUNDS.quadRowSplitPct.max}
+          step={2}
+          largeStep={5}
+          unit="%"
+          direction={1}
+          pixelsToDelta={(deltaPx) => {
+            const height = quadSectionRef.current?.getBoundingClientRect().height || 600;
+            return (deltaPx / height) * 100;
+          }}
+          onChange={onResizeRowSplit}
+          onCommit={onCommitRowSplit}
+          onReset={() => onResetRowSplit?.()}
+          onDragStateChange={onResizeStateChange}
+          className="-my-1"
+        />
       )}
 
       {/* Central Phase / Stack / Combat Clash Hub (Single canonical Pass button stays in TopControlBar) */}
@@ -1615,11 +1715,24 @@ export function QuadTableLayout({
 
       {/* Bottom Quadrants (Creatures facing center clash hub, Lands on bottom outer edge) */}
       <div
-        className={`lg:flex-1 lg:min-h-0 grid gap-1.5 sm:gap-2.5 ${
-          bottomSeats.length === 1 ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'
+        data-testid="quad-bottom-row"
+        className={`mtg-quad-bottom-row lg:min-h-0 grid gap-1.5 sm:gap-2.5 ${
+          bottomSeats.length === 1
+            ? 'grid-cols-1'
+            : putColHandleInBottom
+              ? 'grid-cols-1 sm:grid-cols-2 mtg-quad-two-col-with-handle'
+              : 'grid-cols-1 sm:grid-cols-2 mtg-quad-two-col'
         }`}
       >
-        {bottomSeats.map((p) => renderQuadrant(p, false))}
+        {putColHandleInBottom ? (
+          <>
+            {renderQuadrant(bottomSeats[0], false)}
+            {renderColSplitter()}
+            {renderQuadrant(bottomSeats[1], false)}
+          </>
+        ) : (
+          bottomSeats.map((p) => renderQuadrant(p, false))
+        )}
       </div>
     </section>
   );

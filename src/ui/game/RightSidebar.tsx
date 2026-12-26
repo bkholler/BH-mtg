@@ -8,8 +8,6 @@ import {
   Crosshair,
   Eye,
   FastForward,
-  GripHorizontal,
-  GripVertical,
   Layers,
   MessageSquare,
   MoreHorizontal,
@@ -42,6 +40,13 @@ import {
   STEP_LABELS,
 } from './helpers';
 import { getActiveCardFaceDisplay } from './manualPresets';
+import {
+  DEFAULT_PANEL_SIZES,
+  PANEL_SIZE_BOUNDS,
+  useTablePanelLayout,
+  type TablePanelLayoutApi,
+} from './panelLayout';
+import { ResizeHandle } from './ResizeHandle';
 
 export type MobileSidebarTab = 'stack' | 'inspector' | 'log';
 
@@ -68,61 +73,13 @@ export interface RightSidebarProps {
   onYieldTriggerName?: (cardName: string) => void;
   onRemoveYieldTriggerName?: (cardName: string) => void;
   onDispatchAction: (action: GameAction) => void;
+  /** Optional shared persistent panel layout controller (falls back to local hook if omitted). */
+  panelLayout?: TablePanelLayoutApi;
   /** When true, sidebar operates strictly read-only (hiding Pass/Assist/Chat inputs). */
   isSpectator?: boolean;
 }
 
 type LogFilter = 'all' | 'cast' | 'combat' | 'manual' | 'chat';
-
-const SIDEBAR_LAYOUT_STORAGE_KEY = 'bh-mtg:sidebar-layout';
-
-interface SidebarLayoutSizes {
-  sidebarWidth: number;
-  stackHeight: number;
-  logHeight: number;
-}
-
-const DEFAULT_SIDEBAR_SIZES: SidebarLayoutSizes = {
-  sidebarWidth: 336,
-  stackHeight: 152,
-  logHeight: 180,
-};
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, Math.round(value)));
-}
-
-function loadSidebarSizes(): SidebarLayoutSizes {
-  try {
-    const raw = window.localStorage?.getItem(SIDEBAR_LAYOUT_STORAGE_KEY);
-    if (!raw) return DEFAULT_SIDEBAR_SIZES;
-    const parsed = JSON.parse(raw) as Partial<SidebarLayoutSizes>;
-    return {
-      sidebarWidth:
-        typeof parsed.sidebarWidth === 'number'
-          ? clamp(parsed.sidebarWidth, 290, 620)
-          : DEFAULT_SIDEBAR_SIZES.sidebarWidth,
-      stackHeight:
-        typeof parsed.stackHeight === 'number'
-          ? clamp(parsed.stackHeight, 88, 360)
-          : DEFAULT_SIDEBAR_SIZES.stackHeight,
-      logHeight:
-        typeof parsed.logHeight === 'number'
-          ? clamp(parsed.logHeight, 36, 440)
-          : DEFAULT_SIDEBAR_SIZES.logHeight,
-    };
-  } catch {
-    return DEFAULT_SIDEBAR_SIZES;
-  }
-}
-
-function saveSidebarSizes(sizes: SidebarLayoutSizes): void {
-  try {
-    window.localStorage?.setItem(SIDEBAR_LAYOUT_STORAGE_KEY, JSON.stringify(sizes));
-  } catch {
-    // Ignore storage errors
-  }
-}
 
 const LOG_CATEGORY_COLORS: Record<GameLogCategory, string> = {
   system: 'var(--text-muted)',
@@ -164,69 +121,31 @@ export function RightSidebar({
   onYieldTriggerName,
   onRemoveYieldTriggerName,
   onDispatchAction,
+  panelLayout,
   isSpectator = false,
 }: RightSidebarProps): React.JSX.Element {
   const [logFilter, setLogFilter] = useState<LogFilter>('all');
-  const [sizes, setSizes] = useState<SidebarLayoutSizes>(() => loadSidebarSizes());
-  const [resizingAxis, setResizingAxis] = useState<'width' | 'stack' | 'log' | null>(null);
+  const internalLayout = useTablePanelLayout();
+  const layout = panelLayout ?? internalLayout;
+  const { sizes } = layout;
+  const [localResizing, setLocalResizing] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const logEndRef = useRef<HTMLDivElement | null>(null);
-  const sizesRef = useRef(sizes);
-  sizesRef.current = sizes;
 
   const isLogCollapsed = sizes.logHeight <= 44;
   const isLogExpanded = sizes.logHeight >= 220;
 
-  const updateSizes = useCallback((updater: (prev: SidebarLayoutSizes) => SidebarLayoutSizes) => {
-    setSizes((prev) => {
-      const next = updater(prev);
-      saveSidebarSizes(next);
-      return next;
-    });
-  }, []);
-
-  const startResize = useCallback(
-    (axis: 'width' | 'stack' | 'log', e: React.MouseEvent) => {
-      e.preventDefault();
-      const startX = e.clientX;
-      const startY = e.clientY;
-      const startSizes = sizesRef.current;
-      setResizingAxis(axis);
-
-      const handleMouseMove = (moveEvent: MouseEvent) => {
-        if (axis === 'width') {
-          const deltaX = startX - moveEvent.clientX;
-          const nextWidth = clamp(startSizes.sidebarWidth + deltaX, 290, 620);
-          setSizes((prev) => ({ ...prev, sidebarWidth: nextWidth }));
-        } else if (axis === 'stack') {
-          const deltaY = moveEvent.clientY - startY;
-          const nextStack = clamp(startSizes.stackHeight + deltaY, 88, 360);
-          setSizes((prev) => ({ ...prev, stackHeight: nextStack }));
-        } else {
-          const deltaY = startY - moveEvent.clientY;
-          const nextLog = clamp(startSizes.logHeight + deltaY, 36, 440);
-          setSizes((prev) => ({ ...prev, logHeight: nextLog }));
-        }
-      };
-
-      const handleMouseUp = () => {
-        setResizingAxis(null);
-        saveSidebarSizes(sizesRef.current);
-        window.removeEventListener('mousemove', handleMouseMove);
-        window.removeEventListener('mouseup', handleMouseUp);
-      };
-
-      window.addEventListener('mousemove', handleMouseMove);
-      window.addEventListener('mouseup', handleMouseUp);
+  const handleResizeStateChange = useCallback(
+    (active: boolean) => {
+      setLocalResizing(active);
+      layout.setIsResizing(active);
     },
-    [],
+    [layout],
   );
 
   const cycleLogHeight = () => {
-    updateSizes((prev) => ({
-      ...prev,
-      logHeight: prev.logHeight <= 44 ? 180 : prev.logHeight < 220 ? 290 : 38,
-    }));
+    const nextHeight = sizes.logHeight <= 44 ? 180 : sizes.logHeight < 220 ? 290 : 38;
+    layout.setPanelSize('logHeight', nextHeight);
   };
 
   // Stack rendered LIFO (top of stack first!)
@@ -298,7 +217,7 @@ export function RightSidebar({
             ? 'fixed inset-x-0 bottom-0 z-50 h-[74dvh] max-h-[84dvh] rounded-t-2xl border-t shadow-2xl sm:inset-y-0 sm:left-auto sm:right-0 sm:h-dvh sm:max-h-none sm:w-[360px] sm:rounded-t-none sm:border-t-0 sm:border-l flex'
             : 'hidden lg:flex'
         } lg:relative lg:inset-auto lg:z-auto lg:h-auto lg:max-h-none lg:rounded-none lg:shadow-none lg:border-t-0 lg:border-l w-full mtg-right-sidebar shrink-0 flex-col min-h-0 overflow-hidden ${
-          resizingAxis ? 'select-none' : ''
+          localResizing ? 'select-none' : ''
         }`}
         style={
           {
@@ -378,17 +297,20 @@ export function RightSidebar({
         )}
 
       {/* Draggable Left-Edge Sidebar Width Splitter */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Resize sidebar width"
-        title="Drag left or right to resize Inspector sidebar (double-click to reset)"
-        onMouseDown={(e) => startResize('width', e)}
-        onDoubleClick={() => updateSizes((prev) => ({ ...prev, sidebarWidth: DEFAULT_SIDEBAR_SIZES.sidebarWidth }))}
-        className="hidden lg:flex items-center justify-center absolute inset-y-0 left-0 w-2 -ml-1 z-30 cursor-col-resize group hover:bg-amber-400/25 transition-colors"
-      >
-        <GripVertical className="w-2.5 h-4 opacity-0 group-hover:opacity-90 transition-opacity text-amber-200" />
-      </div>
+      <ResizeHandle
+        orientation="vertical"
+        variant="edge-left"
+        label="Resize sidebar width"
+        title="Drag left or right to resize Inspector sidebar"
+        value={sizes.sidebarWidth}
+        min={PANEL_SIZE_BOUNDS.sidebarWidth.min}
+        max={PANEL_SIZE_BOUNDS.sidebarWidth.max}
+        direction={-1}
+        onChange={(next) => layout.previewPanelSize('sidebarWidth', next)}
+        onCommit={(finalVal) => layout.commitPanelSize('sidebarWidth', finalVal)}
+        onReset={() => layout.resetPanelSize('sidebarWidth')}
+        onDragStateChange={handleResizeStateChange}
+      />
 
       {/* 1. LIFO STACK PANEL (Compact 1-line bar when empty; resizable when spells hit the stack) */}
       <div
@@ -529,8 +451,19 @@ export function RightSidebar({
           </div>
         )}
 
+        {lifoStack.length === 0 && sizes.stackHeight !== DEFAULT_PANEL_SIZES.stackHeight && (
+          <div
+            data-testid="stack-panel-body"
+            className="hidden lg:flex items-center justify-center px-3 py-2 text-center text-[11px] overflow-y-auto"
+            style={{ height: `${sizes.stackHeight}px`, color: 'var(--text-muted)' }}
+          >
+            The stack is empty.
+          </div>
+        )}
+
         {lifoStack.length > 0 && (
         <div
+          data-testid="stack-panel-body"
           className={`overflow-y-auto p-2 space-y-1.5 ${
             showMobileStack ? 'mtg-right-sidebar-panel-mobile-fill' : ''
           }`}
@@ -838,20 +771,27 @@ export function RightSidebar({
         )}
       </div>
 
-      {/* Draggable Stack <-> Inspector Horizontal Resize Handle */}
-      {lifoStack.length > 0 && (
-        <div
-          role="separator"
-          aria-orientation="horizontal"
-          aria-label="Resize stack height"
-          title="Drag up or down to resize Stack panel (double-click to reset)"
-          onMouseDown={(e) => startResize('stack', e)}
-          onDoubleClick={() => updateSizes((prev) => ({ ...prev, stackHeight: DEFAULT_SIDEBAR_SIZES.stackHeight }))}
-          className="hidden lg:flex h-2 shrink-0 items-center justify-center cursor-row-resize hover:bg-amber-400/20 transition-colors border-b mtg-sidebar-splitter"
-        >
-          <GripHorizontal className="w-4 h-2.5 opacity-65" style={{ color: 'var(--text-muted)' }} />
-        </div>
-      )}
+      {/* Draggable Stack <-> Inspector Horizontal Resize Handle (always available on desktop lg+) */}
+      <ResizeHandle
+        orientation="horizontal"
+        variant="bar"
+        label="Resize stack height"
+        title="Drag up or down to resize Stack panel"
+        value={sizes.stackHeight}
+        min={PANEL_SIZE_BOUNDS.stackHeight.min}
+        max={PANEL_SIZE_BOUNDS.stackHeight.max}
+        direction={1}
+        getStartValue={() =>
+          lifoStack.length === 0 && sizes.stackHeight === DEFAULT_PANEL_SIZES.stackHeight
+            ? PANEL_SIZE_BOUNDS.stackHeight.min
+            : sizes.stackHeight
+        }
+        onChange={(next) => layout.previewPanelSize('stackHeight', next)}
+        onCommit={(finalVal) => layout.commitPanelSize('stackHeight', finalVal)}
+        onReset={() => layout.resetPanelSize('stackHeight')}
+        onDragStateChange={handleResizeStateChange}
+        className="border-t-0"
+      />
 
       {/* 2. HERO CARD INSPECTOR PANEL (Dominant resizable card zoom & full Oracle text) */}
       <div
@@ -945,15 +885,43 @@ export function RightSidebar({
 
             return (
             <div className="space-y-2.5">
-              {/* Crisp Full Scryfall Card Preview (sized cleanly to fit alongside Oracle text & readable log) */}
+              {/* Crisp Full Scryfall Card Preview (scales cleanly with sidebar width & resizable preview height) */}
               {fullImg && (
-                <div className="flex justify-center">
-                  <img
-                    src={fullImg}
-                    alt={face.name}
-                    draggable={false}
-                    className="w-full max-w-[236px] rounded-[9px] border shadow-xl object-contain"
-                    style={{ borderColor: 'var(--border-subtle)' }}
+                <div className="space-y-1">
+                  <div
+                    data-testid="inspector-card-preview"
+                    className="flex justify-center"
+                    style={
+                      {
+                        '--inspector-img-max-h': `${sizes.inspectorImageMaxHeight}px`,
+                      } as React.CSSProperties
+                    }
+                  >
+                    <img
+                      data-testid="inspector-preview-image"
+                      src={fullImg}
+                      alt={face.name}
+                      draggable={false}
+                      className="w-auto max-w-[min(100%,460px)] h-auto rounded-[9px] border shadow-xl object-contain mtg-inspector-preview-img"
+                      style={{
+                        maxHeight: `${sizes.inspectorImageMaxHeight}px`,
+                        borderColor: 'var(--border-subtle)',
+                      }}
+                    />
+                  </div>
+                  <ResizeHandle
+                    orientation="horizontal"
+                    variant="subtle-bar"
+                    label="Resize card preview height"
+                    title="Drag down or up to resize Card Inspector preview image"
+                    value={sizes.inspectorImageMaxHeight}
+                    min={PANEL_SIZE_BOUNDS.inspectorImageMaxHeight.min}
+                    max={PANEL_SIZE_BOUNDS.inspectorImageMaxHeight.max}
+                    direction={1}
+                    onChange={(next) => layout.previewPanelSize('inspectorImageMaxHeight', next)}
+                    onCommit={(finalVal) => layout.commitPanelSize('inspectorImageMaxHeight', finalVal)}
+                    onReset={() => layout.resetPanelSize('inspectorImageMaxHeight')}
+                    onDragStateChange={handleResizeStateChange}
                   />
                 </div>
               )}
@@ -1101,17 +1069,20 @@ export function RightSidebar({
       </div>
 
       {/* Draggable Inspector <-> Game Log Horizontal Resize Handle */}
-      <div
-        role="separator"
-        aria-orientation="horizontal"
-        aria-label="Resize game log height"
-        title="Drag up or down to resize Game Log (double-click to reset)"
-        onMouseDown={(e) => startResize('log', e)}
-        onDoubleClick={() => updateSizes((prev) => ({ ...prev, logHeight: DEFAULT_SIDEBAR_SIZES.logHeight }))}
-        className="hidden lg:flex h-2 shrink-0 items-center justify-center cursor-row-resize hover:bg-amber-400/20 transition-colors border-y mtg-sidebar-splitter"
-      >
-        <GripHorizontal className="w-4 h-2.5 opacity-65" style={{ color: 'var(--text-muted)' }} />
-      </div>
+      <ResizeHandle
+        orientation="horizontal"
+        variant="bar"
+        label="Resize game log height"
+        title="Drag up or down to resize Game Log"
+        value={sizes.logHeight}
+        min={PANEL_SIZE_BOUNDS.logHeight.min}
+        max={PANEL_SIZE_BOUNDS.logHeight.max}
+        direction={-1}
+        onChange={(next) => layout.previewPanelSize('logHeight', next)}
+        onCommit={(finalVal) => layout.commitPanelSize('logHeight', finalVal)}
+        onReset={() => layout.resetPanelSize('logHeight')}
+        onDragStateChange={handleResizeStateChange}
+      />
 
       {/* 3. ULTRA-COMPACT RESIZABLE GAME LOG + TABLE CHAT PANEL */}
       <div

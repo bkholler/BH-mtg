@@ -100,6 +100,7 @@ import { ManualTabletopToolbar } from './ManualTabletopToolbar';
 import { MulliganOverlay } from './MulliganOverlay';
 import { OpponentBoardModal } from './OpponentBoardModal';
 import { OpponentsStrip } from './OpponentsStrip';
+import { PANEL_SIZE_BOUNDS, useTablePanelLayout } from './panelLayout';
 import { PendingChoiceModal } from './PendingChoiceModal';
 import {
   clearPhaseReminderHold,
@@ -112,6 +113,7 @@ import {
   type ActiveReminderBanner,
 } from './PhaseRemindersModal';
 import { QuadTableLayout } from './QuadTableLayout';
+import { ResizeHandle } from './ResizeHandle';
 import { RightSidebar, type MobileSidebarTab } from './RightSidebar';
 import { TableArrowsOverlay, type TableArrowPreview } from './TableArrowsOverlay';
 import { TABLE_PING_THROTTLE_MS, TABLE_PING_TTL_MS } from './tablePings';
@@ -189,6 +191,8 @@ export function GameTableView({
 }: GameTableViewProps): React.JSX.Element {
   // Persistent user display preferences (Full Card vs Arena Art Tile, Card Sleeves, Playmat Tint, Animations)
   const { prefs, updatePrefs, applyPreset, resetPrefs } = useTableDisplayPrefs();
+  // Persistent resizable tabletop panel dimensions (Sidebar, Stack, Inspector, Log, Hand, Mana, Opponents, Battlefield, Quad)
+  const panelLayout = useTablePanelLayout();
 
   // Spectators can locally switch which seat sits at the bottom of Focus view
   const [localSpectatedSeatId, setLocalSpectatedSeatId] = useState<string>(myPlayerId);
@@ -2197,7 +2201,7 @@ export function GameTableView({
     <div
       className={`h-[100dvh] h-dvh w-full flex flex-col overflow-hidden mtg-table-canvas ${
         !prefs.animations ? 'mtg-reduced-motion' : ''
-      }`}
+      } ${panelLayout.isResizing ? 'select-none' : ''}`}
       style={{ color: 'var(--text-primary)' }}
       onMouseDown={handleTableMouseDownForShiftArrow}
       onDragStartCapture={handleTableDragStartCapture}
@@ -2222,6 +2226,7 @@ export function GameTableView({
         onUpdatePrefs={updatePrefs}
         onApplyPreset={applyPreset}
         onResetPrefs={resetPrefs}
+        onResetPanelSizes={panelLayout.resetAll}
         onToggleAssist={() => {
           if (isSpectator) return;
           setAssistInitialTab(undefined);
@@ -3057,48 +3062,68 @@ export function GameTableView({
 
           {/* Flat 2D Opponents Strip in Focus layout so HUD headers & Hover-to-Enlarge overlay stay razor-sharp (zero 3D skew) */}
           {prefs.layout !== 'quad' && (
-            <OpponentsStrip
-              gameState={gameState}
-              myPlayerId={effectivePlayerId}
-              disconnectedPlayerIds={disconnectedPlayerIds}
-              cardStyle={prefs.cardStyle}
-              playmatTint={prefs.playmatTint}
-              tableTheme={prefs.tableTheme}
-              vfxCardPulses={vfx.cardPulses}
-              playerLifeDeltas={vfx.playerLifeDeltas}
-              animationsEnabled={prefs.animations}
-              expandedOpponentId={expandedOpponentId}
-              onToggleExpandOpponent={(id) =>
-                setExpandedOpponentId((prev) => (prev === id ? null : id))
-              }
-              onInspectFullBoard={setFullBoardOpponentId}
-              selectedAttackTarget={defaultAttackTarget}
-              draftAttackers={draftAttackers}
-              attackablePlaneswalkerIds={attackablePlaneswalkerIds}
-              isDeclareAttackersActive={!isSpectator && isDeclareAttackersActive}
-              onSelectAttackTarget={handleSelectAttackTarget}
-              onAssignAttackerTarget={handleAssignAttackerTarget}
-              isDeclareBlockersActive={!isSpectator && isDeclareBlockersActive}
-              selectedBlockerId={selectedBlockerId}
-              onAssignBlockerToAttacker={handleAssignBlockerToAttacker}
-              isPlayerTargetable={isSpectator ? () => false : isPlayerTargetable}
-              isPlayerTargeted={isPlayerTargeted}
-              onTargetPlayer={(playerId) => applyPendingTarget({ type: 'player', playerId })}
-              isCardTargetable={isSpectator ? () => false : isCardTargetable}
-              isCardTargeted={isCardTargeted}
-              onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
-              activeDrag={isSpectator ? null : activeDrag}
-              onDropCardToCast={isSpectator ? undefined : handleDropCardToCast}
-              onInspectHover={handleInspectHover}
-              onInspectPin={setPinnedCardId}
-              onOpenCardMods={isSpectator ? undefined : handleOpenCardMods}
-              onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
-              onLibraryContextMenu={isSpectator ? undefined : handleLibraryContextMenu}
-              onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
-              onDispatchAction={safeDispatchAction}
-              isSpectator={isSpectator}
-              activePingsByPlayer={activePingsByPlayer}
-            />
+            <>
+              <OpponentsStrip
+                gameState={gameState}
+                myPlayerId={effectivePlayerId}
+                disconnectedPlayerIds={disconnectedPlayerIds}
+                cardStyle={prefs.cardStyle}
+                playmatTint={prefs.playmatTint}
+                tableTheme={prefs.tableTheme}
+                vfxCardPulses={vfx.cardPulses}
+                playerLifeDeltas={vfx.playerLifeDeltas}
+                animationsEnabled={prefs.animations}
+                expandedOpponentId={expandedOpponentId}
+                onToggleExpandOpponent={(id) =>
+                  setExpandedOpponentId((prev) => (prev === id ? null : id))
+                }
+                onInspectFullBoard={setFullBoardOpponentId}
+                selectedAttackTarget={defaultAttackTarget}
+                draftAttackers={draftAttackers}
+                attackablePlaneswalkerIds={attackablePlaneswalkerIds}
+                isDeclareAttackersActive={!isSpectator && isDeclareAttackersActive}
+                onSelectAttackTarget={handleSelectAttackTarget}
+                onAssignAttackerTarget={handleAssignAttackerTarget}
+                isDeclareBlockersActive={!isSpectator && isDeclareBlockersActive}
+                selectedBlockerId={selectedBlockerId}
+                onAssignBlockerToAttacker={handleAssignBlockerToAttacker}
+                isPlayerTargetable={isSpectator ? () => false : isPlayerTargetable}
+                isPlayerTargeted={isPlayerTargeted}
+                onTargetPlayer={(playerId) => applyPendingTarget({ type: 'player', playerId })}
+                isCardTargetable={isSpectator ? () => false : isCardTargetable}
+                isCardTargeted={isCardTargeted}
+                onTargetCard={(inst) => applyPendingTarget({ type: 'card', instanceId: inst.instanceId })}
+                activeDrag={isSpectator ? null : activeDrag}
+                onDropCardToCast={isSpectator ? undefined : handleDropCardToCast}
+                onInspectHover={handleInspectHover}
+                onInspectPin={setPinnedCardId}
+                onOpenCardMods={isSpectator ? undefined : handleOpenCardMods}
+                onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
+                onLibraryContextMenu={isSpectator ? undefined : handleLibraryContextMenu}
+                onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
+                onDispatchAction={safeDispatchAction}
+                stripHeight={panelLayout.sizes.opponentsHeight}
+                isSpectator={isSpectator}
+                activePingsByPlayer={activePingsByPlayer}
+              />
+              {gameState.players.length > 1 && (
+                <ResizeHandle
+                  orientation="horizontal"
+                  variant="bar"
+                  label="Resize opponents height"
+                  title="Drag down or up to resize Opponents board area"
+                  value={panelLayout.sizes.opponentsHeight}
+                  min={PANEL_SIZE_BOUNDS.opponentsHeight.min}
+                  max={PANEL_SIZE_BOUNDS.opponentsHeight.max}
+                  direction={1}
+                  onChange={(next) => panelLayout.previewPanelSize('opponentsHeight', next)}
+                  onCommit={(finalVal) => panelLayout.commitPanelSize('opponentsHeight', finalVal)}
+                  onReset={() => panelLayout.resetPanelSize('opponentsHeight')}
+                  onDragStateChange={panelLayout.setIsResizing}
+                  className="border-t-0"
+                />
+              )}
+            </>
           )}
 
           {/* 3D Slight-Tilt / Flat 2D Perspective Plane for the Tabletop Board */}
@@ -3166,6 +3191,15 @@ export function GameTableView({
                   onLibraryContextMenu={isSpectator ? undefined : handleLibraryContextMenu}
                   onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
                   onDispatchAction={safeDispatchAction}
+                  rowSplitPct={panelLayout.sizes.quadRowSplitPct}
+                  colSplitPct={panelLayout.sizes.quadColSplitPct}
+                  onResizeRowSplit={(next) => panelLayout.previewPanelSize('quadRowSplitPct', next)}
+                  onCommitRowSplit={(finalVal) => panelLayout.commitPanelSize('quadRowSplitPct', finalVal)}
+                  onResetRowSplit={() => panelLayout.resetPanelSize('quadRowSplitPct')}
+                  onResizeColSplit={(next) => panelLayout.previewPanelSize('quadColSplitPct', next)}
+                  onCommitColSplit={(finalVal) => panelLayout.commitPanelSize('quadColSplitPct', finalVal)}
+                  onResetColSplit={() => panelLayout.resetPanelSize('quadColSplitPct')}
+                  onResizeStateChange={panelLayout.setIsResizing}
                   isSpectator={isSpectator}
                   activePingsByPlayer={activePingsByPlayer}
                 />
@@ -3231,6 +3265,17 @@ export function GameTableView({
                   onCardContextMenu={isSpectator ? undefined : handleCardContextMenu}
                   onLibraryContextMenu={isSpectator ? undefined : handleLibraryContextMenu}
                   onDispatchAction={safeDispatchAction}
+                  leftFlankWidth={panelLayout.sizes.leftFlankWidth}
+                  rightFlankWidth={panelLayout.sizes.rightFlankWidth}
+                  landsHeight={panelLayout.sizes.landsHeight}
+                  onResizeLeftFlank={(next) => panelLayout.previewPanelSize('leftFlankWidth', next)}
+                  onCommitLeftFlank={(finalVal) => panelLayout.commitPanelSize('leftFlankWidth', finalVal)}
+                  onResizeRightFlank={(next) => panelLayout.previewPanelSize('rightFlankWidth', next)}
+                  onCommitRightFlank={(finalVal) => panelLayout.commitPanelSize('rightFlankWidth', finalVal)}
+                  onResizeLandsHeight={(next) => panelLayout.previewPanelSize('landsHeight', next)}
+                  onCommitLandsHeight={(finalVal) => panelLayout.commitPanelSize('landsHeight', finalVal)}
+                  onResetFieldZone={(zone) => panelLayout.resetPanelSize(zone)}
+                  onResizeStateChange={panelLayout.setIsResizing}
                   isSpectator={isSpectator}
                   activePing={activePingsByPlayer[effectivePlayerId] ?? null}
                 />
@@ -3280,6 +3325,15 @@ export function GameTableView({
             onClickCastCommander={isSpectator ? (inst) => setPinnedCardId(inst.instanceId) : handleClickCastCommander}
             onOpenZoneViewer={(playerId, zone) => setZoneViewer({ playerId, zone })}
             onDispatchAction={safeDispatchAction}
+            handHeight={panelLayout.sizes.handHeight}
+            manaBarHeight={panelLayout.sizes.manaBarHeight}
+            onResizeHandHeight={(next) => panelLayout.previewPanelSize('handHeight', next)}
+            onCommitHandHeight={(finalVal) => panelLayout.commitPanelSize('handHeight', finalVal)}
+            onResetHandHeight={() => panelLayout.resetPanelSize('handHeight')}
+            onResizeManaBarHeight={(next) => panelLayout.previewPanelSize('manaBarHeight', next)}
+            onCommitManaBarHeight={(finalVal) => panelLayout.commitPanelSize('manaBarHeight', finalVal)}
+            onResetManaBarHeight={() => panelLayout.resetPanelSize('manaBarHeight')}
+            onResizeStateChange={panelLayout.setIsResizing}
           />
         </main>
 
@@ -3338,6 +3392,7 @@ export function GameTableView({
           onYieldTriggerName={isSpectator ? undefined : handleYieldTriggerName}
           onRemoveYieldTriggerName={isSpectator ? undefined : handleRemoveYieldTriggerName}
           onDispatchAction={dispatchActionWithPassDedupe}
+          panelLayout={panelLayout}
           isSpectator={isSpectator}
         />
       </div>

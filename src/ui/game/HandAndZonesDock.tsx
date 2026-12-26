@@ -34,6 +34,13 @@ import {
   MANA_TOKEN_VAR,
   ManaPips,
 } from './helpers';
+import {
+  computeHandCardMetrics,
+  computeManaBarMetrics,
+  DEFAULT_PANEL_SIZES,
+  PANEL_SIZE_BOUNDS,
+} from './panelLayout';
+import { ResizeHandle } from './ResizeHandle';
 
 export interface HandAndZonesDockProps {
   gameState: GameState;
@@ -54,6 +61,16 @@ export interface HandAndZonesDockProps {
   onClickCastCommander: (instance: CardInstance) => void;
   onOpenZoneViewer: (playerId: string, zone: 'graveyard' | 'exile' | 'library') => void;
   onDispatchAction: (action: GameAction) => void;
+  /** Resizable desktop panel heights & callbacks (optional; defaults to standard sizes). */
+  handHeight?: number;
+  manaBarHeight?: number;
+  onResizeHandHeight?: (nextHeight: number) => void;
+  onCommitHandHeight?: (finalHeight: number) => void;
+  onResetHandHeight?: () => void;
+  onResizeManaBarHeight?: (nextHeight: number) => void;
+  onCommitManaBarHeight?: (finalHeight: number) => void;
+  onResetManaBarHeight?: () => void;
+  onResizeStateChange?: (active: boolean) => void;
   /** When true, hand dock renders strictly read-only (hiding cards behind CSS sleeves unless opted in). */
   isSpectator?: boolean;
   spectatorCanSeeHand?: boolean;
@@ -76,11 +93,23 @@ export function HandAndZonesDock({
   onClickCastCommander,
   onOpenZoneViewer,
   onDispatchAction,
+  handHeight = DEFAULT_PANEL_SIZES.handHeight,
+  manaBarHeight = DEFAULT_PANEL_SIZES.manaBarHeight,
+  onResizeHandHeight,
+  onCommitHandHeight,
+  onResetHandHeight,
+  onResizeManaBarHeight,
+  onCommitManaBarHeight,
+  onResetManaBarHeight,
+  onResizeStateChange,
   isSpectator = false,
   spectatorCanSeeHand = false,
 }: HandAndZonesDockProps): React.JSX.Element {
   const [openHandMenuId, setOpenHandMenuId] = useState<string | null>(null);
   const [mobileHandCollapsed, setMobileHandCollapsed] = useState(false);
+
+  const handMetrics = computeHandCardMetrics(handHeight);
+  const manaMetrics = computeManaBarMetrics(manaBarHeight);
 
   const cardLongPress = useItemTouchLongPress<CardInstance>(
     onCardContextMenu
@@ -114,10 +143,41 @@ export function HandAndZonesDock({
     <section
       aria-label="Mana Pool and Hand"
       className="relative z-20 border-t shrink-0 mtg-hand-dock"
+      style={
+        {
+          '--hand-tray-h': `${handHeight}px`,
+          '--hand-card-w': `${handMetrics.fullCardWidth}px`,
+          '--hand-arena-w': `${handMetrics.arenaCardWidth}px`,
+          '--hand-arena-art-h': `${handMetrics.arenaArtHeight}px`,
+          '--mana-bar-h': `${manaBarHeight}px`,
+          '--mana-chip-fs': `${manaMetrics.chipFontPx}px`,
+          '--mana-chip-px': `${manaMetrics.chipPadXPx}px`,
+          '--mana-chip-py': `${manaMetrics.chipPadYPx}px`,
+        } as React.CSSProperties
+      }
     >
+      {/* Draggable Top-Edge Hand Dock Height Splitter (desktop lg+) */}
+      {onResizeHandHeight && (
+        <ResizeHandle
+          orientation="horizontal"
+          variant="edge-top"
+          label="Resize hand dock height"
+          title="Drag up or down to resize Hand box and scale cards"
+          value={handHeight}
+          min={PANEL_SIZE_BOUNDS.handHeight.min}
+          max={PANEL_SIZE_BOUNDS.handHeight.max}
+          direction={-1}
+          onChange={onResizeHandHeight}
+          onCommit={onCommitHandHeight}
+          onReset={() => onResetHandHeight?.()}
+          onDragStateChange={onResizeStateChange}
+        />
+      )}
+
       {/* Top thin utility bar: Mana Pool + Compact Zones (Quad & Mobile <md) + Untap All + Mobile Hand Collapse */}
       <div
-        className="flex flex-nowrap md:flex-wrap items-center justify-between gap-2 px-2 sm:px-3 py-1 sm:py-1.5 border-b mtg-chrome-subbar overflow-x-auto no-scrollbar md:overflow-visible"
+        data-testid="mana-pool-bar"
+        className="flex flex-nowrap md:flex-wrap items-center justify-between gap-2 px-2 sm:px-3 py-1 sm:py-1.5 border-b mtg-chrome-subbar mtg-mana-bar overflow-x-auto no-scrollbar md:overflow-visible"
       >
         <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 md:flex-wrap">
           <span
@@ -152,7 +212,7 @@ export function HandAndZonesDock({
                     delta: -1,
                   });
                 }}
-                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-bold transition-opacity cursor-pointer hover:brightness-110"
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-bold transition-opacity cursor-pointer hover:brightness-110 mtg-mana-chip"
                 style={{
                   backgroundColor: active ? MANA_TOKEN_VAR[color] : 'rgba(11, 13, 17, 0.7)',
                   color: active ? MANA_TEXT_COLOR[color] : 'var(--text-muted)',
@@ -167,7 +227,7 @@ export function HandAndZonesDock({
             ) : (
               <div
                 key={color}
-                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-bold transition-opacity"
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[11px] font-bold transition-opacity mtg-mana-chip"
                 style={{
                   backgroundColor: active ? MANA_TOKEN_VAR[color] : 'rgba(11, 13, 17, 0.7)',
                   color: active ? MANA_TEXT_COLOR[color] : 'var(--text-muted)',
@@ -326,6 +386,25 @@ export function HandAndZonesDock({
         </div>
       </div>
 
+      {/* Draggable Mana Pool <-> Hand Tray Horizontal Resize Handle (desktop lg+) */}
+      {onResizeManaBarHeight && (
+        <ResizeHandle
+          orientation="horizontal"
+          variant="bar"
+          label="Resize mana pool height"
+          title="Drag down or up to resize Mana Pool bar"
+          value={manaBarHeight}
+          min={PANEL_SIZE_BOUNDS.manaBarHeight.min}
+          max={PANEL_SIZE_BOUNDS.manaBarHeight.max}
+          direction={1}
+          onChange={onResizeManaBarHeight}
+          onCommit={onCommitManaBarHeight}
+          onReset={() => onResetManaBarHeight?.()}
+          onDragStateChange={onResizeStateChange}
+          className="border-t-0"
+        />
+      )}
+
       {/* Floating Non-Reflowing Contextual Guidance / Feedback Pill */}
       {statusHint && (
         <div
@@ -351,14 +430,15 @@ export function HandAndZonesDock({
 
       {/* Crisp 2D Slightly Fanned Physical Hand (Horizontal touch scroll on <lg; overflow-visible on lg+ for ≤9 cards so hover lift never clips) */}
       <div
-        className={`${mobileHandCollapsed ? 'hidden lg:block' : 'block'} px-2 sm:px-4 pt-1.5 sm:pt-2.5 pb-2 sm:pb-2.5 overflow-x-auto touch-pan-x no-scrollbar ${
+        data-testid="hand-tray"
+        className={`${mobileHandCollapsed ? 'hidden lg:block' : 'block'} mtg-hand-tray px-2 sm:px-4 pt-1.5 sm:pt-2 pb-2 sm:pb-2.5 overflow-x-auto touch-pan-x no-scrollbar ${
           handIds.length > 9 ? 'lg:overflow-x-auto' : 'lg:overflow-visible'
         }`}
       >
         {isSpectator && !spectatorCanSeeHand ? (
           <div
             data-testid="spectator-hidden-hand"
-            className="h-[88px] sm:h-[112px] rounded-[var(--radius-md)] border border-dashed px-4 flex flex-col items-center justify-center gap-2"
+            className="h-[88px] sm:h-[112px] lg:h-full rounded-[var(--radius-md)] border border-dashed px-4 flex flex-col items-center justify-center gap-2"
             style={{
               borderColor: 'var(--border-subtle)',
               color: 'var(--text-muted)',
@@ -378,7 +458,7 @@ export function HandAndZonesDock({
           </div>
         ) : handIds.length === 0 ? (
           <div
-            className="h-[88px] sm:h-[120px] rounded-[var(--radius-md)] border border-dashed flex items-center justify-center text-xs"
+            className="h-[88px] sm:h-[120px] lg:h-full rounded-[var(--radius-md)] border border-dashed flex items-center justify-center text-xs"
             style={{
               borderColor: 'var(--border-subtle)',
               color: 'var(--text-muted)',
@@ -387,7 +467,7 @@ export function HandAndZonesDock({
             {isSpectator ? `${myPlayer?.name ?? 'Player'}'s hand is empty` : 'Your hand is empty'}
           </div>
         ) : (
-          <div className="flex items-end w-max mx-auto pt-1 pb-0.5">
+          <div className="flex items-end min-h-full w-max mx-auto pt-1 pb-0.5">
             {handIds.map((instanceId, idx) => {
               const inst = gameState.cards[instanceId];
               if (!inst) return null;
@@ -468,8 +548,8 @@ export function HandAndZonesDock({
                     onMouseLeave={() => onInspectHover(null)}
                     className={`relative shrink-0 rounded-[8px] border text-left overflow-hidden mtg-hand-card cursor-grab active:cursor-grabbing focus:outline-none ${
                       cardStyle === 'full'
-                        ? 'w-[78px] sm:w-[100px] lg:w-[122px] xl:w-[132px] aspect-[5/7]'
-                        : 'w-[116px] sm:w-[136px] lg:w-[144px] xl:w-[158px] flex flex-col'
+                        ? 'w-[78px] sm:w-[100px] mtg-hand-card-full aspect-[5/7]'
+                        : 'w-[116px] sm:w-[136px] mtg-hand-card-arena flex flex-col'
                     } ${
                       canPlayLand
                         ? 'mtg-hand-playable-land'
@@ -551,7 +631,7 @@ export function HandAndZonesDock({
                           </span>
                           <ManaPips manaCost={inst.card.manaCost} size="xs" nowrap />
                         </div>
-                        <div className="relative h-[56px] sm:h-[68px] lg:h-[78px] w-full overflow-hidden bg-[#101319]">
+                        <div className="relative h-[56px] sm:h-[68px] mtg-hand-card-arena-art w-full overflow-hidden bg-[#101319]">
                           {isKnownToOpps && (
                             <span
                               data-testid={`known-card-badge-${inst.instanceId}`}

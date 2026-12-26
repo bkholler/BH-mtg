@@ -30,3 +30,27 @@ export { CombatDamageAssignModal } from './CombatDamageAssignModal';
 export type { CombatDamageAssignModalProps } from './CombatDamageAssignModal';
 export { TurnTrackerPill } from './TurnTrackerPill';
 export type { TurnTrackerPillProps } from './TurnTrackerPill';
+export {
+  DEFAULT_PANEL_SIZES,
+  LEGACY_SIDEBAR_STORAGE_KEY,
+  PANEL_LAYOUT_STORAGE_KEY,
+  PANEL_LAYOUT_SYNC_EVENT,
+  PANEL_SIZE_BOUNDS,
+  clampPanelSize,
+  computeHandCardMetrics,
+  computeManaBarMetrics,
+  hasCustomPanelSizes,
+  readStoredPanelSizes,
+  resetPanelSizes,
+  sanitizePanelSizes,
+  useTablePanelLayout,
+  writeStoredPanelSizes,
+} from './panelLayout';
+export type {
+  PanelSizeBound,
+  PanelSizeKey,
+  TablePanelLayoutApi,
+  TablePanelSizes,
+} from './panelLayout';
+export { ResizeHandle } from './ResizeHandle';
+export type { ResizeHandleProps } from './ResizeHandle';
