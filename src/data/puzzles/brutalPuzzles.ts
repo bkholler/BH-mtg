@@ -198,13 +198,13 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
     difficulty: 'brutal',
     theme: 'Deflecting Swat vs. Uncounterable Dovin’s Veto + Reverberate Counterwar',
     summary:
-      'One opponent sits at 20 life behind Avacyn with open white-blue mana and a guarded hand, while a second waits behind Elder Gargaroth. Only one exact mono-red stack sequence resolves.',
+      'One opponent sits at 20 life behind Avacyn with open white-blue mana and a guarded hand, while a second waits behind Elder Gargaroth. Navigate a two-spell stack war with exact mana to resolve lethal.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Dovin’s Veto cannot be countered—so copying it with Reverberate fails! Use FREE Deflecting Swat (you control your Commander!) to redirect Dovin’s Veto onto Deflecting Swat itself, then answer their follow-up Counterspell with Reverberate.',
+    hint: 'One counter-answer isn’t enough against BOTH Dovin’s Veto and Counterspell, and keeping Commander Solphim alive is essential for double damage and a free spell! Cast Chandra’s Ignition holding {R}{R}, use FREE Deflecting Swat to redirect uncounterable Dovin’s Veto onto Deflecting Swat itself, then answer their follow-up Counterspell with Reverberate.',
     explanation:
-      'Tap Sol Ring and three Mountains to cast Chandra’s Ignition ({3}{R}{R}) targeting your 10/10 Gigantosaurus (leaving {R}{R} open). Azorius Arbiter responds with uncounterable Dovin’s Veto: Reverberate cannot beat it, so cast FREE Deflecting Swat ({0} via Commander Solphim) targeting Dovin’s Veto! Azorius Arbiter fires Counterspell targeting Deflecting Swat—now cast Reverberate ({R}{R}) targeting Counterspell to copy it and counter their Counterspell! Deflecting Swat resolves and redirects Dovin’s Veto onto Deflecting Swat (which fizzles), allowing Chandra’s Ignition to resolve on Gigantosaurus × Solphim, Mayhem Dominus for exact 20 damage to both opponents.',
+      'Tap Sol Ring and three Mountains to cast Chandra’s Ignition ({3}{R}{R}) targeting your 10/10 Gigantosaurus (leaving {R}{R} open). Azorius Arbiter responds with uncounterable Dovin’s Veto: any single-card answer fails, so cast FREE Deflecting Swat ({0} via Commander Solphim) targeting Dovin’s Veto! When Azorius Arbiter fires Counterspell at Deflecting Swat, cast Reverberate ({R}{R}) targeting Counterspell to copy it and counter their Counterspell! Deflecting Swat resolves and redirects Dovin’s Veto onto Deflecting Swat (which fizzles), allowing Chandra’s Ignition to resolve on Gigantosaurus × Solphim, Mayhem Dominus for exact 20 damage to both opponents.',
     player: {
       id: P1,
       name: 'Challenger',
@@ -650,7 +650,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
         targets: [{ type: 'card', instanceId: 'p1_emperion' }],
       },
       pass(), // Reservoir trigger (+2 blocked while Emperion still on battlefield)
-      pass(), // Swords exiles Emperion FIRST, then heals P1 +11 (41 -> 52)!
+      pass(), // Swords exiles Emperion FIRST, then heals P1 +11 (40 -> 51)!
       {
         type: 'ACTIVATE_ABILITY',
         playerId: P1,
@@ -813,7 +813,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
     difficulty: 'brutal',
     theme: 'Self-Bolt Stuffy Doll Double-Dip + Dragon Fodder Blasphemous Act Discount',
     summary:
-      'Table Boss towers at 68 life behind five defenders while Pod Rival clings to 4 life—and you hold only four Mountains and zero attackers.',
+      'Table Boss towers at 68 life behind five defenders (your tapped Stuffy Doll is bound to Table Boss) while Pod Rival clings to 4 life—and you hold only four Mountains and zero attackers.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
@@ -1120,6 +1120,7 @@ export const BRUTAL_PUZZLES_CORE: PuzzleDefinition[] = [
       id: P1,
       name: 'Challenger',
       life: 14,
+      landPlaysRemaining: 0,
       cards: [
         ...lands('Island', 2, 'p1_isl'),
         ...lands('Mountain', 2, 'p1_mtn'),

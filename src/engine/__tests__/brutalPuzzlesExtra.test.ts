@@ -205,7 +205,7 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
       expect(res.finalState.players[0].life).toBeLessThanOrEqual(0);
     });
 
-    it('brutal-18 trap B: casting Languish (-4/-4) kills 2/4 Teysa while leaving 5/5 Kokusho alive at 1/1 (zero Kokusho triggers)', () => {
+    it('brutal-18 trap B: casting Languish (-4/-4) kills 2/4 Teysa while leaving 4/5 animated Kokusho alive at 0/1 (zero Kokusho triggers)', () => {
       const res = runLegalTrapLine('brutal-18', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
         pass(),
@@ -215,7 +215,7 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_teysa' },
         pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_languish' },
-        pass(), pass(), pass(), // Languish kills 2/4 Teysa (Bastion triggers), Kokusho survives at 1/1!
+        pass(), pass(), pass(), // Languish kills 2/4 Teysa (Bastion triggers), Kokusho survives at 0/1!
       ]);
       expect(res.finalState.cards['p1_teysa']?.zone).toBe('graveyard');
       expect(res.finalState.cards['p1_kokusho']?.zone).toBe('battlefield');
@@ -279,7 +279,10 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
         pass(),
       ]);
       expect(legalPrefix.finalState.players[0].eliminated).toBe(false);
-      // Only 5 mana left -> Bolas's Citadel ({3}{B}{B}{B} = 6) cannot be cast!
+      // landPlaysRemaining === 0 blocks playing the drawn Swamp, and only 5 mana remains -> Bolas's Citadel ({3}{B}{B}{B} = 6) cannot be cast!
+      expect(legalPrefix.finalState.players[0].landPlaysRemaining).toBe(0);
+      const playDrawnSwamp = applyAction(legalPrefix.finalState, { type: 'PLAY_LAND', playerId: P1, instanceId: 'p1_lib_1' });
+      expect(playDrawnSwamp.ok).toBe(false);
       const castCitadel = applyAction(legalPrefix.finalState, { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_citadel' });
       expect(castCitadel.ok).toBe(false);
     });
@@ -299,29 +302,53 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
       expect(res.finalState.players.find((p) => p.id === P4)?.life).toBe(40);
     });
 
-    it('brutal-23 trap: skipping self-Tragic Slip on Goblin #2 leaves all three opponents alive at 2 life after Meathook X=3', () => {
-      const res = runLegalTrapLine('brutal-23', [
+    it('brutal-23 trap A: skipping self-Bolt on Goblin #2 caps The Meathook Massacre at X=3 (1/4 Plunderer survives at 1/1), leaving all three opponents alive at 3 life', () => {
+      const afterSweep = runLegalTrapLine('brutal-23', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
         pass(),
-        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_1' },
-        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_marionette' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_bastion' },
         pass(), pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_shock', targets: [{ type: 'card', instanceId: 'p1_tok_1' }] },
-        pass(), pass(), pass(), pass(), // +Treasure #1 + Squirrel #2 (opps at 22)
-        // Trap: skip self-Tragic Slip on tok_2 and sweep Meathook X=3 directly!
+        pass(), pass(), pass(), pass(), pass(), // -3 each -> 27, +2 Treasures
+        // Trap: skip self-Bolt on tok_2 -> only 5 mana available (Swp2, Swp3, Mtn2, +2 Treasures) -> max Meathook X=3!
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
         { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_3' },
-        { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_32_7_41_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_2' },
+        { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_35_7_43_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
+        pass(),
+        { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_35_7_44_1', effectId: 'ext_act:1', manaColorChoice: 'B' },
         pass(),
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_meathook', xValue: 3 },
         pass(), pass(),
         pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
         pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
-        pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
+        pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
+        pass(),
       ]);
-      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(2);
-      expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(2);
-      expect(res.finalState.players.find((p) => p.id === P4)?.life).toBe(2);
+      expect(afterSweep.finalState.stack).toHaveLength(0);
+      expect(afterSweep.finalState.cards['p1_plunderer']?.zone).toBe('battlefield');
+      expect(afterSweep.finalState.players.find((p) => p.id === P2)?.life).toBe(3);
+      expect(afterSweep.finalState.players.find((p) => p.id === P3)?.life).toBe(3);
+      expect(afterSweep.finalState.players.find((p) => p.id === P4)?.life).toBe(3);
+    });
+
+    it('brutal-23 trap B: casting Damnation instead of The Meathook Massacre misses Meathook’s death triggers, leaving all three opponents alive at 6 life', () => {
+      const res = runLegalTrapLine('brutal-23', [
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
+        pass(),
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_bastion' },
+        pass(), pass(),
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_damnation' },
+        pass(),
+        pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
+        pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
+        pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
+        pass(),
+      ]);
+      expect(res.finalState.stack).toHaveLength(0);
+      expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(6);
+      expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(6);
+      expect(res.finalState.players.find((p) => p.id === P4)?.life).toBe(6);
     });
 
     it('brutal-24 trap A: casting Wrath of God WITHOUT Dress Down bounces off Avacyn’s Indestructible (all opposing lock pieces survive)', () => {
@@ -460,7 +487,7 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
       expect(res.finalState.players.find((p) => p.id === P2)?.life).toBe(12);
     });
 
-    it('brutal-29 trap: chaining High Tide + rituals + untaps WITHOUT Birgi caps Exsanguinate at X=20 (4 short of 24)', () => {
+    it('brutal-29 trap: chaining High Tide + rituals + untaps WITHOUT Birgi caps Exsanguinate at X=19 (5 short of 24)', () => {
       const res = runLegalTrapLine('brutal-29', [
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_ht' },
         pass(),
@@ -497,7 +524,7 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
       expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(5);
     });
 
-    it('brutal-30 trap: reversing the Storm finisher order (Grapeshot first, Tendrils second) leaves P3 alive at 1 life', () => {
+    it('brutal-30 trap A: reversing the Storm finisher order (Grapeshot first, Tendrils second) leaves P3 alive at 1 life', () => {
       const p30 = getExtraPuzzle('brutal-30');
       const tendrilsIdx = p30.solution.findIndex(
         (a) => a.type === 'CAST_SPELL' && a.instanceId === 'p1_tendrils'
@@ -506,11 +533,41 @@ describe('Brutal Puzzles Batch 2 (brutal-18 through brutal-33)', () => {
       const res = runLegalTrapLine('brutal-30', [
         ...prefix,
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_grape', targets: [{ type: 'player', playerId: P3 }] },
-        pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
+        pass(), pass(), pass(), pass(), pass(), // Storm 4 -> 5 Grapeshot -> P3 survives at 1!
         { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_tendrils', targets: [{ type: 'player', playerId: P2 }] },
-        pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
+        pass(), pass(), pass(), pass(), pass(), pass(), // Storm 5 -> 6 Tendrils kills P2, P3 still at 1!
       ]);
       expect(res.finalState.players.find((p) => p.id === P3)?.life).toBe(1);
+    });
+
+    it('brutal-30 trap B: skipping Evolving Wilds leaves graveyard at 6 (< 7 Threshold), stranding you 2 mana short of casting both finishers', () => {
+      const legalPrefix = runLegalTrapLine('brutal-30', [
+        { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_petal', effectId: 'ext_act:1', manaColorChoice: 'B' },
+        pass(), // GY=3
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' }, // GY=4
+        pass(),
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_1' },
+        { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_2' },
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_pyretic' }, // GY=5
+        pass(),
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_desp' }, // GY=6 (< 7!)
+        pass(),
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_cr' }, // NO Threshold -> only +3B (total pool: 6 mana!)
+        pass(),
+        { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_tendrils', targets: [{ type: 'player', playerId: P2 }] },
+        pass(), pass(), pass(), pass(), pass(), // P2 dies, only 1 mana left in pool!
+      ]);
+      // Pod Rival still at 6 life, and Grand Arbiter keeps Grapeshot at {2}{R} (3 mana) with only 1 mana left!
+      expect(legalPrefix.finalState.players.find((p) => p.id === P3)?.life).toBe(6);
+      const tryGrape = applyAction(legalPrefix.finalState, {
+        type: 'CAST_SPELL',
+        playerId: P1,
+        instanceId: 'p1_grape',
+        targets: [{ type: 'player', playerId: P3 }],
+      });
+      expect(tryGrape.ok).toBe(false);
     });
 
     it('brutal-31 trap A: exiling Gigantosaurus BEFORE Rhox Faithmender drains only 40 instead of 80', () => {

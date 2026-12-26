@@ -721,27 +721,29 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
       expect(noReverb.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(20);
       expect(noReverb.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(20);
 
-      // Trap B: Cast Reverberate on uncounterable Dovin's Veto instead of Deflecting Swat
-      const reverbVeto = runLegalTrapLine(p, [
+      // Trap B: Trying to bait Dovin's Veto first with Fling sacrifices Gigantosaurus and burns {1}{R},
+      // leaving P1 with only 5/4 Solphim and P2 still holding Counterspell (irrecoverable!)
+      const flingBait = runLegalTrapLine(p, [
+        {
+          type: 'CAST_SPELL',
+          playerId: 'p1',
+          instanceId: 'p1_fling',
+          targets: [{ type: 'player', playerId: 'p2' }],
+        },
+        pass(), // P2 counters Fling with Dovin's Veto (Gigantosaurus already sacrificed as additional cost!)
+        pass(), // Dovin's Veto resolves -> counters Fling
         { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_sol' },
         {
           type: 'CAST_SPELL',
           playerId: 'p1',
           instanceId: 'p1_ignition',
-          targets: [{ type: 'card', instanceId: 'p1_giga' }],
+          targets: [{ type: 'card', instanceId: 'p1_solphim' }],
         },
-        pass(), // P2 casts Dovin's Veto
-        {
-          type: 'CAST_SPELL',
-          playerId: 'p1',
-          instanceId: 'p1_reverb',
-          targets: [{ type: 'stack', stackItemId: 'stk_4_p2_veto' }],
-        },
-        pass(), // P2 Counterspells Reverberate
-        pass(), // Counterspell resolves
-        pass(), // Dovin's Veto counters Chandra's Ignition!
+        pass(), // P2 responds with Counterspell (P1 has 0 mana for Reverberate!)
+        pass(), // Counterspell counters Chandra's Ignition!
       ]);
-      expect(reverbVeto.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(20);
+      expect(flingBait.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(20);
+      expect(flingBait.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(20);
     });
 
     it('brutal-04 trap: flashing Dualcaster Mage before clearing Negate leaves opponents alive', () => {
@@ -1060,7 +1062,7 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
         },
         pass(), // declare_blockers #2
         pass(), // first_strike_damage #2
-        pass(), // combat_damage #2 (P2 still alive at 2, P4 alive at 6+16=22? Wait P4 dies, P2 survives at 2!)
+        pass(), // combat_damage #2 (P2 survives at 2 life!)
       ]);
       expect(res.finalState.players.find((pl) => pl.id === 'p2')?.life).toBe(2);
     });
@@ -1095,6 +1097,51 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
         pass(),
       ]);
       expect(res.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(2);
+
+      // Trap B: Using Abrade ({1}{R}) instead of Shock ({R}) on Vampire Nighthawk leaves only 3 untapped lands
+      // (and landPlaysRemaining === 0 blocks playing the Plains drawn from Prologue to Phyresis), stranding Karn's Bastion!
+      const abradeTrap = runLegalTrapLine(p, [
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_unsummon', targets: [{ type: 'card', instanceId: 'p4_avacyn' }] },
+        pass(),
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_pln_1' },
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_mtn_1' },
+        {
+          type: 'CAST_SPELL',
+          playerId: 'p1',
+          instanceId: 'p1_abrade',
+          chosenModes: [0],
+          targets: [{ type: 'card', instanceId: 'p4_nighthawk' }],
+        },
+        pass(),
+        pass(),
+        pass(),
+        {
+          type: 'DECLARE_ATTACKERS',
+          playerId: 'p1',
+          attackers: [
+            { attackerId: 'p1_akroma', defendingPlayerId: 'p3' },
+            { attackerId: 'p1_gisela', defendingPlayerId: 'p4' },
+          ],
+        },
+        pass(),
+        pass(),
+        pass(),
+        pass(),
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_bolt', targets: [{ type: 'player', playerId: 'p3' }] },
+        pass(),
+        { type: 'CAST_SPELL', playerId: 'p1', instanceId: 'p1_prologue' },
+        pass(),
+      ]);
+      expect(abradeTrap.finalState.players[0].landPlaysRemaining).toBe(0);
+      expect(abradeTrap.finalState.players.find((pl) => pl.id === 'p2')?.poison).toBe(9);
+      const tryBastion = applyAction(abradeTrap.finalState, {
+        type: 'ACTIVATE_ABILITY',
+        playerId: 'p1',
+        instanceId: 'p1_bastion',
+        effectId: 'ext_act:2',
+      });
+      expect(tryBastion.ok).toBe(false);
     });
 
     it('brutal-15 trap: skipping Slayers’ Stronghold in Combat #2 leaves Seat 3 alive at 2 life with strictly zero Combat #3', () => {
@@ -1238,6 +1285,41 @@ describe('Daily MTG Puzzles — Catalog, Selector & Full Engine Verification', (
       expect(res.finalState.players.find((pl) => pl.id === 'p2')?.eliminated).toBe(false);
       expect(res.finalState.players.find((pl) => pl.id === 'p3')?.life).toBe(4);
       expect(res.finalState.players.find((pl) => pl.id === 'p4')?.life).toBe(4);
+
+      // Trap B: Spending {R} on Brute Force leaves only 1 Mountain untapped -> cannot afford {1}{R} Fling!
+      const bruteTrap = runLegalTrapLine(p, [
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_sol' },
+        { type: 'TAP_FOR_MANA', playerId: 'p1', instanceId: 'p1_for_1' },
+        {
+          type: 'ACTIVATE_ABILITY',
+          playerId: 'p1',
+          instanceId: 'p1_blackblade',
+          effectId: 't5_blackblade_equip',
+          targets: [{ type: 'card', instanceId: 'p1_aurelia' }],
+        },
+        pass(),
+        {
+          type: 'CAST_SPELL',
+          playerId: 'p1',
+          instanceId: 'p1_brute',
+          targets: [{ type: 'card', instanceId: 'p1_aurelia' }],
+        },
+        pass(),
+        {
+          type: 'CAST_SPELL',
+          playerId: 'p1',
+          instanceId: 'p1_berserk',
+          targets: [{ type: 'card', instanceId: 'p1_aurelia' }],
+        },
+        pass(),
+      ]);
+      const tryFling = applyAction(bruteTrap.finalState, {
+        type: 'CAST_SPELL',
+        playerId: 'p1',
+        instanceId: 'p1_fling',
+        targets: [{ type: 'player', playerId: 'p3' }],
+      });
+      expect(tryFling.ok).toBe(false);
     });
   });
 

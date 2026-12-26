@@ -63,9 +63,9 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Casting Reanimate at 4 life is instant suicide! Use Animate Dead on Kokusho FIRST, cast Teysa Karlov BEFORE destroying YOUR OWN Kokusho with Murder so you surge to 26 life, THEN safely Reanimate Kokusho and destroy ONLY Kokusho with Infernal Grasp (never Languish, which kills Teysa while leaving Kokusho alive at 1/1!).',
+    hint: 'Casting Reanimate at 4 life is instant suicide! Use Animate Dead on Kokusho FIRST, cast Teysa Karlov BEFORE destroying YOUR OWN Kokusho with Murder so you surge to 26 life, THEN safely Reanimate Kokusho and destroy ONLY Kokusho with Infernal Grasp (never Languish, which kills Teysa while leaving Kokusho alive at 0/1!).',
     explanation:
-      'Cast Dark Ritual ({B} -> {B}{B}{B}) and tap Sol Ring (+{C}{C}), then cast Animate Dead ({1}{B}) targeting Kokusho, the Evening Star—never Reanimate first, since losing 6 life at 4 life kills you immediately via State-Based Actions! Next cast Teysa Karlov ({2}{W}{B}) while Kokusho is already on board, then cast Murder ({1}{B}{B}) targeting YOUR OWN Kokusho: Teysa doubles both Kokusho (-10 each, +20 life) and Bastion of Remembrance (-2 each, +2 life), vaulting you to 26 life while dropping both opponents to 12. Now safely cast Reanimate ({B}) on Kokusho (26 -> 20 life) and cast Infernal Grasp ({1}{B}, 20 -> 18 life) targeting YOUR OWN Kokusho—skipping Languish (which kills 2/4 Teysa while leaving 5/5 Kokusho alive at 1/1!) and Swords to Plowshares (which exiles for 0 death triggers!). With Teysa still on the battlefield, Kokusho (-10 each) and Bastion (-2 each) deal exact 12 lethal to both seats.',
+      'Cast Dark Ritual ({B} -> {B}{B}{B}) and tap Sol Ring (+{C}{C}), then cast Animate Dead ({1}{B}) targeting Kokusho, the Evening Star—never Reanimate first, since losing 6 life at 4 life kills you immediately via State-Based Actions! Next cast Teysa Karlov ({2}{W}{B}) while Kokusho is already on board, then cast Murder ({1}{B}{B}) targeting YOUR OWN Kokusho: Teysa doubles both Kokusho (-10 each, +20 life) and Bastion of Remembrance (-2 each, +2 life), vaulting you to 26 life while dropping both opponents to 12. Now safely cast Reanimate ({B}) on Kokusho (26 -> 20 life) and cast Infernal Grasp ({1}{B}, 20 -> 18 life) targeting YOUR OWN Kokusho—skipping Languish (which kills 2/4 Teysa while leaving 4/5 animated Kokusho alive at 0/1!) and Swords to Plowshares (which exiles for 0 death triggers!). With Teysa still on the battlefield, Kokusho (-10 each) and Bastion (-2 each) deal exact 12 lethal to both seats.',
     player: {
       id: P1,
       name: 'Challenger',
@@ -335,6 +335,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       id: P1,
       name: 'Challenger',
       life: 14,
+      landPlaysRemaining: 0,
       cards: [
         ...lands('Forest', 3, 'p1_for'),
         ...lands('Swamp', 7, 'p1_swp'),
@@ -489,34 +490,36 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
 
   {
     id: 'brutal-23',
-    title: 'Five Lands, Twenty-Four Life',
+    title: 'Five Lands, Thirty Life',
     difficulty: 'brutal',
-    theme: 'Marionette Apprentice + Pitiless Plunderer + Chatterfang + Self-Targeted Kills + Meathook Sweep',
+    theme: 'Parallel Lives + Pitiless Plunderer Self-Burn Treasures + X=4 Meathook Full-Board Sweep',
     summary:
-      'Three opponents cling to 24 life behind impenetrable blockers while your lands produce barely five mana.',
+      'Three opponents cling to 30 life behind impenetrable blockers while your lands produce barely five mana.',
     objective: 'Win the game this turn.',
     turnNumber: 7,
     initialStep: 'precombat_main',
-    hint: 'Cast Dark Ritual and Marionette Apprentice FIRST, then destroy YOUR OWN two Goblin tokens with Shock and Tragic Slip—Pitiless Plunderer + Chatterfang refund every spent mana as a Treasure while replacing each Goblin with a Squirrel, setting up an exact X=3 Meathook Massacre sweep!',
+    hint: 'Cast Dark Ritual and Bastion of Remembrance FIRST (Parallel Lives doubles its Soldier token to two!). Then burn YOUR OWN two Goblin tokens with Shock and Lightning Bolt so Pitiless Plunderer + Parallel Lives mint FOUR Treasures—giving you exact 6 mana for The Meathook Massacre at X=4 to wipe all six remaining creatures (including 1/4 Pitiless Plunderer!) simultaneously!',
     explanation:
-      'Tap Swamp #1 for Dark Ritual (+{B}{B}{B}) and spend Forest + {B} to cast Marionette Apprentice ({1}{B}) FIRST—Chatterfang pairs its 1/1 Servo with a 1/1 Squirrel! Next tap Mountain to cast Shock ({R}) targeting YOUR OWN Goblin #1: Zulaport (-1) and Marionette (-1) drain 2 each (24 -> 22) while Pitiless Plunderer + Chatterfang refund the mana with Treasure #1 + Squirrel #2! Spend {B} to cast Tragic Slip targeting YOUR OWN Goblin #2: Zulaport (-1) and Marionette (-1) drain 2 more (22 -> 20) while minting Treasure #2 + Squirrel #3! Finally tap your two remaining Swamps and crack both Treasures alongside your floating {B} (= exact 5 mana) to cast The Meathook Massacre at X=3: all 7 remaining ≤3-toughness creatures (Servo, 3 Squirrels, Zulaport, Chatterfang, Marionette) die simultaneously for 7 (Zulaport) + 6 (Marionette) + 7 (Meathook) = exact 20 lethal to all three seats!',
+      'Casting The Meathook Massacre at X=1, X=2, or X=3—or casting Damnation—leaves your higher-toughness bodies alive (or loses Meathook’s death triggers) and falls short of 30 across the pod. Instead: (1) Tap Swamp #1 for Dark Ritual (+{B}{B}{B}) and cast Bastion of Remembrance ({2}{B}) FIRST—Parallel Lives doubles its ETB token into two 1/1 Human Soldiers while adding a third creature-death drainer alongside Zulaport Cutthroat and Cruel Celebrant! (2) Tap Mountain #1 to Shock YOUR OWN Goblin #1 (-3 each -> 27; Pitiless Plunderer + Parallel Lives create 2 Treasures!) and tap Mountain #2 to Lightning Bolt YOUR OWN Goblin #2 (-3 each -> 24; 2 more Treasures!). (3) Tap your final two Swamps and crack all four Treasures (= exact 6 mana) to cast The Meathook Massacre at X=4 ({4}{B}{B}): all six remaining creatures (2 Soldiers, Zulaport, 1/2 Cruel Celebrant, 2/3 Vampire Nighthawk, and 1/4 Pitiless Plunderer) die simultaneously for 6 × 4 = exact 24 lethal to all three 30-life seats!',
     player: {
       id: P1,
       name: 'Challenger',
       life: 14,
+      landPlaysRemaining: 0,
       cards: [
         ...lands('Swamp', 3, 'p1_swp'),
-        ...lands('Forest', 1, 'p1_for'),
-        ...lands('Mountain', 1, 'p1_mtn'),
+        ...lands('Mountain', 2, 'p1_mtn'),
         creatureToken('p1_tok_1', 'Goblin', 1, 1, ['R'], 'Token Creature — Goblin'),
         creatureToken('p1_tok_2', 'Goblin', 1, 1, ['R'], 'Token Creature — Goblin'),
+        { id: 'p1_plives', cardName: 'Parallel Lives', zone: 'battlefield' },
         { id: 'p1_plunderer', cardName: 'Pitiless Plunderer', zone: 'battlefield' },
-        { id: 'p1_chatter', cardName: 'Chatterfang, Squirrel General', zone: 'battlefield' },
         { id: 'p1_zulaport', cardName: 'Zulaport Cutthroat', zone: 'battlefield' },
+        { id: 'p1_celebrant', cardName: 'Cruel Celebrant', zone: 'battlefield' },
+        { id: 'p1_nighthawk', cardName: 'Vampire Nighthawk', zone: 'battlefield' },
         { id: 'p1_dr', cardName: 'Dark Ritual', zone: 'hand' },
-        { id: 'p1_marionette', cardName: 'Marionette Apprentice', zone: 'hand' },
+        { id: 'p1_bastion', cardName: 'Bastion of Remembrance', zone: 'hand' },
         { id: 'p1_shock', cardName: 'Shock', zone: 'hand' },
-        { id: 'p1_slip', cardName: 'Tragic Slip', zone: 'hand' },
+        { id: 'p1_bolt', cardName: 'Lightning Bolt', zone: 'hand' },
         { id: 'p1_meathook', cardName: 'The Meathook Massacre', zone: 'hand' },
         { id: 'p1_damnation', cardName: 'Damnation', zone: 'hand' },
         { id: 'p1_murder', cardName: 'Murder', zone: 'hand' },
@@ -526,45 +529,48 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       {
         id: P2,
         name: 'Table Boss',
-        life: 24,
+        life: 30,
         cards: [{ id: 'p2_avacyn', cardName: 'Avacyn, Angel of Hope', zone: 'battlefield' }],
       },
       {
         id: P3,
         name: 'Pod Rival',
-        life: 24,
+        life: 30,
         cards: [{ id: 'p3_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' }],
       },
       {
         id: P4,
         name: 'Pod Schemer',
-        life: 24,
+        life: 30,
         cards: [{ id: 'p4_queen', cardName: 'Hornet Queen', zone: 'battlefield' }],
       },
     ],
     solution: [
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
       pass(), // +BBB
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_for_1' },
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_marionette' },
-      pass(), // resolves -> ETB creates Servo + Squirrel!
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_bastion' },
+      pass(), // resolves -> ETB creates 2 Human Soldiers via Parallel Lives!
       pass(), // resolve ETB
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_shock', targets: [{ type: 'card', instanceId: 'p1_tok_1' }] },
-      pass(), pass(), pass(), pass(), // Shock kills tok_1 -> Zulaport (-1), Marionette (-1), Plunderer (Treasure #1 + Squirrel #2)
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_slip', targets: [{ type: 'card', instanceId: 'p1_tok_2' }] },
-      pass(), pass(), pass(), pass(), // Tragic Slip kills tok_2 -> Zulaport (-1), Marionette (-1), Plunderer (Treasure #2 + Squirrel #3)
+      pass(), pass(), pass(), pass(), pass(), // Shock kills tok_1 -> Zulaport, Celebrant, Bastion (-3 -> 27), Plunderer (+2 Treasures)
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_bolt', targets: [{ type: 'card', instanceId: 'p1_tok_2' }] },
+      pass(), pass(), pass(), pass(), pass(), // Bolt kills tok_2 -> Zulaport, Celebrant, Bastion (-3 -> 24), Plunderer (+2 Treasures)
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
       { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_3' },
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_32_7_41_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
+      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_35_7_43_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
       pass(),
-      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_49_7_42_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
+      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_35_7_44_1', effectId: 'ext_act:1', manaColorChoice: 'B' },
       pass(),
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_meathook', xValue: 3 },
-      pass(), // Meathook resolves -> ETB -3/-3
-      pass(), // -3/-3 wipes Servo, 3 Squirrels, Zulaport, Chatterfang, Marionette!
+      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_56_7_44_0', effectId: 'ext_act:1', manaColorChoice: 'B' },
+      pass(),
+      { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'tok_56_7_45_1', effectId: 'ext_act:1', manaColorChoice: 'B' },
+      pass(),
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_meathook', xValue: 4 },
+      pass(), // Meathook resolves -> ETB -4/-4
+      pass(), // -4/-4 wipes all 6 remaining creatures simultaneously!
       pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
       pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
-      pass(), pass(), pass(), pass(), pass(), pass(), pass(),
+      pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(),
     ],
     maxStepsHint: 6,
   },
@@ -1041,38 +1047,32 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
     id: 'brutal-30',
     title: 'Order of the Storm',
     difficulty: 'brutal',
-    theme: 'Jet & Ruby Medallions + Cabal Ritual Threshold + Critical Storm Finisher Ordering',
+    theme: 'Grand Arbiter Tax + Exact GY=7 Cabal Ritual Threshold + Critical Storm Finisher Ordering',
     summary:
-      'Two opponents stand at 18 and 10 life behind impenetrable defenses. Your graveyard is three cards shy of Threshold—and casting your two finishers in the wrong order leaves one rival alive at 1 life.',
+      'Two opponents stand at 10 and 6 life behind impenetrable walls while a white-blue taxer raises every spell you cast by {1}. Your graveyard sits five cards short of Threshold—every card, ritual order, and finisher target must align with zero mana to spare.',
     objective: 'Win the game this turn.',
     turnNumber: 6,
     initialStep: 'precombat_main',
-    hint: 'Deploy BOTH Medallions first (keeping a Swamp untapped for Dark Ritual!) to discount your entire ritual chain and build Storm, fill your graveyard to 7 BEFORE casting Cabal Ritual, and cast Tendrils of Agony on the 18-life opponent BEFORE casting Grapeshot on the 10-life opponent!',
+    hint: 'Under Grand Arbiter Augustin IV’s {1} tax, Tendrils of Agony ({3}{B}{B}) and Grapeshot ({2}{R}) cost exact 8 mana combined—so Cabal Ritual’s Threshold bonus (+5B instead of +3B) is strictly mandatory! Crack Evolving Wilds AND Lotus Petal, cast Dark Ritual, Pyretic Ritual, and Desperate Ritual BEFORE Cabal Ritual to hit exact 7 cards in graveyard, then cast Tendrils of Agony on the 10-life seat BEFORE casting Grapeshot on the 6-life seat!',
     explanation:
-      'Tap both Mountains for Jet Medallion ({2}, Birgi adds {R}, Storm 1) and one Swamp plus floating {R} for Ruby Medallion ({2}, Birgi adds {R}, Storm 2)—keeping your second Swamp untapped for Dark Ritual! Now every black and red ritual costs {1} less. Crack Evolving Wilds (GY: 4), crack Lotus Petal (GY: 5), cast discounted Pyretic Ritual ({R} -> {R}{R}{R} + Birgi {R}, GY: 6, Storm 3), and cast Dark Ritual ({B} -> {B}{B}{B} + Birgi {R}, GY: 7 — Threshold unlocked!, Storm 4). Chain Threshold Cabal Ritual ({B} -> {B}{B}{B}{B}{B} + Birgi {R}, Storm 5), Desperate Ritual ({R} -> {R}{R}{R} + Birgi {R}, Storm 6), Seething Song ({1}{R} -> {R}{R}{R}{R}{R} + Birgi {R}, Storm 7), and Crash Through ({R}, Storm 8). CRITICAL FINISHER ORDER: cast Tendrils of Agony ({1}{B}{B}) FIRST targeting Table Boss at Storm 8 -> 9 copies × 2 = exact 18 lethal! Now Storm is 9, so Grapeshot ({R}) targeting Pod Rival creates 10 copies × 1 = exact 10 lethal! Reversing them deals only 9 to Pod Rival and loses!',
+      'Pod Rival’s Grand Arbiter Augustin IV taxes every spell by {1}: Dark Ritual ({1}{B} -> +3B), Pyretic Ritual ({2}{R} -> +3R), Desperate Ritual ({2}{R} -> +3R), Cabal Ritual ({2}{B} -> +5B with Threshold or +3B without), Tendrils of Agony ({3}{B}{B}), and Grapeshot ({2}{R}). Without Threshold, your maximum mana after all four rituals is 6—two short of the 8 mana needed to cast both finishers! Starting with 2 cards in graveyard, crack Evolving Wilds (GY: 3; fetches a tapped Swamp), crack Lotus Petal for {B} (GY: 4), tap Swamp #1 to cast Dark Ritual (GY: 5, Storm 1; pool 3B), then tap Swamp #2 and both Mountains to cast Pyretic Ritual (GY: 6, Storm 2; pool 2B+4R) and Desperate Ritual (GY: 7 — exact Threshold!, Storm 3; pool 2B+4R). Now cast Threshold Cabal Ritual ({2}{B} -> +5B, Storm 4; pool exact 6B+2R = 8 mana!). CRITICAL FINISHER ORDER: cast Tendrils of Agony ({3}{B}{B}) FIRST targeting Table Boss at Storm 4 -> 5 copies × 2 = exact 10 lethal (leaving exact 3 mana while Pod Rival’s Grand Arbiter still taxes!); then cast Grapeshot ({2}{R}) targeting Pod Rival at Storm 5 -> 6 copies × 1 = exact 6 lethal with 0 mana remaining! Reversing them deals only 5 to Pod Rival, leaving them alive at 1 life!',
     player: {
       id: P1,
       name: 'Challenger',
       life: 12,
+      landPlaysRemaining: 0,
       cards: [
         ...lands('Swamp', 2, 'p1_swp'),
         ...lands('Mountain', 2, 'p1_mtn'),
         { id: 'p1_wilds', cardName: 'Evolving Wilds', zone: 'battlefield' },
         { id: 'p1_petal', cardName: 'Lotus Petal', zone: 'battlefield' },
-        { id: 'p1_birgi', cardName: 'Birgi, God of Storytelling // Harnfel, Horn of Bounty', zone: 'battlefield' },
         { id: 'p1_gy1', cardName: 'Opt', zone: 'graveyard' },
         { id: 'p1_gy2', cardName: 'Ponder', zone: 'graveyard' },
-        { id: 'p1_gy3', cardName: 'Shock', zone: 'graveyard' },
         { id: 'p1_lib_swp', cardName: 'Swamp', zone: 'library' },
-        { id: 'p1_lib_mtn', cardName: 'Mountain', zone: 'library' },
-        { id: 'p1_jet', cardName: 'Jet Medallion', zone: 'hand' },
-        { id: 'p1_ruby', cardName: 'Ruby Medallion', zone: 'hand' },
-        { id: 'p1_pyretic', cardName: 'Pyretic Ritual', zone: 'hand' },
         { id: 'p1_dr', cardName: 'Dark Ritual', zone: 'hand' },
-        { id: 'p1_cr', cardName: 'Cabal Ritual', zone: 'hand' },
+        { id: 'p1_pyretic', cardName: 'Pyretic Ritual', zone: 'hand' },
         { id: 'p1_desp', cardName: 'Desperate Ritual', zone: 'hand' },
-        { id: 'p1_song', cardName: 'Seething Song', zone: 'hand' },
-        { id: 'p1_crash', cardName: 'Crash Through', zone: 'hand' },
+        { id: 'p1_cr', cardName: 'Cabal Ritual', zone: 'hand' },
         { id: 'p1_tendrils', cardName: 'Tendrils of Agony', zone: 'hand' },
         { id: 'p1_grape', cardName: 'Grapeshot', zone: 'hand' },
         { id: 'p1_cs', cardName: 'Counterspell', zone: 'hand' },
@@ -1083,46 +1083,42 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
       {
         id: P2,
         name: 'Table Boss',
-        life: 18,
+        life: 10,
         cards: [{ id: 'p2_avacyn', cardName: 'Avacyn, Angel of Hope', zone: 'battlefield' }],
       },
       {
         id: P3,
         name: 'Pod Rival',
-        life: 10,
-        cards: [{ id: 'p3_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' }],
+        life: 6,
+        cards: [
+          { id: 'p3_gargaroth', cardName: 'Elder Gargaroth', zone: 'battlefield' },
+          { id: 'p3_arbiter', cardName: 'Grand Arbiter Augustin IV', zone: 'battlefield' },
+        ],
       },
     ],
     solution: [
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_1' },
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_2' },
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_jet' },
-      pass(), pass(), // Birgi +R, Jet resolves (Storm 1)
-      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' }, // use 1 Swamp + 1R, saving Swamp #2!
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_ruby' },
-      pass(), pass(), // Birgi +R, Ruby resolves (Storm 2)
       { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_wilds', effectId: 'evolving_wilds_fetch' },
-      pass(), // GY=4
+      pass(), // GY=3
       { type: 'ACTIVATE_ABILITY', playerId: P1, instanceId: 'p1_petal', effectId: 'ext_act:1', manaColorChoice: 'B' },
-      pass(), // GY=5
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_pyretic' },
-      pass(), pass(), // Birgi +R, Pyretic +3R (GY=6, Storm 3)
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' },
-      pass(), pass(), // Birgi +R, Dark Ritual +3B (GY=7 THRESHOLD!, Storm 4)
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_cr' },
-      pass(), pass(), // Birgi +R, Cabal Ritual +5B (Storm 5)
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_desp' },
-      pass(), pass(), // Birgi +R, Desperate Ritual +3R (Storm 6)
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_song' },
-      pass(), pass(), // Birgi +R, Seething Song +5R (Storm 7)
-      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_crash' },
-      pass(), pass(), // Birgi +R, Crash Through draws (Storm 8)
+      pass(), // GY=4 (+1B)
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_1' }, // pool: 2B
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_dr' }, // {1}{B} w/ Arbiter -> +3B (GY=5, Storm 1)
+      pass(),
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_swp_2' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_1' },
+      { type: 'TAP_FOR_MANA', playerId: P1, instanceId: 'p1_mtn_2' }, // pool: 4B + 2R
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_pyretic' }, // {2}{R} -> +3R (GY=6, Storm 2)
+      pass(),
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_desp' }, // {2}{R} -> +3R (GY=7 THRESHOLD!, Storm 3)
+      pass(),
+      { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_cr' }, // {2}{B} -> +5B Threshold! (Storm 4; pool exact 8!)
+      pass(),
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_tendrils', targets: [{ type: 'player', playerId: P2 }] },
-      pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), // Birgi + 9 Tendrils -> P2 dead! (Storm 9)
+      pass(), pass(), pass(), pass(), pass(), // Storm 4 -> 5 Tendrils x 2 = exact 10 lethal on P2! (Storm 5; pool exact 3!)
       { type: 'CAST_SPELL', playerId: P1, instanceId: 'p1_grape', targets: [{ type: 'player', playerId: P3 }] },
-      pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), pass(), // Birgi + 10 Grapeshot -> P3 dead!
+      pass(), pass(), pass(), pass(), pass(), pass(), // Storm 5 -> 6 Grapeshot x 1 = exact 6 lethal on P3! (pool 0!)
     ],
-    maxStepsHint: 11,
+    maxStepsHint: 8,
   },
 
   {
@@ -1157,7 +1153,7 @@ export const BRUTAL_PUZZLES_EXTRA: PuzzleDefinition[] = [
         { id: 'p1_titanic', cardName: 'Titanic Growth', zone: 'hand' },
         { id: 'p1_brute', cardName: 'Brute Force', zone: 'hand' },
         { id: 'p1_swords', cardName: 'Swords to Plowshares', zone: 'hand' },
-        { id: 'p1_claim', cardName: "Nature's Claim", zone: 'hand' },
+        { id: 'p1_disenchant', cardName: 'Disenchant', zone: 'hand' },
         { id: 'p1_murder', cardName: 'Murder', zone: 'hand' },
       ],
     },
